@@ -385,6 +385,13 @@ spec:
         implementation: /path/to/plugin.so
 ```
 
+An `mcp` entry registers the tools of one MCP server (configured under
+`mcp.servers` in `looms.yaml`). With no `tools` list, or `tools: ["*"]`, every tool the
+server lists is registered; a list of names registers only those tools, and a name the
+server does not list is skipped with a warning. `"*"` mixed with names is a list of
+names. The same rule applies at server start, on agent hot reload and to registry-built
+agents. Tools are named `<server>:<tool>` inside Loom, for example `vantage:execute_query`.
+
 **Tool categories**:
 
 | Category | Behavior |

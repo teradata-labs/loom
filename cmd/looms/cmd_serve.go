@@ -2398,42 +2398,7 @@ func runServe(cmd *cobra.Command, args []string) {
 
 				// Register MCP tools if specified and MCP manager available
 				if cfg.Tools != nil && len(cfg.Tools.Mcp) > 0 && mcpManager != nil {
-					logger.Info("    Registering MCP tools", zap.Int("count", len(cfg.Tools.Mcp)))
-					ctx := context.Background()
-					for _, mcpConfig := range cfg.Tools.Mcp {
-						// Check if specific tools requested or all ("*")
-						if len(mcpConfig.Tools) == 1 && mcpConfig.Tools[0] == "*" {
-							// Register all tools from this MCP server
-							beforeCount := ag.ToolCount()
-							if err := ag.RegisterMCPServer(ctx, mcpManager.GetManager(), mcpConfig.Server); err != nil {
-								logger.Warn("      Failed to register MCP server",
-									zap.String("server", mcpConfig.Server),
-									zap.Error(err))
-							} else {
-								afterCount := ag.ToolCount()
-								toolsAdded := afterCount - beforeCount
-								logger.Info("      MCP server registered",
-									zap.String("server", mcpConfig.Server),
-									zap.String("tools", "all"),
-									zap.Int("tools_added", toolsAdded),
-									zap.Int("total_tools", afterCount))
-							}
-						} else {
-							// Register specific tools
-							for _, toolName := range mcpConfig.Tools {
-								if err := ag.RegisterMCPTool(ctx, mcpManager.GetManager(), mcpConfig.Server, toolName); err != nil {
-									logger.Warn("      Failed to register MCP tool",
-										zap.String("server", mcpConfig.Server),
-										zap.String("tool", toolName),
-										zap.Error(err))
-								} else {
-									logger.Info("      MCP tool registered",
-										zap.String("server", mcpConfig.Server),
-										zap.String("tool", toolName))
-								}
-							}
-						}
-					}
+					registerYAMLMCPTools(context.Background(), ag, cfg.Tools.Mcp, mcpManager.GetManager(), logger, "    ")
 				}
 
 				// Register tool_search and enable dynamic tool registration if tool registry available.
@@ -3689,42 +3654,7 @@ func runServe(cmd *cobra.Command, args []string) {
 
 			// Register MCP tools if specified and MCP manager available
 			if agentConfig.Tools != nil && len(agentConfig.Tools.Mcp) > 0 && mcpManager != nil {
-				logger.Info("  Registering MCP tools", zap.Int("count", len(agentConfig.Tools.Mcp)))
-				ctx := context.Background()
-				for _, mcpConfig := range agentConfig.Tools.Mcp {
-					// Check if specific tools requested or all ("*")
-					if len(mcpConfig.Tools) == 1 && mcpConfig.Tools[0] == "*" {
-						// Register all tools from this MCP server
-						beforeCount := newAgent.ToolCount()
-						if err := newAgent.RegisterMCPServer(ctx, mcpManager.GetManager(), mcpConfig.Server); err != nil {
-							logger.Warn("    Failed to register MCP server",
-								zap.String("server", mcpConfig.Server),
-								zap.Error(err))
-						} else {
-							afterCount := newAgent.ToolCount()
-							toolsAdded := afterCount - beforeCount
-							logger.Info("    MCP server registered",
-								zap.String("server", mcpConfig.Server),
-								zap.String("tools", "all"),
-								zap.Int("tools_added", toolsAdded),
-								zap.Int("total_tools", afterCount))
-						}
-					} else {
-						// Register specific tools
-						for _, toolName := range mcpConfig.Tools {
-							if err := newAgent.RegisterMCPTool(ctx, mcpManager.GetManager(), mcpConfig.Server, toolName); err != nil {
-								logger.Warn("    Failed to register MCP tool",
-									zap.String("server", mcpConfig.Server),
-									zap.String("tool", toolName),
-									zap.Error(err))
-							} else {
-								logger.Info("    MCP tool registered",
-									zap.String("server", mcpConfig.Server),
-									zap.String("tool", toolName))
-							}
-						}
-					}
-				}
+				registerYAMLMCPTools(context.Background(), newAgent, agentConfig.Tools.Mcp, mcpManager.GetManager(), logger, "  ")
 			}
 
 			// Register tool_search and enable dynamic tool registration if tool registry available.

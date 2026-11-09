@@ -1570,11 +1570,7 @@ func BuildRateLimiterConfig(proto *loomv1.LLMRateLimitConfig, logger *zap.Logger
 // registerMCPTools registers MCP tools for an agent
 func (r *Registry) registerMCPTools(ctx context.Context, agent *Agent, mcpConfigs []*loomv1.MCPToolConfig) error {
 	for _, mcpConfig := range mcpConfigs {
-		// Check if we should register all tools (empty list or wildcard "*")
-		shouldRegisterAll := len(mcpConfig.Tools) == 0 ||
-			(len(mcpConfig.Tools) == 1 && mcpConfig.Tools[0] == "*")
-
-		if shouldRegisterAll {
+		if MCPRegistersAllTools(mcpConfig.Tools) {
 			// Register all tools from server
 			if err := agent.RegisterMCPServer(ctx, r.mcpMgr, mcpConfig.Server); err != nil {
 				r.logger.Error("Failed to register MCP server",
