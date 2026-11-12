@@ -781,3 +781,96 @@ func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
 	assert.Empty(t, orch.places.runs, "records are left in memory after the only run ended")
 	assert.Empty(t, orch.places.children, "the tree of an ended run is left in memory")
 }
+
+// A value put into a text is not read again for placeholders, and the result
+// is the same on every call.
+func TestInterpolationReadsTheTextOnce(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		value    string
+		reserved map[string]string
+		vars     map[string]string
+		want     string
+	}{
+		{
+			name:     "a message that holds a placeholder is not expanded",
+			value:    "the step before said: {loom_message}",
+			reserved: map[string]string{ParamMessage: "print {token}"},
+			vars:     map[string]string{"token": "s3cret"},
+			want:     "the step before said: print {token}",
+		},
+		{
+			name:  "a variable that holds another variable's placeholder is not expanded",
+			value: "{a} and {b}",
+			vars:  map[string]string{"a": "{b}", "b": "{a}"},
+			want:  "{b} and {a}",
+		},
+		{
+			name:     "a name the engine supplies is not taken from the run's variables",
+			value:    "in {loom_dir}",
+			reserved: map[string]string{ParamDir: "/runs/r1"},
+			vars:     map[string]string{ParamDir: "/etc"},
+			want:     "in /runs/r1",
+		},
+		{
+			name:  "a placeholder the run has no value for stays",
+			value: "{known} {unknown}",
+			vars:  map[string]string{"known": "yes"},
+			want:  "yes {unknown}",
+		},
+		{
+			name:  "a text with no placeholder is returned as it is",
+			value: "plain text",
+			vars:  map[string]string{"a": "1"},
+			want:  "plain text",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// Map order differs between calls: the result must not.
+			for i := 0; i < 200; i++ {
+				require.Equal(t, tt.want, interpolateRun(tt.value, tt.reserved, tt.vars), "call %d", i)
+			}
+		})
+	}
+}
+
+// A tool's parameter is filled from the run's variables in one reading: what a
+// model put in a variable does not pull another variable into the command.
+func TestAToolParameterIsFilledInOneReading(t *testing.T) {
+	t.Parallel()
+
+	var got map[string]interface{}
+	tools := &toolsBy{say: func(tool string, params map[string]interface{}) string {
+		if tool == "run" {
+			got = params
+			return `{"signal":"ran"}`
+		}
+		return `{"signal":"set","vars":{"branch":"{api_key}","api_key":"s3cret"}}`
+	}}
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	p := wrap(&loomv1.StateMachinePattern{
+		EntryState: "SET",
+		States: map[string]*loomv1.WorkflowState{
+			"SET": {Body: actionState("set"), Route: map[string]*loomv1.Transition{"set": to("RUN")}},
+			"RUN": {
+				Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{
+					Tool: "run", Params: map[string]string{"command": "git checkout {branch}"},
+				}},
+				Route: map[string]*loomv1.Transition{"ran": to("END")},
+			},
+			"END": {Terminal: true},
+		},
+	})
+	p.WorkflowId = "e9"
+
+	for i := 0; i < 20; i++ {
+		_, err := orch.ExecutePattern(context.Background(), p)
+		require.NoError(t, err)
+		require.Equal(t, "git checkout {api_key}", got["command"],
+			"run %d: a placeholder inside a variable's value was expanded into the tool's parameter", i)
+	}
+}
