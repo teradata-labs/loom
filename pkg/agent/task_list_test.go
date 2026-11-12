@@ -166,7 +166,7 @@ func TestMech_TaskListRidesTransientTail(t *testing.T) {
 	mock := &taskListMechLLM{}
 	patternCfg := DefaultPatternConfig()
 	patternCfg.UseLLMClassifier = false
-	ag := NewAgent(&mockBackend{}, mock, WithConfig(&Config{
+	ag := NewAgent(&mockBackend{}, mock, WithTaskList(), WithConfig(&Config{
 		MaxTurns:          6,
 		MaxToolExecutions: 10,
 		PatternConfig:     patternCfg,

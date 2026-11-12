@@ -35,11 +35,11 @@ func stored(t *testing.T, store *SessionStore, ctx context.Context, session stri
 	return msgs
 }
 
-// Every row of a turn is for whoever the turn is for: a row that does not say
-// takes the session_context of its turn's first row, and the in-memory
-// message is stamped with what was stored. A row that says keeps it, and a
-// turn that says nothing is direct.
-func TestARowIsForWhoeverItsTurnIsFor(t *testing.T) {
+// The store keeps what a row says and does not guess the rest: a row that
+// names no session_context is direct, as on every store before turn kinds.
+// A row written beside a shared or coordinator row is not made shared or
+// coordinator by the store; that would show it to other sessions.
+func TestTheStoreDoesNotGuessWhoARowIsFor(t *testing.T) {
 	store, ctx := kindStore(t)
 	write := func(role string, kind llmtypes.SessionContext, start bool) *Message {
 		m := &Message{Role: role, Content: role + " words", SessionContext: kind}
@@ -48,20 +48,15 @@ func TestARowIsForWhoeverItsTurnIsFor(t *testing.T) {
 		}
 		return m
 	}
-	write("user", "", true)                   // turn 1: the person
-	write("assistant", "", false)             // Tera answers
-	write("user", "loop:run-1@7", true)       // turn 2: a loop stopped
-	thinking := write("assistant", "", false) // Tera works on it
-	write("tool", "", false)                  // a tool result
-	write("assistant", "coordinator", false)  // a row that says who it is for
-	write("user", "speak", true)              // turn 3: Tera speaks to the person
-	write("assistant", "", false)             // what Tera says
-	write("user", "", true)                   // turn 4: the person again
+	write("user", "shared", false)           // injected before any turn
+	beside := write("assistant", "", false)  // a row beside it that says nothing
+	write("user", "loop:run-1@7", true)      // turn 1: a loop stopped
+	write("assistant", "", false)            // a row of that turn that says nothing
+	write("assistant", "coordinator", false) // a row that says who it is for
+	write("user", "", true)                  // turn 2: the person
 	write("assistant", "", false)
 
-	want := []llmtypes.SessionContext{"direct", "direct",
-		"loop:run-1@7", "loop:run-1@7", "loop:run-1@7", "coordinator",
-		"speak", "speak", "direct", "direct"}
+	want := []llmtypes.SessionContext{"shared", "direct", "loop:run-1@7", "direct", "coordinator", "direct", "direct"}
 	got := stored(t, store, ctx, "conv")
 	if len(got) != len(want) {
 		t.Fatalf("stored %d rows, want %d", len(got), len(want))
@@ -71,8 +66,8 @@ func TestARowIsForWhoeverItsTurnIsFor(t *testing.T) {
 			t.Errorf("row %d (%s, turn %d) is %q, want %q", i+1, m.Role, m.Turn, m.SessionContext, want[i])
 		}
 	}
-	if thinking.SessionContext != "loop:run-1@7" {
-		t.Errorf("the in-memory message was not stamped: %q", thinking.SessionContext)
+	if beside.SessionContext != "direct" {
+		t.Errorf("the in-memory message was not stamped with what was stored: %q", beside.SessionContext)
 	}
 }
 

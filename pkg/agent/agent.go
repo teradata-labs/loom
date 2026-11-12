@@ -276,17 +276,24 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	// An oversize result renders truncated with a tail naming where the rest
 	// is, so the producing tool itself is the only other door.
 	recallTool := shuttle.Tool(NewRecallTool(a))
-	// task_list: the session-internal checklist. Registered by default like
-	// the two above — base-advertised from turn one, suppressible via the
-	// WithoutBuiltinTool set. Its state lives on the session (types.TaskList),
-	// outside Messages, so context relief cannot touch it.
-	taskTool := shuttle.Tool(NewTaskListTool(a))
 	if a.prompts != nil {
 		recallTool = shuttle.NewPromptAwareTool(recallTool, a.prompts, "tools.recall")
-		taskTool = shuttle.NewPromptAwareTool(taskTool, a.prompts, "tools.task_list")
 	}
 	a.RegisterTool(recallTool)
-	a.RegisterTool(taskTool)
+
+	// task_list: the session's working checklist. Opt-in (WithTaskList, or
+	// "task_list" in the agent configuration's tools.builtin): an agent that
+	// does not ask for it keeps the tool surface it had. Registered through
+	// RegisterTool, so the WithoutBuiltinTool suppression set is honoured.
+	// Its state lives on the session (types.TaskList), outside Messages, so
+	// context relief cannot touch it.
+	if a.taskListEnabled {
+		taskTool := shuttle.Tool(NewTaskListTool(a))
+		if a.prompts != nil {
+			taskTool = shuttle.NewPromptAwareTool(taskTool, a.prompts, "tools.task_list")
+		}
+		a.RegisterTool(taskTool)
+	}
 
 	// Register graph_memory tool eagerly (not progressive disclosure).
 	// Unlike conversation_memory which depends on runtime state (L2 swap events),
@@ -635,7 +642,7 @@ func WithoutSelfCorrection() Option {
 // suppress multiple tools.
 //
 // Currently honoured for: graph_memory, task_board, recall, manage_skills,
-// load_pattern. Other tools either
+// load_pattern, task_list. Other tools either
 // are registered eagerly by the caller (cmd_serve) and can be omitted there,
 // or are not subject to suppression.
 func WithoutBuiltinTool(name string) Option {
@@ -647,6 +654,19 @@ func WithoutBuiltinTool(name string) Option {
 			a.suppressedBuiltinTools = make(map[string]bool)
 		}
 		a.suppressedBuiltinTools[name] = true
+	}
+}
+
+// WithTaskList gives the agent the task_list tool: the session's working
+// checklist, shown to the model on every step. It is opt-in. An agent built
+// without it has the same tool surface as before task_list existed.
+//
+// An embedder passes it to NewAgent. The registry passes it for an agent
+// whose configuration lists "task_list" in tools.builtin.
+// WithoutBuiltinTool("task_list") still hides the tool.
+func WithTaskList() Option {
+	return func(a *Agent) {
+		a.taskListEnabled = true
 	}
 }
 
@@ -838,25 +858,6 @@ func (a *Agent) advertisedTools(session *Session) []shuttle.Tool {
 
 	out = a.applySkillExcludedTools(out, session)
 	out = a.applyPermissionToolFilter(out)
-
-	// Experiment knob: LOOM_DISABLED_TOOLS="name,name" removes tools from the
-	// advertised set for A/B runs (e.g. file_read off, reads via the shell).
-	// Unset in any normal deployment.
-	if v := os.Getenv("LOOM_DISABLED_TOOLS"); v != "" {
-		off := make(map[string]bool)
-		for _, n := range strings.Split(v, ",") {
-			if n = strings.TrimSpace(n); n != "" {
-				off[n] = true
-			}
-		}
-		kept := out[:0]
-		for _, t := range out {
-			if !off[t.Name()] {
-				kept = append(kept, t)
-			}
-		}
-		out = kept
-	}
 
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name() < out[j].Name()
@@ -1904,6 +1905,11 @@ func (a *Agent) ChatWithProgress(ctx context.Context, sessionID string, userMess
 // the conversation is the router's next input, and recording that as `direct`
 // would put it on screen as something somebody said. The agent reads it either
 // way; only what is shown changes.
+//
+// The context is the turn's kind: every row the turn writes that names no
+// session_context of its own takes it (the assistant's messages, the tool
+// calls and their results), also after the turn was parked and resumed. A
+// turn started with Chat or ChatWithProgress is direct throughout, as before.
 func (a *Agent) ChatWithProgressAs(ctx context.Context, sessionID string, userMessage string, sessionContext types.SessionContext, progressCallback ProgressCallback) (*Response, error) {
 	return a.chat(ctx, sessionID, userMessage, chatParams{
 		spanName:         "agent.chat_with_progress",
@@ -2017,6 +2023,11 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 
 	// Inject session ID into context for tool access
 	ctx = session.WithSessionID(ctx, sessionID)
+
+	// A turn started with a kind is that kind's throughout (appendMessage).
+	if p.sessionContext != "" && p.sessionContext != types.SessionContextDirect {
+		ctx = context.WithValue(ctx, turnKindKey{}, p.sessionContext)
+	}
 
 	// Session-handle lifecycle (issue #345): MCP tools that mint session
 	// handles get them auto-released when this conversation ends. Agent
@@ -2434,6 +2445,16 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 	}
 	msg.Turn = t
 
+	// A turn started with a kind (ChatWithProgressAs) is that kind's
+	// throughout: every row this turn writes that names no session_context
+	// takes the kind of the turn's first row. The agent stamps it here, where
+	// it knows the turn; the store keeps what a row says and guesses nothing.
+	// A turn started without a kind, and a row written outside a turn
+	// (Memory.AddMessage), is unchanged: direct.
+	if msg.SessionContext == "" && !turnStart {
+		msg.SessionContext = turnKind(ctx, session, t)
+	}
+
 	persisted := true
 	if err := a.memory.PersistMessage(ctx, session.ID, &msg, turnStart); err != nil {
 		persisted = false
@@ -2451,6 +2472,36 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 
 	session.AddMessage(ctx, msg)
 	return msg, persisted
+}
+
+// turnKindKey carries the session_context a turn was started with.
+type turnKindKey struct{}
+
+// turnKind is the session_context the turn in hand was started with: the one
+// chat put on the context (ChatWithProgressAs), or else that of the first
+// message of turn still in the session's history (a resumed turn has a new
+// context). It is "" for a turn started without one, or as direct.
+// appendMessage calls it for each row a turn writes after its first.
+func turnKind(ctx context.Context, session *Session, turn int64) types.SessionContext {
+	if kind, ok := ctx.Value(turnKindKey{}).(types.SessionContext); ok && kind != "" {
+		return kind
+	}
+	if session == nil || turn <= 0 {
+		return ""
+	}
+	// FindMessage walks newest to oldest: the last message of this turn it
+	// passes is the turn's first, and the walk stops at an older turn.
+	var first types.SessionContext
+	session.FindMessage(func(m Message) bool {
+		if m.Turn == turn {
+			first = m.SessionContext
+		}
+		return m.Turn < turn
+	})
+	if first == types.SessionContextDirect {
+		return ""
+	}
+	return first
 }
 
 // toolNameOf is the tool a result answers: the call with this id on the

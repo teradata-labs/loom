@@ -877,17 +877,14 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 		toolResultJSON = &jsonStr
 	}
 
-	// A row that says who it is for keeps it. A row that does not is part of
-	// the turn it is written in, and is for whoever that turn is for: it takes
-	// the session_context of the turn's first row, derived at insert like the
-	// turn itself. A turn's first row that says nothing is direct.
-	var sessionContext any = string(msg.SessionContext)
-	switch {
-	case msg.SessionContext != "":
-	case turnStart:
-		sessionContext = string(types.SessionContextDirect)
-	default:
-		sessionContext = nil
+	// A row keeps the session_context it names. A row that names none is
+	// direct. The store does not derive it from the rows beside it: a row
+	// beside a shared or coordinator row would become visible to other
+	// sessions. The agent stamps the rows of a turn that was started with a
+	// kind before it stores them (Agent.appendMessage).
+	sessionContext := msg.SessionContext
+	if sessionContext == "" {
+		sessionContext = types.SessionContextDirect
 	}
 
 	// Handle agent_id (nullable for backward compatibility)
@@ -925,11 +922,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 
 	query := `
 		INSERT INTO messages (session_id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn)
-		VALUES (?, ?, ?, ?, ?, ?,
-			COALESCE(?, (SELECT session_context FROM messages
-				WHERE session_id = ? AND turn = (SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = ?)
-				ORDER BY id LIMIT 1), 'direct'),
-			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 			(SELECT COALESCE(MAX(turn), 0) + ? FROM messages WHERE session_id = ?))
 	`
 
@@ -940,9 +933,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 		toolCallsJSON,
 		toolUseID,
 		toolResultJSON,
-		sessionContext,
-		sessionID,
-		sessionID,
+		string(sessionContext),
 		agentID,
 		taskID,
 		msg.Timestamp.Unix(),

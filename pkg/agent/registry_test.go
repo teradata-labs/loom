@@ -1190,7 +1190,7 @@ func TestToolFiltering_NoToolsSection(t *testing.T) {
 	// load_pattern (pattern library always configured) plus recall (registered
 	// always — HLD §6). No shell_execute, no
 	// other builtins, and workspace registers only with an artifact store.
-	assert.ElementsMatch(t, []string{"load_pattern", "recall", "task_list"}, registeredTools,
+	assert.ElementsMatch(t, []string{"load_pattern", "recall"}, registeredTools,
 		"Expected only the base verbs with no tools section and no artifact store")
 
 	// Verify no unexpected tools
@@ -1460,4 +1460,40 @@ func TestRegistry_TaskManagerInjection(t *testing.T) {
 		assert.Nil(t, ag.skillTaskEmitter,
 			"emitter must stay nil when no manager is available (legacy v1.2.0 parity)")
 	})
+}
+
+// TestToolFiltering_TaskListFromConfig verifies the tools-config way to opt an
+// agent into task_list: an agent that lists it in tools.builtin gets it, and
+// an agent that lists other tools does not.
+func TestToolFiltering_TaskListFromConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		builtin []string
+		want    bool
+	}{
+		{name: "listed", builtin: []string{"task_list"}, want: true},
+		{name: "not listed", builtin: []string{"shell_execute"}, want: false},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			registry, tmpDir := createTestRegistry(t)
+			agentsDir := filepath.Join(tmpDir, "agents")
+			require.NoError(t, os.MkdirAll(agentsDir, 0755), "create the agents directory")
+
+			name := fmt.Sprintf("task_list_config_%d", i)
+			config := createTestAgentConfig(name)
+			config.Tools = &loomv1.ToolsConfig{Builtin: tt.builtin}
+			require.NoError(t, SaveAgentConfig(config, filepath.Join(agentsDir, name+".yaml")), "save the agent config")
+			require.NoError(t, registry.LoadAgents(ctx), "load agents")
+
+			ag, err := registry.CreateAgent(ctx, name)
+			require.NoError(t, err, "create the agent")
+			if tt.want {
+				assert.Contains(t, ag.ListTools(), "task_list", "task_list listed in tools.builtin must be registered")
+			} else {
+				assert.NotContains(t, ag.ListTools(), "task_list", "task_list not listed must not be registered")
+			}
+		})
+	}
 }
