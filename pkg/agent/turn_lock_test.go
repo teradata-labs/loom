@@ -288,3 +288,44 @@ func TestAnAgentsOwnCopySurvivesIntoItsNextTurn(t *testing.T) {
 	require.Same(t, first, second, "the session was reloaded at turn two, losing what it held")
 	require.NotNil(t, second.Tasks, "the task list did not survive into turn two")
 }
+
+// A session the embedder created and seeded in memory before its first turn
+// is this agent's own, current copy: no turn has run in it anywhere, so
+// nothing can be newer. The first locked turn keeps it, the seed reaches the
+// model, and the pointer the embedder holds is still the live session.
+func TestTheFirstTurnKeepsASessionTheEmbedderSeeded(t *testing.T) {
+	store := turnStore(t)
+	llm := &gatedLLM{}
+	a := NewAgent(nil, llm, WithName("solo"), WithMemory(NewMemoryWithStore(store)))
+	ctx := context.Background()
+
+	seeded := a.CreateSession(ctx, "seeded", "")
+	seeded.AddMessage(ctx, Message{Role: "user", Content: "seed: the table is ORDERS", Timestamp: time.Now()})
+
+	_, err := a.Chat(ctx, "seeded", "one")
+	require.NoError(t, err)
+	require.Contains(t, llm.lastCall(), "seed: the table is ORDERS",
+		"the first turn threw away what the embedder put in the session")
+	live, ok := a.memory.GetSession("seeded")
+	require.True(t, ok)
+	require.Same(t, seeded, live, "the embedder's session pointer is no longer the live session")
+}
+
+// A copy this object never took a turn with is still dropped when the session
+// has had turns: another object took them, and the store is newer.
+func TestACopyOfUnknownAgeIsDroppedOnceTheSessionHasHadTurns(t *testing.T) {
+	store := turnStore(t)
+	a, _, b, llmB := twoObjects(t, store)
+	ctx := context.Background()
+
+	held := b.CreateSession(ctx, "shared", "")
+	_, err := a.Chat(ctx, "shared", "one")
+	require.NoError(t, err)
+
+	_, err = b.Chat(ctx, "shared", "two")
+	require.NoError(t, err)
+	require.Contains(t, llmB.lastCall(), "reply to one", "the object used a copy older than the session")
+	live, ok := b.memory.GetSession("shared")
+	require.True(t, ok)
+	require.NotSame(t, held, live, "a copy from before another object's turn was kept")
+}

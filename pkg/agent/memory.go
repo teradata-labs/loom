@@ -726,7 +726,14 @@ func (m *Memory) DeleteSession(sessionID string) {
 
 // staleCopy is whether this object holds a copy of a session that may be
 // older than the session: one from a number of turns other than the
-// session's own, or one whose number it never saw.
+// session's own. The turn claim calls it with the session's turn count.
+//
+// A copy whose number this object never saw is stale only when the session
+// has had a turn. A session with zero turns has had no turn in any agent
+// object or process, so nothing can be newer than the copy held here: it is
+// the session an embedder created and filled before its first turn
+// (CreateSession, then Session.AddMessage), and dropping it would lose what
+// the embedder put there and leave the embedder's pointer dangling.
 func (m *Memory) staleCopy(sessionID string, turns int64) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -734,7 +741,10 @@ func (m *Memory) staleCopy(sessionID string, turns int64) bool {
 		return false
 	}
 	seen, known := m.turnsSeen[sessionID]
-	return !known || seen != turns
+	if !known {
+		return turns != 0
+	}
+	return seen != turns
 }
 
 // sawTurns records that this object's copy of a session is current as of a
