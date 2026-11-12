@@ -68,7 +68,8 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *agent.Session) 
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 
-		contextJSON, err := json.Marshal(session.Context)
+		// StoredContext is Context plus the session's task list, if it has one.
+		contextJSON, err := json.Marshal(session.StoredContext())
 		if err != nil {
 			span.RecordError(err)
 			return fmt.Errorf("failed to marshal session context: %w", err)
@@ -187,6 +188,12 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agen
 			var contextMap map[string]interface{}
 			if err := json.Unmarshal(contextJSON, &contextMap); err == nil {
 				sess.Context = contextMap
+			}
+			// The stored context also holds the session's task list; it
+			// goes back to sess.Tasks and leaves sess.Context.
+			if err := sess.RestoreStoredContext(); err != nil {
+				span.RecordError(err)
+				return err
 			}
 		}
 

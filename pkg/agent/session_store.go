@@ -602,7 +602,8 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 
 	s.mu.Lock()
 	// Serialize context
-	contextJSON, err := json.Marshal(session.Context)
+	// StoredContext is Context plus the session's task list, if it has one.
+	contextJSON, err := json.Marshal(session.StoredContext())
 	if err != nil {
 		s.mu.Unlock()
 		span.RecordError(err)
@@ -747,6 +748,12 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Sess
 	if err := json.Unmarshal([]byte(contextJSON), &session.Context); err != nil {
 		span.RecordError(err)
 		return nil, fmt.Errorf("failed to unmarshal context: %w", err)
+	}
+	// The stored context also holds the session's task list; it goes back to
+	// session.Tasks and leaves session.Context.
+	if err := session.RestoreStoredContext(); err != nil {
+		span.RecordError(err)
+		return nil, err
 	}
 
 	session.CreatedAt = time.Unix(createdAt, 0)
