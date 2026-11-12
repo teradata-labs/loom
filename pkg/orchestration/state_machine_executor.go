@@ -299,7 +299,7 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 			// state's output is done here: what it worked out is kept, its signal
 			// is read the way every signal is, and what it said is handed on.
 			gated := ckpt.PendingGate.GetStageOutput()
-			applyVars(state, gated, st.GetAgent() != nil, RunVarsFromContext(ctx))
+			applyVars(state, ownWords(st, gated), st.GetAgent() != nil, RunVarsFromContext(ctx))
 			next, err := e.resolveTransition(ctx, state, st, current, signalOf(gated), gated)
 			if err != nil {
 				if errors.Is(err, errUnroutable) {
@@ -312,7 +312,7 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 				return nil, err
 			}
 			next = e.leaving(state, current, next, signalOf(gated))
-			e.takeList(state, next, gated)
+			e.takeList(state, next, ownWords(st, gated))
 			state.message = handoff(gated, e.listField(next))
 			state.current = next
 
@@ -532,7 +532,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 		// will fan over, the task a cursor has reached. It rides the same JSON
 		// line the signal does, because a state that has just worked something
 		// out is the only thing that knows it.
-		applyVars(state, output, st.GetAgent() != nil, RunVarsFromContext(ctx))
+		applyVars(state, ownWords(st, output), st.GetAgent() != nil, RunVarsFromContext(ctx))
 
 		if _, routed := st.GetRoute()[normalizeSignal(signal)]; !routed &&
 			isNested(ctx) && contains(e.pattern.GetBubbleSignals(), normalizeSignal(signal)) {
@@ -564,7 +564,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 		next = e.leaving(state, state.current, next, signal)
 		state.last = state.current
 
-		e.takeList(state, next, output)
+		e.takeList(state, next, ownWords(st, output))
 		switch {
 		case failed:
 			state.message = e.raisedHere(state.current, st) + "\n\n" + handoff(output, "")
@@ -1596,8 +1596,25 @@ func managedAbove(ctx context.Context) bool {
 	return v
 }
 
+// ownWords is the part of a state's output the engine reads for variables and
+// for a list: all of it for an agent or a tool state, none of it for a state
+// that runs a child. A delegate state's output is the engine's record of how
+// its children ended, and it ends with what a child's model said — the answer
+// of the step that ended the child. That text is a model's, written for the
+// child's own loop: read as this machine's signal object, its `vars` would
+// write this machine's variables with no guard (the state is not an agent
+// state), and its list would become a walk of this machine. What a child
+// worked out stays on the child's own record.
+func ownWords(st *loomv1.WorkflowState, output string) string {
+	if st.GetDelegate() != nil {
+		return ""
+	}
+	return output
+}
+
 // applyVars keeps what a state worked out on its way out: the `vars` of the
-// object it ended on.
+// object it ended on. The walk and Resume call it with ownWords, so a delegate
+// state never reaches it with a child's text.
 func applyVars(state *machineState, output string, byModel bool, started map[string]string) {
 	payload := parseSignalPayload(output)
 	raw, ok := payload["vars"].(map[string]any)
