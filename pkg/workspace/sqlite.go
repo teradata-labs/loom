@@ -14,7 +14,9 @@ import (
 	"time"
 )
 
-// SQLiteStore keeps workspaces in the same SQLite file as the sessions.
+// SQLiteStore keeps workspaces in the same SQLite file as the sessions, in the
+// tables loom_workspaces and loom_workspace_repos. The prefix keeps them apart
+// from a workspaces table that an embedding product may have in the same file.
 //
 // Its tables are created here, inline, the way the session store creates its
 // own: the pkg/storage/sqlite migrator only runs under the storage backend,
@@ -37,7 +39,7 @@ func NewSQLiteStore(ctx context.Context, db *sql.DB) (*SQLiteStore, error) {
 
 func (s *SQLiteStore) initSchema(ctx context.Context) error {
 	const schema = `
-	CREATE TABLE IF NOT EXISTS workspaces (
+	CREATE TABLE IF NOT EXISTS loom_workspaces (
 		id             TEXT    PRIMARY KEY,
 		owner_user_id  TEXT    NOT NULL DEFAULT 'default-user',
 		name           TEXT    NOT NULL,
@@ -50,11 +52,11 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 		updated_at     INTEGER NOT NULL,
 		UNIQUE (owner_user_id, name)
 	);
-	CREATE UNIQUE INDEX IF NOT EXISTS ws_personal
-		ON workspaces (owner_user_id) WHERE is_personal = 1;
+	CREATE UNIQUE INDEX IF NOT EXISTS loom_ws_personal
+		ON loom_workspaces (owner_user_id) WHERE is_personal = 1;
 
-	CREATE TABLE IF NOT EXISTS workspace_repos (
-		workspace_id   TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	CREATE TABLE IF NOT EXISTS loom_workspace_repos (
+		workspace_id   TEXT NOT NULL REFERENCES loom_workspaces(id) ON DELETE CASCADE,
 		name           TEXT NOT NULL,
 		url            TEXT NOT NULL,
 		ref            TEXT NOT NULL,
@@ -86,7 +88,7 @@ func (s *SQLiteStore) Create(ctx context.Context, ws *Workspace) error {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO workspaces (id, owner_user_id, name, kind, root_path, is_personal, status, config_json, created_at, updated_at)
+		INSERT INTO loom_workspaces (id, owner_user_id, name, kind, root_path, is_personal, status, config_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ws.ID, ws.OwnerUserID, ws.Name, string(ws.Kind), ws.RootPath, boolInt(ws.IsPersonal),
 		string(ws.Status), cfg, ws.CreatedAt.Unix(), ws.UpdatedAt.Unix())
@@ -102,22 +104,22 @@ func (s *SQLiteStore) Create(ctx context.Context, ws *Workspace) error {
 const wsColumns = `id, owner_user_id, name, kind, root_path, is_personal, status, config_json, created_at, updated_at`
 
 func (s *SQLiteStore) Get(ctx context.Context, owner, id string) (*Workspace, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+wsColumns+` FROM workspaces WHERE id = ? AND owner_user_id = ? AND status != 'deleted'`, id, owner)
+	row := s.db.QueryRowContext(ctx, `SELECT `+wsColumns+` FROM loom_workspaces WHERE id = ? AND owner_user_id = ? AND status != 'deleted'`, id, owner)
 	return scanWorkspace(row)
 }
 
 func (s *SQLiteStore) GetByName(ctx context.Context, owner, name string) (*Workspace, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+wsColumns+` FROM workspaces WHERE owner_user_id = ? AND name = ? AND status != 'deleted'`, owner, name)
+	row := s.db.QueryRowContext(ctx, `SELECT `+wsColumns+` FROM loom_workspaces WHERE owner_user_id = ? AND name = ? AND status != 'deleted'`, owner, name)
 	return scanWorkspace(row)
 }
 
 func (s *SQLiteStore) Personal(ctx context.Context, owner string) (*Workspace, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+wsColumns+` FROM workspaces WHERE owner_user_id = ? AND is_personal = 1 AND status != 'deleted'`, owner)
+	row := s.db.QueryRowContext(ctx, `SELECT `+wsColumns+` FROM loom_workspaces WHERE owner_user_id = ? AND is_personal = 1 AND status != 'deleted'`, owner)
 	return scanWorkspace(row)
 }
 
 func (s *SQLiteStore) List(ctx context.Context, owner string) ([]*Workspace, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+wsColumns+` FROM workspaces WHERE owner_user_id = ? AND status != 'deleted' ORDER BY updated_at DESC`, owner)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+wsColumns+` FROM loom_workspaces WHERE owner_user_id = ? AND status != 'deleted' ORDER BY updated_at DESC`, owner)
 	if err != nil {
 		return nil, fmt.Errorf("list workspaces: %w", err)
 	}
@@ -134,7 +136,7 @@ func (s *SQLiteStore) List(ctx context.Context, owner string) ([]*Workspace, err
 }
 
 func (s *SQLiteStore) SetStatus(ctx context.Context, owner, id string, status Status) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE workspaces SET status = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?`, string(status), time.Now().Unix(), id, owner)
+	res, err := s.db.ExecContext(ctx, `UPDATE loom_workspaces SET status = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?`, string(status), time.Now().Unix(), id, owner)
 	if err != nil {
 		return fmt.Errorf("set status: %w", err)
 	}
@@ -146,7 +148,7 @@ func (s *SQLiteStore) UpdateConfig(ctx context.Context, owner, id string, config
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE workspaces SET config_json = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?`, cfg, time.Now().Unix(), id, owner)
+	res, err := s.db.ExecContext(ctx, `UPDATE loom_workspaces SET config_json = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?`, cfg, time.Now().Unix(), id, owner)
 	if err != nil {
 		return fmt.Errorf("update config: %w", err)
 	}
@@ -158,7 +160,7 @@ func (s *SQLiteStore) AddRepo(ctx context.Context, owner string, r *Repo) error 
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO workspace_repos (workspace_id, name, url, ref, worktree_path) VALUES (?, ?, ?, ?, ?)`,
+		INSERT INTO loom_workspace_repos (workspace_id, name, url, ref, worktree_path) VALUES (?, ?, ?, ?, ?)`,
 		r.WorkspaceID, r.Name, r.URL, r.Ref, r.WorktreePath)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -166,12 +168,12 @@ func (s *SQLiteStore) AddRepo(ctx context.Context, owner string, r *Repo) error 
 		}
 		return fmt.Errorf("add repo: %w", err)
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE workspaces SET updated_at = ? WHERE id = ?`, time.Now().Unix(), r.WorkspaceID)
+	_, _ = s.db.ExecContext(ctx, `UPDATE loom_workspaces SET updated_at = ? WHERE id = ?`, time.Now().Unix(), r.WorkspaceID)
 	return nil
 }
 
 func (s *SQLiteStore) RemoveRepo(ctx context.Context, owner, workspaceID, name string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM workspace_repos WHERE workspace_id = ? AND name = ? AND workspace_id IN (SELECT id FROM workspaces WHERE owner_user_id = ?)`, workspaceID, name, owner)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM loom_workspace_repos WHERE workspace_id = ? AND name = ? AND workspace_id IN (SELECT id FROM loom_workspaces WHERE owner_user_id = ?)`, workspaceID, name, owner)
 	if err != nil {
 		return fmt.Errorf("remove repo: %w", err)
 	}
@@ -179,7 +181,7 @@ func (s *SQLiteStore) RemoveRepo(ctx context.Context, owner, workspaceID, name s
 }
 
 func (s *SQLiteStore) Repos(ctx context.Context, owner, workspaceID string) ([]*Repo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT r.workspace_id, r.name, r.url, r.ref, r.worktree_path FROM workspace_repos r JOIN workspaces w ON w.id = r.workspace_id WHERE r.workspace_id = ? AND w.owner_user_id = ? ORDER BY r.name`, workspaceID, owner)
+	rows, err := s.db.QueryContext(ctx, `SELECT r.workspace_id, r.name, r.url, r.ref, r.worktree_path FROM loom_workspace_repos r JOIN loom_workspaces w ON w.id = r.workspace_id WHERE r.workspace_id = ? AND w.owner_user_id = ? ORDER BY r.name`, workspaceID, owner)
 	if err != nil {
 		return nil, fmt.Errorf("list repos: %w", err)
 	}
@@ -267,7 +269,7 @@ type rowScanner interface {
 // added to, or bound into, another owner's workspace.
 func (s *SQLiteStore) ownWorkspace(ctx context.Context, owner, id string) error {
 	var one int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM workspaces WHERE id = ? AND owner_user_id = ? AND status != 'deleted'`, id, owner).Scan(&one)
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM loom_workspaces WHERE id = ? AND owner_user_id = ? AND status != 'deleted'`, id, owner).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}

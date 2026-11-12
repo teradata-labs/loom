@@ -66,7 +66,30 @@ func TestPostgres_MigrationWritesNoWorkspaceAndRunTimeAdoptsOldSessions(t *testi
 		})
 	}
 
-	require.NoError(t, m.MigrateUp(ctx), "the workspace migration must apply over existing sessions")
+	// An embedding product can have a workspaces table of its own, in the same
+	// schema. Loom's migration must neither take it for its own nor change it.
+	for _, own := range []string{"workspaces", "workspace_repos"} {
+		_, err = pool.Exec(ctx, `CREATE TABLE `+own+` (tenant TEXT PRIMARY KEY)`)
+		require.NoError(t, err, "create the embedder's %s", own)
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DROP TABLE IF EXISTS `+own) })
+		_, err = pool.Exec(ctx, `INSERT INTO `+own+` (tenant) VALUES ('acme')`)
+		require.NoError(t, err, "write a row to the embedder's %s", own)
+	}
+
+	require.NoError(t, m.MigrateUp(ctx), "the workspace migration must apply over existing sessions and beside an embedder's tables")
+	for _, own := range []string{"workspaces", "workspace_repos"} {
+		var columns, rows int
+		var rowSecurity bool
+		require.NoError(t, pool.QueryRow(ctx,
+			`SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`, own).Scan(&columns),
+			"the columns of the embedder's %s", own)
+		assert.Equal(t, 1, columns, "the migration changed the columns of the embedder's %s", own)
+		require.NoError(t, pool.QueryRow(ctx, `SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass($1)`, own).Scan(&rowSecurity),
+			"the row security of the embedder's %s", own)
+		assert.False(t, rowSecurity, "the migration turned row security on for the embedder's %s", own)
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM `+own).Scan(&rows), "the rows of the embedder's %s", own)
+		assert.Equal(t, 1, rows, "the migration changed the rows of the embedder's %s", own)
+	}
 	for _, table := range []string{wsTable, wsRepoTable} {
 		require.True(t, tableExists(table), "%s must exist after the migration", table)
 	}
@@ -247,7 +270,7 @@ func TestPostgres_RowSecurityAppliesToTheTableOwner(t *testing.T) {
 
 // The workspace tables, named once so the tests follow the schema.
 const (
-	wsTable         = "workspaces"
-	wsRepoTable     = "workspace_repos"
-	wsPersonalIndex = "ws_personal"
+	wsTable         = "loom_workspaces"
+	wsRepoTable     = "loom_workspace_repos"
+	wsPersonalIndex = "loom_ws_personal"
 )

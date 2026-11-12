@@ -215,7 +215,7 @@ func TestStoreConformance_Postgres(t *testing.T) {
 	// A clean slate: this suite asserts on counts. TRUNCATE, not DELETE: when
 	// the test role owns the tables and is not a superuser, row security hides
 	// every row from a DELETE that names no user.
-	_, err = pool.Exec(ctx, `TRUNCATE workspace_repos, workspaces, sessions CASCADE`)
+	_, err = pool.Exec(ctx, `TRUNCATE loom_workspace_repos, loom_workspaces, sessions CASCADE`)
 	require.NoError(t, err)
 
 	storeConformance(t, NewPostgresStore(pool), func(t *testing.T, id, owner string) {

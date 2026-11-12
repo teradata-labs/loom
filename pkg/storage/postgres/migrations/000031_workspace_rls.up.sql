@@ -14,15 +14,15 @@
 -- superuser still bypasses them; a deployment that needs isolation must not
 -- connect as one.
 
-ALTER TABLE workspaces ENABLE ROW LEVEL SECURITY;
-ALTER TABLE workspace_repos ENABLE ROW LEVEL SECURITY;
-ALTER TABLE workspaces FORCE ROW LEVEL SECURITY;
-ALTER TABLE workspace_repos FORCE ROW LEVEL SECURITY;
+ALTER TABLE loom_workspaces ENABLE ROW LEVEL SECURITY;
+ALTER TABLE loom_workspace_repos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE loom_workspaces FORCE ROW LEVEL SECURITY;
+ALTER TABLE loom_workspace_repos FORCE ROW LEVEL SECURITY;
 
-CREATE POLICY workspaces_user_isolation ON workspaces
+CREATE POLICY loom_workspaces_user_isolation ON loom_workspaces
     USING (owner_user_id = loom_current_user_id())
     WITH CHECK (owner_user_id = loom_current_user_id());
 
-CREATE POLICY workspace_repos_user_isolation ON workspace_repos
-    USING (workspace_id IN (SELECT id FROM workspaces WHERE owner_user_id = loom_current_user_id()))
-    WITH CHECK (workspace_id IN (SELECT id FROM workspaces WHERE owner_user_id = loom_current_user_id()));
+CREATE POLICY loom_workspace_repos_user_isolation ON loom_workspace_repos
+    USING (workspace_id IN (SELECT id FROM loom_workspaces WHERE owner_user_id = loom_current_user_id()))
+    WITH CHECK (workspace_id IN (SELECT id FROM loom_workspaces WHERE owner_user_id = loom_current_user_id()));

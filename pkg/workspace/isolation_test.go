@@ -23,6 +23,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/observability"
 )
 
 // TestCreate_DirectoryIsPerOwnerAndBuiltFromTheID: two users who pick the same
@@ -204,4 +206,47 @@ func TestEnsureClone_RefusesACloneOfAnotherRemote(t *testing.T) {
 	_, err = m.AddRepo(ctx, "ann", ws.ID, wantURL, "develop")
 	require.ErrorIs(t, err, ErrCloneMismatch, "a worktree was cut from the planted clone")
 	assert.NoFileExists(t, filepath.Join(ws.RootPath, DirRepos, "loom", "OTHER.txt"), "the workspace holds code of another remote")
+}
+
+// TestSQLiteStore_KeepsToItsOwnTables: an embedding product can have tables
+// named workspaces and workspace_repos of its own, in the same file. The store
+// must work beside them and must not change them.
+func TestSQLiteStore_KeepsToItsOwnTables(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "embedder.db")
+	sessions, err := agent.NewSessionStoreWithConfig(agent.DBConfig{Path: path}, observability.NewNoOpTracer())
+	require.NoError(t, err, "open the session store")
+	t.Cleanup(func() { _ = sessions.Close() })
+	db, err := agent.OpenDB(agent.DBConfig{Path: path})
+	require.NoError(t, err, "open the database")
+	t.Cleanup(func() { _ = db.Close() })
+
+	for _, own := range []string{"workspaces", "workspace_repos"} {
+		_, err = db.ExecContext(ctx, `CREATE TABLE `+own+` (tenant TEXT PRIMARY KEY)`)
+		require.NoError(t, err, "create the embedder's %s", own)
+		_, err = db.ExecContext(ctx, `INSERT INTO `+own+` (tenant) VALUES ('acme')`)
+		require.NoError(t, err, "write a row to the embedder's %s", own)
+	}
+
+	store, err := NewSQLiteStore(ctx, db)
+	require.NoError(t, err, "the store must open beside an embedder's tables")
+	require.NoError(t, store.Create(ctx, &Workspace{ID: "w1", OwnerUserID: "ann", Name: "work", Kind: KindScratch, RootPath: "/w1"}),
+		"create a workspace")
+	require.NoError(t, store.AddRepo(ctx, "ann", &Repo{WorkspaceID: "w1", Name: "loom", URL: "https://example.com/o/loom.git", Ref: "main", WorktreePath: "/w1/repos/loom"}),
+		"register a repo")
+	got, err := store.Get(ctx, "ann", "w1")
+	require.NoError(t, err, "read the workspace back")
+	assert.Equal(t, "work", got.Name, "the workspace read back")
+
+	for _, own := range []string{"workspaces", "workspace_repos"} {
+		var rows int
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM `+own).Scan(&rows), "read the embedder's %s", own)
+		assert.Equal(t, 1, rows, "the store wrote to the embedder's %s", own)
+	}
+	for _, table := range []string{"loom_workspaces", "loom_workspace_repos"} {
+		var n int
+		require.NoError(t, db.QueryRowContext(ctx,
+			`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&n), "look for %s", table)
+		assert.Equal(t, 1, n, "the store's table %s is missing", table)
+	}
 }

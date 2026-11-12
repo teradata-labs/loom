@@ -9,6 +9,11 @@
 -- life. `kind` decides the shape of the workspace directory. Row security for
 -- these tables is added by the next migration (000031_workspace_rls).
 --
+-- The tables carry the loom_ prefix. A product that embeds loom shares its
+-- schema and can have a workspaces table of its own; with the plain name,
+-- CREATE TABLE IF NOT EXISTS would take that table for loom's and the next
+-- migration would put loom's policies on it.
+--
 -- This migration creates the schema and writes no row. Sessions that predate
 -- it keep workspace_id = '' and are adopted at run time: the first time a user
 -- is seen, workspace.Manager.EnsurePersonal creates that user's personal
@@ -22,7 +27,7 @@
 -- with root_path = '', which the open check then reports as a missing
 -- directory, and which stop EnsurePersonal from ever making a real one.
 
-CREATE TABLE IF NOT EXISTS workspaces (
+CREATE TABLE IF NOT EXISTS loom_workspaces (
     id             TEXT        PRIMARY KEY,
     owner_user_id  TEXT        NOT NULL DEFAULT 'default-user',
     name           TEXT        NOT NULL,
@@ -35,11 +40,11 @@ CREATE TABLE IF NOT EXISTS workspaces (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (owner_user_id, name)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ws_personal
-    ON workspaces (owner_user_id) WHERE is_personal;
+CREATE UNIQUE INDEX IF NOT EXISTS loom_ws_personal
+    ON loom_workspaces (owner_user_id) WHERE is_personal;
 
-CREATE TABLE IF NOT EXISTS workspace_repos (
-    workspace_id   TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS loom_workspace_repos (
+    workspace_id   TEXT NOT NULL REFERENCES loom_workspaces(id) ON DELETE CASCADE,
     name           TEXT NOT NULL,
     url            TEXT NOT NULL,
     ref            TEXT NOT NULL,
