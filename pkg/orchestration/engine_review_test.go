@@ -503,3 +503,61 @@ func TestAnItemWithAnEqualsSignIsRecordedAsDone(t *testing.T) {
 	require.NotNil(t, again, "a set whose last item holds an equals sign could not be sent back in")
 	assert.Equal(t, "plain=DONE", again[outcomesKeyFor("FAN")], "the last child must run again and the first must not")
 }
+
+// A park says where the run stands and why. Only a gate park has a gate to
+// name.
+func TestAParkSaysWhereTheRunStandsAndWhy(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		ckpt *loomv1.WorkflowCheckpoint
+		want []string
+		not  string
+	}{
+		{
+			name: "a cost ceiling",
+			ckpt: &loomv1.WorkflowCheckpoint{StatePath: []string{"BUILD"}, SuspendReason: loomv1.SuspendReason_SUSPEND_REASON_COST_CAP},
+			want: []string{"BUILD", "SUSPEND_REASON_COST_CAP"},
+			not:  "stage 0",
+		},
+		{
+			name: "a word nothing routes",
+			ckpt: &loomv1.WorkflowCheckpoint{StatePath: []string{"ASK"}, SuspendReason: loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE},
+			want: []string{"ASK", "SUSPEND_REASON_UNROUTABLE"},
+			not:  "stage 0",
+		},
+		{
+			name: "a child that parked",
+			ckpt: &loomv1.WorkflowCheckpoint{StatePath: []string{"RUN"}, SuspendReason: loomv1.SuspendReason_SUSPEND_REASON_NESTED},
+			want: []string{"RUN", "SUSPEND_REASON_NESTED"},
+			not:  "stage 0",
+		},
+		{
+			name: "a state that could not run",
+			ckpt: &loomv1.WorkflowCheckpoint{StatePath: []string{"BUILD"}, SuspendReason: loomv1.SuspendReason_SUSPEND_REASON_ERROR, Error: "no model"},
+			want: []string{"BUILD", "no model"},
+			not:  "stage 0",
+		},
+		{
+			name: "a gate",
+			ckpt: &loomv1.WorkflowCheckpoint{
+				StatePath:     []string{"REVIEW"},
+				SuspendReason: loomv1.SuspendReason_SUSPEND_REASON_GATE,
+				PendingGate:   &loomv1.HITLGateRequest{StageNumber: 2, StageAgentId: "reviewer"},
+			},
+			want: []string{"stage 2", "reviewer"},
+			not:  "SUSPEND_REASON",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			msg := (&WorkflowSuspended{Checkpoint: tt.ckpt}).Error()
+			for _, want := range tt.want {
+				assert.Contains(t, msg, want, "the park does not say %q", want)
+			}
+			assert.NotContains(t, msg, tt.not, "the park names a gate it does not have")
+		})
+	}
+}
