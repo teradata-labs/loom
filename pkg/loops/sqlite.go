@@ -27,6 +27,12 @@ import (
 type SQLiteStore struct{ db *sql.DB }
 
 // NewSQLiteStore creates the tables if they are absent and returns the store.
+//
+// Opening prepares this package's own schema and nothing else: every statement
+// is a CREATE ... IF NOT EXISTS or an ADD COLUMN. It changes no row and drops
+// no table, so it is safe to run on every open and by two processes at once.
+// Data written by a build from outside this repository is that build's to
+// repair.
 func NewSQLiteStore(ctx context.Context, db *sql.DB) (*SQLiteStore, error) {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS loop_runs (
@@ -84,9 +90,8 @@ func NewSQLiteStore(ctx context.Context, db *sql.DB) (*SQLiteStore, error) {
 		// outcomes — as JSON. Written on every transition beside state_path,
 		// because re-entering a state needs both.
 		`ALTER TABLE loop_runs ADD COLUMN vars        TEXT NOT NULL DEFAULT '{}'`,
-		// What a park left behind, on the run's row. The table that once held
-		// a history of these is dropped: a run has one position, and this is
-		// only what a park adds to it.
+		// What a park left behind, on the run's row: a run has one position,
+		// and this is only what a park adds to it.
 		`ALTER TABLE loop_runs ADD COLUMN park        BLOB NOT NULL DEFAULT X''`,
 		// A manager's word for its parked run, kept until the person says the
 		// run goes on with it. Answering the park — any resume — spends it.
@@ -103,13 +108,6 @@ func NewSQLiteStore(ctx context.Context, db *sql.DB) (*SQLiteStore, error) {
 		// user does.
 		`ALTER TABLE loop_runs ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT '`+types.DefaultUserID+`'`,
 		`CREATE INDEX IF NOT EXISTS lr_owner_workspace ON loop_runs (owner_user_id, workspace_id)`,
-		`DROP TABLE IF EXISTS loop_checkpoints`,
-		// Rows an earlier reconcile mistook for abandoned loops and parked:
-		// agent runs, and children walked inside their parent. Neither was
-		// anyone's to park; both are put back where they stood.
-		`UPDATE loop_runs SET status = 'running', suspend_reason = ''
-			WHERE (agent_id != '' OR parent_run_id != '')
-			AND status = 'waiting' AND suspend_reason = 'process_abandoned'`,
 		`CREATE INDEX IF NOT EXISTS lr_agent_open ON loop_runs (session_id, agent_id, status)`,
 	)
 	for _, s := range stmts {
@@ -141,13 +139,17 @@ func (s *SQLiteStore) Create(ctx context.Context, run *Run) error {
 	if run.Status == "" {
 		run.Status = Running
 	}
+	// The liveness clock starts now. A run that nobody has taken yet is not
+	// abandoned; it becomes so only when nobody takes it for longer than the
+	// stale limit. With the clock at zero, every new run read as abandoned
+	// from the moment it was created.
 	_, err := s.db.ExecContext(ctx, `INSERT INTO loop_runs
 		(id, owner_user_id, workspace_id, session_id, parent_run_id, parent_state, spec_name, spec_json,
-		 brief, dir, status, state_path, spent_usd, cap_usd, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 brief, dir, status, state_path, spent_usd, cap_usd, lease_heartbeat, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		run.ID, run.OwnerUserID, run.WorkspaceID, run.SessionID, run.ParentRunID, run.ParentState,
 		run.SpecName, "", run.Brief, run.Dir, string(run.Status),
-		encodePath(run.StatePath), run.SpentUSD, run.CapUSD,
+		encodePath(run.StatePath), run.SpentUSD, run.CapUSD, now.UnixMilli(),
 		run.CreatedAt.Unix(), run.UpdatedAt.Unix())
 	return err
 }
@@ -507,47 +509,39 @@ func (s *SQLiteStore) Abandoned(ctx context.Context, staleAfter time.Duration) (
 	return collectRuns(rows)
 }
 
+// AppendStep adds one step in one statement. The next sequence number is read
+// and the row is written under the same write lock, so two appends cannot take
+// the same number and neither is lost. A read followed by a write in a
+// deferred transaction is not safe here: both transactions read the same
+// highest number, and the second write fails.
+//
+// A step is part of the walk, so the statement also checks what walking
+// checks: the run is the owner's, holder holds it, and it has not finished.
 func (s *SQLiteStore) AppendStep(ctx context.Context, owner, holder string, step *Step) error {
 	if step.At.IsZero() {
 		step.At = time.Now()
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// A step is part of the walk, so only the process holding the run adds one.
-	var leaseOwner, status string
-	err = tx.QueryRowContext(ctx, `SELECT lease_owner, status FROM loop_runs WHERE id = ? AND owner_user_id = ?`,
-		step.RunID, owner).Scan(&leaseOwner, &status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if Status(status) == Done || Status(status) == Failed {
-		return ErrNotWaiting
-	}
-	if leaseOwner != holder {
-		return ErrLeaseHeld
-	}
-
-	var next int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(seq), 0) + 1 FROM loop_steps WHERE run_id = ?`, step.RunID).Scan(&next); err != nil {
-		return err
-	}
-	step.Seq = next
-	if _, err := tx.ExecContext(ctx, `INSERT INTO loop_steps
+	res, err := s.db.ExecContext(ctx, `INSERT INTO loop_steps
 		(run_id, seq, state, agent_id, tool, signal, visit, cost_usd, duration_ms, at)
-		VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		step.RunID, step.Seq, step.State, step.AgentID, step.Tool, step.Signal,
-		step.Visit, step.CostUSD, step.DurationMS, step.At.Unix()); err != nil {
+		SELECT r.id, (SELECT COALESCE(MAX(seq), 0) + 1 FROM loop_steps WHERE run_id = r.id),
+		       ?, ?, ?, ?, ?, ?, ?, ?
+		FROM loop_runs r
+		WHERE r.id = ? AND r.owner_user_id = ? AND r.lease_owner = ? AND r.status NOT IN (?,?)`,
+		step.State, step.AgentID, step.Tool, step.Signal, step.Visit, step.CostUSD, step.DurationMS, step.At.Unix(),
+		step.RunID, owner, holder, string(Done), string(Failed))
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if n, _ := res.RowsAffected(); n == 0 {
+		return s.walkRefusal(ctx, owner, step.RunID)
+	}
+	// The number the statement assigned, read back by the row it wrote. The
+	// driver's SQLite has no RETURNING.
+	rowid, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	return s.db.QueryRowContext(ctx, `SELECT seq FROM loop_steps WHERE rowid = ?`, rowid).Scan(&step.Seq)
 }
 
 // Walk returns the steps of the owner's run. A run that is missing or is
@@ -601,6 +595,12 @@ func (s *SQLiteStore) walking(ctx context.Context, owner, id, holder, set string
 	if n, _ := res.RowsAffected(); n > 0 {
 		return nil
 	}
+	return s.walkRefusal(ctx, owner, id)
+}
+
+// walkRefusal says why a write of the walk matched nothing: the run is not the
+// owner's, it has finished, or the caller does not hold it.
+func (s *SQLiteStore) walkRefusal(ctx context.Context, owner, id string) error {
 	run, err := s.Get(ctx, owner, id)
 	if err != nil {
 		return err

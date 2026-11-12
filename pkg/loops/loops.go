@@ -226,8 +226,10 @@ var (
 // run of another owner returns ErrNotFound and changes nothing.
 type Store interface {
 	// Create records a spawned run for run.OwnerUserID, which is required
-	// (ErrOwnerRequired). The run is not yet held by anyone. A parent run, if
-	// named and present, must be the same owner's (ErrNotFound).
+	// (ErrOwnerRequired). The run is not yet held by anyone, and its liveness
+	// clock starts at creation: Abandoned does not return it until nobody has
+	// taken it for longer than the stale limit. A parent run, if named and
+	// present, must be the same owner's (ErrNotFound).
 	Create(ctx context.Context, run *Run) error
 	Get(ctx context.Context, owner, id string) (*Run, error)
 	// List returns the owner's runs in a workspace, newest first.
@@ -308,7 +310,8 @@ type Store interface {
 	// It must not be reachable from a request made for one user.
 	Abandoned(ctx context.Context, staleAfter time.Duration) ([]*Run, error)
 
-	// AppendStep adds to the walk. Seq is assigned by the store.
+	// AppendStep adds to the walk. Seq is assigned by the store, and concurrent
+	// appends to one run each get their own.
 	AppendStep(ctx context.Context, owner, holder string, step *Step) error
 	// Walk returns the steps of the owner's run, in order. A run that is
 	// missing or is another owner's has none.

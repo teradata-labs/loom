@@ -411,35 +411,21 @@ func TestDiscard_RemovesTheRunAndItsTree(t *testing.T) {
 
 // Two kinds of row never hold a lease: an agent run, which is routing's, and
 // a delegated child, which is walked inside its parent. Neither is abandoned
-// in the loop's sense, so reconcile must not see them — and ones an earlier
-// reconcile did park are put back on the store's next open.
+// in the loop's sense, so reconcile must not see them.
 func TestAbandoned_LeavesAgentRunsAndChildrenAlone(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()
-	spawn(t, s, "r-1", "ws-a") // a loop run, never heartbeated: abandoned
+	spawn(t, s, "r-1", "ws-a") // a loop run nobody took within the limit: abandoned
 	require.NoError(t, s.CreateAgentRun(ctx, &Run{OwnerUserID: owner, ID: "a-1", WorkspaceID: "ws-a", SessionID: "conv",
 		AgentID: "onboarding-loop", Kind: Connected, OwnSession: "own-1", Status: Running}))
 	require.NoError(t, s.Create(ctx, &Run{OwnerUserID: owner, ID: "r-1:build", WorkspaceID: "ws-a", ParentRunID: "r-1",
 		SpecName: "cycle:build", Dir: "/ws", Status: Running, StatePath: []string{"test"}}))
 
+	time.Sleep(5 * time.Millisecond)
 	got, err := s.Abandoned(ctx, time.Millisecond)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, "r-1", got[0].ID)
-
-	// The damage an earlier process did is undone when the store is opened.
-	require.NoError(t, s.Park(ctx, owner, "a-1", "", ReasonProcessAbandoned))
-	require.NoError(t, s.Park(ctx, owner, "r-1:build", "", ReasonProcessAbandoned))
-	reopened, err := NewSQLiteStore(ctx, s.db)
-	require.NoError(t, err)
-	for _, id := range []string{"a-1", "r-1:build"} {
-		run, err := reopened.Get(ctx, owner, id)
-		require.NoError(t, err)
-		assert.Equal(t, Running, run.Status, id)
-		assert.Empty(t, run.SuspendReason, id)
-	}
-	child, _ := reopened.Get(ctx, owner, "r-1:build")
-	assert.Equal(t, []string{"test"}, child.StatePath, "the child still stands where it stood")
 }
 
 // Taking the lease is what makes a run running again, and a run that is
