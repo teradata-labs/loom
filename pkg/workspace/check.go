@@ -159,6 +159,11 @@ func (m *Manager) adopt(ctx context.Context, ws *Workspace, name string) (*Repo,
 	if err != nil || ref == "" {
 		return nil, false
 	}
+	// What the checkout's config says is not trusted more than what a user
+	// types: a remote or a branch that AddRepo would refuse is not registered.
+	if validateURL(url, m.Pool.AllowLocal) != nil || validateRef(ref) != nil {
+		return nil, false
+	}
 	repo := &Repo{WorkspaceID: ws.ID, Name: name, URL: url, Ref: ref, WorktreePath: path}
 	if err := m.Store.AddRepo(ctx, ws.OwnerUserID, repo); err != nil {
 		return nil, false

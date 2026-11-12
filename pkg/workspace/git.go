@@ -32,7 +32,7 @@ func (g Git) bin() string {
 }
 
 func (g Git) run(ctx context.Context, dir string, args ...string) (string, error) {
-	// #nosec G204 -- the binary is this package's git and args are git verbs with workspace-row paths; no user text is spliced in
+	// #nosec G204 -- the binary is this package's git. A URL reaches it only after validateURL and a ref only after validateRef, and both follow "--", so neither can be read as an option.
 	cmd := exec.CommandContext(ctx, g.bin(), args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -159,7 +159,15 @@ var ErrCloneMismatch = errors.New("workspace: pool clone belongs to another remo
 // and no branch is pinned to the clone itself.
 type Pool struct {
 	Root string
-	git  Git
+
+	// AllowLocal permits a file URL and a local path as a repository source,
+	// and lets Manager.AddRepo read a local checkout to learn its remote. Off
+	// by default: on a server those read, and run git inside, any directory
+	// the process can reach. A single-user CLI, where the process is the
+	// user's own, turns it on; so do tests.
+	AllowLocal bool
+
+	git Git
 }
 
 // NewPool returns a pool rooted at root. Manager.New calls it; an embedder that
@@ -243,8 +251,12 @@ func (p *Pool) VerifyClone(ctx context.Context, owner, url string) error {
 
 // EnsureClone clones url into owner's part of the pool if it is not there.
 // Returns whether it had to. A clone that is already there is verified first
-// and is not used if its origin is another remote.
+// and is not used if its origin is another remote. A URL that is not on the
+// allow-list is ErrURLNotAllowed, and nothing is cloned.
 func (p *Pool) EnsureClone(ctx context.Context, owner, url string) (bool, error) {
+	if err := validateURL(url, p.AllowLocal); err != nil {
+		return false, err
+	}
 	if p.HasClone(owner, url) {
 		return false, p.VerifyClone(ctx, owner, url)
 	}
@@ -255,7 +267,7 @@ func (p *Pool) EnsureClone(ctx context.Context, owner, url string) (bool, error)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
 		return false, err
 	}
-	if _, err := p.git.run(ctx, "", "clone", "--bare", url, dest); err != nil {
+	if _, err := p.git.run(ctx, "", "clone", "--bare", "--", url, dest); err != nil {
 		_ = os.RemoveAll(dest)
 		return false, fmt.Errorf("clone %s: %w", url, err)
 	}
@@ -288,8 +300,11 @@ func (p *Pool) Fetch(ctx context.Context, owner, url string) error {
 // RefExistsRemote asks the remote whether a branch still exists. The one network
 // call the open check makes; skipped offline.
 func (p *Pool) RefExistsRemote(ctx context.Context, owner, url, ref string) (bool, error) {
-	// #nosec G204 -- the binary is this package's git; ref is the branch a workspace row names
-	cmd := exec.CommandContext(ctx, p.git.bin(), "ls-remote", "--exit-code", "--heads", "origin", ref)
+	if err := validateRef(ref); err != nil {
+		return false, err
+	}
+	// #nosec G204 -- the binary is this package's git; ref passed validateRef and follows "--"
+	cmd := exec.CommandContext(ctx, p.git.bin(), "ls-remote", "--exit-code", "--heads", "--", "origin", ref)
 	cmd.Dir = p.ClonePath(owner, url)
 	var errb bytes.Buffer
 	cmd.Stderr = &errb
@@ -306,14 +321,17 @@ func (p *Pool) RefExistsRemote(ctx context.Context, owner, url, ref string) (boo
 
 // AddWorktree cuts a worktree for ref at path from owner's clone of url,
 // tracking origin/ref. If the branch exists only locally in the clone, it is
-// checked out as-is.
+// checked out as-is. A ref that is not a valid branch name is ErrInvalidRef.
 func (p *Pool) AddWorktree(ctx context.Context, owner, url, path, ref string) error {
+	if err := validateRef(ref); err != nil {
+		return err
+	}
 	clone := p.ClonePath(owner, url)
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
 	_ = p.Fetch(ctx, owner, url) // best effort; the worktree can be cut from what is already there
-	_, err := p.git.run(ctx, clone, "worktree", "add", "--track", "-B", ref, path, "origin/"+ref)
+	_, err := p.git.run(ctx, clone, "worktree", "add", "--track", "-B", ref, "--", path, "origin/"+ref)
 	if err == nil {
 		return nil
 	}
@@ -321,7 +339,7 @@ func (p *Pool) AddWorktree(ctx context.Context, owner, url, path, ref string) er
 		return ErrBranchInUse
 	}
 	// No origin/<ref>: a branch that exists only in this clone.
-	if _, err2 := p.git.run(ctx, clone, "worktree", "add", path, ref); err2 != nil {
+	if _, err2 := p.git.run(ctx, clone, "worktree", "add", "--", path, ref); err2 != nil {
 		if isBranchInUse(err2) {
 			return ErrBranchInUse
 		}
@@ -333,7 +351,7 @@ func (p *Pool) AddWorktree(ctx context.Context, owner, url, path, ref string) er
 // RemoveWorktree removes a clean worktree. A dirty one is refused: that is a
 // human's uncommitted work, and nothing here deletes that.
 func (p *Pool) RemoveWorktree(ctx context.Context, owner, url, path string) error {
-	_, err := p.git.run(ctx, p.ClonePath(owner, url), "worktree", "remove", path)
+	_, err := p.git.run(ctx, p.ClonePath(owner, url), "worktree", "remove", "--", path)
 	return err
 }
 
@@ -359,7 +377,9 @@ func NormalizeURL(input string) string {
 	if strings.Contains(s, "://") || strings.Contains(s, "@") {
 		return s
 	}
-	if parts := strings.Split(strings.Trim(s, "/"), "/"); len(parts) == 2 && !strings.HasPrefix(s, ".") {
+	// Only two plain names are a shorthand. Anything else — a transport
+	// helper, an option, a path — is left as it is for validateURL to refuse.
+	if parts := strings.Split(s, "/"); len(parts) == 2 && safeComponent(parts[0]) && safeComponent(parts[1]) {
 		return "git@github.com:" + parts[0] + "/" + parts[1] + ".git"
 	}
 	return s

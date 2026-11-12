@@ -153,6 +153,11 @@ func (m *Manager) EnsurePersonal(ctx context.Context, owner string) (*Workspace,
 // its worktree. Everything else is derived: a path yields its origin URL and
 // current branch and is then forgotten; a URL yields its name and, if no ref is
 // given, the remote's default branch.
+//
+// The URL must be an https or ssh remote (ErrURLNotAllowed). A path, and a
+// file URL, are accepted only when Pool.AllowLocal is set. The ref must be a
+// valid branch name (ErrInvalidRef). Both are checked before anything is
+// cloned or written.
 func (m *Manager) AddRepo(ctx context.Context, owner, workspaceID, input, ref string) (*Repo, error) {
 	ws, err := m.Store.Get(ctx, owner, workspaceID)
 	if err != nil {
@@ -165,8 +170,17 @@ func (m *Manager) AddRepo(ctx context.Context, owner, workspaceID, input, ref st
 		return nil, ErrArchived
 	}
 
+	// The ref a user gave is checked before anything else is done with it.
+	if ref != "" {
+		if err := validateRef(ref); err != nil {
+			return nil, err
+		}
+	}
+
+	// A local checkout is read only where local sources are allowed: reading
+	// one runs git inside a directory the caller chose.
 	var url string
-	if abs, e := filepath.Abs(input); e == nil && m.git.IsRepo(ctx, abs) {
+	if abs, e := filepath.Abs(input); m.Pool.AllowLocal && e == nil && m.git.IsRepo(ctx, abs) {
 		url, err = m.git.RemoteURL(ctx, abs)
 		if err != nil {
 			return nil, err
@@ -179,8 +193,18 @@ func (m *Manager) AddRepo(ctx context.Context, owner, workspaceID, input, ref st
 	} else {
 		url = NormalizeURL(input)
 	}
+	// The URL may have come from a checkout's config, so it is checked here
+	// whichever way it was learned. The same holds for the ref below.
+	if err := validateURL(url, m.Pool.AllowLocal); err != nil {
+		return nil, err
+	}
+	if ref != "" {
+		if err := validateRef(ref); err != nil {
+			return nil, err
+		}
+	}
 	name := NameFromURL(url)
-	if name == "" {
+	if !safeComponent(name) {
 		return nil, fmt.Errorf("workspace: cannot derive a repo name from %q", input)
 	}
 
@@ -200,6 +224,9 @@ func (m *Manager) AddRepo(ctx context.Context, owner, workspaceID, input, ref st
 	if ref == "" {
 		if ref, err = m.Pool.DefaultBranch(ctx, ws.OwnerUserID, url); err != nil {
 			return nil, fmt.Errorf("workspace: no ref given and no default branch found for %s", name)
+		}
+		if err := validateRef(ref); err != nil {
+			return nil, err
 		}
 	}
 

@@ -77,7 +77,10 @@ func remoteAndCheckout(t *testing.T, name string) (url, checkout string) {
 func newManager(t *testing.T, store Store) *Manager {
 	t.Helper()
 	base := t.TempDir()
-	return New(store, filepath.Join(base, "ws"), filepath.Join(base, "pool"))
+	m := New(store, filepath.Join(base, "ws"), filepath.Join(base, "pool"))
+	// The tests' remotes are file URLs on this machine.
+	m.Pool.AllowLocal = true
+	return m
 }
 
 // ---------------------------------------------------------------------------
