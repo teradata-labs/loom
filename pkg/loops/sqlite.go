@@ -13,11 +13,17 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/teradata-labs/loom/pkg/types"
 )
 
-// SQLiteStore is the CLI's store. Its tables sit beside sessions, workspaces
-// and messages in one file, so a run, the workspace it belongs to and the
-// conversation that spawned it are one transaction away from each other.
+// SQLiteStore is the only implementation of Store and AgentRuns. Its tables
+// sit beside sessions, workspaces and messages in one file, so a run, the
+// workspace it belongs to and the conversation that spawned it are one
+// transaction away from each other.
+//
+// SQLite has no row security, so the owner is a predicate on every statement:
+// a run of another owner matches nothing and reads as ErrNotFound.
 type SQLiteStore struct{ db *sql.DB }
 
 // NewSQLiteStore creates the tables if they are absent and returns the store.
@@ -91,6 +97,12 @@ func NewSQLiteStore(ctx context.Context, db *sql.DB) (*SQLiteStore, error) {
 		`ALTER TABLE loop_runs ADD COLUMN stop_word   TEXT NOT NULL DEFAULT ''`,
 		// What the person sees the run called, named from its task.
 		`ALTER TABLE loop_runs ADD COLUMN title       TEXT NOT NULL DEFAULT ''`,
+		// Whose run it is. Every read and write names the owner, and a run of
+		// another owner reads as missing. A row written before the column
+		// existed belongs to the single-user identity, as a session without a
+		// user does.
+		`ALTER TABLE loop_runs ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT '`+types.DefaultUserID+`'`,
+		`CREATE INDEX IF NOT EXISTS lr_owner_workspace ON loop_runs (owner_user_id, workspace_id)`,
 		`DROP TABLE IF EXISTS loop_checkpoints`,
 		// Rows an earlier reconcile mistook for abandoned loops and parked:
 		// agent runs, and children walked inside their parent. Neither was
@@ -111,7 +123,16 @@ func NewSQLiteStore(ctx context.Context, db *sql.DB) (*SQLiteStore, error) {
 	return &SQLiteStore{db: db}, nil
 }
 
+// Create records a run for run.OwnerUserID. A run with no owner is refused. A
+// run that names a parent is recorded only if the parent is the same owner's:
+// a delegation tree has one owner, so that Children and Discard see all of it.
 func (s *SQLiteStore) Create(ctx context.Context, run *Run) error {
+	if run.OwnerUserID == "" {
+		return ErrOwnerRequired
+	}
+	if err := s.ownParent(ctx, run); err != nil {
+		return err
+	}
 	now := time.Now()
 	if run.CreatedAt.IsZero() {
 		run.CreatedAt = now
@@ -121,17 +142,37 @@ func (s *SQLiteStore) Create(ctx context.Context, run *Run) error {
 		run.Status = Running
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO loop_runs
-		(id, workspace_id, session_id, parent_run_id, parent_state, spec_name, spec_json,
+		(id, owner_user_id, workspace_id, session_id, parent_run_id, parent_state, spec_name, spec_json,
 		 brief, dir, status, state_path, spent_usd, cap_usd, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		run.ID, run.WorkspaceID, run.SessionID, run.ParentRunID, run.ParentState,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		run.ID, run.OwnerUserID, run.WorkspaceID, run.SessionID, run.ParentRunID, run.ParentState,
 		run.SpecName, "", run.Brief, run.Dir, string(run.Status),
 		encodePath(run.StatePath), run.SpentUSD, run.CapUSD,
 		run.CreatedAt.Unix(), run.UpdatedAt.Unix())
 	return err
 }
 
-const runColumns = `id, workspace_id, session_id, parent_run_id, parent_state, spec_name,
+// ownParent refuses a run whose parent exists and is another owner's. The
+// refusal is ErrNotFound: to this owner, that parent is not there.
+func (s *SQLiteStore) ownParent(ctx context.Context, run *Run) error {
+	if run.ParentRunID == "" {
+		return nil
+	}
+	var parentOwner string
+	err := s.db.QueryRowContext(ctx, `SELECT owner_user_id FROM loop_runs WHERE id = ?`, run.ParentRunID).Scan(&parentOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if parentOwner != run.OwnerUserID {
+		return fmt.Errorf("%w: parent run %s", ErrNotFound, run.ParentRunID)
+	}
+	return nil
+}
+
+const runColumns = `id, owner_user_id, workspace_id, session_id, parent_run_id, parent_state, spec_name,
 	brief, dir, status, state_path, suspend_reason, terminal, report,
 	spent_usd, cap_usd, granted_cost_usd, granted_transitions,
 	lease_owner, lease_heartbeat, created_at, updated_at, ended_at,
@@ -148,7 +189,7 @@ func scanRun(row interface{ Scan(...any) error }) (*Run, error) {
 		vars                        string
 		park                        []byte
 	)
-	err := row.Scan(&r.ID, &r.WorkspaceID, &r.SessionID, &r.ParentRunID, &r.ParentState,
+	err := row.Scan(&r.ID, &r.OwnerUserID, &r.WorkspaceID, &r.SessionID, &r.ParentRunID, &r.ParentState,
 		&r.SpecName, &r.Brief, &r.Dir, &status, &path, &reason,
 		&r.Terminal, &r.Report, &r.SpentUSD, &r.CapUSD, &r.GrantedCostUSD,
 		&r.GrantedTransitions, &r.LeaseOwner, &heartbeat, &created, &updated, &ended,
@@ -173,26 +214,29 @@ func scanRun(row interface{ Scan(...any) error }) (*Run, error) {
 	return &r, nil
 }
 
-func (s *SQLiteStore) Get(ctx context.Context, id string) (*Run, error) {
-	run, err := scanRun(s.db.QueryRowContext(ctx, `SELECT `+runColumns+` FROM loop_runs WHERE id = ?`, id))
+func (s *SQLiteStore) Get(ctx context.Context, owner, id string) (*Run, error) {
+	run, err := scanRun(s.db.QueryRowContext(ctx,
+		`SELECT `+runColumns+` FROM loop_runs WHERE id = ? AND owner_user_id = ?`, id, owner))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return run, err
 }
 
-func (s *SQLiteStore) List(ctx context.Context, workspaceID string) ([]*Run, error) {
+func (s *SQLiteStore) List(ctx context.Context, owner, workspaceID string) ([]*Run, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+runColumns+` FROM loop_runs WHERE workspace_id = ? ORDER BY created_at DESC`, workspaceID)
+		`SELECT `+runColumns+` FROM loop_runs WHERE workspace_id = ? AND owner_user_id = ? ORDER BY created_at DESC`,
+		workspaceID, owner)
 	if err != nil {
 		return nil, err
 	}
 	return collectRuns(rows)
 }
 
-func (s *SQLiteStore) Children(ctx context.Context, parentRunID string) ([]*Run, error) {
+func (s *SQLiteStore) Children(ctx context.Context, owner, parentRunID string) ([]*Run, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+runColumns+` FROM loop_runs WHERE parent_run_id = ? ORDER BY created_at`, parentRunID)
+		`SELECT `+runColumns+` FROM loop_runs WHERE parent_run_id = ? AND owner_user_id = ? ORDER BY created_at`,
+		parentRunID, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -212,21 +256,21 @@ func collectRuns(rows *sql.Rows) ([]*Run, error) {
 	return out, rows.Err()
 }
 
-func (s *SQLiteStore) Progress(ctx context.Context, id, holder string, statePath []string, spentUSD float64) error {
-	return s.walking(ctx, id, holder, `state_path = ?, spent_usd = ?, updated_at = ?`,
+func (s *SQLiteStore) Progress(ctx context.Context, owner, id, holder string, statePath []string, spentUSD float64) error {
+	return s.walking(ctx, owner, id, holder, `state_path = ?, spent_usd = ?, updated_at = ?`,
 		encodePath(statePath), spentUSD, time.Now().Unix())
 }
 
-func (s *SQLiteStore) Moved(ctx context.Context, id, holder string, statePath []string, vars map[string]string, addUSD float64) error {
+func (s *SQLiteStore) Moved(ctx context.Context, owner, id, holder string, statePath []string, vars map[string]string, addUSD float64) error {
 	encoded, err := json.Marshal(vars)
 	if err != nil {
 		return err
 	}
-	return s.walking(ctx, id, holder, `state_path = ?, vars = ?, spent_usd = spent_usd + ?, updated_at = ?`,
+	return s.walking(ctx, owner, id, holder, `state_path = ?, vars = ?, spent_usd = spent_usd + ?, updated_at = ?`,
 		encodePath(statePath), string(encoded), addUSD, time.Now().Unix())
 }
 
-func (s *SQLiteStore) Park(ctx context.Context, id, holder string, reason SuspendReason) error {
+func (s *SQLiteStore) Park(ctx context.Context, owner, id, holder string, reason SuspendReason) error {
 	// What a run is stopped for decides what it is: stopped on time is not the
 	// same condition as stopped on a person, and everything that asks "does
 	// this need me" reads the status rather than the reason.
@@ -234,24 +278,24 @@ func (s *SQLiteStore) Park(ctx context.Context, id, holder string, reason Suspen
 	if reason == ReasonTimer {
 		status = TimerWait
 	}
-	return s.walking(ctx, id, holder, `status = ?, suspend_reason = ?, updated_at = ?`,
+	return s.walking(ctx, owner, id, holder, `status = ?, suspend_reason = ?, updated_at = ?`,
 		string(status), string(reason), time.Now().Unix())
 }
 
 // Stop acts on a live run only: one that is running or parked. A run that is
 // already stopped stays as it is, and a finished run is refused, so a stop that
 // arrives late cannot turn an answer back into a question.
-func (s *SQLiteStore) Stop(ctx context.Context, id string) error {
+func (s *SQLiteStore) Stop(ctx context.Context, owner, id string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE loop_runs SET status = ?, lease_owner = '', updated_at = ?
-		WHERE id = ? AND status IN (?,?,?)`,
-		string(Stopped), time.Now().Unix(), id, string(Running), string(Waiting), string(TimerWait))
+		WHERE id = ? AND owner_user_id = ? AND status IN (?,?,?)`,
+		string(Stopped), time.Now().Unix(), id, owner, string(Running), string(Waiting), string(TimerWait))
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		return nil
 	}
-	run, err := s.Get(ctx, id)
+	run, err := s.Get(ctx, owner, id)
 	if err != nil {
 		return err
 	}
@@ -264,13 +308,14 @@ func (s *SQLiteStore) Stop(ctx context.Context, id string) error {
 // Discard walks the delegation tree down from the run and deletes every row
 // in it, steps first. Ids are collected before anything is deleted so a
 // partial failure leaves rows, never orphans without a parent to find them by.
-func (s *SQLiteStore) Discard(ctx context.Context, id string) error {
-	if _, err := s.Get(ctx, id); err != nil {
+func (s *SQLiteStore) Discard(ctx context.Context, owner, id string) error {
+	if _, err := s.Get(ctx, owner, id); err != nil {
 		return err
 	}
 	ids := []string{id}
 	for i := 0; i < len(ids); i++ {
-		rows, err := s.db.QueryContext(ctx, `SELECT id FROM loop_runs WHERE parent_run_id = ?`, ids[i])
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT id FROM loop_runs WHERE parent_run_id = ? AND owner_user_id = ?`, ids[i], owner)
 		if err != nil {
 			return err
 		}
@@ -293,125 +338,125 @@ func (s *SQLiteStore) Discard(ctx context.Context, id string) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM loop_steps WHERE run_id = ?`, rid); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM loop_runs WHERE id = ?`, rid); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM loop_runs WHERE id = ? AND owner_user_id = ?`, rid, owner); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) Finish(ctx context.Context, id, holder string, status Status, terminal, report string) error {
+func (s *SQLiteStore) Finish(ctx context.Context, owner, id, holder string, status Status, terminal, report string) error {
 	now := time.Now().Unix()
-	return s.walking(ctx, id, holder, `status = ?, terminal = ?, report = ?,
+	return s.walking(ctx, owner, id, holder, `status = ?, terminal = ?, report = ?,
 		suspend_reason = '', lease_owner = '', state_path = '[]', updated_at = ?, ended_at = ?`,
 		string(status), terminal, report, now, now)
 }
 
-func (s *SQLiteStore) Reopen(ctx context.Context, id string, statePath []string, vars map[string]string) error {
+func (s *SQLiteStore) Reopen(ctx context.Context, owner, id string, statePath []string, vars map[string]string) error {
 	encoded, err := json.Marshal(vars)
 	if err != nil {
 		return err
 	}
 	return s.exec(ctx, id, `UPDATE loop_runs SET status = ?, terminal = '', report = '', suspend_reason = '',
-		stop_word = '', state_path = ?, vars = ?, ended_at = 0, updated_at = ? WHERE id = ?`,
-		string(Running), encodePath(statePath), string(encoded), time.Now().Unix(), id)
+		stop_word = '', state_path = ?, vars = ?, ended_at = 0, updated_at = ? WHERE id = ? AND owner_user_id = ?`,
+		string(Running), encodePath(statePath), string(encoded), time.Now().Unix(), id, owner)
 }
 
-func (s *SQLiteStore) Entered(ctx context.Context, id, holder string, statePath []string, message string) error {
-	return s.walking(ctx, id, holder, `state_path = ?, message = ?, stop_word = '', updated_at = ?`,
+func (s *SQLiteStore) Entered(ctx context.Context, owner, id, holder string, statePath []string, message string) error {
+	return s.walking(ctx, owner, id, holder, `state_path = ?, message = ?, stop_word = '', updated_at = ?`,
 		encodePath(statePath), message, time.Now().Unix())
 }
 
-func (s *SQLiteStore) StoppedOn(ctx context.Context, id, holder string, statePath []string, word string, vars map[string]string) error {
+func (s *SQLiteStore) StoppedOn(ctx context.Context, owner, id, holder string, statePath []string, word string, vars map[string]string) error {
 	encoded, err := json.Marshal(vars)
 	if err != nil {
 		return err
 	}
-	return s.walking(ctx, id, holder, `state_path = ?, stop_word = ?, vars = ?, updated_at = ?`,
+	return s.walking(ctx, owner, id, holder, `state_path = ?, stop_word = ?, vars = ?, updated_at = ?`,
 		encodePath(statePath), word, string(encoded), time.Now().Unix())
 }
 
-func (s *SQLiteStore) Answer(ctx context.Context, id, message string, vars map[string]string) error {
+func (s *SQLiteStore) Answer(ctx context.Context, owner, id, message string, vars map[string]string) error {
 	encoded, err := json.Marshal(vars)
 	if err != nil {
 		return err
 	}
-	return s.exec(ctx, id, `UPDATE loop_runs SET message = ?, vars = ?, updated_at = ? WHERE id = ?`,
-		message, string(encoded), time.Now().Unix(), id)
+	return s.exec(ctx, id, `UPDATE loop_runs SET message = ?, vars = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?`,
+		message, string(encoded), time.Now().Unix(), id, owner)
 }
 
 // HoldWord keeps a word on a parked run. A run that is walking or finished has
 // no park for the word to answer, and is refused with ErrNotWaiting.
-func (s *SQLiteStore) HoldWord(ctx context.Context, id, word string) error {
+func (s *SQLiteStore) HoldWord(ctx context.Context, owner, id, word string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE loop_runs SET word = ?, updated_at = ?
-		WHERE id = ? AND status IN (?,?,?)`,
-		word, time.Now().Unix(), id, string(Waiting), string(TimerWait), string(Stopped))
+		WHERE id = ? AND owner_user_id = ? AND status IN (?,?,?)`,
+		word, time.Now().Unix(), id, owner, string(Waiting), string(TimerWait), string(Stopped))
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		return nil
 	}
-	if _, err := s.Get(ctx, id); err != nil {
+	if _, err := s.Get(ctx, owner, id); err != nil {
 		return err
 	}
 	return ErrNotWaiting
 }
 
-func (s *SQLiteStore) Name(ctx context.Context, id, title string) error {
-	return s.exec(ctx, id, `UPDATE loop_runs SET title = ? WHERE id = ?`, title, id)
+func (s *SQLiteStore) Name(ctx context.Context, owner, id, title string) error {
+	return s.exec(ctx, id, `UPDATE loop_runs SET title = ? WHERE id = ? AND owner_user_id = ?`, title, id, owner)
 }
 
-func (s *SQLiteStore) Grant(ctx context.Context, id string, costUSD float64, transitions int) error {
+func (s *SQLiteStore) Grant(ctx context.Context, owner, id string, costUSD float64, transitions int) error {
 	return s.exec(ctx, id, `UPDATE loop_runs SET granted_cost_usd = granted_cost_usd + ?,
-		granted_transitions = granted_transitions + ?, updated_at = ? WHERE id = ?`,
-		costUSD, transitions, time.Now().Unix(), id)
+		granted_transitions = granted_transitions + ?, updated_at = ? WHERE id = ? AND owner_user_id = ?`,
+		costUSD, transitions, time.Now().Unix(), id, owner)
 }
 
 // Acquire is the one place two processes could collide, so the test is done in
 // the UPDATE: it succeeds only if the run is unheld or its holder has gone
 // quiet for longer than staleAfter. A finished run is not taken: Acquire makes
 // a run running, and a run that ended is taken up again only through Reopen.
-func (s *SQLiteStore) Acquire(ctx context.Context, id, holder string, staleAfter time.Duration) error {
+func (s *SQLiteStore) Acquire(ctx context.Context, owner, id, holder string, staleAfter time.Duration) error {
 	now := time.Now()
 	cutoff := now.Add(-staleAfter).UnixMilli()
 	res, err := s.db.ExecContext(ctx, `UPDATE loop_runs
 		SET status = ?, suspend_reason = '', word = '', lease_owner = ?, lease_heartbeat = ?, updated_at = ?
-		WHERE id = ? AND status NOT IN (?,?)
+		WHERE id = ? AND owner_user_id = ? AND status NOT IN (?,?)
 		AND (lease_owner = '' OR lease_owner = ? OR lease_heartbeat < ?)`,
-		string(Running), holder, now.UnixMilli(), now.Unix(), id, string(Done), string(Failed), holder, cutoff)
+		string(Running), holder, now.UnixMilli(), now.Unix(), id, owner, string(Done), string(Failed), holder, cutoff)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return s.leaseRefusal(ctx, id)
+		return s.leaseRefusal(ctx, owner, id)
 	}
 	return nil
 }
 
 // Adopt takes the lease and leaves the status. A finished run is not adopted:
 // nobody walks it, so nobody needs to prove they are alive for it.
-func (s *SQLiteStore) Adopt(ctx context.Context, id, holder string, staleAfter time.Duration) error {
+func (s *SQLiteStore) Adopt(ctx context.Context, owner, id, holder string, staleAfter time.Duration) error {
 	now := time.Now()
 	cutoff := now.Add(-staleAfter).UnixMilli()
 	res, err := s.db.ExecContext(ctx, `UPDATE loop_runs
 		SET lease_owner = ?, lease_heartbeat = ?, updated_at = ?
-		WHERE id = ? AND status NOT IN (?,?)
+		WHERE id = ? AND owner_user_id = ? AND status NOT IN (?,?)
 		AND (lease_owner = '' OR lease_owner = ? OR lease_heartbeat < ?)`,
-		holder, now.UnixMilli(), now.Unix(), id, string(Done), string(Failed), holder, cutoff)
+		holder, now.UnixMilli(), now.Unix(), id, owner, string(Done), string(Failed), holder, cutoff)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return s.leaseRefusal(ctx, id)
+		return s.leaseRefusal(ctx, owner, id)
 	}
 	return nil
 }
 
 // leaseRefusal says why a take of the lease matched nothing: the run is not
 // there, it has finished, or another process holds it.
-func (s *SQLiteStore) leaseRefusal(ctx context.Context, id string) error {
-	run, err := s.Get(ctx, id)
+func (s *SQLiteStore) leaseRefusal(ctx context.Context, owner, id string) error {
+	run, err := s.Get(ctx, owner, id)
 	if err != nil {
 		return err
 	}
@@ -421,26 +466,32 @@ func (s *SQLiteStore) leaseRefusal(ctx context.Context, id string) error {
 	return ErrLeaseHeld
 }
 
-func (s *SQLiteStore) Heartbeat(ctx context.Context, id, holder string) error {
+func (s *SQLiteStore) Heartbeat(ctx context.Context, owner, id, holder string) error {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE loop_runs SET lease_heartbeat = ? WHERE id = ? AND lease_owner = ?`,
-		time.Now().UnixMilli(), id, holder)
+		`UPDATE loop_runs SET lease_heartbeat = ? WHERE id = ? AND owner_user_id = ? AND lease_owner = ?`,
+		time.Now().UnixMilli(), id, owner, holder)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if _, err := s.Get(ctx, owner, id); err != nil {
+			return err
+		}
 		return ErrLeaseHeld
 	}
 	return nil
 }
 
-func (s *SQLiteStore) Release(ctx context.Context, id, holder string) error {
+func (s *SQLiteStore) Release(ctx context.Context, owner, id, holder string) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE loop_runs SET lease_owner = '', updated_at = ? WHERE id = ? AND lease_owner = ?`,
-		time.Now().Unix(), id, holder)
+		`UPDATE loop_runs SET lease_owner = '', updated_at = ? WHERE id = ? AND owner_user_id = ? AND lease_owner = ?`,
+		time.Now().Unix(), id, owner, holder)
 	return err
 }
 
+// Abandoned is the one read that names no owner: it is what a process works
+// through when it starts, for every owner. Each run it returns carries its
+// OwnerUserID, and the caller acts on the run as that owner.
 func (s *SQLiteStore) Abandoned(ctx context.Context, staleAfter time.Duration) ([]*Run, error) {
 	// Two kinds of row never hold a lease and so must not be read as
 	// abandoned: agent runs, which are routing's and belong to one process
@@ -456,7 +507,7 @@ func (s *SQLiteStore) Abandoned(ctx context.Context, staleAfter time.Duration) (
 	return collectRuns(rows)
 }
 
-func (s *SQLiteStore) AppendStep(ctx context.Context, holder string, step *Step) error {
+func (s *SQLiteStore) AppendStep(ctx context.Context, owner, holder string, step *Step) error {
 	if step.At.IsZero() {
 		step.At = time.Now()
 	}
@@ -468,7 +519,8 @@ func (s *SQLiteStore) AppendStep(ctx context.Context, holder string, step *Step)
 
 	// A step is part of the walk, so only the process holding the run adds one.
 	var leaseOwner, status string
-	err = tx.QueryRowContext(ctx, `SELECT lease_owner, status FROM loop_runs WHERE id = ?`, step.RunID).Scan(&leaseOwner, &status)
+	err = tx.QueryRowContext(ctx, `SELECT lease_owner, status FROM loop_runs WHERE id = ? AND owner_user_id = ?`,
+		step.RunID, owner).Scan(&leaseOwner, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -498,9 +550,13 @@ func (s *SQLiteStore) AppendStep(ctx context.Context, holder string, step *Step)
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) Walk(ctx context.Context, runID string) ([]*Step, error) {
+// Walk returns the steps of the owner's run. A run that is missing or is
+// another owner's has no steps to show.
+func (s *SQLiteStore) Walk(ctx context.Context, owner, runID string) ([]*Step, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT run_id, seq, state, agent_id, tool, signal,
-		visit, cost_usd, duration_ms, at FROM loop_steps WHERE run_id = ? ORDER BY seq`, runID)
+		visit, cost_usd, duration_ms, at FROM loop_steps
+		WHERE run_id = ? AND run_id IN (SELECT id FROM loop_runs WHERE id = ? AND owner_user_id = ?)
+		ORDER BY seq`, runID, runID, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -519,11 +575,11 @@ func (s *SQLiteStore) Walk(ctx context.Context, runID string) ([]*Step, error) {
 	return out, rows.Err()
 }
 
-func (s *SQLiteStore) SavePark(ctx context.Context, runID, holder string, record []byte) error {
+func (s *SQLiteStore) SavePark(ctx context.Context, owner, runID, holder string, record []byte) error {
 	if record == nil {
 		record = []byte{}
 	}
-	return s.walking(ctx, runID, holder, `park = ?, updated_at = ?`, record, time.Now().Unix())
+	return s.walking(ctx, owner, runID, holder, `park = ?, updated_at = ?`, record, time.Now().Unix())
 }
 
 // walking runs a write that belongs to the walk: only the process that holds
@@ -535,17 +591,17 @@ func (s *SQLiteStore) SavePark(ctx context.Context, runID, holder string, record
 // owner and is written with an empty holder. A process whose run was taken by
 // another gets ErrLeaseHeld and changes nothing; that is what stops a stalled
 // process from overwriting or finishing a run it no longer has.
-func (s *SQLiteStore) walking(ctx context.Context, id, holder, set string, args ...any) error {
-	args = append(args, id, holder, string(Done), string(Failed))
+func (s *SQLiteStore) walking(ctx context.Context, owner, id, holder, set string, args ...any) error {
+	args = append(args, id, owner, holder, string(Done), string(Failed))
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE loop_runs SET `+set+` WHERE id = ? AND lease_owner = ? AND status NOT IN (?,?)`, args...)
+		`UPDATE loop_runs SET `+set+` WHERE id = ? AND owner_user_id = ? AND lease_owner = ? AND status NOT IN (?,?)`, args...)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		return nil
 	}
-	run, err := s.Get(ctx, id)
+	run, err := s.Get(ctx, owner, id)
 	if err != nil {
 		return err
 	}
