@@ -4863,7 +4863,7 @@ var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 
 // RewindSession undoes the last n turns of a conversation and reports how many
 // turns it actually removed, which is fewer than asked when the session is
-// shorter than that.
+// shorter than that. A host calls it for an "undo" on a conversation.
 //
 // Both halves are required and neither is sufficient. Deleting the rows alone
 // leaves the loaded session in memory still holding them, so the next turn
@@ -4872,9 +4872,15 @@ var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 // to remove. Doing both means the reload sees the truncated history, which is
 // why the memory eviction is not an optimisation here but the point.
 //
-// Rewinding is only meaningful between turns. A caller must not run this while
-// a turn is in flight: that turn holds the session and would write its result
-// back on top of the rewind.
+// A rewind takes the session's turn claim, like a turn. While a turn runs in
+// the session, in this agent object or another, it returns ErrSessionBusy and
+// removes nothing: that turn would write its result on top of the rewind. The
+// claim also counts as a turn taken, so every other agent object drops its
+// copy of the session before its next turn.
+//
+// What the removed turns billed is kept, their tool executions are removed,
+// and a rewind into folded history is refused with ErrRewindCrossesFold; see
+// Rewinder.TruncateFrom, which does those in one transaction.
 func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) (int, error) {
 	if turns <= 0 {
 		return 0, fmt.Errorf("turns must be positive, got %d", turns)
@@ -4884,6 +4890,19 @@ func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) 
 		return 0, ErrRewindUnsupported
 	}
 
+	// Read once before the claim: a session this caller cannot rewind (not
+	// found, not owned) fails here, and the claim is never asked to create
+	// a row for it.
+	if _, err := store.MaxTurn(ctx, sessionID); err != nil {
+		return 0, err
+	}
+	endTurn, err := a.takeTurn(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	defer endTurn()
+
+	// Read again under the claim: a turn may have ended between the two.
 	maxTurn, err := store.MaxTurn(ctx, sessionID)
 	if err != nil {
 		return 0, err

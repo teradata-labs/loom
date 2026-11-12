@@ -91,6 +91,13 @@ const (
 	// SessionContextShared indicates message is visible across sessions
 	// (e.g., sub-agent response visible in both coordinator and direct sessions)
 	SessionContextShared SessionContext = "shared"
+
+	// SessionContextRewound marks the row that keeps what rewound turns
+	// billed. A rewind deletes the turns' messages; their cost and tokens
+	// stay on this row so sums over a session's messages do not lose them.
+	// The row is folded and is in no turn, so no conversation load returns
+	// it. Session stores write it in their rewind (agent.Rewinder).
+	SessionContextRewound SessionContext = "rewound"
 )
 
 // Message represents a single message in the conversation.

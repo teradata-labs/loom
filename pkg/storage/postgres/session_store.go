@@ -504,9 +504,17 @@ func (s *SessionStore) LoadMessages(ctx context.Context, sessionID string) ([]ag
 	return messages, nil
 }
 
-// TruncateFrom deletes every message from the given turn onward and reports how
-// many rows went. See agent.SessionStorage for why turn is the unit and why this
-// is a delete rather than an eviction.
+// TruncateFrom removes every message from the given turn onward and reports
+// how many message rows went. See agent.Rewinder for the contract; the SQLite
+// store does the same four steps. They run in one transaction under the
+// caller's row-security identity:
+//
+//  1. Refuse with agent.ErrRewindCrossesFold when a row to remove is folded.
+//  2. Write the usage of the rows to remove to one row for each model and
+//     effort (session_context 'rewound', folded, turn 0), so billed cost and
+//     tokens stay in every sum over the session's messages.
+//  3. Delete the tool executions of the removed turns (tool_executions.turn).
+//  4. Delete the messages.
 func (s *SessionStore) TruncateFrom(ctx context.Context, sessionID string, turn int) (int, error) {
 	if turn <= 0 {
 		return 0, fmt.Errorf("turn must be positive, got %d", turn)
@@ -516,23 +524,66 @@ func (s *SessionStore) TruncateFrom(ctx context.Context, sessionID string, turn 
 	span.SetAttribute("session_id", sessionID)
 	span.SetAttribute("turn", fmt.Sprintf("%d", turn))
 
-	var rows int
+	var rows, toolRows int
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		userID := UserIDFromContext(ctx)
+
+		var folded int
+		if err := tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM messages
+			 WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND turn >= $3 AND folded`,
+			sessionID, userID, turn,
+		).Scan(&folded); err != nil {
+			return fmt.Errorf("failed to check the rewind range for folded messages: %w", err)
+		}
+		if folded > 0 {
+			return fmt.Errorf("session %s from turn %d: %w", sessionID, turn, agent.ErrRewindCrossesFold)
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO messages (session_id, user_id, role, content, session_context, timestamp, token_count,
+				cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens,
+				model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens,
+				evicted, folded, turn)
+			SELECT $1, $2, 'system', $4, $5, $6, 0,
+				SUM(cost_usd), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_create_tokens),
+				model, effort, SUM(cache_create_1h_tokens), SUM(cache_create_5m_tokens), SUM(thinking_tokens),
+				FALSE, TRUE, 0
+			FROM messages
+			WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND turn >= $3
+			GROUP BY model, effort
+			HAVING SUM(cost_usd) <> 0 OR SUM(input_tokens) <> 0 OR SUM(output_tokens) <> 0
+				OR SUM(cache_read_tokens) <> 0 OR SUM(cache_create_tokens) <> 0 OR SUM(thinking_tokens) <> 0`,
+			sessionID, userID, turn, agent.RewoundUsageContent, string(types.SessionContextRewound), time.Now().UTC(),
+		); err != nil {
+			return fmt.Errorf("failed to keep the usage of the rewound turns: %w", err)
+		}
+
 		tag, err := tx.Exec(ctx,
-			"DELETE FROM messages WHERE session_id = $1 AND user_id = $2 AND turn >= $3",
-			sessionID, UserIDFromContext(ctx), turn,
+			"DELETE FROM tool_executions WHERE session_id = $1 AND user_id = $2 AND turn >= $3",
+			sessionID, userID, turn,
 		)
 		if err != nil {
-			span.RecordError(err)
+			return fmt.Errorf("failed to remove the tool executions of the rewound turns: %w", err)
+		}
+		toolRows = int(tag.RowsAffected())
+
+		tag, err = tx.Exec(ctx,
+			"DELETE FROM messages WHERE session_id = $1 AND user_id = $2 AND turn >= $3",
+			sessionID, userID, turn,
+		)
+		if err != nil {
 			return fmt.Errorf("failed to truncate messages: %w", err)
 		}
 		rows = int(tag.RowsAffected())
 		return nil
 	})
 	if err != nil {
+		span.RecordError(err)
 		return 0, err
 	}
 	span.SetAttribute("rows", fmt.Sprintf("%d", rows))
+	span.SetAttribute("tool_execution_rows", fmt.Sprintf("%d", toolRows))
 	return rows, nil
 }
 
@@ -900,9 +951,13 @@ func (s *SessionStore) SaveToolExecution(ctx context.Context, sessionID string, 
 			admissionDecision = &exec.AdmissionDecision
 		}
 
+		// turn is the session's current turn, derived at insert like
+		// messages.turn: a tool runs after the user message that started its
+		// turn was stored. TruncateFrom removes executions by it.
 		_, err = tx.Exec(ctx, `
-		INSERT INTO tool_executions (session_id, user_id, tool_name, input_json, result_json, error, execution_time_ms, admission_decision, timestamp)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		INSERT INTO tool_executions (session_id, user_id, tool_name, input_json, result_json, error, execution_time_ms, admission_decision, timestamp, turn)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+			(SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL))`,
 			sessionID,
 			userID,
 			exec.ToolName,
