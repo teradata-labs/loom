@@ -37,11 +37,15 @@ CREATE TABLE IF NOT EXISTS loom_workspaces (
     status         TEXT        NOT NULL DEFAULT 'active',
     config_json    JSONB       NOT NULL DEFAULT '{}'::jsonb,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (owner_user_id, name)
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- Deleting a workspace is a status change and the row stays. Both rules
+-- therefore hold among live rows only: a deleted workspace does not keep its
+-- name, and a deleted personal workspace does not stop the next one.
+CREATE UNIQUE INDEX IF NOT EXISTS loom_ws_owner_name
+    ON loom_workspaces (owner_user_id, name) WHERE status <> 'deleted';
 CREATE UNIQUE INDEX IF NOT EXISTS loom_ws_personal
-    ON loom_workspaces (owner_user_id) WHERE is_personal;
+    ON loom_workspaces (owner_user_id) WHERE is_personal AND status <> 'deleted';
 
 CREATE TABLE IF NOT EXISTS loom_workspace_repos (
     workspace_id   TEXT NOT NULL REFERENCES loom_workspaces(id) ON DELETE CASCADE,

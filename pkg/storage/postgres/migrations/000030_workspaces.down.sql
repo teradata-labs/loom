@@ -8,4 +8,5 @@ DROP INDEX IF EXISTS idx_sessions_workspace;
 ALTER TABLE sessions DROP COLUMN IF EXISTS workspace_id;
 DROP TABLE IF EXISTS loom_workspace_repos;
 DROP INDEX IF EXISTS loom_ws_personal;
+DROP INDEX IF EXISTS loom_ws_owner_name;
 DROP TABLE IF EXISTS loom_workspaces;

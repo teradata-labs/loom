@@ -123,7 +123,9 @@ func (m *Manager) rootFor(owner, id string) (string, error) {
 
 // EnsurePersonal returns the owner's personal workspace, creating it on first
 // launch. Sessions from before workspaces existed are adopted into it, so
-// nothing is left unbound.
+// nothing is left unbound. It is safe to call from requests that arrive
+// together: the store keeps one personal workspace and every caller gets it.
+// After a personal workspace was deleted, the next call creates a new one.
 func (m *Manager) EnsurePersonal(ctx context.Context, owner string) (*Workspace, error) {
 	ws, err := m.Store.Personal(ctx, owner)
 	if err == nil {
@@ -140,6 +142,12 @@ func (m *Manager) EnsurePersonal(ctx context.Context, owner string) (*Workspace,
 		Status:      StatusActive,
 		Config:      map[string]any{},
 	})
+	if errors.Is(err, ErrExists) {
+		// Another request of the same owner created it between the read
+		// above and this write. That one is the personal workspace; this
+		// call's directory was removed by create.
+		return m.Store.Personal(ctx, owner)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -249,4 +250,58 @@ func TestSQLiteStore_KeepsToItsOwnTables(t *testing.T) {
 			`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&n), "look for %s", table)
 		assert.Equal(t, 1, n, "the store's table %s is missing", table)
 	}
+}
+
+// TestEnsurePersonal_AfterTheFirstWasDeleted: deleting a personal workspace is
+// a status change, and the row stays. The next launch must still give the user
+// a personal workspace: a new one, with a new directory.
+func TestEnsurePersonal_AfterTheFirstWasDeleted(t *testing.T) {
+	_, store := openStores(t)
+	m := newManager(t, store)
+	ctx := context.Background()
+
+	first, err := m.EnsurePersonal(ctx, "ann")
+	require.NoError(t, err, "the first personal workspace")
+	require.NoError(t, store.SetStatus(ctx, "ann", first.ID, StatusDeleted), "delete it")
+
+	second, err := m.EnsurePersonal(ctx, "ann")
+	require.NoError(t, err, "a personal workspace after the first was deleted")
+	assert.NotEqual(t, first.ID, second.ID, "the deleted workspace was returned")
+	assert.NotEqual(t, first.RootPath, second.RootPath, "the new workspace took the directory of the deleted one")
+	assert.DirExists(t, second.RootPath, "the new directory was not made")
+	assert.True(t, second.IsPersonal, "the new workspace is not personal")
+}
+
+// TestEnsurePersonal_ConcurrentFirstLaunch: two requests of one user that
+// arrive together both find no personal workspace and both create one. The
+// store keeps one. Both callers must get that one, and the loser's directory
+// must not stay behind.
+func TestEnsurePersonal_ConcurrentFirstLaunch(t *testing.T) {
+	_, store := openStores(t)
+	m := newManager(t, store)
+	ctx := context.Background()
+
+	const callers = 8
+	got := make([]*Workspace, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			got[i], errs[i] = m.EnsurePersonal(ctx, "ann")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range got {
+		require.NoError(t, errs[i], "caller %d", i)
+		assert.Equal(t, got[0].ID, got[i].ID, "caller %d got another personal workspace", i)
+	}
+	entries, err := os.ReadDir(filepath.Join(m.Root, OwnerDir("ann")))
+	require.NoError(t, err, "read ann's directory")
+	assert.Len(t, entries, 1, "a directory of a workspace that lost the race was left behind")
 }

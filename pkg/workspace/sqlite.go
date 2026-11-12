@@ -49,11 +49,15 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 		status         TEXT    NOT NULL DEFAULT 'active',
 		config_json    TEXT    NOT NULL DEFAULT '{}',
 		created_at     INTEGER NOT NULL,
-		updated_at     INTEGER NOT NULL,
-		UNIQUE (owner_user_id, name)
+		updated_at     INTEGER NOT NULL
 	);
+	-- Deleting is a status change and the row stays. Both rules therefore
+	-- hold among live rows only: a deleted workspace does not keep its name,
+	-- and a deleted personal workspace does not stop the next one.
+	CREATE UNIQUE INDEX IF NOT EXISTS loom_ws_owner_name
+		ON loom_workspaces (owner_user_id, name) WHERE status != 'deleted';
 	CREATE UNIQUE INDEX IF NOT EXISTS loom_ws_personal
-		ON loom_workspaces (owner_user_id) WHERE is_personal = 1;
+		ON loom_workspaces (owner_user_id) WHERE is_personal = 1 AND status != 'deleted';
 
 	CREATE TABLE IF NOT EXISTS loom_workspace_repos (
 		workspace_id   TEXT NOT NULL REFERENCES loom_workspaces(id) ON DELETE CASCADE,
@@ -136,7 +140,7 @@ func (s *SQLiteStore) List(ctx context.Context, owner string) ([]*Workspace, err
 }
 
 func (s *SQLiteStore) SetStatus(ctx context.Context, owner, id string, status Status) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE loom_workspaces SET status = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?`, string(status), time.Now().Unix(), id, owner)
+	res, err := s.db.ExecContext(ctx, `UPDATE loom_workspaces SET status = ?, updated_at = ? WHERE id = ? AND owner_user_id = ? AND status != 'deleted'`, string(status), time.Now().Unix(), id, owner)
 	if err != nil {
 		return fmt.Errorf("set status: %w", err)
 	}
@@ -148,7 +152,7 @@ func (s *SQLiteStore) UpdateConfig(ctx context.Context, owner, id string, config
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE loom_workspaces SET config_json = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?`, cfg, time.Now().Unix(), id, owner)
+	res, err := s.db.ExecContext(ctx, `UPDATE loom_workspaces SET config_json = ?, updated_at = ? WHERE id = ? AND owner_user_id = ? AND status != 'deleted'`, cfg, time.Now().Unix(), id, owner)
 	if err != nil {
 		return fmt.Errorf("update config: %w", err)
 	}
@@ -168,12 +172,13 @@ func (s *SQLiteStore) AddRepo(ctx context.Context, owner string, r *Repo) error 
 		}
 		return fmt.Errorf("add repo: %w", err)
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE loom_workspaces SET updated_at = ? WHERE id = ?`, time.Now().Unix(), r.WorkspaceID)
+	_, _ = s.db.ExecContext(ctx, `UPDATE loom_workspaces SET updated_at = ? WHERE id = ? AND owner_user_id = ? AND status != 'deleted'`,
+		time.Now().Unix(), r.WorkspaceID, owner)
 	return nil
 }
 
 func (s *SQLiteStore) RemoveRepo(ctx context.Context, owner, workspaceID, name string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM loom_workspace_repos WHERE workspace_id = ? AND name = ? AND workspace_id IN (SELECT id FROM loom_workspaces WHERE owner_user_id = ?)`, workspaceID, name, owner)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM loom_workspace_repos WHERE workspace_id = ? AND name = ? AND workspace_id IN (SELECT id FROM loom_workspaces WHERE owner_user_id = ? AND status != 'deleted')`, workspaceID, name, owner)
 	if err != nil {
 		return fmt.Errorf("remove repo: %w", err)
 	}
@@ -181,7 +186,7 @@ func (s *SQLiteStore) RemoveRepo(ctx context.Context, owner, workspaceID, name s
 }
 
 func (s *SQLiteStore) Repos(ctx context.Context, owner, workspaceID string) ([]*Repo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT r.workspace_id, r.name, r.url, r.ref, r.worktree_path FROM loom_workspace_repos r JOIN loom_workspaces w ON w.id = r.workspace_id WHERE r.workspace_id = ? AND w.owner_user_id = ? ORDER BY r.name`, workspaceID, owner)
+	rows, err := s.db.QueryContext(ctx, `SELECT r.workspace_id, r.name, r.url, r.ref, r.worktree_path FROM loom_workspace_repos r JOIN loom_workspaces w ON w.id = r.workspace_id WHERE r.workspace_id = ? AND w.owner_user_id = ? AND w.status != 'deleted' ORDER BY r.name`, workspaceID, owner)
 	if err != nil {
 		return nil, fmt.Errorf("list repos: %w", err)
 	}

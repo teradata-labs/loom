@@ -41,8 +41,9 @@ func (k Kind) Valid() bool {
 	return false
 }
 
-// Status is a workspace's lifecycle. Deleting is a status change; the directory
-// is removed only by the ws-manager, on permission.
+// Status is a workspace's lifecycle. Deleting is a status change: the row
+// stays, no read and no write matches it again, and its name is free for a new
+// workspace. The directory is not removed by this package.
 type Status string
 
 const (
@@ -128,6 +129,8 @@ type Store interface {
 	// first. Deleted ones are never listed.
 	List(ctx context.Context, owner string) ([]*Workspace, error)
 
+	// SetStatus and UpdateConfig act on a live workspace. A deleted one is
+	// ErrNotFound: deletion is final, and nothing writes to a deleted row.
 	SetStatus(ctx context.Context, owner, id string, status Status) error
 	UpdateConfig(ctx context.Context, owner, id string, config map[string]any) error
 
