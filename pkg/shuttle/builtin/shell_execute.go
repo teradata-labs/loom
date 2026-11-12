@@ -120,24 +120,17 @@ func (t *ShellExecuteTool) Name() string {
 }
 
 // Description returns the tool description.
-// Deprecated: Description loaded from PromptRegistry (prompts/tools/shell_execute.yaml).
-// This fallback is used only when prompts are not configured.
+// Deprecated: Description loaded from PromptRegistry (prompts/tools/shell.yaml).
+// This fallback is used only when prompts are not configured. It says the
+// same as that file, in fewer words; TestShellGuidance holds the two together.
 func (t *ShellExecuteTool) Description() string {
-	return `Run shell commands. One call can run up to 5: pass "commands" (an array) and they run in PARALLEL, each in its own shell — cd and variables do NOT carry between them, so use working_dir, absolute paths, or chain with && inside a single command. The result is one text with a "== label ==" section per command, always in the order you listed them. A failing command is an "ERROR: exit N" section and the others still run.
-
-Reading code is a batch. Locate, then read the regions you need, across several files, in one call:
-  commands: [
-    {"command": "grep -n 'def run_handlers\\|_pending_handler' lib/ansible/plugins/strategy/__init__.py", "label": "locate"},
-    {"command": "sed -n '300,420p' lib/ansible/executor/play_iterator.py", "label": "play_iterator 300-420"},
-    {"command": "sed -n '40,120p' lib/ansible/playbook/handler.py", "label": "handler 40-120"}
-  ]
-Read a region rather than a whole file unless the file is small; what you read stays in context while you work on it.
-
-Each command's output is guaranteed a byte budget (default 64K, or its own max_output_bytes). A cut section says how many bytes were cut and how to narrow.
-
-Independent work is a batch: several greps, git status and diff. Dependent steps chain with && inside one command: build && test.
-
-Single command: "command". Working directory: "working_dir".`
+	return `Executes shell commands on the local system — general-purpose. Supports bash/sh on Unix and PowerShell/cmd on Windows.
+Prefer file_read for reading and searching files, and file_write/edit_files for changing them; use shell for everything else: builds, tests, scripts, git, OS operations.
+One command: "command". The result has stdout, stderr and the exit code; check the exit code before assuming success.
+Several commands: "commands" (an array) runs up to 5 in PARALLEL, each in its own shell — cd and variables do NOT carry between them, so use working_dir, absolute paths, or chain with && inside one command. The result is one text with a "== label ==" section per command, in the order listed. A failing command is an "ERROR: exit N" section and the others still run.
+  commands: ["git status --short", {"command": "git diff --stat", "label": "diff"}]
+Long output keeps its start and its end around a notice that states the bytes left out; rerun with a filter to see the middle.
+Security: validates working directories, filters sensitive env vars, enforces timeouts.`
 }
 
 // InputSchema returns the JSON schema of the tool's parameters. A call gives
