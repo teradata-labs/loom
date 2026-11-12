@@ -933,3 +933,241 @@ func TestNoVariableIsHandedToAChildByItsName(t *testing.T) {
 	assert.Equal(t, "{ws}|{unit_dir}|{tera_home}|{feature}", seen,
 		"a child was handed a variable its parent set, by a name the engine knows")
 }
+
+// A dismiss names one conversation of the run and ends that one. A seat keyed
+// by a suite has a conversation of its own per suite: dismissing the seat's
+// plain name leaves those, and a keyed name ends the one it names.
+func TestADismissEndsTheConversationItNames(t *testing.T) {
+	t.Parallel()
+
+	store := machineStore(t)
+	dev := machineAgent(t, "dev", store, newRecordingLLMProvider("planned\ngo", "checked\ngo"))
+	type loaded struct{ plain, keyed bool }
+	var atMid loaded
+	tools := &toolsBy{say: func(string, map[string]interface{}) string {
+		_, atMid.plain = dev.GetSession("e15-dev")
+		_, atMid.keyed = dev.GetSession("e15-dev-unit")
+		return `{"signal":"ok"}`
+	}}
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch.RegisterAgent("dev", dev)
+
+	keyed := agentState("dev", "check the suite")
+	keyed.Agent.SessionKeySuffix = "{suite}"
+	p := wrap(&loomv1.StateMachinePattern{
+		EntryState: "PLAN",
+		States: map[string]*loomv1.WorkflowState{
+			"PLAN": {Body: agentState("dev", "plan"), Route: map[string]*loomv1.Transition{"go": to("CHECK")}},
+			"CHECK": {Body: keyed, Route: map[string]*loomv1.Transition{
+				"go": {Target: &loomv1.Transition_NextState{NextState: "MID"}, Dismiss: []string{"dev"}},
+			}},
+			"MID": {Body: actionState("mid"), Route: map[string]*loomv1.Transition{
+				"ok": {Target: &loomv1.Transition_NextState{NextState: "END"}, Dismiss: []string{"dev-{suite}"}},
+			}},
+			"END": {Terminal: true},
+		},
+	})
+	p.WorkflowId = "e15"
+
+	result, err := orch.ExecutePattern(WithRunVars(context.Background(), map[string]string{"suite": "unit"}), p)
+	require.NoError(t, err)
+	require.Equal(t, "END", result.GetMetadata()["terminal_state"])
+
+	assert.False(t, atMid.plain, "the conversation the dismiss named is still in memory")
+	assert.True(t, atMid.keyed, "a dismiss of `dev` ended `dev-unit`: it matched a conversation it did not name")
+	_, still := dev.GetSession("e15-dev-unit")
+	assert.False(t, still, "a dismiss of the keyed name did not end the keyed conversation")
+}
+
+// A child that panics fails as a child. Its outcome is FAILED, the reason is
+// the panic, the other children of the set finish, and the process goes on.
+func TestAPanicInAChildFailsTheChild(t *testing.T) {
+	t.Parallel()
+
+	tools := &toolsBy{say: func(tool string, params map[string]interface{}) string {
+		switch {
+		case tool == "plan":
+			return `{"signal":"planned","items":"a,b"}`
+		case params["which"] == "a":
+			panic("the tool for a broke")
+		}
+		return `{"signal":"built"}`
+	}}
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	child := wrap(&loomv1.StateMachinePattern{
+		EntryState: "BUILD",
+		States: map[string]*loomv1.WorkflowState{
+			"BUILD": {
+				Body:  &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "build", Params: map[string]string{"which": "{item}"}}},
+				Route: map[string]*loomv1.Transition{"built": to("DONE")},
+			},
+			"DONE": {Terminal: true},
+		},
+	})
+	p := wrap(&loomv1.StateMachinePattern{
+		EntryState: "PLAN",
+		States: map[string]*loomv1.WorkflowState{
+			"PLAN": {Body: actionState("plan"), Route: map[string]*loomv1.Transition{"planned": to("FAN")}},
+			"FAN": {
+				Body:  &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{Workflow: child, ItemsKey: "items"}},
+				Route: map[string]*loomv1.Transition{FannedSignal: to("END")},
+			},
+			"END": {Terminal: true},
+		},
+	})
+	p.WorkflowId = "e15-panic"
+
+	result, err := orch.ExecutePattern(context.Background(), p)
+	require.NoError(t, err, "a child's panic must not fail the walk: the child fails, and the set answers")
+	require.Equal(t, "END", result.GetMetadata()["terminal_state"])
+	var fan string
+	for _, r := range result.GetAgentResults() {
+		if r.GetAgentId() == "FAN" {
+			fan = r.GetOutput()
+		}
+	}
+	assert.Contains(t, fan, "a=FAILED", "the child that panicked has FAILED as its outcome")
+	assert.Contains(t, fan, "b=DONE", "the other child of the set finished")
+	assert.Contains(t, fan, "panic: the tool for a broke", "the set says why the child failed")
+}
+
+// A child that reaches its terminal as the walk is being stopped has ended.
+// Its record says so, and its parent's record holds its outcome: a parent
+// taken up later does not run it again.
+func TestAChildThatEndsAsTheWalkIsStoppedIsRecordedAsEnded(t *testing.T) {
+	t.Parallel()
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	orch := NewOrchestrator(Config{
+		Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		ToolExecutor: each{"work": "done"},
+		// The stop arrives after the child's last check of its context: as it
+		// enters its terminal state.
+		ProgressCallback: func(ev WorkflowProgressEvent) {
+			if ev.WorkflowID == "e15-stop-RUN" && ev.Message == "Entering state DONE" {
+				stop()
+			}
+		},
+	})
+	child := wrap(&loomv1.StateMachinePattern{
+		EntryState: "WORK",
+		States: map[string]*loomv1.WorkflowState{
+			"WORK": {Body: actionState("work"), Route: map[string]*loomv1.Transition{"done": to("DONE")}},
+			"DONE": {Terminal: true},
+		},
+	})
+	p := wrap(&loomv1.StateMachinePattern{
+		EntryState: "RUN",
+		States: map[string]*loomv1.WorkflowState{
+			"RUN": {Body: delegateTo(child), Route: map[string]*loomv1.Transition{"done": to("END")}},
+			"END": {Terminal: true},
+		},
+	})
+	p.WorkflowId = "e15-stop"
+
+	_, err := orch.ExecutePattern(ctx, p)
+	require.ErrorIs(t, err, context.Canceled, "the walk was stopped")
+
+	place, ok := orch.places.PlaceOf(context.Background(), "e15-stop-RUN")
+	require.True(t, ok, "the child has a record")
+	assert.True(t, place.Ended, "a child that reached its terminal stands on its record as still running")
+	assert.Equal(t, "DONE", place.Terminal)
+	parent, ok := orch.places.PlaceOf(context.Background(), "e15-stop")
+	require.True(t, ok, "the parent has a record")
+	assert.Equal(t, "=DONE", parent.Vars[outcomesKeyFor("RUN")], "the parent's record does not hold the child's outcome")
+}
+
+// Two children of one tree never share an id. Ids are joined by "-", so a
+// machine whose states could name the same child is refused before it runs,
+// and a list whose items could is refused when it is run.
+func TestTwoChildrenOfOneTreeNeverShareAnID(t *testing.T) {
+	t.Parallel()
+
+	leaf := func() *loomv1.WorkflowPattern {
+		return wrap(&loomv1.StateMachinePattern{
+			EntryState: "WORK",
+			States: map[string]*loomv1.WorkflowState{
+				"WORK": {Body: actionState("work"), Route: map[string]*loomv1.Transition{"done": to("DONE")}},
+				"DONE": {Terminal: true},
+			},
+		})
+	}
+	tools := &toolsBy{say: func(tool string, _ map[string]interface{}) string {
+		if tool == "plan" {
+			return `{"signal":"planned","items":"api,api-BUILD,web"}`
+		}
+		return `{"signal":"done"}`
+	}}
+	newOrch := func() *Orchestrator {
+		return NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	}
+
+	t.Run("two states that run children, one named as the other followed by a hyphen", func(t *testing.T) {
+		t.Parallel()
+		p := wrap(&loomv1.StateMachinePattern{
+			EntryState: "RUN",
+			States: map[string]*loomv1.WorkflowState{
+				"RUN":   {Body: delegateTo(leaf()), Route: map[string]*loomv1.Transition{"done": to("RUN-a")}},
+				"RUN-a": {Body: delegateTo(leaf()), Route: map[string]*loomv1.Transition{"done": to("END")}},
+				"END":   {Terminal: true},
+			},
+		})
+		err := newOrch().CanWalk(context.Background(), p)
+		require.Error(t, err, "a machine whose states could name the same child must be refused")
+		assert.ErrorContains(t, err, `"RUN-a"`)
+	})
+
+	t.Run("states that run children with names that cannot collide", func(t *testing.T) {
+		t.Parallel()
+		p := wrap(&loomv1.StateMachinePattern{
+			EntryState: "RUN",
+			States: map[string]*loomv1.WorkflowState{
+				"RUN":   {Body: delegateTo(leaf()), Route: map[string]*loomv1.Transition{"done": to("RUN_a")}},
+				"RUN_a": {Body: delegateTo(leaf()), Route: map[string]*loomv1.Transition{"done": to("END")}},
+				"END":   {Terminal: true},
+			},
+		})
+		require.NoError(t, newOrch().CanWalk(context.Background(), p))
+	})
+
+	// The child of each item runs children of its own at BUILD.
+	fans := func(id string, inner string) *loomv1.WorkflowPattern {
+		mid := wrap(&loomv1.StateMachinePattern{
+			EntryState: inner,
+			States: map[string]*loomv1.WorkflowState{
+				inner:  {Body: delegateTo(leaf()), Route: map[string]*loomv1.Transition{"done": to("DONE")}},
+				"DONE": {Terminal: true},
+			},
+		})
+		p := wrap(&loomv1.StateMachinePattern{
+			EntryState: "PLAN",
+			States: map[string]*loomv1.WorkflowState{
+				"PLAN": {Body: actionState("plan"), Route: map[string]*loomv1.Transition{"planned": to("FAN")}},
+				"FAN": {
+					Body:  &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{Workflow: mid, ItemsKey: "items", MaxParallel: 1}},
+					Route: map[string]*loomv1.Transition{FannedSignal: to("END"), "done": to("END")},
+				},
+				"END": {Terminal: true},
+			},
+		})
+		p.WorkflowId = id
+		return p
+	}
+
+	t.Run("a list whose items could name the same child", func(t *testing.T) {
+		t.Parallel()
+		_, err := newOrch().ExecutePattern(context.Background(), fans("e15-items", "BUILD"))
+		var stopped *WorkflowSuspended
+		require.ErrorAs(t, err, &stopped, "a list whose items could name the same child must stop the step")
+		assert.Equal(t, []string{"FAN"}, stopped.Checkpoint.GetStatePath())
+		assert.Contains(t, stopped.Checkpoint.GetError(), `"api-BUILD"`)
+	})
+
+	t.Run("the same list when the child's state has another name", func(t *testing.T) {
+		t.Parallel()
+		result, err := newOrch().ExecutePattern(context.Background(), fans("e15-items-ok", "MAKE"))
+		require.NoError(t, err)
+		assert.Equal(t, "END", result.GetMetadata()["terminal_state"])
+	})
+}

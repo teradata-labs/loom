@@ -1035,7 +1035,7 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 // dismiss says a role is not needed for now: its session leaves memory and its
 // history stays in storage. The next entry into that role finds the history and
 // resumes it, so a dismissal never costs a seat what it has already worked out.
-func (e *StateMachineExecutor) dismiss(ctx context.Context, name string) error {
+func (e *StateMachineExecutor) dismiss(_ context.Context, name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil
@@ -1051,15 +1051,20 @@ func (e *StateMachineExecutor) dismiss(ctx context.Context, name string) error {
 		}
 		return nil
 	}
-	ag, err := e.orchestrator.GetAgent(ctx, name)
-	if err != nil {
-		// Dismissing a role that was never entered is a no-op, not an error:
-		// terminal edges routinely dismiss roles a given path never used.
-		return nil
-	}
-	for _, s := range ag.ListSessions() {
-		if strings.HasPrefix(s.ID, e.workflowID+"-"+name) {
-			ag.DeleteSession(s.ID)
+	// A name is one conversation of this run: the one whose id is the run's id
+	// and the name — `devlead`, or `tester-unit` for a seat keyed by a suite
+	// (sessionID). It is matched whole. Matched as a prefix, `dev` would also
+	// end `<run>-dev-<suite>`, and the conversations of any other run whose
+	// id begins `<run>-dev`. The seat that holds the conversation is whichever
+	// one has it: a keyed name is not an agent's id, so the agent is not looked
+	// up by it. A name no seat holds is a no-op, not an error: terminal edges
+	// routinely dismiss roles a given path never used.
+	id := e.workflowID + "-" + name
+	for _, ag := range e.orchestrator.registeredAgents() {
+		for _, s := range ag.ListSessions() {
+			if s.ID == id {
+				ag.DeleteSession(s.ID)
+			}
 		}
 	}
 	return nil
@@ -1728,6 +1733,32 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	}
 	if terminals == 0 {
 		return fmt.Errorf("state machine has no terminal state — a walk could never end")
+	}
+	return distinctChildIDs(e.pattern)
+}
+
+// distinctChildIDs refuses a machine in which two states that run children
+// could give two different children the same id. A child's id is its parent's
+// id, the state that runs it and its item, joined by "-" (childID), so a state
+// named "RUN-a" and a state "RUN" running an item "a" name the same child. The
+// two would share one record, one set of conversations and one folder. A
+// state that runs children may therefore not be named as another such state
+// followed by "-".
+func distinctChildIDs(sm *loomv1.StateMachinePattern) error {
+	var delegating []string
+	for name, st := range sm.GetStates() {
+		if st.GetDelegate() != nil {
+			delegating = append(delegating, name)
+		}
+	}
+	sort.Strings(delegating)
+	for _, short := range delegating {
+		for _, long := range delegating {
+			if strings.HasPrefix(long, short+"-") {
+				return fmt.Errorf("states %q and %q both run children, and %q is %q followed by \"-\": a child of one could have the id of a child of the other",
+					short, long, long, short)
+			}
+		}
 	}
 	return nil
 }

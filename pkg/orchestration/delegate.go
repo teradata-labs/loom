@@ -76,6 +76,9 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		// defined now, when the state runs it.
 		e.routeEndsToManager(name, template)
 	}
+	if err := distinctItems(name, template, entries); err != nil {
+		return "", "", err
+	}
 	done := e.outcomes(state, name)
 	pending := make([]listEntry, 0, len(entries))
 	for _, en := range entries {
@@ -521,6 +524,25 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 			item := en.Item
 			defer wg.Done()
 			defer func() { <-slots }()
+			// A child that panics — in a tool, in a model's client — fails as a
+			// child: it has FAILED as its outcome, with the panic as the reason,
+			// and its parent routes on that. Unrecovered, a panic on this
+			// goroutine ends the process and every run in it. The deferred
+			// unlock below has run by the time this does.
+			defer func() {
+				if r := recover(); r != nil {
+					e.orchestrator.logger.Error("Delegated child panicked",
+						zap.String("workflow_id", e.workflowID),
+						zap.String("state", name),
+						zap.String("item", item),
+						zap.Any("panic", r),
+						zap.Stack("stack"))
+					mu.Lock()
+					defer mu.Unlock()
+					results[item] = "FAILED"
+					failed[item] = fmt.Sprintf("panic: %v", r)
+				}
+			}()
 
 			// The parent's variables, as they stand: a child that finishes
 			// writes its outcome into them under mu, while this one reads.
@@ -576,6 +598,12 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 			}
 			var cannot *cannotRun
 			switch {
+			case err == nil && ckpt == nil && result != nil:
+				// The child reached a terminal. That stands whether or not the
+				// walk is being stopped: left unrecorded, a child that ended as
+				// the stop arrived would stand on its record as still running,
+				// and would be run again when its parent is taken up.
+				results[item] = terminal
 			case ctx.Err() != nil:
 				// The walk is being stopped: the child did not fail and did
 				// not stop; it stands where its own record says.
@@ -848,6 +876,44 @@ func (e *StateMachineExecutor) childPattern(d *loomv1.DelegateState, template *l
 	return child, nil
 }
 
+// distinctItems refuses a list in which the child of one item could have the
+// id of a child that another item's child runs. Ids are joined by "-"
+// (childID): with items "api" and "api-BUILD", the child for "api-BUILD" has
+// the id that the child for "api" gives the child of its own state BUILD. An
+// item is a model's words, so this is checked when the list is run, against
+// the states of the child that run children.
+func distinctItems(state string, template *loomv1.WorkflowPattern, entries []listEntry) error {
+	var inner []string
+	for name, st := range template.GetStateMachine().GetStates() {
+		if st.GetDelegate() != nil {
+			inner = append(inner, name)
+		}
+	}
+	if len(inner) == 0 || len(entries) < 2 {
+		return nil
+	}
+	sort.Strings(inner)
+	for _, short := range entries {
+		for _, long := range entries {
+			rest, ok := strings.CutPrefix(long.Item, short.Item+"-")
+			if !ok {
+				continue
+			}
+			for _, name := range inner {
+				if rest == name || strings.HasPrefix(rest, name+"-") {
+					return fmt.Errorf("state %q: items %q and %q cannot be run as one list: the child for %q runs children at %q, and one of them would have the id of the child for %q",
+						state, short.Item, long.Item, short.Item, name, long.Item)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// childID is the id of a child run: its parent's id, the state that runs it,
+// and its item. The parts are joined by "-" and are not escaped; validate
+// (distinctChildIDs) and runDelegateState (distinctItems) refuse the machines
+// and lists in which two children of one tree would get the same id.
 func childID(workflowID, state, item string) string {
 	id := workflowID + "-" + state
 	if item != "" {
