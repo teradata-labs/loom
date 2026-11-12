@@ -4275,7 +4275,15 @@ type DelegateState struct {
 	// "stepped" with that entry's outcome as the message, and re-entering the
 	// state runs the next entry. When nothing is left the state ends "fanned".
 	// A serial list whose every entry is judged by the state after it.
-	Step          bool `protobuf:"varint,8,opt,name=step,proto3" json:"step,omitempty"`
+	Step bool `protobuf:"varint,8,opt,name=step,proto3" json:"step,omitempty"`
+	// Names of the parent's variables that every child of this state is handed
+	// as the parent holds them when the child starts: where the work lives,
+	// which unit it is. A child always receives what its parent's own run was
+	// started with; a name listed here is also taken from what the parent's
+	// states have set since, and that value wins. A name the parent does not
+	// hold is skipped. The engine's own notes (names that begin "__") are never
+	// handed down. Empty hands down nothing the parent set.
+	Inherit       []string `protobuf:"bytes,10,rep,name=inherit,proto3" json:"inherit,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4364,6 +4372,13 @@ func (x *DelegateState) GetStep() bool {
 		return x.Step
 	}
 	return false
+}
+
+func (x *DelegateState) GetInherit() []string {
+	if x != nil {
+		return x.Inherit
+	}
+	return nil
 }
 
 // An edge. Deterministic work fires before the move; the destination may be a
@@ -4861,7 +4876,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x06params\x18\x02 \x03(\v2\x1e.loom.v1.ToolState.ParamsEntryR\x06params\x1a9\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8a\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa4\x03\n" +
 	"\rDelegateState\x124\n" +
 	"\bworkflow\x18\x01 \x01(\v2\x18.loom.v1.WorkflowPatternR\bworkflow\x12#\n" +
 	"\rworkflow_name\x18\t \x01(\tR\fworkflowName\x12\x1b\n" +
@@ -4870,7 +4885,9 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\fmax_parallel\x18\x04 \x01(\x05R\vmaxParallel\x12$\n" +
 	"\x0emin_budget_usd\x18\x05 \x01(\x01R\fminBudgetUsd\x124\n" +
 	"\x04vars\x18\a \x03(\v2 .loom.v1.DelegateState.VarsEntryR\x04vars\x12\x12\n" +
-	"\x04step\x18\b \x01(\bR\x04step\x1a7\n" +
+	"\x04step\x18\b \x01(\bR\x04step\x12\x18\n" +
+	"\ainherit\x18\n" +
+	" \x03(\tR\ainherit\x1a7\n" +
 	"\tVarsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x06\x10\aR\foutcomes_key\"\xe2\x01\n" +

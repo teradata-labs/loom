@@ -375,15 +375,14 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	state.vars = seedWorked(ctx, seedRunVars(ctx, state.vars))
 	// What this walk held when it was sent back in is for this walk only.
 	ctx = withWorked(ctx, nil)
-	// A child stands where it stopped on its own record. Copies of a stopped
-	// child kept in a parent's variables — as an earlier engine kept them —
-	// are not where it stands, and are let go; a person's decision on a child
-	// that parked the tree is held again below, for this entry.
+	// A child stands where it stopped on its own record. A child a state held
+	// when the checkpoint was written (keep) is not where it stands, and is
+	// let go: the state held it for one entry, and that entry is over. A
+	// person's decision on a child that parked the tree is held again below
+	// (answerNested), for the entry this resume makes.
 	for key := range state.vars {
-		for _, held := range []string{"__kept:", "__waiting:", "__unheard:", "__kept_words:", "__entered:"} {
-			if strings.HasPrefix(key, held) {
-				delete(state.vars, key)
-			}
+		if strings.HasPrefix(key, keptPrefix) {
+			delete(state.vars, key)
 		}
 	}
 	if state.message == "" {

@@ -335,9 +335,9 @@ func TestAChildTakenUpStillHandsItsOwnersWordUp(t *testing.T) {
 		"a child taken up again was not treated as a child")
 }
 
-// A run that holds a copy of a stopped child in its variables — as an earlier
-// engine kept them, readable or not — lets the copy go when it is taken up:
-// the child is taken up from its own record, where it stands.
+// A run that holds a copy of a stopped child in its variables — readable or
+// not — lets the copy go when it is taken up: the child is taken up from its
+// own record, where it stands.
 func TestAnEarlierEnginesCopyOfAStoppedChildIsLetGo(t *testing.T) {
 	model := codeMissing("only the person knows where the code is\n"+`{"signal":"escalate"}`, whereItIs+"\n"+`{"signal":"phase"}`)
 	orch := orchestratorWith(t, model)
@@ -346,7 +346,6 @@ func TestAnEarlierEnginesCopyOfAStoppedChildIsLetGo(t *testing.T) {
 	var parked *WorkflowSuspended
 	require.ErrorAs(t, err, &parked)
 	parked.Checkpoint.Vars[keptKey("PHASE")] = "not a record"
-	parked.Checkpoint.Vars["__waiting:PHASE"] = "not a record either"
 
 	_, err = orch.ResumeWorkflow(context.Background(), spec(), parked.Checkpoint,
 		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: "it is in the unit"})

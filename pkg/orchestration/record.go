@@ -269,8 +269,8 @@ const EscalatedSignal = "escalated"
 
 // heldPrefixes are the engine's notes on a run's record that are about a
 // walk in hand: none of them is carried when a run that ended is sent back in.
-var heldPrefixes = []string{"__kept:", "__waiting:", "__stopped:", "__stopped_vars:", "__unheard:",
-	"__kept_words:", "__entered:", "__enter:", "__budget:", "__asked:", "__answering:", "__return:", messageKey}
+var heldPrefixes = []string{keptPrefix, "__stopped:", "__stopped_vars:", "__enter:", "__budget:",
+	"__asked:", "__answering:", "__return:", messageKey}
 
 // sentBackIn is what a run that ran to done starts with when a route sends it
 // back in at a step that runs a set: what it had worked out, with that step's

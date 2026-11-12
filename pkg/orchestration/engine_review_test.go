@@ -874,3 +874,62 @@ func TestAToolParameterIsFilledInOneReading(t *testing.T) {
 			"run %d: a placeholder inside a variable's value was expanded into the tool's parameter", i)
 	}
 }
+
+// passesDown is a parent whose SET step sets variables and whose RUN step
+// hands work to a child. The child's one tool step is given a parameter
+// spelled from variables, so what it was handed shows.
+func passesDown(d *loomv1.DelegateState, param string) *loomv1.WorkflowPattern {
+	d.Workflow = wrap(&loomv1.StateMachinePattern{
+		EntryState: "SHOW",
+		States: map[string]*loomv1.WorkflowState{
+			"SHOW": {
+				Body:  &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "show", Params: map[string]string{"seen": param}}},
+				Route: map[string]*loomv1.Transition{"shown": to("DONE")},
+			},
+			"DONE": {Terminal: true},
+		},
+	})
+	return wrap(&loomv1.StateMachinePattern{
+		EntryState: "SET",
+		States: map[string]*loomv1.WorkflowState{
+			"SET": {Body: actionState("set"), Route: map[string]*loomv1.Transition{"set": to("RUN")}},
+			"RUN": {Body: &loomv1.WorkflowState_Delegate{Delegate: d}, Route: map[string]*loomv1.Transition{"done": to("END")}},
+			"END": {Terminal: true},
+		},
+	})
+}
+
+// seenByChild runs passesDown with a parent that sets the given variables,
+// and returns the parameter the child's tool step received.
+func seenByChild(t *testing.T, id string, set map[string]string, p *loomv1.WorkflowPattern) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"signal": "set", "vars": set})
+	require.NoError(t, err)
+	var seen string
+	tools := &toolsBy{say: func(tool string, params map[string]interface{}) string {
+		if tool == "show" {
+			seen, _ = params["seen"].(string)
+			return `{"signal":"shown"}`
+		}
+		return string(body)
+	}}
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	p.WorkflowId = id
+	result, err := orch.ExecutePattern(context.Background(), p)
+	require.NoError(t, err)
+	require.Equal(t, "END", result.GetMetadata()["terminal_state"])
+	return seen
+}
+
+// The engine knows no variable by name. A variable a parent's state set is
+// not handed to a child because of what it is called: `ws`, `unit_dir`,
+// `tera_home` and `feature` are a product's names, and are handed down only
+// when the spec says so.
+func TestNoVariableIsHandedToAChildByItsName(t *testing.T) {
+	t.Parallel()
+
+	set := map[string]string{"ws": "/w", "unit_dir": "/w/u1", "tera_home": "/t", "feature": "f1"}
+	seen := seenByChild(t, "e14-names", set, passesDown(&loomv1.DelegateState{}, "{ws}|{unit_dir}|{tera_home}|{feature}"))
+	assert.Equal(t, "{ws}|{unit_dir}|{tera_home}|{feature}", seen,
+		"a child was handed a variable its parent set, by a name the engine knows")
+}

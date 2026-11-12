@@ -5123,6 +5123,13 @@
         "step": {
           "type": "boolean",
           "description": "Walk the list one entry at a time and end after each: the signal is\n\"stepped\" with that entry's outcome as the message, and re-entering the\nstate runs the next entry. When nothing is left the state ends \"fanned\".\nA serial list whose every entry is judged by the state after it."
+        },
+        "inherit": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Names of the parent's variables that every child of this state is handed\nas the parent holds them when the child starts: where the work lives,\nwhich unit it is. A child always receives what its parent's own run was\nstarted with; a name listed here is also taken from what the parent's\nstates have set since, and that value wins. A name the parent does not\nhold is skipped. The engine's own notes (names that begin \"__\") are never\nhanded down. Empty hands down nothing the parent set."
         }
       },
       "description": "Delegate to another workflow.\n\nOne child or a hundred is the same step: a single child is a set of one.\nBuilding the single case on its own is what hides the questions a set asks —\nwhich items are in play, where each runs, what each may spend, and what they\nall finished as — and every one of those is the parent's own state, not\nsomething a tool could answer.\n\nDelegation is re-enterable. A child already at its terminal is not run again,\nso a second round costs only what actually moved, and a parent resumed after\na park does not redo its finished children."

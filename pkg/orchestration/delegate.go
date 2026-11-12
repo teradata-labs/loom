@@ -492,7 +492,7 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 	// come down the tree from the top, and a parent that has re-placed itself —
 	// a hole that made itself a unit for the task loop it delegates to — hands
 	// its own values down, not the top's.
-	ctx = handDown(ctx, inheritedRunVars(ctx, state.vars))
+	ctx = handDown(ctx, inheritedRunVars(ctx, state.vars, d.GetInherit()))
 	// What a child started opens with is the turn before it: the words this
 	// state was entered with for the first, and, one after another, what the
 	// child before it ended with. A child taken up where it stopped opens with
@@ -942,9 +942,16 @@ func summarise(done map[string]string) string {
 }
 
 // inheritedRunVars is the run's placing variables as the parent now holds
-// them: what came down from above, overridden by anything the parent's own
-// states have set.
-func inheritedRunVars(ctx context.Context, parentVars map[string]string) map[string]string {
+// them: what came down from above, overridden by the variables the delegating
+// state declares (DelegateState.inherit) as the parent's own states have set
+// them.
+//
+// Which of a parent's variables place its children is the spec's to say: the
+// engine knows no variable by name. A name the spec does not list is not
+// handed down, however the parent came to hold it — what a step gives the
+// next is its handover, the message in flight, never a value substituted into
+// the child's text.
+func inheritedRunVars(ctx context.Context, parentVars map[string]string, declared []string) map[string]string {
 	out := map[string]string{}
 	for k, v := range RunVarsFromContext(ctx) {
 		// What the engine keeps for a machine — its lists, its children's
@@ -957,10 +964,10 @@ func inheritedRunVars(ctx context.Context, parentVars map[string]string) map[str
 		}
 		out[k] = v
 	}
-	// Where the child works is the parent's to say, and that is all a parent
-	// hands down: what a step gives the next is its handover, the message in
-	// flight, never a value substituted into the child's text.
-	for _, k := range []string{"ws", "unit_dir", "tera_home", "feature"} {
+	for _, k := range declared {
+		if strings.HasPrefix(k, ownPrefix) {
+			continue
+		}
 		if v := parentVars[k]; v != "" {
 			out[k] = v
 		}
@@ -1091,8 +1098,12 @@ const ownPrefix = "__"
 // decision comes back, and is taken up with that decision. Every other stop is
 // on the child's own record.
 
+// keptPrefix opens the name of every variable a state holds a kept child
+// under.
+const keptPrefix = "__kept:"
+
 // keptKey is where a state holds a child that parked the tree for a person.
-func keptKey(state string) string { return "__kept:" + state }
+func keptKey(state string) string { return keptPrefix + state }
 
 // keptChild is a child a state holds where it stopped: the item it was
 // delegated for, its checkpoint, and the decision it is taken up with.

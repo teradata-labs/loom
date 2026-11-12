@@ -904,6 +904,18 @@ func convertStateMachinePattern(spec map[string]interface{}, logger *zap.Logger)
 					body.Vars[k] = fmt.Sprint(val)
 				}
 			}
+			// The parent's variables its children are handed, by name.
+			if v, ok := raw["inherit"]; ok {
+				names, ok := v.([]interface{})
+				if !ok {
+					return nil, fmt.Errorf("%w: state %q delegate inherit must be a list of variable names", ErrInvalidWorkflow, name)
+				}
+				for _, n := range names {
+					if s := strings.TrimSpace(fmt.Sprint(n)); s != "" {
+						body.Inherit = append(body.Inherit, s)
+					}
+				}
+			}
 			st.Body = &loomv1.WorkflowState_Delegate{Delegate: body}
 		}
 		if bodies > 1 {
