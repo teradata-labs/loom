@@ -306,7 +306,10 @@ func (e *StateMachineExecutor) ended(ctx context.Context, startTime time.Time, s
 // holds no copy of the machine. A run goes on under a definition changed
 // since it stopped; the one thing a changed definition can refuse is the
 // position — a run standing in a state the definition no longer has stays
-// where it is, and the refusal names the state.
+// where it is, and the refusal names the state. No fingerprint of the machine
+// is kept or compared (WorkflowCheckpoint.config_fingerprint is empty for a
+// state machine): a host that must not resume a run on an edited workflow
+// checks that itself before it calls ResumeWorkflow.
 func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) (*loomv1.WorkflowResult, error) {
 	startTime := time.Now()
 

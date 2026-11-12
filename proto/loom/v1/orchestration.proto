@@ -265,8 +265,17 @@ message WorkflowCheckpoint {
   // checkpoint was taken against, for a pipeline or iterative workflow.
   // Resume MUST verify this matches the pattern it is resuming with —
   // resuming against an edited workflow is how unreviewed changes would get
-  // executed. Empty for a state machine, whose checkpoint is a position in
-  // the machine and is resumed on the machine as it is defined then.
+  // executed.
+  //
+  // Empty for a state machine. A state-machine checkpoint is a position in
+  // the machine and what the run has worked out; it holds no copy and no
+  // fingerprint of the machine, and the engine resumes it on the machine as
+  // it is defined then. The engine checks one thing: the state the run stands
+  // at must still exist. It does not detect any other edit — a changed route,
+  // prompt, tool, gate or ceiling takes effect on the resumed run without a
+  // review. A host that must not resume on an edited workflow has to check
+  // that itself: store its own fingerprint of the workflow beside the
+  // checkpoint when it persists it, and compare before it calls resume.
   string config_fingerprint = 2;
 
   // Resolved workflow ID of the original run (keeps stage session IDs
