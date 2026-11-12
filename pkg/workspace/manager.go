@@ -29,7 +29,9 @@ var ErrPersonalNoRepos = errors.New("workspace: the personal workspace does not 
 type Manager struct {
 	Store Store
 
-	// Root is where workspace directories are created: Root/<name>.
+	// Root is where workspace directories are created:
+	// Root/<OwnerDir(owner)>/<workspace id>. The name a user gives a workspace
+	// is a label on the row and is never part of the path.
 	Root string
 
 	// Pool holds tera's own clones.
@@ -56,28 +58,67 @@ func New(store Store, root, poolRoot string) *Manager {
 // immediately, empty pack — onboarding fills it later, if the work earns it.
 func (m *Manager) Create(ctx context.Context, owner, name string, kind Kind) (*Workspace, error) {
 	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, errors.New("workspace: name is required")
+	if err := validateName(name); err != nil {
+		return nil, err
 	}
 	if !kind.Valid() {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidKind, kind)
 	}
-	ws := &Workspace{
-		ID:          m.ids(),
+	return m.create(ctx, &Workspace{
 		OwnerUserID: owner,
 		Name:        name,
 		Kind:        kind,
-		RootPath:    filepath.Join(m.Root, name),
 		Status:      StatusActive,
 		Config:      map[string]any{},
+	})
+}
+
+// create gives ws its id and its directory, lays the directory out and writes
+// the row. Create and EnsurePersonal both end here, so there is one place that
+// decides where a workspace lives.
+//
+// The directory is made new: a directory that already exists at the path is an
+// error, never adopted. If the store then refuses the row (a duplicate name),
+// the directory this call made is removed again.
+func (m *Manager) create(ctx context.Context, ws *Workspace) (*Workspace, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if err := m.layout(ws.RootPath); err != nil {
+	ws.ID = m.ids()
+	root, err := m.rootFor(ws.OwnerUserID, ws.ID)
+	if err != nil {
+		return nil, err
+	}
+	ws.RootPath = root
+	if err := os.MkdirAll(filepath.Dir(root), 0o750); err != nil {
+		return nil, fmt.Errorf("workspace layout: %w", err)
+	}
+	if err := os.Mkdir(root, 0o750); err != nil {
+		return nil, fmt.Errorf("workspace layout: %w", err)
+	}
+	if err := m.layout(root); err != nil {
+		_ = os.RemoveAll(root)
 		return nil, err
 	}
 	if err := m.Store.Create(ctx, ws); err != nil {
+		_ = os.RemoveAll(root)
 		return nil, err
 	}
 	return ws, nil
+}
+
+// rootFor is the directory of one workspace: the workspace id under the
+// owner's component under Root. The id comes from this manager and is checked
+// all the same, so that nothing but one safe component is ever joined on.
+func (m *Manager) rootFor(owner, id string) (string, error) {
+	if !safeComponent(id) {
+		return "", fmt.Errorf("workspace: id %q cannot be a directory name", id)
+	}
+	root := filepath.Join(m.Root, OwnerDir(owner), id)
+	if !within(m.Root, root) {
+		return "", fmt.Errorf("workspace: directory for %q is outside the root", id)
+	}
+	return root, nil
 }
 
 // EnsurePersonal returns the owner's personal workspace, creating it on first
@@ -91,20 +132,15 @@ func (m *Manager) EnsurePersonal(ctx context.Context, owner string) (*Workspace,
 	if !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
-	ws = &Workspace{
-		ID:          m.ids(),
+	ws, err = m.create(ctx, &Workspace{
 		OwnerUserID: owner,
 		Name:        PersonalName,
 		Kind:        KindScratch,
-		RootPath:    filepath.Join(m.Root, PersonalName),
 		IsPersonal:  true,
 		Status:      StatusActive,
 		Config:      map[string]any{},
-	}
-	if err := m.layout(ws.RootPath); err != nil {
-		return nil, err
-	}
-	if err := m.Store.Create(ctx, ws); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 	if _, err := m.Store.AdoptUnboundSessions(ctx, owner, ws.ID); err != nil {
