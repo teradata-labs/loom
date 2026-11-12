@@ -10,6 +10,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/teradata-labs/loom/pkg/observability"
 	pg "github.com/teradata-labs/loom/pkg/storage/postgres"
@@ -211,13 +212,20 @@ func TestStoreConformance_Postgres(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, m.MigrateUp(ctx))
 
-	// A clean slate: this suite asserts on counts.
-	_, err = pool.Exec(ctx, `DELETE FROM workspace_repos; DELETE FROM sessions; DELETE FROM workspaces`)
+	// A clean slate: this suite asserts on counts. TRUNCATE, not DELETE: when
+	// the test role owns the tables and is not a superuser, row security hides
+	// every row from a DELETE that names no user.
+	_, err = pool.Exec(ctx, `TRUNCATE workspace_repos, workspaces, sessions CASCADE`)
 	require.NoError(t, err)
 
 	storeConformance(t, NewPostgresStore(pool), func(t *testing.T, id, owner string) {
 		t.Helper()
-		_, err := pool.Exec(ctx, `INSERT INTO sessions (id, user_id) VALUES ($1, $2)`, id, owner)
+		// Under the owner's identity, as the session store writes it: row
+		// security refuses a session row written for somebody else.
+		err := pg.ExecInTx(pg.ContextWithUserID(ctx, owner), pool, func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO sessions (id, user_id) VALUES ($1, $2)`, id, owner)
+			return err
+		})
 		require.NoError(t, err)
 	})
 }
