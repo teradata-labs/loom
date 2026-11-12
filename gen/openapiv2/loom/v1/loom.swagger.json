@@ -10154,7 +10154,7 @@
         },
         "checkpoint": {
           "type": "boolean",
-          "description": "Write a checkpoint before the move. The engine's own, not a tool: it\ncaptures the sessions a resumed run will still find, which is why it\nhappens before any dismissal on the same edge."
+          "description": "Write a checkpoint on this edge. The engine's own, not a tool. It is\nwritten once the edge is walked, after its dismissals and its hook, and\nbefore the state it enters runs. It stands at that state and holds the\nwords and the list the state is entered with. A session the edge\ndismissed is still in storage, where a resumed run finds it."
         },
         "enter": {
           "type": "string",

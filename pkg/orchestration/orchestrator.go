@@ -93,10 +93,13 @@ type StopObserver interface {
 }
 
 // CheckpointObserver keeps the checkpoint an edge marked checkpoint writes, at
-// the moment it is written — before the move and before any dismissal on the
-// same edge, so it describes the sessions a run resumed from it will find. The
-// engine keeps no checkpoint itself; an observer that does not implement this
-// is not told, and the walk goes on.
+// the moment it is written: once the edge is walked — its dismissals and its
+// hook have run — and before the state it enters runs. The checkpoint stands
+// at that state and holds the words and the list the state is entered with. A
+// session the edge dismissed is still in storage, where a run resumed from the
+// checkpoint finds it. The checkpoint is the observer's own copy: the walk
+// does not write into it afterwards. The engine keeps no checkpoint itself; an
+// observer that does not implement this is not told, and the walk goes on.
 type CheckpointObserver interface {
 	Checkpointed(ctx context.Context, ckpt *loomv1.WorkflowCheckpoint)
 }

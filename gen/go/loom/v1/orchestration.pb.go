@@ -4378,9 +4378,11 @@ type Transition struct {
 	Dismiss []string `protobuf:"bytes,3,rep,name=dismiss,proto3" json:"dismiss,omitempty"`
 	// Side effect fired before the move, as a tool call.
 	Hook *ToolState `protobuf:"bytes,4,opt,name=hook,proto3" json:"hook,omitempty"`
-	// Write a checkpoint before the move. The engine's own, not a tool: it
-	// captures the sessions a resumed run will still find, which is why it
-	// happens before any dismissal on the same edge.
+	// Write a checkpoint on this edge. The engine's own, not a tool. It is
+	// written once the edge is walked, after its dismissals and its hook, and
+	// before the state it enters runs. It stands at that state and holds the
+	// words and the list the state is entered with. A session the edge
+	// dismissed is still in storage, where a resumed run finds it.
 	Checkpoint bool `protobuf:"varint,5,opt,name=checkpoint,proto3" json:"checkpoint,omitempty"`
 	// Where the child loop of the state this edge enters takes up, when that
 	// child ran to done before: the step named here, which runs its last child

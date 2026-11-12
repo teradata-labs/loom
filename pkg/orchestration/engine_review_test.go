@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/shuttle"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -213,4 +214,122 @@ func TestTheMoveOutOfAnApprovedGateReachesTheObserver(t *testing.T) {
 	assert.Equal(t, []string{"e3-gate-move: A -go-> B", "e3-gate-move: B -stop-> DONE"}, host.seen(),
 		"the host was not told of the move out of the gated state")
 	assert.Equal(t, "2", result.GetMetadata()["transitions"], "the move out of the gated state is counted once")
+}
+
+// toolsBy answers each tool call with what the test scripts for it, and
+// records the calls in order with the message each was handed.
+type toolsBy struct {
+	mu    sync.Mutex
+	say   func(tool string, params map[string]interface{}) string
+	calls []string
+}
+
+func (b *toolsBy) Execute(_ context.Context, tool string, params map[string]interface{}) (*shuttle.Result, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	message, _ := params[ParamMessage].(string)
+	b.calls = append(b.calls, tool+": "+message)
+	return &shuttle.Result{Success: true, Data: b.say(tool, params)}, nil
+}
+
+func (b *toolsBy) made() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.calls...)
+}
+
+// planThenFan is a plan step whose edge into a list state is marked
+// checkpoint. The plan hands the list state its words and its list; a later
+// step sets a variable.
+func planThenFan() *loomv1.WorkflowPattern {
+	child := wrap(&loomv1.StateMachinePattern{
+		EntryState: "BUILD",
+		States: map[string]*loomv1.WorkflowState{
+			"BUILD": {Body: actionState("build"), Route: map[string]*loomv1.Transition{"built": to("DONE")}},
+			"DONE":  {Terminal: true},
+		},
+	})
+	p := wrap(&loomv1.StateMachinePattern{
+		EntryState: "PLAN",
+		States: map[string]*loomv1.WorkflowState{
+			"PLAN": {
+				Body:  agentState("planner", "plan the work"),
+				Vocab: []string{"planned"},
+				Route: map[string]*loomv1.Transition{
+					"planned": {Target: &loomv1.Transition_NextState{NextState: "FAN"}, Checkpoint: true},
+				},
+			},
+			"FAN": {
+				Body: &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{
+					Workflow: child, ItemsKey: "items", MaxParallel: 1,
+				}},
+				Route: map[string]*loomv1.Transition{FannedSignal: to("WRAP")},
+			},
+			"WRAP": {Body: actionState("wrap"), Route: map[string]*loomv1.Transition{"wrapped": to("END")}},
+			"END":  {Terminal: true},
+		},
+	})
+	p.WorkflowId = "e4-edge"
+	return p
+}
+
+func planTools() *toolsBy {
+	return &toolsBy{say: func(tool string, _ map[string]interface{}) string {
+		if tool == "wrap" {
+			return `{"signal":"wrapped","vars":{"later":"set-after-the-edge"}}`
+		}
+		return `{"signal":"built"}`
+	}}
+}
+
+const thePlan = "the plan: build a, then b\n" + `{"signal":"planned","items":"a,b"}`
+
+// An edge checkpoint is the walk at the state the edge enters. It holds the
+// words and the list that state is entered with, it is a copy the walk does
+// not write into afterwards, and writing it leaves the walk's own variables
+// alone. A run taken up from it enters the state as the walk did.
+func TestAnEdgeCheckpointHoldsWhatTheNextStateIsEnteredWith(t *testing.T) {
+	t.Parallel()
+
+	store := machineStore(t)
+	host := &keepsCheckpoints{}
+	tools := planTools()
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		ToolExecutor: tools, RunObserver: host})
+	orch.RegisterAgent("planner", machineAgent(t, "planner", store, newRecordingLLMProvider(thePlan)))
+
+	result, err := orch.ExecutePattern(WithInitialMessage(context.Background(), "what the run was started with"), planThenFan())
+	require.NoError(t, err)
+	require.Equal(t, "END", result.GetMetadata()["terminal_state"])
+	require.Len(t, host.saved, 1, "the edge's checkpoint did not reach the host")
+	ckpt := host.saved[0]
+
+	assert.Equal(t, []string{"FAN"}, ckpt.GetStatePath(), "the checkpoint stands at the state the edge enters")
+	assert.Equal(t, "the plan: build a, then b", ckpt.GetVars()[messageKey],
+		"the checkpoint does not hold the words the next state is entered with")
+	assert.Equal(t, "a,b", ckpt.GetVars()[listKeyFor("FAN")], "the checkpoint does not hold the list the next state walks")
+
+	// The walk went on after the edge. None of what it did then is in the
+	// checkpoint the host was handed.
+	assert.NotContains(t, ckpt.GetVars(), "later", "the walk wrote a variable into a checkpoint already handed over")
+	assert.NotContains(t, ckpt.GetVars(), outcomesKeyFor("FAN"), "the walk wrote its children's outcomes into a checkpoint already handed over")
+	assert.Len(t, ckpt.GetAllResults(), 1, "the checkpoint holds the results up to the edge, and no more")
+
+	// Writing the checkpoint does not write into the walk.
+	assert.NotContains(t, resultVars(t, result), messageKey, "building a checkpoint left its note in the walk's variables")
+
+	// A run that died after the edge is taken up from the checkpoint: the list
+	// state runs its children, the first one opening with the plan's words.
+	again := planTools()
+	orch2 := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: again})
+	unasked := newRecordingLLMProvider()
+	orch2.RegisterAgent("planner", machineAgent(t, "planner", store, unasked))
+	resumed, err := orch2.ResumeWorkflow(context.Background(), planThenFan(), ckpt,
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.NoError(t, err)
+	assert.Equal(t, "END", resumed.GetMetadata()["terminal_state"])
+	assert.Empty(t, unasked.recordedPrompts(), "the state before the edge ran again")
+	calls := again.made()
+	require.Len(t, calls, 3, "two children and the step after them")
+	assert.Equal(t, "build: the plan: build a, then b", calls[0], "the first child did not open with the words the edge carried")
 }

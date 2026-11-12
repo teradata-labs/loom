@@ -682,6 +682,11 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	default:
 		state.message = handoff(output, e.listField(next))
 	}
+	if st.GetRoute()[normalizeSignal(signal)].GetCheckpoint() {
+		if err := e.edgeCheckpoint(ctx, state, next); err != nil {
+			return false, e.suspendOnError(ctx, state, err)
+		}
+	}
 	var spent float64
 	for _, r := range state.allResults[state.entered:] {
 		if r.Cost != nil {
@@ -915,8 +920,10 @@ func (e *StateMachineExecutor) escalateFailure(state *machineState, word string,
 // a human or supervising agent must.
 var errUnroutable = errors.New("signal is not in the state's route")
 
-// resolveTransition walks the edge — hook, dismissals, then the move — and
-// returns the state to enter next.
+// resolveTransition walks the edge — dismissals, hook, then the move — and
+// returns the state to enter next. An edge marked checkpoint is recorded by
+// leave once the edge is walked (edgeCheckpoint), not here: only then are the
+// destination, the words and the list of the state being entered known.
 func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *machineState, st *loomv1.WorkflowState, from, signal, output string) (string, error) {
 	tr, ok := st.GetRoute()[normalizeSignal(signal)]
 	if !ok {
@@ -925,28 +932,6 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 			zap.String("signal", signal),
 			zap.Strings("legal", routeKeys(st)))
 		return "", fmt.Errorf("%w: state %q emitted %q, legal signals are %v", errUnroutable, from, signal, routeKeys(st))
-	}
-
-	// Order matters: the checkpoint is written before any dismissal on the same
-	// edge, so a resumed run finds the sessions the checkpoint described. It
-	// records the state the edge enters, so a run that dies after crossing it
-	// is taken up there rather than at the state it already finished. A
-	// destination a tool computes is not known yet; that checkpoint records
-	// the state being left, and the run is taken up there.
-	if tr.GetCheckpoint() {
-		// The record is of this walk standing where it will be taken up: a copy
-		// that differs only in that, sharing the walk's variables and results.
-		at := *state
-		if dest := tr.GetNextState(); dest != "" {
-			at.current = dest
-		}
-		ckpt, err := e.buildCheckpoint(ctx, &at, loomv1.SuspendReason_SUSPEND_REASON_UNSPECIFIED, nil)
-		if err != nil {
-			return "", fmt.Errorf("transition checkpoint failed: %w", err)
-		}
-		if keeper, ok := e.orchestrator.observer.(CheckpointObserver); ok {
-			keeper.Checkpointed(ctx, ckpt)
-		}
 	}
 
 	for _, name := range tr.GetDismiss() {
@@ -1459,16 +1444,65 @@ func (e *StateMachineExecutor) suspend(ctx context.Context, state *machineState,
 	return &WorkflowSuspended{Checkpoint: ckpt}
 }
 
+// edgeCheckpoint hands the host the checkpoint of an edge marked checkpoint:
+// the walk as it stands once the edge is walked, at the state the edge enters.
+// leave calls it after the words and the list for that state are settled, so
+// a run that dies after the edge and is taken up from this checkpoint enters
+// the state with what the walk would have entered it with. The edge's hook
+// and dismissals have run by then; a dismissed conversation is still in
+// storage, where a resumed run finds it.
+func (e *StateMachineExecutor) edgeCheckpoint(ctx context.Context, state *machineState, next string) error {
+	// The record is of this walk standing where it will be taken up: a copy
+	// that differs only in that. buildCheckpoint copies what it reads.
+	at := *state
+	at.current = next
+	ckpt, err := e.buildCheckpoint(ctx, &at, loomv1.SuspendReason_SUSPEND_REASON_UNSPECIFIED, nil)
+	if err != nil {
+		return fmt.Errorf("transition checkpoint failed: %w", err)
+	}
+	if keeper, ok := e.orchestrator.observer.(CheckpointObserver); ok {
+		keeper.Checkpointed(ctx, ckpt)
+	}
+	return nil
+}
+
+// buildCheckpoint is the walk as a checkpoint: where it stands, what it has
+// worked out and what it has spent. Every park and every edge checkpoint is
+// built here.
+//
+// The checkpoint is a copy. Its maps and lists are not the walk's: an edge
+// checkpoint is handed to the host while the walk goes on, and a walk that
+// wrote into a checkpoint already handed over would change a record the host
+// believes is settled. For the same reason nothing here writes into the walk:
+// the words the state was entered with go into the checkpoint's variables
+// only.
 func (e *StateMachineExecutor) buildCheckpoint(ctx context.Context, state *machineState, reason loomv1.SuspendReason, gate *loomv1.HITLGateRequest) (*loomv1.WorkflowCheckpoint, error) {
+	vars := make(map[string]string, len(state.vars)+1)
+	for k, v := range state.vars {
+		vars[k] = v
+	}
 	// A park keeps the words the state it stopped at was entered with: taken
 	// up from the park, the state reads them again.
-	if state.vars == nil {
-		state.vars = map[string]string{}
-	}
 	if state.message != "" {
-		state.vars[messageKey] = state.message
+		vars[messageKey] = state.message
 	} else {
-		delete(state.vars, messageKey)
+		delete(vars, messageKey)
+	}
+	snapshots := make([]*loomv1.CheckpointStageSnapshot, len(state.snapshots))
+	for i, snap := range state.snapshots {
+		snapshots[i] = proto.Clone(snap).(*loomv1.CheckpointStageSnapshot)
+	}
+	results := make([]*loomv1.AgentResult, len(state.allResults))
+	for i, r := range state.allResults {
+		results[i] = proto.Clone(r).(*loomv1.AgentResult)
+	}
+	models := make(map[string]string, len(state.modelsUsed))
+	for k, v := range state.modelsUsed {
+		models[k] = v
+	}
+	revisions := make(map[string]int32, len(state.gateRevisions))
+	for k, v := range state.gateRevisions {
+		revisions[k] = v
 	}
 	return &loomv1.WorkflowCheckpoint{
 		CheckpointVersion:  CheckpointVersion,
@@ -1476,14 +1510,14 @@ func (e *StateMachineExecutor) buildCheckpoint(ctx context.Context, state *machi
 		PatternType:        "state_machine",
 		StatePath:          []string{state.current},
 		SuspendReason:      reason,
-		StageSnapshots:     state.snapshots,
-		AllResults:         state.allResults,
-		ModelsUsed:         state.modelsUsed,
-		GateRevisionCounts: state.gateRevisions,
+		StageSnapshots:     snapshots,
+		AllResults:         results,
+		ModelsUsed:         models,
+		GateRevisionCounts: revisions,
 		PendingGate:        gate,
 		GrantedCostUsd:     state.costCeiling,
 		GrantedTransitions: state.transitionCeiling,
-		Vars:               state.vars,
+		Vars:               vars,
 		SharedMemory:       snapshotWorkflowMemory(ctx, e.orchestrator),
 		CreatedAtMs:        time.Now().UnixMilli(),
 	}, nil
