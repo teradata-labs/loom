@@ -8,6 +8,8 @@ package orchestration
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -647,4 +649,72 @@ func TestAChildSentBackInCanChangeWhatItWorkedOut(t *testing.T) {
 	require.NotNil(t, again, "the child sent back in ran to done")
 	assert.Equal(t, "2", again["cursor"], "a child sent back in could not change a variable it had worked out itself")
 	assert.Equal(t, "given-by-the-parent", again["unit"], "a child's model changed a variable its parent gave it")
+}
+
+// A machine's agent_dir is spelled with the run's variables, and a variable
+// may be a model's words. The directory is held to the run's own folder and
+// the folders the host started the run with: one that climbs out, or names a
+// folder nobody gave the run, stops the step before the seat takes its turn.
+func TestAnAgentDirOutsideTheRunsFoldersStopsTheStep(t *testing.T) {
+	t.Parallel()
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	run, ws := filepath.Join(root, "run"), filepath.Join(root, "ws")
+
+	tests := []struct {
+		name     string
+		agentDir string
+		repo     string // what a state of the run set {repo} to
+		told     string // the folder the seat is told, when the step runs
+	}{
+		{name: "a variable that climbs out of the run's folder", agentDir: "repos/{repo}", repo: "../../../etc"},
+		{name: "a variable that names an absolute folder", agentDir: "{repo}", repo: "/etc"},
+		{name: "a variable that climbs out of the run's own directory", agentDir: "{loom_dir}/{repo}", repo: "../outside"},
+		{name: "a variable that climbs out of a folder the host gave", agentDir: "{ws}/{repo}", repo: "../../etc"},
+		{name: "a folder beneath the run's own", agentDir: "repos/{repo}", repo: "loom", told: filepath.Join(run, "repos", "loom")},
+		{name: "a folder beneath one the host gave", agentDir: "{ws}/{repo}", repo: "loom", told: filepath.Join(ws, "loom")},
+		{name: "the folder the host gave", agentDir: "{ws}", repo: "unused", told: ws},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := machineStore(t)
+			seat := newRecordingLLMProvider("looked\ndone")
+			set, err := json.Marshal(map[string]any{"signal": "set", "vars": map[string]string{"repo": tt.repo}})
+			require.NoError(t, err)
+			tools := &toolsBy{say: func(string, map[string]interface{}) string { return string(set) }}
+			orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+			orch.RegisterAgent("looker", machineAgent(t, "looker", store, seat))
+			p := wrap(&loomv1.StateMachinePattern{
+				EntryState: "SET", Dir: run, AgentDir: tt.agentDir,
+				States: map[string]*loomv1.WorkflowState{
+					"SET": {Body: actionState("set"), Route: map[string]*loomv1.Transition{"set": to("LOOK")}},
+					"LOOK": {
+						Body:  agentState("looker", "look around"),
+						Vocab: []string{"done"},
+						Route: map[string]*loomv1.Transition{"done": to("END")},
+					},
+					"END": {Terminal: true},
+				},
+			})
+			p.WorkflowId = fmt.Sprintf("e7-%d", i)
+
+			_, err = orch.ExecutePattern(WithRunVars(context.Background(), map[string]string{"ws": ws}), p)
+			if tt.told != "" {
+				require.NoError(t, err)
+				require.Len(t, seat.recordedPrompts(), 1)
+				assert.Contains(t, seat.recordedPrompts()[0], "Working folder for this step: "+tt.told+"\n",
+					"the seat was not told the folder its spec declares")
+				return
+			}
+			var stopped *WorkflowSuspended
+			require.ErrorAs(t, err, &stopped, "a step placed outside the run's folders must stop the run")
+			assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_ERROR, stopped.Checkpoint.GetSuspendReason())
+			assert.Equal(t, []string{"LOOK"}, stopped.Checkpoint.GetStatePath())
+			assert.Contains(t, stopped.Checkpoint.GetError(), fmt.Sprintf("agent_dir %q", tt.agentDir))
+			assert.Empty(t, seat.recordedPrompts(), "the seat took its turn in a folder outside the run's")
+		})
+	}
 }

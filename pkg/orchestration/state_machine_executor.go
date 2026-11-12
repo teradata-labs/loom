@@ -230,6 +230,7 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 	if err := e.validate(ctx); err != nil {
 		return nil, &NotWalkable{err}
 	}
+	ctx = withHostDirs(ctx)
 
 	state := &machineState{
 		current:           entryOf(ctx, e.pattern),
@@ -286,6 +287,8 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	if err := e.validate(ctx); err != nil {
 		return nil, &NotWalkable{err}
 	}
+
+	ctx = withHostDirs(ctx)
 
 	if ckpt == nil {
 		return nil, fmt.Errorf("resume: no checkpoint")
@@ -1084,11 +1087,49 @@ func stepMarker(state string) string {
 	return "Step " + state + "\n\n"
 }
 
+// hostDirsKey carries the folders the host named when it started the top run
+// of a tree: every absolute path among the variables that run was started
+// with. They go down the tree unchanged, whatever each parent gives its
+// children.
+type hostDirsKey struct{}
+
+// withHostDirs notes the host's folders, once, where the top run of a tree is
+// started or resumed. A run below it finds them already noted and keeps them:
+// what a parent gives a child is spelled from variables a model may have
+// written, and is not the host's word.
+func withHostDirs(ctx context.Context) context.Context {
+	if _, noted := ctx.Value(hostDirsKey{}).([]string); noted {
+		return ctx
+	}
+	dirs := []string{}
+	for _, v := range RunVarsFromContext(ctx) {
+		if filepath.IsAbs(v) {
+			dirs = append(dirs, filepath.Clean(v))
+		}
+	}
+	sort.Strings(dirs)
+	return context.WithValue(ctx, hostDirsKey{}, dirs)
+}
+
+// within says dir is root or a folder beneath it. Both are absolute and clean.
+func within(root, dir string) bool {
+	rel, err := filepath.Rel(root, dir)
+	return err == nil && filepath.IsLocal(rel)
+}
+
 // agentDir is the directory this machine's agent states work in, as its spec
 // declares it: written with the run's variables, and beneath the run's own
 // directory when relative. Empty when the spec declares none. A variable the
 // run does not have is an error — a directory half-named is no directory.
-func (e *StateMachineExecutor) agentDir(vars map[string]string) (string, error) {
+//
+// The directory is contained, by the rule a child's folder is held to
+// (childDir): it is spelled with variables, and a variable may be a model's
+// words. A relative directory must stay beneath the run's own. An absolute
+// one must be the run's own directory, a folder the host started the run with
+// (withHostDirs), or a folder beneath one of those. Anything else — a
+// variable that climbs out with "..", or names "/etc" — is refused, and the
+// step does not run.
+func (e *StateMachineExecutor) agentDir(ctx context.Context, vars map[string]string) (string, error) {
 	declared := strings.TrimSpace(e.pattern.GetAgentDir())
 	if declared == "" {
 		return "", nil
@@ -1097,10 +1138,26 @@ func (e *StateMachineExecutor) agentDir(vars map[string]string) (string, error) 
 	if strings.ContainsAny(dir, "{}") {
 		return "", fmt.Errorf("agent_dir %q names a variable this run does not have", declared)
 	}
-	if !filepath.IsAbs(dir) && e.dir != "" {
-		dir = filepath.Join(e.dir, dir)
+	if !filepath.IsAbs(dir) {
+		if dir != "" && !filepath.IsLocal(dir) {
+			return "", fmt.Errorf("agent_dir %q is %q, which is not under the run's folder", declared, dir)
+		}
+		if e.dir != "" {
+			dir = filepath.Join(e.dir, dir)
+		}
+		return filepath.Clean(dir), nil
 	}
-	return filepath.Clean(dir), nil
+	dir = filepath.Clean(dir)
+	roots, _ := ctx.Value(hostDirsKey{}).([]string)
+	if filepath.IsAbs(e.dir) {
+		roots = append([]string{filepath.Clean(e.dir)}, roots...)
+	}
+	for _, root := range roots {
+		if within(root, dir) {
+			return dir, nil
+		}
+	}
+	return "", fmt.Errorf("agent_dir %q is %q, which is not under the run's folder or a folder the run was started with", declared, dir)
 }
 
 // seatBusyRetry is how long a step waits before trying again a seat whose
@@ -1170,7 +1227,7 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 	// Where this machine's agents work is its spec's to say. The turn's tools
 	// start there, and the step is told the same directory — one declaration,
 	// enforced and stated, so the two cannot differ.
-	agentDir, err := e.agentDir(state.vars)
+	agentDir, err := e.agentDir(ctx, state.vars)
 	if err != nil {
 		return "", "", fmt.Errorf("state %q: %w", name, err)
 	}
