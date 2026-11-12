@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Tools
 - **`shell_execute` batch mode.** Up to a fixed number of commands in one call, each in its own shell, all in parallel, rendered in submission order so the same batch renders the same bytes; each command has its own wall-clock budget and output byte budget.
 - **A turn says where it works.** `shuttle.ContextWithWorkDir` installs the turn's working directory on the context; `file_read`, `file_write` and `shell_execute` stand there instead of the directory they were built with.
-- **`table_profile`**: a table's shape in one call — row count, per-column profile, sample rows — composed from `ExecutionBackend` primitives and constructed by the embedder with its backend (not in `builtin.ByName`).
+- **`table_profile`**: a table's shape in one call — row count, per-column profile, sample rows. The embedder constructs it with its backend (it is not in `builtin.ByName`). It supports backends that accept double-quoted identifiers and `LIMIT`: DuckDB (tested), PostgreSQL and SQLite (not tested here). It does not support Teradata, SQL Server, Oracle or MySQL without `ANSI_QUOTES`. Each table has a 60-second deadline. The column profile reads at most 100,000 rows and says so when the table has more. Columns of document, binary and nested types get no distinct count. `SetTracer` gives it a tracer: one `tool.table_profile` span for each call and one `table_profile.table` span for each table.
 - **A tool can end the turn it ran in** by setting `agent.EndsTurnKey` on its result metadata.
 
 #### Agent turn: tool results bounded at arrival, in-loop fold, per-call accounting
