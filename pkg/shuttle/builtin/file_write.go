@@ -75,7 +75,7 @@ func (t *FileWriteTool) InputSchema() *shuttle.JSONSchema {
 				WithLength(nil, &maxContentLen),
 			"mode": shuttle.NewStringSchema("Write mode: 'create' (default; fail if exists), 'overwrite', or 'append'").
 				WithEnum("create", "overwrite", "append").
-				WithDefault("overwrite"),
+				WithDefault("create"),
 		},
 		[]string{},
 	)

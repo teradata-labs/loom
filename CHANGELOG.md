@@ -111,7 +111,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`behavior.context_relief_warning` and `Config.ContextReliefWarning` are removed**, with the context-window warning they enabled. Relief folds every G of growth — an absolute budget, not a share of the model's window — so there is no fill percentage to report, and the model is not told about its context budget: a budget signal pushes a model to cut corners, and the one context relief cannot shrink, a single step returning many results, is prevented by bounding each result as it arrives. An agent file that still sets the key loads; the key is ignored.
 - **The LLM retry policy is fixed, not configured.** `Config.Retry` and `RetryConfig` are gone; every call runs under the same backoff.
 - **Postgres migrations 000025–000027 are new.** `000024_task_attribution` keeps its number.
-- **`file_write` defaults to `overwrite`** (was `create`).
 - **Postgres migrations 000028–000030 are new.**
 
 ### Breaking Changes
