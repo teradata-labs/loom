@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The rest of the engine knows the pattern**: `validation`, the config loader's agent collection, HITL gates (a state has a path, not a number), interpolation, and the task board (one task per state; a machine is a graph, not an order).
 
 - **`pkg/loops`**: the run store — loop runs and agent runs in one table, steps with per-state cost, lease, checkpoint and status — over SQLite. A host fills `RunObserver` with it, so runs survive the process that started them.
-- **`pkg/workspace`**: workspaces as rows — a body of work, the repositories it spans, its sessions — with a repo pool, worktrees and a personal workspace per owner (migration 000030; sessions gain `workspace_id`).
+- **`pkg/workspace`**: workspaces as rows — a body of work, the repositories it spans, its sessions — with a repo pool, worktrees and a personal workspace per owner (migrations 000030 and 000031; sessions gain `workspace_id`).
 
 #### Sessions: one turn at a time, routing, run attribution
 - **One turn at a time per session.** A turn claims its session row before it touches it and releases it when it ends, on every path; a second turn is refused with `ErrSessionBusy`, and a claim left by a dead process is taken over. The claim is on the row (`turn_holder`, `turn_since`, `turns`), so it holds across agent objects and processes (migration 000029).
@@ -120,11 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Automatic graph memory is off.** Background extraction and recall injection put LLM bookkeeping calls on the message critical path; graph memory is reached through the explicit `graph_memory` tool.
 - **`behavior.context_relief_warning` and `Config.ContextReliefWarning` are removed**, with the context-window warning they enabled. Relief folds every G of growth — an absolute budget, not a share of the model's window — so there is no fill percentage to report, and the model is not told about its context budget: a budget signal pushes a model to cut corners, and the one context relief cannot shrink, a single step returning many results, is prevented by bounding each result as it arrives. An agent file that still sets the key loads; the key is ignored.
 - **The LLM retry policy is fixed, not configured.** `Config.Retry` and `RetryConfig` are gone; every call runs under the same backoff.
-- **Postgres migrations 000025–000027 are new.** `000024_task_attribution` keeps its number.
-- **Postgres migrations 000028–000030 are new.**
-
-### Breaking Changes
-
+- **Seven Postgres migrations are new: 000025–000031** (`accounting_columns`, `message_model`, `message_billing_detail`, `session_holding`, `session_turn_lock`, `workspaces`, `workspace_rls`). `000024_task_attribution` keeps its number. These are the numbers on this branch. `main` has since added its own migrations 000025–000029, so these seven get new numbers above `main`'s newest when the branch is merged, and the numbers in this file change with them.
 - **An undeclared `trigger.mode` now loads as `HYBRID`, not `MANUAL`.** With the mode enforced, the old default would have withheld from the model every skill that omits the field — in practice nearly all of them, since nothing read the mode before and no author chose `MANUAL` by writing nothing. `HYBRID` preserves how those skills behave today (the model may pull them; a slash command also invokes them). An embedder that wants a skill withheld must now declare `mode: MANUAL` on it.
 
 #### Usage and cost accounting
