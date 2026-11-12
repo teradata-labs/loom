@@ -1171,3 +1171,91 @@ func TestTwoChildrenOfOneTreeNeverShareAnID(t *testing.T) {
 		assert.Equal(t, "END", result.GetMetadata()["terminal_state"])
 	})
 }
+
+// An edge's hook and the tool that computes its destination run between
+// states. Each is traced under a span of its own, with the state the edge
+// leaves, the tool and the word that took the edge; a hook that fails marks
+// its span as an error.
+func TestEdgeToolsAreTraced(t *testing.T) {
+	t.Parallel()
+
+	edge := func() *loomv1.WorkflowPattern {
+		p := wrap(&loomv1.StateMachinePattern{
+			EntryState: "BUILD",
+			States: map[string]*loomv1.WorkflowState{
+				"BUILD": {
+					Body: actionState("build"),
+					Route: map[string]*loomv1.Transition{"built": {
+						Target: &loomv1.Transition_NextTool{NextTool: &loomv1.ToolState{Tool: "pick"}},
+						Hook:   &loomv1.ToolState{Tool: "commit"},
+					}},
+				},
+				"END": {Terminal: true},
+			},
+		})
+		p.WorkflowId = "e16"
+		return p
+	}
+	attrs := func(t *testing.T, tracer *observability.MockTracer, name string) map[string]interface{} {
+		t.Helper()
+		spans := tracer.GetSpansByName(name)
+		require.Len(t, spans, 1, "exactly one %s span", name)
+		return spans[0].Attributes
+	}
+
+	t.Run("a hook and a computed destination each have a span", func(t *testing.T) {
+		t.Parallel()
+		tracer := observability.NewMockTracer()
+		tools := &toolsBy{say: func(tool string, _ map[string]interface{}) string {
+			return map[string]string{"build": `{"signal":"built"}`, "commit": "", "pick": "END"}[tool]
+		}}
+		orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: tracer, ToolExecutor: tools})
+		result, err := orch.ExecutePattern(context.Background(), edge())
+		require.NoError(t, err)
+		require.Equal(t, "END", result.GetMetadata()["terminal_state"])
+
+		for name, tool := range map[string]string{toolAsHookName: "commit", toolAsNextName: "pick"} {
+			got := attrs(t, tracer, name)
+			assert.Equal(t, tool, got["tool.name"], "%s names its tool", name)
+			assert.Equal(t, "BUILD", got["state.name"], "%s names the state the edge leaves", name)
+			assert.Equal(t, "built", got["edge.signal"], "%s names the word that took the edge", name)
+			assert.Equal(t, "e16", got["workflow.id"], "%s names the run", name)
+		}
+		body := attrs(t, tracer, toolAsBodyName)
+		assert.Equal(t, "build", body["tool.name"], "a tool state's body is traced too")
+	})
+
+	t.Run("a hook that fails marks its span", func(t *testing.T) {
+		t.Parallel()
+		tracer := observability.NewMockTracer()
+		orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: tracer, ToolExecutor: failsAt{tool: "commit"}})
+		_, err := orch.ExecutePattern(context.Background(), edge())
+		var stopped *WorkflowSuspended
+		require.ErrorAs(t, err, &stopped, "a hook that fails stops the run at the state")
+
+		spans := tracer.GetSpansByName(toolAsHookName)
+		require.Len(t, spans, 1)
+		assert.Equal(t, observability.StatusError, spans[0].Status.Code, "the span of a hook that failed is an error")
+		assert.Contains(t, spans[0].Status.Message, "commit")
+		assert.Empty(t, tracer.GetSpansByName(toolAsNextName), "the destination is not computed after the hook failed")
+	})
+}
+
+// The span names under test, spelled out: the test must fail if a name
+// changes, because dashboards and queries are written against the names.
+const (
+	toolAsBodyName = "state_machine.tool"
+	toolAsHookName = "state_machine.hook"
+	toolAsNextName = "state_machine.next_tool"
+)
+
+// failsAt is a tool door at which one tool fails and every other reports
+// "built".
+type failsAt struct{ tool string }
+
+func (f failsAt) Execute(_ context.Context, name string, _ map[string]interface{}) (*shuttle.Result, error) {
+	if name == f.tool {
+		return nil, fmt.Errorf("%s: the remote refused the push", name)
+	}
+	return &shuttle.Result{Success: true, Data: `{"signal":"built"}`}, nil
+}

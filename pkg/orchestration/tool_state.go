@@ -56,11 +56,45 @@ type ToolExecutor interface {
 	Execute(ctx context.Context, toolName string, params map[string]interface{}) (*shuttle.Result, error)
 }
 
-// runTool invokes a tool state or an edge's hook and returns its signal and
-// output. The signal is read from the tool's output exactly as an agent's is,
-// so a deterministic body is not a trusted one: an unexpected signal from a
-// tool is unroutable in the same way.
-func (e *StateMachineExecutor) runTool(ctx context.Context, t *loomv1.ToolState, stateName, signal, message string, vars map[string]string) (string, string, error) {
+// The three places a state machine calls a tool. Each is the name of the span
+// the call is traced under.
+const (
+	// toolAsBody is a tool state's body.
+	toolAsBody = "state_machine.tool"
+	// toolAsHook is the side effect an edge fires before the move.
+	toolAsHook = "state_machine.hook"
+	// toolAsNext is the tool that computes an edge's destination.
+	toolAsNext = "state_machine.next_tool"
+)
+
+// runTool invokes a tool state, an edge's hook or the tool that computes an
+// edge's destination, and returns its signal and output. The signal is read
+// from the tool's output exactly as an agent's is, so a deterministic body is
+// not a trusted one: an unexpected signal from a tool is unroutable in the
+// same way.
+//
+// Every call is traced under the span its role names (toolAsBody, toolAsHook,
+// toolAsNext), with the state, the tool, and for an edge the word that took
+// it. A hook and a computed destination run between states, outside any
+// state's span: without a span of their own, a commit that hung on an edge
+// would show in a trace as time nobody spent.
+func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loomv1.ToolState, stateName, signal, message string, vars map[string]string) (_, _ string, err error) {
+	ctx, span := e.orchestrator.tracer.StartSpan(ctx, role)
+	defer e.orchestrator.tracer.EndSpan(span)
+	if span != nil {
+		span.SetAttribute("workflow.id", e.workflowID)
+		span.SetAttribute("state.name", stateName)
+		span.SetAttribute("tool.name", t.GetTool())
+		if signal != "" {
+			span.SetAttribute("edge.signal", signal)
+		}
+		defer func() {
+			if err != nil {
+				span.RecordError(err)
+			}
+		}()
+	}
+
 	if e.orchestrator.toolExecutor == nil {
 		return "", "", fmt.Errorf("state %q calls tool %q but no ToolExecutor is configured", stateName, t.GetTool())
 	}

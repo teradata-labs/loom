@@ -1001,7 +1001,7 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 	}
 
 	if hook := tr.GetHook(); hook != nil {
-		if _, _, err := e.runTool(ctx, hook, from, normalizeSignal(signal), output, state.vars); err != nil {
+		if _, _, err := e.runTool(ctx, toolAsHook, hook, from, normalizeSignal(signal), output, state.vars); err != nil {
 			return "", err
 		}
 	}
@@ -1017,7 +1017,7 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 		state.vars[enterChildKey(next)] = at
 	}
 	if computed := tr.GetNextTool(); computed != nil {
-		resolved, _, err := e.runTool(ctx, computed, from, normalizeSignal(signal), output, state.vars)
+		resolved, _, err := e.runTool(ctx, toolAsNext, computed, from, normalizeSignal(signal), output, state.vars)
 		if err != nil {
 			return "", err
 		}
@@ -1411,7 +1411,7 @@ func (e *StateMachineExecutor) fork(ctx context.Context, ag *agent.Agent, b *loo
 func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineState, t *loomv1.ToolState, name string) (string, string, error) {
 	startTime := time.Now()
 
-	signal, output, err := e.runTool(ctx, t, name, "", state.message, state.vars)
+	signal, output, err := e.runTool(ctx, toolAsBody, t, name, "", state.message, state.vars)
 	if err != nil {
 		return "", "", err
 	}
