@@ -276,17 +276,24 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	// An oversize result renders truncated with a tail naming where the rest
 	// is, so the producing tool itself is the only other door.
 	recallTool := shuttle.Tool(NewRecallTool(a))
-	// task_list: the session-internal checklist. Registered by default like
-	// the two above — base-advertised from turn one, suppressible via the
-	// WithoutBuiltinTool set. Its state lives on the session (types.TaskList),
-	// outside Messages, so context relief cannot touch it.
-	taskTool := shuttle.Tool(NewTaskListTool(a))
 	if a.prompts != nil {
 		recallTool = shuttle.NewPromptAwareTool(recallTool, a.prompts, "tools.recall")
-		taskTool = shuttle.NewPromptAwareTool(taskTool, a.prompts, "tools.task_list")
 	}
 	a.RegisterTool(recallTool)
-	a.RegisterTool(taskTool)
+
+	// task_list: the session's working checklist. Opt-in (WithTaskList, or
+	// "task_list" in the agent configuration's tools.builtin): an agent that
+	// does not ask for it keeps the tool surface it had. Registered through
+	// RegisterTool, so the WithoutBuiltinTool suppression set is honoured.
+	// Its state lives on the session (types.TaskList), outside Messages, so
+	// context relief cannot touch it.
+	if a.taskListEnabled {
+		taskTool := shuttle.Tool(NewTaskListTool(a))
+		if a.prompts != nil {
+			taskTool = shuttle.NewPromptAwareTool(taskTool, a.prompts, "tools.task_list")
+		}
+		a.RegisterTool(taskTool)
+	}
 
 	// Register graph_memory tool eagerly (not progressive disclosure).
 	// Unlike conversation_memory which depends on runtime state (L2 swap events),
@@ -635,7 +642,7 @@ func WithoutSelfCorrection() Option {
 // suppress multiple tools.
 //
 // Currently honoured for: graph_memory, task_board, recall, manage_skills,
-// load_pattern. Other tools either
+// load_pattern, task_list. Other tools either
 // are registered eagerly by the caller (cmd_serve) and can be omitted there,
 // or are not subject to suppression.
 func WithoutBuiltinTool(name string) Option {
@@ -647,6 +654,19 @@ func WithoutBuiltinTool(name string) Option {
 			a.suppressedBuiltinTools = make(map[string]bool)
 		}
 		a.suppressedBuiltinTools[name] = true
+	}
+}
+
+// WithTaskList gives the agent the task_list tool: the session's working
+// checklist, shown to the model on every step. It is opt-in. An agent built
+// without it has the same tool surface as before task_list existed.
+//
+// An embedder passes it to NewAgent. The registry passes it for an agent
+// whose configuration lists "task_list" in tools.builtin.
+// WithoutBuiltinTool("task_list") still hides the tool.
+func WithTaskList() Option {
+	return func(a *Agent) {
+		a.taskListEnabled = true
 	}
 }
 
@@ -838,25 +858,6 @@ func (a *Agent) advertisedTools(session *Session) []shuttle.Tool {
 
 	out = a.applySkillExcludedTools(out, session)
 	out = a.applyPermissionToolFilter(out)
-
-	// Experiment knob: LOOM_DISABLED_TOOLS="name,name" removes tools from the
-	// advertised set for A/B runs (e.g. file_read off, reads via the shell).
-	// Unset in any normal deployment.
-	if v := os.Getenv("LOOM_DISABLED_TOOLS"); v != "" {
-		off := make(map[string]bool)
-		for _, n := range strings.Split(v, ",") {
-			if n = strings.TrimSpace(n); n != "" {
-				off[n] = true
-			}
-		}
-		kept := out[:0]
-		for _, t := range out {
-			if !off[t.Name()] {
-				kept = append(kept, t)
-			}
-		}
-		out = kept
-	}
 
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name() < out[j].Name()
@@ -1904,6 +1905,11 @@ func (a *Agent) ChatWithProgress(ctx context.Context, sessionID string, userMess
 // the conversation is the router's next input, and recording that as `direct`
 // would put it on screen as something somebody said. The agent reads it either
 // way; only what is shown changes.
+//
+// The context is the turn's kind: every row the turn writes that names no
+// session_context of its own takes it (the assistant's messages, the tool
+// calls and their results), also after the turn was parked and resumed. A
+// turn started with Chat or ChatWithProgress is direct throughout, as before.
 func (a *Agent) ChatWithProgressAs(ctx context.Context, sessionID string, userMessage string, sessionContext types.SessionContext, progressCallback ProgressCallback) (*Response, error) {
 	return a.chat(ctx, sessionID, userMessage, chatParams{
 		spanName:         "agent.chat_with_progress",
@@ -2017,6 +2023,11 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 
 	// Inject session ID into context for tool access
 	ctx = session.WithSessionID(ctx, sessionID)
+
+	// A turn started with a kind is that kind's throughout (appendMessage).
+	if p.sessionContext != "" && p.sessionContext != types.SessionContextDirect {
+		ctx = context.WithValue(ctx, turnKindKey{}, p.sessionContext)
+	}
 
 	// Session-handle lifecycle (issue #345): MCP tools that mint session
 	// handles get them auto-released when this conversation ends. Agent
@@ -2434,6 +2445,16 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 	}
 	msg.Turn = t
 
+	// A turn started with a kind (ChatWithProgressAs) is that kind's
+	// throughout: every row this turn writes that names no session_context
+	// takes the kind of the turn's first row. The agent stamps it here, where
+	// it knows the turn; the store keeps what a row says and guesses nothing.
+	// A turn started without a kind, and a row written outside a turn
+	// (Memory.AddMessage), is unchanged: direct.
+	if msg.SessionContext == "" && !turnStart {
+		msg.SessionContext = turnKind(ctx, session, t)
+	}
+
 	persisted := true
 	if err := a.memory.PersistMessage(ctx, session.ID, &msg, turnStart); err != nil {
 		persisted = false
@@ -2451,6 +2472,36 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 
 	session.AddMessage(ctx, msg)
 	return msg, persisted
+}
+
+// turnKindKey carries the session_context a turn was started with.
+type turnKindKey struct{}
+
+// turnKind is the session_context the turn in hand was started with: the one
+// chat put on the context (ChatWithProgressAs), or else that of the first
+// message of turn still in the session's history (a resumed turn has a new
+// context). It is "" for a turn started without one, or as direct.
+// appendMessage calls it for each row a turn writes after its first.
+func turnKind(ctx context.Context, session *Session, turn int64) types.SessionContext {
+	if kind, ok := ctx.Value(turnKindKey{}).(types.SessionContext); ok && kind != "" {
+		return kind
+	}
+	if session == nil || turn <= 0 {
+		return ""
+	}
+	// FindMessage walks newest to oldest: the last message of this turn it
+	// passes is the turn's first, and the walk stops at an older turn.
+	var first types.SessionContext
+	session.FindMessage(func(m Message) bool {
+		if m.Turn == turn {
+			first = m.SessionContext
+		}
+		return m.Turn < turn
+	})
+	if first == types.SessionContextDirect {
+		return ""
+	}
+	return first
 }
 
 // toolNameOf is the tool a result answers: the call with this id on the
@@ -4797,7 +4848,13 @@ func (a *Agent) SessionHasUserTurnWithPrefix(ctx context.Context, sessionID, pre
 //
 // It is an error to fork onto an id that already has history; a fork happens
 // once, on the turn that would otherwise mint.
-func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) error {
+//
+// A fork is whole or it is not there. A copy that fails removes the fork's
+// row and whatever was copied, so the same fork can be made again. And the
+// fork's history is one a provider accepts: a tool call the parent has not
+// answered yet (the parent's turn is running, or parked) is not copied
+// without its result; see forkableHistory.
+func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error) {
 	store := a.memory.GetStore()
 	if store == nil {
 		return fmt.Errorf("session storage is not configured")
@@ -4829,9 +4886,29 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) error {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	history = forkableHistory(history)
 	if err := store.SaveSession(ctx, fork); err != nil {
 		return fmt.Errorf("create fork %q: %w", toID, err)
 	}
+	// From here the fork has a row. A copy that fails must not leave a part
+	// of a conversation behind under the fork's id: the next attempt would
+	// be refused ("already has history") and a turn in it would run on half
+	// a history. The removal runs also when ctx is the reason the copy
+	// failed, so it has its own bounded context.
+	defer func() {
+		if err == nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
+		defer cancel()
+		if delErr := store.DeleteSession(cleanupCtx, toID); delErr != nil {
+			zap.L().Error("fork: a failed fork could not be removed",
+				zap.String("session_id", toID),
+				zap.String("parent_session_id", fromID),
+				zap.Error(delErr))
+			err = fmt.Errorf("%w (the partial fork %q could not be removed: %v)", err, toID, delErr)
+		}
+	}()
 	// The summary goes first, so no folded row ever stands without it.
 	if n, text, err := newestFold(ctx, store, fromID); err != nil {
 		return fmt.Errorf("read fork parent %q summary: %w", fromID, err)
@@ -4857,13 +4934,65 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) error {
 	return nil
 }
 
+// forkCleanupTimeout bounds the removal of a fork whose copy failed.
+const forkCleanupTimeout = 10 * time.Second
+
+// forkableHistory is the part of a parent's history a fork copies. ForkSession
+// calls it on the rows it read. It leaves out two things:
+//
+//   - A tool call without its result. An assistant message whose calls are not
+//     all answered loses its calls, and the results that did come back for
+//     that message are left out with them; the message's own text is kept,
+//     and a message that was only calls is left out. A history that ends in
+//     an unanswered call is one a provider rejects.
+//   - The rows that keep the usage of rewound turns
+//     (types.SessionContextRewound). They are the parent's accounting.
+func forkableHistory(history []Message) []Message {
+	answered := make(map[string]bool)
+	for _, m := range history {
+		if m.Role == "tool" && m.ToolUseID != "" {
+			answered[m.ToolUseID] = true
+		}
+	}
+	dropped := make(map[string]bool)
+	out := make([]Message, 0, len(history))
+	for _, m := range history {
+		if m.SessionContext == types.SessionContextRewound {
+			continue
+		}
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			whole := true
+			for _, call := range m.ToolCalls {
+				if !answered[call.ID] {
+					whole = false
+					break
+				}
+			}
+			if !whole {
+				for _, call := range m.ToolCalls {
+					dropped[call.ID] = true
+				}
+				if strings.TrimSpace(m.Content) == "" {
+					continue
+				}
+				m.ToolCalls = nil
+			}
+		}
+		if m.Role == "tool" && dropped[m.ToolUseID] {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 // ErrRewindUnsupported is RewindSession on a session store that does not
 // implement Rewinder.
 var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 
 // RewindSession undoes the last n turns of a conversation and reports how many
 // turns it actually removed, which is fewer than asked when the session is
-// shorter than that.
+// shorter than that. A host calls it for an "undo" on a conversation.
 //
 // Both halves are required and neither is sufficient. Deleting the rows alone
 // leaves the loaded session in memory still holding them, so the next turn
@@ -4872,9 +5001,15 @@ var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 // to remove. Doing both means the reload sees the truncated history, which is
 // why the memory eviction is not an optimisation here but the point.
 //
-// Rewinding is only meaningful between turns. A caller must not run this while
-// a turn is in flight: that turn holds the session and would write its result
-// back on top of the rewind.
+// A rewind takes the session's turn claim, like a turn. While a turn runs in
+// the session, in this agent object or another, it returns ErrSessionBusy and
+// removes nothing: that turn would write its result on top of the rewind. The
+// claim also counts as a turn taken, so every other agent object drops its
+// copy of the session before its next turn.
+//
+// What the removed turns billed is kept, their tool executions are removed,
+// and a rewind into folded history is refused with ErrRewindCrossesFold; see
+// Rewinder.TruncateFrom, which does those in one transaction.
 func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) (int, error) {
 	if turns <= 0 {
 		return 0, fmt.Errorf("turns must be positive, got %d", turns)
@@ -4884,6 +5019,22 @@ func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) 
 		return 0, ErrRewindUnsupported
 	}
 
+	// Read once before the claim. A session this caller cannot rewind (not
+	// found, not owned) fails here or reads as having no turns, and a session
+	// with no turns has nothing to undo. Both return before the claim, which
+	// would give a session with no row its row, as it does for a first turn.
+	if turnsNow, err := store.MaxTurn(ctx, sessionID); err != nil {
+		return 0, err
+	} else if turnsNow == 0 {
+		return 0, nil
+	}
+	endTurn, err := a.takeTurn(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	defer endTurn()
+
+	// Read again under the claim: a turn may have ended between the two.
 	maxTurn, err := store.MaxTurn(ctx, sessionID)
 	if err != nil {
 		return 0, err

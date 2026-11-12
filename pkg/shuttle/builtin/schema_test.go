@@ -92,8 +92,8 @@ func TestToolSchemaSize(t *testing.T) {
 		{
 			name:           "shell_execute",
 			tool:           NewShellExecuteTool(""),
-			maxSchemaBytes: 1100, // baseline=1012 — batch mode adds commands[]; timeout_seconds and stop_on_error are deliberately unadvertised
-			maxDescChars:   1500, // baseline=1370 — the description is the usage guide for batch reading
+			maxSchemaBytes: 1325, // baseline=1275 — batch mode adds commands[] with both item forms (string, object); timeout_seconds is advertised because the code reads it
+			maxDescChars:   1130, // baseline=1080 — file-tool routing, single and batch forms, one neutral example
 			minDescWords:   25,
 		},
 		{

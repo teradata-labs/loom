@@ -15,12 +15,14 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 // One turn at a time per session.
 //
 // A session can be reached by more than one agent object — a loop's step and
-// the conversation Tera connects a person to — and by more than one process.
+// the conversation a person is connected to — and by more than one process.
 // Two turns writing one session at once interleave its history. So a turn
 // claims its session before it touches it and releases it when it ends, on
 // every path; a turn that finds the session claimed is refused with
@@ -54,6 +56,22 @@ var (
 	turnStaleAfter = 5 * time.Minute
 )
 
+// turnStoreTimeout bounds one call to the store for a claim: the take, a
+// refresh, the release. A store that does not answer must not hold a turn
+// that has not started, or one that has ended. A release that does not land
+// leaves the claim to go stale after turnStaleAfter.
+var turnStoreTimeout = 10 * time.Second
+
+// The spans a claim leaves. Each carries session_id and holder. The claim
+// span has outcome taken, busy or error (and held_by when busy); the keep
+// span is written only for a refresh that failed; the release span has
+// outcome released or not_released and held_ms.
+const (
+	spanTurnClaim   = "agent.session_turn.claim"
+	spanTurnKeep    = "agent.session_turn.keep"
+	spanTurnRelease = "agent.session_turn.release"
+)
+
 // thisProcess is this process as a claim names it: pid@host.
 var thisProcess = func() string {
 	host, _ := os.Hostname()
@@ -67,39 +85,36 @@ var turnSerial atomic.Int64
 // takeTurn claims a session for a turn and returns how to release it. It
 // refuses with ErrSessionBusy when another turn holds the session, and drops
 // this agent's copy of the session when another has taken a turn in it since.
+// Chat, ResumeChat and RewindSession call it before they touch the session.
+//
+// Every store call is bounded by turnStoreTimeout. The claim, a refresh that
+// failed and the release each leave a span; a refresh or a release that failed
+// is also logged, because nothing else reports it: the turn itself goes on.
 func (a *Agent) takeTurn(ctx context.Context, sessionID string) (func(), error) {
 	store, ok := a.memory.GetStore().(TurnLock)
 	if !ok || sessionID == "" {
 		return func() {}, nil
 	}
 	holder := fmt.Sprintf("%s#%d", thisProcess, turnSerial.Add(1))
-	claim, err := store.TakeTurn(ctx, sessionID, holder, "", time.Now().Add(-turnStaleAfter))
+
+	claimCtx, span := a.tracer.StartSpan(ctx, spanTurnClaim)
+	span.SetAttribute("session_id", sessionID)
+	span.SetAttribute("holder", holder)
+	claim, err := a.claimTurn(claimCtx, store, sessionID, holder)
+	switch {
+	case err != nil:
+		span.SetAttribute("outcome", "error")
+		span.RecordError(err)
+	case !claim.Taken:
+		span.SetAttribute("outcome", "busy")
+		span.SetAttribute("held_by", claim.Holder)
+	default:
+		span.SetAttribute("outcome", "taken")
+		span.SetAttribute("turns", claim.Turns)
+	}
+	a.tracer.EndSpan(span)
 	if err != nil {
 		return nil, err
-	}
-	if claim.Exists && !claim.Taken && deadHere(claim.Holder) {
-		claim, err = store.TakeTurn(ctx, sessionID, holder, claim.Holder, time.Now().Add(-turnStaleAfter))
-		if err != nil {
-			return nil, err
-		}
-	}
-	if !claim.Exists {
-		// A first turn: give the session its row, then claim it like any
-		// other. A second first turn racing this one finds the row and is
-		// refused, and this turn's count is recorded, so its own copy of the
-		// session is current at the next turn.
-		session := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
-		if err := a.memory.PersistSession(ctx, session); err != nil {
-			return nil, fmt.Errorf("create session %s for its first turn: %w", sessionID, err)
-		}
-		claim, err = store.TakeTurn(ctx, sessionID, holder, "", time.Now().Add(-turnStaleAfter))
-		if err != nil {
-			return nil, err
-		}
-		if !claim.Exists {
-			// The store did not keep the row — an owner it will not write for.
-			return nil, fmt.Errorf("session %s could not be created for its first turn", sessionID)
-		}
 	}
 	if !claim.Taken {
 		return nil, &SessionBusyError{SessionID: sessionID, Holder: claim.Holder}
@@ -107,7 +122,11 @@ func (a *Agent) takeTurn(ctx context.Context, sessionID string) (func(), error) 
 	if a.memory.staleCopy(sessionID, claim.Turns) {
 		a.memory.DeleteSession(sessionID)
 	}
+	taken := time.Now()
 
+	// Refresh and release must outlive a cancelled turn, but keep its values
+	// (the caller identity the store scopes by).
+	storeCtx := context.WithoutCancel(ctx)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -119,7 +138,7 @@ func (a *Agent) takeTurn(ctx context.Context, sessionID string) (func(), error) 
 			case <-stop:
 				return
 			case <-tick.C:
-				_ = store.KeepTurn(context.WithoutCancel(ctx), sessionID, holder)
+				a.keepTurn(storeCtx, store, sessionID, holder)
 			}
 		}
 	}()
@@ -128,10 +147,92 @@ func (a *Agent) takeTurn(ctx context.Context, sessionID string) (func(), error) 
 		<-done
 		// Released even when the turn's context was cancelled: a claim left
 		// behind would refuse every turn after it until it went stale.
-		if store.EndTurn(context.WithoutCancel(ctx), sessionID, holder) == nil {
-			a.memory.sawTurns(sessionID, claim.Turns+1)
+		releaseCtx, cancel := context.WithTimeout(storeCtx, turnStoreTimeout)
+		defer cancel()
+		releaseCtx, span := a.tracer.StartSpan(releaseCtx, spanTurnRelease)
+		defer a.tracer.EndSpan(span)
+		span.SetAttribute("session_id", sessionID)
+		span.SetAttribute("holder", holder)
+		span.SetAttribute("held_ms", time.Since(taken).Milliseconds())
+		if err := store.EndTurn(releaseCtx, sessionID, holder); err != nil {
+			span.SetAttribute("outcome", "not_released")
+			span.RecordError(err)
+			zap.L().Error("session turn claim was not released; it is taken over when it goes stale",
+				zap.String("session_id", sessionID),
+				zap.String("holder", holder),
+				zap.Duration("stale_after", turnStaleAfter),
+				zap.Error(err))
+			return
 		}
+		span.SetAttribute("outcome", "released")
+		a.memory.sawTurns(sessionID, claim.Turns+1)
 	}, nil
+}
+
+// claimTurn asks the store for the session's claim for holder; takeTurn calls
+// it. It takes over a claim left by a process on this host that no longer
+// exists, and gives a session with no row its row first. A claim it returns
+// with Taken false is held by another turn. Each store call is bounded by
+// turnStoreTimeout.
+func (a *Agent) claimTurn(ctx context.Context, store TurnLock, sessionID, holder string) (TurnClaim, error) {
+	take := func(replacing string) (TurnClaim, error) {
+		callCtx, cancel := context.WithTimeout(ctx, turnStoreTimeout)
+		defer cancel()
+		return store.TakeTurn(callCtx, sessionID, holder, replacing, time.Now().Add(-turnStaleAfter))
+	}
+	claim, err := take("")
+	if err != nil {
+		return TurnClaim{}, err
+	}
+	if claim.Exists && !claim.Taken && deadHere(claim.Holder) {
+		claim, err = take(claim.Holder)
+		if err != nil {
+			return TurnClaim{}, err
+		}
+	}
+	if !claim.Exists {
+		// A first turn: give the session its row, then claim it like any
+		// other. A second first turn racing this one finds the row and is
+		// refused, and this turn's count is recorded, so its own copy of the
+		// session is current at the next turn.
+		session := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+		if err := a.memory.PersistSession(ctx, session); err != nil {
+			return TurnClaim{}, fmt.Errorf("create session %s for its first turn: %w", sessionID, err)
+		}
+		claim, err = take("")
+		if err != nil {
+			return TurnClaim{}, err
+		}
+		if !claim.Exists {
+			// The store did not keep the row — an owner it will not write for.
+			return TurnClaim{}, fmt.Errorf("session %s could not be created for its first turn", sessionID)
+		}
+	}
+	return claim, nil
+}
+
+// keepTurn refreshes a held claim once, bounded by the shorter of the refresh
+// interval and turnStoreTimeout so one call cannot run into the next. The
+// claim's refresh loop calls it. A refresh that fails is traced and logged:
+// when refreshes keep failing the claim goes stale and another turn can take
+// the session while this one still runs.
+func (a *Agent) keepTurn(ctx context.Context, store TurnLock, sessionID, holder string) {
+	callCtx, cancel := context.WithTimeout(ctx, min(turnKeepEvery, turnStoreTimeout))
+	defer cancel()
+	err := store.KeepTurn(callCtx, sessionID, holder)
+	if err == nil {
+		return
+	}
+	_, span := a.tracer.StartSpan(callCtx, spanTurnKeep)
+	span.SetAttribute("session_id", sessionID)
+	span.SetAttribute("holder", holder)
+	span.RecordError(err)
+	a.tracer.EndSpan(span)
+	zap.L().Warn("session turn claim was not refreshed; it goes stale if this continues",
+		zap.String("session_id", sessionID),
+		zap.String("holder", holder),
+		zap.Duration("stale_after", turnStaleAfter),
+		zap.Error(err))
 }
 
 // deadHere is a claim held by a process on this host that no longer exists.

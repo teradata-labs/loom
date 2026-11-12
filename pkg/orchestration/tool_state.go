@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -55,11 +56,45 @@ type ToolExecutor interface {
 	Execute(ctx context.Context, toolName string, params map[string]interface{}) (*shuttle.Result, error)
 }
 
-// runTool invokes a tool state or an edge's hook and returns its signal and
-// output. The signal is read from the tool's output exactly as an agent's is,
-// so a deterministic body is not a trusted one: an unexpected signal from a
-// tool is unroutable in the same way.
-func (e *StateMachineExecutor) runTool(ctx context.Context, t *loomv1.ToolState, stateName, signal, message string, vars map[string]string) (string, string, error) {
+// The three places a state machine calls a tool. Each is the name of the span
+// the call is traced under.
+const (
+	// toolAsBody is a tool state's body.
+	toolAsBody = "state_machine.tool"
+	// toolAsHook is the side effect an edge fires before the move.
+	toolAsHook = "state_machine.hook"
+	// toolAsNext is the tool that computes an edge's destination.
+	toolAsNext = "state_machine.next_tool"
+)
+
+// runTool invokes a tool state, an edge's hook or the tool that computes an
+// edge's destination, and returns its signal and output. The signal is read
+// from the tool's output exactly as an agent's is, so a deterministic body is
+// not a trusted one: an unexpected signal from a tool is unroutable in the
+// same way.
+//
+// Every call is traced under the span its role names (toolAsBody, toolAsHook,
+// toolAsNext), with the state, the tool, and for an edge the word that took
+// it. A hook and a computed destination run between states, outside any
+// state's span: without a span of their own, a commit that hung on an edge
+// would show in a trace as time nobody spent.
+func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loomv1.ToolState, stateName, signal, message string, vars map[string]string) (_, _ string, err error) {
+	ctx, span := e.orchestrator.tracer.StartSpan(ctx, role)
+	defer e.orchestrator.tracer.EndSpan(span)
+	if span != nil {
+		span.SetAttribute("workflow.id", e.workflowID)
+		span.SetAttribute("state.name", stateName)
+		span.SetAttribute("tool.name", t.GetTool())
+		if signal != "" {
+			span.SetAttribute("edge.signal", signal)
+		}
+		defer func() {
+			if err != nil {
+				span.RecordError(err)
+			}
+		}()
+	}
+
 	if e.orchestrator.toolExecutor == nil {
 		return "", "", fmt.Errorf("state %q calls tool %q but no ToolExecutor is configured", stateName, t.GetTool())
 	}
@@ -123,15 +158,45 @@ func toolOutput(r *shuttle.Result) string {
 }
 
 // interpolateRun replaces {name} with the run's own values: the reserved ones
-// the engine supplies, then anything the run has recorded for itself.
+// the engine supplies, then anything the run has recorded for itself. A name
+// the engine supplies is never taken from the run's variables.
+//
+// It reads the text once. A value that is put in is not read again, so a
+// placeholder inside a value stays as it was written: a variable or a message
+// is often a model's words, and a second reading would let those words pull in
+// any other variable of the run. Reading once also makes the result the same
+// on every call — a replacement per name, in map order, gave `{a}` with
+// a="{b}" two different results from one run to the next.
+//
+// What is put in is put in as plain text. Nothing here quotes a value for the
+// tool that receives it: a parameter that a tool hands to a shell carries
+// whatever the variable holds.
 func interpolateRun(value string, reserved, vars map[string]string) string {
-	for k, v := range reserved {
-		value = strings.ReplaceAll(value, "{"+k+"}", v)
+	if !strings.Contains(value, "{") {
+		return value
 	}
-	for k, v := range vars {
-		value = strings.ReplaceAll(value, "{"+k+"}", v)
+	pairs := make([]string, 0, 2*(len(reserved)+len(vars)))
+	for _, k := range sortedKeys(reserved) {
+		pairs = append(pairs, "{"+k+"}", reserved[k])
 	}
-	return value
+	for _, k := range sortedKeys(vars) {
+		if _, engine := reserved[k]; engine {
+			continue
+		}
+		pairs = append(pairs, "{"+k+"}", vars[k])
+	}
+	return strings.NewReplacer(pairs...).Replace(value)
+}
+
+// sortedKeys is a map's keys in order, so what is built from them is the same
+// on every call.
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // toolError is what a failed tool state parks with. A shell that exits non-zero

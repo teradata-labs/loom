@@ -54,15 +54,26 @@ type WorkflowSuspended struct {
 	Checkpoint *loomv1.WorkflowCheckpoint
 }
 
-// Error implements the error interface.
+// Error implements the error interface. It says where the run stands and why
+// it stopped. Only a park at a gate has a gate to name: a state machine also
+// parks on a cost ceiling, a transition bound, a word nothing routes and a
+// child that parked, and those name the state and the reason. A park around a
+// child's park says the child's as well.
 func (s *WorkflowSuspended) Error() string {
-	if s.Checkpoint.GetSuspendReason() == loomv1.SuspendReason_SUSPEND_REASON_ERROR {
+	ckpt := s.Checkpoint
+	if ckpt.GetSuspendReason() == loomv1.SuspendReason_SUSPEND_REASON_ERROR {
 		return fmt.Sprintf("workflow waiting at %v, which could not run: %s",
-			s.Checkpoint.GetStatePath(), s.Checkpoint.GetError())
+			ckpt.GetStatePath(), ckpt.GetError())
 	}
-	gate := s.Checkpoint.GetPendingGate()
-	return fmt.Sprintf("workflow suspended awaiting human decision at stage %d (%s)",
-		gate.GetStageNumber(), gate.GetStageAgentId())
+	if gate := ckpt.GetPendingGate(); gate != nil {
+		return fmt.Sprintf("workflow suspended awaiting human decision at stage %d (%s)",
+			gate.GetStageNumber(), gate.GetStageAgentId())
+	}
+	msg := fmt.Sprintf("workflow suspended at %v (%s)", ckpt.GetStatePath(), ckpt.GetSuspendReason())
+	if inner := ckpt.GetNestedCheckpoint(); inner != nil {
+		msg += ": " + (&WorkflowSuspended{Checkpoint: inner}).Error()
+	}
+	return msg
 }
 
 // GateRejected is returned (as an error) when a human rejects a gate. The

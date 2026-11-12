@@ -1,0 +1,7 @@
+{"from":"DRAFT","signal":"drafted","to":"REVIEW"}
+{"from":"REVIEW","signal":"changes","to":"REVISE"}
+{"from":"REVISE","signal":"revised","to":"REVIEW"}
+{"from":"REVIEW","signal":"Changes.","to":"REVISE"}
+{"from":"REVISE","signal":"revised","to":"REVIEW"}
+{"from":"REVIEW","signal":"APPROVED","hook":"record-approval","to":"PUBLISH"}
+{"from":"PUBLISH","signal":"published","checkpoint":true,"to":"DONE","ends":true}

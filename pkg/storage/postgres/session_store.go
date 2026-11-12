@@ -68,7 +68,8 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *agent.Session) 
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 
-		contextJSON, err := json.Marshal(session.Context)
+		// StoredContext is Context plus the session's task list, if it has one.
+		contextJSON, err := json.Marshal(session.StoredContext())
 		if err != nil {
 			span.RecordError(err)
 			return fmt.Errorf("failed to marshal session context: %w", err)
@@ -187,6 +188,12 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agen
 			var contextMap map[string]interface{}
 			if err := json.Unmarshal(contextJSON, &contextMap); err == nil {
 				sess.Context = contextMap
+			}
+			// The stored context also holds the session's task list; it
+			// goes back to sess.Tasks and leaves sess.Context.
+			if err := sess.RestoreStoredContext(); err != nil {
+				span.RecordError(err)
+				return err
 			}
 		}
 
@@ -393,9 +400,10 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *a
 			turnIncrement = 1
 		}
 
-		// A row that says who it is for keeps it; one that does not takes the
-		// session_context of its turn's first row, derived at insert like the
-		// turn itself. A turn's first row that says nothing is direct.
+		// A row keeps the session_context it names; a row that names none is
+		// direct. The store does not derive it from the rows beside it (see
+		// the SQLite store); the agent stamps the rows of a turn that was
+		// started with a kind before it stores them.
 		// task_id is stamped from the turn's ambient attribution, the same rule
 		// the SQLite session store applies.
 		taskIDValue := msg.TaskID
@@ -408,11 +416,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *a
 		err := tx.QueryRow(ctx, `
 		INSERT INTO messages (session_id, user_id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, evicted, folded, turn, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, task_id)
 		VALUES ($1, $2, $3, $4, $5, $6, $7,
-			COALESCE(NULLIF($8, ''),
-				CASE WHEN $19 = 0 THEN (SELECT m.session_context FROM messages m
-					WHERE m.session_id = $1 AND m.turn = (SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = $1)
-					ORDER BY m.id LIMIT 1) END,
-				'direct'),
+			COALESCE(NULLIF($8, ''), 'direct'),
 			$9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
 			(SELECT COALESCE(MAX(turn), 0) + $19 FROM messages WHERE session_id = $1),
 			$20, $21, $22, $23, $24, $25)
@@ -504,9 +508,17 @@ func (s *SessionStore) LoadMessages(ctx context.Context, sessionID string) ([]ag
 	return messages, nil
 }
 
-// TruncateFrom deletes every message from the given turn onward and reports how
-// many rows went. See agent.SessionStorage for why turn is the unit and why this
-// is a delete rather than an eviction.
+// TruncateFrom removes every message from the given turn onward and reports
+// how many message rows went. See agent.Rewinder for the contract; the SQLite
+// store does the same four steps. They run in one transaction under the
+// caller's row-security identity:
+//
+//  1. Refuse with agent.ErrRewindCrossesFold when a row to remove is folded.
+//  2. Write the usage of the rows to remove to one row for each model and
+//     effort (session_context 'rewound', folded, turn 0), so billed cost and
+//     tokens stay in every sum over the session's messages.
+//  3. Delete the tool executions of the removed turns (tool_executions.turn).
+//  4. Delete the messages.
 func (s *SessionStore) TruncateFrom(ctx context.Context, sessionID string, turn int) (int, error) {
 	if turn <= 0 {
 		return 0, fmt.Errorf("turn must be positive, got %d", turn)
@@ -516,23 +528,66 @@ func (s *SessionStore) TruncateFrom(ctx context.Context, sessionID string, turn 
 	span.SetAttribute("session_id", sessionID)
 	span.SetAttribute("turn", fmt.Sprintf("%d", turn))
 
-	var rows int
+	var rows, toolRows int
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		userID := UserIDFromContext(ctx)
+
+		var folded int
+		if err := tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM messages
+			 WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND turn >= $3 AND folded`,
+			sessionID, userID, turn,
+		).Scan(&folded); err != nil {
+			return fmt.Errorf("failed to check the rewind range for folded messages: %w", err)
+		}
+		if folded > 0 {
+			return fmt.Errorf("session %s from turn %d: %w", sessionID, turn, agent.ErrRewindCrossesFold)
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO messages (session_id, user_id, role, content, session_context, timestamp, token_count,
+				cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens,
+				model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens,
+				evicted, folded, turn)
+			SELECT $1, $2, 'system', $4, $5, $6, 0,
+				SUM(cost_usd), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_create_tokens),
+				model, effort, SUM(cache_create_1h_tokens), SUM(cache_create_5m_tokens), SUM(thinking_tokens),
+				FALSE, TRUE, 0
+			FROM messages
+			WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND turn >= $3
+			GROUP BY model, effort
+			HAVING SUM(cost_usd) <> 0 OR SUM(input_tokens) <> 0 OR SUM(output_tokens) <> 0
+				OR SUM(cache_read_tokens) <> 0 OR SUM(cache_create_tokens) <> 0 OR SUM(thinking_tokens) <> 0`,
+			sessionID, userID, turn, agent.RewoundUsageContent, string(types.SessionContextRewound), time.Now().UTC(),
+		); err != nil {
+			return fmt.Errorf("failed to keep the usage of the rewound turns: %w", err)
+		}
+
 		tag, err := tx.Exec(ctx,
-			"DELETE FROM messages WHERE session_id = $1 AND user_id = $2 AND turn >= $3",
-			sessionID, UserIDFromContext(ctx), turn,
+			"DELETE FROM tool_executions WHERE session_id = $1 AND user_id = $2 AND turn >= $3",
+			sessionID, userID, turn,
 		)
 		if err != nil {
-			span.RecordError(err)
+			return fmt.Errorf("failed to remove the tool executions of the rewound turns: %w", err)
+		}
+		toolRows = int(tag.RowsAffected())
+
+		tag, err = tx.Exec(ctx,
+			"DELETE FROM messages WHERE session_id = $1 AND user_id = $2 AND turn >= $3",
+			sessionID, userID, turn,
+		)
+		if err != nil {
 			return fmt.Errorf("failed to truncate messages: %w", err)
 		}
 		rows = int(tag.RowsAffected())
 		return nil
 	})
 	if err != nil {
+		span.RecordError(err)
 		return 0, err
 	}
 	span.SetAttribute("rows", fmt.Sprintf("%d", rows))
+	span.SetAttribute("tool_execution_rows", fmt.Sprintf("%d", toolRows))
 	return rows, nil
 }
 
@@ -900,9 +955,13 @@ func (s *SessionStore) SaveToolExecution(ctx context.Context, sessionID string, 
 			admissionDecision = &exec.AdmissionDecision
 		}
 
+		// turn is the session's current turn, derived at insert like
+		// messages.turn: a tool runs after the user message that started its
+		// turn was stored. TruncateFrom removes executions by it.
 		_, err = tx.Exec(ctx, `
-		INSERT INTO tool_executions (session_id, user_id, tool_name, input_json, result_json, error, execution_time_ms, admission_decision, timestamp)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		INSERT INTO tool_executions (session_id, user_id, tool_name, input_json, result_json, error, execution_time_ms, admission_decision, timestamp, turn)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+			(SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL))`,
 			sessionID,
 			userID,
 			exec.ToolName,
@@ -1300,41 +1359,56 @@ func (s *SessionStore) StampRunID(ctx context.Context, sessionID, runID string) 
 	return nil
 }
 
-// SetHolding records which run has a conversation. An empty runID hands it back.
-//
-// Routing is the CLI's today; this is here because SessionStorage is one
-// interface over both backends and a method that exists on only one of them is
-// not an interface. The column and the semantics are the same in both.
+// SetHolding records which run has a conversation. An empty runID hands it
+// back. The column and the semantics are the same as in the SQLite store. A
+// session with no row, or one the caller does not own, is an error: the write
+// changed nothing, and the router must not go on as if the run had the
+// conversation.
 func (s *SessionStore) SetHolding(ctx context.Context, sessionID, runID string) error {
 	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.set_holding")
 	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
 
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
+		tag, err := tx.Exec(ctx,
 			"UPDATE sessions SET holding = $1 WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL",
 			runID, sessionID, UserIDFromContext(ctx))
-		return err
+		if err != nil {
+			return fmt.Errorf("failed to set holding: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("session %s not found", sessionID)
+		}
+		return nil
 	})
 	if err != nil {
 		span.RecordError(err)
-		return fmt.Errorf("failed to set holding: %w", err)
+		return err
 	}
 	return nil
 }
 
-// Holding returns the run that has this conversation, or "" for nobody.
+// Holding returns the run that has this conversation, or "" for nobody. A
+// session with no row, or one the caller does not own, reads as nobody. A
+// database failure is returned, not read as nobody.
 func (s *SessionStore) Holding(ctx context.Context, sessionID string) (string, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.holding")
 	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
 
 	var holding string
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx,
+		err := tx.QueryRow(ctx,
 			"SELECT COALESCE(holding, '') FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
 			sessionID, UserIDFromContext(ctx)).Scan(&holding)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // absent reads as nobody holding it
+		}
+		return err
 	})
 	if err != nil {
-		return "", nil // absent reads as nobody holding it
+		span.RecordError(err)
+		return "", fmt.Errorf("read who holds session %s: %w", sessionID, err)
 	}
 	return holding, nil
 }

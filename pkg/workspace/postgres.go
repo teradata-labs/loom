@@ -19,8 +19,9 @@ import (
 	pg "github.com/teradata-labs/loom/pkg/storage/postgres"
 )
 
-// PostgresStore is the same registry over Postgres. Its schema arrives by
-// migrations 000030 and 000031. A workspace is its owner's: every query runs
+// PostgresStore is the same registry over Postgres. Its schema — the tables
+// loom_workspaces and loom_workspace_repos — arrives by the migrations
+// workspaces and workspace_rls. A workspace is its owner's: every query runs
 // under the owner's identity, so row-level security applies, and every query
 // that names a workspace or a session by id also says whose it must be — an
 // owner who names another's reads it as missing and changes nothing.
@@ -57,7 +58,7 @@ func (s *PostgresStore) Create(ctx context.Context, ws *Workspace) error {
 	}
 	err = pg.ExecInTx(pg.ContextWithUserID(ctx, ws.OwnerUserID), s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
-		INSERT INTO workspaces (id, owner_user_id, name, kind, root_path, is_personal, status, config_json, created_at, updated_at)
+		INSERT INTO loom_workspaces (id, owner_user_id, name, kind, root_path, is_personal, status, config_json, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)`,
 			ws.ID, ws.OwnerUserID, ws.Name, string(ws.Kind), ws.RootPath, ws.IsPersonal,
 			string(ws.Status), cfg, ws.CreatedAt, ws.UpdatedAt)
@@ -76,7 +77,7 @@ func (s *PostgresStore) one(ctx context.Context, owner, where string, args ...an
 	var ws *Workspace
 	err := pg.ExecInTx(pg.ContextWithUserID(ctx, owner), s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		var err error
-		ws, err = scanPgWorkspace(tx.QueryRow(ctx, `SELECT `+pgWsColumns+` FROM workspaces WHERE `+where+` AND status <> 'deleted'`, args...))
+		ws, err = scanPgWorkspace(tx.QueryRow(ctx, `SELECT `+pgWsColumns+` FROM loom_workspaces WHERE `+where+` AND status <> 'deleted'`, args...))
 		return err
 	})
 	return ws, err
@@ -97,7 +98,7 @@ func (s *PostgresStore) Personal(ctx context.Context, owner string) (*Workspace,
 func (s *PostgresStore) List(ctx context.Context, owner string) ([]*Workspace, error) {
 	var out []*Workspace
 	err := pg.ExecInTx(pg.ContextWithUserID(ctx, owner), s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+pgWsColumns+` FROM workspaces WHERE owner_user_id = $1 AND status <> 'deleted' ORDER BY updated_at DESC`, owner)
+		rows, err := tx.Query(ctx, `SELECT `+pgWsColumns+` FROM loom_workspaces WHERE owner_user_id = $1 AND status <> 'deleted' ORDER BY updated_at DESC`, owner)
 		if err != nil {
 			return err
 		}
@@ -118,7 +119,7 @@ func (s *PostgresStore) List(ctx context.Context, owner string) ([]*Workspace, e
 }
 
 func (s *PostgresStore) SetStatus(ctx context.Context, owner, id string, status Status) error {
-	return s.exec(ctx, owner, "set status", `UPDATE workspaces SET status = $1, updated_at = NOW() WHERE id = $2 AND owner_user_id = $3`, string(status), id, owner)
+	return s.exec(ctx, owner, "set status", `UPDATE loom_workspaces SET status = $1, updated_at = NOW() WHERE id = $2 AND owner_user_id = $3 AND status <> 'deleted'`, string(status), id, owner)
 }
 
 func (s *PostgresStore) UpdateConfig(ctx context.Context, owner, id string, config map[string]any) error {
@@ -126,7 +127,7 @@ func (s *PostgresStore) UpdateConfig(ctx context.Context, owner, id string, conf
 	if err != nil {
 		return err
 	}
-	return s.exec(ctx, owner, "update config", `UPDATE workspaces SET config_json = $1::jsonb, updated_at = NOW() WHERE id = $2 AND owner_user_id = $3`, cfg, id, owner)
+	return s.exec(ctx, owner, "update config", `UPDATE loom_workspaces SET config_json = $1::jsonb, updated_at = NOW() WHERE id = $2 AND owner_user_id = $3 AND status <> 'deleted'`, cfg, id, owner)
 }
 
 // exec runs one owner-scoped write and reports a write that touched nothing as
@@ -145,7 +146,7 @@ func (s *PostgresStore) exec(ctx context.Context, owner, what, query string, arg
 }
 
 // ownWorkspace is the caller's own workspace by id, inside tx.
-const ownWorkspace = `SELECT 1 FROM workspaces WHERE id = $1 AND owner_user_id = $2 AND status <> 'deleted'`
+const ownWorkspace = `SELECT 1 FROM loom_workspaces WHERE id = $1 AND owner_user_id = $2 AND status <> 'deleted'`
 
 func (s *PostgresStore) AddRepo(ctx context.Context, owner string, r *Repo) error {
 	err := s.as(ctx, owner, func(ctx context.Context, tx pgx.Tx) error {
@@ -157,11 +158,11 @@ func (s *PostgresStore) AddRepo(ctx context.Context, owner string, r *Repo) erro
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
-		INSERT INTO workspace_repos (workspace_id, name, url, ref, worktree_path) VALUES ($1, $2, $3, $4, $5)`,
+		INSERT INTO loom_workspace_repos (workspace_id, name, url, ref, worktree_path) VALUES ($1, $2, $3, $4, $5)`,
 			r.WorkspaceID, r.Name, r.URL, r.Ref, r.WorktreePath); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE workspaces SET updated_at = NOW() WHERE id = $1`, r.WorkspaceID)
+		_, err := tx.Exec(ctx, `UPDATE loom_workspaces SET updated_at = NOW() WHERE id = $1 AND owner_user_id = $2 AND status <> 'deleted'`, r.WorkspaceID, owner)
 		return err
 	})
 	if err != nil {
@@ -178,8 +179,8 @@ func (s *PostgresStore) AddRepo(ctx context.Context, owner string, r *Repo) erro
 
 func (s *PostgresStore) RemoveRepo(ctx context.Context, owner, workspaceID, name string) error {
 	return s.exec(ctx, owner, "remove repo", `
-		DELETE FROM workspace_repos WHERE workspace_id = $1 AND name = $2
-		AND workspace_id IN (SELECT id FROM workspaces WHERE owner_user_id = $3)`, workspaceID, name, owner)
+		DELETE FROM loom_workspace_repos WHERE workspace_id = $1 AND name = $2
+		AND workspace_id IN (SELECT id FROM loom_workspaces WHERE owner_user_id = $3 AND status <> 'deleted')`, workspaceID, name, owner)
 }
 
 func (s *PostgresStore) Repos(ctx context.Context, owner, workspaceID string) ([]*Repo, error) {
@@ -187,8 +188,8 @@ func (s *PostgresStore) Repos(ctx context.Context, owner, workspaceID string) ([
 	err := s.as(ctx, owner, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 		SELECT r.workspace_id, r.name, r.url, r.ref, r.worktree_path
-		FROM workspace_repos r JOIN workspaces w ON w.id = r.workspace_id
-		WHERE r.workspace_id = $1 AND w.owner_user_id = $2 ORDER BY r.name`, workspaceID, owner)
+		FROM loom_workspace_repos r JOIN loom_workspaces w ON w.id = r.workspace_id
+		WHERE r.workspace_id = $1 AND w.owner_user_id = $2 AND w.status <> 'deleted' ORDER BY r.name`, workspaceID, owner)
 		if err != nil {
 			return err
 		}

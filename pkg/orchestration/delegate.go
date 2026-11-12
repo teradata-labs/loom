@@ -76,6 +76,9 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		// defined now, when the state runs it.
 		e.routeEndsToManager(name, template)
 	}
+	if err := distinctItems(name, template, entries); err != nil {
+		return "", "", err
+	}
 	done := e.outcomes(state, name)
 	pending := make([]listEntry, 0, len(entries))
 	for _, en := range entries {
@@ -492,7 +495,7 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 	// come down the tree from the top, and a parent that has re-placed itself —
 	// a hole that made itself a unit for the task loop it delegates to — hands
 	// its own values down, not the top's.
-	ctx = handDown(ctx, inheritedRunVars(ctx, state.vars))
+	ctx = handDown(ctx, inheritedRunVars(ctx, state.vars, d.GetInherit()))
 	// What a child started opens with is the turn before it: the words this
 	// state was entered with for the first, and, one after another, what the
 	// child before it ended with. A child taken up where it stopped opens with
@@ -521,6 +524,25 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 			item := en.Item
 			defer wg.Done()
 			defer func() { <-slots }()
+			// A child that panics — in a tool, in a model's client — fails as a
+			// child: it has FAILED as its outcome, with the panic as the reason,
+			// and its parent routes on that. Unrecovered, a panic on this
+			// goroutine ends the process and every run in it. The deferred
+			// unlock below has run by the time this does.
+			defer func() {
+				if r := recover(); r != nil {
+					e.orchestrator.logger.Error("Delegated child panicked",
+						zap.String("workflow_id", e.workflowID),
+						zap.String("state", name),
+						zap.String("item", item),
+						zap.Any("panic", r),
+						zap.Stack("stack"))
+					mu.Lock()
+					defer mu.Unlock()
+					results[item] = "FAILED"
+					failed[item] = fmt.Sprintf("panic: %v", r)
+				}
+			}()
 
 			// The parent's variables, as they stand: a child that finishes
 			// writes its outcome into them under mu, while this one reads.
@@ -576,6 +598,12 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 			}
 			var cannot *cannotRun
 			switch {
+			case err == nil && ckpt == nil && result != nil:
+				// The child reached a terminal. That stands whether or not the
+				// walk is being stopped: left unrecorded, a child that ended as
+				// the stop arrived would stand on its record as still running,
+				// and would be run again when its parent is taken up.
+				results[item] = terminal
 			case ctx.Err() != nil:
 				// The walk is being stopped: the child did not fail and did
 				// not stop; it stands where its own record says.
@@ -699,11 +727,19 @@ func (e *StateMachineExecutor) runChild(ctx context.Context, d *loomv1.DelegateS
 	// stopped: at the step that ended it, holding what it had worked out, with
 	// what it is sent back with in front of that step.
 	if at, worked := reentryOf(ctx); at != "" {
+		// What it had worked out is its own, and it goes back into the child's
+		// variables (withWorked), not among what the child is given: a model
+		// cannot write a name its run was started with, and a child that could
+		// not write its own earlier variables could not move its cursor. What
+		// the parent gives now wins over what the child held under the same
+		// name.
+		held := make(map[string]string, len(worked))
 		for k, v := range worked {
 			if _, placed := given[k]; !placed {
-				given[k] = v
+				held[k] = v
 			}
 		}
+		ctx = withWorked(ctx, held)
 		if sentInOf(ctx) {
 			// A route named the step: the child's loop must have it, and it
 			// must be a step that runs children.
@@ -840,6 +876,44 @@ func (e *StateMachineExecutor) childPattern(d *loomv1.DelegateState, template *l
 	return child, nil
 }
 
+// distinctItems refuses a list in which the child of one item could have the
+// id of a child that another item's child runs. Ids are joined by "-"
+// (childID): with items "api" and "api-BUILD", the child for "api-BUILD" has
+// the id that the child for "api" gives the child of its own state BUILD. An
+// item is a model's words, so this is checked when the list is run, against
+// the states of the child that run children.
+func distinctItems(state string, template *loomv1.WorkflowPattern, entries []listEntry) error {
+	var inner []string
+	for name, st := range template.GetStateMachine().GetStates() {
+		if st.GetDelegate() != nil {
+			inner = append(inner, name)
+		}
+	}
+	if len(inner) == 0 || len(entries) < 2 {
+		return nil
+	}
+	sort.Strings(inner)
+	for _, short := range entries {
+		for _, long := range entries {
+			rest, ok := strings.CutPrefix(long.Item, short.Item+"-")
+			if !ok {
+				continue
+			}
+			for _, name := range inner {
+				if rest == name || strings.HasPrefix(rest, name+"-") {
+					return fmt.Errorf("state %q: items %q and %q cannot be run as one list: the child for %q runs children at %q, and one of them would have the id of the child for %q",
+						state, short.Item, long.Item, short.Item, name, long.Item)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// childID is the id of a child run: its parent's id, the state that runs it,
+// and its item. The parts are joined by "-" and are not escaped; validate
+// (distinctChildIDs) and runDelegateState (distinctItems) refuse the machines
+// and lists in which two children of one tree would get the same id.
 func childID(workflowID, state, item string) string {
 	id := workflowID + "-" + state
 	if item != "" {
@@ -888,10 +962,21 @@ func (e *StateMachineExecutor) childDir(d *loomv1.DelegateState, en listEntry) (
 func outcomesKeyFor(name string) string { return "__outcomes:" + name }
 
 func (e *StateMachineExecutor) outcomes(state *machineState, name string) map[string]string {
+	return parseOutcomes(state.vars[outcomesKeyFor(name)])
+}
+
+// parseOutcomes reads what summarise wrote: one "<item>=<terminal>" per line.
+// An item is a model's words and may hold an equals sign; a terminal is the
+// name of a state, or the engine's own FAILED. The line is cut at its last
+// equals sign, so the item is read back whole — cut at the first, an item
+// such as "retries=3" is never found among the finished, and its child runs
+// again at every entry.
+func parseOutcomes(summary string) map[string]string {
 	out := map[string]string{}
-	for _, line := range strings.Split(state.vars[outcomesKeyFor(name)], "\n") {
-		if item, terminal, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
-			out[item] = terminal
+	for _, line := range strings.Split(summary, "\n") {
+		line = strings.TrimSpace(line)
+		if at := strings.LastIndex(line, "="); at >= 0 {
+			out[line[:at]] = line[at+1:]
 		}
 	}
 	return out
@@ -923,9 +1008,16 @@ func summarise(done map[string]string) string {
 }
 
 // inheritedRunVars is the run's placing variables as the parent now holds
-// them: what came down from above, overridden by anything the parent's own
-// states have set.
-func inheritedRunVars(ctx context.Context, parentVars map[string]string) map[string]string {
+// them: what came down from above, overridden by the variables the delegating
+// state declares (DelegateState.inherit) as the parent's own states have set
+// them.
+//
+// Which of a parent's variables place its children is the spec's to say: the
+// engine knows no variable by name. A name the spec does not list is not
+// handed down, however the parent came to hold it — what a step gives the
+// next is its handover, the message in flight, never a value substituted into
+// the child's text.
+func inheritedRunVars(ctx context.Context, parentVars map[string]string, declared []string) map[string]string {
 	out := map[string]string{}
 	for k, v := range RunVarsFromContext(ctx) {
 		// What the engine keeps for a machine — its lists, its children's
@@ -938,10 +1030,10 @@ func inheritedRunVars(ctx context.Context, parentVars map[string]string) map[str
 		}
 		out[k] = v
 	}
-	// Where the child works is the parent's to say, and that is all a parent
-	// hands down: what a step gives the next is its handover, the message in
-	// flight, never a value substituted into the child's text.
-	for _, k := range []string{"ws", "unit_dir", "tera_home", "feature"} {
+	for _, k := range declared {
+		if strings.HasPrefix(k, ownPrefix) {
+			continue
+		}
 		if v := parentVars[k]; v != "" {
 			out[k] = v
 		}
@@ -984,6 +1076,44 @@ func entryOf(ctx context.Context, p *loomv1.StateMachinePattern) string {
 		}
 	}
 	return p.GetEntryState()
+}
+
+// workedKey carries, to the one walk a child sent back in begins, what that
+// child had worked out when it ended.
+type workedKey struct{}
+
+// withWorked hands the next walk started or resumed with this context the
+// variables it held when it last ended. They are the walk's own — it may
+// change them — and so they travel apart from the variables the run is
+// started with (WithRunVars), which a model's output cannot write.
+func withWorked(ctx context.Context, worked map[string]string) context.Context {
+	return context.WithValue(ctx, workedKey{}, worked)
+}
+
+// carriesWorked says the walk about to begin was sent back in with what it
+// had worked out.
+func carriesWorked(ctx context.Context) bool {
+	worked, _ := ctx.Value(workedKey{}).(map[string]string)
+	return worked != nil
+}
+
+// seedWorked puts what a walk sent back in had worked out into its variables,
+// under every name the walk does not already hold: what it was started with,
+// and what a checkpoint kept, both stand.
+func seedWorked(ctx context.Context, vars map[string]string) map[string]string {
+	worked, _ := ctx.Value(workedKey{}).(map[string]string)
+	if len(worked) == 0 {
+		return vars
+	}
+	if vars == nil {
+		vars = make(map[string]string, len(worked))
+	}
+	for k, v := range worked {
+		if _, held := vars[k]; !held {
+			vars[k] = v
+		}
+	}
+	return vars
 }
 
 func withReentry(ctx context.Context, at string, worked map[string]string) context.Context {
@@ -1034,8 +1164,12 @@ const ownPrefix = "__"
 // decision comes back, and is taken up with that decision. Every other stop is
 // on the child's own record.
 
+// keptPrefix opens the name of every variable a state holds a kept child
+// under.
+const keptPrefix = "__kept:"
+
 // keptKey is where a state holds a child that parked the tree for a person.
-func keptKey(state string) string { return "__kept:" + state }
+func keptKey(state string) string { return keptPrefix + state }
 
 // keptChild is a child a state holds where it stopped: the item it was
 // delegated for, its checkpoint, and the decision it is taken up with.

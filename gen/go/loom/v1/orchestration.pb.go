@@ -1235,8 +1235,17 @@ type WorkflowCheckpoint struct {
 	// checkpoint was taken against, for a pipeline or iterative workflow.
 	// Resume MUST verify this matches the pattern it is resuming with —
 	// resuming against an edited workflow is how unreviewed changes would get
-	// executed. Empty for a state machine, whose checkpoint is a position in
-	// the machine and is resumed on the machine as it is defined then.
+	// executed.
+	//
+	// Empty for a state machine. A state-machine checkpoint is a position in
+	// the machine and what the run has worked out; it holds no copy and no
+	// fingerprint of the machine, and the engine resumes it on the machine as
+	// it is defined then. The engine checks one thing: the state the run stands
+	// at must still exist. It does not detect any other edit — a changed route,
+	// prompt, tool, gate or ceiling takes effect on the resumed run without a
+	// review. A host that must not resume on an edited workflow has to check
+	// that itself: store its own fingerprint of the workflow beside the
+	// checkpoint when it persists it, and compare before it calls resume.
 	ConfigFingerprint string `protobuf:"bytes,2,opt,name=config_fingerprint,json=configFingerprint,proto3" json:"config_fingerprint,omitempty"`
 	// Resolved workflow ID of the original run (keeps stage session IDs
 	// deterministic across suspend/resume).
@@ -1283,8 +1292,11 @@ type WorkflowCheckpoint struct {
 	// pattern's max_cost_usd applies unmodified. Checkpoint state, not pattern
 	// state, so granting more budget never changes config_fingerprint.
 	GrantedCostUsd float64 `protobuf:"fixed64,18,opt,name=granted_cost_usd,json=grantedCostUsd,proto3" json:"granted_cost_usd,omitempty"`
-	// Total transitions permitted, raised the same way on an approved
-	// MAX_TRANSITIONS suspension. 0 = the pattern's value applies.
+	// The bound on re-entries of one loopback state that was in force when the
+	// checkpoint was written: the pattern's max_transitions. It is a record, not
+	// a grant. A resumed walk takes its bound from the pattern as it is defined
+	// then and counts re-entries from zero, so approving a MAX_TRANSITIONS
+	// suspension grants exactly one further max_transitions.
 	GrantedTransitions int32 `protobuf:"varint,19,opt,name=granted_transitions,json=grantedTransitions,proto3" json:"granted_transitions,omitempty"`
 	// Run state: what the loop keeps across states — the items it is working
 	// through, what its children finished as, where its cursor is. Restored on
@@ -4272,7 +4284,15 @@ type DelegateState struct {
 	// "stepped" with that entry's outcome as the message, and re-entering the
 	// state runs the next entry. When nothing is left the state ends "fanned".
 	// A serial list whose every entry is judged by the state after it.
-	Step          bool `protobuf:"varint,8,opt,name=step,proto3" json:"step,omitempty"`
+	Step bool `protobuf:"varint,8,opt,name=step,proto3" json:"step,omitempty"`
+	// Names of the parent's variables that every child of this state is handed
+	// as the parent holds them when the child starts: where the work lives,
+	// which unit it is. A child always receives what its parent's own run was
+	// started with; a name listed here is also taken from what the parent's
+	// states have set since, and that value wins. A name the parent does not
+	// hold is skipped. The engine's own notes (names that begin "__") are never
+	// handed down. Empty hands down nothing the parent set.
+	Inherit       []string `protobuf:"bytes,10,rep,name=inherit,proto3" json:"inherit,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4363,6 +4383,13 @@ func (x *DelegateState) GetStep() bool {
 	return false
 }
 
+func (x *DelegateState) GetInherit() []string {
+	if x != nil {
+		return x.Inherit
+	}
+	return nil
+}
+
 // An edge. Deterministic work fires before the move; the destination may be a
 // named state or computed by the host.
 type Transition struct {
@@ -4378,9 +4405,11 @@ type Transition struct {
 	Dismiss []string `protobuf:"bytes,3,rep,name=dismiss,proto3" json:"dismiss,omitempty"`
 	// Side effect fired before the move, as a tool call.
 	Hook *ToolState `protobuf:"bytes,4,opt,name=hook,proto3" json:"hook,omitempty"`
-	// Write a checkpoint before the move. The engine's own, not a tool: it
-	// captures the sessions a resumed run will still find, which is why it
-	// happens before any dismissal on the same edge.
+	// Write a checkpoint on this edge. The engine's own, not a tool. It is
+	// written once the edge is walked, after its dismissals and its hook, and
+	// before the state it enters runs. It stands at that state and holds the
+	// words and the list the state is entered with. A session the edge
+	// dismissed is still in storage, where a resumed run finds it.
 	Checkpoint bool `protobuf:"varint,5,opt,name=checkpoint,proto3" json:"checkpoint,omitempty"`
 	// Where the child loop of the state this edge enters takes up, when that
 	// child ran to done before: the step named here, which runs its last child
@@ -4856,7 +4885,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x06params\x18\x02 \x03(\v2\x1e.loom.v1.ToolState.ParamsEntryR\x06params\x1a9\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8a\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa4\x03\n" +
 	"\rDelegateState\x124\n" +
 	"\bworkflow\x18\x01 \x01(\v2\x18.loom.v1.WorkflowPatternR\bworkflow\x12#\n" +
 	"\rworkflow_name\x18\t \x01(\tR\fworkflowName\x12\x1b\n" +
@@ -4865,7 +4894,9 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\fmax_parallel\x18\x04 \x01(\x05R\vmaxParallel\x12$\n" +
 	"\x0emin_budget_usd\x18\x05 \x01(\x01R\fminBudgetUsd\x124\n" +
 	"\x04vars\x18\a \x03(\v2 .loom.v1.DelegateState.VarsEntryR\x04vars\x12\x12\n" +
-	"\x04step\x18\b \x01(\bR\x04step\x1a7\n" +
+	"\x04step\x18\b \x01(\bR\x04step\x12\x18\n" +
+	"\ainherit\x18\n" +
+	" \x03(\tR\ainherit\x1a7\n" +
 	"\tVarsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x06\x10\aR\foutcomes_key\"\xe2\x01\n" +

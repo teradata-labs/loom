@@ -86,7 +86,11 @@ func (m *Manager) Check(ctx context.Context, ws *Workspace, opts CheckOptions) (
 		return findings, nil
 	}
 	// The six directories are structure, not state.
-	for _, d := range Layout {
+	dirs, err := m.Layout()
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range dirs {
 		p := filepath.Join(ws.RootPath, d)
 		if _, err := os.Stat(p); err != nil {
 			if err := os.MkdirAll(p, 0o750); err != nil {
@@ -105,7 +109,7 @@ func (m *Manager) Check(ctx context.Context, ws *Workspace, opts CheckOptions) (
 	for _, r := range repos {
 		registered[r.Name] = true
 	}
-	findings = append(findings, m.checkRepos(ctx, repos, opts)...)
+	findings = append(findings, m.checkRepos(ctx, ws.OwnerUserID, repos, opts)...)
 
 	// Directories under repos/ that no row knows about. Not deleted: they may
 	// be somebody's work. Not adopted: that is a decision.
@@ -150,13 +154,18 @@ func (m *Manager) adopt(ctx context.Context, ws *Workspace, name string) (*Repo,
 	}
 	if existing, err := m.Store.Repos(ctx, ws.OwnerUserID, ws.ID); err == nil {
 		for _, r := range existing {
-			if NormalizeURL(r.URL) == NormalizeURL(url) {
+			if cloneIdentity(r.URL) == cloneIdentity(url) {
 				return nil, false
 			}
 		}
 	}
 	ref, err := m.git.CurrentBranch(ctx, path)
 	if err != nil || ref == "" {
+		return nil, false
+	}
+	// What the checkout's config says is not trusted more than what a user
+	// types: a remote or a branch that AddRepo would refuse is not registered.
+	if validateURL(url, m.Pool.AllowLocal) != nil || validateRef(ref) != nil {
 		return nil, false
 	}
 	repo := &Repo{WorkspaceID: ws.ID, Name: name, URL: url, Ref: ref, WorktreePath: path}
@@ -170,7 +179,7 @@ func (m *Manager) adopt(ctx context.Context, ws *Workspace, name string) (*Repo,
 // since repairs touch the shared pool and take no time when nothing needs
 // repairing; then the remotes, all at once, since each is a wait on the
 // network and none depends on another.
-func (m *Manager) checkRepos(ctx context.Context, repos []*Repo, opts CheckOptions) []Finding {
+func (m *Manager) checkRepos(ctx context.Context, owner string, repos []*Repo, opts CheckOptions) []Finding {
 	total := len(repos)
 	var mu sync.Mutex
 	done := 0
@@ -191,7 +200,7 @@ func (m *Manager) checkRepos(ctx context.Context, repos []*Repo, opts CheckOptio
 	remote := make([]bool, len(repos))
 	for i, r := range repos {
 		tell(r.Name, "checking what is on disk", false)
-		results[i], remote[i] = m.checkRepo(ctx, r, opts, func(doing string) { tell(r.Name, doing, false) })
+		results[i], remote[i] = m.checkRepo(ctx, owner, r, opts, func(doing string) { tell(r.Name, doing, false) })
 		if !remote[i] || opts.Offline {
 			tell(r.Name, "checked", true)
 		}
@@ -212,7 +221,7 @@ func (m *Manager) checkRepos(ctx context.Context, repos []*Repo, opts CheckOptio
 				tell(r.Name, "asking the remote", false)
 				rctx, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
-				exists, err := m.Pool.RefExistsRemote(rctx, r.Name, r.Ref)
+				exists, err := m.Pool.RefExistsRemote(rctx, owner, r.URL, r.Ref)
 				switch {
 				case rctx.Err() != nil:
 					results[i] = append(results[i], Finding{Repo: r.Name, Level: LevelReport,
@@ -243,7 +252,7 @@ func (m *Manager) checkRepos(ctx context.Context, repos []*Repo, opts CheckOptio
 // checkRepo is what is on disk for one repo: the pool clone, the worktree, and
 // the state the worktree carries. It says whether the remote is still to be
 // asked, which it is for a repo whose worktree stands where it should.
-func (m *Manager) checkRepo(ctx context.Context, r *Repo, opts CheckOptions, doing func(string)) ([]Finding, bool) {
+func (m *Manager) checkRepo(ctx context.Context, owner string, r *Repo, opts CheckOptions, doing func(string)) ([]Finding, bool) {
 	var out []Finding
 	add := func(level Level, format string, args ...any) {
 		out = append(out, Finding{Repo: r.Name, Level: level, Message: fmt.Sprintf(format, args...)})
@@ -253,15 +262,21 @@ func (m *Manager) checkRepo(ctx context.Context, r *Repo, opts CheckOptions, doi
 		out = append(out, Finding{Repo: r.Name, Level: LevelReport, Message: fmt.Sprintf(format, args...), Blocks: true})
 	}
 
-	// 1. The pool clone. A mirror of the remote: rebuild it.
-	if !m.Pool.HasClone(r.Name) {
+	// 1. The pool clone. A mirror of the remote: rebuild it. One that is there
+	// must be a clone of this repo's remote; one that is not is never used.
+	if m.Pool.HasClone(owner, r.URL) {
+		if err := m.Pool.VerifyClone(ctx, owner, r.URL); err != nil {
+			block("pool clone is not a clone of this repo's remote: %v", err)
+			return out, false
+		}
+	} else {
 		doing("re-cloning")
 		limit := opts.CloneTimeout
 		if limit <= 0 {
 			limit = DefaultCloneTimeout
 		}
 		cctx, cancel := context.WithTimeout(ctx, limit)
-		_, err := m.Pool.EnsureClone(cctx, r.Name, r.URL)
+		_, err := m.Pool.EnsureClone(cctx, owner, r.URL)
 		timedOut := cctx.Err() != nil
 		cancel()
 		if timedOut {
@@ -280,8 +295,8 @@ func (m *Manager) checkRepo(ctx context.Context, r *Repo, opts CheckOptions, doi
 	switch {
 	case !st.Exists:
 		// Deleted by hand. git still lists it, so prune before re-cutting.
-		_ = m.Pool.PruneWorktrees(ctx, r.Name)
-		if err := m.Pool.AddWorktree(ctx, r.Name, r.WorktreePath, r.Ref); err != nil {
+		_ = m.Pool.PruneWorktrees(ctx, owner, r.URL)
+		if err := m.Pool.AddWorktree(ctx, owner, r.URL, r.WorktreePath, r.Ref); err != nil {
 			if err == ErrBranchInUse {
 				block("worktree missing and %s is checked out in another workspace", r.Ref)
 			} else {
@@ -300,8 +315,8 @@ func (m *Manager) checkRepo(ctx context.Context, r *Repo, opts CheckOptions, doi
 			block("worktree is detached from its clone and could not be set aside: %v", err)
 			return out, false
 		}
-		_ = m.Pool.PruneWorktrees(ctx, r.Name)
-		if err := m.Pool.AddWorktree(ctx, r.Name, r.WorktreePath, r.Ref); err != nil {
+		_ = m.Pool.PruneWorktrees(ctx, owner, r.URL)
+		if err := m.Pool.AddWorktree(ctx, owner, r.URL, r.WorktreePath, r.Ref); err != nil {
 			block("worktree detached; old directory kept at %s; re-cut failed: %v", aside, err)
 			return out, false
 		}

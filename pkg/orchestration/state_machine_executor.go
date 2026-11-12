@@ -147,10 +147,71 @@ type machineState struct {
 	sendBack string
 	sentBack bool
 
+	// ran is a visit the walk is taken up after: the body of the state the
+	// run stands at ran before the park, and what it concluded is on the
+	// checkpoint. The walk goes on from that answer and does not run the body
+	// again. Set by Resume, spent by the first pass of the walk.
+	ran *visit
+
 	// Ceilings in force. Taken from the pattern on a fresh run and from the
 	// checkpoint's grants on a resumed one.
 	costCeiling       float64
 	transitionCeiling int32
+}
+
+// visit is a state's body having run: the word it concluded with and what it
+// said. The walk builds one each time a body runs. Resume builds one from the
+// checkpoint when the park came after the body ran, so that approving the
+// park goes on from the answer the run already paid for.
+type visit struct {
+	signal string
+	output string
+	// failed says the body could not run and the answer is the engine's
+	// escalation of that failure, not the step's own words.
+	failed bool
+	// approved says a person approved this answer at the state's gate before
+	// the walk was resumed: it is not sent back, and the gate is not asked
+	// again.
+	approved bool
+}
+
+// failureKey marks, on a result, the engine's escalation of a step that
+// could not run. Resume reads it to rebuild the visit a park came after.
+const failureKey = "could_not_run"
+
+// ranBefore is the visit the run stands after, read from a checkpoint: the
+// last result of the state it stands at, with the word the walk stamped on it
+// when the body ended. Nil when the checkpoint holds no finished visit of that
+// state — the state has no body, or the checkpoint was written before results
+// were stamped — and the state is then entered again.
+func ranBefore(ckpt *loomv1.WorkflowCheckpoint, current string) *visit {
+	results := ckpt.GetAllResults()
+	if len(results) == 0 {
+		return nil
+	}
+	last := results[len(results)-1].GetMetadata()
+	if last["state_path"] != current || last["signal"] == "" {
+		return nil
+	}
+	return &visit{
+		signal: last["signal"],
+		output: results[len(results)-1].GetOutput(),
+		failed: last[failureKey] == "true",
+	}
+}
+
+// approvedAt is the visit a gate park came after, approved: the answer the
+// gate showed the person. The word is the one the walk stamped when the body
+// ended; a checkpoint with no stamped result for the state is read from the
+// output the gate kept.
+func approvedAt(ckpt *loomv1.WorkflowCheckpoint, current string) *visit {
+	v := ranBefore(ckpt, current)
+	if v == nil {
+		gated := ckpt.GetPendingGate().GetStageOutput()
+		v = &visit{signal: signalOf(gated), output: gated}
+	}
+	v.approved = true
+	return v
 }
 
 // Execute walks the machine from its entry state.
@@ -169,34 +230,66 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 	if err := e.validate(ctx); err != nil {
 		return nil, &NotWalkable{err}
 	}
+	ctx = withHostDirs(ctx)
 
 	state := &machineState{
 		current:           entryOf(ctx, e.pattern),
 		modelsUsed:        make(map[string]string),
 		gateRevisions:     make(map[string]int32),
 		visits:            map[string]int32{},
-		vars:              seedRunVars(ctx, map[string]string{}),
+		vars:              seedWorked(ctx, seedRunVars(ctx, map[string]string{})),
 		message:           InitialMessageFromContext(ctx),
 		costCeiling:       e.pattern.GetMaxCostUsd(),
 		transitionCeiling: e.maxTransitions(),
 	}
 
-	// Where this walk was told to start is for this walk only; the loops it
-	// delegates to start where their own definitions say.
+	// A run started from its entry state with nothing carried in is a fresh
+	// run. What an earlier run of the same id left on the engine's records is
+	// not this run's to take up: a top run drops its own record and its
+	// children's, and a child — whose record its parent has just opened —
+	// drops its children's. A run sent back in at a step keeps them: taking
+	// its earlier children up is what it was sent back in for.
+	if at, _ := ctx.Value(enterKey{}).(string); at == "" && !carriesWorked(ctx) {
+		if isNested(ctx) {
+			e.orchestrator.places.forgetChildren(e.workflowID)
+		} else {
+			e.orchestrator.places.forget(e.workflowID)
+		}
+	}
+
+	// Where this walk was told to start, and what it held when it was sent
+	// back in, are for this walk only; the loops it delegates to start where
+	// their own definitions say, with what they are given.
 	ctx = withEnter(ctx, "")
+	ctx = withWorked(ctx, nil)
 
 	e.orchestrator.logger.Info("Starting state machine execution",
 		zap.String("workflow_id", e.workflowID),
 		zap.String("entry_state", state.current),
 		zap.Int("states", len(e.pattern.GetStates())))
 
-	return e.walk(ctx, startTime, state)
+	return e.ended(ctx, startTime, state)
+}
+
+// ended walks the machine and, when a top run reaches a terminal, drops the
+// engine's own records of the run and its children: nothing takes up a run
+// that is over. A run that parked or failed keeps them — it may be resumed —
+// and a child's records are its top run's to drop.
+func (e *StateMachineExecutor) ended(ctx context.Context, startTime time.Time, state *machineState) (*loomv1.WorkflowResult, error) {
+	result, err := e.walk(ctx, startTime, state)
+	if err == nil && !isNested(ctx) {
+		e.orchestrator.places.forget(e.workflowID)
+	}
+	return result, err
 }
 
 // Resume continues a suspended machine from a WorkflowCheckpoint.
 //
 // APPROVE means "carry on from here": at a gate it routes on the recorded
-// signal, and at a ceiling it grants one further ceiling's worth. REVISE
+// signal, and at a ceiling it grants one further ceiling's worth. A cost
+// ceiling is checked after a state's body ran, so the state that reached it
+// has an answer: approving goes on from that answer, and the state is not
+// run — and paid for — a second time. REVISE
 // re-enters the state the run stopped in, with the decision's feedback in the
 // prompt — including for an unroutable signal, where steering the worker until
 // it emits something the table accepts is the whole recovery.
@@ -206,18 +299,38 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 // decision. A machine resumed as someone's child opens with what its parent
 // sent it back with, the way a machine started as a child does.
 //
+// The checkpoint is read and never changed: the walk works on a copy of it.
+//
 // The machine resumed is the definition it is given, as that definition
 // stands now: a checkpoint is a position and what the run has worked out, and
 // holds no copy of the machine. A run goes on under a definition changed
 // since it stopped; the one thing a changed definition can refuse is the
 // position — a run standing in a state the definition no longer has stays
-// where it is, and the refusal names the state.
+// where it is, and the refusal names the state. No fingerprint of the machine
+// is kept or compared (WorkflowCheckpoint.config_fingerprint is empty for a
+// state machine): a host that must not resume a run on an edited workflow
+// checks that itself before it calls ResumeWorkflow.
 func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) (*loomv1.WorkflowResult, error) {
 	startTime := time.Now()
 
 	if err := e.validate(ctx); err != nil {
 		return nil, &NotWalkable{err}
 	}
+
+	ctx = withHostDirs(ctx)
+
+	if ckpt == nil {
+		return nil, fmt.Errorf("resume: no checkpoint")
+	}
+	if decision == nil {
+		return nil, fmt.Errorf("resume: no decision")
+	}
+	// The checkpoint is the caller's record of the run, and Resume only reads
+	// it. The walk takes the checkpoint's variables and results as its own and
+	// writes into them — before the decision is checked, too — so it works on
+	// a copy: a resume that is refused leaves the caller a checkpoint it can
+	// resume again, with the words its state was entered with still in it.
+	ckpt, _ = proto.Clone(ckpt).(*loomv1.WorkflowCheckpoint)
 
 	if len(ckpt.StatePath) == 0 {
 		return nil, fmt.Errorf("resume: checkpoint has no state path")
@@ -238,9 +351,8 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	}
 
 	state := &machineState{
-		current:     current,
-		transitions: ckpt.GrantedTransitions, // transitions already taken are folded into the grant
-		allResults:  ckpt.AllResults,
+		current:    current,
+		allResults: ckpt.AllResults,
 		// What the checkpoint holds was spent and reported before the stop.
 		entered:           len(ckpt.AllResults),
 		snapshots:         ckpt.StageSnapshots,
@@ -263,16 +375,17 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	}
 	// The checkpoint's vars are what the run has worked out; the seed is only
 	// what it started with, so it fills gaps and never overwrites.
-	state.vars = seedRunVars(ctx, state.vars)
-	// A child stands where it stopped on its own record. Copies of a stopped
-	// child kept in a parent's variables — as an earlier engine kept them —
-	// are not where it stands, and are let go; a person's decision on a child
-	// that parked the tree is held again below, for this entry.
+	state.vars = seedWorked(ctx, seedRunVars(ctx, state.vars))
+	// What this walk held when it was sent back in is for this walk only.
+	ctx = withWorked(ctx, nil)
+	// A child stands where it stopped on its own record. A child a state held
+	// when the checkpoint was written (keep) is not where it stands, and is
+	// let go: the state held it for one entry, and that entry is over. A
+	// person's decision on a child that parked the tree is held again below
+	// (answerNested), for the entry this resume makes.
 	for key := range state.vars {
-		for _, held := range []string{"__kept:", "__waiting:", "__unheard:", "__kept_words:", "__entered:"} {
-			if strings.HasPrefix(key, held) {
-				delete(state.vars, key)
-			}
+		if strings.HasPrefix(key, keptPrefix) {
+			delete(state.vars, key)
 		}
 	}
 	if state.message == "" {
@@ -283,9 +396,11 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	if ckpt.GrantedCostUsd > 0 {
 		state.costCeiling = ckpt.GrantedCostUsd
 	}
-	if ckpt.GrantedTransitions > 0 {
-		state.transitionCeiling = ckpt.GrantedTransitions
-	}
+	// The bound on re-entries is the machine's own, as it is defined now. It is
+	// compared with counts that start again at every resume (visits), so each
+	// resume has one bound's worth of re-entries: a grant carried over from the
+	// checkpoint, or one that grew with the length of the run, would let every
+	// resume loop longer than the one before.
 	state.transitions = int32(len(ckpt.StageSnapshots)) // #nosec G115 -- visit counts are tiny
 
 	restoreWorkflowMemory(ctx, e.orchestrator, ckpt)
@@ -295,38 +410,38 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 		switch ckpt.SuspendReason {
 		case loomv1.SuspendReason_SUSPEND_REASON_GATE:
 			// The body already ran, and the gate stopped the walk before anything
-			// was done with what it said. So everything the walk does with a
-			// state's output is done here: what it worked out is kept, its signal
-			// is read the way every signal is, and what it said is handed on.
-			gated := ckpt.PendingGate.GetStageOutput()
-			applyVars(state, gated, st.GetAgent() != nil, RunVarsFromContext(ctx))
-			next, err := e.resolveTransition(ctx, state, st, current, signalOf(gated), gated)
-			if err != nil {
-				if errors.Is(err, errUnroutable) {
-					// What the gated state said is not a word its table routes —
-					// it escalated, say. Approving its output does not make the
-					// word routable: the run stops there as it would have
-					// without a gate, for whoever settles it.
-					return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, nil)
-				}
-				return nil, err
-			}
-			next = e.leaving(state, current, next, signalOf(gated))
-			e.takeList(state, next, gated)
-			state.message = handoff(gated, e.listField(next))
-			state.current = next
+			// was done with what it said. The walk goes on from that answer, past
+			// the gate, and does with it everything it does with any state's
+			// answer (leave): a terminal state ends the run, what the state worked
+			// out is kept, its word is routed, the move is counted and the host
+			// is told. A word the table does not route — the state escalated, say
+			// — is not made routable by approving it: the run stops there as it
+			// would have without a gate.
+			state.ran = approvedAt(ckpt, current)
 
 		case loomv1.SuspendReason_SUSPEND_REASON_COST_CAP:
 			state.costCeiling = e.spend(state) + e.pattern.GetMaxCostUsd()
+			// The state that reached the ceiling ran, and its answer stands:
+			// the walk goes on from it. Entering the state again would spend
+			// the grant on work already done, and a state that costs more
+			// than the ceiling could never be passed.
+			state.ran = ranBefore(ckpt, current)
 			e.orchestrator.logger.Info("Resuming past cost cap",
-				zap.Float64("granted_usd", state.costCeiling))
+				zap.Float64("granted_usd", state.costCeiling),
+				zap.Bool("answer_kept", state.ran != nil))
 
 		case loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS:
-			state.transitionCeiling = state.transitions + e.maxTransitions()
+			// The grant is one further bound, and the walk already has it:
+			// the counts it is compared with start again here.
 
 		case loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE:
 			// Re-enter unchanged: the worker gets another turn to emit a
 			// signal the table accepts.
+
+		case loomv1.SuspendReason_SUSPEND_REASON_BUBBLED:
+			// The word was the owning scope's to settle, and whoever owns it
+			// has said to carry on: the step is entered again and gets another
+			// turn, as a step that said a word nothing routes does.
 
 		case loomv1.SuspendReason_SUSPEND_REASON_ERROR:
 			// Re-enter unchanged: whatever stopped the state from running — a
@@ -344,7 +459,7 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 			}
 
 		default:
-			return nil, fmt.Errorf("resume: checkpoint has no suspend reason")
+			return nil, fmt.Errorf("resume: suspend reason %s cannot be approved", ckpt.SuspendReason)
 		}
 
 	case loomv1.GateAction_GATE_ACTION_REVISE:
@@ -393,8 +508,13 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 		zap.String("state", state.current),
 		zap.String("decision", decision.Action.String()))
 
+	if state.ran != nil && state.transitions > 0 {
+		// The visit the walk goes on from is on the record, and its move has
+		// not been made: the walk counts that move when it makes it.
+		state.transitions--
+	}
 	state.carry = unfinished(state.allResults)
-	return e.walk(ctx, startTime, state)
+	return e.ended(ctx, startTime, state)
 }
 
 // walk is the machine itself: run the state, route on what it emitted, repeat.
@@ -411,49 +531,63 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			return nil, fmt.Errorf("state machine entered unknown state %q", state.current)
 		}
 
-		state.entered = len(state.allResults) - state.carry
-		state.carry = 0
-		// The run's record says where it stands and the words its turn reads,
-		// before the turn is taken: a run taken up from its record reads them.
-		e.orchestrator.record().Entering(ctx, e.workflowID, state.current, state.message)
-		signal, output, err := e.runState(ctx, state, st, state.current)
-		failed := false
-		// A person's answer is for the park the walk was resumed from: the
-		// state entered first, and no state after it.
-		state.answer = nil
-		if err == nil {
-			// What a state concluded belongs with what it did. Duration, cost
-			// and who ran it were already recorded; without the signal the
-			// record cannot say why the run went where it went next, which is
-			// the only question anyone asks of a finished walk.
-			stamp(state, signal)
-		}
-		if err != nil {
-			var nested *nestedSuspension
-			if errors.As(err, &nested) {
-				return nil, e.suspendNested(ctx, state, nested.inner)
+		var signal, output string
+		failed, approved := false, false
+		if ran := state.ran; ran != nil {
+			// The body ran before the park this walk was resumed from. Its
+			// answer is taken as it stands: nothing is entered, nothing is
+			// spent, and the ceiling it reached was granted past.
+			state.ran = nil
+			state.carry = 0
+			signal, output, failed, approved = ran.signal, ran.output, ran.failed, ran.approved
+		} else {
+			state.entered = len(state.allResults) - state.carry
+			state.carry = 0
+			// The run's record says where it stands and the words its turn reads,
+			// before the turn is taken: a run taken up from its record reads them.
+			e.orchestrator.record().Entering(ctx, e.workflowID, state.current, state.message)
+			var err error
+			signal, output, err = e.runState(ctx, state, st, state.current)
+			// A person's answer is for the park the walk was resumed from: the
+			// state entered first, and no state after it.
+			state.answer = nil
+			if err == nil {
+				// What a state concluded belongs with what it did. Duration, cost
+				// and who ran it were already recorded; without the signal the
+				// record cannot say why the run went where it went next, which is
+				// the only question anyone asks of a finished walk.
+				stamp(state, signal)
 			}
-			// A person's answer that could not be applied refuses the resume:
-			// the run is left parked as it was, not parked anew on an error.
-			var refused *refusedAnswer
-			if errors.As(err, &refused) {
-				return nil, refused.err
+			if err != nil {
+				var nested *nestedSuspension
+				if errors.As(err, &nested) {
+					return nil, e.suspendNested(ctx, state, nested.inner)
+				}
+				// A person's answer that could not be applied refuses the resume:
+				// the run is left parked as it was, not parked anew on an error.
+				var refused *refusedAnswer
+				if errors.As(err, &refused) {
+					return nil, refused.err
+				}
+				// A step that could not run is a step that cannot go on: it
+				// escalates like any other, with what went wrong — to its loop's
+				// manager, or, in a loop with none, up to the nearest manager
+				// above. Only the manager's own step, or a run with no manager
+				// at all, stops the run for a person.
+				word := e.escalationOf(ctx, state.current, st)
+				if word == "" {
+					return nil, e.suspendOnError(ctx, state, err)
+				}
+				signal, output = e.escalateFailure(state, word, err)
+				failed = true
 			}
-			// A step that could not run is a step that cannot go on: it
-			// escalates like any other, with what went wrong — to its loop's
-			// manager, or, in a loop with none, up to the nearest manager
-			// above. Only the manager's own step, or a run with no manager
-			// at all, stops the run for a person.
-			word := e.escalationOf(ctx, state.current, st)
-			if word == "" {
-				return nil, e.suspendOnError(ctx, state, err)
-			}
-			signal, output = e.escalateFailure(state, word, err)
-			failed = true
-		}
 
-		if state.costCeiling > 0 && e.spend(state) > state.costCeiling {
-			return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, nil)
+			// The ceiling is checked once the body has run and its answer is
+			// on the record: approving the park goes on from that answer
+			// (Resume, ranBefore).
+			if state.costCeiling > 0 && e.spend(state) > state.costCeiling {
+				return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, nil)
+			}
 		}
 
 		// An answer the loop cannot use — a last line it cannot read, a word
@@ -463,7 +597,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 		// the step's own escalation goes. It comes before anything is done
 		// with the answer: a person at the step's gate is asked about an answer
 		// the loop can use, or about the escalation.
-		if st.GetAgent() != nil && !failed {
+		if st.GetAgent() != nil && !failed && !approved {
 			if reason := e.unusable(st, signal, output); reason != "" {
 				if !state.sentBack {
 					state.sentBack = true
@@ -478,7 +612,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			state.sentBack = false
 		}
 
-		if gate := st.GetHitlGate(); gate != nil && !failed {
+		if gate := st.GetHitlGate(); gate != nil && !failed && !approved {
 			req := buildGateRequestFor(gateRequestSubject{
 				WorkflowID: e.workflowID,
 				Gate:       gate,
@@ -524,93 +658,120 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			}
 		}
 
-		if st.GetTerminal() {
+		done, err := e.leave(ctx, state, st, visit{signal: signal, output: output, failed: failed}, ceiling)
+		if err != nil {
+			return nil, err
+		}
+		if done {
 			return e.result(state, output, startTime), nil
 		}
+	}
+}
 
-		// A state may set run state on its way out: the list of repos a round
-		// will fan over, the task a cursor has reached. It rides the same JSON
-		// line the signal does, because a state that has just worked something
-		// out is the only thing that knows it.
-		applyVars(state, output, st.GetAgent() != nil, RunVarsFromContext(ctx))
+// leave is everything the walk does with a state whose body has run and whose
+// answer stands: it ends the run at a terminal state, keeps what the state
+// worked out, routes its word, hands its words to the state after it, tells the
+// host of the move and counts it against the walk's bounds. It reports true
+// when the state is terminal and the run is over; an error is the walk's stop.
+//
+// It is the one place this is done. A walk in flight comes here after the
+// body, and a walk resumed after an approved gate or a granted cost ceiling
+// comes here with the answer its checkpoint kept, so a resumed run does with
+// an answer exactly what an unbroken run does.
+func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, st *loomv1.WorkflowState, v visit, ceiling int32) (bool, error) {
+	signal, output, failed := v.signal, v.output, v.failed
+	if st.GetTerminal() {
+		return true, nil
+	}
 
-		if _, routed := st.GetRoute()[normalizeSignal(signal)]; !routed &&
-			isNested(ctx) && contains(e.pattern.GetBubbleSignals(), normalizeSignal(signal)) {
-			// The scope that started this run owns this decision.
-			return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_BUBBLED, nil)
-		}
+	// A state may set run state on its way out: the list of repos a round
+	// will fan over, the task a cursor has reached. It rides the same JSON
+	// line the signal does, because a state that has just worked something
+	// out is the only thing that knows it.
+	applyVars(state, ownWords(st, output), st.GetAgent() != nil, RunVarsFromContext(ctx))
 
-		next, err := e.resolveTransition(ctx, state, st, state.current, signal, output)
-		if err != nil && !errors.Is(err, errUnroutable) && !failed {
-			// What runs on the way out — a commit after the step — failing is
-			// the step failing: it escalates the same way.
-			if word := e.escalationOf(ctx, state.current, st); word != "" {
-				signal, output = e.escalateFailure(state, word, err)
-				failed = true
-				next, err = e.resolveTransition(ctx, state, st, state.current, signal, output)
-			}
-		}
-		if err != nil {
-			if errors.Is(err, errUnroutable) {
-				// A stop on a word nothing routes is heard by the loop above:
-				// what this step can end with goes with it, and the run's own
-				// record says where it stopped and on what.
-				noteEnds(state, st)
-				e.orchestrator.record().StoppedOn(ctx, e.workflowID, state.current, normalizeSignal(signal), state.vars)
-				return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, nil)
-			}
-			return nil, e.suspendOnError(ctx, state, err)
-		}
-		next = e.leaving(state, state.current, next, signal)
-		state.last = state.current
+	if _, routed := st.GetRoute()[normalizeSignal(signal)]; !routed &&
+		isNested(ctx) && contains(e.pattern.GetBubbleSignals(), normalizeSignal(signal)) {
+		// The scope that started this run owns this decision.
+		return false, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_BUBBLED, nil)
+	}
 
-		e.takeList(state, next, output)
-		switch {
-		case failed:
-			state.message = e.raisedHere(state.current, st) + "\n\n" + handoff(output, "")
-		case st.GetDelegate() != nil:
-			// A list state's output is not a seat's reply with a signal line at
-			// the end: it is the record of how its children finished, and that
-			// whole record is what the next state opens with.
-			state.message = output
-		case st.GetAgent() != nil && normalizeSignal(signal) == EscalateSignal && e.managersWordFor(state.current) != "":
-			// A step's escalation to its machine's manager says where it came
-			// from before what was said, as one raised from below does.
-			state.message = e.raisedHere(state.current, st)
-			if said := handoff(output, e.listField(next)); said != "" {
-				state.message += "\n\nIt said:\n" + said
-			}
-		default:
-			state.message = handoff(output, e.listField(next))
-		}
-		var spent float64
-		for _, r := range state.allResults[state.entered:] {
-			if r.Cost != nil {
-				spent += r.Cost.CostUsd
-			}
-		}
-		for _, obs := range e.orchestrator.observers() {
-			obs.Transitioned(ctx, e.workflowID, state.current, normalizeSignal(signal), next, state.vars, spent)
-		}
-		// The visit is recorded: a stop before the next state runs has spent
-		// nothing of its own.
-		state.entered = len(state.allResults)
-		state.current = next
-		state.transitions++
-		if state.transitions >= ceiling {
-			e.orchestrator.logger.Info("State machine reached its transition ceiling",
-				zap.String("state", next), zap.Int32("transitions", state.transitions))
-			return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, nil)
-		}
-		if e.isLoopback(next) {
-			state.visits[next]++ // 1 after the first re-entry, which is what ⟲ means
-			if state.visits[next] >= state.transitionCeiling {
-				e.orchestrator.logger.Info("State machine stalled",
-					zap.String("state", next), zap.Int32("entries", state.visits[next]))
-				return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, nil)
-			}
+	next, err := e.resolveTransition(ctx, state, st, state.current, signal, output)
+	if err != nil && !errors.Is(err, errUnroutable) && !failed {
+		// What runs on the way out — a commit after the step — failing is
+		// the step failing: it escalates the same way.
+		if word := e.escalationOf(ctx, state.current, st); word != "" {
+			signal, output = e.escalateFailure(state, word, err)
+			failed = true
+			next, err = e.resolveTransition(ctx, state, st, state.current, signal, output)
 		}
 	}
+	if err != nil {
+		if errors.Is(err, errUnroutable) {
+			// A stop on a word nothing routes is heard by the loop above:
+			// what this step can end with goes with it, and the run's own
+			// record says where it stopped and on what.
+			noteEnds(state, st)
+			e.orchestrator.record().StoppedOn(ctx, e.workflowID, state.current, normalizeSignal(signal), state.vars)
+			return false, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, nil)
+		}
+		return false, e.suspendOnError(ctx, state, err)
+	}
+	next = e.leaving(state, state.current, next, signal)
+	state.last = state.current
+
+	e.takeList(state, next, ownWords(st, output))
+	switch {
+	case failed:
+		state.message = e.raisedHere(state.current, st) + "\n\n" + handoff(output, "")
+	case st.GetDelegate() != nil:
+		// A list state's output is not a seat's reply with a signal line at
+		// the end: it is the record of how its children finished, and that
+		// whole record is what the next state opens with.
+		state.message = output
+	case st.GetAgent() != nil && normalizeSignal(signal) == EscalateSignal && e.managersWordFor(state.current) != "":
+		// A step's escalation to its machine's manager says where it came
+		// from before what was said, as one raised from below does.
+		state.message = e.raisedHere(state.current, st)
+		if said := handoff(output, e.listField(next)); said != "" {
+			state.message += "\n\nIt said:\n" + said
+		}
+	default:
+		state.message = handoff(output, e.listField(next))
+	}
+	if st.GetRoute()[normalizeSignal(signal)].GetCheckpoint() {
+		if err := e.edgeCheckpoint(ctx, state, next); err != nil {
+			return false, e.suspendOnError(ctx, state, err)
+		}
+	}
+	var spent float64
+	for _, r := range state.allResults[state.entered:] {
+		if r.Cost != nil {
+			spent += r.Cost.CostUsd
+		}
+	}
+	for _, obs := range e.orchestrator.observers() {
+		obs.Transitioned(ctx, e.workflowID, state.current, normalizeSignal(signal), next, state.vars, spent)
+	}
+	// The visit is recorded: a stop before the next state runs has spent
+	// nothing of its own.
+	state.entered = len(state.allResults)
+	state.current = next
+	state.transitions++
+	if state.transitions >= ceiling {
+		e.orchestrator.logger.Info("State machine reached its transition ceiling",
+			zap.String("state", next), zap.Int32("transitions", state.transitions))
+		return false, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, nil)
+	}
+	if e.isLoopback(next) {
+		state.visits[next]++ // 1 after the first re-entry, which is what ⟲ means
+		if state.visits[next] >= state.transitionCeiling {
+			e.orchestrator.logger.Info("State machine stalled",
+				zap.String("state", next), zap.Int32("entries", state.visits[next]))
+			return false, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, nil)
+		}
+	}
+	return false, nil
 }
 
 // endsKey is where a step that stopped on a word nothing routes leaves what
@@ -801,7 +962,7 @@ func (e *StateMachineExecutor) escalateFailure(state *machineState, word string,
 	e.record(state, name, name, &loomv1.AgentResult{
 		AgentId:         name,
 		Output:          escalation,
-		Metadata:        map[string]string{"state": name},
+		Metadata:        map[string]string{"state": name, failureKey: "true"},
 		ConfidenceScore: 1.0,
 		Cost:            &loomv1.AgentExecutionCost{},
 	})
@@ -816,8 +977,10 @@ func (e *StateMachineExecutor) escalateFailure(state *machineState, word string,
 // a human or supervising agent must.
 var errUnroutable = errors.New("signal is not in the state's route")
 
-// resolveTransition walks the edge — hook, dismissals, then the move — and
-// returns the state to enter next.
+// resolveTransition walks the edge — dismissals, hook, then the move — and
+// returns the state to enter next. An edge marked checkpoint is recorded by
+// leave once the edge is walked (edgeCheckpoint), not here: only then are the
+// destination, the words and the list of the state being entered known.
 func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *machineState, st *loomv1.WorkflowState, from, signal, output string) (string, error) {
 	tr, ok := st.GetRoute()[normalizeSignal(signal)]
 	if !ok {
@@ -826,28 +989,6 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 			zap.String("signal", signal),
 			zap.Strings("legal", routeKeys(st)))
 		return "", fmt.Errorf("%w: state %q emitted %q, legal signals are %v", errUnroutable, from, signal, routeKeys(st))
-	}
-
-	// Order matters: the checkpoint is written before any dismissal on the same
-	// edge, so a resumed run finds the sessions the checkpoint described. It
-	// records the state the edge enters, so a run that dies after crossing it
-	// is taken up there rather than at the state it already finished. A
-	// destination a tool computes is not known yet; that checkpoint records
-	// the state being left, and the run is taken up there.
-	if tr.GetCheckpoint() {
-		// The record is of this walk standing where it will be taken up: a copy
-		// that differs only in that, sharing the walk's variables and results.
-		at := *state
-		if dest := tr.GetNextState(); dest != "" {
-			at.current = dest
-		}
-		ckpt, err := e.buildCheckpoint(ctx, &at, loomv1.SuspendReason_SUSPEND_REASON_UNSPECIFIED, nil)
-		if err != nil {
-			return "", fmt.Errorf("transition checkpoint failed: %w", err)
-		}
-		if keeper, ok := e.orchestrator.observer.(CheckpointObserver); ok {
-			keeper.Checkpointed(ctx, ckpt)
-		}
 	}
 
 	for _, name := range tr.GetDismiss() {
@@ -863,7 +1004,7 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 	}
 
 	if hook := tr.GetHook(); hook != nil {
-		if _, _, err := e.runTool(ctx, hook, from, normalizeSignal(signal), output, state.vars); err != nil {
+		if _, _, err := e.runTool(ctx, toolAsHook, hook, from, normalizeSignal(signal), output, state.vars); err != nil {
 			return "", err
 		}
 	}
@@ -879,7 +1020,7 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 		state.vars[enterChildKey(next)] = at
 	}
 	if computed := tr.GetNextTool(); computed != nil {
-		resolved, _, err := e.runTool(ctx, computed, from, normalizeSignal(signal), output, state.vars)
+		resolved, _, err := e.runTool(ctx, toolAsNext, computed, from, normalizeSignal(signal), output, state.vars)
 		if err != nil {
 			return "", err
 		}
@@ -897,7 +1038,7 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 // dismiss says a role is not needed for now: its session leaves memory and its
 // history stays in storage. The next entry into that role finds the history and
 // resumes it, so a dismissal never costs a seat what it has already worked out.
-func (e *StateMachineExecutor) dismiss(ctx context.Context, name string) error {
+func (e *StateMachineExecutor) dismiss(_ context.Context, name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil
@@ -913,15 +1054,20 @@ func (e *StateMachineExecutor) dismiss(ctx context.Context, name string) error {
 		}
 		return nil
 	}
-	ag, err := e.orchestrator.GetAgent(ctx, name)
-	if err != nil {
-		// Dismissing a role that was never entered is a no-op, not an error:
-		// terminal edges routinely dismiss roles a given path never used.
-		return nil
-	}
-	for _, s := range ag.ListSessions() {
-		if strings.HasPrefix(s.ID, e.workflowID+"-"+name) {
-			ag.DeleteSession(s.ID)
+	// A name is one conversation of this run: the one whose id is the run's id
+	// and the name — `devlead`, or `tester-unit` for a seat keyed by a suite
+	// (sessionID). It is matched whole. Matched as a prefix, `dev` would also
+	// end `<run>-dev-<suite>`, and the conversations of any other run whose
+	// id begins `<run>-dev`. The seat that holds the conversation is whichever
+	// one has it: a keyed name is not an agent's id, so the agent is not looked
+	// up by it. A name no seat holds is a no-op, not an error: terminal edges
+	// routinely dismiss roles a given path never used.
+	id := e.workflowID + "-" + name
+	for _, ag := range e.orchestrator.registeredAgents() {
+		for _, s := range ag.ListSessions() {
+			if s.ID == id {
+				ag.DeleteSession(s.ID)
+			}
 		}
 	}
 	return nil
@@ -974,11 +1120,49 @@ func stepMarker(state string) string {
 	return "Step " + state + "\n\n"
 }
 
+// hostDirsKey carries the folders the host named when it started the top run
+// of a tree: every absolute path among the variables that run was started
+// with. They go down the tree unchanged, whatever each parent gives its
+// children.
+type hostDirsKey struct{}
+
+// withHostDirs notes the host's folders, once, where the top run of a tree is
+// started or resumed. A run below it finds them already noted and keeps them:
+// what a parent gives a child is spelled from variables a model may have
+// written, and is not the host's word.
+func withHostDirs(ctx context.Context) context.Context {
+	if _, noted := ctx.Value(hostDirsKey{}).([]string); noted {
+		return ctx
+	}
+	dirs := []string{}
+	for _, v := range RunVarsFromContext(ctx) {
+		if filepath.IsAbs(v) {
+			dirs = append(dirs, filepath.Clean(v))
+		}
+	}
+	sort.Strings(dirs)
+	return context.WithValue(ctx, hostDirsKey{}, dirs)
+}
+
+// within says dir is root or a folder beneath it. Both are absolute and clean.
+func within(root, dir string) bool {
+	rel, err := filepath.Rel(root, dir)
+	return err == nil && filepath.IsLocal(rel)
+}
+
 // agentDir is the directory this machine's agent states work in, as its spec
 // declares it: written with the run's variables, and beneath the run's own
 // directory when relative. Empty when the spec declares none. A variable the
 // run does not have is an error — a directory half-named is no directory.
-func (e *StateMachineExecutor) agentDir(vars map[string]string) (string, error) {
+//
+// The directory is contained, by the rule a child's folder is held to
+// (childDir): it is spelled with variables, and a variable may be a model's
+// words. A relative directory must stay beneath the run's own. An absolute
+// one must be the run's own directory, a folder the host started the run with
+// (withHostDirs), or a folder beneath one of those. Anything else — a
+// variable that climbs out with "..", or names "/etc" — is refused, and the
+// step does not run.
+func (e *StateMachineExecutor) agentDir(ctx context.Context, vars map[string]string) (string, error) {
 	declared := strings.TrimSpace(e.pattern.GetAgentDir())
 	if declared == "" {
 		return "", nil
@@ -987,10 +1171,26 @@ func (e *StateMachineExecutor) agentDir(vars map[string]string) (string, error) 
 	if strings.ContainsAny(dir, "{}") {
 		return "", fmt.Errorf("agent_dir %q names a variable this run does not have", declared)
 	}
-	if !filepath.IsAbs(dir) && e.dir != "" {
-		dir = filepath.Join(e.dir, dir)
+	if !filepath.IsAbs(dir) {
+		if dir != "" && !filepath.IsLocal(dir) {
+			return "", fmt.Errorf("agent_dir %q is %q, which is not under the run's folder", declared, dir)
+		}
+		if e.dir != "" {
+			dir = filepath.Join(e.dir, dir)
+		}
+		return filepath.Clean(dir), nil
 	}
-	return filepath.Clean(dir), nil
+	dir = filepath.Clean(dir)
+	roots, _ := ctx.Value(hostDirsKey{}).([]string)
+	if filepath.IsAbs(e.dir) {
+		roots = append([]string{filepath.Clean(e.dir)}, roots...)
+	}
+	for _, root := range roots {
+		if within(root, dir) {
+			return dir, nil
+		}
+	}
+	return "", fmt.Errorf("agent_dir %q is %q, which is not under the run's folder or a folder the run was started with", declared, dir)
 }
 
 // seatBusyRetry is how long a step waits before trying again a seat whose
@@ -1060,7 +1260,7 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 	// Where this machine's agents work is its spec's to say. The turn's tools
 	// start there, and the step is told the same directory — one declaration,
 	// enforced and stated, so the two cannot differ.
-	agentDir, err := e.agentDir(state.vars)
+	agentDir, err := e.agentDir(ctx, state.vars)
 	if err != nil {
 		return "", "", fmt.Errorf("state %q: %w", name, err)
 	}
@@ -1214,7 +1414,7 @@ func (e *StateMachineExecutor) fork(ctx context.Context, ag *agent.Agent, b *loo
 func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineState, t *loomv1.ToolState, name string) (string, string, error) {
 	startTime := time.Now()
 
-	signal, output, err := e.runTool(ctx, t, name, "", state.message, state.vars)
+	signal, output, err := e.runTool(ctx, toolAsBody, t, name, "", state.message, state.vars)
 	if err != nil {
 		return "", "", err
 	}
@@ -1360,16 +1560,65 @@ func (e *StateMachineExecutor) suspend(ctx context.Context, state *machineState,
 	return &WorkflowSuspended{Checkpoint: ckpt}
 }
 
+// edgeCheckpoint hands the host the checkpoint of an edge marked checkpoint:
+// the walk as it stands once the edge is walked, at the state the edge enters.
+// leave calls it after the words and the list for that state are settled, so
+// a run that dies after the edge and is taken up from this checkpoint enters
+// the state with what the walk would have entered it with. The edge's hook
+// and dismissals have run by then; a dismissed conversation is still in
+// storage, where a resumed run finds it.
+func (e *StateMachineExecutor) edgeCheckpoint(ctx context.Context, state *machineState, next string) error {
+	// The record is of this walk standing where it will be taken up: a copy
+	// that differs only in that. buildCheckpoint copies what it reads.
+	at := *state
+	at.current = next
+	ckpt, err := e.buildCheckpoint(ctx, &at, loomv1.SuspendReason_SUSPEND_REASON_UNSPECIFIED, nil)
+	if err != nil {
+		return fmt.Errorf("transition checkpoint failed: %w", err)
+	}
+	if keeper, ok := e.orchestrator.observer.(CheckpointObserver); ok {
+		keeper.Checkpointed(ctx, ckpt)
+	}
+	return nil
+}
+
+// buildCheckpoint is the walk as a checkpoint: where it stands, what it has
+// worked out and what it has spent. Every park and every edge checkpoint is
+// built here.
+//
+// The checkpoint is a copy. Its maps and lists are not the walk's: an edge
+// checkpoint is handed to the host while the walk goes on, and a walk that
+// wrote into a checkpoint already handed over would change a record the host
+// believes is settled. For the same reason nothing here writes into the walk:
+// the words the state was entered with go into the checkpoint's variables
+// only.
 func (e *StateMachineExecutor) buildCheckpoint(ctx context.Context, state *machineState, reason loomv1.SuspendReason, gate *loomv1.HITLGateRequest) (*loomv1.WorkflowCheckpoint, error) {
+	vars := make(map[string]string, len(state.vars)+1)
+	for k, v := range state.vars {
+		vars[k] = v
+	}
 	// A park keeps the words the state it stopped at was entered with: taken
 	// up from the park, the state reads them again.
-	if state.vars == nil {
-		state.vars = map[string]string{}
-	}
 	if state.message != "" {
-		state.vars[messageKey] = state.message
+		vars[messageKey] = state.message
 	} else {
-		delete(state.vars, messageKey)
+		delete(vars, messageKey)
+	}
+	snapshots := make([]*loomv1.CheckpointStageSnapshot, len(state.snapshots))
+	for i, snap := range state.snapshots {
+		snapshots[i] = proto.Clone(snap).(*loomv1.CheckpointStageSnapshot)
+	}
+	results := make([]*loomv1.AgentResult, len(state.allResults))
+	for i, r := range state.allResults {
+		results[i] = proto.Clone(r).(*loomv1.AgentResult)
+	}
+	models := make(map[string]string, len(state.modelsUsed))
+	for k, v := range state.modelsUsed {
+		models[k] = v
+	}
+	revisions := make(map[string]int32, len(state.gateRevisions))
+	for k, v := range state.gateRevisions {
+		revisions[k] = v
 	}
 	return &loomv1.WorkflowCheckpoint{
 		CheckpointVersion:  CheckpointVersion,
@@ -1377,14 +1626,14 @@ func (e *StateMachineExecutor) buildCheckpoint(ctx context.Context, state *machi
 		PatternType:        "state_machine",
 		StatePath:          []string{state.current},
 		SuspendReason:      reason,
-		StageSnapshots:     state.snapshots,
-		AllResults:         state.allResults,
-		ModelsUsed:         state.modelsUsed,
-		GateRevisionCounts: state.gateRevisions,
+		StageSnapshots:     snapshots,
+		AllResults:         results,
+		ModelsUsed:         models,
+		GateRevisionCounts: revisions,
 		PendingGate:        gate,
 		GrantedCostUsd:     state.costCeiling,
 		GrantedTransitions: state.transitionCeiling,
-		Vars:               state.vars,
+		Vars:               vars,
 		SharedMemory:       snapshotWorkflowMemory(ctx, e.orchestrator),
 		CreatedAtMs:        time.Now().UnixMilli(),
 	}, nil
@@ -1487,6 +1736,32 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	}
 	if terminals == 0 {
 		return fmt.Errorf("state machine has no terminal state — a walk could never end")
+	}
+	return distinctChildIDs(e.pattern)
+}
+
+// distinctChildIDs refuses a machine in which two states that run children
+// could give two different children the same id. A child's id is its parent's
+// id, the state that runs it and its item, joined by "-" (childID), so a state
+// named "RUN-a" and a state "RUN" running an item "a" name the same child. The
+// two would share one record, one set of conversations and one folder. A
+// state that runs children may therefore not be named as another such state
+// followed by "-".
+func distinctChildIDs(sm *loomv1.StateMachinePattern) error {
+	var delegating []string
+	for name, st := range sm.GetStates() {
+		if st.GetDelegate() != nil {
+			delegating = append(delegating, name)
+		}
+	}
+	sort.Strings(delegating)
+	for _, short := range delegating {
+		for _, long := range delegating {
+			if strings.HasPrefix(long, short+"-") {
+				return fmt.Errorf("states %q and %q both run children, and %q is %q followed by \"-\": a child of one could have the id of a child of the other",
+					short, long, long, short)
+			}
+		}
 	}
 	return nil
 }
@@ -1596,8 +1871,25 @@ func managedAbove(ctx context.Context) bool {
 	return v
 }
 
+// ownWords is the part of a state's output the engine reads for variables and
+// for a list: all of it for an agent or a tool state, none of it for a state
+// that runs a child. A delegate state's output is the engine's record of how
+// its children ended, and it ends with what a child's model said — the answer
+// of the step that ended the child. That text is a model's, written for the
+// child's own loop: read as this machine's signal object, its `vars` would
+// write this machine's variables with no guard (the state is not an agent
+// state), and its list would become a walk of this machine. What a child
+// worked out stays on the child's own record.
+func ownWords(st *loomv1.WorkflowState, output string) string {
+	if st.GetDelegate() != nil {
+		return ""
+	}
+	return output
+}
+
 // applyVars keeps what a state worked out on its way out: the `vars` of the
-// object it ended on.
+// object it ended on. The walk and Resume call it with ownWords, so a delegate
+// state never reaches it with a child's text.
 func applyVars(state *machineState, output string, byModel bool, started map[string]string) {
 	payload := parseSignalPayload(output)
 	raw, ok := payload["vars"].(map[string]any)

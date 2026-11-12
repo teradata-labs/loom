@@ -7,6 +7,8 @@ package agent
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -14,6 +16,44 @@ import (
 
 	"github.com/teradata-labs/loom/pkg/types"
 )
+
+// ThreadKinds names the session_context values of the caller's own that
+// belong in a thread. A host tags the traffic between its parts with its own
+// values (a report from a run, a timer, a hand-over); the framework does not
+// know them, so the host that reads a thread says which of them the thread
+// holds. The zero value names none.
+type ThreadKinds struct {
+	// Exact are whole session_context values.
+	Exact []types.SessionContext
+	// Prefixes match a session_context that starts with one of them, for
+	// values that carry an id after a fixed head. An empty prefix is ignored.
+	Prefixes []string
+}
+
+// holds is whether a message with this session_context belongs in a thread.
+// The framework's own contexts are fixed: a message with no context, a direct
+// one and a coordinator one are in every thread; a shared one (another
+// agent's memory) and the usage row of rewound turns are in none. Any other
+// value is the host's, and is in when k names it.
+func (k ThreadKinds) holds(c types.SessionContext) bool {
+	switch c {
+	case "", types.SessionContextDirect, types.SessionContextCoordinator:
+		return true
+	case types.SessionContextShared, types.SessionContextRewound:
+		return false
+	}
+	for _, exact := range k.Exact {
+		if exact != "" && c == exact {
+			return true
+		}
+	}
+	for _, prefix := range k.Prefixes {
+		if prefix != "" && strings.HasPrefix(string(c), prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // ThreadMessage is a message together with the session it was said in.
 //
@@ -25,7 +65,8 @@ type ThreadMessage struct {
 	SessionID string
 }
 
-// LoadThreadMessages reads one conversation that several agents spoke in.
+// LoadThreadMessages reads one conversation that several agents spoke in. A
+// host calls it to show a person the conversation.
 //
 // A conversation is a root session plus a session per agent that was handed it,
 // so what a person saw on screen is spread across rows that no single
@@ -41,10 +82,12 @@ type ThreadMessage struct {
 // so is monotonic across the whole set. Timestamps are stored to the second and
 // several messages routinely share one, which makes them unusable for this.
 //
-// Only `direct` messages are returned. A `coordinator` row is machinery — a
-// report handed back on a disconnect — written so the next agent can read it,
-// never so a person can.
-func LoadThreadMessages(ctx context.Context, store SessionStorage, sessionIDs []string) ([]ThreadMessage, error) {
+// Which messages belong is decided by their session_context (ThreadKinds.holds):
+// the framework's direct and coordinator messages always, shared memory never,
+// and the host's own tags when kinds names them. The messages keep their
+// session_context, so the host can fold its machinery away from the person and
+// open it on request.
+func LoadThreadMessages(ctx context.Context, store SessionStorage, sessionIDs []string, kinds ThreadKinds) ([]ThreadMessage, error) {
 	seen := make(map[string]bool, len(sessionIDs))
 	var out []ThreadMessage
 	for _, id := range sessionIDs {
@@ -55,13 +98,10 @@ func LoadThreadMessages(ctx context.Context, store SessionStorage, sessionIDs []
 
 		msgs, err := store.LoadMessages(ctx, id)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("load the messages of session %s for a thread: %w", id, err)
 		}
 		for _, m := range msgs {
-			// A thread is what was said to and by the people in it: the person's
-			// words, the agents' replies, and what a loop sent in — its context
-			// tag is its raise key.
-			if !inThread(m.SessionContext) {
+			if !kinds.holds(m.SessionContext) {
 				continue
 			}
 			out = append(out, ThreadMessage{Message: m, SessionID: id})
@@ -71,23 +111,6 @@ func LoadThreadMessages(ctx context.Context, store SessionStorage, sessionIDs []
 		return messageSeq(out[i].ID) < messageSeq(out[j].ID)
 	})
 	return out, nil
-}
-
-// inThread is which messages belong to a thread: everything said to and by
-// the people in it, and the traffic between the parts that the host folds
-// away — a loop's raise, a hand-up, a tick, a report handed back, what the
-// host itself reports — and the turn in which the agent then speaks to the
-// person about it. Only what is shared across sessions for another agent's
-// memory is left out.
-func inThread(c types.SessionContext) bool {
-	switch {
-	case c == "", c == types.SessionContextDirect, c == types.SessionContextCoordinator, c == "tick",
-		c == "tera-code", c == "speak":
-		return true
-	case strings.HasPrefix(string(c), "loop:"), strings.HasPrefix(string(c), "handup:"):
-		return true
-	}
-	return false
 }
 
 // messageSeq reads the store's autoincrement out of a message id. An id that is
@@ -124,7 +147,10 @@ func (s *SessionStore) SetHolding(ctx context.Context, sessionID, runID string) 
 }
 
 // Holding returns the run that has this conversation, or "" for nobody — which
-// means the conversation's own agent answers.
+// means the conversation's own agent answers. A session with no row, or one
+// the caller does not own, reads as nobody. A store failure is returned: the
+// router must not read a failed lookup as "nobody holds it" and answer a
+// message that belongs to a run.
 func (s *SessionStore) Holding(ctx context.Context, sessionID string) (string, error) {
 	if owned, err := s.ownsSession(ctx, sessionID); err != nil {
 		return "", err
@@ -138,8 +164,11 @@ func (s *SessionStore) Holding(ctx context.Context, sessionID string) (string, e
 	err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(holding, '') FROM sessions WHERE id = ? AND user_id = ?`,
 		sessionID, storeUserID(ctx)).Scan(&holding)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil // absent reads as nobody holding it
+	}
+	if err != nil {
+		return "", fmt.Errorf("read who holds session %s: %w", sessionID, err)
 	}
 	return holding, nil
 }

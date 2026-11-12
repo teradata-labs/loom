@@ -5,32 +5,55 @@ namespace: loom.shell
 prompts:
   - id: shell_execute
     content: |
-      Run shell commands. One call can run up to 5: pass `commands` (an
-      array) and they run in PARALLEL, each in its own shell — `cd` and
+      Execute shell commands: run programs and scripts, git, build and test
+      tools, and standard Unix utilities.
+
+      Prefer file_read for reading and searching files, and file_write/edit_files
+      for changing them; use shell for everything else.
+
+      One command: pass `command`. The result has its stdout, its stderr and
+      its exit code. Check the exit code before assuming success.
+
+      Several commands: pass `commands` (an array) in place of `command`. One
+      call runs up to 5, in PARALLEL, each in its own shell — `cd` and
       variables do NOT carry between them, so use `working_dir`, absolute
       paths, or chain with `&&` inside a single command. The result is one
       text with a `== label ==` section per command, always in the order you
       listed them. A failing command is an `ERROR: exit N` section and the
-      others still run.
-
-      Reading code is a batch. Locate, then read the regions you need,
-      across several files, in one call:
+      others still run. Commands after the fifth are not run; each has a
+      `NOT RUN` section.
         commands: [
-          {"command": "grep -n 'def run_handlers\|_pending_handler' lib/ansible/plugins/strategy/__init__.py", "label": "locate"},
-          {"command": "sed -n '300,420p' lib/ansible/executor/play_iterator.py", "label": "play_iterator 300-420"},
-          {"command": "sed -n '40,120p' lib/ansible/playbook/handler.py", "label": "handler 40-120"}
+          "git status --short",
+          {"command": "git diff --stat", "label": "diff"},
+          {"command": "make build && make test", "label": "build and test"}
         ]
-      Read a region rather than a whole file unless the file is small; what
-      you read stays in context while you work on it.
-
-      Each command's output is guaranteed a byte budget (default 64K, or its
-      own `max_output_bytes`). A cut section says how many bytes were cut and
-      how to narrow.
-
-      Independent work is a batch: several greps, git status and diff.
+      Independent work is a batch: git status and git diff, several checks.
       Dependent steps chain with `&&` inside one command: build && test.
 
-      Single command: `command`. Working directory: `working_dir`.
+      Output limits. One command returns at most 12 KiB of each stream: longer
+      output keeps its start and its end around a notice that states how many
+      bytes were left out. In a batch each command has an output budget
+      (default 64 KiB, or its own `max_output_bytes`), cut in the same way.
+      Rerun with a filter (grep, head, tail) to see the middle.
+
+      Time limits. `timeout_seconds` is the limit of the command (default
+      300), or of each command of a batch (default 270); the maximum is 600.
+      A command that passes its limit is stopped with every process it
+      started, and what it had printed is returned.
+
+      Best practices:
+      - Use absolute paths when possible
+      - Quote paths with spaces (e.g., "path with spaces/file.txt")
+      - Check exit codes before assuming success
+      - Use && to chain dependent commands
+      - Use ; to run commands sequentially regardless of errors
+
+      Safety:
+      - Commands run with the permissions of the user that runs the server
+      - No sudo/elevation by default
+      - Sensitive paths (like /etc) are refused as a working directory
+      - Sensitive variables passed in `env` are removed
+      - Long-running commands may timeout
 
     tags:
       - tool
@@ -38,5 +61,5 @@ prompts:
       - command
       - filesystem
     metadata:
-      version: "v1.0"
-      description: "Shell command execution tool"
+      version: "v2.0"
+      description: "Shell command execution tool, single command or parallel batch"

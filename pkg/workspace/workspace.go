@@ -41,8 +41,9 @@ func (k Kind) Valid() bool {
 	return false
 }
 
-// Status is a workspace's lifecycle. Deleting is a status change; the directory
-// is removed only by the ws-manager, on permission.
+// Status is a workspace's lifecycle. Deleting is a status change: the row
+// stays, no read and no write matches it again, and its name is free for a new
+// workspace. The directory is not removed by this package.
 type Status string
 
 const (
@@ -51,19 +52,21 @@ const (
 	StatusDeleted  Status = "deleted"
 )
 
-// The six directories every workspace has. .tera, artifacts and scratch are the
-// same in every kind; pack and units take their shape from the kind.
+// DefaultMachineryDir is the name of the machinery directory when
+// Manager.MachineryDir is not set. The machinery directory holds what the
+// product that embeds loom keeps about a workspace; the product names it.
+const DefaultMachineryDir = ".loom"
+
+// The five directories every workspace has beside the machinery directory.
+// Artifacts and scratch are the same in every kind; pack and units take their
+// shape from the kind. Manager.Layout gives all six.
 const (
-	DirMachinery = ".tera"
 	DirPack      = "pack"
 	DirUnits     = "units"
 	DirRepos     = "repos"
 	DirArtifacts = "artifacts"
 	DirScratch   = "scratch"
 )
-
-// Layout is every directory a workspace root contains, in creation order.
-var Layout = []string{DirMachinery, DirPack, DirUnits, DirRepos, DirArtifacts, DirScratch}
 
 // Workspace is the row.
 type Workspace struct {
@@ -87,15 +90,15 @@ type Workspace struct {
 // Repo is one repository the workspace works in.
 //
 // The URL is the truth. A path the user gave was read once to learn the URL
-// and the branch, and is not kept: tera clones every repo once into its own
-// pool, and each workspace's worktree is cut from that clone — never from a
+// and the branch, and is not kept: the pool clones every repo once per owner,
+// and each workspace's worktree is cut from that clone — never from a
 // checkout the user could delete.
 type Repo struct {
 	WorkspaceID  string
 	Name         string // how specs and prompts refer to it: "loom", not a URL
 	URL          string
 	Ref          string // the branch this workspace works from
-	WorktreePath string // under repos/, tera-controlled
+	WorktreePath string // under repos/, made and removed by the pool
 }
 
 var (
@@ -110,9 +113,11 @@ var (
 	ErrAlreadyBound = errors.New("workspace: session already bound")
 )
 
-// Store is the registry. One interface, two implementations — SQLite locally
-// and Postgres in cloud — following the session store's pattern, so the CLI
-// and cloud read and write identical rows. A workspace is its owner's: every
+// Store is the registry. One interface, two implementations — SQLiteStore and
+// PostgresStore — following the session store's pattern, so a single-user
+// install and a server read and write identical rows. Nothing in this
+// repository calls the package yet; the caller is the product that embeds
+// loom. A workspace is its owner's: every
 // call names the owner, and one that names a workspace or session the owner
 // does not have reads it as missing and changes nothing.
 type Store interface {
@@ -128,6 +133,8 @@ type Store interface {
 	// first. Deleted ones are never listed.
 	List(ctx context.Context, owner string) ([]*Workspace, error)
 
+	// SetStatus and UpdateConfig act on a live workspace. A deleted one is
+	// ErrNotFound: deletion is final, and nothing writes to a deleted row.
 	SetStatus(ctx context.Context, owner, id string, status Status) error
 	UpdateConfig(ctx context.Context, owner, id string, config map[string]any) error
 

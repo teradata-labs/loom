@@ -13,7 +13,10 @@
 // limitations under the License.
 package agent
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // SessionStorage defines the backend-agnostic interface for session persistence.
 // Implementations include SQLite (SessionStore) and PostgreSQL (postgres.SessionStore).
@@ -114,14 +117,37 @@ type ToolHistory interface {
 
 // Rewinder removes exchanges that should not have happened. Distinct from
 // relief, which shrinks what a turn costs while keeping it in the history.
+// Agent.RewindSession is the caller; it holds the session's turn claim while
+// it calls TruncateFrom.
 type Rewinder interface {
-	// TruncateFrom deletes every message from the given turn onward and
-	// reports the row count. Turn is the unit because a turn groups a user
-	// message with every call it caused, so a tool call is never orphaned.
+	// TruncateFrom removes every message from the given turn onward and
+	// reports how many message rows went. Turn is the unit because a turn
+	// groups a user message with every call it caused, so a tool call is
+	// never orphaned. In one transaction it:
+	//
+	//   - refuses with ErrRewindCrossesFold when a row to remove is folded,
+	//     and removes nothing;
+	//   - keeps what the removed rows billed: one row for each model and
+	//     effort carries their summed cost and tokens, with session_context
+	//     types.SessionContextRewound, folded (so no conversation load
+	//     returns it) and turn 0 (so it is in no turn and no later rewind
+	//     removes it);
+	//   - deletes the tool executions recorded in the removed turns;
+	//   - deletes the messages.
 	TruncateFrom(ctx context.Context, sessionID string, turn int) (int, error)
 	// MaxTurn reports the highest turn in a session, 0 when it has none.
 	MaxTurn(ctx context.Context, sessionID string) (int, error)
 }
+
+// ErrRewindCrossesFold is a rewind refused because a turn it would remove
+// holds folded messages. A fold's summary describes those messages; removing
+// them would leave a summary of exchanges the history no longer holds.
+// Rewinder.TruncateFrom returns it, and Agent.RewindSession passes it on.
+var ErrRewindCrossesFold = errors.New("rewind crosses a fold")
+
+// RewoundUsageContent is the content of the row that keeps the usage of
+// rewound turns (see Rewinder.TruncateFrom). Both of loom's stores write it.
+const RewoundUsageContent = "[usage of rewound turns]"
 
 // SoftDeleteStorage defines optional soft-delete operations.
 // Not all backends support soft-delete (SQLite does hard delete).

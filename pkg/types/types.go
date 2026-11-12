@@ -10,6 +10,7 @@ package types
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -91,6 +92,13 @@ const (
 	// SessionContextShared indicates message is visible across sessions
 	// (e.g., sub-agent response visible in both coordinator and direct sessions)
 	SessionContextShared SessionContext = "shared"
+
+	// SessionContextRewound marks the row that keeps what rewound turns
+	// billed. A rewind deletes the turns' messages; their cost and tokens
+	// stay on this row so sums over a session's messages do not lose them.
+	// The row is folded and is in no turn, so no conversation load returns
+	// it. Session stores write it in their rewind (agent.Rewinder).
+	SessionContextRewound SessionContext = "rewound"
 )
 
 // Message represents a single message in the conversation.
@@ -413,9 +421,11 @@ type Session struct {
 	// Context holds session-specific context (database, table, etc.)
 	Context map[string]interface{}
 
-	// Tasks is the session's working checklist. In-memory only: never
-	// persisted, never a Message — context relief cannot reach it by
-	// construction. Lazily created by the task_list tool's first create.
+	// Tasks is the session's working checklist. Never a Message — context
+	// relief cannot reach it by construction. Lazily created by the task_list
+	// tool's first create. A session store keeps it with the session row, in
+	// the stored context (StoredContext, RestoreStoredContext), so a second
+	// agent object or a restarted process loads the same list.
 	Tasks *TaskList
 
 	// CreatedAt is when the session was created
@@ -485,6 +495,54 @@ func (s *Session) GetMessages() []Message {
 	messages := make([]Message, len(s.Messages))
 	copy(messages, s.Messages)
 	return messages
+}
+
+// taskListContextKey is the key of the task list in a session's stored
+// context. It exists only in what a store writes; Session.Context never
+// holds it.
+const taskListContextKey = "loom.task_list"
+
+// StoredContext is the context a session store writes with the session row:
+// a copy of Context, plus the task list when the session has one. A session
+// store calls it in SaveSession in place of reading Context, and calls
+// RestoreStoredContext after it loads the row. Context itself is not changed.
+func (s *Session) StoredContext() map[string]interface{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.Tasks == nil {
+		return s.Context
+	}
+	stored := make(map[string]interface{}, len(s.Context)+1)
+	for k, v := range s.Context {
+		stored[k] = v
+	}
+	stored[taskListContextKey] = s.Tasks.State()
+	return stored
+}
+
+// RestoreStoredContext takes what StoredContext added back out of a context
+// a session store has just loaded into Context: the task list goes to Tasks
+// and its key leaves Context, so an embedder sees the Context it wrote. A
+// session store calls it at the end of LoadSession. A stored task list that
+// cannot be read is an error; Context is then left as loaded.
+func (s *Session) RestoreStoredContext() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, ok := s.Context[taskListContextKey]
+	if !ok {
+		return nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("read the stored task list of session %s: %w", s.ID, err)
+	}
+	var state TaskListState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return fmt.Errorf("read the stored task list of session %s: %w", s.ID, err)
+	}
+	s.Tasks = TaskListFromState(state)
+	delete(s.Context, taskListContextKey)
+	return nil
 }
 
 // MessageCount returns the total number of messages in the session.
@@ -782,6 +840,43 @@ type TaskList struct {
 
 // NewTaskList creates an empty list; IDs start at 1.
 func NewTaskList() *TaskList { return &TaskList{nextID: 1} }
+
+// TaskListState is a task list as a session store keeps it: every item, and
+// the id the next created item gets. Session.StoredContext writes it and
+// Session.RestoreStoredContext reads it back.
+type TaskListState struct {
+	NextID int        `json:"next_id"`
+	Items  []TaskItem `json:"items"`
+}
+
+// State returns a copy of the list for storage.
+func (tl *TaskList) State() TaskListState {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	state := TaskListState{NextID: tl.nextID, Items: make([]TaskItem, 0, len(tl.items))}
+	for _, it := range tl.items {
+		state.Items = append(state.Items, *it)
+	}
+	return state
+}
+
+// TaskListFromState rebuilds a list from what State returned. The next id is
+// never lower than one past the highest stored id, so a damaged NextID cannot
+// make two items share an id.
+func TaskListFromState(state TaskListState) *TaskList {
+	tl := &TaskList{nextID: 1, items: make([]*TaskItem, 0, len(state.Items))}
+	for i := range state.Items {
+		it := state.Items[i]
+		tl.items = append(tl.items, &it)
+		if it.ID >= tl.nextID {
+			tl.nextID = it.ID + 1
+		}
+	}
+	if state.NextID > tl.nextID {
+		tl.nextID = state.NextID
+	}
+	return tl
+}
 
 // Create appends items (status pending) and returns their assigned IDs.
 // Empty titles reject the whole batch — partial creation would leave the

@@ -77,7 +77,10 @@ func remoteAndCheckout(t *testing.T, name string) (url, checkout string) {
 func newManager(t *testing.T, store Store) *Manager {
 	t.Helper()
 	base := t.TempDir()
-	return New(store, filepath.Join(base, "ws"), filepath.Join(base, "pool"))
+	m := New(store, filepath.Join(base, "ws"), filepath.Join(base, "pool"))
+	// The tests' remotes are file URLs on this machine.
+	m.Pool.AllowLocal = true
+	return m
 }
 
 // ---------------------------------------------------------------------------
@@ -89,7 +92,9 @@ func TestCreate_MakesRowAndLayout(t *testing.T) {
 	ws, err := m.Create(context.Background(), "anuj", "tera", KindSoftwareDelivery)
 	require.NoError(t, err)
 
-	for _, d := range Layout {
+	layout, err := m.Layout()
+	require.NoError(t, err)
+	for _, d := range layout {
 		assert.DirExists(t, filepath.Join(ws.RootPath, d), d)
 	}
 	got, err := store.Get(context.Background(), "anuj", ws.ID)
@@ -169,7 +174,7 @@ func TestAddRepo_ByPath_DerivesAndForgetsThePath(t *testing.T) {
 	assert.Equal(t, filepath.Join(ws.RootPath, "repos", "loom"), repo.WorktreePath)
 
 	assert.FileExists(t, filepath.Join(repo.WorktreePath, "README.md"))
-	assert.True(t, m.Pool.HasClone("loom"), "cloned once into the pool")
+	assert.True(t, m.Pool.HasClone("anuj", url), "cloned once into the pool")
 
 	// The user's checkout was read, not kept: deleting it changes nothing.
 	require.NoError(t, os.RemoveAll(checkout))
@@ -205,7 +210,7 @@ func TestAddRepo_ByURL_SharesThePoolClone(t *testing.T) {
 	require.NoError(t, err)
 	assert.FileExists(t, filepath.Join(rb.WorktreePath, "README.md"))
 
-	entries, _ := os.ReadDir(m.Pool.Root)
+	entries, _ := os.ReadDir(filepath.Join(m.Pool.Root, OwnerDir("anuj")))
 	assert.Len(t, entries, 1, "one clone in the pool, two worktrees from it")
 }
 
@@ -251,13 +256,13 @@ func TestCheck_RepairsMirrors_ReportsState(t *testing.T) {
 	})
 
 	t.Run("pool clone deleted → re-cloned", func(t *testing.T) {
-		require.NoError(t, os.RemoveAll(m.Pool.ClonePath("loom")))
+		require.NoError(t, os.RemoveAll(m.Pool.ClonePath("anuj", url)))
 		_, findings, err := m.Open(ctx, "anuj", ws.ID, CheckOptions{})
 		require.NoError(t, err)
 		repaired := only(findings, LevelRepaired)
 		require.NotEmpty(t, repaired)
 		assert.Contains(t, repaired[0].Message, "re-cloned")
-		assert.True(t, m.Pool.HasClone("loom"))
+		assert.True(t, m.Pool.HasClone("anuj", url))
 		// The worktree was orphaned by the deletion: set aside, never removed,
 		// and re-cut. The set-aside directory is then an unregistered
 		// directory, reported on every open until a person deals with it.
@@ -364,8 +369,6 @@ func TestNames(t *testing.T) {
 	assert.Equal(t, "loom", NameFromURL("file:///tmp/x/loom.git/"))
 	assert.Equal(t, "loom", NameFromURL(`file://C:\Users\me\remotes\loom.git`), "a Windows path names the repo, not the drive")
 	assert.Equal(t, "loom", NameFromURL(`C:\src\loom`))
-	assert.Equal(t, "git@github.com:Teradata-PE/loom.git", NormalizeURL("Teradata-PE/loom"))
-	assert.Equal(t, "https://x/y.git", NormalizeURL("https://x/y.git"))
 }
 
 // A loop's checkout makes a plain clone beside the pool's bare ones and cuts
@@ -382,10 +385,11 @@ func TestCheck_AdoptsACheckoutALoopMadeWithoutAskingAnyone(t *testing.T) {
 	ws, err := m.Create(ctx, "anuj", "tera", KindSoftwareDelivery)
 	require.NoError(t, err)
 
-	// What the loop did: a plain clone at <pool>/loom, a worktree from it.
-	plain := filepath.Join(m.Pool.Root, "loom")
-	require.NoError(t, os.MkdirAll(m.Pool.Root, 0o755))
-	git(t, m.Pool.Root, "clone", "-q", url, plain)
+	// What the loop did: a plain clone at the path the pool recognises one at,
+	// and a worktree from it.
+	plain := m.Pool.PlainClonePath("anuj", url)
+	require.NoError(t, os.MkdirAll(filepath.Dir(plain), 0o755))
+	git(t, filepath.Dir(plain), "clone", "-q", url, plain)
 	wt := filepath.Join(ws.RootPath, DirRepos, "loom")
 	branch := strings.TrimSpace(git(t, plain, "symbolic-ref", "--short", "HEAD"))
 	git(t, plain, "checkout", "-q", "--detach")
@@ -403,9 +407,9 @@ func TestCheck_AdoptsACheckoutALoopMadeWithoutAskingAnyone(t *testing.T) {
 	assert.Equal(t, branch, repos[0].Ref)
 	assert.Equal(t, wt, repos[0].WorktreePath)
 
-	assert.True(t, m.Pool.HasClone("loom"), "the plain clone is tera's clone")
-	assert.Equal(t, plain, m.Pool.ClonePath("loom"))
-	_, err = os.Stat(filepath.Join(m.Pool.Root, "loom.git"))
+	assert.True(t, m.Pool.HasClone("anuj", url), "the plain clone is the pool's clone")
+	assert.Equal(t, plain, m.Pool.ClonePath("anuj", url))
+	_, err = os.Stat(m.Pool.BareClonePath("anuj", url))
 	assert.True(t, os.IsNotExist(err), "no second clone was made")
 
 	// The next open is quiet.
@@ -484,7 +488,7 @@ func TestCheck_ReCloningIsReportedAndBounded(t *testing.T) {
 	url, _ := remoteAndCheckout(t, "loom")
 	repo, err := m.AddRepo(ctx, "anuj", ws.ID, url, "")
 	require.NoError(t, err)
-	require.NoError(t, os.RemoveAll(m.Pool.ClonePath(repo.Name)))
+	require.NoError(t, os.RemoveAll(m.Pool.ClonePath("anuj", repo.URL)))
 
 	var doings []string
 	_, findings, err := m.Open(ctx, "anuj", ws.ID, CheckOptions{Offline: true, CloneTimeout: time.Nanosecond,

@@ -1,0 +1,10 @@
+{"from":"PLAN","signal":"planned","to":"PLAN_REVIEW"}
+{"from":"PLAN_REVIEW","signal":"agreed","to":"ANNOUNCE"}
+{"from":"ANNOUNCE","signal":"announced","hook":"unit=first","to":"BUILD"}
+{"from":"BUILD","signal":"built","checkpoint":true,"to":"ACCEPT"}
+{"from":"ACCEPT","signal":"accepted","via":"next-unit","to":"BUILD"}
+{"from":"BUILD","signal":"skipped","via":"next-unit","to":"INSPECT"}
+{"from":"INSPECT","signal":"inspected","to":"DOCUMENT"}
+{"from":"DOCUMENT","signal":"written","to":"PROOFREAD"}
+{"from":"PROOFREAD","signal":"clean","hook":"notes=commit","to":"SIGN_OFF"}
+{"from":"SIGN_OFF","signal":"passed","checkpoint":true,"to":"DONE","ends":true}

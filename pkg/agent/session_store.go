@@ -226,6 +226,9 @@ func (s *SessionStore) initSchema() error {
 		execution_time_ms INTEGER,
 		admission_decision TEXT,
 		timestamp INTEGER NOT NULL,
+		-- The turn the execution ran in, derived at insert like messages.turn.
+		-- A rewind removes the executions of the turns it removes.
+		turn INTEGER NOT NULL DEFAULT 0,
 		FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 	);
 
@@ -492,6 +495,21 @@ func (s *SessionStore) initSchema() error {
 		}
 	}
 
+	// Migration: add turn to tool_executions, so a rewind can remove the
+	// executions of the turns it removes. Rows written before it keep 0: they
+	// belong to no known turn, and a rewind never removes them. The column
+	// has the same name as messages.turn, so it cannot go in the name-keyed
+	// map above.
+	var toolTurnColumn int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pragma_table_info('tool_executions') WHERE name='turn'`).Scan(&toolTurnColumn); err == nil && toolTurnColumn == 0 {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE tool_executions ADD COLUMN turn INTEGER NOT NULL DEFAULT 0`); err != nil {
+			if span != nil {
+				span.RecordError(fmt.Errorf("migration warning (non-fatal) for tool_executions.turn: %w", err))
+			}
+		}
+	}
+
 	// Migration: Add name column to sessions table
 	checkQuery = `SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='name'`
 	if err := s.db.QueryRowContext(ctx, checkQuery).Scan(&columnCount); err == nil && columnCount == 0 {
@@ -584,7 +602,8 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 
 	s.mu.Lock()
 	// Serialize context
-	contextJSON, err := json.Marshal(session.Context)
+	// StoredContext is Context plus the session's task list, if it has one.
+	contextJSON, err := json.Marshal(session.StoredContext())
 	if err != nil {
 		s.mu.Unlock()
 		span.RecordError(err)
@@ -730,6 +749,12 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Sess
 		span.RecordError(err)
 		return nil, fmt.Errorf("failed to unmarshal context: %w", err)
 	}
+	// The stored context also holds the session's task list; it goes back to
+	// session.Tasks and leaves session.Context.
+	if err := session.RestoreStoredContext(); err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
 
 	session.CreatedAt = time.Unix(createdAt, 0)
 	session.UpdatedAt = time.Unix(updatedAt, 0)
@@ -859,17 +884,14 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 		toolResultJSON = &jsonStr
 	}
 
-	// A row that says who it is for keeps it. A row that does not is part of
-	// the turn it is written in, and is for whoever that turn is for: it takes
-	// the session_context of the turn's first row, derived at insert like the
-	// turn itself. A turn's first row that says nothing is direct.
-	var sessionContext any = string(msg.SessionContext)
-	switch {
-	case msg.SessionContext != "":
-	case turnStart:
-		sessionContext = string(types.SessionContextDirect)
-	default:
-		sessionContext = nil
+	// A row keeps the session_context it names. A row that names none is
+	// direct. The store does not derive it from the rows beside it: a row
+	// beside a shared or coordinator row would become visible to other
+	// sessions. The agent stamps the rows of a turn that was started with a
+	// kind before it stores them (Agent.appendMessage).
+	sessionContext := msg.SessionContext
+	if sessionContext == "" {
+		sessionContext = types.SessionContextDirect
 	}
 
 	// Handle agent_id (nullable for backward compatibility)
@@ -907,11 +929,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 
 	query := `
 		INSERT INTO messages (session_id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn)
-		VALUES (?, ?, ?, ?, ?, ?,
-			COALESCE(?, (SELECT session_context FROM messages
-				WHERE session_id = ? AND turn = (SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = ?)
-				ORDER BY id LIMIT 1), 'direct'),
-			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 			(SELECT COALESCE(MAX(turn), 0) + ? FROM messages WHERE session_id = ?))
 	`
 
@@ -922,9 +940,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 		toolCallsJSON,
 		toolUseID,
 		toolResultJSON,
-		sessionContext,
-		sessionID,
-		sessionID,
+		string(sessionContext),
 		agentID,
 		taskID,
 		msg.Timestamp.Unix(),
@@ -1608,9 +1624,13 @@ func (s *SessionStore) SaveToolExecution(ctx context.Context, sessionID string, 
 		admissionDecision = &exec.AdmissionDecision
 	}
 
+	// turn is the session's current turn, derived at insert like
+	// messages.turn: a tool runs after the user message that started its turn
+	// was stored. TruncateFrom removes executions by it.
 	query := `
-		INSERT INTO tool_executions (session_id, tool_name, input_json, result_json, error, execution_time_ms, admission_decision, timestamp)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO tool_executions (session_id, tool_name, input_json, result_json, error, execution_time_ms, admission_decision, timestamp, turn)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?,
+			(SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = ?))
 	`
 
 	_, err = s.db.ExecContext(ctx, query,
@@ -1622,6 +1642,7 @@ func (s *SessionStore) SaveToolExecution(ctx context.Context, sessionID string, 
 		execTimeMs,
 		admissionDecision,
 		time.Now().Unix(),
+		sessionID,
 	)
 
 	if err != nil {
@@ -1690,8 +1711,9 @@ func (s *SessionStore) DeleteSession(ctx context.Context, sessionID string) erro
 }
 
 // TruncateFrom removes every message from the given turn onward and reports how
-// many rows went. It is the rewind primitive: undoing the last exchange rather
-// than relieving it.
+// many message rows went. It is the rewind primitive: undoing the last
+// exchange rather than relieving it. Agent.RewindSession calls it while it
+// holds the session's turn claim.
 //
 // Turn is the right unit because turn is derived at insert (SaveMessage) as
 // MAX(turn) + 1 on a user message and MAX(turn) otherwise, so one turn already
@@ -1703,9 +1725,17 @@ func (s *SessionStore) DeleteSession(ctx context.Context, sessionID string) erro
 // Deriving turn from MAX also means no counter has to be rewound: the next
 // insert continues from the new maximum on its own.
 //
-// This is a real delete, not an eviction. Eviction and folding are relief —
-// they shrink what a turn costs while keeping it in the history. A rewind is
-// the user saying the exchange should not have happened.
+// This is a real delete of the exchange, not an eviction. But the exchange
+// was billed, and every cost roll-up is a sum over the session's message
+// rows. So, in one transaction (see Rewinder for the contract):
+//
+//  1. A range that holds a folded row is refused with ErrRewindCrossesFold.
+//  2. The usage of the rows to remove is written to one row for each model
+//     and effort: session_context 'rewound', folded, turn 0. LoadMessages
+//     and search skip folded rows, MaxTurn is not moved by turn 0, and a
+//     later rewind (turn >= 1) never touches it.
+//  3. The tool executions recorded in the removed turns are deleted.
+//  4. The messages are deleted.
 //
 // The caller must drop the in-memory copy of the session afterwards
 // (Memory.DeleteSession); otherwise the next turn compiles the history this
@@ -1725,7 +1755,55 @@ func (s *SessionStore) TruncateFrom(ctx context.Context, sessionID string, turn 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	res, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		span.RecordError(err)
+		return 0, fmt.Errorf("failed to begin rewind transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var folded int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM messages WHERE session_id = ? AND turn >= ? AND folded = 1",
+		sessionID, turn).Scan(&folded); err != nil {
+		span.RecordError(err)
+		return 0, fmt.Errorf("failed to check the rewind range for folded messages: %w", err)
+	}
+	if folded > 0 {
+		err := fmt.Errorf("session %s from turn %d: %w", sessionID, turn, ErrRewindCrossesFold)
+		span.RecordError(err)
+		return 0, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO messages (session_id, role, content, session_context, timestamp, token_count,
+			cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens,
+			model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens,
+			evicted, folded, turn)
+		SELECT ?, 'system', ?, ?, ?, 0,
+			SUM(cost_usd), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_create_tokens),
+			model, effort, SUM(cache_create_1h_tokens), SUM(cache_create_5m_tokens), SUM(thinking_tokens),
+			0, 1, 0
+		FROM messages
+		WHERE session_id = ? AND turn >= ?
+		GROUP BY model, effort
+		HAVING SUM(cost_usd) <> 0 OR SUM(input_tokens) <> 0 OR SUM(output_tokens) <> 0
+			OR SUM(cache_read_tokens) <> 0 OR SUM(cache_create_tokens) <> 0 OR SUM(thinking_tokens) <> 0`,
+		sessionID, RewoundUsageContent, string(types.SessionContextRewound), time.Now().Unix(),
+		sessionID, turn); err != nil {
+		span.RecordError(err)
+		return 0, fmt.Errorf("failed to keep the usage of the rewound turns: %w", err)
+	}
+
+	toolRes, err := tx.ExecContext(ctx,
+		"DELETE FROM tool_executions WHERE session_id = ? AND turn >= ?", sessionID, turn)
+	if err != nil {
+		span.RecordError(err)
+		return 0, fmt.Errorf("failed to remove the tool executions of the rewound turns: %w", err)
+	}
+	toolRows, _ := toolRes.RowsAffected()
+
+	res, err := tx.ExecContext(ctx,
 		"DELETE FROM messages WHERE session_id = ? AND turn >= ?", sessionID, turn)
 	if err != nil {
 		span.RecordError(err)
@@ -1736,7 +1814,12 @@ func (s *SessionStore) TruncateFrom(ctx context.Context, sessionID string, turn 
 		span.RecordError(err)
 		return 0, fmt.Errorf("failed to count truncated messages: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		return 0, fmt.Errorf("failed to commit rewind transaction: %w", err)
+	}
 	span.SetAttribute("rows", fmt.Sprintf("%d", n))
+	span.SetAttribute("tool_execution_rows", fmt.Sprintf("%d", toolRows))
 	return int(n), nil
 }
 

@@ -1,7 +1,16 @@
-// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+// Copyright 2026 Teradata
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package builtin
 
@@ -48,6 +57,8 @@ con.execute("""insert into hosts values
   (2,'b','f',  '2020-05-10', '2025-06-01'),
   (3,'', 't',  '2021-07-20', '2025-06-01'),
   (4,NULL,'f', '2022-02-02', '2025-06-01')""")
+con.execute('create table odd ("we""ird.col" integer, payload blob)')
+con.execute("insert into odd values (1, 'a'::blob), (2, 'b'::blob)")
 con.close()
 `
 	if out, err := exec.Command("python3", "-c", seed).CombinedOutput(); err != nil {
@@ -114,5 +125,33 @@ con.close()
 	}
 	if !strings.Contains(out, "TABLE nope — PROFILE FAILED") {
 		t.Fatalf("bad table missing its failure section:\n%s", out)
+	}
+
+	// A column whose name holds a quote and a dot is one identifier, and a
+	// binary column gets no distinct count: the table still profiles.
+	res, err = tool.Execute(context.Background(), map[string]interface{}{"tables": []interface{}{"odd"}})
+	if err != nil || !res.Success {
+		t.Fatalf("a table with a quoted column name and a binary column must profile: %v %+v", err, res)
+	}
+	out = res.Data.(string)
+	if !strings.Contains(out, "TABLE odd — 2 rows") {
+		t.Fatalf("odd table missing its header:\n%s", out)
+	}
+	sawOdd, sawPayload := false, false
+	for _, line := range strings.Split(out, "\n") {
+		// The sample header starts with the column name too, so a later
+		// line must not clear what the profile row showed.
+		if strings.HasPrefix(line, `we"ird.col`) && strings.Contains(line, "INTEGER") {
+			sawOdd = sawOdd || strings.Contains(line, " 2 ")
+		}
+		if strings.HasPrefix(line, "payload") && strings.Contains(line, "BLOB") {
+			sawPayload = sawPayload || strings.Contains(line, profileNotCounted)
+		}
+	}
+	if !sawOdd {
+		t.Fatalf("the quoted column must be profiled with 2 distinct values:\n%s", out)
+	}
+	if !sawPayload {
+		t.Fatalf("the binary column must show %q for distinct:\n%s", profileNotCounted, out)
 	}
 }

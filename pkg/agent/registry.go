@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -817,6 +818,13 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	// tool from the LLM's tool list without disabling its subsystem.
 	for _, name := range suppressedTools {
 		opts = append(opts, WithoutBuiltinTool(name))
+	}
+
+	// task_list is opt-in: an agent gets it when its configuration lists it
+	// in tools.builtin. It is built with the agent, so it is not one of
+	// builtin.ByName's tools; the option makes NewAgent register it.
+	if config.Tools != nil && slices.Contains(config.Tools.Builtin, "task_list") {
+		opts = append(opts, WithTaskList())
 	}
 
 	// Create memory with session storage for trace persistence

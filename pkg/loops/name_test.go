@@ -20,21 +20,21 @@ func TestARunIsNamedWithoutMoving(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()
 	moved := time.Unix(1_700_000_000, 0)
-	require.NoError(t, s.Create(ctx, &Run{ID: "r1", WorkspaceID: "ws-1", SessionID: "c1", SpecName: "bench",
+	require.NoError(t, s.Create(ctx, &Run{OwnerUserID: owner, ID: "r1", WorkspaceID: "ws-1", SessionID: "c1", SpecName: "bench",
 		Brief: "Run the ADE experiment", CreatedAt: moved}))
 	_, err := s.db.ExecContext(ctx, `UPDATE loop_runs SET updated_at = ? WHERE id = 'r1'`, moved.Unix())
 	require.NoError(t, err)
 
-	require.NoError(t, s.Name(ctx, "r1", "ADE bench, Tera arm"))
-	got, err := s.Get(ctx, "r1")
+	require.NoError(t, s.Name(ctx, owner, "r1", "ADE bench, Tera arm"))
+	got, err := s.Get(ctx, owner, "r1")
 	require.NoError(t, err)
 	assert.Equal(t, "ADE bench, Tera arm", got.Title)
 	assert.Equal(t, moved.Unix(), got.UpdatedAt.Unix(), "naming moved the run")
 
-	listed, err := s.List(ctx, "ws-1")
+	listed, err := s.List(ctx, owner, "ws-1")
 	require.NoError(t, err)
 	require.Len(t, listed, 1)
 	assert.Equal(t, "ADE bench, Tera arm", listed[0].Title)
 
-	assert.ErrorIs(t, s.Name(ctx, "no-such-run", "x"), ErrNotFound)
+	assert.ErrorIs(t, s.Name(ctx, owner, "no-such-run", "x"), ErrNotFound)
 }

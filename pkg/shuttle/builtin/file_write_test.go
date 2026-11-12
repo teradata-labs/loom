@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFileWriteTool_ContentSizeLimit(t *testing.T) {
@@ -505,5 +508,41 @@ func TestFileWriteExecuteSafeModeConfinesSinglePath(t *testing.T) {
 	}
 	if res.Error.Code != "UNSAFE_PATH" {
 		t.Errorf("code = %s, want UNSAFE_PATH", res.Error.Code)
+	}
+}
+
+// TestFileWriteTool_ModeDefaultIsCreateEverywhere pins the default write mode.
+// The schema default, the description of the parameter and the behavior of a
+// call with no mode must agree: an omitted mode never replaces a file.
+func TestFileWriteTool_ModeDefaultIsCreateEverywhere(t *testing.T) {
+	dir := t.TempDir()
+	tool := NewFileWriteTool(dir)
+
+	mode := tool.InputSchema().Properties["mode"]
+	require.NotNil(t, mode, "schema must declare mode")
+	assert.Equal(t, "create", mode.Default, "schema default of mode")
+	assert.Contains(t, mode.Description, "'create' (default", "description of mode must name the default")
+
+	existing := filepath.Join(dir, "kept.txt")
+	require.NoError(t, os.WriteFile(existing, []byte("first"), 0o600), "seed the existing file")
+
+	cases := []struct {
+		name   string
+		params map[string]interface{}
+	}{
+		{"single-file form", map[string]interface{}{"path": "kept.txt", "content": "second"}},
+		{"files form", map[string]interface{}{"files": []interface{}{
+			map[string]interface{}{"path": "kept.txt", "content": "second"},
+		}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := tool.Execute(context.Background(), tc.params)
+			require.NoError(t, err, "Execute must not return a Go error")
+			assert.False(t, res.Success, "a call with no mode must not replace an existing file")
+			got, err := os.ReadFile(existing) // #nosec G304 -- path is under t.TempDir()
+			require.NoError(t, err, "read the existing file")
+			assert.Equal(t, "first", string(got), "the existing file must be unchanged")
+		})
 	}
 }

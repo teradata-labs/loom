@@ -511,3 +511,42 @@ func TestQueueValidation(t *testing.T) {
 	_, err = queue.Dequeue(ctx, "")
 	assert.Error(t, err)
 }
+
+// ReturnUndelivered puts a message back without counting the dequeue, in
+// memory and in the database; Requeue still counts it.
+func TestQueueReturnUndeliveredDoesNotSpendARetry(t *testing.T) {
+	ctx := context.Background()
+	dbPath := fmt.Sprintf("%s/queue.db", t.TempDir())
+	q, err := NewMessageQueue(dbPath, nil, zaptest.NewLogger(t))
+	require.NoError(t, err)
+	require.NoError(t, q.Enqueue(ctx, &QueueMessage{ID: "m1", ToAgent: "a", FromAgent: "b", MessageType: "t", MaxRetries: 2,
+		Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("x")}}}))
+
+	for i := 0; i < 5; i++ {
+		msg, err := q.Dequeue(ctx, "a")
+		require.NoError(t, err)
+		require.NotNil(t, msg, "the message was failed after %d undelivered returns", i)
+		assert.Equal(t, int32(1), msg.DequeueCount, "an undelivered return was counted as an attempt")
+		require.NoError(t, q.ReturnUndelivered(ctx, msg.ID))
+	}
+	assert.Equal(t, 1, q.GetQueueDepth("a"), "the returned message must be pending")
+	assert.Error(t, q.ReturnUndelivered(ctx, "m1"), "a message that is not in flight cannot be returned")
+
+	// The count survives a restart: it was written, not only held in memory.
+	require.NoError(t, q.Close())
+	q, err = NewMessageQueue(dbPath, nil, zaptest.NewLogger(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = q.Close() })
+	msg, err := q.Dequeue(ctx, "a")
+	require.NoError(t, err)
+	require.NotNil(t, msg, "the returned message was lost across a restart")
+	assert.Equal(t, int32(1), msg.DequeueCount, "the database kept the dequeue the return took back")
+
+	// A real retry is still counted: two attempts, then the message fails.
+	require.NoError(t, q.Requeue(ctx, msg.ID))
+	msg, err = q.Dequeue(ctx, "a")
+	require.NoError(t, err)
+	require.NotNil(t, msg)
+	assert.Equal(t, int32(2), msg.DequeueCount)
+	assert.Error(t, q.Requeue(ctx, msg.ID), "Requeue must still enforce MaxRetries")
+}

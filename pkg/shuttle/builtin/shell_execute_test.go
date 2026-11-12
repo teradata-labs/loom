@@ -54,10 +54,8 @@ func TestShellExecuteTool_InputSchema(t *testing.T) {
 	assert.NotNil(t, schema.Properties["shell"])
 	assert.NotNil(t, schema.Properties["max_output_bytes"])
 
-	// timeout_seconds is honoured but never advertised: almost no command needs
-	// it, and a caller who raises it can outlive the conversation cache. The
-	// tool names it only in the result of a command it just stopped.
-	assert.Nil(t, schema.Properties["timeout_seconds"])
+	// timeout_seconds is read by the code, so it is in the schema, as on main.
+	assert.NotNil(t, schema.Properties["timeout_seconds"])
 	// stop_on_error is gone with sequential batches — dependent steps chain
 	// with && inside one command.
 	assert.Nil(t, schema.Properties["stop_on_error"])
@@ -393,14 +391,15 @@ func TestShellExecuteTool_LargeOutput(t *testing.T) {
 	// Should succeed since we're under the limit
 	assert.True(t, result.Success, "Large output within limits should succeed")
 
-	// Large streams come back bounded by the command budget, head kept, with a
-	// footer that says what was cut and how to narrow.
+	// Large streams come back as a head+tail view with an explicit elision
+	// marker — the result is a bounded rendering, not the raw firehose.
 	if result.Data != nil {
 		data := result.Data.(map[string]interface{})
 		stdout := data["stdout"].(string)
-		assert.LessOrEqual(t, len(stdout), defaultCommandBudget+300, "stdout must be bounded by the budget")
-		assert.Contains(t, stdout, "bytes cut at a", "the cut must be explicit")
+		assert.LessOrEqual(t, len(stdout), shellOutputCap+200, "stdout must be compacted")
+		assert.Contains(t, stdout, "bytes elided", "elision must be explicit")
 		assert.Contains(t, stdout, "line-1-", "head preserved")
+		assert.Contains(t, stdout, "line-5000-", "tail preserved")
 	}
 }
 
@@ -734,18 +733,90 @@ func TestFilterSensitiveEnvVars(t *testing.T) {
 
 // ANSI escapes are stripped from output; oversized streams keep head and tail
 // with an explicit elision marker.
-// TestBudgetOutput — output is bounded by a per-command budget with a footer
-// that says what was cut and how to narrow; small output passes untouched.
-func TestBudgetOutput(t *testing.T) {
-	small := "10:06:32  WARNING: test line"
-	if got, cut := budgetOutput(small, defaultCommandBudget); got != small || cut != 0 {
-		t.Fatalf("small output must pass untouched, got %q cut=%d", got, cut)
+func TestShellOutputCompaction(t *testing.T) {
+	in := "\x1b[0m10:06:32  \x1b[33mWARNING\x1b[0m: test line"
+	if got := compactShellOutput(in); got != "10:06:32  WARNING: test line" {
+		t.Fatalf("ANSI not stripped: %q", got)
 	}
-	big := strings.Repeat("line of output\n", 10000)
-	got, cut := budgetOutput(big, 4096)
-	if cut == 0 || len(got) > 4096+300 || !strings.Contains(got, "bytes cut at a 4096-byte budget") {
-		t.Fatalf("big output must be cut to the budget with a footer, got %d bytes cut=%d", len(got), cut)
+	big := strings.Repeat("A", 5*1024) + strings.Repeat("B", 5*1024) + strings.Repeat("C", 5*1024)
+	got := compactShellOutput(big)
+	if len(got) > shellOutputCap+200 {
+		t.Fatalf("cap not applied: %d bytes", len(got))
 	}
+	if !strings.HasPrefix(got, "A") || !strings.HasSuffix(got, "C") || !strings.Contains(got, "bytes elided") {
+		t.Fatalf("head/tail/marker shape wrong: %q…%q", got[:20], got[len(got)-20:])
+	}
+	small := "plain output, no escapes"
+	if compactShellOutput(small) != small {
+		t.Fatal("small clean output must pass through untouched")
+	}
+}
+
+// TestCompactOutput is the table of the one function that bounds a captured
+// stream, for a single command and for a batch section.
+func TestCompactOutput(t *testing.T) {
+	cases := []struct {
+		name       string
+		head, tail string
+		dropped    int64
+		limit      int
+		want       string
+		wantElided string
+	}{
+		{name: "fits", head: "abc", limit: 10, want: "abc"},
+		{name: "exactly the limit", head: "0123456789", limit: 10, want: "0123456789"},
+		{name: "over the limit, all captured", head: "0123456789ABCDEF", limit: 9,
+			want: "012", wantElided: "[... 7 bytes elided"},
+		{name: "capture dropped the middle", head: "0123456789", tail: "abcdefghij", dropped: 100, limit: 9,
+			want: "012", wantElided: "[... 111 bytes elided"},
+		{name: "a rune is not cut", head: "ééééé", tail: "€€€€€", dropped: 5, limit: 9,
+			want: "é", wantElided: "bytes elided"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := compactOutput(tc.head, tc.tail, tc.dropped, tc.limit, "")
+			assert.True(t, utf8.ValidString(got), "the result must be valid UTF-8: %q", got)
+			assert.True(t, strings.HasPrefix(got, tc.want), "the start is kept: %q", got)
+			if tc.wantElided == "" {
+				assert.Equal(t, tc.want, got, "text that fits is returned whole")
+				return
+			}
+			assert.Contains(t, got, tc.wantElided, "the notice states the bytes left out")
+			end := tc.tail
+			if end == "" {
+				end = tc.head
+			}
+			last, _ := utf8.DecodeLastRuneInString(end)
+			assert.True(t, strings.HasSuffix(got, string(last)), "the end is kept: %q", got)
+		})
+	}
+}
+
+// FuzzCompactOutput checks the bound and the encoding for any input: the
+// result is valid UTF-8 when the input is, and its size is the limit plus the
+// notice at most.
+func FuzzCompactOutput(f *testing.F) {
+	f.Add("short", "", int64(0), 100)
+	f.Add(strings.Repeat("é€", 200), strings.Repeat("ü", 100), int64(7), 64)
+	f.Add("\x1b[31mred\x1b[0m", "tail", int64(1), 4)
+	f.Fuzz(func(t *testing.T, head, tail string, dropped int64, limit int) {
+		// A limit of 0 means no limit; it is not a case of the bound.
+		if limit <= 0 || limit > 1<<16 || dropped < 0 {
+			t.Skip()
+		}
+		got := compactOutput(head, tail, dropped, limit, "")
+		if utf8.ValidString(head) && utf8.ValidString(tail) && !utf8.ValidString(got) {
+			t.Fatalf("valid input gave invalid UTF-8: %q", got)
+		}
+		whole := ansiEscape.ReplaceAllString(head, "") + ansiEscape.ReplaceAllString(tail, "")
+		if dropped == 0 && len(whole) <= limit && got != whole {
+			t.Fatalf("text that fits was changed: %q -> %q", whole, got)
+		}
+		// The notice has a count of at most 20 digits.
+		if len(got) > limit+len(elidedNotice)+20 {
+			t.Fatalf("result of %d bytes is over the limit %d plus the notice", len(got), limit)
+		}
+	})
 }
 
 // TestShellExecute_BatchSections — several commands in one call each run in
@@ -1028,7 +1099,7 @@ func TestShellExecute_BatchOneCommandAtItsCapLeavesTheOthersWhole(t *testing.T) 
 	if !strings.Contains(text, "== command 2 ==\nsecond-ran") {
 		t.Fatalf("the second command's output was lost to the first's:\n%s", text)
 	}
-	if !strings.Contains(text, "cut at a") {
+	if !strings.Contains(text, "bytes elided") {
 		t.Fatalf("the first command's cut is not stated:\n%s", text)
 	}
 	if data["failed"] != 0 {

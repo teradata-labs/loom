@@ -8,8 +8,9 @@ package agent
 import (
 	"context"
 	"fmt"
-
 	"strings"
+
+	"go.uber.org/zap"
 
 	"github.com/teradata-labs/loom/pkg/session"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -43,9 +44,11 @@ result against it in the final verification item.
 The current list is shown to you on every step. The work is complete only
 when no item is pending or in_progress.`
 
-// TaskListTool manages the session's in-memory checklist (types.TaskList).
-// The list lives on the session object — never in Messages, never persisted —
-// so context relief cannot touch it and it dies with the session.
+// TaskListTool manages the session's checklist (types.TaskList). The list
+// lives on the session object, never in Messages, so context relief cannot
+// touch it. It is stored with the session row: the tool persists the session
+// after each change, and a session store restores the list when it loads the
+// session, so a second agent object or a restarted process has the same list.
 type TaskListTool struct {
 	agent *Agent
 }
@@ -136,6 +139,17 @@ func (t *TaskListTool) declareIfClosed(sess *Session, sm *SegmentedMemory, id in
 	sm.DeclareClosedSpan(it.StartTurn, it.EndTurn, line, false)
 }
 
+// persist stores the session, and with it the task list, after a change.
+// Execute calls it. The list in memory is already changed and the turn's end
+// stores the session again, so a failure here is logged and does not fail the
+// tool call.
+func (t *TaskListTool) persist(ctx context.Context, sess *Session) {
+	if err := t.agent.memory.PersistSession(ctx, sess); err != nil {
+		zap.L().Error("task_list: the session's task list was not stored",
+			zap.String("session_id", sess.ID), zap.Error(err))
+	}
+}
+
 // Execute serves create and update against the session's checklist.
 func (t *TaskListTool) Execute(ctx context.Context, input map[string]interface{}) (*shuttle.Result, error) {
 	sessionID := session.SessionIDFromContext(ctx)
@@ -176,6 +190,7 @@ func (t *TaskListTool) Execute(ctx context.Context, input map[string]interface{}
 		if err != nil {
 			return taskListFail("invalid_input", err.Error()), nil
 		}
+		t.persist(ctx, sess)
 		return &shuttle.Result{Success: true,
 			Data: fmt.Sprintf("created %d task(s), ids %v — the list is shown to you on every step", len(ids), ids)}, nil
 
@@ -207,6 +222,9 @@ func (t *TaskListTool) Execute(ctx context.Context, input map[string]interface{}
 				lines = append(lines, fmt.Sprintf("#%d → %s", int(idF), status))
 				t.declareIfClosed(sess, sm, int(idF), status)
 			}
+			if failed < len(raw) {
+				t.persist(ctx, sess)
+			}
 			return &shuttle.Result{Success: failed < len(raw),
 				Data: strings.Join(lines, "\n")}, nil
 		}
@@ -221,6 +239,7 @@ func (t *TaskListTool) Execute(ctx context.Context, input map[string]interface{}
 			return taskListFail("invalid_input", err.Error()), nil
 		}
 		t.declareIfClosed(sess, sm, int(idF), status)
+		t.persist(ctx, sess)
 		return &shuttle.Result{Success: true, Data: fmt.Sprintf("#%d → %s", int(idF), status)}, nil
 
 	default:

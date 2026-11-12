@@ -8,7 +8,7 @@ package builtin
 import (
 	"context"
 	"fmt"
-	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/teradata-labs/loom/pkg/artifacts"
@@ -25,25 +26,15 @@ import (
 )
 
 const (
-	// DefaultShellTimeout is a command's own wall clock (4:30). Sized to stay
-	// inside the conversation-cache lifetime: a call that outlives the cache
-	// costs a full context re-send at write price, far more than the call
-	// itself saved. A batch gives every command this budget in parallel, so
-	// the batch as a whole still lands inside it.
-	DefaultShellTimeout = perCommandTimeoutSecs
+	// DefaultShellTimeout is the default execution timeout of a single
+	// command (5 minutes). A batch command has perCommandTimeoutSecs.
+	DefaultShellTimeout = 300
 
-	// batchDriverSlack is the head-room the driver needs on top of a command's
-	// own budget to replay the finished sections. Only reached if a command
-	// ignores its own timeout.
-	batchDriverSlack = 20
-
-	// MaxShellTimeout is the ceiling a caller may ask for. Reachable only by
-	// passing timeout_seconds, which is not advertised: the tool names it in
-	// the timed-out result, where it is the right answer for a step that
-	// genuinely cannot be split.
+	// MaxShellTimeout is the maximum allowed timeout (10 minutes).
 	MaxShellTimeout = 600
 
-	// DefaultMaxOutputBytes limits output size to prevent memory issues (1MB).
+	// DefaultMaxOutputBytes is the most output a single command may produce
+	// (1MB). A command that passes it is stopped with OUTPUT_OVERFLOW.
 	DefaultMaxOutputBytes = 1024 * 1024
 )
 
@@ -129,48 +120,95 @@ func (t *ShellExecuteTool) Name() string {
 }
 
 // Description returns the tool description.
-// Deprecated: Description loaded from PromptRegistry (prompts/tools/shell_execute.yaml).
-// This fallback is used only when prompts are not configured.
+// Deprecated: Description loaded from PromptRegistry (prompts/tools/shell.yaml).
+// This fallback is used only when prompts are not configured. It says the
+// same as that file, in fewer words; TestShellGuidance holds the two together.
 func (t *ShellExecuteTool) Description() string {
-	return `Run shell commands. One call can run up to 5: pass "commands" (an array) and they run in PARALLEL, each in its own shell — cd and variables do NOT carry between them, so use working_dir, absolute paths, or chain with && inside a single command. The result is one text with a "== label ==" section per command, always in the order you listed them. A failing command is an "ERROR: exit N" section and the others still run.
-
-Reading code is a batch. Locate, then read the regions you need, across several files, in one call:
-  commands: [
-    {"command": "grep -n 'def run_handlers\\|_pending_handler' lib/ansible/plugins/strategy/__init__.py", "label": "locate"},
-    {"command": "sed -n '300,420p' lib/ansible/executor/play_iterator.py", "label": "play_iterator 300-420"},
-    {"command": "sed -n '40,120p' lib/ansible/playbook/handler.py", "label": "handler 40-120"}
-  ]
-Read a region rather than a whole file unless the file is small; what you read stays in context while you work on it.
-
-Each command's output is guaranteed a byte budget (default 64K, or its own max_output_bytes). A cut section says how many bytes were cut and how to narrow.
-
-Independent work is a batch: several greps, git status and diff. Dependent steps chain with && inside one command: build && test.
-
-Single command: "command". Working directory: "working_dir".`
+	return `Executes shell commands on the local system — general-purpose. Supports bash/sh on Unix and PowerShell/cmd on Windows.
+Prefer file_read for reading and searching files, and file_write/edit_files for changing them; use shell for everything else: builds, tests, scripts, git, OS operations.
+One command: "command". The result has stdout, stderr and the exit code; check the exit code before assuming success.
+Several commands: "commands" (an array) runs up to 5 in PARALLEL, each in its own shell — cd and variables do NOT carry between them, so use working_dir, absolute paths, or chain with && inside one command. The result is one text with a "== label ==" section per command, in the order listed. A failing command is an "ERROR: exit N" section and the others still run.
+  commands: ["git status --short", {"command": "git diff --stat", "label": "diff"}]
+Long output keeps its start and its end around a notice that states the bytes left out; rerun with a filter to see the middle.
+Security: validates working directories, filters sensitive env vars, enforces timeouts.`
 }
 
+// InputSchema returns the JSON schema of the tool's parameters. A call gives
+// "command" or "commands"; JSON Schema as providers accept it cannot say "one
+// of the two", so neither is in required and Execute refuses a call with
+// neither or with both.
 func (t *ShellExecuteTool) InputSchema() *shuttle.JSONSchema {
+	// The descriptions are short on purpose: the schema is sent with every
+	// model call (TestToolSchemaSize holds the size).
+	commands := shuttle.NewArraySchema(
+		fmt.Sprintf("Commands run in parallel, each in its own shell; the first %d run.", batchMaxCommands),
+		&shuttle.JSONSchema{AnyOf: []*shuttle.JSONSchema{
+			{Type: "string"},
+			{
+				Type: "object",
+				Properties: map[string]*shuttle.JSONSchema{
+					"command":          {Type: "string"},
+					"label":            shuttle.NewStringSchema("Section heading."),
+					"max_output_bytes": shuttle.NewNumberSchema("Output budget in bytes."),
+				},
+				Required: []string{"command"},
+			},
+		}},
+	)
 	return shuttle.NewObjectSchema(
 		"Parameters for shell command execution",
 		map[string]*shuttle.JSONSchema{
-			"command": shuttle.NewStringSchema("One shell command."),
-			"commands": shuttle.NewArraySchema(
-				fmt.Sprintf("Up to %d commands, run in parallel, one section per command in the order you list them. Items: string or {command, label?, max_output_bytes?}.", batchMaxCommands),
-				shuttle.NewStringSchema("shell command"),
+			"command":  shuttle.NewStringSchema("Shell command. Give command or commands."),
+			"commands": commands,
+			"working_dir": shuttle.NewStringSchema(
+				"Working directory for command execution.",
 			),
-			"working_dir": shuttle.NewStringSchema("Working directory."),
-			"env":         shuttle.NewObjectSchema("Extra environment variables.", nil, nil),
-			"shell":       shuttle.NewStringSchema("Shell.").WithEnum("default", "bash", "sh", "powershell", "cmd").WithDefault("default"),
+			"env": shuttle.NewObjectSchema(
+				"Environment variables to set (merged with system environment)",
+				nil,
+				nil,
+			),
+			"timeout_seconds": shuttle.NewNumberSchema(
+				fmt.Sprintf("Maximum execution time in seconds (default: %d, max: %d); with commands, per command (default: %d)",
+					DefaultShellTimeout, MaxShellTimeout, perCommandTimeoutSecs),
+			).WithDefault(DefaultShellTimeout).
+				WithRange(intPtr(1), intPtr(MaxShellTimeout)),
+			"shell": shuttle.NewStringSchema(
+				"Shell to use.",
+			).WithEnum("default", "bash", "sh", "powershell", "cmd").
+				WithDefault("default"),
+			// No schema default: the parameter has a different default in
+			// each mode, and a model that echoes a default would set the
+			// wrong one.
 			"max_output_bytes": shuttle.NewNumberSchema(
-				"Output budget per command in bytes (default 65536).",
-			).WithDefault(defaultCommandBudget),
+				fmt.Sprintf("With command: output limit in bytes; over it the command is stopped (default %d). With commands: output budget per command (default %d).",
+					DefaultMaxOutputBytes, defaultCommandBudget),
+			),
 		},
 		nil,
 	)
 }
 
+// intPtr returns a pointer to an int as a float64 (helper for schema ranges).
+func intPtr(i int) *float64 {
+	f := float64(i)
+	return &f
+}
+
+// Execute runs one command ("command") or several at the same time
+// ("commands"). Every check — the parameters, the working directory, the
+// size of each command, the places a session may run in — is made before
+// anything starts, and applies to both forms. A failure of the call is a
+// result with an Error; the Go error is always nil.
 func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interface{}) (*shuttle.Result, error) {
 	start := time.Now()
+	refuse := func(code, message, suggestion string) (*shuttle.Result, error) {
+		return &shuttle.Result{
+			Success:         false,
+			Error:           &shuttle.Error{Code: code, Message: message, Suggestion: suggestion},
+			ExecutionTimeMs: time.Since(start).Milliseconds(),
+		}, nil
+	}
 
 	// Extract session ID from context for path restrictions
 	sessionID := session.SessionIDFromContext(ctx)
@@ -181,48 +219,33 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 		loomDataDir = config.GetLoomDataDir()
 	}
 
-	// Output budget per command: the rendered guarantee, with a self-describing
-	// footer when cut. Replaces the old head/tail elision.
+	// max_output_bytes has one meaning in each mode. For a single command it
+	// is the most the command may produce before it is stopped
+	// (OUTPUT_OVERFLOW), as before batch mode existed. For a batch it is the
+	// default output budget of each command.
+	maxOutputBytes := int64(DefaultMaxOutputBytes)
 	commandBudget := defaultCommandBudget
 	if mob, ok := params["max_output_bytes"].(float64); ok && mob > 0 {
+		maxOutputBytes = int64(mob)
 		commandBudget = int(mob)
 	}
 
-	// Batch mode: 'commands' → one driver program running them in parallel.
-	batchCmds, batchMode, batchErr := parseBatchCommands(params, commandBudget)
-	if batchMode && batchErr != nil {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:       "INVALID_PARAMS",
-				Message:    batchErr.Error(),
-				Suggestion: "commands: [\"grep -n handler lib/a.py\", {\"command\": \"sed -n '40,120p' lib/a.py\", \"label\": \"a.py 40-120\"}]",
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
-	}
-	if batchMode {
-		params["command"] = buildBatchDriver(batchCmds)
-		// Each command polices its own clock inside the driver. The call-level
-		// timer is only a backstop for a command that ignores its own, so it
-		// sits just above one command's budget — never at a multiple of it.
-		if _, asked := params["timeout_seconds"]; !asked {
-			params["timeout_seconds"] = float64(perCommandTimeoutSecs + batchDriverSlack)
-		}
+	batchCmds, batchNotRun, batchMode, batchErr := parseBatchCommands(params, commandBudget)
+	if batchErr != nil {
+		return refuse("INVALID_PARAMS", batchErr.Error(),
+			`commands: ["git status --short", {"command": "sed -n '40,120p' README.md", "label": "README 40-120"}]`)
 	}
 
-	// Extract and validate command
-	command, ok := params["command"].(string)
-	if !ok || command == "" {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:       "INVALID_PARAMS",
-				Message:    "command is required",
-				Suggestion: "Provide a shell command to execute (e.g., 'ls -la' or 'echo hello')",
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+	command, _ := params["command"].(string)
+	switch {
+	case batchMode && command != "":
+		// Running one and dropping the other would report success for work
+		// that was not done.
+		return refuse("INVALID_PARAMS", "give 'command' or 'commands', not both",
+			"Put the single command in the 'commands' array, or remove 'commands'")
+	case !batchMode && command == "":
+		return refuse("INVALID_PARAMS", "command is required",
+			"Provide a shell command to execute (e.g., 'ls -la' or 'echo hello'), or 'commands' for several")
 	}
 
 	// Determine working directory
@@ -238,14 +261,20 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 	if t.placed {
 		workingDir = baseDir
 	}
-	if dir := shuttle.WorkDirFromContext(ctx); dir != "" {
-		baseDir, workingDir = dir, dir
+	turnDir := shuttle.WorkDirFromContext(ctx)
+	if turnDir != "" {
+		baseDir, workingDir = turnDir, turnDir
 	}
 	if wd, ok := params["working_dir"].(string); ok && wd != "" {
 		workingDir = wd // Explicit override always wins
 	}
 
+	// timeout_seconds is the limit of the single command, or of each command
+	// of a batch (they run at the same time, so it also bounds the call).
 	timeoutSeconds := DefaultShellTimeout
+	if batchMode {
+		timeoutSeconds = perCommandTimeoutSecs
+	}
 	if ts, ok := params["timeout_seconds"].(float64); ok {
 		timeoutSeconds = int(ts)
 		if timeoutSeconds < 1 {
@@ -255,23 +284,11 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 			timeoutSeconds = MaxShellTimeout
 		}
 	}
+	timeout := time.Duration(timeoutSeconds) * time.Second
 
 	shellType := "default"
 	if st, ok := params["shell"].(string); ok && st != "" {
 		shellType = st
-	}
-
-	maxOutputBytes := int64(DefaultMaxOutputBytes)
-	if mob, ok := params["max_output_bytes"].(float64); ok && mob > 0 {
-		maxOutputBytes = int64(mob)
-	}
-	// In a batch, max_output_bytes is each command's budget, and the driver
-	// bounds each replay to it. The call captures all of them, so a command
-	// that reaches its budget cannot cut off the commands after it.
-	if batchMode {
-		if need := batchCaptureBytes(batchCmds); need > maxOutputBytes {
-			maxOutputBytes = need
-		}
 	}
 
 	// Extract environment variables
@@ -287,391 +304,160 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 	// Validate and resolve working directory
 	cleanWorkingDir, err := resolveWorkingDir(workingDir, baseDir)
 	if err != nil {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:       "INVALID_WORKDIR",
-				Message:    fmt.Sprintf("Invalid working directory: %v", err),
-				Suggestion: "Provide a valid, accessible directory path",
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+		return refuse("INVALID_WORKDIR", fmt.Sprintf("Invalid working directory: %v", err),
+			"Provide a valid, accessible directory path")
 	}
 
 	// TOKEN SIZE CHECK: Prevent commands with huge content from executing
 	// This is critical for preventing output token exhaustion from large file writes
-	if err := checkCommandTokenSize(command); err != nil {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:       "COMMAND_TOO_LARGE",
-				Message:    err.Error(),
-				Suggestion: "Break the operation into smaller chunks. Instead of writing a 10MB file at once, create sections separately and append them.",
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+	const tooLargeSuggestion = "Break the operation into smaller chunks. Instead of writing a 10MB file at once, create sections separately and append them."
+	if !batchMode {
+		if err := checkCommandTokenSize(command); err != nil {
+			return refuse("COMMAND_TOO_LARGE", err.Error(), tooLargeSuggestion)
+		}
+	}
+	for i, c := range batchCmds {
+		if err := checkCommandTokenSize(c.command); err != nil {
+			return refuse("COMMAND_TOO_LARGE", fmt.Sprintf("commands[%d]: %v", i, err), tooLargeSuggestion)
+		}
 	}
 
 	// Security: Block execution in sensitive system directories
 	if isBlockedWorkingDir(cleanWorkingDir) {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:       "UNSAFE_PATH",
-				Message:    fmt.Sprintf("Cannot execute commands in system directory: %s", cleanWorkingDir),
-				Suggestion: "Execute commands in your project directory or user data directories",
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+		return refuse("UNSAFE_PATH", fmt.Sprintf("Cannot execute commands in system directory: %s", cleanWorkingDir),
+			"Execute commands in your project directory or user data directories")
 	}
 
 	// Session-based path restrictions
 	if loomDataDir != "" && sessionID != "" {
-		// Ensure working directory is within LOOM_DATA_DIR or whitelisted directories
-		absWorkingDir, _ := filepath.Abs(cleanWorkingDir)
-		absLoomDataDir, _ := filepath.Abs(loomDataDir)
-
-		// Check if path is within LOOM_DATA_DIR or a whitelisted directory.
-		// A placed tool runs where it was placed, where the turn it serves
-		// was placed — a loop's step works where its spec says — and in what
-		// it was allowed besides: all of it its agent's own, which nothing
-		// else in the process can widen or narrow. A tool built with no place
-		// runs in LOOM_SANDBOX_DIR, the agent execution context, exactly as
-		// this guard's Suggestion advertises.
-		isAllowed := pathWithin(absWorkingDir, absLoomDataDir)
-		if !isAllowed && t.placed {
-			isAllowed = pathWithin(absWorkingDir, t.baseDir)
-			if turn := shuttle.WorkDirFromContext(ctx); turn != "" {
-				absTurn, _ := filepath.Abs(turn)
-				isAllowed = isAllowed || pathWithin(absWorkingDir, absTurn)
-			}
-			for _, d := range t.also {
-				isAllowed = isAllowed || pathWithin(absWorkingDir, d)
-			}
+		if !t.mayRunIn(cleanWorkingDir, loomDataDir, turnDir) {
+			return refuse("PATH_RESTRICTED", fmt.Sprintf("Working directory outside LOOM_DATA_DIR: %s", cleanWorkingDir),
+				"Execute commands within LOOM_SANDBOX_DIR, LOOM_DATA_DIR, or /tmp")
 		}
-		if !isAllowed && !t.placed {
-			absSandboxDir, _ := filepath.Abs(config.GetLoomSandboxDir())
-			if pathWithin(absWorkingDir, absSandboxDir) {
-				isAllowed = true
-			}
-			// The temp directory is open to an unplaced tool (common for agent
-			// workflows); a placed tool's folders are only the ones it was given.
-			if runtime.GOOS != "windows" && pathWithin(absWorkingDir, "/tmp") {
-				isAllowed = true
-			}
-			if runtime.GOOS == "windows" && os.Getenv("TEMP") != "" {
-				absTempDir, _ := filepath.Abs(os.Getenv("TEMP"))
-				if pathWithin(absWorkingDir, absTempDir) {
-					isAllowed = true
-				}
-			}
-		}
+	}
 
-		if !isAllowed {
-			return &shuttle.Result{
-				Success: false,
-				Error: &shuttle.Error{
-					Code:       "PATH_RESTRICTED",
-					Message:    fmt.Sprintf("Working directory outside LOOM_DATA_DIR: %s", cleanWorkingDir),
-					Suggestion: "Execute commands within LOOM_SANDBOX_DIR, LOOM_DATA_DIR, or /tmp",
-				},
-				ExecutionTimeMs: time.Since(start).Milliseconds(),
-			}, nil
+	// Environment: the system environment, then the call's own variables with
+	// the sensitive ones removed, then what a session's commands are told.
+	env := os.Environ()
+	for k, v := range filterSensitiveEnvVars(envVars) {
+		env = append(env, fmt.Sprintf("%s=%s", k, v))
+	}
+	if sessionID != "" && loomDataDir != "" {
+		env = append(env,
+			fmt.Sprintf("LOOM_DATA_DIR=%s", loomDataDir),
+			fmt.Sprintf("SESSION_ID=%s", sessionID),
+		)
+		if sessionArtifactDir, err := artifacts.GetArtifactDir(sessionID, artifacts.SourceAgent); err == nil {
+			env = append(env, fmt.Sprintf("SESSION_ARTIFACT_DIR=%s", sessionArtifactDir))
 		}
+		if scratchpadDir, err := artifacts.GetScratchpadDir(sessionID); err == nil {
+			env = append(env, fmt.Sprintf("SESSION_SCRATCHPAD_DIR=%s", scratchpadDir))
+		}
+	}
 
-		// Note: restrictWrites check removed - PATH_RESTRICTED check above is sufficient
-		// The PATH_RESTRICTED validation already ensures working_dir is in safe locations:
-		// - LOOM_DATA_DIR (includes agents/, workflows/, examples/, artifacts/)
-		// - /tmp (temporary operations)
-		// - LOOM_SANDBOX_DIR (if configured)
-		// No additional restriction needed - agents can read from LOOM_DATA_DIR as intended
+	if batchMode {
+		return t.runBatch(ctx, start, batchRun{
+			cmds: batchCmds, notRun: batchNotRun, shellType: shellType,
+			dir: cleanWorkingDir, env: env, timeout: timeout,
+		}), nil
 	}
 
 	// Detect shell binary
 	shellBinary, shellArgs, actualShellType, err := detectShell(shellType, command)
 	if err != nil {
+		return refuse("SHELL_NOT_FOUND", fmt.Sprintf("Shell not found: %v", err),
+			"Ensure bash/sh (Unix) or PowerShell/cmd (Windows) is installed")
+	}
+
+	// Both streams count toward one limit. The first byte over it stops the
+	// command at once: a command that floods its output is not left running
+	// to its timeout.
+	overflow := make(chan struct{})
+	var overflowOnce sync.Once
+	signalOverflow := func() { overflowOnce.Do(func() { close(overflow) }) }
+	var produced atomic.Int64
+	keep := int(min(maxOutputBytes, int64(math.MaxInt32)))
+	stdoutCap := &outputCapture{headMax: keep, limit: maxOutputBytes, shared: &produced, overflow: signalOverflow}
+	stderrCap := &outputCapture{headMax: keep, limit: maxOutputBytes, shared: &produced, overflow: signalOverflow}
+
+	outcome := runCommand(ctx, commandSpec{
+		binary: shellBinary, args: shellArgs, dir: cleanWorkingDir, env: env,
+		timeout: timeout, stdout: stdoutCap, stderr: stderrCap, overflow: overflow,
+	})
+
+	rawStdout, _, _ := stdoutCap.parts()
+	rawStderr, _, _ := stderrCap.parts()
+	stdout := compactShellOutput(streamText(rawStdout))
+	stderr := compactShellOutput(streamText(rawStderr))
+	outputBytes := stdoutCap.bytesSeen() + stderrCap.bytesSeen()
+
+	// stoppedData is the payload of a command that was stopped. What it had
+	// printed goes in Data, with the notice after it: Error.Message and
+	// Error.Suggestion are not part of the rendered tool result, so a payload
+	// with only a flag tells the model nothing.
+	stoppedData := func(notice string) map[string]interface{} {
+		text := notice
+		if stdout != "" {
+			text = stdout + "\n" + notice
+		}
+		return map[string]interface{}{
+			"result":      text,
+			"stdout":      stdout,
+			"stderr":      stderr,
+			"exit_code":   -1,
+			"shell":       actualShellType,
+			"working_dir": cleanWorkingDir,
+			"timed_out":   outcome.timedOut,
+			"cancelled":   outcome.cancelled,
+		}
+	}
+
+	switch {
+	case outcome.err != nil:
+		return refuse("EXECUTION_FAILED", fmt.Sprintf("Command execution error: %v", outcome.err),
+			"Check command syntax and ensure required executables are available")
+
+	case outcome.overflowed:
+		message := fmt.Sprintf("output exceeded maximum size (%d bytes)", maxOutputBytes)
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{
-				Code:       "SHELL_NOT_FOUND",
-				Message:    fmt.Sprintf("Shell not found: %v", err),
-				Suggestion: "Ensure bash/sh (Unix) or PowerShell/cmd (Windows) is installed",
+				Code:       "OUTPUT_OVERFLOW",
+				Message:    message,
+				Suggestion: "Increase max_output_bytes or reduce command output",
 			},
+			Data:            stoppedData("OUTPUT OVERFLOW: " + message + " — the command and every process it started were stopped. Reduce the output with a filter (grep, head, tail) or raise max_output_bytes."),
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
-	}
 
-	// Create command (we'll handle timeout manually for better control)
-	if batchMode && actualShellType != "bash" && actualShellType != "sh" {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:       "INVALID_PARAMS",
-				Message:    fmt.Sprintf("batch mode ('commands') needs bash or sh; shell is %s", actualShellType),
-				Suggestion: "Use 'command' for a single command on this shell",
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
-	}
-
-	cmd := exec.Command(shellBinary, shellArgs...) // #nosec G204 -- shellBinary is validated against allowlist above
-	cmd.Dir = cleanWorkingDir
-
-	// Set environment variables (merge with system env, filter sensitive ones)
-	cmd.Env = os.Environ()
-	filteredEnv := filterSensitiveEnvVars(envVars)
-	for k, v := range filteredEnv {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-	}
-
-	// Add session-specific environment variables if session exists
-	if sessionID != "" && loomDataDir != "" {
-		cmd.Env = append(cmd.Env,
-			fmt.Sprintf("LOOM_DATA_DIR=%s", loomDataDir),
-			fmt.Sprintf("SESSION_ID=%s", sessionID),
-		)
-
-		// Add session artifact and scratchpad directories
-		if sessionArtifactDir, err := artifacts.GetArtifactDir(sessionID, artifacts.SourceAgent); err == nil {
-			cmd.Env = append(cmd.Env, fmt.Sprintf("SESSION_ARTIFACT_DIR=%s", sessionArtifactDir))
-		}
-		if scratchpadDir, err := artifacts.GetScratchpadDir(sessionID); err == nil {
-			cmd.Env = append(cmd.Env, fmt.Sprintf("SESSION_SCRATCHPAD_DIR=%s", scratchpadDir))
-		}
-	}
-
-	// Capture stdout and stderr
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:    "EXECUTION_FAILED",
-				Message: fmt.Sprintf("Failed to create stdout pipe: %v", err),
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
-	}
-
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:    "EXECUTION_FAILED",
-				Message: fmt.Sprintf("Failed to create stderr pipe: %v", err),
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
-	}
-
-	// Start command
-	if err := cmd.Start(); err != nil {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:       "EXECUTION_FAILED",
-				Message:    fmt.Sprintf("Failed to start command: %v", err),
-				Suggestion: "Check command syntax and ensure required executables are available",
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
-	}
-
-	// Stream stdout/stderr concurrently. Each pipe is drained to EOF via
-	// io.Copy into a capturedOutput sink that keeps only the first
-	// maxOutputBytes and silently consumes the rest. Because the sink NEVER
-	// stops reading (Write always returns len(p), nil), the child can never
-	// block on a full pipe — so a command that emits a huge single line
-	// (e.g. grep matching a 1.6MB one-line manifest.json) is truncated here,
-	// not deadlocked until the wall-clock timeout kills it.
-	//
-	// A line-scanner cannot give that guarantee: it stops reading once the
-	// budget is spent, and its max-line-size bounds how much of a single line
-	// it will take at all. Lines are recovered from the captured text after
-	// the drain, so batch parsing still sees the per-command sections.
-	var stdoutLines, stderrLines []string
-	var outputBytes int64
-	var wg sync.WaitGroup
-
-	stdoutCap := &capturedOutput{max: maxOutputBytes}
-	stderrCap := &capturedOutput{max: maxOutputBytes}
-
-	wg.Add(2)
-	go func() { defer wg.Done(); _, _ = io.Copy(stdoutCap, stdoutPipe) }()
-	go func() { defer wg.Done(); _, _ = io.Copy(stderrCap, stderrPipe) }()
-
-	// Wait for pipe scanners to finish, then call cmd.Wait() to get the exit code.
-	// IMPORTANT: Per Go docs, all reads from StdoutPipe/StderrPipe must complete
-	// BEFORE calling cmd.Wait(), because Wait closes the pipes. Calling Wait first
-	// can cause scanners to see early EOF and miss buffered output.
-	waitDone := make(chan error, 1)
-	go func() {
-		wg.Wait()              // Scanners finish when pipes close at process exit
-		waitDone <- cmd.Wait() // Then collect exit status
-	}()
-
-	// Wait for either completion or timeout
-	var waitErr error
-	timedOut := false
-
-	timer := time.NewTimer(time.Duration(timeoutSeconds) * time.Second)
-	defer timer.Stop()
-
-	select {
-	case waitErr = <-waitDone:
-		// Command completed — scanners already finished above
-	case <-timer.C:
-		// Timeout - kill the process forcefully
-		timedOut = true
-		if cmd.Process != nil {
-			// Try SIGKILL for forceful termination
-			_ = cmd.Process.Signal(os.Kill) // Ignore error - process may have already exited
-			// Also call Kill() as backup
-			_ = cmd.Process.Kill() // Ignore error - process may have already exited
-		}
-		// Wait for Wait() to return after kill (brief timeout)
-		select {
-		case waitErr = <-waitDone:
-			// Got it
-		case <-time.After(500 * time.Millisecond):
-			// If it takes too long, continue anyway
-		}
-		// Wait briefly for output streams (they should close after process dies)
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-			// Streams finished
-		case <-time.After(100 * time.Millisecond):
-			// Don't wait too long for streams after timeout
-		}
-	case <-ctx.Done():
-		// Parent context cancelled
-		timedOut = true
-		if cmd.Process != nil {
-			// Try SIGKILL for forceful termination
-			_ = cmd.Process.Signal(os.Kill) // Ignore error - process may have already exited
-			// Also call Kill() as backup
-			_ = cmd.Process.Kill() // Ignore error - process may have already exited
-		}
-		// Wait for Wait() to return after kill (brief timeout)
-		select {
-		case waitErr = <-waitDone:
-			// Got it
-		case <-time.After(500 * time.Millisecond):
-			// If it takes too long, continue anyway
-		}
-		// Wait briefly for output streams
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-			// Streams finished
-		case <-time.After(100 * time.Millisecond):
-			// Don't wait too long for streams after cancellation
-		}
-	}
-
-	// Recover lines from the captured text now that both pipes are drained.
-	// Oversize output is truncated by the sink and reported as such, rather
-	// than failing the call: what a command did manage to print is the most
-	// useful thing to hand back, and the old OUTPUT_OVERFLOW path threw all
-	// of it away.
-	stdoutLines = splitCapturedLines(stdoutCap.String())
-	stderrLines = splitCapturedLines(stderrCap.String())
-	outputBytes = stdoutCap.Total() + stderrCap.Total()
-
-	// Determine exit code
-	exitCode := 0
-
-	// If not timed out, check for other errors
-	if !timedOut && waitErr != nil {
-		// Check for exit error (non-zero exit code)
-		if exitErr, ok := waitErr.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			// Other error (e.g., signal termination, failed to start)
-			return &shuttle.Result{
-				Success: false,
-				Error: &shuttle.Error{
-					Code:    "EXECUTION_FAILED",
-					Message: fmt.Sprintf("Command execution error: %v", waitErr),
-				},
-				ExecutionTimeMs: time.Since(start).Milliseconds(),
-			}, nil
-		}
-	}
-
-	// Handle timeout. This is the one moment the tool talks about time, so the
-	// advice has to reach the model — which means it goes in Data: Error.Message
-	// and Error.Suggestion are not part of the rendered tool result, so a payload
-	// carrying only timed_out=true tells the model nothing and it abandons the
-	// step instead of narrowing it.
-	if timedOut {
-		partialOut := firstOf(budgetOutput(strings.Join(stdoutLines, "\n"), commandBudget))
-		partialErr := firstOf(budgetOutput(strings.Join(stderrLines, "\n"), commandBudget))
-		text := timedOutAdvice(timeoutSeconds)
-		if partialOut != "" {
-			text = partialOut + "\n" + text
-		}
+	case outcome.timedOut:
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{
 				Code:    "TIMEOUT",
 				Message: fmt.Sprintf("Command execution timeout after %d seconds", timeoutSeconds),
 				// Split first; raising the limit is the last resort, not the first.
-				Suggestion: "Split the command into smaller steps and send them as one parallel batch; raise timeout_seconds only if the step genuinely cannot be split",
+				Suggestion: "Split the command into smaller steps and send them as one parallel batch; raise timeout_seconds only if the step cannot be split",
 				Retryable:  false,
 			},
-			Data: map[string]interface{}{
-				"result":      text,
-				"stdout":      partialOut,
-				"stderr":      partialErr,
-				"exit_code":   -1,
-				"shell":       actualShellType,
-				"working_dir": cleanWorkingDir,
-				"timed_out":   true,
-			},
+			Data:            stoppedData(timedOutAdvice(timeoutSeconds)),
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
-	}
 
-	// Build result
-	if batchMode {
-		secs := parseBatchOutput(stdoutLines, stderrLines, len(batchCmds))
-		text, failed, firstExit := renderBatch(batchCmds, secs, false)
+	case outcome.cancelled:
 		return &shuttle.Result{
-			Success: true, // errors are sections; the batch itself ran
-			Data: map[string]interface{}{
-				"result":      text,
-				"commands":    len(batchCmds),
-				"failed":      failed,
-				"exit_code":   firstExit,
-				"shell":       actualShellType,
-				"working_dir": cleanWorkingDir,
-				"timed_out":   false,
+			Success: false,
+			Error: &shuttle.Error{
+				Code:      "CANCELLED",
+				Message:   fmt.Sprintf("The call was cancelled after %s; the command was stopped", roundElapsed(outcome.elapsed)),
+				Retryable: false,
 			},
-			Metadata: map[string]interface{}{
-				"command":      fmt.Sprintf("batch of %d", len(batchCmds)),
-				"shell_type":   actualShellType,
-				"shell_os":     runtime.GOOS,
-				"output_bytes": outputBytes,
-				"exit_code":    firstExit,
-				"failed":       failed,
-			},
+			Data:            stoppedData(cancelledNotice(outcome.elapsed)),
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
 	}
 
-	stdout, _ := budgetOutput(strings.Join(stdoutLines, "\n"), commandBudget)
-	stderr, _ := budgetOutput(strings.Join(stderrLines, "\n"), commandBudget)
+	exitCode := outcome.exitCode
 	success := exitCode == 0
 
 	result := &shuttle.Result{
@@ -704,17 +490,54 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 		}
 	}
 
-	// NOTE: Auto-validation removed - agent_management tool now handles validation upfront
-	// The agent_management tool validates YAML before writing files, providing immediate feedback.
-	// This is more user-friendly than post-hoc validation via shell_execute.
-	//
-	// If you need validation for files written via shell_execute (discouraged), consider:
-	// 1. Using agent_management tool instead (recommended for weaver)
-	// 2. Calling validation explicitly after writing
-	//
-	// Old auto-validation code (autoValidateConfigFiles) is preserved below for reference.
-
 	return result, nil
+}
+
+// mayRunIn reports whether a session's command may run in dir. Execute calls
+// it when the call has a session and a data directory.
+//
+// LOOM_DATA_DIR is open to every tool. So is the turn's directory (turnDir,
+// from shuttle.ContextWithWorkDir) and what is beneath it: the host that runs
+// the turn set it, in code, and it is where file_read and file_write already
+// work in that turn. A model cannot set it; the working_dir a model passes is
+// held to the places listed here. A tool built with no place also runs in
+// LOOM_SANDBOX_DIR and in the temp directory. A tool built for a place runs
+// in that place and in the folders it was allowed (Allow), and not in the
+// sandbox or the temp directory: the sandbox is one value for the process,
+// and two agents for two places can live in it.
+func (t *ShellExecuteTool) mayRunIn(dir, loomDataDir, turnDir string) bool {
+	absDir, _ := filepath.Abs(dir)
+	if absData, _ := filepath.Abs(loomDataDir); pathWithin(absDir, absData) {
+		return true
+	}
+	if turnDir != "" {
+		if absTurn, _ := filepath.Abs(turnDir); pathWithin(absDir, absTurn) {
+			return true
+		}
+	}
+	if t.placed {
+		if pathWithin(absDir, t.baseDir) {
+			return true
+		}
+		for _, d := range t.also {
+			if pathWithin(absDir, d) {
+				return true
+			}
+		}
+		return false
+	}
+	if absSandbox, _ := filepath.Abs(config.GetLoomSandboxDir()); pathWithin(absDir, absSandbox) {
+		return true
+	}
+	if runtime.GOOS != "windows" {
+		return pathWithin(absDir, "/tmp")
+	}
+	if temp := os.Getenv("TEMP"); temp != "" {
+		if absTemp, _ := filepath.Abs(temp); pathWithin(absDir, absTemp) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *ShellExecuteTool) Backend() string {
@@ -929,63 +752,4 @@ func checkCommandTokenSize(command string) error {
 	}
 
 	return nil
-}
-
-// firstOf drops the byte count from budgetOutput for callers that only want the text.
-func firstOf(s string, _ int) string { return s }
-
-// capturedOutput is an io.Writer that keeps the first max bytes and counts the
-// rest. Write ALWAYS reports the full length as accepted, so a reader copying
-// into it never stops: that is what keeps the child process from blocking on a
-// full pipe when it emits more than the budget, which a line scanner cannot
-// promise because it stops reading once the budget is spent.
-type capturedOutput struct {
-	mu        sync.Mutex
-	buf       []byte
-	total     int64
-	max       int64
-	truncated bool
-}
-
-func (c *capturedOutput) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.total += int64(len(p))
-	if room := c.max - int64(len(c.buf)); room > 0 {
-		if room > int64(len(p)) {
-			room = int64(len(p))
-		}
-		c.buf = append(c.buf, p[:room]...)
-	}
-	if c.total > c.max {
-		c.truncated = true
-	}
-	return len(p), nil
-}
-
-func (c *capturedOutput) String() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.truncated {
-		return string(c.buf) + fmt.Sprintf("\n[output truncated at %d bytes]", c.max)
-	}
-	return string(c.buf)
-}
-
-// Total is how many bytes the stream actually produced, truncation included —
-// what the caller reports as output_bytes.
-func (c *capturedOutput) Total() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.total
-}
-
-// splitCapturedLines turns captured text back into the lines the batch parser
-// and the budget helpers expect. Empty input yields no lines rather than one
-// empty line, so an empty stream renders as absent instead of blank.
-func splitCapturedLines(s string) []string {
-	if s == "" {
-		return nil
-	}
-	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
 }
