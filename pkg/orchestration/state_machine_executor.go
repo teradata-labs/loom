@@ -236,15 +236,17 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 		modelsUsed:        make(map[string]string),
 		gateRevisions:     make(map[string]int32),
 		visits:            map[string]int32{},
-		vars:              seedRunVars(ctx, map[string]string{}),
+		vars:              seedWorked(ctx, seedRunVars(ctx, map[string]string{})),
 		message:           InitialMessageFromContext(ctx),
 		costCeiling:       e.pattern.GetMaxCostUsd(),
 		transitionCeiling: e.maxTransitions(),
 	}
 
-	// Where this walk was told to start is for this walk only; the loops it
-	// delegates to start where their own definitions say.
+	// Where this walk was told to start, and what it held when it was sent
+	// back in, are for this walk only; the loops it delegates to start where
+	// their own definitions say, with what they are given.
 	ctx = withEnter(ctx, "")
+	ctx = withWorked(ctx, nil)
 
 	e.orchestrator.logger.Info("Starting state machine execution",
 		zap.String("workflow_id", e.workflowID),
@@ -341,7 +343,9 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	}
 	// The checkpoint's vars are what the run has worked out; the seed is only
 	// what it started with, so it fills gaps and never overwrites.
-	state.vars = seedRunVars(ctx, state.vars)
+	state.vars = seedWorked(ctx, seedRunVars(ctx, state.vars))
+	// What this walk held when it was sent back in is for this walk only.
+	ctx = withWorked(ctx, nil)
 	// A child stands where it stopped on its own record. Copies of a stopped
 	// child kept in a parent's variables — as an earlier engine kept them —
 	// are not where it stands, and are let go; a person's decision on a child

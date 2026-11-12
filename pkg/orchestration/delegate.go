@@ -699,11 +699,19 @@ func (e *StateMachineExecutor) runChild(ctx context.Context, d *loomv1.DelegateS
 	// stopped: at the step that ended it, holding what it had worked out, with
 	// what it is sent back with in front of that step.
 	if at, worked := reentryOf(ctx); at != "" {
+		// What it had worked out is its own, and it goes back into the child's
+		// variables (withWorked), not among what the child is given: a model
+		// cannot write a name its run was started with, and a child that could
+		// not write its own earlier variables could not move its cursor. What
+		// the parent gives now wins over what the child held under the same
+		// name.
+		held := make(map[string]string, len(worked))
 		for k, v := range worked {
 			if _, placed := given[k]; !placed {
-				given[k] = v
+				held[k] = v
 			}
 		}
+		ctx = withWorked(ctx, held)
 		if sentInOf(ctx) {
 			// A route named the step: the child's loop must have it, and it
 			// must be a step that runs children.
@@ -995,6 +1003,37 @@ func entryOf(ctx context.Context, p *loomv1.StateMachinePattern) string {
 		}
 	}
 	return p.GetEntryState()
+}
+
+// workedKey carries, to the one walk a child sent back in begins, what that
+// child had worked out when it ended.
+type workedKey struct{}
+
+// withWorked hands the next walk started or resumed with this context the
+// variables it held when it last ended. They are the walk's own — it may
+// change them — and so they travel apart from the variables the run is
+// started with (WithRunVars), which a model's output cannot write.
+func withWorked(ctx context.Context, worked map[string]string) context.Context {
+	return context.WithValue(ctx, workedKey{}, worked)
+}
+
+// seedWorked puts what a walk sent back in had worked out into its variables,
+// under every name the walk does not already hold: what it was started with,
+// and what a checkpoint kept, both stand.
+func seedWorked(ctx context.Context, vars map[string]string) map[string]string {
+	worked, _ := ctx.Value(workedKey{}).(map[string]string)
+	if len(worked) == 0 {
+		return vars
+	}
+	if vars == nil {
+		vars = make(map[string]string, len(worked))
+	}
+	for k, v := range worked {
+		if _, held := vars[k]; !held {
+			vars[k] = v
+		}
+	}
+	return vars
 }
 
 func withReentry(ctx context.Context, at string, worked map[string]string) context.Context {

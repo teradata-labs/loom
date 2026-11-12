@@ -561,3 +561,90 @@ func TestAParkSaysWhereTheRunStandsAndWhy(t *testing.T) {
 		})
 	}
 }
+
+// seesVars is a host that records the variables each run held at each move.
+type seesVars struct {
+	mu   sync.Mutex
+	held map[string]map[string]string // "<run>: <from> -> <entering>" -> vars
+}
+
+func (s *seesVars) ChildStarted(context.Context, string, string, *loomv1.WorkflowPattern) {}
+func (s *seesVars) ChildEnded(context.Context, string, string, string, string, map[string]string) {
+}
+func (s *seesVars) Transitioned(_ context.Context, id, from, _, entering string, vars map[string]string, _ float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.held == nil {
+		s.held = map[string]map[string]string{}
+	}
+	copied := make(map[string]string, len(vars))
+	for k, v := range vars {
+		copied[k] = v
+	}
+	s.held[id+": "+from+" -> "+entering] = copied
+}
+
+func (s *seesVars) at(move string) map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.held[move]
+}
+
+// A child that ended other than done and is sent back in takes up where it
+// stopped, holding what it had worked out. Those variables are its own: its
+// model set them, and its model can set them again. A variable the child was
+// given by its parent stays what it was given.
+func TestAChildSentBackInCanChangeWhatItWorkedOut(t *testing.T) {
+	t.Parallel()
+
+	store := machineStore(t)
+	host := &seesVars{}
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		ToolExecutor: each{"fix": "fixed"}, RunObserver: host})
+	worker := newRecordingLLMProvider(
+		"task 1 is blocked\n"+`{"signal":"stuck","vars":{"cursor":"1","unit":"changed-by-the-model"}}`,
+		"task 2 is done\n"+`{"signal":"done","vars":{"cursor":"2","unit":"changed-again"}}`,
+	)
+	orch.RegisterAgent("worker", machineAgent(t, "worker", store, worker))
+
+	child := wrap(&loomv1.StateMachinePattern{
+		EntryState: "WORK",
+		States: map[string]*loomv1.WorkflowState{
+			"WORK": {
+				Body:  agentState("worker", "work through the tasks"),
+				Vocab: []string{"done", "stuck"},
+				Route: map[string]*loomv1.Transition{"done": to("DONE"), "stuck": to("STUCK")},
+			},
+			"DONE":  {Terminal: true},
+			"STUCK": {Terminal: true},
+		},
+	})
+	parent := wrap(&loomv1.StateMachinePattern{
+		EntryState: "RUN",
+		States: map[string]*loomv1.WorkflowState{
+			"RUN": {
+				Body: &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{
+					Workflow: child, Vars: map[string]string{"unit": "given-by-the-parent"},
+				}},
+				Route: map[string]*loomv1.Transition{"done": to("END"), "stuck": to("FIX")},
+			},
+			"FIX": {Body: actionState("fix"), Route: map[string]*loomv1.Transition{"fixed": to("RUN")}},
+			"END": {Terminal: true},
+		},
+	})
+	parent.WorkflowId = "e6"
+
+	result, err := orch.ExecutePattern(context.Background(), parent)
+	require.NoError(t, err)
+	require.Equal(t, "END", result.GetMetadata()["terminal_state"])
+	require.Len(t, worker.recordedPrompts(), 2, "the child ran once, ended stuck, and was sent back in once")
+
+	first := host.at("e6-RUN: WORK -> STUCK")
+	require.NotNil(t, first, "the child's first walk ended stuck")
+	require.Equal(t, "1", first["cursor"], "the child's first walk set its cursor")
+
+	again := host.at("e6-RUN: WORK -> DONE")
+	require.NotNil(t, again, "the child sent back in ran to done")
+	assert.Equal(t, "2", again["cursor"], "a child sent back in could not change a variable it had worked out itself")
+	assert.Equal(t, "given-by-the-parent", again["unit"], "a child's model changed a variable its parent gave it")
+}

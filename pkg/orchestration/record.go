@@ -164,7 +164,9 @@ func (m *memRecords) ChildStarted(ctx context.Context, _, _ string, child *loomv
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := m.at(child.GetWorkflowId())
-	*p = Place{StatePath: []string{EntryOf(ctx, child.GetStateMachine())}, Vars: maps.Clone(RunVarsFromContext(ctx))}
+	// The child begins with what it is given and, sent back in, with what it
+	// had worked out: its record says both from the start.
+	*p = Place{StatePath: []string{EntryOf(ctx, child.GetStateMachine())}, Vars: seedWorked(ctx, maps.Clone(RunVarsFromContext(ctx)))}
 }
 
 func (m *memRecords) Transitioned(_ context.Context, id, _, _, entering string, vars map[string]string, _ float64) {
