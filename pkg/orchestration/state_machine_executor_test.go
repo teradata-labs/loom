@@ -647,52 +647,62 @@ func TestStateMachine_BubblingSignalRisesToTheOwningScope(t *testing.T) {
 // H6 — the cost cap suspends, and approving it actually makes progress
 // ---------------------------------------------------------------------------
 
-func TestStateMachine_CostCapSuspendsAndGrantIsPersisted(t *testing.T) {
+// A cost ceiling is checked after a state ran. Approving the park goes on
+// from the answer the capped state already gave: the state does not run a
+// second time, and the state after it runs. The grant is checkpoint state, so
+// the workflow's fingerprint does not change.
+func TestStateMachine_ApprovingACostCapGoesOnFromTheCappedStatesAnswer(t *testing.T) {
 	t.Parallel()
 
 	store := machineStore(t)
-	// Each mock turn costs 0.001; a cap below that trips on the first state.
-	leadLLM := newRecordingLLMProvider("a\ngo", "b\ngo", "c\nstop")
+	// Each mock turn costs 0.001; a cap below that trips on every agent state.
+	firstLLM := newRecordingLLMProvider("the plan is written\ngo", "must not be asked twice\ngo")
+	secondLLM := newRecordingLLMProvider("built from the plan\nstop")
 
 	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
-	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, leadLLM))
+	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, firstLLM))
+	orch.RegisterAgent("builder", machineAgent(t, "builder", store, secondLLM))
 
 	sm := &loomv1.StateMachinePattern{
-		EntryState: "WORK",
+		EntryState: "A",
 		MaxCostUsd: 0.0005,
 		States: map[string]*loomv1.WorkflowState{
-			"WORK": {
-				Body: agentState("devlead", "work"),
-				Route: map[string]*loomv1.Transition{
-					"go":   to("WORK"),
-					"stop": to("DONE"),
-				},
-			},
+			"A":    {Body: agentState("devlead", "plan"), Route: map[string]*loomv1.Transition{"go": to("B")}},
+			"B":    {Body: agentState("builder", "build"), Route: map[string]*loomv1.Transition{"stop": to("DONE")}},
 			"DONE": {Terminal: true},
 		},
 	}
 	pattern := wrap(sm)
 	pattern.WorkflowId = "cap-1"
+	approve := &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE}
 
 	_, err := orch.ExecutePattern(context.Background(), pattern)
-	require.Error(t, err)
 	var first *WorkflowSuspended
 	require.ErrorAs(t, err, &first)
-	assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, first.Checkpoint.SuspendReason)
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, first.Checkpoint.SuspendReason)
+	require.Equal(t, []string{"A"}, first.Checkpoint.GetStatePath(), "the park is at the state that reached the cap")
 
 	fpBefore, err := WorkflowFingerprint(pattern)
 	require.NoError(t, err)
 
-	// Approving grants one further cap. If the grant were not persisted, the
-	// resumed run would re-suspend at the same spend and never advance.
-	_, err = orch.ResumeWorkflow(context.Background(), pattern, first.Checkpoint,
-		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
-	require.Error(t, err)
+	// Approving grants one further cap and routes on what A said: B runs, on
+	// A's handoff, and reaches the new cap itself.
+	_, err = orch.ResumeWorkflow(context.Background(), pattern, first.Checkpoint, approve)
 	var second *WorkflowSuspended
 	require.ErrorAs(t, err, &second)
-	assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, second.Checkpoint.SuspendReason)
-	assert.Greater(t, len(second.Checkpoint.AllResults), len(first.Checkpoint.AllResults),
-		"a granted cap must buy at least one more state, not re-suspend on the same spend")
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, second.Checkpoint.SuspendReason)
+	assert.Equal(t, []string{"B"}, second.Checkpoint.GetStatePath(), "the approved run did not move past the capped state")
+	assert.Len(t, firstLLM.recordedPrompts(), 1, "approving a cost cap ran the capped state again")
+	require.Len(t, secondLLM.recordedPrompts(), 1, "the state after the capped one did not run")
+	assert.Contains(t, secondLLM.recordedPrompts()[0], "the plan is written",
+		"the state after the capped one was not handed what the capped state said")
+
+	// Approving B's park ends the run: B is not run again either.
+	result, err := orch.ResumeWorkflow(context.Background(), pattern, second.Checkpoint, approve)
+	require.NoError(t, err)
+	assert.Equal(t, "DONE", result.GetMetadata()["terminal_state"])
+	assert.Len(t, firstLLM.recordedPrompts(), 1, "A ran once in the whole run")
+	assert.Len(t, secondLLM.recordedPrompts(), 1, "B ran once in the whole run")
 
 	fpAfter, err := WorkflowFingerprint(pattern)
 	require.NoError(t, err)

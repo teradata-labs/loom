@@ -175,8 +175,10 @@ func TestStoppedChildrenNotOnANewListAreNotRaised(t *testing.T) {
 
 // A stop caught by a ceiling is not lost. A run that reaches its ceiling as
 // a child's stop comes back is parked at the state that runs the child, the
-// child standing where it stopped on its own record. Granted more, the state
-// takes the child up with its own words; it asks again, or goes on.
+// child standing where it stopped on its own record. Granted more, the walk
+// goes on from what the state said: the stop is heard by the manager, and the
+// child is taken up with the manager's answer. The state is not entered again
+// on the grant, so the child takes no turn that nobody answered.
 func TestAStopCaughtByACeilingIsAskedAgain(t *testing.T) {
 	model := &answers{say: func(step string, turn int, _ string) string {
 		switch step {
@@ -209,7 +211,8 @@ func TestAStopCaughtByACeilingIsAskedAgain(t *testing.T) {
 	require.NoError(t, err)
 	write := model.told("WRITE")
 	require.Len(t, write, 3, "the child was not taken up again")
-	require.Contains(t, write[2], "message in flight:\nlook in the unit", "the child was not taken up with its own words")
+	require.Len(t, model.told("MANAGE"), 2, "the stop the ceiling caught was not heard")
+	require.Contains(t, write[2], "message in flight:\nlook in the pool", "the child was not taken up with the answer to its stop")
 	require.Len(t, model.told("PREP"), 1, "the child was started over")
 }
 

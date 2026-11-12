@@ -147,10 +147,53 @@ type machineState struct {
 	sendBack string
 	sentBack bool
 
+	// ran is a visit the walk is taken up after: the body of the state the
+	// run stands at ran before the park, and what it concluded is on the
+	// checkpoint. The walk goes on from that answer and does not run the body
+	// again. Set by Resume, spent by the first pass of the walk.
+	ran *visit
+
 	// Ceilings in force. Taken from the pattern on a fresh run and from the
 	// checkpoint's grants on a resumed one.
 	costCeiling       float64
 	transitionCeiling int32
+}
+
+// visit is a state's body having run: the word it concluded with and what it
+// said. The walk builds one each time a body runs. Resume builds one from the
+// checkpoint when the park came after the body ran, so that approving the
+// park goes on from the answer the run already paid for.
+type visit struct {
+	signal string
+	output string
+	// failed says the body could not run and the answer is the engine's
+	// escalation of that failure, not the step's own words.
+	failed bool
+}
+
+// failureKey marks, on a result, the engine's escalation of a step that
+// could not run. Resume reads it to rebuild the visit a park came after.
+const failureKey = "could_not_run"
+
+// ranBefore is the visit the run stands after, read from a checkpoint: the
+// last result of the state it stands at, with the word the walk stamped on it
+// when the body ended. Nil when the checkpoint holds no finished visit of that
+// state — the state has no body, or the checkpoint was written before results
+// were stamped — and the state is then entered again.
+func ranBefore(ckpt *loomv1.WorkflowCheckpoint, current string) *visit {
+	results := ckpt.GetAllResults()
+	if len(results) == 0 {
+		return nil
+	}
+	last := results[len(results)-1].GetMetadata()
+	if last["state_path"] != current || last["signal"] == "" {
+		return nil
+	}
+	return &visit{
+		signal: last["signal"],
+		output: results[len(results)-1].GetOutput(),
+		failed: last[failureKey] == "true",
+	}
 }
 
 // Execute walks the machine from its entry state.
@@ -196,7 +239,10 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 // Resume continues a suspended machine from a WorkflowCheckpoint.
 //
 // APPROVE means "carry on from here": at a gate it routes on the recorded
-// signal, and at a ceiling it grants one further ceiling's worth. REVISE
+// signal, and at a ceiling it grants one further ceiling's worth. A cost
+// ceiling is checked after a state's body ran, so the state that reached it
+// has an answer: approving goes on from that answer, and the state is not
+// run — and paid for — a second time. REVISE
 // re-enters the state the run stopped in, with the decision's feedback in the
 // prompt — including for an unroutable signal, where steering the worker until
 // it emits something the table accepts is the whole recovery.
@@ -318,8 +364,14 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 
 		case loomv1.SuspendReason_SUSPEND_REASON_COST_CAP:
 			state.costCeiling = e.spend(state) + e.pattern.GetMaxCostUsd()
+			// The state that reached the ceiling ran, and its answer stands:
+			// the walk goes on from it. Entering the state again would spend
+			// the grant on work already done, and a state that costs more
+			// than the ceiling could never be passed.
+			state.ran = ranBefore(ckpt, current)
 			e.orchestrator.logger.Info("Resuming past cost cap",
-				zap.Float64("granted_usd", state.costCeiling))
+				zap.Float64("granted_usd", state.costCeiling),
+				zap.Bool("answer_kept", state.ran != nil))
 
 		case loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS:
 			state.transitionCeiling = state.transitions + e.maxTransitions()
@@ -411,49 +463,63 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			return nil, fmt.Errorf("state machine entered unknown state %q", state.current)
 		}
 
-		state.entered = len(state.allResults) - state.carry
-		state.carry = 0
-		// The run's record says where it stands and the words its turn reads,
-		// before the turn is taken: a run taken up from its record reads them.
-		e.orchestrator.record().Entering(ctx, e.workflowID, state.current, state.message)
-		signal, output, err := e.runState(ctx, state, st, state.current)
+		var signal, output string
 		failed := false
-		// A person's answer is for the park the walk was resumed from: the
-		// state entered first, and no state after it.
-		state.answer = nil
-		if err == nil {
-			// What a state concluded belongs with what it did. Duration, cost
-			// and who ran it were already recorded; without the signal the
-			// record cannot say why the run went where it went next, which is
-			// the only question anyone asks of a finished walk.
-			stamp(state, signal)
-		}
-		if err != nil {
-			var nested *nestedSuspension
-			if errors.As(err, &nested) {
-				return nil, e.suspendNested(ctx, state, nested.inner)
+		if ran := state.ran; ran != nil {
+			// The body ran before the park this walk was resumed from. Its
+			// answer is taken as it stands: nothing is entered, nothing is
+			// spent, and the ceiling it reached was granted past.
+			state.ran = nil
+			state.carry = 0
+			signal, output, failed = ran.signal, ran.output, ran.failed
+		} else {
+			state.entered = len(state.allResults) - state.carry
+			state.carry = 0
+			// The run's record says where it stands and the words its turn reads,
+			// before the turn is taken: a run taken up from its record reads them.
+			e.orchestrator.record().Entering(ctx, e.workflowID, state.current, state.message)
+			var err error
+			signal, output, err = e.runState(ctx, state, st, state.current)
+			// A person's answer is for the park the walk was resumed from: the
+			// state entered first, and no state after it.
+			state.answer = nil
+			if err == nil {
+				// What a state concluded belongs with what it did. Duration, cost
+				// and who ran it were already recorded; without the signal the
+				// record cannot say why the run went where it went next, which is
+				// the only question anyone asks of a finished walk.
+				stamp(state, signal)
 			}
-			// A person's answer that could not be applied refuses the resume:
-			// the run is left parked as it was, not parked anew on an error.
-			var refused *refusedAnswer
-			if errors.As(err, &refused) {
-				return nil, refused.err
+			if err != nil {
+				var nested *nestedSuspension
+				if errors.As(err, &nested) {
+					return nil, e.suspendNested(ctx, state, nested.inner)
+				}
+				// A person's answer that could not be applied refuses the resume:
+				// the run is left parked as it was, not parked anew on an error.
+				var refused *refusedAnswer
+				if errors.As(err, &refused) {
+					return nil, refused.err
+				}
+				// A step that could not run is a step that cannot go on: it
+				// escalates like any other, with what went wrong — to its loop's
+				// manager, or, in a loop with none, up to the nearest manager
+				// above. Only the manager's own step, or a run with no manager
+				// at all, stops the run for a person.
+				word := e.escalationOf(ctx, state.current, st)
+				if word == "" {
+					return nil, e.suspendOnError(ctx, state, err)
+				}
+				signal, output = e.escalateFailure(state, word, err)
+				failed = true
 			}
-			// A step that could not run is a step that cannot go on: it
-			// escalates like any other, with what went wrong — to its loop's
-			// manager, or, in a loop with none, up to the nearest manager
-			// above. Only the manager's own step, or a run with no manager
-			// at all, stops the run for a person.
-			word := e.escalationOf(ctx, state.current, st)
-			if word == "" {
-				return nil, e.suspendOnError(ctx, state, err)
-			}
-			signal, output = e.escalateFailure(state, word, err)
-			failed = true
-		}
 
-		if state.costCeiling > 0 && e.spend(state) > state.costCeiling {
-			return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, nil)
+			// The ceiling is checked once the body has run and its answer is
+			// on the record: approving the park goes on from that answer
+			// (Resume, ranBefore).
+			if state.costCeiling > 0 && e.spend(state) > state.costCeiling {
+				return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, nil)
+			}
 		}
 
 		// An answer the loop cannot use — a last line it cannot read, a word
@@ -801,7 +867,7 @@ func (e *StateMachineExecutor) escalateFailure(state *machineState, word string,
 	e.record(state, name, name, &loomv1.AgentResult{
 		AgentId:         name,
 		Output:          escalation,
-		Metadata:        map[string]string{"state": name},
+		Metadata:        map[string]string{"state": name, failureKey: "true"},
 		ConfidenceScore: 1.0,
 		Cost:            &loomv1.AgentExecutionCost{},
 	})
