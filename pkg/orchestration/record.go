@@ -240,12 +240,7 @@ next:
 		}
 		out[k] = v
 	}
-	done := map[string]string{}
-	for _, line := range strings.Split(worked[outcomesKeyFor(at)], "\n") {
-		if item, terminal, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
-			done[item] = terminal
-		}
-	}
+	done := parseOutcomes(worked[outcomesKeyFor(at)])
 	if _, ok := done[last]; !ok {
 		return nil
 	}

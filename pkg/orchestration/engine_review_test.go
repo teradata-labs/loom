@@ -480,3 +480,26 @@ func TestApprovingABubbledParkTakesTheStepUpAgain(t *testing.T) {
 	assert.Equal(t, "DONE", result.GetMetadata()["terminal_state"])
 	assert.Len(t, coder.recordedPrompts(), 2, "the step that bubbled did not get another turn")
 }
+
+// An item is a model's words and may hold an equals sign. What it finished as
+// is read back whole: the item is everything before the last equals sign.
+func TestAnItemWithAnEqualsSignIsRecordedAsDone(t *testing.T) {
+	t.Parallel()
+
+	done := map[string]string{"retries=3": "DONE", "plain": "STUCK", "a=b=c": "FAILED"}
+
+	e := &StateMachineExecutor{}
+	state := &machineState{vars: map[string]string{}}
+	e.setOutcomes(state, "FAN", done)
+	assert.Equal(t, done, e.outcomes(state, "FAN"), "the outcomes a state wrote are not the outcomes it reads")
+
+	// Sent back in at a step that runs a set, the last child of that set is
+	// no longer finished; the others stay finished.
+	worked := map[string]string{
+		listKeyFor("FAN"):     "plain,retries=3",
+		outcomesKeyFor("FAN"): summarise(map[string]string{"plain": "DONE", "retries=3": "DONE"}),
+	}
+	again := sentBackIn(worked, "FAN")
+	require.NotNil(t, again, "a set whose last item holds an equals sign could not be sent back in")
+	assert.Equal(t, "plain=DONE", again[outcomesKeyFor("FAN")], "the last child must run again and the first must not")
+}

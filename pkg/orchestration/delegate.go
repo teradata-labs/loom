@@ -888,10 +888,21 @@ func (e *StateMachineExecutor) childDir(d *loomv1.DelegateState, en listEntry) (
 func outcomesKeyFor(name string) string { return "__outcomes:" + name }
 
 func (e *StateMachineExecutor) outcomes(state *machineState, name string) map[string]string {
+	return parseOutcomes(state.vars[outcomesKeyFor(name)])
+}
+
+// parseOutcomes reads what summarise wrote: one "<item>=<terminal>" per line.
+// An item is a model's words and may hold an equals sign; a terminal is the
+// name of a state, or the engine's own FAILED. The line is cut at its last
+// equals sign, so the item is read back whole — cut at the first, an item
+// such as "retries=3" is never found among the finished, and its child runs
+// again at every entry.
+func parseOutcomes(summary string) map[string]string {
 	out := map[string]string{}
-	for _, line := range strings.Split(state.vars[outcomesKeyFor(name)], "\n") {
-		if item, terminal, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
-			out[item] = terminal
+	for _, line := range strings.Split(summary, "\n") {
+		line = strings.TrimSpace(line)
+		if at := strings.LastIndex(line, "="); at >= 0 {
+			out[line[:at]] = line[at+1:]
 		}
 	}
 	return out
