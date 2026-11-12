@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -124,4 +125,83 @@ func TestOwnerDir(t *testing.T) {
 	for _, owner := range []string{"", "../../etc", "auth0|123", "a/b", "ann@example.com", `a\b`} {
 		assert.True(t, safeComponent(OwnerDir(owner)), "the component for %q is not one safe path component", owner)
 	}
+}
+
+// pushFile commits one file in a checkout and pushes it to a branch of origin.
+func pushFile(t *testing.T, checkout, branch, name, content string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(checkout, name), []byte(content), 0o600), "write %s", name)
+	git(t, checkout, "add", ".")
+	git(t, checkout, "commit", "-q", "-m", "add "+name)
+	git(t, checkout, "push", "-q", "origin", "HEAD:"+branch)
+}
+
+// TestAddRepo_ASecondUserWithTheSameRepoNameDoesNotGetTheFirstUsersClone: two
+// remotes whose last path segment is the same are two repositories. The pool
+// used to key a clone by that segment alone, so the second user was given a
+// worktree cut from the first user's clone, with the first user's code in it.
+func TestAddRepo_ASecondUserWithTheSameRepoNameDoesNotGetTheFirstUsersClone(t *testing.T) {
+	_, store := openStores(t)
+	m := newManager(t, store)
+	ctx := context.Background()
+
+	annURL, annCheckout := remoteAndCheckout(t, "loom")
+	pushFile(t, annCheckout, "release", "ANN_PRIVATE.txt", "ann's private code\n")
+	bobURL, bobCheckout := remoteAndCheckout(t, "loom")
+	pushFile(t, bobCheckout, "release", "BOB.txt", "bob's code\n")
+	require.NotEqual(t, annURL, bobURL, "the two remotes must differ")
+	require.Equal(t, NameFromURL(annURL), NameFromURL(bobURL), "the two remotes must share their last segment")
+
+	annWS, err := m.Create(ctx, "ann", "work", KindSoftwareDelivery)
+	require.NoError(t, err, "ann's workspace")
+	bobWS, err := m.Create(ctx, "bob", "work", KindSoftwareDelivery)
+	require.NoError(t, err, "bob's workspace")
+
+	_, err = m.AddRepo(ctx, "ann", annWS.ID, annURL, "develop")
+	require.NoError(t, err, "ann registers her repository")
+	bobRepo, err := m.AddRepo(ctx, "bob", bobWS.ID, bobURL, "release")
+	require.NoError(t, err, "bob registers a different repository of the same name")
+
+	assert.FileExists(t, filepath.Join(bobRepo.WorktreePath, "BOB.txt"), "bob's worktree does not hold bob's code")
+	assert.NoFileExists(t, filepath.Join(bobRepo.WorktreePath, "ANN_PRIVATE.txt"), "bob's worktree holds ann's private code")
+	origin := strings.TrimSpace(git(t, bobRepo.WorktreePath, "remote", "get-url", "origin"))
+	assert.Equal(t, bobURL, origin, "bob's worktree is cut from a clone of another remote")
+
+	// The same holds inside one owner: a second URL of the same name is a
+	// second clone.
+	annOther, err := m.Create(ctx, "ann", "other", KindSoftwareDelivery)
+	require.NoError(t, err, "ann's second workspace")
+	annSecond, err := m.AddRepo(ctx, "ann", annOther.ID, bobURL, "release")
+	require.NoError(t, err, "ann registers the other repository of the same name")
+	assert.FileExists(t, filepath.Join(annSecond.WorktreePath, "BOB.txt"), "the second URL was served from the first URL's clone")
+	assert.NoFileExists(t, filepath.Join(annSecond.WorktreePath, "ANN_PRIVATE.txt"), "the second URL was served from the first URL's clone")
+}
+
+// TestEnsureClone_RefusesACloneOfAnotherRemote: the pool path is derived from
+// the URL, so a clone found there with another origin was not put there by the
+// pool. It is not used, by a new registration or by the open check.
+func TestEnsureClone_RefusesACloneOfAnotherRemote(t *testing.T) {
+	_, store := openStores(t)
+	m := newManager(t, store)
+	ctx := context.Background()
+
+	wantURL, _ := remoteAndCheckout(t, "loom")
+	otherURL, otherCheckout := remoteAndCheckout(t, "loom")
+	pushFile(t, otherCheckout, "develop", "OTHER.txt", "code of another remote\n")
+
+	// Something other than the pool puts a clone of another remote at the path
+	// the pool will use for wantURL.
+	planted := m.Pool.BareClonePath("ann", wantURL)
+	require.NoError(t, os.MkdirAll(filepath.Dir(planted), 0o750), "make the owner's pool directory")
+	git(t, filepath.Dir(planted), "clone", "-q", "--bare", otherURL, planted)
+
+	cloned, err := m.Pool.EnsureClone(ctx, "ann", wantURL)
+	require.ErrorIs(t, err, ErrCloneMismatch, "the planted clone was accepted")
+	assert.False(t, cloned, "EnsureClone said it cloned")
+
+	ws, err := m.Create(ctx, "ann", "work", KindSoftwareDelivery)
+	require.NoError(t, err, "ann's workspace")
+	_, err = m.AddRepo(ctx, "ann", ws.ID, wantURL, "develop")
+	require.ErrorIs(t, err, ErrCloneMismatch, "a worktree was cut from the planted clone")
+	assert.NoFileExists(t, filepath.Join(ws.RootPath, DirRepos, "loom", "OTHER.txt"), "the workspace holds code of another remote")
 }

@@ -34,7 +34,7 @@ type Manager struct {
 	// is a label on the row and is never part of the path.
 	Root string
 
-	// Pool holds tera's own clones.
+	// Pool holds loom's own clones, one per owner and remote.
 	Pool *Pool
 
 	git Git
@@ -194,11 +194,11 @@ func (m *Manager) AddRepo(ctx context.Context, owner, workspaceID, input, ref st
 		}
 	}
 
-	if _, err := m.Pool.EnsureClone(ctx, name, url); err != nil {
+	if _, err := m.Pool.EnsureClone(ctx, ws.OwnerUserID, url); err != nil {
 		return nil, err
 	}
 	if ref == "" {
-		if ref, err = m.Pool.DefaultBranch(ctx, name); err != nil {
+		if ref, err = m.Pool.DefaultBranch(ctx, ws.OwnerUserID, url); err != nil {
 			return nil, fmt.Errorf("workspace: no ref given and no default branch found for %s", name)
 		}
 	}
@@ -210,11 +210,11 @@ func (m *Manager) AddRepo(ctx context.Context, owner, workspaceID, input, ref st
 		Ref:          ref,
 		WorktreePath: filepath.Join(ws.RootPath, DirRepos, name),
 	}
-	if err := m.Pool.AddWorktree(ctx, name, repo.WorktreePath, ref); err != nil {
+	if err := m.Pool.AddWorktree(ctx, ws.OwnerUserID, url, repo.WorktreePath, ref); err != nil {
 		return nil, err
 	}
 	if err := m.Store.AddRepo(ctx, ws.OwnerUserID, repo); err != nil {
-		_ = m.Pool.RemoveWorktree(ctx, name, repo.WorktreePath)
+		_ = m.Pool.RemoveWorktree(ctx, ws.OwnerUserID, url, repo.WorktreePath)
 		return nil, err
 	}
 	return repo, nil
@@ -232,7 +232,7 @@ func (m *Manager) RemoveRepo(ctx context.Context, owner, workspaceID, name strin
 			continue
 		}
 		if st := m.git.Worktree(ctx, r.WorktreePath); st.Exists && st.Attached {
-			if err := m.Pool.RemoveWorktree(ctx, name, r.WorktreePath); err != nil {
+			if err := m.Pool.RemoveWorktree(ctx, owner, r.URL, r.WorktreePath); err != nil {
 				return fmt.Errorf("workspace: %s has uncommitted changes or could not be removed: %w", name, err)
 			}
 		}

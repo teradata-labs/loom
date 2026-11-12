@@ -8,6 +8,8 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -136,9 +138,22 @@ func (g Git) Worktree(ctx context.Context, path string) WorktreeState {
 
 // ---------------------------------------------------------------------------
 
-// Pool is where tera keeps its own clones: one per repo, ever. Every
-// workspace's worktree is cut from here, so deleting a user's checkout — or a
-// workspace — never orphans another workspace's code.
+// ErrCloneMismatch is returned when the clone found at a pool path does not
+// have the remote the caller asked for. The pool path is derived from the
+// remote, so this means the directory was put there or changed by something
+// other than the pool. The clone is not used.
+var ErrCloneMismatch = errors.New("workspace: pool clone belongs to another remote")
+
+// Pool is where loom keeps its own clones. Every workspace's worktree is cut
+// from here, so deleting a user's checkout — or a workspace — never orphans
+// another workspace's code.
+//
+// A clone is keyed by its owner and by its remote URL:
+// Root/<OwnerDir(owner)>/<name>-<hash of the URL>.git. Two owners never share
+// a clone, because a clone made with one owner's credentials holds code the
+// other may have no right to read. Two remotes with the same last path segment
+// are two clones. Before a clone that is already there is used, its
+// remote.origin.url is compared with the URL asked for.
 //
 // Clones are bare with the fetch refspec set, so any branch can be a worktree
 // and no branch is pinned to the clone itself.
@@ -147,28 +162,63 @@ type Pool struct {
 	git  Git
 }
 
+// NewPool returns a pool rooted at root. Manager.New calls it; an embedder that
+// builds its own Manager calls it with the same Git.
 func NewPool(root string, git Git) *Pool {
 	return &Pool{Root: root, git: git}
 }
 
-// ClonePath is where tera's one clone of a repo lives. The pool makes bare
-// clones at <name>.git; a plain clone at <name> — what a loop's checkout
-// makes — is the same repo to tera and is used where it exists.
-func (p *Pool) ClonePath(name string) string {
-	bare := filepath.Join(p.Root, name+".git")
+// cloneIdentity is the form of a URL that names a clone: trimmed, with no
+// trailing slash. Two URLs with the same identity are the same remote.
+func cloneIdentity(url string) string {
+	return strings.TrimRight(strings.TrimSpace(url), "/")
+}
+
+// cloneDirName is the directory name of the clone of url, without ".git": the
+// repo's short name, for a person who looks in the pool, and a hash of the URL,
+// which is what makes it unique. A short name that is not one safe path
+// component is replaced, so nothing from the URL can leave the pool.
+func cloneDirName(url string) string {
+	id := cloneIdentity(url)
+	sum := sha256.Sum256([]byte(id))
+	name := NameFromURL(id)
+	if !safeComponent(name) || len(name) > 64 {
+		name = "repo"
+	}
+	return name + "-" + hex.EncodeToString(sum[:8])
+}
+
+// BareClonePath is where the pool makes its bare clone of url for owner.
+func (p *Pool) BareClonePath(owner, url string) string {
+	return filepath.Join(p.Root, OwnerDir(owner), cloneDirName(url)+".git")
+}
+
+// PlainClonePath is where a plain (non-bare) clone of url for owner is
+// recognised. The pool does not make one. An embedder whose own checkout step
+// makes a plain clone puts it here, and the pool then uses it as the clone.
+func (p *Pool) PlainClonePath(owner, url string) string {
+	return filepath.Join(p.Root, OwnerDir(owner), cloneDirName(url))
+}
+
+// ClonePath is where owner's one clone of url lives: the bare clone if it is
+// there, a plain clone if that is there instead, and otherwise the path the
+// bare clone will be made at.
+func (p *Pool) ClonePath(owner, url string) string {
+	bare := p.BareClonePath(owner, url)
 	if _, err := os.Stat(filepath.Join(bare, "HEAD")); err == nil {
 		return bare
 	}
-	plain := filepath.Join(p.Root, name)
+	plain := p.PlainClonePath(owner, url)
 	if _, err := os.Stat(filepath.Join(plain, ".git")); err == nil {
 		return plain
 	}
 	return bare
 }
 
-// HasClone reports whether the pool clone exists and looks like a repository.
-func (p *Pool) HasClone(name string) bool {
-	path := p.ClonePath(name)
+// HasClone reports whether owner's clone of url exists and looks like a
+// repository. It does not check the clone's remote; VerifyClone does.
+func (p *Pool) HasClone(owner, url string) bool {
+	path := p.ClonePath(owner, url)
 	if _, err := os.Stat(filepath.Join(path, "HEAD")); err == nil {
 		return true
 	}
@@ -176,16 +226,35 @@ func (p *Pool) HasClone(name string) bool {
 	return err == nil
 }
 
-// EnsureClone clones url into the pool if it is not there. Returns whether it
-// had to.
-func (p *Pool) EnsureClone(ctx context.Context, name, url string) (bool, error) {
-	if p.HasClone(name) {
-		return false, nil
+// VerifyClone checks that the clone at owner's pool path for url has url as
+// its origin. EnsureClone calls it before it reuses a clone, and the open
+// check calls it before it trusts one. A clone with another origin, or with
+// none, is ErrCloneMismatch.
+func (p *Pool) VerifyClone(ctx context.Context, owner, url string) error {
+	got, err := p.git.run(ctx, p.ClonePath(owner, url), "config", "--get", "remote.origin.url")
+	if err != nil {
+		return fmt.Errorf("%w: its origin cannot be read", ErrCloneMismatch)
 	}
-	if err := os.MkdirAll(p.Root, 0o750); err != nil {
+	if cloneIdentity(got) != cloneIdentity(url) {
+		return ErrCloneMismatch
+	}
+	return nil
+}
+
+// EnsureClone clones url into owner's part of the pool if it is not there.
+// Returns whether it had to. A clone that is already there is verified first
+// and is not used if its origin is another remote.
+func (p *Pool) EnsureClone(ctx context.Context, owner, url string) (bool, error) {
+	if p.HasClone(owner, url) {
+		return false, p.VerifyClone(ctx, owner, url)
+	}
+	dest := p.BareClonePath(owner, url)
+	if !within(p.Root, dest) {
+		return false, fmt.Errorf("workspace: clone path for %s is outside the pool", NameFromURL(url))
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
 		return false, err
 	}
-	dest := p.ClonePath(name)
 	if _, err := p.git.run(ctx, "", "clone", "--bare", url, dest); err != nil {
 		_ = os.RemoveAll(dest)
 		return false, fmt.Errorf("clone %s: %w", url, err)
@@ -202,26 +271,26 @@ func (p *Pool) EnsureClone(ctx context.Context, name, url string) (bool, error) 
 }
 
 // DefaultBranch is what the remote's HEAD points at, for a URL given with no ref.
-func (p *Pool) DefaultBranch(ctx context.Context, name string) (string, error) {
-	b, err := p.git.run(ctx, p.ClonePath(name), "symbolic-ref", "--short", "HEAD")
+func (p *Pool) DefaultBranch(ctx context.Context, owner, url string) (string, error) {
+	b, err := p.git.run(ctx, p.ClonePath(owner, url), "symbolic-ref", "--short", "HEAD")
 	if err != nil {
 		return "", err
 	}
 	return b, nil
 }
 
-// Fetch refreshes the pool clone from its remote.
-func (p *Pool) Fetch(ctx context.Context, name string) error {
-	_, err := p.git.run(ctx, p.ClonePath(name), "fetch", "--quiet", "--prune", "origin")
+// Fetch refreshes owner's clone of url from its remote.
+func (p *Pool) Fetch(ctx context.Context, owner, url string) error {
+	_, err := p.git.run(ctx, p.ClonePath(owner, url), "fetch", "--quiet", "--prune", "origin")
 	return err
 }
 
 // RefExistsRemote asks the remote whether a branch still exists. The one network
 // call the open check makes; skipped offline.
-func (p *Pool) RefExistsRemote(ctx context.Context, name, ref string) (bool, error) {
+func (p *Pool) RefExistsRemote(ctx context.Context, owner, url, ref string) (bool, error) {
 	// #nosec G204 -- the binary is this package's git; ref is the branch a workspace row names
 	cmd := exec.CommandContext(ctx, p.git.bin(), "ls-remote", "--exit-code", "--heads", "origin", ref)
-	cmd.Dir = p.ClonePath(name)
+	cmd.Dir = p.ClonePath(owner, url)
 	var errb bytes.Buffer
 	cmd.Stderr = &errb
 	err := cmd.Run()
@@ -235,14 +304,15 @@ func (p *Pool) RefExistsRemote(ctx context.Context, name, ref string) (bool, err
 	return false, fmt.Errorf("remote unreachable: %s", strings.TrimSpace(errb.String()))
 }
 
-// AddWorktree cuts a worktree for ref at path, tracking origin/ref. If the
-// branch exists only locally in the clone, it is checked out as-is.
-func (p *Pool) AddWorktree(ctx context.Context, name, path, ref string) error {
-	clone := p.ClonePath(name)
+// AddWorktree cuts a worktree for ref at path from owner's clone of url,
+// tracking origin/ref. If the branch exists only locally in the clone, it is
+// checked out as-is.
+func (p *Pool) AddWorktree(ctx context.Context, owner, url, path, ref string) error {
+	clone := p.ClonePath(owner, url)
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
-	_ = p.Fetch(ctx, name) // best effort; the worktree can be cut from what is already there
+	_ = p.Fetch(ctx, owner, url) // best effort; the worktree can be cut from what is already there
 	_, err := p.git.run(ctx, clone, "worktree", "add", "--track", "-B", ref, path, "origin/"+ref)
 	if err == nil {
 		return nil
@@ -255,22 +325,22 @@ func (p *Pool) AddWorktree(ctx context.Context, name, path, ref string) error {
 		if isBranchInUse(err2) {
 			return ErrBranchInUse
 		}
-		return fmt.Errorf("worktree for %s@%s: %w", name, ref, err)
+		return fmt.Errorf("worktree for %s@%s: %w", NameFromURL(url), ref, err)
 	}
 	return nil
 }
 
 // RemoveWorktree removes a clean worktree. A dirty one is refused: that is a
-// human's uncommitted work, and nothing in tera deletes that.
-func (p *Pool) RemoveWorktree(ctx context.Context, name, path string) error {
-	_, err := p.git.run(ctx, p.ClonePath(name), "worktree", "remove", path)
+// human's uncommitted work, and nothing here deletes that.
+func (p *Pool) RemoveWorktree(ctx context.Context, owner, url, path string) error {
+	_, err := p.git.run(ctx, p.ClonePath(owner, url), "worktree", "remove", path)
 	return err
 }
 
 // PruneWorktrees forgets worktrees whose directories are gone, so a re-cut at
 // the same path is not refused as a duplicate.
-func (p *Pool) PruneWorktrees(ctx context.Context, name string) error {
-	_, err := p.git.run(ctx, p.ClonePath(name), "worktree", "prune")
+func (p *Pool) PruneWorktrees(ctx context.Context, owner, url string) error {
+	_, err := p.git.run(ctx, p.ClonePath(owner, url), "worktree", "prune")
 	return err
 }
 
