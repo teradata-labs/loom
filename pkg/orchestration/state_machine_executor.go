@@ -317,9 +317,8 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	}
 
 	state := &machineState{
-		current:     current,
-		transitions: ckpt.GrantedTransitions, // transitions already taken are folded into the grant
-		allResults:  ckpt.AllResults,
+		current:    current,
+		allResults: ckpt.AllResults,
 		// What the checkpoint holds was spent and reported before the stop.
 		entered:           len(ckpt.AllResults),
 		snapshots:         ckpt.StageSnapshots,
@@ -362,9 +361,11 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	if ckpt.GrantedCostUsd > 0 {
 		state.costCeiling = ckpt.GrantedCostUsd
 	}
-	if ckpt.GrantedTransitions > 0 {
-		state.transitionCeiling = ckpt.GrantedTransitions
-	}
+	// The bound on re-entries is the machine's own, as it is defined now. It is
+	// compared with counts that start again at every resume (visits), so each
+	// resume has one bound's worth of re-entries: a grant carried over from the
+	// checkpoint, or one that grew with the length of the run, would let every
+	// resume loop longer than the one before.
 	state.transitions = int32(len(ckpt.StageSnapshots)) // #nosec G115 -- visit counts are tiny
 
 	restoreWorkflowMemory(ctx, e.orchestrator, ckpt)
@@ -395,11 +396,17 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 				zap.Bool("answer_kept", state.ran != nil))
 
 		case loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS:
-			state.transitionCeiling = state.transitions + e.maxTransitions()
+			// The grant is one further bound, and the walk already has it:
+			// the counts it is compared with start again here.
 
 		case loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE:
 			// Re-enter unchanged: the worker gets another turn to emit a
 			// signal the table accepts.
+
+		case loomv1.SuspendReason_SUSPEND_REASON_BUBBLED:
+			// The word was the owning scope's to settle, and whoever owns it
+			// has said to carry on: the step is entered again and gets another
+			// turn, as a step that said a word nothing routes does.
 
 		case loomv1.SuspendReason_SUSPEND_REASON_ERROR:
 			// Re-enter unchanged: whatever stopped the state from running — a
@@ -417,7 +424,7 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 			}
 
 		default:
-			return nil, fmt.Errorf("resume: checkpoint has no suspend reason")
+			return nil, fmt.Errorf("resume: suspend reason %s cannot be approved", ckpt.SuspendReason)
 		}
 
 	case loomv1.GateAction_GATE_ACTION_REVISE:

@@ -397,3 +397,86 @@ func TestResumeLeavesTheCallersCheckpointAsItWas(t *testing.T) {
 		})
 	}
 }
+
+// Approving a park on the transition bound grants one further bound, and the
+// grant is the same at every park. The bound counts re-entries of a state
+// since the walk was last started or resumed, so a grant that grew with the
+// length of the run would let each resume loop longer than the one before.
+func TestApprovingATransitionParkGrantsTheSameBoundEachTime(t *testing.T) {
+	t.Parallel()
+
+	tools := &countingTools{inner: each{"spin": "again"}}
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+
+	pattern := wrap(&loomv1.StateMachinePattern{
+		EntryState:     "SPIN",
+		MaxTransitions: 2,
+		States: map[string]*loomv1.WorkflowState{
+			"SPIN": {Body: actionState("spin"), Route: map[string]*loomv1.Transition{"again": to("SPIN"), "out": to("DONE")}},
+			"DONE": {Terminal: true},
+		},
+	})
+	pattern.WorkflowId = "e10-bound"
+	approve := &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE}
+
+	_, err := orch.ExecutePattern(context.Background(), pattern)
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked)
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, parked.Checkpoint.GetSuspendReason())
+	perPark := len(tools.names())
+	require.Positive(t, perPark, "the loop ran before it reached its bound")
+
+	for round := 1; round <= 3; round++ {
+		before := len(tools.names())
+		_, err = orch.ResumeWorkflow(context.Background(), pattern, parked.Checkpoint, approve)
+		require.ErrorAs(t, err, &parked, "round %d: the loop must reach its bound again", round)
+		require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, parked.Checkpoint.GetSuspendReason())
+		assert.Equal(t, perPark, len(tools.names())-before,
+			"round %d: an approved resume ran a different number of states than the bound allows", round)
+		assert.Equal(t, int32(2), parked.Checkpoint.GetGrantedTransitions(),
+			"round %d: the grant on the checkpoint is not the machine's bound", round)
+	}
+}
+
+// A child that parked on a word its owner must settle is taken up again when
+// the person approves the park: the step gets another turn.
+func TestApprovingABubbledParkTakesTheStepUpAgain(t *testing.T) {
+	t.Parallel()
+
+	store := machineStore(t)
+	inner := wrap(&loomv1.StateMachinePattern{
+		EntryState:    "WORK",
+		BubbleSignals: []string{"hitl"},
+		States: map[string]*loomv1.WorkflowState{
+			"WORK": {
+				Body:  agentState("coder", "do-task"),
+				Vocab: []string{"done", "hitl"},
+				Route: map[string]*loomv1.Transition{"done": to("TASK_DONE")},
+			},
+			"TASK_DONE": {Terminal: true},
+		},
+	})
+	coder := newRecordingLLMProvider("parked for a human\nhitl", "finished\ndone")
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch.RegisterAgent("coder", machineAgent(t, "coder", store, coder))
+
+	outer := wrap(&loomv1.StateMachinePattern{
+		EntryState: "DELIVER_TASK",
+		States: map[string]*loomv1.WorkflowState{
+			"DELIVER_TASK": {Body: delegateTo(inner), Route: map[string]*loomv1.Transition{"task_done": to("DONE")}},
+			"DONE":         {Terminal: true},
+		},
+	})
+	outer.WorkflowId = "e11-bubble"
+
+	_, err := orch.ExecutePattern(context.Background(), outer)
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked)
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_BUBBLED, parked.Checkpoint.GetNestedCheckpoint().GetSuspendReason())
+
+	result, err := orch.ResumeWorkflow(context.Background(), outer, parked.Checkpoint,
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.NoError(t, err, "a bubbled park could not be approved")
+	assert.Equal(t, "DONE", result.GetMetadata()["terminal_state"])
+	assert.Len(t, coder.recordedPrompts(), 2, "the step that bubbled did not get another turn")
+}

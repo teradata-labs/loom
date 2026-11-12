@@ -330,8 +330,11 @@ message WorkflowCheckpoint {
   // state, so granting more budget never changes config_fingerprint.
   double granted_cost_usd = 18;
 
-  // Total transitions permitted, raised the same way on an approved
-  // MAX_TRANSITIONS suspension. 0 = the pattern's value applies.
+  // The bound on re-entries of one loopback state that was in force when the
+  // checkpoint was written: the pattern's max_transitions. It is a record, not
+  // a grant. A resumed walk takes its bound from the pattern as it is defined
+  // then and counts re-entries from zero, so approving a MAX_TRANSITIONS
+  // suspension grants exactly one further max_transitions.
   int32 granted_transitions = 19;
 
   // Run state: what the loop keeps across states — the items it is working

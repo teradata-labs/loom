@@ -1283,8 +1283,11 @@ type WorkflowCheckpoint struct {
 	// pattern's max_cost_usd applies unmodified. Checkpoint state, not pattern
 	// state, so granting more budget never changes config_fingerprint.
 	GrantedCostUsd float64 `protobuf:"fixed64,18,opt,name=granted_cost_usd,json=grantedCostUsd,proto3" json:"granted_cost_usd,omitempty"`
-	// Total transitions permitted, raised the same way on an approved
-	// MAX_TRANSITIONS suspension. 0 = the pattern's value applies.
+	// The bound on re-entries of one loopback state that was in force when the
+	// checkpoint was written: the pattern's max_transitions. It is a record, not
+	// a grant. A resumed walk takes its bound from the pattern as it is defined
+	// then and counts re-entries from zero, so approving a MAX_TRANSITIONS
+	// suspension grants exactly one further max_transitions.
 	GrantedTransitions int32 `protobuf:"varint,19,opt,name=granted_transitions,json=grantedTransitions,proto3" json:"granted_transitions,omitempty"`
 	// Run state: what the loop keeps across states — the items it is working
 	// through, what its children finished as, where its cursor is. Restored on
