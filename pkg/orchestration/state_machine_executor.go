@@ -270,6 +270,8 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 // decision. A machine resumed as someone's child opens with what its parent
 // sent it back with, the way a machine started as a child does.
 //
+// The checkpoint is read and never changed: the walk works on a copy of it.
+//
 // The machine resumed is the definition it is given, as that definition
 // stands now: a checkpoint is a position and what the run has worked out, and
 // holds no copy of the machine. A run goes on under a definition changed
@@ -282,6 +284,19 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	if err := e.validate(ctx); err != nil {
 		return nil, &NotWalkable{err}
 	}
+
+	if ckpt == nil {
+		return nil, fmt.Errorf("resume: no checkpoint")
+	}
+	if decision == nil {
+		return nil, fmt.Errorf("resume: no decision")
+	}
+	// The checkpoint is the caller's record of the run, and Resume only reads
+	// it. The walk takes the checkpoint's variables and results as its own and
+	// writes into them — before the decision is checked, too — so it works on
+	// a copy: a resume that is refused leaves the caller a checkpoint it can
+	// resume again, with the words its state was entered with still in it.
+	ckpt, _ = proto.Clone(ckpt).(*loomv1.WorkflowCheckpoint)
 
 	if len(ckpt.StatePath) == 0 {
 		return nil, fmt.Errorf("resume: checkpoint has no state path")

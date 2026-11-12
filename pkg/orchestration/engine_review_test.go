@@ -17,6 +17,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"go.uber.org/zap/zaptest"
+	"google.golang.org/protobuf/proto"
 )
 
 // resultVars reads the variables a finished walk reports.
@@ -332,4 +333,67 @@ func TestAnEdgeCheckpointHoldsWhatTheNextStateIsEnteredWith(t *testing.T) {
 	calls := again.made()
 	require.Len(t, calls, 3, "two children and the step after them")
 	assert.Equal(t, "build: the plan: build a, then b", calls[0], "the first child did not open with the words the edge carried")
+}
+
+// Resume reads the checkpoint it is given and does not change it. A host
+// holds that checkpoint as the run's record: a resume that is refused, or one
+// that goes on, leaves it as it was, so the same checkpoint can be resumed
+// again.
+func TestResumeLeavesTheCallersCheckpointAsItWas(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		decision *loomv1.GateDecision
+		wantErr  string
+	}{
+		{
+			name:     "a resume refused for a decision with no feedback",
+			decision: &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REVISE},
+			wantErr:  "REVISE decision requires feedback",
+		},
+		{
+			name:     "a resume that goes on",
+			decision: &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := machineStore(t)
+			orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+			orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, newRecordingLLMProvider("planned\ngo")))
+			orch.RegisterAgent("builder", machineAgent(t, "builder", store, newRecordingLLMProvider("built\nstop")))
+			pattern := wrap(&loomv1.StateMachinePattern{
+				EntryState: "A",
+				States: map[string]*loomv1.WorkflowState{
+					"A": {
+						Body:     agentState("devlead", "plan"),
+						Route:    map[string]*loomv1.Transition{"go": to("B")},
+						HitlGate: &loomv1.HITLGate{PromptTemplate: "Approve the plan"},
+					},
+					"B":    {Body: agentState("builder", "build"), Route: map[string]*loomv1.Transition{"stop": to("DONE")}},
+					"DONE": {Terminal: true},
+				},
+			})
+			pattern.WorkflowId = "e5-" + tt.decision.GetAction().String()
+
+			_, err := orch.ExecutePattern(WithInitialMessage(context.Background(), "what the run was started with"), pattern)
+			var parked *WorkflowSuspended
+			require.ErrorAs(t, err, &parked, "the gated state must park")
+			require.Equal(t, "what the run was started with", parked.Checkpoint.GetVars()[messageKey],
+				"the park keeps the words its state was entered with")
+			before := proto.Clone(parked.Checkpoint)
+
+			_, err = orch.ResumeWorkflow(context.Background(), pattern, parked.Checkpoint, tt.decision)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.True(t, proto.Equal(before, parked.Checkpoint),
+				"Resume changed the checkpoint it was given:\nbefore: %v\nafter:  %v", before, parked.Checkpoint)
+		})
+	}
 }
