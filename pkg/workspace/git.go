@@ -18,8 +18,8 @@ import (
 	"strings"
 )
 
-// Git runs the user's git. Credentials are never tera's: locally the process is
-// the user's, so their ssh agent and credential helpers apply unchanged.
+// Git runs the git binary of the process. Credentials are never loom's: git
+// uses the ssh agent and the credential helpers of the process it runs in.
 type Git struct {
 	Bin string
 }
@@ -368,22 +368,6 @@ func isBranchInUse(err error) bool {
 }
 
 // ---------------------------------------------------------------------------
-
-// NormalizeURL turns what a user typed into a clone URL. A full URL passes
-// through; "org/repo" becomes the GitHub SSH form, which is how every repo in
-// the delivery manifests is already written.
-func NormalizeURL(input string) string {
-	s := strings.TrimSpace(input)
-	if strings.Contains(s, "://") || strings.Contains(s, "@") {
-		return s
-	}
-	// Only two plain names are a shorthand. Anything else — a transport
-	// helper, an option, a path — is left as it is for validateURL to refuse.
-	if parts := strings.Split(s, "/"); len(parts) == 2 && safeComponent(parts[0]) && safeComponent(parts[1]) {
-		return "git@github.com:" + parts[0] + "/" + parts[1] + ".git"
-	}
-	return s
-}
 
 // NameFromURL is the repo's short name: the last path segment, without .git.
 // It is how specs and prompts refer to the repo, so it has to be stable and

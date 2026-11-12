@@ -25,7 +25,11 @@ const PersonalName = "default"
 var ErrPersonalNoRepos = errors.New("workspace: the personal workspace does not adopt repos — create a named workspace")
 
 // Manager composes the store, the directory layout and git into the operations
-// the CLI and cloud call. It owns no state of its own.
+// an embedding product calls. It owns no state of its own. The product sets
+// where workspaces and clones live (New), what the machinery directory is
+// called (MachineryDir), how a shorthand becomes a URL (ShorthandPrefix) and
+// whether local sources are allowed (Pool.AllowLocal). Loom has no default
+// location and names no product or host.
 type Manager struct {
 	Store Store
 
@@ -37,12 +41,70 @@ type Manager struct {
 	// Pool holds loom's own clones, one per owner and remote.
 	Pool *Pool
 
+	// MachineryDir is the name of the directory, inside every workspace, that
+	// holds what the embedding product keeps about the workspace. Empty means
+	// DefaultMachineryDir. It is one directory name: no separator, no "..",
+	// and not a name the layout already uses (ErrInvalidMachineryDir).
+	MachineryDir string
+
+	// ShorthandPrefix, when set, is what AddRepo puts before an input of the
+	// form "org/repo" to make a URL: ShorthandPrefix + "org/repo" + ".git".
+	// For example "git@github.com:" or "https://git.example.com/". Empty
+	// means no expansion: "org/repo" is then not a URL and is refused. Loom
+	// names no host of its own.
+	ShorthandPrefix string
+
 	git Git
 	ids func() string
 }
 
-// New builds a manager. root is where workspaces live; poolRoot is where clones
-// live (conventionally ~/.tera/repos).
+// ErrInvalidMachineryDir is returned when Manager.MachineryDir is not one
+// usable directory name.
+var ErrInvalidMachineryDir = errors.New("workspace: MachineryDir must be one directory name the layout does not already use")
+
+// Layout is every directory a workspace root contains, in creation order: the
+// machinery directory, then the five fixed ones. Create makes them and the
+// open check repairs them. It fails when MachineryDir is not usable.
+func (m *Manager) Layout() ([]string, error) {
+	machinery := m.MachineryDir
+	if machinery == "" {
+		machinery = DefaultMachineryDir
+	}
+	fixed := []string{DirPack, DirUnits, DirRepos, DirArtifacts, DirScratch}
+	if machinery == "." || strings.Contains(machinery, "..") || strings.ContainsAny(machinery, `/\`) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidMachineryDir, machinery)
+	}
+	for _, r := range machinery {
+		if r < 0x20 || r == 0x7f {
+			return nil, fmt.Errorf("%w: control character", ErrInvalidMachineryDir)
+		}
+	}
+	for _, d := range fixed {
+		if machinery == d {
+			return nil, fmt.Errorf("%w: %q", ErrInvalidMachineryDir, machinery)
+		}
+	}
+	return append([]string{machinery}, fixed...), nil
+}
+
+// sourceURL turns what a user typed into the URL AddRepo works with. A full
+// URL passes through, trimmed. An input of two plain names, "org/repo", is a
+// shorthand: it is expanded only when the embedder set ShorthandPrefix, and
+// is otherwise left as it is, for validateURL to refuse.
+func (m *Manager) sourceURL(input string) string {
+	s := strings.TrimSpace(input)
+	if m.ShorthandPrefix == "" {
+		return s
+	}
+	if parts := strings.Split(s, "/"); len(parts) == 2 && safeComponent(parts[0]) && safeComponent(parts[1]) {
+		return m.ShorthandPrefix + parts[0] + "/" + parts[1] + ".git"
+	}
+	return s
+}
+
+// New builds a manager. root is where workspace directories are made and
+// poolRoot is where clones are kept. The embedder chooses both; they must not
+// be inside one another.
 func New(store Store, root, poolRoot string) *Manager {
 	g := Git{}
 	return &Manager{
@@ -82,6 +144,9 @@ func (m *Manager) Create(ctx context.Context, owner, name string, kind Kind) (*W
 // the directory this call made is removed again.
 func (m *Manager) create(ctx context.Context, ws *Workspace) (*Workspace, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := m.Layout(); err != nil {
 		return nil, err
 	}
 	ws.ID = m.ids()
@@ -199,7 +264,7 @@ func (m *Manager) AddRepo(ctx context.Context, owner, workspaceID, input, ref st
 			}
 		}
 	} else {
-		url = NormalizeURL(input)
+		url = m.sourceURL(input)
 	}
 	// The URL may have come from a checkout's config, so it is checked here
 	// whichever way it was learned. The same holds for the ref below.
@@ -256,7 +321,7 @@ func (m *Manager) AddRepo(ctx context.Context, owner, workspaceID, input, ref st
 }
 
 // RemoveRepo forgets a repo and removes its worktree. A dirty worktree refuses:
-// uncommitted work is never deleted by tera.
+// uncommitted work is never deleted here.
 func (m *Manager) RemoveRepo(ctx context.Context, owner, workspaceID, name string) error {
 	repos, err := m.Store.Repos(ctx, owner, workspaceID)
 	if err != nil {
@@ -307,7 +372,11 @@ func (m *Manager) Bind(ctx context.Context, owner, sessionID, workspaceID string
 }
 
 func (m *Manager) layout(root string) error {
-	for _, d := range Layout {
+	dirs, err := m.Layout()
+	if err != nil {
+		return err
+	}
+	for _, d := range dirs {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o750); err != nil {
 			return fmt.Errorf("workspace layout %s: %w", d, err)
 		}

@@ -86,7 +86,11 @@ func (m *Manager) Check(ctx context.Context, ws *Workspace, opts CheckOptions) (
 		return findings, nil
 	}
 	// The six directories are structure, not state.
-	for _, d := range Layout {
+	dirs, err := m.Layout()
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range dirs {
 		p := filepath.Join(ws.RootPath, d)
 		if _, err := os.Stat(p); err != nil {
 			if err := os.MkdirAll(p, 0o750); err != nil {
@@ -150,7 +154,7 @@ func (m *Manager) adopt(ctx context.Context, ws *Workspace, name string) (*Repo,
 	}
 	if existing, err := m.Store.Repos(ctx, ws.OwnerUserID, ws.ID); err == nil {
 		for _, r := range existing {
-			if NormalizeURL(r.URL) == NormalizeURL(url) {
+			if cloneIdentity(r.URL) == cloneIdentity(url) {
 				return nil, false
 			}
 		}

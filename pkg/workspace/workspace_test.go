@@ -92,7 +92,9 @@ func TestCreate_MakesRowAndLayout(t *testing.T) {
 	ws, err := m.Create(context.Background(), "anuj", "tera", KindSoftwareDelivery)
 	require.NoError(t, err)
 
-	for _, d := range Layout {
+	layout, err := m.Layout()
+	require.NoError(t, err)
+	for _, d := range layout {
 		assert.DirExists(t, filepath.Join(ws.RootPath, d), d)
 	}
 	got, err := store.Get(context.Background(), "anuj", ws.ID)
@@ -367,8 +369,6 @@ func TestNames(t *testing.T) {
 	assert.Equal(t, "loom", NameFromURL("file:///tmp/x/loom.git/"))
 	assert.Equal(t, "loom", NameFromURL(`file://C:\Users\me\remotes\loom.git`), "a Windows path names the repo, not the drive")
 	assert.Equal(t, "loom", NameFromURL(`C:\src\loom`))
-	assert.Equal(t, "git@github.com:Teradata-PE/loom.git", NormalizeURL("Teradata-PE/loom"))
-	assert.Equal(t, "https://x/y.git", NormalizeURL("https://x/y.git"))
 }
 
 // A loop's checkout makes a plain clone beside the pool's bare ones and cuts

@@ -20,8 +20,8 @@ import (
 //
 // Its tables are created here, inline, the way the session store creates its
 // own: the pkg/storage/sqlite migrator only runs under the storage backend,
-// which the CLI does not use, so a numbered migration there would never reach
-// the database the CLI actually opens.
+// which a single-user install does not use, so a numbered migration there
+// would never reach the database such an install opens.
 type SQLiteStore struct {
 	db *sql.DB
 }
