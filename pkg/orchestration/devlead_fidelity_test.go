@@ -1,13 +1,22 @@
-// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+// Copyright 2026 Teradata
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package orchestration
 
 import (
 	"context"
-	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,313 +26,130 @@ import (
 	"go.uber.org/zap/zaptest"
 )
 
-// The DEVLEAD spec, transcribed from
-// tera-sdlc-loop/tera_sdlc_loop/agents/developer/devlead.py.
+// The release fixture, walked with its bodies in place.
 //
-// Whether the port is faithful is a property of the translation, not of a run:
-// STATE_TABLE, VOCAB and ROUTE are static data on both sides, so the honest
-// test compares tables rather than replaying one path through them. A walk
-// exercises whichever edges it happens to touch; this covers all of them.
+// loopyaml_test.go proves testdata/machines/release.yaml loads as written and
+// loopreplay_test.go proves the engine follows its routing table. Both leave
+// the bodies out. Here the fixture runs as a caller would run it: scripted
+// agents take the agent states, a scripted ToolExecutor takes the tool states,
+// hooks and destination tools, and the two delegate states run the child
+// machines written into them.
 
-// devleadRoute is ROUTE: (state, signal) -> (destination, dismiss, hook).
-// An "advance:" destination is a host-computed target, not a state name.
-var devleadRoute = map[[2]string]struct {
-	target  string
-	dismiss []string
-	hook    string
-}{
-	{"P_CREATE", "planned"}:             {target: "P_REVIEW"},
-	{"P_REVIEW", "deltas"}:              {target: "P_CREATE"},
-	{"P_REVIEW", "converged"}:           {target: "PUBLISH"},
-	{"PUBLISH", "published"}:            {target: "DELIVER_TASK", hook: "task=first"},
-	{"DELIVER_TASK", "delivered"}:       {target: "TASK_ACCEPT", hook: "checkpoint"},
-	{"DELIVER_TASK", "skipped"}:         {target: "advance:tasks"},
-	{"DELIVER_TASK", "failed"}:          {target: "EXCEPTION"},
-	{"TASK_ACCEPT", "accepted"}:         {target: "advance:tasks"},
-	{"TASK_ACCEPT", "task-deltas"}:      {target: "DELIVER_TASK", hook: "task=fix"},
-	{"TASK_ACCEPT", "refined"}:          {target: "P_REVIEW"},
-	{"TASK_ACCEPT", "replan"}:           {target: "P_CREATE"},
-	{"EXCEPTION", "resolved"}:           {target: "DELIVER_TASK"},
-	{"EXCEPTION", "replan"}:             {target: "P_CREATE"},
-	{"VALIDATE", "validated"}:           {target: "PLAN_EPIC_TESTS"},
-	{"PLAN_EPIC_TESTS", "planned"}:      {target: "WRITE_EPIC_TESTS"},
-	{"PLAN_EPIC_TESTS", "no-change"}:    {target: "VERIFY"},
-	{"WRITE_EPIC_TESTS", "tests-ready"}: {target: "CHECK_EPIC_TESTS"},
-	{"CHECK_EPIC_TESTS", "deltas"}:      {target: "WRITE_EPIC_TESTS"},
-	{"CHECK_EPIC_TESTS", "converged"}:   {target: "VERIFY", hook: "epic-tests=commit"},
-	{"VERIFY", "pass"}:                  {target: "DONE", dismiss: []string{"*"}, hook: "checkpoint"},
-	{"VERIFY", "fix"}:                   {target: "DELIVER_TASK", hook: "task=first"},
-}
-
-// devleadUnrouted is VOCAB minus ROUTE: signals a worker may legitimately emit
-// that the table deliberately does not resolve. Each one must park for the DM.
-// DELIVER_TASK's "hitl" is the sharpest: the task parked for a human, and no
-// machine layer is allowed to re-judge that.
-var devleadUnrouted = [][2]string{
-	{"P_CREATE", "bounce"},
-	{"P_REVIEW", "bounce"},
-	{"TASK_ACCEPT", "bounce"},
-	{"DELIVER_TASK", "hitl"},
-	{"EXCEPTION", "redesign"},
-	{"EXCEPTION", "escalate"},
-	{"VALIDATE", "env"},
-	{"VERIFY", "env"},
-	{"VERIFY", "bubble"},
-}
-
-// devleadBodies is STATE_TABLE: which worker owns each state, and with which
-// prompts. A None worker in the loop is deterministic host work here.
-var devleadBodies = map[string]struct {
-	kind         string // "agent" | "action" | "nested"
-	agent        string
-	instructions string
-	action       string
-}{
-	"P_CREATE":         {kind: "agent", agent: "devlead", instructions: "plan-create"},
-	"P_REVIEW":         {kind: "agent", agent: "plan_reviewer", instructions: "plan-review"},
-	"PUBLISH":          {kind: "action", action: "publish"},
-	"DELIVER_TASK":     {kind: "nested"},
-	"TASK_ACCEPT":      {kind: "agent", agent: "devlead", instructions: "accept-task"},
-	"EXCEPTION":        {kind: "agent", agent: "devlead", instructions: "handle-exception"},
-	"VALIDATE":         {kind: "action", action: "validate"},
-	"PLAN_EPIC_TESTS":  {kind: "agent", agent: "test_lead", instructions: "plan-epic-tests"},
-	"WRITE_EPIC_TESTS": {kind: "agent", agent: "feature_tester", instructions: "write-epic-tests"},
-	"CHECK_EPIC_TESTS": {kind: "agent", agent: "test_lead", instructions: "check-epic-tests"},
-	"VERIFY":           {kind: "nested"},
-}
-
-var devleadTerminals = []string{"DONE", "BOUNCED", "ESCALATED"}
-
-func loadDevlead(t *testing.T) *loomv1.StateMachinePattern {
+// releasePattern loads the release fixture as a pattern with a run id.
+func releasePattern(t *testing.T, runID string) *loomv1.WorkflowPattern {
 	t.Helper()
-	pattern, err := LoadWorkflowFromYAML("testdata/devlead.yaml")
-	require.NoError(t, err)
-	sm := pattern.GetStateMachine()
-	require.NotNil(t, sm, "devlead.yaml must load as a state machine")
-	return sm
+	pattern, err := LoadWorkflowFromYAML(filepath.Join("testdata", "machines", "release.yaml"))
+	require.NoError(t, err, "release fixture must load")
+	pattern.WorkflowId = runID
+	return pattern
 }
 
-// TestDevlead_EveryEdgeMatchesTheLoopSpec is the fidelity proof: every entry in
-// ROUTE, every deliberately unrouted signal, every body in STATE_TABLE.
-func TestDevlead_EveryEdgeMatchesTheLoopSpec(t *testing.T) {
-	t.Parallel()
-	sm := loadDevlead(t)
-
-	t.Run("entry and terminals", func(t *testing.T) {
-		assert.Equal(t, "P_CREATE", sm.EntryState)
-		for _, name := range devleadTerminals {
-			st, ok := sm.States[name]
-			require.True(t, ok, "terminal %s is missing", name)
-			assert.True(t, st.GetTerminal(), "%s must be terminal", name)
-		}
-		assert.InDelta(t, 400.0, sm.MaxCostUsd, 0.001, "the loop caps a unit at $400")
-	})
-
-	t.Run("every routed edge", func(t *testing.T) {
-		for key, want := range devleadRoute {
-			state, signal := key[0], key[1]
-			t.Run(fmt.Sprintf("%s/%s", state, signal), func(t *testing.T) {
-				st, ok := sm.States[state]
-				require.True(t, ok, "state %s is missing", state)
-				tr, ok := st.GetRoute()[signal]
-				require.True(t, ok, "signal %q is not routed from %s", signal, state)
-
-				if len(want.target) > 8 && want.target[:8] == "advance:" {
-					require.NotNil(t, tr.GetNextTool(),
-						"a computed destination must stay computed, not be frozen to one state")
-					assert.Equal(t, want.target, tr.GetNextTool().GetTool())
-				} else {
-					assert.Equal(t, want.target, tr.GetNextState())
-				}
-				switch want.hook {
-				case "":
-					assert.Nil(t, tr.GetHook())
-					assert.False(t, tr.GetCheckpoint())
-				case HookCheckpoint:
-					assert.True(t, tr.GetCheckpoint(), "a checkpoint is the engine's own, not a tool")
-				default:
-					require.NotNil(t, tr.GetHook())
-					assert.Equal(t, want.hook, tr.GetHook().GetTool())
-				}
-				assert.Equal(t, want.dismiss, nilIfEmpty(tr.GetDismiss()))
-			})
-		}
-	})
-
-	t.Run("no edge exists that the loop does not have", func(t *testing.T) {
-		for name, st := range sm.States {
-			for signal := range st.GetRoute() {
-				_, ok := devleadRoute[[2]string{name, signal}]
-				assert.True(t, ok, "%s/%s is routed here but not in the loop spec", name, signal)
-			}
-		}
-	})
-
-	t.Run("signals the loop leaves unrouted stay unrouted", func(t *testing.T) {
-		for _, key := range devleadUnrouted {
-			state, signal := key[0], key[1]
-			st, ok := sm.States[state]
-			require.True(t, ok)
-			_, routed := st.GetRoute()[signal]
-			assert.False(t, routed,
-				"%s/%s is unrouted by design — routing it would silently take a decision that belongs to a human",
-				state, signal)
-		}
-	})
-
-	t.Run("bodies", func(t *testing.T) {
-		for name, want := range devleadBodies {
-			st, ok := sm.States[name]
-			require.True(t, ok, "state %s is missing", name)
-			switch want.kind {
-			case "agent":
-				b := st.GetAgent()
-				require.NotNil(t, b, "%s must be an agent state", name)
-				assert.Equal(t, want.agent, b.GetAgentId())
-				assert.Equal(t, want.instructions, b.GetInstructions())
-			case "action":
-				b := st.GetTool()
-				require.NotNil(t, b, "%s is worker-less in the loop, so it must cost nothing here", name)
-				assert.Equal(t, want.action, b.GetTool())
-			case "nested":
-				require.NotNil(t, st.GetDelegate(), "%s hands its work to another workflow", name)
-			}
-		}
-	})
-
-	t.Run("only the states the loop declares", func(t *testing.T) {
-		for name := range sm.States {
-			_, isBody := devleadBodies[name]
-			isTerminal := false
-			for _, term := range devleadTerminals {
-				if term == name {
-					isTerminal = true
-				}
-			}
-			assert.True(t, isBody || isTerminal, "%s exists here but not in the loop spec", name)
-		}
-	})
-}
-
-func nilIfEmpty(s []string) []string {
-	if len(s) == 0 {
-		return nil
-	}
-	return s
-}
-
-// TestDevlead_WalksTheSpine drives the ported machine with the signals a real
-// unit produces and asserts where it goes. The table test above proves the
-// translation; this proves the engine honours it.
-func TestDevlead_WalksTheSpine(t *testing.T) {
+// TestReleaseFixture_WalksWithAgentsAndChildren drives the fixture from PLAN
+// to DONE and checks the path, the order of the tool calls, what each agent
+// was sent, and that the last edge dismisses every conversation of the run.
+func TestReleaseFixture_WalksWithAgentsAndChildren(t *testing.T) {
 	t.Parallel()
 
 	store := machineStore(t)
 	actions := newScriptedActions()
 	actions.signals = map[string]string{
-		"publish":  "published",
-		"run-task": "done",
-		"validate": "validated",
-		"triage":   "clean",
+		"announce":  "announced",
+		"run-build": "ok",
+		"inspect":   "inspected",
+		"audit":     "clean",
 	}
-	// The lead accepts the task; the host says there are no tasks left, so the
-	// walk advances to the completeness gate. This is the DAG walk the pattern
-	// deliberately cannot express on its own.
-	actions.advances = map[string][]string{"advance:tasks": {"VALIDATE"}}
+	// The lead accepts the unit and the destination tool says no unit is
+	// left, so the walk goes on to INSPECT.
+	actions.advances = map[string][]string{"next-unit": {"INSPECT"}}
 
 	orch := NewOrchestrator(Config{
 		Logger:       zaptest.NewLogger(t),
 		Tracer:       observability.NewNoOpTracer(),
 		ToolExecutor: actions,
 	})
-	devleadLLM := newRecordingLLMProvider(
-		"plan v1\nplanned", // P_CREATE (first entry: instructions)
-		"plan v2\nplanned", // P_CREATE (return, after deltas)
-		"digest\naccepted", // TASK_ACCEPT
+	leadLLM := newRecordingLLMProvider(
+		"plan v1\nplanned",       // PLAN, first entry
+		"plan v2\nplanned",       // PLAN, after the reviewer asked for changes
+		"unit is good\naccepted", // ACCEPT
 	)
-	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, devleadLLM))
+	orch.RegisterAgent("lead", machineAgent(t, "lead", store, leadLLM))
 	orch.RegisterAgent("plan_reviewer", machineAgent(t, "plan_reviewer", store,
-		newRecordingLLMProvider("needs work\ndeltas", "good\nconverged")))
-	orch.RegisterAgent("test_lead", machineAgent(t, "test_lead", store,
-		newRecordingLLMProvider("classes\nplanned", "certified\nconverged")))
-	orch.RegisterAgent("feature_tester", machineAgent(t, "feature_tester", store,
-		newRecordingLLMProvider("written\ntests-ready")))
+		newRecordingLLMProvider("needs work\nchanges", "good\nagreed")))
+	orch.RegisterAgent("writer", machineAgent(t, "writer", store,
+		newRecordingLLMProvider("notes\nwritten")))
+	orch.RegisterAgent("editor", machineAgent(t, "editor", store,
+		newRecordingLLMProvider("no errors\nclean")))
 
-	pattern, err := LoadWorkflowFromYAML("testdata/devlead.yaml")
-	require.NoError(t, err)
-	pattern.WorkflowId = "devlead-spine"
+	result, err := orch.ExecutePattern(context.Background(), releasePattern(t, "release-walk"))
+	require.NoError(t, err, "the walk must reach a terminal state")
 
-	result, err := orch.ExecutePattern(context.Background(), pattern)
-	require.NoError(t, err)
+	// PLAN -> PLAN_REVIEW -> PLAN -> PLAN_REVIEW -> ANNOUNCE -> BUILD
+	//   -> ACCEPT -> (next-unit) INSPECT -> DOCUMENT -> PROOFREAD -> SIGN_OFF
+	//   -> DONE: eleven edges.
+	assert.Equal(t, "DONE", result.Metadata["terminal_state"], "terminal state")
+	assert.Equal(t, "11", result.Metadata["transitions"], "number of transitions")
 
-	// P_CREATE -> P_REVIEW -> P_CREATE -> P_REVIEW -> PUBLISH -> DELIVER_TASK
-	//   -> TASK_ACCEPT -> (advance:tasks) VALIDATE -> PLAN_EPIC_TESTS
-	//   -> WRITE_EPIC_TESTS -> CHECK_EPIC_TESTS -> VERIFY -> DONE
-	assert.Equal(t, "DONE", result.Metadata["terminal_state"])
-	assert.Equal(t, "12", result.Metadata["transitions"])
+	// The child machines' terminals are the delegate states' signals: BUILT
+	// routes as "built" and PASSED as "passed". Each tool body ran once, in
+	// the order of the path.
+	assert.Equal(t, []string{"announce", "run-build", "inspect", "audit"}, actions.actionCalls,
+		"tool states and child tool states, in order")
+	assert.Equal(t, []string{"next-unit"}, actions.advanceCalls, "destination tool calls")
+	// A checkpoint edge is the engine's own work and calls no tool.
+	assert.Equal(t, []string{"unit=first", "notes=commit"}, actions.transitionCalls, "edge hook calls")
 
-	// Every deterministic state ran as host work, in order, costing nothing.
-	assert.Equal(t, []string{"publish", "run-task", "validate", "triage"}, actions.actionCalls)
-	assert.Equal(t, []string{"advance:tasks"}, actions.advanceCalls)
-	// checkpoint is the engine's own hook; the rest reach the host.
-	assert.Equal(t, []string{"task=first", "epic-tests=commit"}, actions.transitionCalls)
+	// The lead is one agent over PLAN, PLAN again and ACCEPT, and each visit
+	// carries the instructions of its state.
+	prompts := leadLLM.recordedPrompts()
+	require.Len(t, prompts, 3, "the lead takes three turns")
+	assert.Contains(t, prompts[0], "write-plan", "first entry carries the state's instructions")
+	assert.Contains(t, prompts[1], "Step PLAN\n\nwrite-plan", "a return carries its step and instructions")
+	assert.Contains(t, prompts[2], "accept-unit", "a different state carries its own instructions")
 
-	// The lead is one conversation across P_CREATE, P_CREATE again and
-	// TASK_ACCEPT, and every visit carries its step's instructions.
-	prompts := devleadLLM.recordedPrompts()
-	require.Len(t, prompts, 3)
-	assert.Contains(t, prompts[0], "plan-create")
-	assert.Contains(t, prompts[1], "Step P_CREATE\n\nplan-create", "a return carries its instructions and what came back")
-	assert.Contains(t, prompts[2], "accept-task")
-
-	// VERIFY/pass dismisses every session on the way to DONE.
-	for _, role := range []string{"devlead", "plan_reviewer", "test_lead", "feature_tester"} {
+	// SIGN_OFF/passed dismisses every conversation of the run.
+	for _, role := range []string{"lead", "plan_reviewer", "writer", "editor"} {
 		ag, err := orch.GetAgent(context.Background(), role)
-		require.NoError(t, err)
+		require.NoError(t, err, "agent %s is registered", role)
 		for _, s := range ag.ListSessions() {
-			assert.NotContains(t, s.ID, "devlead-spine",
-				"the terminal edge dismisses every worker; %s survived", s.ID)
+			assert.NotContains(t, s.ID, "release-walk",
+				"the last edge dismisses every agent; session %s is still held", s.ID)
 		}
 	}
 }
 
-// TestDevlead_UnroutedSignalParksForTheDM proves the design's most important
-// negative: a worker saying "hitl" is not re-judged by any machine layer.
-func TestDevlead_UnroutedSignalParksForTheDM(t *testing.T) {
+// TestReleaseFixture_UnroutedChildSignalStopsTheRun checks the negative case:
+// a child that answers with a signal its machine does not route stops, the
+// delegate state reports that as an escalation, and the parent, which routes
+// nothing for it, stops as unroutable. No default branch resolves it.
+func TestReleaseFixture_UnroutedChildSignalStopsTheRun(t *testing.T) {
 	t.Parallel()
 
 	store := machineStore(t)
 	actions := newScriptedActions()
-	actions.signals = map[string]string{"publish": "published", "run-task": "hitl"}
+	actions.signals = map[string]string{"announce": "announced", "run-build": "needs-person"}
 
 	orch := NewOrchestrator(Config{
 		Logger:       zaptest.NewLogger(t),
 		Tracer:       observability.NewNoOpTracer(),
 		ToolExecutor: actions,
 	})
-	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store,
+	orch.RegisterAgent("lead", machineAgent(t, "lead", store,
 		newRecordingLLMProvider("plan\nplanned")))
 	orch.RegisterAgent("plan_reviewer", machineAgent(t, "plan_reviewer", store,
-		newRecordingLLMProvider("good\nconverged")))
-	orch.RegisterAgent("test_lead", machineAgent(t, "test_lead", store, newRecordingLLMProvider()))
-	orch.RegisterAgent("feature_tester", machineAgent(t, "feature_tester", store, newRecordingLLMProvider()))
+		newRecordingLLMProvider("good\nagreed")))
+	orch.RegisterAgent("writer", machineAgent(t, "writer", store, newRecordingLLMProvider()))
+	orch.RegisterAgent("editor", machineAgent(t, "editor", store, newRecordingLLMProvider()))
 
-	pattern, err := LoadWorkflowFromYAML("testdata/devlead.yaml")
-	require.NoError(t, err)
-	pattern.WorkflowId = "devlead-hitl"
-
-	// The nested task machine has no route for "hitl", so it stops where it
-	// stands; the dev lead's state that ran it says so in its own loop, whose
-	// table routes nothing for it either, and so the run stops there.
-	_, err = orch.ExecutePattern(context.Background(), pattern)
-	require.Error(t, err)
+	_, err := orch.ExecutePattern(context.Background(), releasePattern(t, "release-stop"))
+	require.Error(t, err, "the run must stop")
 
 	var suspended *WorkflowSuspended
-	require.ErrorAs(t, err, &suspended)
+	require.ErrorAs(t, err, &suspended, "the stop must be a suspension that carries a checkpoint")
 	assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, suspended.Checkpoint.SuspendReason,
-		"a task stopped for a human must surface as unroutable, not be resolved by a default branch")
-	assert.Equal(t, []string{"DELIVER_TASK"}, suspended.Checkpoint.StatePath)
+		"a child stopped on an unrouted signal must surface as unroutable")
+	assert.Equal(t, []string{"BUILD"}, suspended.Checkpoint.StatePath, "the run stands at the delegate state")
 	word, said := stopOf(suspended.Checkpoint)
-	assert.Equal(t, EscalatedSignal, word)
-	assert.Contains(t, said, "hitl", "the dev lead's stop does not carry what the task stopped on")
+	assert.Equal(t, EscalatedSignal, word, "the delegate state reports the child's stop as an escalation")
+	assert.Contains(t, said, "needs-person", "the stop must carry the signal the child stopped on")
+	assert.Equal(t, []string{"announce", "run-build"}, actions.actionCalls, "no state after BUILD ran")
 }
