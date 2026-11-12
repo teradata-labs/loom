@@ -1359,41 +1359,56 @@ func (s *SessionStore) StampRunID(ctx context.Context, sessionID, runID string) 
 	return nil
 }
 
-// SetHolding records which run has a conversation. An empty runID hands it back.
-//
-// Routing is the CLI's today; this is here because SessionStorage is one
-// interface over both backends and a method that exists on only one of them is
-// not an interface. The column and the semantics are the same in both.
+// SetHolding records which run has a conversation. An empty runID hands it
+// back. The column and the semantics are the same as in the SQLite store. A
+// session with no row, or one the caller does not own, is an error: the write
+// changed nothing, and the router must not go on as if the run had the
+// conversation.
 func (s *SessionStore) SetHolding(ctx context.Context, sessionID, runID string) error {
 	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.set_holding")
 	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
 
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
+		tag, err := tx.Exec(ctx,
 			"UPDATE sessions SET holding = $1 WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL",
 			runID, sessionID, UserIDFromContext(ctx))
-		return err
+		if err != nil {
+			return fmt.Errorf("failed to set holding: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("session %s not found", sessionID)
+		}
+		return nil
 	})
 	if err != nil {
 		span.RecordError(err)
-		return fmt.Errorf("failed to set holding: %w", err)
+		return err
 	}
 	return nil
 }
 
-// Holding returns the run that has this conversation, or "" for nobody.
+// Holding returns the run that has this conversation, or "" for nobody. A
+// session with no row, or one the caller does not own, reads as nobody. A
+// database failure is returned, not read as nobody.
 func (s *SessionStore) Holding(ctx context.Context, sessionID string) (string, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.holding")
 	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
 
 	var holding string
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx,
+		err := tx.QueryRow(ctx,
 			"SELECT COALESCE(holding, '') FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
 			sessionID, UserIDFromContext(ctx)).Scan(&holding)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // absent reads as nobody holding it
+		}
+		return err
 	})
 	if err != nil {
-		return "", nil // absent reads as nobody holding it
+		span.RecordError(err)
+		return "", fmt.Errorf("read who holds session %s: %w", sessionID, err)
 	}
 	return holding, nil
 }

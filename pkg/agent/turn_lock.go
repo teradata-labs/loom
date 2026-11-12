@@ -20,7 +20,7 @@ import (
 // One turn at a time per session.
 //
 // A session can be reached by more than one agent object — a loop's step and
-// the conversation Tera connects a person to — and by more than one process.
+// the conversation a person is connected to — and by more than one process.
 // Two turns writing one session at once interleave its history. So a turn
 // claims its session before it touches it and releases it when it ends, on
 // every path; a turn that finds the session claimed is refused with

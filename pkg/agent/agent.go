@@ -4848,7 +4848,13 @@ func (a *Agent) SessionHasUserTurnWithPrefix(ctx context.Context, sessionID, pre
 //
 // It is an error to fork onto an id that already has history; a fork happens
 // once, on the turn that would otherwise mint.
-func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) error {
+//
+// A fork is whole or it is not there. A copy that fails removes the fork's
+// row and whatever was copied, so the same fork can be made again. And the
+// fork's history is one a provider accepts: a tool call the parent has not
+// answered yet (the parent's turn is running, or parked) is not copied
+// without its result; see forkableHistory.
+func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error) {
 	store := a.memory.GetStore()
 	if store == nil {
 		return fmt.Errorf("session storage is not configured")
@@ -4880,9 +4886,29 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) error {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	history = forkableHistory(history)
 	if err := store.SaveSession(ctx, fork); err != nil {
 		return fmt.Errorf("create fork %q: %w", toID, err)
 	}
+	// From here the fork has a row. A copy that fails must not leave a part
+	// of a conversation behind under the fork's id: the next attempt would
+	// be refused ("already has history") and a turn in it would run on half
+	// a history. The removal runs also when ctx is the reason the copy
+	// failed, so it has its own bounded context.
+	defer func() {
+		if err == nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
+		defer cancel()
+		if delErr := store.DeleteSession(cleanupCtx, toID); delErr != nil {
+			zap.L().Error("fork: a failed fork could not be removed",
+				zap.String("session_id", toID),
+				zap.String("parent_session_id", fromID),
+				zap.Error(delErr))
+			err = fmt.Errorf("%w (the partial fork %q could not be removed: %v)", err, toID, delErr)
+		}
+	}()
 	// The summary goes first, so no folded row ever stands without it.
 	if n, text, err := newestFold(ctx, store, fromID); err != nil {
 		return fmt.Errorf("read fork parent %q summary: %w", fromID, err)
@@ -4906,6 +4932,58 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) error {
 		}
 	}
 	return nil
+}
+
+// forkCleanupTimeout bounds the removal of a fork whose copy failed.
+const forkCleanupTimeout = 10 * time.Second
+
+// forkableHistory is the part of a parent's history a fork copies. ForkSession
+// calls it on the rows it read. It leaves out two things:
+//
+//   - A tool call without its result. An assistant message whose calls are not
+//     all answered loses its calls, and the results that did come back for
+//     that message are left out with them; the message's own text is kept,
+//     and a message that was only calls is left out. A history that ends in
+//     an unanswered call is one a provider rejects.
+//   - The rows that keep the usage of rewound turns
+//     (types.SessionContextRewound). They are the parent's accounting.
+func forkableHistory(history []Message) []Message {
+	answered := make(map[string]bool)
+	for _, m := range history {
+		if m.Role == "tool" && m.ToolUseID != "" {
+			answered[m.ToolUseID] = true
+		}
+	}
+	dropped := make(map[string]bool)
+	out := make([]Message, 0, len(history))
+	for _, m := range history {
+		if m.SessionContext == types.SessionContextRewound {
+			continue
+		}
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			whole := true
+			for _, call := range m.ToolCalls {
+				if !answered[call.ID] {
+					whole = false
+					break
+				}
+			}
+			if !whole {
+				for _, call := range m.ToolCalls {
+					dropped[call.ID] = true
+				}
+				if strings.TrimSpace(m.Content) == "" {
+					continue
+				}
+				m.ToolCalls = nil
+			}
+		}
+		if m.Role == "tool" && dropped[m.ToolUseID] {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // ErrRewindUnsupported is RewindSession on a session store that does not

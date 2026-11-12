@@ -15,6 +15,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -101,4 +102,141 @@ func TestAForkStartsFromItsParentsFoldedContext(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, n)
 	assert.Equal(t, "summary v2: plan drafted, schema chosen", text)
+}
+
+// failingCopyStore is a session store whose SaveMessage fails once a number
+// of messages have been written to one session: a copy that breaks halfway.
+type failingCopyStore struct {
+	*SessionStore
+	session string
+	allow   int
+	written int
+}
+
+func (f *failingCopyStore) SaveMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool) error {
+	if sessionID == f.session {
+		if f.written >= f.allow {
+			return errors.New("the database went away")
+		}
+		f.written++
+	}
+	return f.SessionStore.SaveMessage(ctx, sessionID, msg, turnStart)
+}
+
+// forkParent writes a parent session of two whole turns, each with a tool
+// call and its result.
+func forkParent(t *testing.T, store *SessionStore, ctx context.Context) {
+	t.Helper()
+	require.NoError(t, store.SaveSession(ctx, &Session{ID: "parent", AgentID: "creator", Context: map[string]interface{}{}}),
+		"save the parent session")
+	for turn := 1; turn <= 2; turn++ {
+		k := strconv.Itoa(turn)
+		require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "user", Content: "step " + k}, true), "user row")
+		require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "assistant", Content: "working " + k,
+			ToolCalls: []ToolCall{{ID: "c" + k, Name: "shell_execute"}}}, false), "tool call row")
+		require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "tool", ToolUseID: "c" + k, Content: "output " + k}, false), "tool result row")
+		require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "assistant", Content: "done " + k}, false), "closing row")
+	}
+}
+
+// A fork whose copy fails leaves nothing behind: no session row and no part
+// of the history. The same fork can then be made again.
+func TestAForkThatFailsLeavesNothingBehind(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "open the store")
+	t.Cleanup(func() { _ = store.Close() })
+	forkParent(t, store, ctx)
+
+	failing := &failingCopyStore{SessionStore: store, session: "fork", allow: 3}
+	a := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(failing)), WithoutSelfCorrection())
+	require.Error(t, a.ForkSession(ctx, "parent", "fork"), "the copy must fail")
+
+	left, err := store.LoadSession(ctx, "fork")
+	if err == nil {
+		assert.Nil(t, left, "a failed fork left its session row behind")
+	}
+	rows, err := store.ListMessagesBySeqRange(ctx, "fork", 0, 1<<62)
+	require.NoError(t, err, "read what the failed fork left")
+	assert.Empty(t, rows, "a failed fork left part of the history behind")
+
+	// The fork can be made again, whole.
+	failing.allow = 1 << 30
+	require.NoError(t, a.ForkSession(ctx, "parent", "fork"), "a fork after a failed one must succeed")
+	rows, err = store.ListMessagesBySeqRange(ctx, "fork", 0, 1<<62)
+	require.NoError(t, err, "read the fork")
+	assert.Len(t, rows, 8, "the second fork must hold the whole history")
+}
+
+// A fork taken while the parent's turn is in the middle of a tool call does
+// not copy the call without its result: a history that ends in an unanswered
+// tool call is one the provider rejects. The parent keeps its rows.
+func TestAForkDoesNotCopyAToolCallWithoutItsResult(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "open the store")
+	t.Cleanup(func() { _ = store.Close() })
+	forkParent(t, store, ctx)
+	// Turn 3 is running: two calls went out, one result is back.
+	require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "user", Content: "step 3"}, true), "user row")
+	require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "assistant", Content: "checking two things",
+		ToolCalls: []ToolCall{{ID: "c3a", Name: "shell_execute"}, {ID: "c3b", Name: "shell_execute"}}}, false), "tool call row")
+	require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "tool", ToolUseID: "c3a", Content: "output 3a"}, false), "one result row")
+
+	a := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection())
+	require.NoError(t, a.ForkSession(ctx, "parent", "fork"), "fork")
+
+	rows, err := store.ListMessagesBySeqRange(ctx, "fork", 0, 1<<62)
+	require.NoError(t, err, "read the fork")
+	answered := map[string]bool{}
+	for _, m := range rows {
+		if m.Role == "tool" {
+			answered[m.ToolUseID] = true
+		}
+	}
+	called := map[string]bool{}
+	for _, m := range rows {
+		for _, c := range m.ToolCalls {
+			called[c.ID] = true
+			assert.True(t, answered[c.ID], "the fork holds tool call %s without its result", c.ID)
+		}
+	}
+	for id := range answered {
+		assert.True(t, called[id], "the fork holds the result of %s without its call", id)
+	}
+	var said []string
+	for _, m := range rows {
+		said = append(said, m.Role+":"+m.Content)
+	}
+	assert.Contains(t, said, "user:step 3", "what the person asked is kept")
+	assert.Contains(t, said, "assistant:checking two things", "what the agent said is kept, without the calls")
+	assert.Contains(t, said, "assistant:done 2", "the whole turns before are kept")
+
+	parentRows, err := store.ListMessagesBySeqRange(ctx, "parent", 0, 1<<62)
+	require.NoError(t, err, "read the parent")
+	assert.Len(t, parentRows, 11, "the parent must be left as it was")
+}
+
+// The row that keeps the usage of rewound turns belongs to the parent: a fork
+// does not copy it.
+func TestAForkDoesNotCopyTheUsageOfRewoundTurns(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "open the store")
+	t.Cleanup(func() { _ = store.Close() })
+	forkParent(t, store, ctx)
+	require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "user", Content: "step 3"}, true), "user row")
+	require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "assistant", Content: "done 3",
+		Model: "model-a", CostUSD: 0.5, InputTokens: 10, OutputTokens: 5}, false), "billed row")
+	_, err = store.TruncateFrom(ctx, "parent", 3)
+	require.NoError(t, err, "rewind turn 3")
+
+	a := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection())
+	require.NoError(t, a.ForkSession(ctx, "parent", "fork"), "fork")
+	rows, err := store.ListMessagesBySeqRange(ctx, "fork", 0, 1<<62)
+	require.NoError(t, err, "read the fork")
+	assert.Len(t, rows, 8, "the fork holds the two turns and nothing else")
+	for _, m := range rows {
+		assert.NotEqual(t, RewoundUsageContent, m.Content, "the fork copied the parent's usage row")
+	}
 }

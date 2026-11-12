@@ -114,13 +114,3 @@ func TestATurnALoopStartsIsTheLoopsThroughout(t *testing.T) {
 		}
 	}
 }
-
-// A thread holds what the host reports and the turn in which the agent then
-// speaks to the person, alongside what it already held.
-func TestAThreadHoldsTheHostsReportsAndTheSpeakingTurn(t *testing.T) {
-	for _, kind := range []llmtypes.SessionContext{"tera-code", "speak", "direct", "coordinator", "loop:r@1"} {
-		if !inThread(kind) {
-			t.Errorf("%q is not in the thread", kind)
-		}
-	}
-}

@@ -8,6 +8,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 )
@@ -122,7 +125,7 @@ func TestThreadInterleavesTheSessionsItIsGiven(t *testing.T) {
 	say(t, store, ctx, "planner", "assistant", "which envs?", types.SessionContextDirect)
 	say(t, store, ctx, "root", "user", "preprod and prod", types.SessionContextDirect)
 
-	msgs, err := LoadThreadMessages(ctx, store, []string{"root", "planner"})
+	msgs, err := LoadThreadMessages(ctx, store, []string{"root", "planner"}, hostKinds)
 	if err != nil {
 		t.Fatalf("load thread: %v", err)
 	}
@@ -155,7 +158,7 @@ func TestThreadLeavesOutWhatItWasNotGiven(t *testing.T) {
 		say(t, store, ctx, "worker", "assistant", line, types.SessionContextDirect)
 	}
 
-	msgs, err := LoadThreadMessages(ctx, store, []string{"root"})
+	msgs, err := LoadThreadMessages(ctx, store, []string{"root"}, hostKinds)
 	if err != nil {
 		t.Fatalf("load thread: %v", err)
 	}
@@ -182,7 +185,7 @@ func TestThreadCarriesMachineryTaggedForTheHostToFold(t *testing.T) {
 	say(t, store, ctx, "root", "user", "for another agent's memory", types.SessionContextShared)
 	say(t, store, ctx, "root", "assistant", "spec is done — building it", types.SessionContextDirect)
 
-	msgs, err := LoadThreadMessages(ctx, store, []string{"root", "planner"})
+	msgs, err := LoadThreadMessages(ctx, store, []string{"root", "planner"}, hostKinds)
 	if err != nil {
 		t.Fatalf("load thread: %v", err)
 	}
@@ -212,7 +215,7 @@ func TestThreadCarriesWhoSpokeEachLine(t *testing.T) {
 	say(t, store, ctx, "root", "assistant", "getting the spec writer on it", types.SessionContextDirect)
 	say(t, store, ctx, "planner", "assistant", "which envs?", types.SessionContextDirect)
 
-	msgs, err := LoadThreadMessages(ctx, store, []string{"root", "planner"})
+	msgs, err := LoadThreadMessages(ctx, store, []string{"root", "planner"}, hostKinds)
 	if err != nil {
 		t.Fatalf("load thread: %v", err)
 	}
@@ -231,11 +234,76 @@ func TestThreadToleratesRepeatsAndBlanks(t *testing.T) {
 	store, ctx := routingStore(t)
 	say(t, store, ctx, "root", "user", "hello", types.SessionContextDirect)
 
-	msgs, err := LoadThreadMessages(ctx, store, []string{"root", "", "root"})
+	msgs, err := LoadThreadMessages(ctx, store, []string{"root", "", "root"}, hostKinds)
 	if err != nil {
 		t.Fatalf("load thread: %v", err)
 	}
 	if len(msgs) != 1 {
 		t.Errorf("thread has %d messages, want 1", len(msgs))
 	}
+}
+
+// hostKinds is what a host passes to LoadThreadMessages: its own
+// session_context tags. The tags here are invented for the tests; the
+// framework knows none of them.
+var hostKinds = ThreadKinds{
+	Exact:    []types.SessionContext{"host-report"},
+	Prefixes: []string{"loop:", "handup:"},
+}
+
+// TestThreadTagsComeFromTheCaller: the framework's own contexts are always in
+// a thread, shared memory never is, and a host's tag is in only when the
+// caller names it, exactly or by prefix. No host tag is built in.
+func TestThreadTagsComeFromTheCaller(t *testing.T) {
+	tests := []struct {
+		name  string
+		kind  types.SessionContext
+		kinds ThreadKinds
+		want  bool
+	}{
+		{name: "no context is in every thread", kind: "", want: true},
+		{name: "direct is in every thread", kind: types.SessionContextDirect, want: true},
+		{name: "coordinator is in every thread", kind: types.SessionContextCoordinator, want: true},
+		{name: "shared memory is in no thread", kind: types.SessionContextShared, want: false},
+		{name: "the usage of rewound turns is in no thread", kind: types.SessionContextRewound, want: false},
+		{name: "a host tag the caller did not name is out", kind: "host-report", want: false},
+		{name: "a host tag the caller named is in", kind: "host-report", kinds: hostKinds, want: true},
+		{name: "a host prefix the caller did not name is out", kind: "loop:run-1@1", want: false},
+		{name: "a host prefix the caller named is in", kind: "loop:run-1@1", kinds: hostKinds, want: true},
+		{name: "another host's tag stays out", kind: "other-host", kinds: hostKinds, want: false},
+		{name: "an empty prefix names nothing", kind: "other-host", kinds: ThreadKinds{Prefixes: []string{""}}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, ctx := routingStore(t)
+			say(t, store, ctx, "root", "user", "a line", tt.kind)
+			msgs, err := LoadThreadMessages(ctx, store, []string{"root"}, tt.kinds)
+			require.NoError(t, err, "load the thread")
+			if tt.want {
+				assert.Len(t, msgs, 1, "the message must be in the thread")
+			} else {
+				assert.Empty(t, msgs, "the message must not be in the thread")
+			}
+		})
+	}
+}
+
+// TestHoldingReportsAStoreFailure: a lookup that failed is not "nobody holds
+// it". The router would answer a message that belongs to a run.
+func TestHoldingReportsAStoreFailure(t *testing.T) {
+	store, ctx := routingStore(t)
+	require.NoError(t, store.SetHolding(ctx, "root", "r1"), "set holding")
+
+	// The session is still there and owned; only the read of who holds it fails.
+	_, err := store.db.ExecContext(ctx, `ALTER TABLE sessions RENAME COLUMN holding TO holding_gone`)
+	require.NoError(t, err, "break the holding read")
+
+	holding, err := store.Holding(ctx, "root")
+	require.Error(t, err, "a failed read of who holds a conversation must be reported")
+	assert.Empty(t, holding, "a failed read must name nobody")
+
+	// A session with no row still reads as nobody, without an error.
+	holding, err = store.Holding(ctx, "no-such-session")
+	require.NoError(t, err, "a missing session is not a failure")
+	assert.Empty(t, holding, "a missing session is held by nobody")
 }
