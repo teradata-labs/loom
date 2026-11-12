@@ -718,3 +718,66 @@ func TestAnAgentDirOutsideTheRunsFoldersStopsTheStep(t *testing.T) {
 		})
 	}
 }
+
+// prepThenWork is a parent whose RUN state runs one child: PREP, then WORK.
+func prepThenWork(id string) *loomv1.WorkflowPattern {
+	child := wrap(&loomv1.StateMachinePattern{
+		EntryState: "PREP",
+		States: map[string]*loomv1.WorkflowState{
+			"PREP": {Body: agentState("prep", "prepare"), Vocab: []string{"ready"}, Route: map[string]*loomv1.Transition{"ready": to("WORK")}},
+			"WORK": {Body: agentState("work", "do the work"), Vocab: []string{"done"}, Route: map[string]*loomv1.Transition{"done": to("DONE")}},
+			"DONE": {Terminal: true},
+		},
+	})
+	p := wrap(&loomv1.StateMachinePattern{
+		EntryState: "RUN",
+		States: map[string]*loomv1.WorkflowState{
+			"RUN": {Body: delegateTo(child), Route: map[string]*loomv1.Transition{"done": to("END")}},
+			"END": {Terminal: true},
+		},
+	})
+	p.WorkflowId = id
+	return p
+}
+
+// A run started fresh under an id an earlier run used is a new run. It does
+// not take up a child the earlier run left stopped: the child starts at its
+// entry state, and the states before the one it stopped at run again. When a
+// run ends, the engine's own records of it and of its children are dropped.
+func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
+	t.Parallel()
+
+	store := machineStore(t)
+	prep := newRecordingLLMProvider("prepared\nready", "prepared again\nready")
+	work := newRecordingLLMProvider("no fixture. This step is WORK.\n"+`{"signal":"escalate"}`, "worked\ndone")
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch.RegisterAgent("prep", machineAgent(t, "prep", store, prep))
+	orch.RegisterAgent("work", machineAgent(t, "work", store, work))
+	ctx := context.Background()
+
+	// The first run stops: its child stands at WORK on its own record.
+	_, err := orch.ExecutePattern(ctx, prepThenWork("e8"))
+	var stopped *WorkflowSuspended
+	require.ErrorAs(t, err, &stopped, "the first run must stop where its child escalated")
+	place, ok := orch.places.PlaceOf(ctx, "e8-RUN")
+	require.True(t, ok, "a stopped child keeps its record: the run may be resumed")
+	require.Equal(t, "WORK", place.At())
+
+	// The same id is started again from the beginning, not resumed.
+	result, err := orch.ExecutePattern(ctx, prepThenWork("e8"))
+	require.NoError(t, err)
+	require.Equal(t, "END", result.GetMetadata()["terminal_state"])
+	assert.Len(t, prep.recordedPrompts(), 2,
+		"a fresh run took up the earlier run's child where it stood and skipped the state before it")
+	assert.Len(t, work.recordedPrompts(), 2)
+
+	// The run is over: nothing is kept of it.
+	for _, id := range []string{"e8", "e8-RUN"} {
+		_, kept := orch.places.PlaceOf(ctx, id)
+		assert.False(t, kept, "the engine still holds a record of %s after the run ended", id)
+	}
+	orch.places.mu.Lock()
+	defer orch.places.mu.Unlock()
+	assert.Empty(t, orch.places.runs, "records are left in memory after the only run ended")
+	assert.Empty(t, orch.places.children, "the tree of an ended run is left in memory")
+}

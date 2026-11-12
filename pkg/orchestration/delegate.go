@@ -1017,6 +1017,13 @@ func withWorked(ctx context.Context, worked map[string]string) context.Context {
 	return context.WithValue(ctx, workedKey{}, worked)
 }
 
+// carriesWorked says the walk about to begin was sent back in with what it
+// had worked out.
+func carriesWorked(ctx context.Context) bool {
+	worked, _ := ctx.Value(workedKey{}).(map[string]string)
+	return worked != nil
+}
+
 // seedWorked puts what a walk sent back in had worked out into its variables,
 // under every name the walk does not already hold: what it was started with,
 // and what a checkpoint kept, both stand.

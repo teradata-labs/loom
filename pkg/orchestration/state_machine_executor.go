@@ -243,6 +243,20 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 		transitionCeiling: e.maxTransitions(),
 	}
 
+	// A run started from its entry state with nothing carried in is a fresh
+	// run. What an earlier run of the same id left on the engine's records is
+	// not this run's to take up: a top run drops its own record and its
+	// children's, and a child — whose record its parent has just opened —
+	// drops its children's. A run sent back in at a step keeps them: taking
+	// its earlier children up is what it was sent back in for.
+	if at, _ := ctx.Value(enterKey{}).(string); at == "" && !carriesWorked(ctx) {
+		if isNested(ctx) {
+			e.orchestrator.places.forgetChildren(e.workflowID)
+		} else {
+			e.orchestrator.places.forget(e.workflowID)
+		}
+	}
+
 	// Where this walk was told to start, and what it held when it was sent
 	// back in, are for this walk only; the loops it delegates to start where
 	// their own definitions say, with what they are given.
@@ -254,7 +268,19 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 		zap.String("entry_state", state.current),
 		zap.Int("states", len(e.pattern.GetStates())))
 
-	return e.walk(ctx, startTime, state)
+	return e.ended(ctx, startTime, state)
+}
+
+// ended walks the machine and, when a top run reaches a terminal, drops the
+// engine's own records of the run and its children: nothing takes up a run
+// that is over. A run that parked or failed keeps them — it may be resumed —
+// and a child's records are its top run's to drop.
+func (e *StateMachineExecutor) ended(ctx context.Context, startTime time.Time, state *machineState) (*loomv1.WorkflowResult, error) {
+	result, err := e.walk(ctx, startTime, state)
+	if err == nil && !isNested(ctx) {
+		e.orchestrator.places.forget(e.workflowID)
+	}
+	return result, err
 }
 
 // Resume continues a suspended machine from a WorkflowCheckpoint.
@@ -486,7 +512,7 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 		state.transitions--
 	}
 	state.carry = unfinished(state.allResults)
-	return e.walk(ctx, startTime, state)
+	return e.ended(ctx, startTime, state)
 }
 
 // walk is the machine itself: run the state, route on what it emitted, repeat.

@@ -100,12 +100,63 @@ func (o *Orchestrator) observers() []RunObserver {
 
 // memRecords keeps runs' records in memory, for an orchestrator whose host
 // keeps none.
+//
+// A record is kept while its run can still be taken up, and no longer: a run
+// started fresh drops what an earlier run of the same id left (forget,
+// forgetChildren), and a top run that reaches a terminal drops its own tree.
+// Without that, a second run under a reused id would take a child of the
+// first up where it stood and skip the states before it, and the map would
+// grow for the life of the orchestrator.
 type memRecords struct {
 	mu   sync.Mutex
 	runs map[string]*Place
+	// children is each run's children by id, as the engine reported them
+	// (ChildStarted, ChildEnded). A child's id begins with its parent's, but
+	// so may an unrelated run's: the tree is kept, not guessed from names.
+	children map[string]map[string]struct{}
 }
 
-func newMemRecords() *memRecords { return &memRecords{runs: map[string]*Place{}} }
+func newMemRecords() *memRecords {
+	return &memRecords{runs: map[string]*Place{}, children: map[string]map[string]struct{}{}}
+}
+
+// link notes that child is a child of parent. Callers hold mu.
+func (m *memRecords) link(parent, child string) {
+	if m.children[parent] == nil {
+		m.children[parent] = map[string]struct{}{}
+	}
+	m.children[parent][child] = struct{}{}
+}
+
+// forget drops the record of a run and of every run beneath it. The walk
+// calls it for a top run that is started fresh, and for one that has ended.
+func (m *memRecords) forget(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.drop(id)
+}
+
+// forgetChildren drops the records of every run beneath a run, and keeps the
+// run's own. The walk calls it for a child that is started fresh: its own
+// record was just opened by ChildStarted, and what the children of an earlier
+// walk of it left is not this walk's to take up.
+func (m *memRecords) forgetChildren(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for child := range m.children[id] {
+		m.drop(child)
+	}
+	delete(m.children, id)
+}
+
+// drop removes a run's record and its tree. Callers hold mu.
+func (m *memRecords) drop(id string) {
+	for child := range m.children[id] {
+		m.drop(child)
+	}
+	delete(m.children, id)
+	delete(m.runs, id)
+}
 
 func (m *memRecords) at(id string) *Place {
 	p := m.runs[id]
@@ -160,9 +211,10 @@ func (m *memRecords) Noted(_ context.Context, id, state string, vars map[string]
 	p.StatePath, p.Vars = []string{state}, maps.Clone(vars)
 }
 
-func (m *memRecords) ChildStarted(ctx context.Context, _, _ string, child *loomv1.WorkflowPattern) {
+func (m *memRecords) ChildStarted(ctx context.Context, parentID, _ string, child *loomv1.WorkflowPattern) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.link(parentID, child.GetWorkflowId())
 	p := m.at(child.GetWorkflowId())
 	// The child begins with what it is given and, sent back in, with what it
 	// had worked out: its record says both from the start.
@@ -179,6 +231,7 @@ func (m *memRecords) Transitioned(_ context.Context, id, _, _, entering string, 
 func (m *memRecords) ChildEnded(_ context.Context, parentID, parentState, childID, terminal string, parentVars map[string]string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.link(parentID, childID)
 	c := m.at(childID)
 	c.Ended, c.Terminal, c.StatePath, c.StopWord = true, terminal, nil, ""
 	p := m.at(parentID)
