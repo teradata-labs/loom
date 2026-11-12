@@ -8,6 +8,7 @@ package orchestration
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -113,4 +114,103 @@ func TestDelegateOutputDoesNotWriteTheParentsVariables(t *testing.T) {
 			assert.NotContains(t, vars, listKeyFor("FAN"), "a child's model handed the parent a list to walk")
 		})
 	}
+}
+
+// seesMoves is a host that records every move it is told of.
+type seesMoves struct {
+	mu    sync.Mutex
+	moves []string
+}
+
+func (s *seesMoves) ChildStarted(context.Context, string, string, *loomv1.WorkflowPattern) {}
+func (s *seesMoves) ChildEnded(context.Context, string, string, string, string, map[string]string) {
+}
+func (s *seesMoves) Transitioned(_ context.Context, id, from, signal, entering string, _ map[string]string, _ float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.moves = append(s.moves, id+": "+from+" -"+signal+"-> "+entering)
+}
+
+func (s *seesMoves) seen() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.moves...)
+}
+
+// A gate on a terminal state stops the walk before the run ends. Approving it
+// ends the run, as the walk would have with no gate: a terminal state has no
+// word to route, and is not parked as one that said a word nothing routes.
+func TestAnApprovedGateOnATerminalStateEndsTheRun(t *testing.T) {
+	t.Parallel()
+
+	store := machineStore(t)
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, newRecordingLLMProvider("planned\ngo")))
+	closer := newRecordingLLMProvider("the report is written\nfinished")
+	orch.RegisterAgent("closer", machineAgent(t, "closer", store, closer))
+
+	pattern := wrap(&loomv1.StateMachinePattern{
+		EntryState: "A",
+		States: map[string]*loomv1.WorkflowState{
+			"A": {Body: agentState("devlead", "plan"), Route: map[string]*loomv1.Transition{"go": to("FINAL")}},
+			"FINAL": {
+				Body:     agentState("closer", "write the report"),
+				Terminal: true,
+				HitlGate: &loomv1.HITLGate{PromptTemplate: "Approve the report"},
+			},
+		},
+	})
+	pattern.WorkflowId = "e3-terminal-gate"
+
+	_, err := orch.ExecutePattern(context.Background(), pattern)
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked, "the gated terminal state must park")
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_GATE, parked.Checkpoint.GetSuspendReason())
+	require.Equal(t, []string{"FINAL"}, parked.Checkpoint.GetStatePath())
+
+	result, err := orch.ResumeWorkflow(context.Background(), pattern, parked.Checkpoint,
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.NoError(t, err, "approving a gate on a terminal state did not end the run")
+	assert.Equal(t, "FINAL", result.GetMetadata()["terminal_state"], "the run ends at the gated terminal state")
+	assert.Contains(t, result.GetMergedOutput(), "the report is written", "the run's output is what the terminal state said")
+	assert.Len(t, closer.recordedPrompts(), 1, "the approved terminal state ran again")
+}
+
+// The move out of a state whose gate a person approved after a park is a move
+// like any other: the host is told of it.
+func TestTheMoveOutOfAnApprovedGateReachesTheObserver(t *testing.T) {
+	t.Parallel()
+
+	store := machineStore(t)
+	host := &seesMoves{}
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: host})
+	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, newRecordingLLMProvider("planned\ngo")))
+	orch.RegisterAgent("builder", machineAgent(t, "builder", store, newRecordingLLMProvider("built\nstop")))
+
+	pattern := wrap(&loomv1.StateMachinePattern{
+		EntryState: "A",
+		States: map[string]*loomv1.WorkflowState{
+			"A": {
+				Body:     agentState("devlead", "plan"),
+				Route:    map[string]*loomv1.Transition{"go": to("B")},
+				HitlGate: &loomv1.HITLGate{PromptTemplate: "Approve the plan"},
+			},
+			"B":    {Body: agentState("builder", "build"), Route: map[string]*loomv1.Transition{"stop": to("DONE")}},
+			"DONE": {Terminal: true},
+		},
+	})
+	pattern.WorkflowId = "e3-gate-move"
+
+	_, err := orch.ExecutePattern(context.Background(), pattern)
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked, "the gated state must park")
+	require.Empty(t, host.seen(), "no move was made before the gate was approved")
+
+	result, err := orch.ResumeWorkflow(context.Background(), pattern, parked.Checkpoint,
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.NoError(t, err)
+	assert.Equal(t, "DONE", result.GetMetadata()["terminal_state"])
+	assert.Equal(t, []string{"e3-gate-move: A -go-> B", "e3-gate-move: B -stop-> DONE"}, host.seen(),
+		"the host was not told of the move out of the gated state")
+	assert.Equal(t, "2", result.GetMetadata()["transitions"], "the move out of the gated state is counted once")
 }

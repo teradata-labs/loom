@@ -67,7 +67,9 @@ type RunObserver interface {
 	ChildStarted(ctx context.Context, parentID, parentState string, child *loomv1.WorkflowPattern)
 	// Transitioned is called after a state completes and the next state is
 	// decided, for the top machine and every child. vars is what the run has
-	// worked out so far; cost is what the completed state spent.
+	// worked out so far; cost is what the completed state spent, less what a
+	// StopObserver was already told of when the visit stopped before the move
+	// (a gate or a cost ceiling that was then approved).
 	Transitioned(ctx context.Context, workflowID, from, signal, entering string, vars map[string]string, cost float64)
 	// ChildEnded is called when a delegated child reaches a terminal, with the
 	// terminal it reached and the parent's vars as they now stand — which is
@@ -78,11 +80,14 @@ type RunObserver interface {
 // StopObserver hears each visit that ended without a transition, for the top
 // machine and every child: the state finished and the walk stopped there — at
 // a gate, an escalation, a ceiling, a signal it could not route — or a person
-// sent it back. With Transitioned it gives every visit exactly one record,
-// carrying all the visit spent. A state stopped part-way — its model could not
-// be reached, a child it handed work to is waiting — has not ended its visit
-// and is not reported; the visit is recorded, with what it spent before the
-// stop, when it ends. An observer that does not implement it is not told.
+// sent it back. With Transitioned it records what every visit spent exactly
+// once. A visit that stopped at a gate or a cost ceiling and was then approved
+// has two records: Stopped, carrying all the visit spent, and the Transitioned
+// of the move it made after the approval, carrying a cost of zero. A state
+// stopped part-way — its model could not be reached, a child it handed work to
+// is waiting — has not ended its visit and is not reported; the visit is
+// recorded, with what it spent before the stop, when it ends. An observer that
+// does not implement it is not told.
 type StopObserver interface {
 	Stopped(ctx context.Context, workflowID, state, signal string, cost float64)
 }

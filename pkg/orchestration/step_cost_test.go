@@ -276,8 +276,10 @@ func TestAChildTakenUpAgainIsCountedOnceInItsParent(t *testing.T) {
 	require.True(t, near(result.Cost.TotalCostUsd, 1.70), "the parent's cost is %.2f; its children spent 1.70", result.Cost.TotalCostUsd)
 }
 
-// A gate is recorded when the walk stops at it, and not again when it is
-// approved and the walk moves on.
+// What a gated visit spent is recorded once, when the walk stops at the gate.
+// When the gate is approved and the walk moves on, the host is told of the
+// move, as it is of every move, and the move carries no cost: the visit's
+// cost is not recorded a second time.
 func TestAGateIsRecordedOnce(t *testing.T) {
 	store := machineStore(t)
 	records := &stepRecords{}
@@ -296,7 +298,7 @@ func TestAGateIsRecordedOnce(t *testing.T) {
 	require.ErrorAs(t, err, &stopped)
 	_, err = orch.ResumeWorkflow(context.Background(), p, stopped.Checkpoint, approve())
 	require.NoError(t, err)
-	require.Equal(t, []string{"gated stopped in DRAFT $0.40"}, records.steps)
+	require.Equal(t, []string{"gated stopped in DRAFT $0.40", "gated left DRAFT $0.00"}, records.steps)
 }
 
 // A seat asked to restate a signal it did not give is still in the same visit:

@@ -169,6 +169,10 @@ type visit struct {
 	// failed says the body could not run and the answer is the engine's
 	// escalation of that failure, not the step's own words.
 	failed bool
+	// approved says a person approved this answer at the state's gate before
+	// the walk was resumed: it is not sent back, and the gate is not asked
+	// again.
+	approved bool
 }
 
 // failureKey marks, on a result, the engine's escalation of a step that
@@ -194,6 +198,20 @@ func ranBefore(ckpt *loomv1.WorkflowCheckpoint, current string) *visit {
 		output: results[len(results)-1].GetOutput(),
 		failed: last[failureKey] == "true",
 	}
+}
+
+// approvedAt is the visit a gate park came after, approved: the answer the
+// gate showed the person. The word is the one the walk stamped when the body
+// ended; a checkpoint with no stamped result for the state is read from the
+// output the gate kept.
+func approvedAt(ckpt *loomv1.WorkflowCheckpoint, current string) *visit {
+	v := ranBefore(ckpt, current)
+	if v == nil {
+		gated := ckpt.GetPendingGate().GetStageOutput()
+		v = &visit{signal: signalOf(gated), output: gated}
+	}
+	v.approved = true
+	return v
 }
 
 // Execute walks the machine from its entry state.
@@ -341,26 +359,14 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 		switch ckpt.SuspendReason {
 		case loomv1.SuspendReason_SUSPEND_REASON_GATE:
 			// The body already ran, and the gate stopped the walk before anything
-			// was done with what it said. So everything the walk does with a
-			// state's output is done here: what it worked out is kept, its signal
-			// is read the way every signal is, and what it said is handed on.
-			gated := ckpt.PendingGate.GetStageOutput()
-			applyVars(state, ownWords(st, gated), st.GetAgent() != nil, RunVarsFromContext(ctx))
-			next, err := e.resolveTransition(ctx, state, st, current, signalOf(gated), gated)
-			if err != nil {
-				if errors.Is(err, errUnroutable) {
-					// What the gated state said is not a word its table routes —
-					// it escalated, say. Approving its output does not make the
-					// word routable: the run stops there as it would have
-					// without a gate, for whoever settles it.
-					return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, nil)
-				}
-				return nil, err
-			}
-			next = e.leaving(state, current, next, signalOf(gated))
-			e.takeList(state, next, ownWords(st, gated))
-			state.message = handoff(gated, e.listField(next))
-			state.current = next
+			// was done with what it said. The walk goes on from that answer, past
+			// the gate, and does with it everything it does with any state's
+			// answer (leave): a terminal state ends the run, what the state worked
+			// out is kept, its word is routed, the move is counted and the host
+			// is told. A word the table does not route — the state escalated, say
+			// — is not made routable by approving it: the run stops there as it
+			// would have without a gate.
+			state.ran = approvedAt(ckpt, current)
 
 		case loomv1.SuspendReason_SUSPEND_REASON_COST_CAP:
 			state.costCeiling = e.spend(state) + e.pattern.GetMaxCostUsd()
@@ -445,6 +451,11 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 		zap.String("state", state.current),
 		zap.String("decision", decision.Action.String()))
 
+	if state.ran != nil && state.transitions > 0 {
+		// The visit the walk goes on from is on the record, and its move has
+		// not been made: the walk counts that move when it makes it.
+		state.transitions--
+	}
 	state.carry = unfinished(state.allResults)
 	return e.walk(ctx, startTime, state)
 }
@@ -464,14 +475,14 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 		}
 
 		var signal, output string
-		failed := false
+		failed, approved := false, false
 		if ran := state.ran; ran != nil {
 			// The body ran before the park this walk was resumed from. Its
 			// answer is taken as it stands: nothing is entered, nothing is
 			// spent, and the ceiling it reached was granted past.
 			state.ran = nil
 			state.carry = 0
-			signal, output, failed = ran.signal, ran.output, ran.failed
+			signal, output, failed, approved = ran.signal, ran.output, ran.failed, ran.approved
 		} else {
 			state.entered = len(state.allResults) - state.carry
 			state.carry = 0
@@ -529,7 +540,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 		// the step's own escalation goes. It comes before anything is done
 		// with the answer: a person at the step's gate is asked about an answer
 		// the loop can use, or about the escalation.
-		if st.GetAgent() != nil && !failed {
+		if st.GetAgent() != nil && !failed && !approved {
 			if reason := e.unusable(st, signal, output); reason != "" {
 				if !state.sentBack {
 					state.sentBack = true
@@ -544,7 +555,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			state.sentBack = false
 		}
 
-		if gate := st.GetHitlGate(); gate != nil && !failed {
+		if gate := st.GetHitlGate(); gate != nil && !failed && !approved {
 			req := buildGateRequestFor(gateRequestSubject{
 				WorkflowID: e.workflowID,
 				Gate:       gate,
@@ -590,93 +601,115 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			}
 		}
 
-		if st.GetTerminal() {
+		done, err := e.leave(ctx, state, st, visit{signal: signal, output: output, failed: failed}, ceiling)
+		if err != nil {
+			return nil, err
+		}
+		if done {
 			return e.result(state, output, startTime), nil
 		}
+	}
+}
 
-		// A state may set run state on its way out: the list of repos a round
-		// will fan over, the task a cursor has reached. It rides the same JSON
-		// line the signal does, because a state that has just worked something
-		// out is the only thing that knows it.
-		applyVars(state, ownWords(st, output), st.GetAgent() != nil, RunVarsFromContext(ctx))
+// leave is everything the walk does with a state whose body has run and whose
+// answer stands: it ends the run at a terminal state, keeps what the state
+// worked out, routes its word, hands its words to the state after it, tells the
+// host of the move and counts it against the walk's bounds. It reports true
+// when the state is terminal and the run is over; an error is the walk's stop.
+//
+// It is the one place this is done. A walk in flight comes here after the
+// body, and a walk resumed after an approved gate or a granted cost ceiling
+// comes here with the answer its checkpoint kept, so a resumed run does with
+// an answer exactly what an unbroken run does.
+func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, st *loomv1.WorkflowState, v visit, ceiling int32) (bool, error) {
+	signal, output, failed := v.signal, v.output, v.failed
+	if st.GetTerminal() {
+		return true, nil
+	}
 
-		if _, routed := st.GetRoute()[normalizeSignal(signal)]; !routed &&
-			isNested(ctx) && contains(e.pattern.GetBubbleSignals(), normalizeSignal(signal)) {
-			// The scope that started this run owns this decision.
-			return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_BUBBLED, nil)
-		}
+	// A state may set run state on its way out: the list of repos a round
+	// will fan over, the task a cursor has reached. It rides the same JSON
+	// line the signal does, because a state that has just worked something
+	// out is the only thing that knows it.
+	applyVars(state, ownWords(st, output), st.GetAgent() != nil, RunVarsFromContext(ctx))
 
-		next, err := e.resolveTransition(ctx, state, st, state.current, signal, output)
-		if err != nil && !errors.Is(err, errUnroutable) && !failed {
-			// What runs on the way out — a commit after the step — failing is
-			// the step failing: it escalates the same way.
-			if word := e.escalationOf(ctx, state.current, st); word != "" {
-				signal, output = e.escalateFailure(state, word, err)
-				failed = true
-				next, err = e.resolveTransition(ctx, state, st, state.current, signal, output)
-			}
-		}
-		if err != nil {
-			if errors.Is(err, errUnroutable) {
-				// A stop on a word nothing routes is heard by the loop above:
-				// what this step can end with goes with it, and the run's own
-				// record says where it stopped and on what.
-				noteEnds(state, st)
-				e.orchestrator.record().StoppedOn(ctx, e.workflowID, state.current, normalizeSignal(signal), state.vars)
-				return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, nil)
-			}
-			return nil, e.suspendOnError(ctx, state, err)
-		}
-		next = e.leaving(state, state.current, next, signal)
-		state.last = state.current
+	if _, routed := st.GetRoute()[normalizeSignal(signal)]; !routed &&
+		isNested(ctx) && contains(e.pattern.GetBubbleSignals(), normalizeSignal(signal)) {
+		// The scope that started this run owns this decision.
+		return false, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_BUBBLED, nil)
+	}
 
-		e.takeList(state, next, ownWords(st, output))
-		switch {
-		case failed:
-			state.message = e.raisedHere(state.current, st) + "\n\n" + handoff(output, "")
-		case st.GetDelegate() != nil:
-			// A list state's output is not a seat's reply with a signal line at
-			// the end: it is the record of how its children finished, and that
-			// whole record is what the next state opens with.
-			state.message = output
-		case st.GetAgent() != nil && normalizeSignal(signal) == EscalateSignal && e.managersWordFor(state.current) != "":
-			// A step's escalation to its machine's manager says where it came
-			// from before what was said, as one raised from below does.
-			state.message = e.raisedHere(state.current, st)
-			if said := handoff(output, e.listField(next)); said != "" {
-				state.message += "\n\nIt said:\n" + said
-			}
-		default:
-			state.message = handoff(output, e.listField(next))
-		}
-		var spent float64
-		for _, r := range state.allResults[state.entered:] {
-			if r.Cost != nil {
-				spent += r.Cost.CostUsd
-			}
-		}
-		for _, obs := range e.orchestrator.observers() {
-			obs.Transitioned(ctx, e.workflowID, state.current, normalizeSignal(signal), next, state.vars, spent)
-		}
-		// The visit is recorded: a stop before the next state runs has spent
-		// nothing of its own.
-		state.entered = len(state.allResults)
-		state.current = next
-		state.transitions++
-		if state.transitions >= ceiling {
-			e.orchestrator.logger.Info("State machine reached its transition ceiling",
-				zap.String("state", next), zap.Int32("transitions", state.transitions))
-			return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, nil)
-		}
-		if e.isLoopback(next) {
-			state.visits[next]++ // 1 after the first re-entry, which is what ⟲ means
-			if state.visits[next] >= state.transitionCeiling {
-				e.orchestrator.logger.Info("State machine stalled",
-					zap.String("state", next), zap.Int32("entries", state.visits[next]))
-				return nil, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, nil)
-			}
+	next, err := e.resolveTransition(ctx, state, st, state.current, signal, output)
+	if err != nil && !errors.Is(err, errUnroutable) && !failed {
+		// What runs on the way out — a commit after the step — failing is
+		// the step failing: it escalates the same way.
+		if word := e.escalationOf(ctx, state.current, st); word != "" {
+			signal, output = e.escalateFailure(state, word, err)
+			failed = true
+			next, err = e.resolveTransition(ctx, state, st, state.current, signal, output)
 		}
 	}
+	if err != nil {
+		if errors.Is(err, errUnroutable) {
+			// A stop on a word nothing routes is heard by the loop above:
+			// what this step can end with goes with it, and the run's own
+			// record says where it stopped and on what.
+			noteEnds(state, st)
+			e.orchestrator.record().StoppedOn(ctx, e.workflowID, state.current, normalizeSignal(signal), state.vars)
+			return false, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, nil)
+		}
+		return false, e.suspendOnError(ctx, state, err)
+	}
+	next = e.leaving(state, state.current, next, signal)
+	state.last = state.current
+
+	e.takeList(state, next, ownWords(st, output))
+	switch {
+	case failed:
+		state.message = e.raisedHere(state.current, st) + "\n\n" + handoff(output, "")
+	case st.GetDelegate() != nil:
+		// A list state's output is not a seat's reply with a signal line at
+		// the end: it is the record of how its children finished, and that
+		// whole record is what the next state opens with.
+		state.message = output
+	case st.GetAgent() != nil && normalizeSignal(signal) == EscalateSignal && e.managersWordFor(state.current) != "":
+		// A step's escalation to its machine's manager says where it came
+		// from before what was said, as one raised from below does.
+		state.message = e.raisedHere(state.current, st)
+		if said := handoff(output, e.listField(next)); said != "" {
+			state.message += "\n\nIt said:\n" + said
+		}
+	default:
+		state.message = handoff(output, e.listField(next))
+	}
+	var spent float64
+	for _, r := range state.allResults[state.entered:] {
+		if r.Cost != nil {
+			spent += r.Cost.CostUsd
+		}
+	}
+	for _, obs := range e.orchestrator.observers() {
+		obs.Transitioned(ctx, e.workflowID, state.current, normalizeSignal(signal), next, state.vars, spent)
+	}
+	// The visit is recorded: a stop before the next state runs has spent
+	// nothing of its own.
+	state.entered = len(state.allResults)
+	state.current = next
+	state.transitions++
+	if state.transitions >= ceiling {
+		e.orchestrator.logger.Info("State machine reached its transition ceiling",
+			zap.String("state", next), zap.Int32("transitions", state.transitions))
+		return false, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, nil)
+	}
+	if e.isLoopback(next) {
+		state.visits[next]++ // 1 after the first re-entry, which is what ⟲ means
+		if state.visits[next] >= state.transitionCeiling {
+			e.orchestrator.logger.Info("State machine stalled",
+				zap.String("state", next), zap.Int32("entries", state.visits[next]))
+			return false, e.suspend(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, nil)
+		}
+	}
+	return false, nil
 }
 
 // endsKey is where a step that stopped on a word nothing routes leaves what
