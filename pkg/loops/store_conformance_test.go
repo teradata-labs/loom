@@ -90,13 +90,13 @@ func TestProgress_IsVisibleToAWatcher(t *testing.T) {
 	ctx := context.Background()
 	spawn(t, s, "r-1", "ws-a")
 
-	require.NoError(t, s.Progress(ctx, "r-1", []string{"cycle", "impl"}, 1.25))
+	require.NoError(t, s.Progress(ctx, "r-1", "", []string{"cycle", "impl"}, 1.25))
 	got, err := s.Get(ctx, "r-1")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"cycle", "impl"}, got.StatePath, "nested paths survive")
 	assert.InDelta(t, 1.25, got.SpentUSD, 0.001)
 
-	assert.ErrorIs(t, s.Progress(ctx, "gone", nil, 0), ErrNotFound)
+	assert.ErrorIs(t, s.Progress(ctx, "gone", "", nil, 0), ErrNotFound)
 }
 
 // Parking is what a run does when only a person can answer. It must give up its
@@ -108,7 +108,7 @@ func TestPark_StopsForAPersonAndReleasesTheLease(t *testing.T) {
 	spawn(t, s, "r-1", "ws-a")
 	require.NoError(t, s.Acquire(ctx, "r-1", "proc-1", time.Minute))
 
-	require.NoError(t, s.Park(ctx, "r-1", ReasonGate))
+	require.NoError(t, s.Park(ctx, "r-1", "proc-1", ReasonGate))
 	got, err := s.Get(ctx, "r-1")
 	require.NoError(t, err)
 	assert.Equal(t, Waiting, got.Status)
@@ -129,8 +129,8 @@ func TestAdopt_TakesAStaleLeaseAndLeavesTheParkAlone(t *testing.T) {
 	ctx := context.Background()
 	spawn(t, s, "r-1", "ws-a")
 	require.NoError(t, s.Acquire(ctx, "r-1", "dead/1", time.Minute))
-	require.NoError(t, s.Park(ctx, "r-1", ReasonUnroutable))
-	require.NoError(t, s.SavePark(ctx, "r-1", []byte("the question")))
+	require.NoError(t, s.Park(ctx, "r-1", "dead/1", ReasonUnroutable))
+	require.NoError(t, s.SavePark(ctx, "r-1", "dead/1", []byte("the question")))
 
 	assert.ErrorIs(t, s.Adopt(ctx, "r-1", "proc-2", time.Minute), ErrLeaseHeld, "a fresh lease is not adopted")
 	time.Sleep(5 * time.Millisecond)
@@ -152,9 +152,9 @@ func TestFinish_KeepsTheAnswer(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()
 	spawn(t, s, "r-1", "ws-a")
-	require.NoError(t, s.Progress(ctx, "r-1", []string{"impl"}, 3))
+	require.NoError(t, s.Progress(ctx, "r-1", "", []string{"impl"}, 3))
 
-	require.NoError(t, s.Finish(ctx, "r-1", Done, "merged", "PR #12 merged; 3 tests added"))
+	require.NoError(t, s.Finish(ctx, "r-1", "", Done, "merged", "PR #12 merged; 3 tests added"))
 	got, err := s.Get(ctx, "r-1")
 	require.NoError(t, err)
 	assert.Equal(t, Done, got.Status)
@@ -171,9 +171,9 @@ func TestReopen_TakesAFinishedRunUpAgain(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()
 	spawn(t, s, "r-1", "ws-a")
-	require.NoError(t, s.Moved(ctx, "r-1", []string{"PROVISION"}, map[string]string{"a": "1"}, 2))
-	require.NoError(t, s.AppendStep(ctx, &Step{RunID: "r-1", State: "OPEN", Signal: "opened", At: time.Now()}))
-	require.NoError(t, s.Finish(ctx, "r-1", Done, "IMPOSSIBLE", "the credential is missing"))
+	require.NoError(t, s.Moved(ctx, "r-1", "", []string{"PROVISION"}, map[string]string{"a": "1"}, 2))
+	require.NoError(t, s.AppendStep(ctx, "", &Step{RunID: "r-1", State: "OPEN", Signal: "opened", At: time.Now()}))
+	require.NoError(t, s.Finish(ctx, "r-1", "", Done, "IMPOSSIBLE", "the credential is missing"))
 
 	require.NoError(t, s.Reopen(ctx, "r-1", []string{"PROVISION"}, map[string]string{"a": "1", "b": "2"}))
 	got, err := s.Get(ctx, "r-1")
@@ -241,7 +241,7 @@ func TestLease_AStaleHolderLosesTheRun(t *testing.T) {
 	assert.Equal(t, Running, got.Status)
 
 	// A parked run is never abandoned: nobody is supposed to be holding it.
-	require.NoError(t, s.Park(ctx, "r-1", ReasonGate))
+	require.NoError(t, s.Park(ctx, "r-1", "live-proc", ReasonGate))
 	time.Sleep(3 * time.Millisecond)
 	abandoned, err = s.Abandoned(ctx, time.Millisecond)
 	require.NoError(t, err)
@@ -255,10 +255,10 @@ func TestWalk_IsTheRecordOfWhatHappened(t *testing.T) {
 	ctx := context.Background()
 	spawn(t, s, "r-1", "ws-a")
 
-	require.NoError(t, s.AppendStep(ctx, &Step{RunID: "r-1", State: "triage", AgentID: "a1", Signal: "ready", Visit: 1, CostUSD: 0.2, DurationMS: 900}))
-	require.NoError(t, s.AppendStep(ctx, &Step{RunID: "r-1", State: "impl", AgentID: "a2", Signal: "done", Visit: 1, CostUSD: 1.1}))
-	require.NoError(t, s.AppendStep(ctx, &Step{RunID: "r-1", State: "test", Tool: "shell_execute", Signal: "failed", Visit: 1}))
-	require.NoError(t, s.AppendStep(ctx, &Step{RunID: "r-1", State: "impl", AgentID: "a2", Signal: "done", Visit: 2}))
+	require.NoError(t, s.AppendStep(ctx, "", &Step{RunID: "r-1", State: "triage", AgentID: "a1", Signal: "ready", Visit: 1, CostUSD: 0.2, DurationMS: 900}))
+	require.NoError(t, s.AppendStep(ctx, "", &Step{RunID: "r-1", State: "impl", AgentID: "a2", Signal: "done", Visit: 1, CostUSD: 1.1}))
+	require.NoError(t, s.AppendStep(ctx, "", &Step{RunID: "r-1", State: "test", Tool: "shell_execute", Signal: "failed", Visit: 1}))
+	require.NoError(t, s.AppendStep(ctx, "", &Step{RunID: "r-1", State: "impl", AgentID: "a2", Signal: "done", Visit: 2}))
 
 	walk, err := s.Walk(ctx, "r-1")
 	require.NoError(t, err)
@@ -289,12 +289,12 @@ func TestSavePark_RidesOnTheRun(t *testing.T) {
 	assert.Empty(t, before.ParkRecord, "a run that never parked has none")
 
 	record := []byte{0x0a, 0x05, 'p', 'a', 'r', 'k', '!'}
-	require.NoError(t, s.SavePark(ctx, "r-1", record))
+	require.NoError(t, s.SavePark(ctx, "r-1", "", record))
 	got, err := s.Get(ctx, "r-1")
 	require.NoError(t, err)
 	assert.Equal(t, record, got.ParkRecord, "the bytes are kept as the engine produced them")
 
-	require.NoError(t, s.SavePark(ctx, "r-1", nil))
+	require.NoError(t, s.SavePark(ctx, "r-1", "", nil))
 	cleared, err := s.Get(ctx, "r-1")
 	require.NoError(t, err)
 	assert.Empty(t, cleared.ParkRecord, "a resume clears it")
@@ -310,7 +310,7 @@ func TestChildren_AreTheDelegationTree(t *testing.T) {
 	for _, id := range []string{"child-1", "child-2"} {
 		child := spawn(t, s, id, "ws-a")
 		child.ParentRunID, child.ParentState = "parent", "fan"
-		require.NoError(t, s.Finish(ctx, id, Done, "passed", ""))
+		require.NoError(t, s.Finish(ctx, id, "", Done, "passed", ""))
 	}
 	// Re-create with the parent set, which is how a delegated run is spawned.
 	require.NoError(t, s.Create(ctx, &Run{ID: "child-3", WorkspaceID: "ws-a", ParentRunID: "parent",
@@ -348,7 +348,7 @@ func TestStop_IsAParkFromOutsideAndKeepsThePlace(t *testing.T) {
 	ctx := context.Background()
 	spawn(t, s, "r-1", "ws-a")
 	require.NoError(t, s.Acquire(ctx, "r-1", "proc-1", time.Minute))
-	require.NoError(t, s.Moved(ctx, "r-1", []string{"fix"}, map[string]string{"branch": "b"}, 0.5))
+	require.NoError(t, s.Moved(ctx, "r-1", "proc-1", []string{"fix"}, map[string]string{"branch": "b"}, 0.5))
 
 	require.NoError(t, s.Stop(ctx, "r-1"))
 	got, err := s.Get(ctx, "r-1")
@@ -380,8 +380,8 @@ func TestDiscard_RemovesTheRunAndItsTree(t *testing.T) {
 		r.WorkspaceID, r.Dir = "ws-a", "/ws"
 		require.NoError(t, s.Create(ctx, r))
 	}
-	require.NoError(t, s.AppendStep(ctx, &Step{RunID: "r-1", State: "triage", Signal: "ok", At: time.Now()}))
-	require.NoError(t, s.AppendStep(ctx, &Step{RunID: "r-1:build:test", State: "a", Signal: "ok", At: time.Now()}))
+	require.NoError(t, s.AppendStep(ctx, "", &Step{RunID: "r-1", State: "triage", Signal: "ok", At: time.Now()}))
+	require.NoError(t, s.AppendStep(ctx, "", &Step{RunID: "r-1:build:test", State: "a", Signal: "ok", At: time.Now()}))
 	spawn(t, s, "r-2", "ws-a") // a neighbour, untouched
 
 	require.NoError(t, s.Discard(ctx, "r-1"))
@@ -420,8 +420,8 @@ func TestAbandoned_LeavesAgentRunsAndChildrenAlone(t *testing.T) {
 	assert.Equal(t, "r-1", got[0].ID)
 
 	// The damage an earlier process did is undone when the store is opened.
-	require.NoError(t, s.Park(ctx, "a-1", ReasonProcessAbandoned))
-	require.NoError(t, s.Park(ctx, "r-1:build", ReasonProcessAbandoned))
+	require.NoError(t, s.Park(ctx, "a-1", "", ReasonProcessAbandoned))
+	require.NoError(t, s.Park(ctx, "r-1:build", "", ReasonProcessAbandoned))
 	reopened, err := NewSQLiteStore(ctx, s.db)
 	require.NoError(t, err)
 	for _, id := range []string{"a-1", "r-1:build"} {
@@ -440,7 +440,7 @@ func TestAcquire_ClearsWhyTheRunHadStopped(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()
 	spawn(t, s, "r-1", "ws-a")
-	require.NoError(t, s.Park(ctx, "r-1", ReasonUnroutable))
+	require.NoError(t, s.Park(ctx, "r-1", "", ReasonUnroutable))
 	require.NoError(t, s.Acquire(ctx, "r-1", "proc-2", time.Minute))
 	got, err := s.Get(ctx, "r-1")
 	require.NoError(t, err)
@@ -454,7 +454,7 @@ func TestAHeldWordWaitsOnTheRowUntilTheRunIsTakenUp(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()
 	spawn(t, s, "r1", "ws")
-	require.NoError(t, s.Park(ctx, "r1", ReasonUnroutable))
+	require.NoError(t, s.Park(ctx, "r1", "", ReasonUnroutable))
 
 	require.NoError(t, s.HoldWord(ctx, "r1", `{"action":"approve"}`))
 	run, err := s.Get(ctx, "r1")

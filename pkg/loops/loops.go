@@ -161,6 +161,9 @@ type Run struct {
 	EndedAt   time.Time
 }
 
+// finished reports whether the run reached an end of its own: done or failed.
+func (r *Run) finished() bool { return r.Status == Done || r.Status == Failed }
+
 // Active reports whether the run is one a process should be walking.
 func (r *Run) Active() bool { return r.Status == Running }
 
@@ -188,9 +191,15 @@ type Step struct {
 var (
 	ErrNotFound = errors.New("loops: not found")
 	// ErrLeaseHeld: another process holds the run. One executor per run is
-	// what makes many watchers safe.
+	// what makes many watchers safe. Acquire and Adopt return it while the
+	// holder is alive, and every write that belongs to the walk returns it to a
+	// caller that does not hold the run.
 	ErrLeaseHeld = errors.New("loops: the run is held by another process")
-	// ErrNotWaiting: a resume was attempted on a run that is not parked.
+	// ErrNotWaiting: the run is not in the state the call needs. Acquire and
+	// Adopt return it for a finished run (a resume of a run that is not
+	// parked; Reopen is how a finished run is taken up again). Stop and the
+	// writes that belong to the walk return it for a finished run. HoldWord
+	// returns it for a run that is not parked.
 	ErrNotWaiting = errors.New("loops: the run is not waiting")
 )
 
@@ -205,68 +214,82 @@ type Store interface {
 	// Children returns the runs a state of this run delegated.
 	Children(ctx context.Context, parentRunID string) ([]*Run, error)
 
+	// The writes that belong to the walk — Progress, Moved, Park, Finish,
+	// Entered, StoppedOn, SavePark and AppendStep — take the holder: the lease
+	// owner the caller acquired the run as. The write is made only if holder
+	// is the run's lease owner and the run has not finished. Otherwise it
+	// changes nothing and returns ErrLeaseHeld (another process has the run)
+	// or ErrNotWaiting (the run finished). A run that is never leased — a
+	// delegated child, an agent run — is written with an empty holder.
+
 	// Progress records where a run is now: its state path and what it has
 	// spent. Called on every transition, so it must be cheap.
-	Progress(ctx context.Context, id string, statePath []string, spentUSD float64) error
+	Progress(ctx context.Context, id, holder string, statePath []string, spentUSD float64) error
 	// Moved records a transition: the state being entered, the vars as they
 	// stand, and what the completed state added to the spend. This is the
 	// resume point, written as the walk moves rather than when it stops.
-	Moved(ctx context.Context, id string, statePath []string, vars map[string]string, addUSD float64) error
+	Moved(ctx context.Context, id, holder string, statePath []string, vars map[string]string, addUSD float64) error
 	// Park stops a run for a person, with the reason it stopped. The lease is
 	// kept: the process that parked it still owns it, and keeps proving so.
-	Park(ctx context.Context, id string, reason SuspendReason) error
-	// Stop parks a run from outside: status stopped, lease released, and
-	// its place — state path, vars, park record — kept for a resume.
+	Park(ctx context.Context, id, holder string, reason SuspendReason) error
+	// Stop parks a live run from outside: status stopped, lease released, and
+	// its place — state path, vars, park record — kept for a resume. The
+	// process that was walking it learns on its next write, which is refused
+	// with ErrLeaseHeld. A run already stopped stays as it is; a finished run
+	// returns ErrNotWaiting.
 	Stop(ctx context.Context, id string) error
 	// Discard removes a run, its steps, and every run delegated under it.
 	// Nothing resumes a discarded run; its id is free again.
 	Discard(ctx context.Context, id string) error
 	// Finish closes a run: its terminal state, its report, and how it ended.
-	Finish(ctx context.Context, id string, status Status, terminal, report string) error
+	Finish(ctx context.Context, id, holder string, status Status, terminal, report string) error
 	// Reopen is a finished or stopped run taken up again: working, at the
 	// state it begins at, with the vars it begins with, and no longer saying
 	// how it ended. Its steps, sessions and spend stand.
 	Reopen(ctx context.Context, id string, statePath []string, vars map[string]string) error
 	// HoldWord keeps a manager's word on a parked run until the person says
-	// the run goes on with it. Acquiring the run spends it.
+	// the run goes on with it. Acquiring the run spends it. A run that is not
+	// parked returns ErrNotWaiting.
 	HoldWord(ctx context.Context, id, word string) error
 	// Name sets what the person sees the run called. It is not progress: the
 	// run's updated_at stays as it was.
 	Name(ctx context.Context, id, title string) error
 	// Entered records the step a run is entering and the words it enters
 	// with. A run that enters a step is no longer stopped.
-	Entered(ctx context.Context, id string, statePath []string, message string) error
+	Entered(ctx context.Context, id, holder string, statePath []string, message string) error
 	// StoppedOn records that the step a run stands at stopped on a word its
 	// loop does not route, with what the run had worked out.
-	StoppedOn(ctx context.Context, id string, statePath []string, word string, vars map[string]string) error
+	StoppedOn(ctx context.Context, id, holder string, statePath []string, word string, vars map[string]string) error
 	// Answer writes the words a stopped run is taken up with, and what it had
 	// worked out, before it is taken up.
 	Answer(ctx context.Context, id, message string, vars map[string]string) error
 	// Grant raises a run's ceilings for a resume past them.
 	Grant(ctx context.Context, id string, costUSD float64, transitions int) error
 
-	// Acquire takes the run's lease for owner, refusing if another process
-	// holds it and its heartbeat is still fresh. Taking the lease marks the
-	// run running.
-	Acquire(ctx context.Context, id, owner string, staleAfter time.Duration) error
+	// Acquire takes the run's lease for holder, refusing with ErrLeaseHeld if
+	// another process holds it and its heartbeat is still fresh. Taking the
+	// lease marks the run running. A finished run is not revived: it returns
+	// ErrNotWaiting and stays as it ended.
+	Acquire(ctx context.Context, id, holder string, staleAfter time.Duration) error
 	// Adopt takes the lease the way Acquire does but leaves the status as it
 	// is: a parked run adopted by a new process is still parked, and still
-	// owned — its heartbeat is what says the owner is alive.
-	Adopt(ctx context.Context, id, owner string, staleAfter time.Duration) error
+	// held — its heartbeat is what says the holder is alive. A finished run
+	// returns ErrNotWaiting.
+	Adopt(ctx context.Context, id, holder string, staleAfter time.Duration) error
 	// Heartbeat proves the holder is alive.
-	Heartbeat(ctx context.Context, id, owner string) error
+	Heartbeat(ctx context.Context, id, holder string) error
 	// Release drops the lease without changing the run's status.
-	Release(ctx context.Context, id, owner string) error
+	Release(ctx context.Context, id, holder string) error
 	// Abandoned returns runs marked running whose holder has stopped proving
 	// it is alive — what reconcile-on-start works through.
 	Abandoned(ctx context.Context, staleAfter time.Duration) ([]*Run, error)
 
 	// AppendStep adds to the walk. Seq is assigned by the store.
-	AppendStep(ctx context.Context, step *Step) error
+	AppendStep(ctx context.Context, holder string, step *Step) error
 	Walk(ctx context.Context, runID string) ([]*Step, error)
 
 	// SavePark keeps what a park left behind — the engine's own record of the
 	// question it stopped on — on the run's row, until the run is resumed. A
 	// run's position is its row; this is only what a park adds to it.
-	SavePark(ctx context.Context, runID string, record []byte) error
+	SavePark(ctx context.Context, runID, holder string, record []byte) error
 }

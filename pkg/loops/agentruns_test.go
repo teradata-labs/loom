@@ -108,7 +108,7 @@ func TestOpenAgentRunsIsWhatTheRouterClassifiesAgainst(t *testing.T) {
 	giveWork(t, s, "finished", "sess-1", "spec-writer", Connected)
 	giveWork(t, s, "elsewhere", "sess-2", "builder", Spawned)
 
-	require.NoError(t, s.Finish(ctx, "finished", Done, "", "spec written"))
+	require.NoError(t, s.Finish(ctx, "finished", "", Done, "", "spec written"))
 
 	open, err := s.OpenAgentRuns(ctx, "sess-1")
 	require.NoError(t, err)
@@ -128,7 +128,7 @@ func TestConnectedRunsSurviveFinishing(t *testing.T) {
 
 	giveWork(t, s, "r1", "sess-1", "spec-writer", Connected)
 	giveWork(t, s, "r2", "sess-1", "builder", Spawned)
-	require.NoError(t, s.Finish(ctx, "r1", Done, "", "spec written"))
+	require.NoError(t, s.Finish(ctx, "r1", "", Done, "", "spec written"))
 
 	connected, err := s.ConnectedAgentRuns(ctx, "sess-1")
 	require.NoError(t, err)
@@ -193,8 +193,8 @@ func TestAllAgentRunsKeepsFinishedWork(t *testing.T) {
 	giveWork(t, s, "elsewhere", "sess-2", "builder", Spawned)
 	spawn(t, s, "loop-1", "ws-1") // a spec's run, same conversation
 
-	require.NoError(t, s.Finish(ctx, "finished", Done, "", "spec written"))
-	require.NoError(t, s.Finish(ctx, "broken", Failed, "", "could not build"))
+	require.NoError(t, s.Finish(ctx, "finished", "", Done, "", "spec written"))
+	require.NoError(t, s.Finish(ctx, "broken", "", Failed, "", "could not build"))
 
 	all, err := s.AllAgentRuns(ctx, "sess-1")
 	require.NoError(t, err)

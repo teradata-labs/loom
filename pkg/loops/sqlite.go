@@ -212,21 +212,21 @@ func collectRuns(rows *sql.Rows) ([]*Run, error) {
 	return out, rows.Err()
 }
 
-func (s *SQLiteStore) Progress(ctx context.Context, id string, statePath []string, spentUSD float64) error {
-	return s.exec(ctx, id, `UPDATE loop_runs SET state_path = ?, spent_usd = ?, updated_at = ? WHERE id = ?`,
-		encodePath(statePath), spentUSD, time.Now().Unix(), id)
+func (s *SQLiteStore) Progress(ctx context.Context, id, holder string, statePath []string, spentUSD float64) error {
+	return s.walking(ctx, id, holder, `state_path = ?, spent_usd = ?, updated_at = ?`,
+		encodePath(statePath), spentUSD, time.Now().Unix())
 }
 
-func (s *SQLiteStore) Moved(ctx context.Context, id string, statePath []string, vars map[string]string, addUSD float64) error {
+func (s *SQLiteStore) Moved(ctx context.Context, id, holder string, statePath []string, vars map[string]string, addUSD float64) error {
 	encoded, err := json.Marshal(vars)
 	if err != nil {
 		return err
 	}
-	return s.exec(ctx, id, `UPDATE loop_runs SET state_path = ?, vars = ?, spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?`,
-		encodePath(statePath), string(encoded), addUSD, time.Now().Unix(), id)
+	return s.walking(ctx, id, holder, `state_path = ?, vars = ?, spent_usd = spent_usd + ?, updated_at = ?`,
+		encodePath(statePath), string(encoded), addUSD, time.Now().Unix())
 }
 
-func (s *SQLiteStore) Park(ctx context.Context, id string, reason SuspendReason) error {
+func (s *SQLiteStore) Park(ctx context.Context, id, holder string, reason SuspendReason) error {
 	// What a run is stopped for decides what it is: stopped on time is not the
 	// same condition as stopped on a person, and everything that asks "does
 	// this need me" reads the status rather than the reason.
@@ -234,13 +234,31 @@ func (s *SQLiteStore) Park(ctx context.Context, id string, reason SuspendReason)
 	if reason == ReasonTimer {
 		status = TimerWait
 	}
-	return s.exec(ctx, id, `UPDATE loop_runs SET status = ?, suspend_reason = ?,
-		updated_at = ? WHERE id = ?`, string(status), string(reason), time.Now().Unix(), id)
+	return s.walking(ctx, id, holder, `status = ?, suspend_reason = ?, updated_at = ?`,
+		string(status), string(reason), time.Now().Unix())
 }
 
+// Stop acts on a live run only: one that is running or parked. A run that is
+// already stopped stays as it is, and a finished run is refused, so a stop that
+// arrives late cannot turn an answer back into a question.
 func (s *SQLiteStore) Stop(ctx context.Context, id string) error {
-	return s.exec(ctx, id, `UPDATE loop_runs SET status = ?, lease_owner = '', updated_at = ?
-		WHERE id = ?`, string(Stopped), time.Now().Unix(), id)
+	res, err := s.db.ExecContext(ctx, `UPDATE loop_runs SET status = ?, lease_owner = '', updated_at = ?
+		WHERE id = ? AND status IN (?,?,?)`,
+		string(Stopped), time.Now().Unix(), id, string(Running), string(Waiting), string(TimerWait))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	run, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if run.Status == Stopped {
+		return nil
+	}
+	return ErrNotWaiting
 }
 
 // Discard walks the delegation tree down from the run and deletes every row
@@ -282,11 +300,11 @@ func (s *SQLiteStore) Discard(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) Finish(ctx context.Context, id string, status Status, terminal, report string) error {
+func (s *SQLiteStore) Finish(ctx context.Context, id, holder string, status Status, terminal, report string) error {
 	now := time.Now().Unix()
-	return s.exec(ctx, id, `UPDATE loop_runs SET status = ?, terminal = ?, report = ?,
-		suspend_reason = '', lease_owner = '', state_path = '[]', updated_at = ?, ended_at = ?
-		WHERE id = ?`, string(status), terminal, report, now, now, id)
+	return s.walking(ctx, id, holder, `status = ?, terminal = ?, report = ?,
+		suspend_reason = '', lease_owner = '', state_path = '[]', updated_at = ?, ended_at = ?`,
+		string(status), terminal, report, now, now)
 }
 
 func (s *SQLiteStore) Reopen(ctx context.Context, id string, statePath []string, vars map[string]string) error {
@@ -299,18 +317,18 @@ func (s *SQLiteStore) Reopen(ctx context.Context, id string, statePath []string,
 		string(Running), encodePath(statePath), string(encoded), time.Now().Unix(), id)
 }
 
-func (s *SQLiteStore) Entered(ctx context.Context, id string, statePath []string, message string) error {
-	return s.exec(ctx, id, `UPDATE loop_runs SET state_path = ?, message = ?, stop_word = '', updated_at = ? WHERE id = ?`,
-		encodePath(statePath), message, time.Now().Unix(), id)
+func (s *SQLiteStore) Entered(ctx context.Context, id, holder string, statePath []string, message string) error {
+	return s.walking(ctx, id, holder, `state_path = ?, message = ?, stop_word = '', updated_at = ?`,
+		encodePath(statePath), message, time.Now().Unix())
 }
 
-func (s *SQLiteStore) StoppedOn(ctx context.Context, id string, statePath []string, word string, vars map[string]string) error {
+func (s *SQLiteStore) StoppedOn(ctx context.Context, id, holder string, statePath []string, word string, vars map[string]string) error {
 	encoded, err := json.Marshal(vars)
 	if err != nil {
 		return err
 	}
-	return s.exec(ctx, id, `UPDATE loop_runs SET state_path = ?, stop_word = ?, vars = ?, updated_at = ? WHERE id = ?`,
-		encodePath(statePath), word, string(encoded), time.Now().Unix(), id)
+	return s.walking(ctx, id, holder, `state_path = ?, stop_word = ?, vars = ?, updated_at = ?`,
+		encodePath(statePath), word, string(encoded), time.Now().Unix())
 }
 
 func (s *SQLiteStore) Answer(ctx context.Context, id, message string, vars map[string]string) error {
@@ -322,9 +340,22 @@ func (s *SQLiteStore) Answer(ctx context.Context, id, message string, vars map[s
 		message, string(encoded), time.Now().Unix(), id)
 }
 
+// HoldWord keeps a word on a parked run. A run that is walking or finished has
+// no park for the word to answer, and is refused with ErrNotWaiting.
 func (s *SQLiteStore) HoldWord(ctx context.Context, id, word string) error {
-	return s.exec(ctx, id, `UPDATE loop_runs SET word = ?, updated_at = ? WHERE id = ?`,
-		word, time.Now().Unix(), id)
+	res, err := s.db.ExecContext(ctx, `UPDATE loop_runs SET word = ?, updated_at = ?
+		WHERE id = ? AND status IN (?,?,?)`,
+		word, time.Now().Unix(), id, string(Waiting), string(TimerWait), string(Stopped))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	if _, err := s.Get(ctx, id); err != nil {
+		return err
+	}
+	return ErrNotWaiting
 }
 
 func (s *SQLiteStore) Name(ctx context.Context, id, title string) error {
@@ -339,49 +370,61 @@ func (s *SQLiteStore) Grant(ctx context.Context, id string, costUSD float64, tra
 
 // Acquire is the one place two processes could collide, so the test is done in
 // the UPDATE: it succeeds only if the run is unheld or its holder has gone
-// quiet for longer than staleAfter.
-func (s *SQLiteStore) Acquire(ctx context.Context, id, owner string, staleAfter time.Duration) error {
+// quiet for longer than staleAfter. A finished run is not taken: Acquire makes
+// a run running, and a run that ended is taken up again only through Reopen.
+func (s *SQLiteStore) Acquire(ctx context.Context, id, holder string, staleAfter time.Duration) error {
 	now := time.Now()
 	cutoff := now.Add(-staleAfter).UnixMilli()
 	res, err := s.db.ExecContext(ctx, `UPDATE loop_runs
 		SET status = ?, suspend_reason = '', word = '', lease_owner = ?, lease_heartbeat = ?, updated_at = ?
-		WHERE id = ? AND (lease_owner = '' OR lease_owner = ? OR lease_heartbeat < ?)`,
-		string(Running), owner, now.UnixMilli(), now.Unix(), id, owner, cutoff)
+		WHERE id = ? AND status NOT IN (?,?)
+		AND (lease_owner = '' OR lease_owner = ? OR lease_heartbeat < ?)`,
+		string(Running), holder, now.UnixMilli(), now.Unix(), id, string(Done), string(Failed), holder, cutoff)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := s.Get(ctx, id); err != nil {
-			return err
-		}
-		return ErrLeaseHeld
+		return s.leaseRefusal(ctx, id)
 	}
 	return nil
 }
 
-func (s *SQLiteStore) Adopt(ctx context.Context, id, owner string, staleAfter time.Duration) error {
+// Adopt takes the lease and leaves the status. A finished run is not adopted:
+// nobody walks it, so nobody needs to prove they are alive for it.
+func (s *SQLiteStore) Adopt(ctx context.Context, id, holder string, staleAfter time.Duration) error {
 	now := time.Now()
 	cutoff := now.Add(-staleAfter).UnixMilli()
 	res, err := s.db.ExecContext(ctx, `UPDATE loop_runs
 		SET lease_owner = ?, lease_heartbeat = ?, updated_at = ?
-		WHERE id = ? AND (lease_owner = '' OR lease_owner = ? OR lease_heartbeat < ?)`,
-		owner, now.UnixMilli(), now.Unix(), id, owner, cutoff)
+		WHERE id = ? AND status NOT IN (?,?)
+		AND (lease_owner = '' OR lease_owner = ? OR lease_heartbeat < ?)`,
+		holder, now.UnixMilli(), now.Unix(), id, string(Done), string(Failed), holder, cutoff)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := s.Get(ctx, id); err != nil {
-			return err
-		}
-		return ErrLeaseHeld
+		return s.leaseRefusal(ctx, id)
 	}
 	return nil
 }
 
-func (s *SQLiteStore) Heartbeat(ctx context.Context, id, owner string) error {
+// leaseRefusal says why a take of the lease matched nothing: the run is not
+// there, it has finished, or another process holds it.
+func (s *SQLiteStore) leaseRefusal(ctx context.Context, id string) error {
+	run, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if run.finished() {
+		return ErrNotWaiting
+	}
+	return ErrLeaseHeld
+}
+
+func (s *SQLiteStore) Heartbeat(ctx context.Context, id, holder string) error {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE loop_runs SET lease_heartbeat = ? WHERE id = ? AND lease_owner = ?`,
-		time.Now().UnixMilli(), id, owner)
+		time.Now().UnixMilli(), id, holder)
 	if err != nil {
 		return err
 	}
@@ -391,10 +434,10 @@ func (s *SQLiteStore) Heartbeat(ctx context.Context, id, owner string) error {
 	return nil
 }
 
-func (s *SQLiteStore) Release(ctx context.Context, id, owner string) error {
+func (s *SQLiteStore) Release(ctx context.Context, id, holder string) error {
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE loop_runs SET lease_owner = '', updated_at = ? WHERE id = ? AND lease_owner = ?`,
-		time.Now().Unix(), id, owner)
+		time.Now().Unix(), id, holder)
 	return err
 }
 
@@ -413,7 +456,7 @@ func (s *SQLiteStore) Abandoned(ctx context.Context, staleAfter time.Duration) (
 	return collectRuns(rows)
 }
 
-func (s *SQLiteStore) AppendStep(ctx context.Context, step *Step) error {
+func (s *SQLiteStore) AppendStep(ctx context.Context, holder string, step *Step) error {
 	if step.At.IsZero() {
 		step.At = time.Now()
 	}
@@ -422,6 +465,22 @@ func (s *SQLiteStore) AppendStep(ctx context.Context, step *Step) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// A step is part of the walk, so only the process holding the run adds one.
+	var leaseOwner, status string
+	err = tx.QueryRowContext(ctx, `SELECT lease_owner, status FROM loop_runs WHERE id = ?`, step.RunID).Scan(&leaseOwner, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if Status(status) == Done || Status(status) == Failed {
+		return ErrNotWaiting
+	}
+	if leaseOwner != holder {
+		return ErrLeaseHeld
+	}
 
 	var next int
 	if err := tx.QueryRowContext(ctx,
@@ -460,12 +519,40 @@ func (s *SQLiteStore) Walk(ctx context.Context, runID string) ([]*Step, error) {
 	return out, rows.Err()
 }
 
-func (s *SQLiteStore) SavePark(ctx context.Context, runID string, record []byte) error {
+func (s *SQLiteStore) SavePark(ctx context.Context, runID, holder string, record []byte) error {
 	if record == nil {
 		record = []byte{}
 	}
-	return s.exec(ctx, runID, `UPDATE loop_runs SET park = ?, updated_at = ? WHERE id = ?`,
-		record, time.Now().Unix(), runID)
+	return s.walking(ctx, runID, holder, `park = ?, updated_at = ?`, record, time.Now().Unix())
+}
+
+// walking runs a write that belongs to the walk: only the process that holds
+// the run may make it, and only while the run has not finished. set is the SET
+// clause, a constant of this file; args are its values.
+//
+// holder must equal the run's lease owner. A run that is never leased (a
+// delegated child walked inside its parent, an agent run) has an empty lease
+// owner and is written with an empty holder. A process whose run was taken by
+// another gets ErrLeaseHeld and changes nothing; that is what stops a stalled
+// process from overwriting or finishing a run it no longer has.
+func (s *SQLiteStore) walking(ctx context.Context, id, holder, set string, args ...any) error {
+	args = append(args, id, holder, string(Done), string(Failed))
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE loop_runs SET `+set+` WHERE id = ? AND lease_owner = ? AND status NOT IN (?,?)`, args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	run, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if run.finished() {
+		return ErrNotWaiting
+	}
+	return ErrLeaseHeld
 }
 
 // exec runs an update that must match a run, turning "matched nothing" into
