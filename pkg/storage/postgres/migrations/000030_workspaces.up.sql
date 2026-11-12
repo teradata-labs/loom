@@ -6,12 +6,21 @@
 --
 -- A workspace is where work lives: one body of work, the repositories it
 -- spans, its sessions. Every session binds to exactly one, for its whole
--- life. This is cloud's workspace shape minus the users foreign key and RLS
--- (cloud's own layer, added on top), plus `kind`, which decides the shape of
--- the workspace directory.
+-- life. `kind` decides the shape of the workspace directory. Row security for
+-- these tables is added by the next migration (000031_workspace_rls).
 --
--- Existing sessions are adopted into a personal workspace per user so that
--- sessions from before workspaces existed have somewhere to live.
+-- This migration creates the schema and writes no row. Sessions that predate
+-- it keep workspace_id = '' and are adopted at run time: the first time a user
+-- is seen, workspace.Manager.EnsurePersonal creates that user's personal
+-- workspace, with its directory, and Store.AdoptUnboundSessions binds the
+-- user's unbound sessions to it.
+--
+-- The adoption is not done here in SQL, for two reasons. Run as the
+-- non-superuser role that owns the tables, a statement that names no user
+-- sees no session row (sessions has FORCE ROW LEVEL SECURITY since 000007),
+-- so a backfill adopts nothing. Run as a superuser, it creates workspace rows
+-- with root_path = '', which the open check then reports as a missing
+-- directory, and which stop EnsurePersonal from ever making a real one.
 
 CREATE TABLE IF NOT EXISTS workspaces (
     id             TEXT        PRIMARY KEY,
@@ -40,16 +49,3 @@ CREATE TABLE IF NOT EXISTS workspace_repos (
 
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions (workspace_id);
-
--- One personal workspace per user who has unbound sessions.
-INSERT INTO workspaces (id, owner_user_id, name, kind, root_path, is_personal, status)
-SELECT gen_random_uuid()::text, u.user_id, 'default', 'scratch', '', TRUE, 'active'
-FROM (SELECT DISTINCT user_id FROM sessions WHERE workspace_id = '') u
-ON CONFLICT DO NOTHING;
-
-UPDATE sessions s
-SET    workspace_id = w.id
-FROM   workspaces w
-WHERE  w.owner_user_id = s.user_id
-  AND  w.is_personal
-  AND  s.workspace_id = '';

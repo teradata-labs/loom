@@ -8,6 +8,7 @@ package workspace_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -16,86 +17,109 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/teradata-labs/loom/pkg/observability"
 	pg "github.com/teradata-labs/loom/pkg/storage/postgres"
+	"github.com/teradata-labs/loom/pkg/workspace"
 )
 
-// The cloud's store, exercised the way the cloud gets it: by running the
-// migrations and then talking to the schema they produced. This is the only
-// test that proves migration 000024 applies at all — including its backfill,
-// which adopts sessions that predate workspaces.
+// TestPostgres_MigrationWritesNoWorkspaceAndRunTimeAdoptsOldSessions applies
+// the workspace migration over sessions that predate it, the way an existing
+// deployment meets it.
 //
-// Set TEST_POSTGRES_URL to run it.
-func TestPostgres_MigrationAppliesAndBackfills(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_URL")
-	if dsn == "" {
-		t.Skip("TEST_POSTGRES_URL not set; skipping the PostgreSQL workspace test")
-	}
+// The migration must create the schema and write no workspace row. It cannot
+// do the adoption itself: run as the non-superuser table owner it sees no
+// session (row security hides them from a statement that names no user), and
+// run as a superuser it would create workspaces with no directory. Adoption
+// happens at run time, per user, through Manager.EnsurePersonal, which makes
+// the directory and then calls Store.AdoptUnboundSessions.
+func TestPostgres_MigrationWritesNoWorkspaceAndRunTimeAdoptsOldSessions(t *testing.T) {
+	pool := migratedPool(t)
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dsn)
-	require.NoError(t, err)
-	t.Cleanup(pool.Close)
-	require.NoError(t, pool.Ping(ctx))
-
 	m, err := pg.NewMigrator(pool, observability.NewNoOpTracer())
-	require.NoError(t, err)
-	require.NoError(t, m.MigrateUp(ctx), "the migration chain must apply, 000024 included")
+	require.NoError(t, err, "build the migrator")
 
-	// The backfill is the part that touches an existing deployment's rows, so
-	// it is exercised the way it will actually run: roll this migration back,
-	// leave sessions behind as an older deployment would have them, and apply
-	// it again.
-	// Roll back to just before it, however many migrations have come since.
-	latest, err := m.CurrentVersion(ctx)
-	require.NoError(t, err)
-	require.NoError(t, m.MigrateDown(ctx, latest-23), "000024 and what came after it must roll back cleanly")
-	_, err = pool.Exec(ctx, `DELETE FROM sessions`)
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, `INSERT INTO sessions (id, user_id) VALUES ('pre-1','ann'),('pre-2','ann'),('pre-3','bob')`)
-	require.NoError(t, err)
-	require.NoError(t, m.MigrateUp(ctx), "re-applying 000024 and after must succeed over existing sessions")
-
-	// Every pre-existing session now lives in its owner's personal workspace,
-	// and the two owners did not end up sharing one.
-	rows, err := pool.Query(ctx, `SELECT s.id, w.owner_user_id, w.name, w.is_personal
-		FROM sessions s JOIN workspaces w ON w.id = s.workspace_id ORDER BY s.id`)
-	require.NoError(t, err)
-	defer rows.Close()
-	adopted := map[string]string{}
-	for rows.Next() {
-		var id, owner, name string
-		var personal bool
-		require.NoError(t, rows.Scan(&id, &owner, &name, &personal))
-		require.True(t, personal, "%s was adopted into a workspace that is not the personal one", id)
-		require.Equal(t, "default", name)
-		adopted[id] = owner
+	tableExists := func(table string) bool {
+		t.Helper()
+		var found bool
+		require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, table).Scan(&found), "look for %s", table)
+		return found
 	}
-	require.NoError(t, rows.Err())
-	require.Equal(t, map[string]string{"pre-1": "ann", "pre-2": "ann", "pre-3": "bob"}, adopted,
-		"each session went to its own owner's personal workspace")
+	asUser := func(user string, fn func(tx pgx.Tx) error) {
+		t.Helper()
+		require.NoError(t, pg.ExecInTx(pg.ContextWithUserID(ctx, user), pool, func(ctx context.Context, tx pgx.Tx) error {
+			return fn(tx)
+		}), "run as %s", user)
+	}
 
-	var personalCount int
-	require.NoError(t, pool.QueryRow(ctx,
-		`SELECT count(*) FROM workspaces WHERE is_personal`).Scan(&personalCount))
-	require.Equal(t, 2, personalCount, "one personal workspace per owner, not one per session")
+	// Roll back to just before the workspace tables, one step at a time and
+	// however the migrations are numbered, then leave sessions behind as an
+	// older deployment has them.
+	for step := 0; tableExists(wsTable) && step < 64; step++ {
+		require.NoError(t, m.MigrateDown(ctx, 1), "roll one migration back")
+	}
+	require.False(t, tableExists(wsTable), "the workspace migration did not roll back")
+	require.False(t, tableExists(wsRepoTable), "the workspace migration left its repo table behind")
+	_, err = pool.Exec(ctx, `TRUNCATE sessions CASCADE`)
+	require.NoError(t, err, "clear the sessions")
+	for id, user := range map[string]string{"pre-1": "mig-ann", "pre-2": "mig-ann", "pre-3": "mig-bob"} {
+		asUser(user, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO sessions (id, user_id) VALUES ($1, $2)`, id, user)
+			return err
+		})
+	}
+
+	require.NoError(t, m.MigrateUp(ctx), "the workspace migration must apply over existing sessions")
+	for _, table := range []string{wsTable, wsRepoTable} {
+		require.True(t, tableExists(table), "%s must exist after the migration", table)
+	}
+
+	// The migration wrote no workspace and bound no session.
+	for _, user := range []string{"mig-ann", "mig-bob"} {
+		asUser(user, func(tx pgx.Tx) error {
+			var workspaces, bound int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+wsTable).Scan(&workspaces); err != nil {
+				return err
+			}
+			assert.Zero(t, workspaces, "the migration created a workspace for %s", user)
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE workspace_id <> ''`).Scan(&bound); err != nil {
+				return err
+			}
+			assert.Zero(t, bound, "the migration bound a session of %s", user)
+			return nil
+		})
+	}
+
+	// Run time: the first launch of each user creates the personal workspace,
+	// with a directory, and adopts that user's sessions and nobody else's.
+	base := t.TempDir()
+	store := workspace.NewPostgresStore(pool)
+	manager := workspace.New(store, filepath.Join(base, "ws"), filepath.Join(base, "pool"))
+	personal := map[string]*workspace.Workspace{}
+	for _, user := range []string{"mig-ann", "mig-bob"} {
+		ws, err := manager.EnsurePersonal(ctx, user)
+		require.NoError(t, err, "the personal workspace of %s", user)
+		assert.True(t, ws.IsPersonal, "the workspace of %s is not personal", user)
+		assert.NotEmpty(t, ws.RootPath, "the personal workspace of %s has no directory", user)
+		assert.DirExists(t, ws.RootPath, "the directory of %s's personal workspace was not made", user)
+		personal[user] = ws
+	}
+	assert.NotEqual(t, personal["mig-ann"].ID, personal["mig-bob"].ID, "two users share a personal workspace")
+	for id, user := range map[string]string{"pre-1": "mig-ann", "pre-2": "mig-ann", "pre-3": "mig-bob"} {
+		got, err := store.SessionWorkspace(ctx, user, id)
+		require.NoError(t, err, "where %s lives", id)
+		assert.Equal(t, personal[user].ID, got, "%s was not adopted into its owner's personal workspace", id)
+	}
 
 	// The schema the store depends on.
 	var col string
 	require.NoError(t, pool.QueryRow(ctx,
 		`SELECT column_name FROM information_schema.columns
-		 WHERE table_name = 'sessions' AND column_name = 'workspace_id'`).Scan(&col))
+		 WHERE table_name = 'sessions' AND column_name = 'workspace_id'`).Scan(&col), "sessions.workspace_id")
 	require.Equal(t, "workspace_id", col)
-
-	for _, table := range []string{"workspaces", "workspace_repos"} {
-		var n int
-		require.NoError(t, pool.QueryRow(ctx,
-			`SELECT count(*) FROM information_schema.tables WHERE table_name = $1`, table).Scan(&n))
-		require.Equal(t, 1, n, "%s must exist after the migration", table)
-	}
 
 	// The personal-workspace index is what keeps "one per owner" true.
 	var idx int
 	require.NoError(t, pool.QueryRow(ctx,
-		`SELECT count(*) FROM pg_indexes WHERE indexname = 'ws_personal'`).Scan(&idx))
-	require.Equal(t, 1, idx)
+		`SELECT count(*) FROM pg_indexes WHERE indexname = $1`, wsPersonalIndex).Scan(&idx), "the personal index")
+	require.Equal(t, 1, idx, "the personal-workspace index is missing")
 }
 
 // migratedPool connects to TEST_POSTGRES_URL and applies the migration chain.
@@ -223,6 +247,7 @@ func TestPostgres_RowSecurityAppliesToTheTableOwner(t *testing.T) {
 
 // The workspace tables, named once so the tests follow the schema.
 const (
-	wsTable     = "workspaces"
-	wsRepoTable = "workspace_repos"
+	wsTable         = "workspaces"
+	wsRepoTable     = "workspace_repos"
+	wsPersonalIndex = "ws_personal"
 )
