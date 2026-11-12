@@ -180,3 +180,23 @@ func TestTruncateFrom_IsOwnerScoped(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, turn)
 }
+
+// A rewind of a session that has no row undoes nothing and creates nothing:
+// the turn claim, which gives a new session its row for a first turn, is not
+// asked for a session with no turns.
+func TestRewindSession_OfAMissingSessionCreatesNothing(t *testing.T) {
+	pool := testPool(t)
+	store := testSessionStore(t, pool)
+	ctx := ContextWithUserID(context.Background(), uniqueID("user-rewind"))
+	missing := uniqueID("no-such-session")
+	t.Cleanup(func() { _ = store.DeleteSession(ctx, missing) })
+
+	ag := agent.NewAgent(nil, nil, agent.WithMemory(agent.NewMemoryWithStore(store)))
+	undone, err := ag.RewindSession(ctx, missing, 1)
+	require.NoError(t, err, "a rewind of a session with nothing to undo is not an error")
+	assert.Zero(t, undone, "nothing can be undone in a session that is not there")
+
+	exists, err := store.SessionExists(ctx, missing)
+	require.NoError(t, err, "check for the session row")
+	assert.False(t, exists, "the rewind created a session row")
+}

@@ -5019,11 +5019,14 @@ func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) 
 		return 0, ErrRewindUnsupported
 	}
 
-	// Read once before the claim: a session this caller cannot rewind (not
-	// found, not owned) fails here, and the claim is never asked to create
-	// a row for it.
-	if _, err := store.MaxTurn(ctx, sessionID); err != nil {
+	// Read once before the claim. A session this caller cannot rewind (not
+	// found, not owned) fails here or reads as having no turns, and a session
+	// with no turns has nothing to undo. Both return before the claim, which
+	// would give a session with no row its row, as it does for a first turn.
+	if turnsNow, err := store.MaxTurn(ctx, sessionID); err != nil {
 		return 0, err
+	} else if turnsNow == 0 {
+		return 0, nil
 	}
 	endTurn, err := a.takeTurn(ctx, sessionID)
 	if err != nil {
