@@ -73,7 +73,10 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		return "", "", err
 	}
 	startTime := time.Now()
-	entries, fanned := e.delegationItems(state, d, name)
+	entries, fanned, err := e.delegationItems(state, d, name)
+	if err != nil {
+		return "", "", err
+	}
 	if len(entries) == 0 {
 		// Nothing to do is an outcome, not an error: a round where no repo moved
 		// and a task set that turned out empty both arrive here.
@@ -395,42 +398,45 @@ func (e *StateMachineExecutor) listField(next string) string {
 }
 
 // delegationItems resolves what to delegate over. No items key means one child,
-// which is the set of one.
-func (e *StateMachineExecutor) delegationItems(state *machineState, d *loomv1.DelegateState, name string) ([]listEntry, bool) {
+// which is the set of one. A list the engine cannot read whole is an error, so
+// the state stops (runState escalates it or parks the run) and no child runs.
+func (e *StateMachineExecutor) delegationItems(state *machineState, d *loomv1.DelegateState, name string) ([]listEntry, bool, error) {
 	if d.GetItemsKey() == "" {
-		return []listEntry{{}}, false
+		return []listEntry{{}}, false, nil
 	}
-	return parseList(state.vars[listKeyFor(name)]), true
+	entries, err := parseList(state.vars[listKeyFor(name)])
+	if err != nil {
+		return nil, true, fmt.Errorf("state %q: the list in %q could not be used: %w", name, d.GetItemsKey(), err)
+	}
+	return entries, true, nil
 }
 
-// parseList reads a list as a seat wrote it: a JSON array of entries, or
-// items separated by commas — a signal rides one line, so a seat naming its
-// items there cannot separate them with newlines, and both read the same.
-func parseList(raw string) []listEntry {
+// parseList reads a list as a seat wrote it: a JSON array, or items separated
+// by commas. A signal rides one line, so a seat naming its items there cannot
+// separate them with newlines, and both read the same. A JSON array holds
+// strings (each is an item) and objects ({"item": …, "dir": …, and the
+// constants the spec declared}), mixed or not.
+//
+// A value that starts with "[" is a JSON array or an error: split on commas it
+// gave items such as `["a"`. An entry that is not a string or an object, or
+// that names no item, is an error too: dropped, the set reported finished
+// while one entry never ran. delegationItems and sentBackIn call it.
+func parseList(raw string) ([]listEntry, error) {
 	raw = strings.TrimSpace(raw)
 	if strings.HasPrefix(raw, "[") {
-		var objects []map[string]any
-		if err := json.Unmarshal([]byte(raw), &objects); err == nil {
-			var out []listEntry
-			for _, obj := range objects {
-				en := listEntry{Vars: map[string]string{}}
-				for k, v := range obj {
-					value := strings.TrimSpace(fmt.Sprint(v))
-					switch k {
-					case "item":
-						en.Item = value
-					case "dir":
-						en.Dir = value
-					default:
-						en.Vars[k] = value
-					}
-				}
-				if en.Item != "" {
-					out = append(out, en)
-				}
-			}
-			return out
+		var entries []json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+			return nil, fmt.Errorf("the list starts with \"[\" but is not a JSON array: %w", err)
 		}
+		out := make([]listEntry, 0, len(entries))
+		for i, rawEntry := range entries {
+			en, err := listEntryOf(rawEntry)
+			if err != nil {
+				return nil, fmt.Errorf("entry %d: %w", i+1, err)
+			}
+			out = append(out, en)
+		}
+		return out, nil
 	}
 	var items []listEntry
 	for _, item := range strings.FieldsFunc(raw, func(r rune) bool {
@@ -440,7 +446,43 @@ func parseList(raw string) []listEntry {
 			items = append(items, listEntry{Item: v})
 		}
 	}
-	return items
+	return items, nil
+}
+
+// listEntryOf reads one entry of a JSON list: a string is the item; an object
+// gives the item, the place and the constants. parseList calls it.
+func listEntryOf(raw json.RawMessage) (listEntry, error) {
+	text := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(text, `"`) {
+		var item string
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return listEntry{}, fmt.Errorf("the item could not be read: %w", err)
+		}
+		if item = strings.TrimSpace(item); item == "" {
+			return listEntry{}, errors.New("the item is empty")
+		}
+		return listEntry{Item: item}, nil
+	}
+	var obj map[string]any
+	if !strings.HasPrefix(text, "{") || json.Unmarshal(raw, &obj) != nil {
+		return listEntry{}, fmt.Errorf("an entry is a string or an object, not %s", firstLineOf(text))
+	}
+	en := listEntry{Vars: map[string]string{}}
+	for k, v := range obj {
+		value := strings.TrimSpace(fmt.Sprint(v))
+		switch k {
+		case "item":
+			en.Item = value
+		case "dir":
+			en.Dir = value
+		default:
+			en.Vars[k] = value
+		}
+	}
+	if en.Item == "" {
+		return listEntry{}, errors.New(`the entry has no "item"`)
+	}
+	return en, nil
 }
 
 // childBudget divides what the parent has left between the children still to

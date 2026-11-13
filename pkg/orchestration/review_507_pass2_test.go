@@ -71,3 +71,76 @@ func TestDismissAllMatchesTheRunsOwnSeatsExactly(t *testing.T) {
 	assert.False(t, left["r1-dev-lead"], "the run's dev-lead seat must be ended")
 	assert.True(t, left["r1-dev-x"], "a conversation of run r1-dev was ended by run r1")
 }
+
+// A list a seat writes as a JSON array of strings is read as those items. A
+// seat writes a list this way most often, and the list state ran children
+// named `["alpha"` and `"beta"]`.
+func TestListState_AJSONArrayOfStringsIsReadAsItsItems(t *testing.T) {
+	t.Parallel()
+	tools := newListTools(`{"signal": "listed", "repos": ["alpha", "beta"]}`)
+	runList(t, tools, listPattern(false))
+
+	assert.Equal(t, []string{"alpha", "beta"}, tools.ran, "the children must be named by the array's strings")
+}
+
+// A list with an entry the engine cannot use stops the list state. It does
+// not drop the entry and report the set as finished.
+func TestListState_AnEntryWithNoItemStopsTheState(t *testing.T) {
+	t.Parallel()
+	tools := newListTools(`{"signal": "listed", "repos": [{"item": "alpha"}, {"name": "beta"}]}`)
+	orch := NewOrchestrator(Config{
+		Logger:       zaptest.NewLogger(t),
+		Tracer:       observability.NewNoOpTracer(),
+		ToolExecutor: tools,
+	})
+	_, err := orch.ExecutePattern(context.Background(), listPattern(false))
+	require.Error(t, err, "a list with an unusable entry must not run to done")
+	assert.Empty(t, tools.ran, "no child may run from a list the engine could not read whole")
+	assert.Empty(t, tools.judged, "the state after the list must not run as if the set finished")
+}
+
+// parseList reads the two list forms the proto names, and a JSON array of
+// strings. It refuses what it cannot read whole.
+func TestParseList_ReadsEveryFormAndRefusesWhatItCannotUse(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		raw     string
+		want    []string
+		wantErr string
+	}{
+		{name: "comma list", raw: "a, b", want: []string{"a", "b"}},
+		{name: "array of strings", raw: `["a","b"]`, want: []string{"a", "b"}},
+		{name: "array of objects", raw: `[{"item":"a"},{"item":"b","dir":"x"}]`, want: []string{"a", "b"}},
+		{name: "mixed array", raw: `["a",{"item":"b"}]`, want: []string{"a", "b"}},
+		{name: "empty", raw: "", want: nil},
+		{name: "empty array", raw: "[]", want: []string{}},
+		{name: "object with no item", raw: `[{"item":"a"},{"name":"b"}]`, wantErr: `entry 2: the entry has no "item"`},
+		{name: "empty string entry", raw: `["a"," "]`, wantErr: "entry 2: the item is empty"},
+		{name: "number entry", raw: `["a",7]`, wantErr: "entry 2: an entry is a string or an object"},
+		{name: "null entry", raw: `["a",null]`, wantErr: "entry 2: an entry is a string or an object"},
+		{name: "not JSON", raw: `["a", b`, wantErr: "is not a JSON array"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseList(tc.raw)
+			if tc.wantErr != "" {
+				require.Error(t, err, "parseList(%q) must refuse", tc.raw)
+				assert.ErrorContains(t, err, tc.wantErr, "the refusal must say what is wrong")
+				assert.Nil(t, got, "a refused list gives no entries")
+				return
+			}
+			require.NoError(t, err, "parseList(%q)", tc.raw)
+			items := []string{}
+			for _, en := range got {
+				items = append(items, en.Item)
+			}
+			if tc.want == nil {
+				assert.Empty(t, got, "an empty list has no entries")
+				return
+			}
+			assert.Equal(t, tc.want, items, "the items of %q", tc.raw)
+		})
+	}
+}

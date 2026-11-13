@@ -289,8 +289,11 @@ func sentBackIn(worked map[string]string, at string) map[string]string {
 	if worked == nil {
 		return nil
 	}
-	list := parseList(worked[listKeyFor(at)])
-	if len(list) == 0 {
+	// A list that cannot be read is no list here: the step that ran it read
+	// it whole (delegationItems) before the run could end, so this is a
+	// list a run never walked.
+	list, err := parseList(worked[listKeyFor(at)])
+	if err != nil || len(list) == 0 {
 		return nil
 	}
 	last := list[len(list)-1].Item
