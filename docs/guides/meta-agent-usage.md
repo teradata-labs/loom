@@ -118,7 +118,7 @@ The weaver loads a ROM (Read-Only Memory) file at `pkg/agent/roms/WEAVER.rom`. T
 
 - Agent YAML structure (`apiVersion: loom/v1`, `kind: Agent`)
 - The full tool availability matrix (configurable tools, auto-registered tools, workflow-injected tools)
-- All 7 orchestration workflow types with their required fields (`debate`, `fork-join`, `pipeline`, `parallel`, `swarm`, `conditional`, `iterative`)
+- 7 of the 8 orchestration workflow types with their required fields (`debate`, `fork-join`, `pipeline`, `parallel`, `swarm`, `conditional`, `iterative`). The ROM does not describe `state-machine` yet; its schema is `StateMachinePattern` in `proto/loom/v1/orchestration.proto`
 - Event-driven coordination workflow patterns (`hub-and-spoke`, `peer-to-peer-pub-sub`)
 - Communication rules (event-driven messaging, no `receive_message` tool)
 - Common mistakes to avoid

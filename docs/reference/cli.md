@@ -426,7 +426,7 @@ looms pattern watch --thread sql-thread
 
 Manage and execute workflow orchestrations for multi-agent coordination.
 
-Workflows support 7 orchestration patterns: debate, fork-join, pipeline, parallel, conditional, iterative, and swarm.
+Workflows support 8 orchestration patterns: debate, fork-join, pipeline, parallel, conditional, iterative, swarm, and state-machine.
 
 **Usage:**
 ```bash

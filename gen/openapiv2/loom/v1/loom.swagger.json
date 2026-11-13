@@ -5471,7 +5471,7 @@
         "maxParallel": {
           "type": "integer",
           "format": "int32",
-          "description": "How many children run at once. 0 = all of them."
+          "description": "How many children run at once. 0 = at most 8 at a time (the engine's\nDefaultMaxParallelChildren): the list is often a model's words, so its\nlength is not bounded. The children past the limit wait, in list order."
         },
         "minBudgetUsd": {
           "type": "number",

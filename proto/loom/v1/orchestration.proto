@@ -1122,9 +1122,6 @@ message AgentState {
   // back, because the conversation already holds these instructions.
   string instructions = 2;
 
-  reserved 3;
-  reserved "resume_prompt";
-
   // Optional session discriminator template, e.g. "{suite}". One role fanned
   // across surfaces is several conversations, not one.
   string session_key_suffix = 4;
@@ -1183,7 +1180,9 @@ message DelegateState {
   // Empty runs the child in the parent's own directory.
   string dir_template = 3;
 
-  // How many children run at once. 0 = all of them.
+  // How many children run at once. 0 = at most 8 at a time (the engine's
+  // DefaultMaxParallelChildren): the list is often a model's words, so its
+  // length is not bounded. The children past the limit wait, in list order.
   int32 max_parallel = 4;
 
   // The least a child may be given. The parent's unspent balance is divided
@@ -1191,11 +1190,8 @@ message DelegateState {
   // says so rather than starving a child into failing halfway.
   double min_budget_usd = 5;
 
-  // How the children finished is the message handed to the state after this
-  // one, one "<item>=<terminal>" per line; field 6 once named a run-state key
-  // for it.
-  reserved 6;
-  reserved "outcomes_key";
+  // How the children finished is not a field: it is the message handed to
+  // the state after this one, one "<item>=<terminal>" per line.
 
   // What every child of this state is told beside what it inherits: the
   // constants that make this delegation the particular one it is — which
@@ -1285,9 +1281,10 @@ enum SuspendReason {
   SUSPEND_REASON_ERROR = 7;
 }
 
-// Handed to the host's ActionHandler when an action state runs.
-// Reserved parameter names the engine supplies to every tool call, so a tool
-// knows where it is running and what the previous state handed it.
+// Reserved parameter names the engine supplies to every tool call a state
+// machine makes (a tool state, an edge hook, a next_tool), through the host's
+// ToolExecutor, so a tool knows where it is running and what the previous
+// state handed it.
 //
 //   loom_dir      the run's working directory
 //   loom_state    the state being run, or left

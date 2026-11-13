@@ -762,13 +762,13 @@ func validateWorkflowStructure(config *WorkflowConfig) error {
         return fmt.Errorf("missing metadata.name")
     }
 
-    // Check spec.type (must be one of 7 valid types)
+    // Check spec.type (must be one of 8 valid types)
     patternType, ok := config.Spec["type"].(string)
     if !ok {
         return fmt.Errorf("missing spec.type")
     }
 
-    validTypes := []string{"debate", "fork-join", "pipeline", "parallel", "conditional", "iterative", "swarm"}
+    validTypes := []string{"debate", "fork-join", "pipeline", "parallel", "conditional", "iterative", "swarm", "state-machine"}
     if !contains(validTypes, patternType) {
         return fmt.Errorf("unsupported pattern type: %s", patternType)
     }
@@ -1879,7 +1879,7 @@ kind: Workflow
 # Invalid pattern type
 spec:
   type: invalid_pattern
-→ Error: ErrUnsupportedPattern: 'invalid_pattern', must be one of: [debate, fork-join, pipeline, parallel, conditional, iterative, swarm]
+→ Error: ErrUnsupportedPattern: 'invalid_pattern', must be one of: [debate, fork-join, pipeline, parallel, conditional, iterative, swarm, state-machine]
 
 # Missing required field
 spec:

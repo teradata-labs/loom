@@ -35,10 +35,6 @@ import (
 )
 
 const (
-	// HookCheckpoint is the reserved edge hook: it forces a checkpoint write
-	// before the walk moves, rather than being handed to the ActionHandler.
-	HookCheckpoint = "checkpoint"
-
 	// DismissAll is the dismiss entry that ends every live session.
 	DismissAll = "*"
 

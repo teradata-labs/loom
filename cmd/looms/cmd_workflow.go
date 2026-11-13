@@ -153,9 +153,13 @@ gated output, then resume with exactly one decision flag:
   --revise "feedback"  restart the gate's revise target stage with feedback
   --reject             end the workflow without executing later stages
 
-The workflow file must be IDENTICAL to the one the run started with — the
-checkpoint records a fingerprint of the definition and refuses to resume a
-changed workflow.
+For a pipeline or an iterative workflow, the workflow file must be IDENTICAL
+to the one the run started with: the checkpoint records a fingerprint of the
+definition and refuses to resume a changed workflow. A state-machine
+checkpoint records no fingerprint. It records the state the run stands in, and
+the resume goes on under the definition as it is now; it is refused only when
+that state is no longer in the definition. Check the file yourself before you
+resume a state machine.
 
 If the checkpoint file no longer exists (e.g. resuming on a different
 machine, or after the local file was lost), pass --workflow-id with the ID

@@ -85,7 +85,7 @@ func machineAgent(t *testing.T, name string, store *agent.SessionStore, llm agen
 	)
 }
 
-// scriptedActions is a deterministic ActionHandler: it returns the signal for
+// scriptedActions is a deterministic ToolExecutor: it returns the signal for
 // each action by name, records every call, and resolves advance hooks from a
 // table the test controls.
 type scriptedActions struct {
