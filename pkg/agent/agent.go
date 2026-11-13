@@ -5841,6 +5841,31 @@ func (a *Agent) RegisteredTools() []shuttle.Tool {
 	return a.tools.ListTools()
 }
 
+// HasTool reports whether a tool of this name is registered with the agent.
+// A host that lends the agent's tools to a state machine
+// (orchestration.AgentTools) calls it to find the agent that owns a tool.
+func (a *Agent) HasTool(name string) bool {
+	_, ok := a.tools.Get(name)
+	return ok
+}
+
+// ExecuteTool runs one registered tool outside a conversation turn, through
+// the agent's own executor. The call goes through the same admission chain,
+// permission checker and approved set as a tool call the model makes, so a
+// state machine's tool state cannot do what the agent's model cannot do. No
+// turn is running, so the turn's bookkeeping (circuit breaker, guardrails,
+// transcript, lease events) does not apply. A tool that is not registered when
+// the call starts is an error; the call does not ask for dynamic registration.
+func (a *Agent) ExecuteTool(ctx context.Context, name string, params map[string]interface{}) (*shuttle.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !a.HasTool(name) {
+		return nil, fmt.Errorf("agent %q has no tool %q", a.config.Name, name)
+	}
+	return a.executor.Execute(ctx, name, params)
+}
+
 // RegisteredToolsByBackend returns all tools registered for a specific backend.
 // Pass empty string to get backend-agnostic tools.
 func (a *Agent) RegisteredToolsByBackend(backend string) []shuttle.Tool {

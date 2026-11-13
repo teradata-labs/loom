@@ -1674,9 +1674,14 @@ func (e *StateMachineExecutor) result(state *machineState, output string, startT
 // the session lease (agent.Agent.HasEventLog), and the lease exists only with
 // an event log. validate refuses the machine before any state runs, at Execute
 // and at Resume, and CanWalk reports it to a host. The fix is to give every
-// agent the machine names an event log: execution_log.enabled in looms, or
-// agent.WithEventLog for an embedder.
-var ErrNoEventLog = errors.New("a state machine needs an event log on every agent it runs (set execution_log.enabled, or build the agent with agent.WithEventLog): without one the session lease is off and two turns can run in one session")
+// agent the machine names an event log. How to do that is the host's to say:
+// the refusal ends with Config.EventLogRemedy, or with
+// DefaultEventLogRemedy when the host set none.
+var ErrNoEventLog = errors.New("a state machine needs an event log on every agent it runs: without one the session lease is off and two turns can run in one session")
+
+// DefaultEventLogRemedy is how an embedder gives an agent an event log. The
+// ErrNoEventLog refusal ends with it when Config.EventLogRemedy is empty.
+const DefaultEventLogRemedy = "build every agent the machine names with agent.WithEventLog"
 
 type NotWalkable struct{ Err error }
 
@@ -1735,7 +1740,7 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 				return fmt.Errorf("state %q: %w", name, err)
 			}
 			if !ag.HasEventLog() {
-				return fmt.Errorf("state %q: agent %q: %w", name, b.GetAgentId(), ErrNoEventLog)
+				return fmt.Errorf("state %q: agent %q: %w; %s", name, b.GetAgentId(), ErrNoEventLog, e.orchestrator.noEventLogRemedy())
 			}
 		}
 		for signal, tr := range st.GetRoute() {
@@ -1760,6 +1765,11 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	}
 	if terminals == 0 {
 		return fmt.Errorf("state machine has no terminal state — a walk could never end")
+	}
+	// The agents the machine names are loaded by now, so an executor that
+	// lends their tools (AgentTools) can say which tools it has.
+	if err := validateToolsKnown(e.pattern, e.orchestrator.toolExecutor); err != nil {
+		return err
 	}
 	return distinctChildIDs(e.pattern)
 }

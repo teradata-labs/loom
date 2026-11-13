@@ -1,0 +1,31 @@
+# The smallest state machine that uses each kind of step `looms workflow run`
+# can run: one agent step, one tool step, a route between them, and a
+# terminal. See ../README.md.
+apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: note-and-check
+  description: An agent writes a note, a shell command checks the run, and the walk ends at DONE.
+spec:
+  type: state-machine
+  entry_state: WRITE
+  states:
+    WRITE:
+      agent:
+        agent_id: note-writer
+        instructions: Write one sentence that says what a state-machine workflow is.
+      vocab:
+        - written
+      route:
+        written: CHECK
+
+    CHECK:
+      tool:
+        name: shell_execute
+        params:
+          command: echo checked
+      route:
+        checked: DONE
+
+    DONE:
+      terminal: true

@@ -1005,6 +1005,23 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		sessionStore = r.sessionStore
 	}
 
+	// With an event log, the session lease row references the session row
+	// (holdSessionLease), so an agent that keeps its sessions in memory only
+	// would fail every turn when it takes the lease. Such an agent stores
+	// its sessions in the registry's session store, the store the event log
+	// shares. The event log already writes every LLM and tool call to that
+	// database, so this adds no new place where the conversation is kept.
+	if sessionStore == nil && r.eventLog != nil {
+		if r.sessionStore != nil {
+			r.logger.Info("Agent asks for in-memory sessions; the event log needs stored sessions, so the registry's session store is used",
+				zap.String("agent", config.Name))
+			sessionStore = r.sessionStore
+		} else {
+			r.logger.Warn("Agent has an event log but no session store; every turn will fail to take the session lease",
+				zap.String("agent", config.Name))
+		}
+	}
+
 	if sessionStore != nil {
 		memory = NewMemoryWithStore(sessionStore)
 

@@ -160,6 +160,10 @@ type Orchestrator struct {
 	// The same executor an agent's tool calls go through, so a walker's tool
 	// call is admitted, sandboxed and audited exactly as a model's would be.
 	toolExecutor ToolExecutor
+
+	// eventLogRemedy is how this host gives an agent an event log; see
+	// Config.EventLogRemedy.
+	eventLogRemedy string
 }
 
 // taskTrackingKey is a context key to prevent recursive task tracking.
@@ -217,6 +221,13 @@ type Config struct {
 	// (optional). Without one, a state can only delegate to a workflow written
 	// into it.
 	WorkflowResolver WorkflowResolver
+
+	// EventLogRemedy tells an operator how to give an agent an event log on
+	// this host (optional). A state machine refuses an agent with no event
+	// log (ErrNoEventLog), and the refusal ends with this text. Empty means
+	// DefaultEventLogRemedy, which is right for an embedder. looms serve sets
+	// the config key and file to change.
+	EventLogRemedy string
 }
 
 // WorkflowResolver finds a workflow by the name a state delegates to. The
@@ -249,6 +260,7 @@ func NewOrchestrator(config Config) *Orchestrator {
 		taskManager:      config.TaskManager,
 		hitlHandler:      config.HITLHandler,
 		toolExecutor:     config.ToolExecutor,
+		eventLogRemedy:   config.EventLogRemedy,
 	}
 
 	// Initialize collaboration engine with orchestrator as provider
@@ -284,6 +296,24 @@ func (o *Orchestrator) SetWorkflowResolver(find WorkflowResolver) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.resolver = find
+}
+
+// SetEventLogRemedy sets or updates the text that ends an ErrNoEventLog
+// refusal (see Config.EventLogRemedy).
+func (o *Orchestrator) SetEventLogRemedy(remedy string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.eventLogRemedy = remedy
+}
+
+// noEventLogRemedy is the text that ends an ErrNoEventLog refusal.
+func (o *Orchestrator) noEventLogRemedy() string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.eventLogRemedy != "" {
+		return o.eventLogRemedy
+	}
+	return DefaultEventLogRemedy
 }
 
 // workflowNamed finds the workflow of a name, as it is defined now.
