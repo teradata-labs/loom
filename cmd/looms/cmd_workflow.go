@@ -71,7 +71,7 @@ var workflowCmd = &cobra.Command{
 	Long: `Manage workflow orchestrations for multi-agent coordination.
 
 Workflows are defined in YAML files using Kubernetes-style structure.
-They support 7 orchestration patterns:
+They support 8 orchestration patterns:
 - debate: Structured debates with multiple rounds
 - fork-join: Parallel execution with merged results
 - pipeline: Sequential stages with data flow
@@ -79,6 +79,7 @@ They support 7 orchestration patterns:
 - conditional: Dynamic routing based on conditions
 - iterative: Pipeline with autonomous restart on failure
 - swarm: Collective decision-making through voting
+- state-machine: States that route on the signal each state ends with
 
 Examples:
   # Validate a workflow file
