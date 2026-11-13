@@ -313,26 +313,35 @@ func (a *Agent) finishResumedTurn(ctx context.Context, agentCtx *agentContext, s
 	// runConversationLoop never appends its own final assistant message, so
 	// every caller must (as Chat and ResumeChat do). Without it the batch
 	// never reaches a terminal state and a second resume would re-run the loop.
-	row := response.rowUsage() // the final call's usage, with what the turn left unbilled
-	_, replyPersisted := a.appendMessage(ctx, sess, Message{
-		Role:              "assistant",
-		Content:           response.Content,
-		AgentID:           a.id,
-		Timestamp:         time.Now(),
-		TokenCount:        row.TotalTokens,
-		CostUSD:           row.CostUSD,
-		InputTokens:       row.InputTokens,
-		OutputTokens:      row.OutputTokens,
-		CacheReadTokens:   row.CacheReadInputTokens,
-		CacheCreateTokens: row.CacheCreationInputTokens,
+	//
+	// A turn a tool ended has no final call, as in chat(): its words were
+	// stored with the call that ended it, and that row also carried what the
+	// turn's earlier calls left unbilled. A second row here would store the
+	// words twice and count that call's cost twice. The reply is then not
+	// reported as persisted, so pruneFinishedTurn keeps the turn's events.
+	replyPersisted := false
+	if _, ended := response.Metadata["ended_by"]; !ended {
+		row := response.rowUsage() // the final call's usage, with what the turn left unbilled
+		_, replyPersisted = a.appendMessage(ctx, sess, Message{
+			Role:              "assistant",
+			Content:           response.Content,
+			AgentID:           a.id,
+			Timestamp:         time.Now(),
+			TokenCount:        row.TotalTokens,
+			CostUSD:           row.CostUSD,
+			InputTokens:       row.InputTokens,
+			OutputTokens:      row.OutputTokens,
+			CacheReadTokens:   row.CacheReadInputTokens,
+			CacheCreateTokens: row.CacheCreationInputTokens,
 
-		CacheCreate1hTokens: row.CacheCreation1hInputTokens,
-		CacheCreate5mTokens: row.CacheCreation5mInputTokens,
-		ThinkingTokens:      row.ThinkingTokens,
-		Effort:              row.Effort,
-	}, false)
-	if !replyPersisted {
-		a.moveRefusedRowCost(ctx, sess, row, observability.SpanFromContext(ctx))
+			CacheCreate1hTokens: row.CacheCreation1hInputTokens,
+			CacheCreate5mTokens: row.CacheCreation5mInputTokens,
+			ThinkingTokens:      row.ThinkingTokens,
+			Effort:              row.Effort,
+		}, false)
+		if !replyPersisted {
+			a.moveRefusedRowCost(ctx, sess, row, observability.SpanFromContext(ctx))
+		}
 	}
 	a.pruneFinishedTurn(ctx, sess.ID, replyPersisted)
 
