@@ -482,6 +482,40 @@ List available workflows:
 looms workflow list examples/workflows
 ```
 
+**Running a state machine:**
+
+A `state-machine` workflow runs with `looms workflow run` like any other
+pattern. The sample is in `examples/reference/workflows/state-machine/`:
+
+```bash
+mkdir -p "$LOOM_DATA_DIR/agents"
+cp examples/reference/workflows/state-machine/agents/note-writer.yaml "$LOOM_DATA_DIR/agents/"
+looms workflow validate examples/reference/workflows/state-machine/workflows/note-and-check.yaml
+looms workflow run examples/reference/workflows/state-machine/workflows/note-and-check.yaml
+```
+
+For a state machine, `looms workflow run` does these things:
+
+- It gives every agent an execution log, with no setting. A state machine
+  runs one turn at a time in each session, and that rule needs the log. The
+  log and the run's sessions are in the storage backend of `looms.yaml`. On
+  Postgres, give `--user`. If the backend cannot be opened or migrated, the
+  run stops before any agent is built, and the error names the cause.
+  `execution_log.enabled: true` turns the log on for every other pattern too.
+- It runs tool states, edge hooks and computed destinations with the tools of
+  the workflow's own agents. The call goes through the admission chain of the
+  agent that has the tool. A machine that names a tool that no agent has is
+  refused before any state runs.
+- It finds a delegate state's named workflow (`delegate: {workflow: <name>}`)
+  as `$LOOM_DATA_DIR/workflows/<name>.yaml`.
+
+`looms serve` gives the same tools and saved workflows to `ExecuteWorkflow`
+and to scheduled workflows. It does not turn the execution log on by itself,
+because its agents are shared by every chat and every workflow. Set
+`execution_log.enabled: true` (or `LOOM_EXECUTION_LOG_ENABLED=true`) and
+restart it. Without the log, `ExecuteWorkflow` refuses a state machine with
+`FailedPrecondition`, and the message names the config file to change.
+
 
 ### looms learning
 

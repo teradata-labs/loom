@@ -606,7 +606,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			if reason := e.unusable(st, signal, output); reason != "" {
 				if !state.sentBack {
 					state.sentBack = true
-					state.sendBack = invalidResponse(signalText(output), reason)
+					state.sendBack = sendBackText(e.orchestrator.texts(ctx), signalText(output), reason)
 					e.orchestrator.logger.Info("Answer sent back",
 						zap.String("state", state.current), zap.String("reason", reason))
 					state.carry = len(state.allResults) - state.entered
@@ -902,10 +902,16 @@ func signalText(output string) string {
 	return strings.TrimSpace(strings.Join(lines[payloadStart(lines, end):end+1], "\n"))
 }
 
-// invalidResponse is what an agent is told when its answer is sent back.
+// invalidResponse is what an agent is told when its answer is sent back, in
+// the engine's default text.
 func invalidResponse(line, reason string) string {
-	return fmt.Sprintf("Your response format or state is invalid.\nThe line: %s\nWhat is wrong with it: %s\n"+
-		"Your answer stands. Send it again in the expected format.", line, reason)
+	return sendBackText(engineTexts{}, line, reason)
+}
+
+// sendBackText is what an agent is told when its answer is sent back
+// (TextSendBack).
+func sendBackText(texts engineTexts, line, reason string) string {
+	return texts.render(TextSendBack, map[string]string{"line": line, "reason": reason})
 }
 
 // escalateUnusable makes an answer that is still unusable after it was sent
@@ -1265,7 +1271,7 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 	// is one: its escalation is the park, and what that means is the
 	// host's to say.
 	if name != e.pattern.GetLogicSeat() {
-		prompt = marker + withTheWayOut(st, b.GetInstructions())
+		prompt = marker + withTheWayOutText(st, b.GetInstructions(), e.orchestrator.texts(ctx))
 	}
 	// A prompt is told where it is working and what the run has worked out, the
 	// same way a tool's arguments are. Without it an agent cannot be pointed at
@@ -1278,8 +1284,9 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 		ParamMessage: state.message,
 		ParamRun:     e.workflowID,
 	}, state.vars)
+	texts := e.orchestrator.texts(ctx)
 	if state.message != "" {
-		prompt = prompt + "\n\nmessage in flight:\n" + state.message
+		prompt = prompt + "\n\n" + texts.render(TextMessageInFlight, map[string]string{"message": state.message})
 	}
 	if state.revisionFeedback != "" {
 		prompt = injectRevisionFeedback(prompt, state.revisionFeedback, "human reviewer")
@@ -1294,9 +1301,9 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 	}
 	if agentDir != "" {
 		ctx = shuttle.ContextWithWorkDir(ctx, agentDir)
-		prompt += "\n\nWorking folder for this step: " + agentDir
+		prompt += "\n\n" + texts.render(TextWorkingFolder, map[string]string{"dir": agentDir})
 	}
-	prompt += e.signalContract(st)
+	prompt += signalContractText(texts, e.pattern, st)
 	// An answer sent back is the whole turn: the step has its instructions and
 	// what came to it, and is told only what was wrong with what it sent.
 	if state.sendBack != "" {
@@ -1697,9 +1704,14 @@ func (e *StateMachineExecutor) result(state *machineState, output string, startT
 // the session lease (agent.Agent.HasEventLog), and the lease exists only with
 // an event log. validate refuses the machine before any state runs, at Execute
 // and at Resume, and CanWalk reports it to a host. The fix is to give every
-// agent the machine names an event log: execution_log.enabled in looms, or
-// agent.WithEventLog for an embedder.
-var ErrNoEventLog = errors.New("a state machine needs an event log on every agent it runs (set execution_log.enabled, or build the agent with agent.WithEventLog): without one the session lease is off and two turns can run in one session")
+// agent the machine names an event log. How to do that is the host's to say:
+// the refusal ends with Config.EventLogRemedy, or with
+// DefaultEventLogRemedy when the host set none.
+var ErrNoEventLog = errors.New("a state machine needs an event log on every agent it runs: without one the session lease is off and two turns can run in one session")
+
+// DefaultEventLogRemedy is how an embedder gives an agent an event log. The
+// ErrNoEventLog refusal ends with it when Config.EventLogRemedy is empty.
+const DefaultEventLogRemedy = "build every agent the machine names with agent.WithEventLog"
 
 // NotWalkable is a machine the engine will not walk as it is defined: a
 // manager that cannot be seated, a seat nobody fills, a route to a state that
@@ -1731,7 +1743,7 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	// resumed — and so for every machine at every depth: a child is taken up
 	// the same way. The children it names are not read for it: how a named
 	// child can end is read when the state that runs it is entered.
-	seated, err := Seated(e.spec, nil)
+	seated, err := seated(e.spec, nil, e.orchestrator.texts(ctx))
 	if err != nil {
 		return err
 	}
@@ -1766,7 +1778,7 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 				return fmt.Errorf("state %q: %w", name, err)
 			}
 			if !ag.HasEventLog() {
-				return fmt.Errorf("state %q: agent %q: %w", name, b.GetAgentId(), ErrNoEventLog)
+				return fmt.Errorf("state %q: agent %q: %w; %s", name, b.GetAgentId(), ErrNoEventLog, e.orchestrator.noEventLogRemedy())
 			}
 		}
 		for signal, tr := range st.GetRoute() {
@@ -1791,6 +1803,11 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	}
 	if terminals == 0 {
 		return fmt.Errorf("state machine has no terminal state — a walk could never end")
+	}
+	// The agents the machine names are loaded by now, so an executor that
+	// lends their tools (AgentTools) can say which tools it has.
+	if err := validateToolsKnown(e.pattern, e.orchestrator.toolExecutor); err != nil {
+		return err
 	}
 	return distinctChildIDs(e.pattern)
 }
@@ -1984,24 +2001,28 @@ func engineKey(k string) bool {
 	return strings.HasPrefix(k, "__") || strings.HasPrefix(k, SessionVarPrefix) || strings.HasPrefix(k, ForkVarPrefix)
 }
 
-// signalContract is the engine telling a seat, at the end of every turn, which
+// signalContractText is the engine telling a seat, at the end of every turn, which
 // signals this state may end on. The legal set is the spec's knowledge; left to
 // a prompt's prose it is forgotten on a resume, misremembered after a long
 // turn, or never written, and each of those costs a retry or a park. It rides
 // last because that is where a long prompt is read most reliably.
-func (e *StateMachineExecutor) signalContract(st *loomv1.WorkflowState) string {
+//
+// The text is the registry's (TextSignalContract, then one TextSignalFields
+// line for each signal that carries fields); the engine adds the blank line
+// before it and a new line before each fields line.
+func signalContractText(texts engineTexts, sm *loomv1.StateMachinePattern, st *loomv1.WorkflowState) string {
 	allowed := stateVocab(st)
 	if len(allowed) == 0 {
 		return ""
 	}
 	sort.Strings(allowed)
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n\n== SIGNAL CONTRACT ==\nYour reply MUST end with exactly one line: a JSON "+
-		"object whose \"signal\" is one of %s. Nothing after that line. "+
-		"A reply without it does not count as done.", quoted(allowed))
+	b.WriteString("\n\n")
+	b.WriteString(texts.render(TextSignalContract, map[string]string{"signals": quoted(allowed)}))
 	for _, sig := range allowed {
-		if req, ok := e.pattern.GetSignalFields()[sig]; ok && len(req.GetFields()) > 0 {
-			fmt.Fprintf(&b, "\nWith \"%s\" the same object also carries: %s.", sig, quoted(req.GetFields()))
+		if req, ok := sm.GetSignalFields()[sig]; ok && len(req.GetFields()) > 0 {
+			b.WriteString("\n")
+			b.WriteString(texts.render(TextSignalFields, map[string]string{"signal": sig, "fields": quoted(req.GetFields())}))
 		}
 	}
 	return b.String()
@@ -2046,17 +2067,25 @@ func stateVocab(st *loomv1.WorkflowState) []string {
 // stops the run where it stands, for whoever asked for the work.
 const EscalateSignal = "escalate"
 
-// theWayOut tells a step its own name and how to say it cannot do the work.
-const theWayOut = "\n\nThis step is {loom_state}. If you cannot do the work, say so, name this step, and end with {\"signal\":\"escalate\"}."
-
-// withTheWayOut adds the way out to a step's instructions, once.
+// withTheWayOut adds the way out to a step's instructions, once, in the
+// engine's default text.
 func withTheWayOut(st *loomv1.WorkflowState, instructions string) string {
+	return withTheWayOutText(st, instructions, engineTexts{})
+}
+
+// withTheWayOutText adds the way out (TextEscalateInstruction), which tells a
+// step its own name and how to say it cannot do the work, to a step's
+// instructions, once. Instructions that already hold the way out, or that
+// already say "This step is {loom_state}.", are not given it again.
+func withTheWayOutText(st *loomv1.WorkflowState, instructions string, texts engineTexts) string {
+	wayOut := texts.render(TextEscalateInstruction, nil)
 	switch {
 	case !contains(stateVocab(st), EscalateSignal),
+		strings.Contains(instructions, wayOut),
 		strings.Contains(instructions, "This step is {loom_state}."):
 		return instructions
 	}
-	return instructions + theWayOut
+	return instructions + "\n\n" + wayOut
 }
 
 func contains(haystack []string, needle string) bool {

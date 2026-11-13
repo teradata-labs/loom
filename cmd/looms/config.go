@@ -990,6 +990,23 @@ type ExecutionLogConfig struct {
 	Enabled bool `mapstructure:"enabled"`
 }
 
+// serveEventLogRemedy is the text that ends a state machine's ErrNoEventLog
+// refusal on `looms serve`: the key, the file it goes in, the environment
+// variable that sets it instead, and the restart. configFile is the file serve
+// loaded (viper.ConfigFileUsed); "" names the first place serve looks.
+//
+// looms serve does not turn the execution log on by itself for a state
+// machine. Its agents are built once and shared by every chat and every
+// workflow, so turning the log on for one run would turn it on for all of
+// them: two more database writes per LLM or tool call, and a resume
+// behaviour that the operator did not choose.
+func serveEventLogRemedy(configFile string) string {
+	if configFile == "" {
+		configFile = filepath.Join(loomconfig.GetLoomDataDir(), DefaultConfigFileName+".yaml")
+	}
+	return fmt.Sprintf("set execution_log.enabled: true in %s (or LOOM_EXECUTION_LOG_ENABLED=true) and restart looms serve", configFile)
+}
+
 type LearningConfig struct {
 	// Enabled enables the learning agent (default: true)
 	Enabled bool `mapstructure:"enabled"`

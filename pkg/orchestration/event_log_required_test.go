@@ -30,8 +30,9 @@ import (
 // A state machine runs one turn at a time per session only under the session
 // lease, and the lease exists only with an event log. A machine whose agent
 // has no event log is refused before any state runs: by CanWalk, at Execute,
-// and at Resume. The error names execution_log, so an operator knows what to
-// set. With an event log the same machine walks.
+// and at Resume. The error ends with the host's remedy: DefaultEventLogRemedy
+// for an embedder, or the text the host set (looms serve names its config
+// key). With an event log the same machine walks.
 func TestAStateMachineRefusesAnAgentWithoutAnEventLog(t *testing.T) {
 	model := &answers{say: func(string, int, string) string { return "done\n" + `{"signal":"ok"}` }}
 	store := machineStore(t)
@@ -52,8 +53,15 @@ func TestAStateMachineRefusesAnAgentWithoutAnEventLog(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoEventLog, "CanWalk must refuse the machine")
 	var canWalkRefusal *NotWalkable
 	assert.ErrorAs(t, err, &canWalkRefusal, "CanWalk's refusal is a NotWalkable")
-	assert.ErrorContains(t, err, "execution_log", "the refusal must name the setting to change")
+	assert.ErrorContains(t, err, DefaultEventLogRemedy, "with no remedy set, the refusal names the embedder's fix")
+	assert.NotContains(t, err.Error(), "execution_log", "an embedder has no execution_log setting")
 	assert.ErrorContains(t, err, `"worker"`, "the refusal must name the agent")
+
+	orch.SetEventLogRemedy("set execution_log.enabled: true in /etc/loom/looms.yaml")
+	err = orch.CanWalk(ctx, p)
+	require.ErrorIs(t, err, ErrNoEventLog, "a host remedy does not change the error kind")
+	assert.ErrorContains(t, err, "set execution_log.enabled: true in /etc/loom/looms.yaml", "the refusal ends with the host's remedy")
+	assert.NotContains(t, err.Error(), DefaultEventLogRemedy, "the host's remedy replaces the embedder's")
 
 	_, err = orch.ExecutePattern(ctx, p)
 	require.ErrorIs(t, err, ErrNoEventLog, "Execute must refuse the machine")

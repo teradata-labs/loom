@@ -30,6 +30,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/orchestration"
 	"github.com/teradata-labs/loom/pkg/patterns"
+	"github.com/teradata-labs/loom/pkg/prompts"
 	"github.com/teradata-labs/loom/pkg/scheduler"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/shuttle/builtin"
@@ -187,6 +188,14 @@ type MultiAgentServer struct {
 
 	// taskManager for persistent workflow tracking via the task system (optional).
 	taskManager *task.Manager
+
+	// workflowEventLogRemedy ends a state machine's ErrNoEventLog refusal
+	// (SetWorkflowEventLogRemedy); "" keeps the engine's default.
+	workflowEventLogRemedy string
+
+	// workflowPrompts is the prompt registry the state-machine engine reads
+	// its text from (SetWorkflowPrompts); nil uses the Go defaults.
+	workflowPrompts prompts.PromptRegistry
 }
 
 // workflowSubAgentContext tracks a running workflow sub-agent for message notifications
@@ -4084,20 +4093,57 @@ func (s *MultiAgentServer) resolveWorkflowPattern(req *loomv1.ExecuteWorkflowReq
 	if registry == nil {
 		return nil, status.Error(codes.FailedPrecondition, "agent registry not configured")
 	}
-	// A workflow_ref is a bare name; reject path separators/traversal so it can
-	// only resolve inside the workflows directory.
-	if strings.ContainsAny(ref, `/\`) || strings.Contains(ref, "..") {
+	// A workflow_ref is a bare name: LoadSavedWorkflow refuses path
+	// separators and traversal, so it can only resolve inside the workflows
+	// directory. A delegate state that names a workflow is resolved the same
+	// way (orchestration.WorkflowsIn).
+	pattern, err := orchestration.LoadSavedWorkflow(registry.WorkflowsDir(), ref)
+	switch {
+	case errors.Is(err, orchestration.ErrInvalidWorkflowName):
 		return nil, status.Errorf(codes.InvalidArgument, "invalid workflow_ref %q: must be a bare workflow name", ref)
-	}
-	path := filepath.Join(registry.WorkflowsDir(), ref+".yaml")
-	if _, statErr := os.Stat(path); statErr != nil {
+	case errors.Is(err, orchestration.ErrWorkflowNotFound):
 		return nil, status.Errorf(codes.NotFound, "workflow %q not found (call ListWorkflows to see runnable workflows)", ref)
-	}
-	pattern, err := orchestration.LoadWorkflowFromYAML(path)
-	if err != nil {
+	case err != nil:
 		return nil, status.Errorf(codes.Internal, "failed to load workflow %q: %v", ref, err)
 	}
 	return pattern, nil
+}
+
+// workflowFailure maps a failed workflow run to its gRPC status. A workflow
+// the engine refused before any state ran (orchestration.NotWalkable: for
+// example a state machine whose agent has no event log) is
+// FailedPrecondition, because the operator must change the server's
+// configuration or the workflow; anything else is Internal.
+func (s *MultiAgentServer) workflowFailure(executionID string, err error) error {
+	if s.logger != nil {
+		s.logger.Error("Workflow execution failed",
+			zap.String("execution_id", executionID),
+			zap.Error(err))
+	}
+	var notWalkable *orchestration.NotWalkable
+	if errors.As(err, &notWalkable) {
+		return status.Errorf(codes.FailedPrecondition, "workflow cannot run: %v", err)
+	}
+	return status.Errorf(codes.Internal, "workflow execution failed: %v", err)
+}
+
+// SetWorkflowEventLogRemedy sets the text that ends a state machine's
+// ErrNoEventLog refusal on this server (orchestration.Config.EventLogRemedy).
+// looms serve sets the config key and file that turn the execution log on.
+func (s *MultiAgentServer) SetWorkflowEventLogRemedy(remedy string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.workflowEventLogRemedy = remedy
+}
+
+// SetWorkflowPrompts sets the prompt registry that the state-machine engine
+// of ExecuteWorkflow and StreamWorkflow reads its text from
+// (orchestration.Config.Prompts). looms serve passes the registry of
+// prompts.source; nil uses the engine's Go defaults.
+func (s *MultiAgentServer) SetWorkflowPrompts(registry prompts.PromptRegistry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.workflowPrompts = registry
 }
 
 // ListWorkflows returns the saved workflow definitions runnable by name via
@@ -4185,7 +4231,7 @@ func (s *MultiAgentServer) ExecuteWorkflow(ctx context.Context, req *loomv1.Exec
 		if updateErr := s.workflowStore.UpdateStatus(executionID, WorkflowStatusFailed, err.Error()); updateErr != nil && s.logger != nil {
 			s.logger.Warn("Failed to update workflow status", zap.String("execution_id", executionID), zap.Error(updateErr))
 		}
-		return nil, status.Errorf(codes.Internal, "workflow execution failed: %v", err)
+		return nil, s.workflowFailure(executionID, err)
 	}
 
 	// Store result
@@ -4226,7 +4272,11 @@ func (s *MultiAgentServer) executeWorkflowInternalWithProgress(ctx context.Conte
 	if tracer == nil {
 		tracer = observability.NewNoOpTracer()
 	}
-	orchestrator := createOrchestratorWithProgress(agents, registry, s.logger, tracer, progressCallback, s.taskManager)
+	s.mu.RLock()
+	remedy, texts := s.workflowEventLogRemedy, s.workflowPrompts
+	s.mu.RUnlock()
+	orchestrator := createOrchestratorWithProgress(agents, registry, s.logger, tracer, progressCallback, s.taskManager, remedy)
+	orchestrator.SetPrompts(texts)
 
 	// Execute pattern
 	result, err := orchestrator.ExecutePattern(ctx, pattern)
@@ -4399,7 +4449,7 @@ func (s *MultiAgentServer) StreamWorkflow(req *loomv1.ExecuteWorkflowRequest, st
 					return err
 				}
 
-				return status.Errorf(codes.Internal, "workflow execution failed: %v", result.err)
+				return s.workflowFailure(executionID, result.err)
 			}
 
 			// Store successful result
@@ -4432,7 +4482,13 @@ func (s *MultiAgentServer) StreamWorkflow(req *loomv1.ExecuteWorkflowRequest, st
 }
 
 // createOrchestratorWithProgress creates an orchestrator with the given agents, configuration, and optional progress callback.
-func createOrchestratorWithProgress(agents map[string]*agent.Agent, registry *agent.Registry, logger *zap.Logger, tracer observability.Tracer, progressCallback orchestration.WorkflowProgressCallback, taskManager *task.Manager) *orchestration.Orchestrator {
+//
+// A state machine's tool states run with the tools of the workflow's own
+// agents (orchestration.AgentTools), and a delegate state that names a workflow
+// finds it among the registry's saved workflows, as workflow_ref does.
+// eventLogRemedy ends the refusal of an agent with no event log; "" keeps the
+// engine's default.
+func createOrchestratorWithProgress(agents map[string]*agent.Agent, registry *agent.Registry, logger *zap.Logger, tracer observability.Tracer, progressCallback orchestration.WorkflowProgressCallback, taskManager *task.Manager, eventLogRemedy string) *orchestration.Orchestrator {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
@@ -4448,7 +4504,12 @@ func createOrchestratorWithProgress(agents map[string]*agent.Agent, registry *ag
 		Logger:           logger,
 		ProgressCallback: progressCallback, // Wire up progress callback
 		TaskManager:      taskManager,      // Persistent workflow tracking
+		EventLogRemedy:   eventLogRemedy,
 	})
+	orchestrator.SetToolExecutor(orchestration.AgentTools(orchestrator))
+	if registry != nil {
+		orchestrator.SetWorkflowResolver(orchestration.WorkflowsIn(registry.WorkflowsDir()))
+	}
 
 	// Register all agents with orchestrator
 	for id, ag := range agents {

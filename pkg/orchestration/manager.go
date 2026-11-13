@@ -54,7 +54,15 @@ import (
 // find is how a child the machine delegates to by name is found, to learn how
 // that child can end. It may be nil, and a child it cannot find is passed
 // over: the step that runs the child is what says so, when it runs.
+//
+// The manager's step map is the engine's default text. The engine itself
+// seats a machine with the orchestrator's prompt registry (see engineTexts).
 func Seated(spec *loomv1.StateMachinePattern, find func(name string) (*loomv1.WorkflowPattern, error)) (*loomv1.StateMachinePattern, error) {
+	return seated(spec, find, engineTexts{})
+}
+
+// seated is Seated with the text of the manager's step map from texts.
+func seated(spec *loomv1.StateMachinePattern, find func(name string) (*loomv1.WorkflowPattern, error), texts engineTexts) (*loomv1.StateMachinePattern, error) {
 	seat := strings.TrimSpace(spec.GetLogicSeat())
 	if seat == "" {
 		return spec, nil
@@ -133,7 +141,7 @@ func Seated(spec *loomv1.StateMachinePattern, find func(name string) (*loomv1.Wo
 	// a manager can name any step and knows none of them. How a manager works —
 	// what it does with what reaches it, and what its own escalation means —
 	// is the host's to tell it: the engine routes, and says nothing of that.
-	manager.GetAgent().Instructions = withLoopMap(manager.GetAgent().GetInstructions(), sm, seat)
+	manager.GetAgent().Instructions = withLoopMap(manager.GetAgent().GetInstructions(), sm, seat, texts)
 	return sm, nil
 }
 
@@ -150,38 +158,49 @@ func childEnds(child *loomv1.WorkflowPattern) []string {
 	return out
 }
 
-const loopMapHeader = "\n\nThe loop's steps, in walk order. To send the loop to one, end with its word; what you say above the word is what that step reads:\n"
-
-// withLoopMap appends the machine's steps to the manager's prompt, once.
-func withLoopMap(prompt string, sm *loomv1.StateMachinePattern, seat string) string {
-	if strings.Contains(prompt, loopMapHeader) {
+// withLoopMap appends the machine's steps to the manager's prompt, once. The
+// header and each line are the registry's texts (TextStepMapHeader and the
+// TextStepMap keys); the engine adds the blank line before the map and a new
+// line after each part.
+func withLoopMap(prompt string, sm *loomv1.StateMachinePattern, seat string, texts engineTexts) string {
+	header := "\n\n" + texts.render(TextStepMapHeader, nil) + "\n"
+	if strings.Contains(prompt, header) {
 		return prompt
 	}
 	var b strings.Builder
-	b.WriteString(loopMapHeader)
+	b.WriteString(header)
+	line := func(key, word, name, purpose string) {
+		vars := map[string]string{"state": name}
+		if word != "" {
+			vars["word"] = word
+		}
+		if key == TextStepMapAgent {
+			vars["purpose"] = purpose
+		}
+		b.WriteString(texts.render(key, vars))
+		b.WriteString("\n")
+	}
 	for _, name := range walkOrder(sm) {
 		if name == seat {
 			continue
 		}
 		st := sm.GetStates()[name]
+		routed := routedWord(sm.GetStates()[seat], name)
 		switch {
 		case st.GetAgent() != nil:
-			fmt.Fprintf(&b, "- `%s` → %s: %s\n", strings.ToLower(name), name, firstLineOf(st.GetAgent().GetInstructions()))
+			line(TextStepMapAgent, strings.ToLower(name), name, firstLineOf(st.GetAgent().GetInstructions()))
 		case st.GetTerminal():
-			fmt.Fprintf(&b, "- %s: the loop ends here (not a step you can name)\n", name)
-		case st.GetDelegate() != nil && routedWord(sm.GetStates()[seat], name) != "" && onlyBackTo(st, seat):
-			fmt.Fprintf(&b, "- `%s` → %s: runs a child loop for you, and comes back to you\n",
-				routedWord(sm.GetStates()[seat], name), name)
-		case st.GetDelegate() != nil && routedWord(sm.GetStates()[seat], name) != "":
-			fmt.Fprintf(&b, "- `%s` → %s: a phase; sent back after it stopped, it takes up at the step that stopped\n",
-				routedWord(sm.GetStates()[seat], name), name)
+			line(TextStepMapTerminal, "", name, "")
+		case st.GetDelegate() != nil && routed != "" && onlyBackTo(st, seat):
+			line(TextStepMapChildReturns, routed, name, "")
+		case st.GetDelegate() != nil && routed != "":
+			line(TextStepMapPhase, routed, name, "")
 		case st.GetDelegate() != nil:
-			fmt.Fprintf(&b, "- %s: runs a child loop (not a step you can name)\n", name)
-		case st.GetTool() != nil && routedWord(sm.GetStates()[seat], name) != "":
-			fmt.Fprintf(&b, "- `%s` → %s: a fixed step the loop runs itself; sent back, it runs again\n",
-				routedWord(sm.GetStates()[seat], name), name)
+			line(TextStepMapChild, "", name, "")
+		case st.GetTool() != nil && routed != "":
+			line(TextStepMapToolNamed, routed, name, "")
 		default:
-			fmt.Fprintf(&b, "- %s: a fixed step the loop runs itself (not a step you can name)\n", name)
+			line(TextStepMapTool, "", name, "")
 		}
 	}
 	return prompt + strings.TrimRight(b.String(), "\n")

@@ -2847,6 +2847,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Task manager configured on server for workflow tracking")
 	}
 
+	// A state machine refuses an agent with no event log. Tell the operator
+	// the key and the file that turn the log on for this server.
+	loomService.SetWorkflowEventLogRemedy(serveEventLogRemedy(configFileUsed))
+	// The state-machine engine reads its text from the same prompt registry
+	// as the agents (nil: the Go defaults).
+	loomService.SetWorkflowPrompts(promptRegistry)
+
 	// Set clarification timeouts from config
 	if config.Server.Clarification.ChannelSendTimeoutMs > 0 {
 		loomService.SetClarificationConfig(config.Server.Clarification.ChannelSendTimeoutMs)
@@ -3197,13 +3204,19 @@ func runServe(cmd *cobra.Command, args []string) {
 
 		// Create orchestrator for workflow execution
 		workflowOrchestrator := orchestration.NewOrchestrator(orchestration.Config{
-			Registry:     registry,
-			Tracer:       tracer,
-			Logger:       logger,
-			MessageBus:   messageBus,
-			SharedMemory: sharedMemory,
-			TaskManager:  taskManager, // persistent workflow tracking (nil = disabled)
+			Registry:         registry,
+			Tracer:           tracer,
+			Logger:           logger,
+			MessageBus:       messageBus,
+			SharedMemory:     sharedMemory,
+			TaskManager:      taskManager, // persistent workflow tracking (nil = disabled)
+			WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
+			EventLogRemedy:   serveEventLogRemedy(configFileUsed),
+			Prompts:          promptRegistry,
 		})
+		// A scheduled state machine's tool states run with the tools of the
+		// agents this orchestrator has loaded (orchestration.AgentTools).
+		workflowOrchestrator.SetToolExecutor(orchestration.AgentTools(workflowOrchestrator))
 
 		// Create and start scheduler
 		var err error

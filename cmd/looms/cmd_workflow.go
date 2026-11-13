@@ -29,6 +29,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/checkpoint"
 	"github.com/teradata-labs/loom/pkg/communication"
 	loomconfig "github.com/teradata-labs/loom/pkg/config"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/llm/anthropic"
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
@@ -296,7 +297,7 @@ func runWorkflow(cmd *cobra.Command, args []string) {
 		defer cancel()
 	}
 
-	result, err := rt.orchestrator.ExecutePattern(ctx, pattern)
+	result, err := rt.orchestrator.ExecutePattern(rt.runContext(ctx), pattern)
 	handleWorkflowOutcome(rt, filePath, result, err, time.Since(startTime))
 }
 
@@ -379,7 +380,7 @@ func runResume(cmd *cobra.Command, args []string) {
 		defer cancel()
 	}
 
-	result, err := rt.orchestrator.ResumeWorkflow(ctx, pattern, ckpt, decision)
+	result, err := rt.orchestrator.ResumeWorkflow(rt.runContext(ctx), pattern, ckpt, decision)
 	if resumeFinished(err) {
 		consumeStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
 	}
@@ -841,6 +842,21 @@ type workflowRuntime struct {
 	// openCheckpointStoreFunc.
 	openCheckpoints openCheckpointStoreFunc
 	closers         []func()
+	// newLLM creates the run's LLM provider and names it. nil means
+	// createLLMProvider (the looms config); a test sets a scripted one.
+	newLLM func() (agent.LLMProvider, string)
+	// tenant is the user the run's agents work as, set when their sessions
+	// are in postgres (see startOrchestrator); "" adds none (runContext).
+	tenant string
+}
+
+// runContext is the context a run or a resume executes under: ctx with the
+// run's tenant, when startOrchestrator set one.
+func (rt *workflowRuntime) runContext(ctx context.Context) context.Context {
+	if rt.tenant == "" {
+		return ctx
+	}
+	return types.ContextWithUserID(ctx, rt.tenant)
 }
 
 // Close waits for the agents' background decision shadows, then tears down
@@ -1012,24 +1028,74 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 // communication infrastructure and orchestrator for the pattern, then creates
 // and registers every referenced agent with the standard auto-injected tools.
 // Everything it opens is added to rt.closers, so rt.Close releases it.
+//
+// A state machine also gets what it needs to run (see needsEventLog): an
+// execution log on every agent, the agents' tools for its tool states
+// (orchestration.AgentTools), and the saved workflows in
+// $LOOM_DATA_DIR/workflows for its delegate states that name one.
 func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, promptGates bool) error {
 	logger, tracer := rt.logger, rt.tracer
 
 	// Initialize LLM provider
-	llmProvider, providerName := createLLMProvider()
+	newLLM := rt.newLLM
+	if newLLM == nil {
+		newLLM = createLLMProvider
+	}
+	llmProvider, providerName := newLLM()
 	fmt.Printf("\n🤖 LLM Provider: %s\n", providerName)
 	fmt.Printf("   Model: %s\n\n", llmProvider.Model())
 
-	// Create session store for telemetry
 	dbPath := config.Database.Path
 	if dbPath == "" {
 		dbPath = filepath.Join(loomconfig.GetLoomDataDir(), "loom.db")
 	}
-	sessionStore, err := agent.NewSessionStore(dbPath, tracer)
-	if err != nil {
-		return fmt.Errorf("failed to create session store: %w", err)
+
+	// The storage backend `looms serve` uses. It keeps the decision layer's
+	// shadow rows and, when the run needs one, the execution log.
+	storageBackend, sbErr := backend.NewStorageBackend(context.Background(), config.BuildProtoStorageConfig(), tracer)
+	var migErr error
+	if sbErr != nil {
+		logger.Warn("Storage backend unavailable; decision shadow rows will not be persisted", zap.Error(sbErr))
+	} else {
+		rt.closers = append(rt.closers, func() { _ = storageBackend.Close() })
+		// Migrate as `looms serve` does: a schema behind this binary makes
+		// every shadow insert and every execution-log write fail.
+		if migErr = storageBackend.Migrate(context.Background()); migErr != nil {
+			logger.Warn("Storage migration failed; decision shadow rows may not be persisted", zap.Error(migErr))
+		}
 	}
-	rt.closers = append(rt.closers, func() { _ = sessionStore.Close() })
+
+	executionLog, err := workflowExecutionLog(pattern, storageBackend, errors.Join(sbErr, migErr))
+	if err != nil {
+		return err
+	}
+
+	// Session store. With an execution log the sessions are the storage
+	// backend's, as in `looms serve`: the session lease row references the
+	// session row, so the two must be in one database.
+	var sessionStore agent.SessionStorage
+	if executionLog != nil {
+		sessionStore = storageBackend.SessionStorage()
+		if storageIsPostgres() {
+			// Postgres row-level security needs a real tenant on every
+			// session write; it is the same tenant the checkpoints use.
+			tenant, tErr := workflowCheckpointUserID()
+			if tErr != nil {
+				return fmt.Errorf("a run with the execution log on stores its sessions in postgres: %w", tErr)
+			}
+			rt.tenant = tenant
+		}
+		logger.Info("Execution log enabled for this workflow run",
+			zap.Bool("state_machine", pattern.GetStateMachine() != nil),
+			zap.Bool("execution_log_enabled", config.ExecutionLog.Enabled))
+	} else {
+		sqliteSessions, err := agent.NewSessionStore(dbPath, tracer)
+		if err != nil {
+			return fmt.Errorf("failed to create session store: %w", err)
+		}
+		rt.closers = append(rt.closers, func() { _ = sqliteSessions.Close() })
+		sessionStore = sqliteSessions
+	}
 
 	// Initialize MCP manager if MCP servers are configured
 	var mcpMgr *mcpManager
@@ -1054,13 +1120,14 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	}
 
 	registry, err := agent.NewRegistry(agent.RegistryConfig{
-		ConfigDir:    configDir,
-		DBPath:       dbPath,
-		MCPManager:   mcpManager,
-		LLMProvider:  llmProvider,
-		Logger:       logger,
-		Tracer:       tracer,
-		SessionStore: sessionStore,
+		ConfigDir:     configDir,
+		DBPath:        dbPath,
+		MCPManager:    mcpManager,
+		LLMProvider:   llmProvider,
+		Logger:        logger,
+		Tracer:        tracer,
+		SessionStore:  sessionStore,
+		EventLogStore: executionLog,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create agent registry: %w", err)
@@ -1071,15 +1138,7 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	// uses, so shadow rows from workflow runs land where `loom decision
 	// report` reads. Without this an agent's decision layer would evaluate
 	// and trace its comparisons but persist none of them.
-	if storageBackend, sbErr := backend.NewStorageBackend(context.Background(), config.BuildProtoStorageConfig(), tracer); sbErr != nil {
-		logger.Warn("Storage backend unavailable; decision shadow rows will not be persisted", zap.Error(sbErr))
-	} else {
-		rt.closers = append(rt.closers, func() { _ = storageBackend.Close() })
-		// Migrate as `looms serve` does: a schema behind this binary makes
-		// every shadow insert fail, and the recorder only counts that.
-		if mErr := storageBackend.Migrate(context.Background()); mErr != nil {
-			logger.Warn("Storage migration failed; decision shadow rows may not be persisted", zap.Error(mErr))
-		}
+	if sbErr == nil {
 		if dsp, ok := storageBackend.(backend.DecisionShadowProvider); ok {
 			registry.SetDecisionShadowStore(dsp.DecisionShadowStore())
 		}
@@ -1103,6 +1162,11 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	logger.Info("LLM concurrency limit configured for workflow execution",
 		zap.Int("limit", llmConcurrencyLimit))
 
+	workflowPrompts, err := createPromptRegistry(config, logger)
+	if err != nil {
+		return fmt.Errorf("failed to create prompt registry: %w", err)
+	}
+
 	// HITL gates: prompt on the terminal when interactive, otherwise leave
 	// the handler nil so gates suspend with a durable checkpoint.
 	var hitlHandler orchestration.HITLHandler
@@ -1120,7 +1184,17 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		SharedMemory: sharedMemory,
 		LLMSemaphore: llmSemaphore,
 		HITLHandler:  hitlHandler,
+		// A delegate state that names a workflow finds it among the saved
+		// workflows, as ExecuteWorkflow's workflow_ref does in looms serve.
+		WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
+		EventLogRemedy:   cliEventLogRemedy,
+		// The engine's text comes from prompts.source when it is set, as in
+		// looms serve; otherwise from the Go defaults.
+		Prompts: workflowPrompts,
 	})
+	// Tool states, edge hooks and computed destinations run with the tools of
+	// the workflow's own agents, under each agent's admission chain.
+	orchestrator.SetToolExecutor(orchestration.AgentTools(orchestrator))
 
 	// Load all agent configs from the directory first
 	ctx := context.Background()
@@ -1130,7 +1204,7 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	}
 
 	// Extract agent IDs from workflow
-	agentIDs := extractAgentIDs(pattern)
+	agentIDs := orchestration.ExtractAgentIDs(pattern)
 
 	// Check if this is an iterative workflow with restart enabled
 	isIterativeWithRestart := false
@@ -1212,6 +1286,42 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	rt.orchestrator = orchestrator
 	return nil
 }
+
+// needsEventLog reports whether a workflow run needs an execution log on its
+// agents: always for a state machine, which refuses an agent without one
+// (orchestration.ErrNoEventLog), and for every run when execution_log.enabled
+// is set, the key `looms serve` reads for the same log.
+func needsEventLog(pattern *loomv1.WorkflowPattern) bool {
+	return pattern.GetStateMachine() != nil || (config != nil && config.ExecutionLog.Enabled)
+}
+
+// workflowExecutionLog is the execution log the run's agents record, or nil
+// when the run does not need one (needsEventLog). storageErr is why the
+// storage backend could not be opened or migrated, or nil. A run that needs
+// the log and cannot have it is an error that names the cause, before any
+// agent is built.
+func workflowExecutionLog(pattern *loomv1.WorkflowPattern, sb backend.StorageBackend, storageErr error) (eventlog.EventLogStore, error) {
+	if !needsEventLog(pattern) {
+		return nil, nil
+	}
+	why := "execution_log.enabled is set"
+	if pattern.GetStateMachine() != nil {
+		why = "a state-machine workflow runs one turn at a time per session, and that needs the execution log"
+	}
+	if storageErr != nil {
+		return nil, fmt.Errorf("%s, but the storage backend is not usable (check the storage section of looms.yaml): %w", why, storageErr)
+	}
+	elp, ok := sb.(backend.EventLogProvider)
+	if !ok || elp.EventLogStore() == nil {
+		return nil, fmt.Errorf("%s, but the storage backend %q does not provide an execution log", why, config.Storage.Backend)
+	}
+	return elp.EventLogStore(), nil
+}
+
+// cliEventLogRemedy ends an ErrNoEventLog refusal on `looms workflow run`.
+// This command gives every agent it builds the storage backend's execution
+// log, so an agent without one did not come from this command's registry.
+const cliEventLogRemedy = "looms workflow run gives every agent it builds from $LOOM_DATA_DIR/agents the storage backend's execution log; an agent without one was not built by this command"
 
 // printDebateResults prints detailed debate results with thinking, tool usage, and model info.
 func printDebateResults(result *loomv1.WorkflowResult, debateResult *loomv1.DebateResult) {
@@ -1563,65 +1673,6 @@ Then run again.
 	return nil, ""
 }
 
-// extractAgentIDs extracts all agent IDs from a workflow pattern
-func extractAgentIDs(pattern *loomv1.WorkflowPattern) []string {
-	ids := make(map[string]bool)
-
-	switch p := pattern.Pattern.(type) {
-	case *loomv1.WorkflowPattern_Debate:
-		for _, id := range p.Debate.AgentIds {
-			ids[id] = true
-		}
-		if p.Debate.ModeratorAgentId != "" {
-			ids[p.Debate.ModeratorAgentId] = true
-		}
-	case *loomv1.WorkflowPattern_ForkJoin:
-		for _, id := range p.ForkJoin.AgentIds {
-			ids[id] = true
-		}
-	case *loomv1.WorkflowPattern_Pipeline:
-		for _, stage := range p.Pipeline.Stages {
-			ids[stage.AgentId] = true
-		}
-	case *loomv1.WorkflowPattern_Parallel:
-		for _, task := range p.Parallel.Tasks {
-			ids[task.AgentId] = true
-		}
-	case *loomv1.WorkflowPattern_Conditional:
-		ids[p.Conditional.ConditionAgentId] = true
-		// Extract from branches (recursively)
-		for _, branch := range p.Conditional.Branches {
-			for _, id := range extractAgentIDs(branch) {
-				ids[id] = true
-			}
-		}
-		if p.Conditional.DefaultBranch != nil {
-			for _, id := range extractAgentIDs(p.Conditional.DefaultBranch) {
-				ids[id] = true
-			}
-		}
-	case *loomv1.WorkflowPattern_Swarm:
-		for _, id := range p.Swarm.AgentIds {
-			ids[id] = true
-		}
-		if p.Swarm.JudgeAgentId != "" {
-			ids[p.Swarm.JudgeAgentId] = true
-		}
-	case *loomv1.WorkflowPattern_Iterative:
-		if p.Iterative.Pipeline != nil {
-			for _, stage := range p.Iterative.Pipeline.Stages {
-				ids[stage.AgentId] = true
-			}
-		}
-	}
-
-	result := make([]string, 0, len(ids))
-	for id := range ids {
-		result = append(result, id)
-	}
-	return result
-}
-
 // getPatternType returns the pattern type as a string
 func getPatternType(pattern *loomv1.WorkflowPattern) string {
 	switch pattern.Pattern.(type) {
@@ -1639,6 +1690,8 @@ func getPatternType(pattern *loomv1.WorkflowPattern) string {
 		return "swarm"
 	case *loomv1.WorkflowPattern_Iterative:
 		return "iterative"
+	case *loomv1.WorkflowPattern_StateMachine:
+		return "state-machine"
 	default:
 		return "unknown"
 	}
@@ -1647,7 +1700,7 @@ func getPatternType(pattern *loomv1.WorkflowPattern) string {
 // printPatternSummary prints a summary of the pattern
 func printPatternSummary(pattern *loomv1.WorkflowPattern) {
 	fmt.Printf("   Pattern: %s\n", getPatternType(pattern))
-	agentIDs := extractAgentIDs(pattern)
+	agentIDs := orchestration.ExtractAgentIDs(pattern)
 	fmt.Printf("   Agents: %d (%s)\n", len(agentIDs), strings.Join(agentIDs, ", "))
 }
 
