@@ -102,6 +102,13 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	}
 	defer releaseLease()
 	defer func() { retErr = leaseLostError(ctx, retErr) }()
+	// The resumed turn counts as a turn, and starts from a current copy of the
+	// session (session_turns.go), as in Chat and ResumeChat. Another agent
+	// object may have taken a turn since this object loaded its copy; resumed
+	// on the old copy, the crashed turn's words are not there. The count is
+	// written before the lease is released, on every way out.
+	a.freshCopy(ctx, sessionID)
+	defer a.countTurn(ctx, sessionID)
 
 	ctx, span := a.tracer.StartSpan(ctx, "agent.conversation.resume_session")
 	defer a.tracer.EndSpan(span)
@@ -696,6 +703,10 @@ func (a *Agent) ResolveExecutionGap(ctx context.Context, sessionID string, outco
 	}
 	defer releaseLease()
 	defer func() { retErr = leaseLostError(ctx, retErr) }()
+
+	// The gap is found on the session's rows: read them from a current copy.
+	// Resolving writes only the event log, so it counts no turn.
+	a.freshCopy(ctx, sessionID)
 
 	ctx, span := a.tracer.StartSpan(ctx, "agent.conversation.resolve_execution_gap")
 	defer a.tracer.EndSpan(span)

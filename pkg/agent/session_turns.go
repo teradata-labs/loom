@@ -104,9 +104,10 @@ var _ TurnCounter = (*SessionStore)(nil)
 // freshCopy drops this object's copy of a session when the session has had a
 // turn, or a rewind, that this object did not see, so the next
 // GetOrCreateSessionWithAgent loads it from the store. It reports whether it
-// dropped the copy. Chat, ResumeChat and RewindSession call it while they hold
-// the session lease, so no other turn can change the count between the read
-// and the turn.
+// dropped the copy. Chat, ResumeChat, ResumeSession and ResolveExecutionGap
+// call it while they hold the session lease, so no other turn can change the
+// count between the read and the turn. RewindSession reads the store under
+// the lease and does not use the copy.
 //
 // A store that is not a TurnCounter, or a count that cannot be read, keeps the
 // copy: the failure is logged, and the turn runs on what this object holds.
@@ -135,8 +136,8 @@ func (a *Agent) freshCopy(ctx context.Context, sessionID string) bool {
 }
 
 // countTurn counts one turn of a session in the store and records that this
-// object's copy is current as of the new count. Chat, ResumeChat and
-// RewindSession defer it while they hold the session lease, so it runs before
+// object's copy is current as of the new count. Chat, ResumeChat,
+// ResumeSession and RewindSession defer it while they hold the session lease, so it runs before
 // the lease is released, on every way out. It outlives a cancelled turn but
 // keeps its values (the caller identity the store scopes by).
 func (a *Agent) countTurn(ctx context.Context, sessionID string) {
