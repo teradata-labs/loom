@@ -888,6 +888,27 @@ type TaskItem struct {
 	EndTurn   int64
 }
 
+// MaxTaskItems is the most items a task list keeps, terminal items included.
+// The list is a model's writes and is stored with the session row (in the
+// stored context) on every save, so it has a bound. Create refuses a batch
+// that would go past it.
+const MaxTaskItems = 200
+
+// MaxTaskFieldBytes is the longest title, criteria, contract, summary or
+// reason a task list keeps, in bytes after trimming. Create and
+// UpdateWithSummary refuse a longer one. With MaxTaskItems it bounds the
+// stored list to about 200 × 5 × 8 KiB.
+const MaxTaskFieldBytes = 8 << 10
+
+// checkTaskField refuses a task field longer than MaxTaskFieldBytes. Create
+// and UpdateWithSummary call it; what names the item and the field.
+func checkTaskField(what, value string) error {
+	if n := len(strings.TrimSpace(value)); n > MaxTaskFieldBytes {
+		return fmt.Errorf("%s is %d bytes; a task field holds at most %d", what, n, MaxTaskFieldBytes)
+	}
+	return nil
+}
+
 // TaskList is the mu-guarded item set. Construct with NewTaskList.
 type TaskList struct {
 	mu     sync.Mutex
@@ -937,13 +958,25 @@ func TaskListFromState(state TaskListState) *TaskList {
 
 // Create appends items (status pending) and returns their assigned IDs.
 // Empty titles reject the whole batch — partial creation would leave the
-// model unsure which IDs exist.
+// model unsure which IDs exist. So does a batch that would hold the list past
+// MaxTaskItems, or a field longer than MaxTaskFieldBytes.
 func (tl *TaskList) Create(items []TaskItem) ([]int, error) {
 	tl.mu.Lock()
 	defer tl.mu.Unlock()
+	if len(tl.items)+len(items) > MaxTaskItems {
+		return nil, fmt.Errorf("the list has %d items and the batch has %d; a task list holds at most %d — nothing created",
+			len(tl.items), len(items), MaxTaskItems)
+	}
 	for i, it := range items {
 		if strings.TrimSpace(it.Title) == "" {
 			return nil, fmt.Errorf("item %d has an empty title — nothing created", i+1)
+		}
+		for _, f := range []struct{ what, value string }{
+			{"title", it.Title}, {"criteria", it.Criteria}, {"contract", it.Contract},
+		} {
+			if err := checkTaskField(fmt.Sprintf("item %d's %s", i+1, f.what), f.value); err != nil {
+				return nil, fmt.Errorf("%w — nothing created", err)
+			}
 		}
 	}
 	ids := make([]int, 0, len(items))
@@ -983,6 +1016,12 @@ func (tl *TaskList) UpdateWithSummary(id int, status, reason, summary string, tu
 	}
 	if it == nil {
 		return fmt.Errorf("no task #%d", id)
+	}
+	if err := checkTaskField(fmt.Sprintf("#%d's reason", id), reason); err != nil {
+		return err
+	}
+	if err := checkTaskField(fmt.Sprintf("#%d's summary", id), summary); err != nil {
+		return err
 	}
 	switch status {
 	case "in_progress", "done":
