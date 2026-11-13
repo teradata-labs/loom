@@ -1,7 +1,16 @@
-// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+// Copyright 2026 Teradata
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package agent
 
@@ -159,10 +168,12 @@ func (m *taskListMechLLM) Chat(_ context.Context, messages []types.Message, _ []
 func (m *taskListMechLLM) Name() string  { return "mock-task-mech" }
 func (m *taskListMechLLM) Model() string { return "mock" }
 
-// Mechanism: the task block rides ONLY the transient trailing system message —
-// present on every call after state exists, reflecting current state, and the
-// preceding (cacheable) messages are byte-stable across status churn.
-func TestMech_TaskListRidesTransientTail(t *testing.T) {
+// The task list rides each provider call as a <system-reminder> user message
+// (system-role tails get hoisted into the cached head by OpenAI→Anthropic
+// gateways). It is pinned where it was sent (PinTurnNotes), so a later call
+// keeps that copy unchanged before the model's reply, and a list that changed
+// since is sent again after the rows that changed it.
+func TestMech_TaskListIsPinnedAsAReminder(t *testing.T) {
 	mock := &taskListMechLLM{}
 	patternCfg := DefaultPatternConfig()
 	patternCfg.UseLLMClassifier = false
@@ -173,31 +184,36 @@ func TestMech_TaskListRidesTransientTail(t *testing.T) {
 	}))
 
 	_, err := ag.Chat(context.Background(), "task-mech", "build the models")
-	require.NoError(t, err)
-	require.Len(t, mock.captured, 3)
+	require.NoError(t, err, "the turn")
+	require.Len(t, mock.captured, 3, "three provider calls")
 
 	// Call 1: no task state yet — no TASKS block anywhere.
 	for _, msg := range mock.captured[0] {
-		assert.NotContains(t, msg.Content, "TASKS (")
+		assert.NotContains(t, msg.Content, "TASKS (", "call 1 must carry no task list")
 	}
 
-	// Call 2: created — trailing USER message (system-role tails get hoisted
-	// into the cached head by OpenAI→Anthropic gateways) carries the render,
-	// wrapped in the reminder tag so it reads as state, not a user ask.
+	// Call 2: created — the trailing user message carries the render, in the
+	// reminder tag so it reads as state, not a user ask.
 	last2 := mock.captured[1][len(mock.captured[1])-1]
-	assert.Equal(t, "user", last2.Role)
-	assert.Contains(t, last2.Content, "<system-reminder>")
-	assert.Contains(t, last2.Content, "TASKS (0 done)")
-	assert.Contains(t, last2.Content, "#1 pending: intermediates")
+	assert.Equal(t, "user", last2.Role, "the list rides a user message")
+	assert.Contains(t, last2.Content, "<system-reminder>", "the list is a reminder")
+	assert.Contains(t, last2.Content, "TASKS (0 done)", "call 2 carries the new list")
+	assert.Contains(t, last2.Content, "#1 pending: intermediates", "call 2 carries the items")
 
-	// Call 3: after update — tail reflects in_progress WITH criteria verbatim.
+	// Call 3: after the update, the trailing message has the changed list
+	// with the criteria verbatim.
 	last3 := mock.captured[2][len(mock.captured[2])-1]
-	assert.Equal(t, "user", last3.Role)
-	assert.Contains(t, last3.Content, "#1 IN PROGRESS: intermediates — criteria: share = source transaction count")
+	assert.Equal(t, "user", last3.Role, "the changed list rides a user message")
+	assert.Contains(t, last3.Content, "#1 IN PROGRESS: intermediates — criteria: share = source transaction count",
+		"call 3 carries the changed list")
 
-	// The render lives ONLY in the tail: no earlier message in call 3
-	// contains the block.
+	// The copy sent on call 2 is still in call 3, byte for byte, where it was
+	// sent: an earlier send is never changed.
+	pinned := 0
 	for _, msg := range mock.captured[2][:len(mock.captured[2])-1] {
-		assert.NotContains(t, msg.Content, "TASKS (")
+		if msg.Content == last2.Content {
+			pinned++
+		}
 	}
+	assert.Equal(t, 1, pinned, "call 3 must keep call 2's list unchanged, once")
 }

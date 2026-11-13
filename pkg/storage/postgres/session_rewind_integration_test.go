@@ -182,8 +182,8 @@ func TestTruncateFrom_IsOwnerScoped(t *testing.T) {
 }
 
 // A rewind of a session that has no row undoes nothing and creates nothing:
-// the turn claim, which gives a new session its row for a first turn, is not
-// asked for a session with no turns.
+// a session with no turns returns before the session lease, which references
+// the session's row, and before the turn count is written.
 func TestRewindSession_OfAMissingSessionCreatesNothing(t *testing.T) {
 	pool := testPool(t)
 	store := testSessionStore(t, pool)

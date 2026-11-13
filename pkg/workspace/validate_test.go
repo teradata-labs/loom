@@ -141,7 +141,7 @@ func TestPool_ChecksTheRefItself(t *testing.T) {
 }
 
 func TestValidateRef(t *testing.T) {
-	for _, ref := range []string{"main", "develop", "loop/TER-1", "feature/a.b", "v1.2.3", "user@host", "a-b_c", "release/2026.11"} {
+	for _, ref := range []string{"main", "develop", "loop/UNIT-1", "feature/a.b", "v1.2.3", "user@host", "a-b_c", "release/2026.11"} {
 		assert.NoError(t, validateRef(ref), "the branch name %q was refused", ref)
 	}
 	for _, ref := range []string{"", "-x", "--detach", "a..b", "a b", "a\tb", "a:b", "a?b", "a*b", "a[b", "a^b", "a~b", `a\b`,
@@ -197,7 +197,7 @@ func TestValidateURL(t *testing.T) {
 // FuzzValidateRef: whatever validateRef accepts must be safe on a git command
 // line and safe as a path under refs/heads.
 func FuzzValidateRef(f *testing.F) {
-	for _, seed := range []string{"main", "--detach", "a..b", "loop/TER-1", "a.lock", "@{u}", "x\x00y", ""} {
+	for _, seed := range []string{"main", "--detach", "a..b", "loop/UNIT-1", "a.lock", "@{u}", "x\x00y", ""} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, ref string) {

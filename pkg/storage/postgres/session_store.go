@@ -199,7 +199,7 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agen
 
 		// Load messages within the same transaction
 		rows, err := tx.Query(ctx, `
-		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, evicted, folded, turn
+		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn
 		FROM messages
 		WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND folded = FALSE
 		ORDER BY id ASC`,
@@ -487,7 +487,7 @@ func (s *SessionStore) LoadMessages(ctx context.Context, sessionID string) ([]ag
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx, `
-		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, evicted, folded, turn
+		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn
 		FROM messages
 		WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND folded = FALSE
 		ORDER BY id ASC`,
@@ -615,13 +615,6 @@ func (s *SessionStore) MaxTurn(ctx context.Context, sessionID string) (int, erro
 	return *turn, nil
 }
 
-// MarkEvicted does nothing: a tool result is bounded once at arrival and
-// never evicted afterwards. It is here for SessionStorage implementations
-// written against it.
-func (s *SessionStore) MarkEvicted(ctx context.Context, sessionID string, seqs []int64) error {
-	return nil
-}
-
 // FoldMessages writes summary version n (snapshot_type='fold', content = JSON
 // {"n","text"}) and sets the region's folded flags in ONE transaction (HLD
 // §5.4.6) — never a fold that evaporates on reload.
@@ -672,7 +665,7 @@ func (s *SessionStore) ListMessagesBySeqRange(ctx context.Context, sessionID str
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx, `
-		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, evicted, folded, turn
+		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn
 		FROM messages
 		WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND id BETWEEN $3 AND $4
 		ORDER BY id ASC`,
@@ -703,7 +696,7 @@ func (s *SessionStore) LoadMessagesForAgent(ctx context.Context, agentID string)
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx, `
-		SELECT m.id, m.role, m.content, m.tool_calls_json, m.tool_use_id, m.tool_result_json, m.session_context, m.agent_id, m.task_id, m.timestamp, m.token_count, m.cost_usd, m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.evicted, m.folded, m.turn
+		SELECT m.id, m.role, m.content, m.tool_calls_json, m.tool_use_id, m.tool_result_json, m.session_context, m.agent_id, m.task_id, m.timestamp, m.token_count, m.cost_usd, m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens, m.evicted, m.folded, m.turn
 		FROM messages m
 		JOIN sessions s ON m.session_id = s.id
 		WHERE s.agent_id = $1 AND s.user_id = $2 AND s.deleted_at IS NULL AND m.deleted_at IS NULL
@@ -755,7 +748,7 @@ func (s *SessionStore) LoadMessagesFromParentSession(ctx context.Context, sessio
 
 		// Load messages from parent session within the same transaction
 		rows, err := tx.Query(ctx, `
-		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, evicted, folded, turn
+		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn
 		FROM messages
 		WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL
 		  AND folded = FALSE
@@ -800,7 +793,7 @@ func (s *SessionStore) SearchMessages(ctx context.Context, sessionID, query stri
 		if sessionID == "" {
 			// Search across all sessions for this user
 			rows, err = tx.Query(ctx, `
-			SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, evicted, folded, turn
+			SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn
 			FROM messages
 			WHERE user_id = $1 AND deleted_at IS NULL AND content_search @@ websearch_to_tsquery('english', $2)
 			ORDER BY ts_rank_cd(content_search, websearch_to_tsquery('english', $2)) DESC
@@ -809,7 +802,7 @@ func (s *SessionStore) SearchMessages(ctx context.Context, sessionID, query stri
 			)
 		} else {
 			rows, err = tx.Query(ctx, `
-			SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, evicted, folded, turn
+			SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn
 			FROM messages
 			WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND content_search @@ websearch_to_tsquery('english', $3)
 			ORDER BY ts_rank_cd(content_search, websearch_to_tsquery('english', $3)) DESC
@@ -847,7 +840,7 @@ func (s *SessionStore) SearchMessagesByAgent(ctx context.Context, agentID, query
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx, `
-		SELECT m.id, m.role, m.content, m.tool_calls_json, m.tool_use_id, m.tool_result_json, m.session_context, m.agent_id, m.task_id, m.timestamp, m.token_count, m.cost_usd, m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.evicted, m.folded, m.turn
+		SELECT m.id, m.role, m.content, m.tool_calls_json, m.tool_use_id, m.tool_result_json, m.session_context, m.agent_id, m.task_id, m.timestamp, m.token_count, m.cost_usd, m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens, m.evicted, m.folded, m.turn
 		FROM messages m
 		JOIN sessions s ON m.session_id = s.id
 		WHERE s.agent_id = $1 AND s.user_id = $2 AND s.deleted_at IS NULL AND m.deleted_at IS NULL AND m.content_search @@ websearch_to_tsquery('english', $3)
@@ -1054,6 +1047,56 @@ func (s *SessionStore) RegisterCleanupHook(hook agent.SessionCleanupHook) {
 	s.cleanupHooks = append(s.cleanupHooks, hook)
 }
 
+var _ agent.ResultRewriter = (*SessionStore)(nil)
+
+// RewriteToolResults implements agent.ResultRewriter: the given tool rows of
+// the caller's own session take content. Owner-scoped by user_id in the query,
+// with RLS as the second fence.
+func (s *SessionStore) RewriteToolResults(ctx context.Context, sessionID string, seqs []int64, content string) error {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.rewrite_tool_results")
+	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
+	if len(seqs) == 0 {
+		return nil
+	}
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx,
+			`UPDATE messages SET content = $1, tool_result_json = NULL
+			 WHERE role = 'tool' AND session_id = $2 AND user_id = $3 AND id = ANY($4)`,
+			content, sessionID, UserIDFromContext(ctx), seqs)
+		return err
+	})
+	if err != nil {
+		span.RecordError(err)
+		return fmt.Errorf("failed to rewrite tool results: %w", err)
+	}
+	return nil
+}
+
+var _ agent.CostStorage = (*SessionStore)(nil)
+
+// SessionCost implements agent.CostStorage: the sum of cost_usd over every
+// message of the session, folded rows included. The sum is the owner's, by
+// the row's user_id as every read here is — RLS is the second fence, not the
+// first, since a connection that bypasses it would otherwise sum every owner.
+func (s *SessionStore) SessionCost(ctx context.Context, sessionID string) (float64, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.session_cost")
+	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
+
+	var total float64
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			`SELECT COALESCE(SUM(cost_usd), 0) FROM messages WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL`,
+			sessionID, UserIDFromContext(ctx)).Scan(&total)
+	})
+	if err != nil {
+		span.RecordError(err)
+		return 0, fmt.Errorf("failed to sum the session's cost: %w", err)
+	}
+	return total, nil
+}
+
 // GetStats returns aggregate statistics about stored sessions.
 func (s *SessionStore) GetStats(ctx context.Context) (*agent.Stats, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.get_stats")
@@ -1214,12 +1257,16 @@ func scanMessages(rows pgx.Rows) ([]agent.Message, error) {
 			outputTokens      int
 			cacheReadTokens   int
 			cacheCreateTokens int
+			model, effort     string
+			cacheCreate1h     int
+			cacheCreate5m     int
+			thinkingTokens    int
 			evicted           bool
 			folded            bool
 			turn              int64
 		)
 
-		if err := rows.Scan(&id, &role, &content, &toolCallsJSON, &toolUseID, &toolResultJSON, &sessionCtx, &msgAgentID, &taskID, &timestamp, &tokenCount, &costUSD, &inputTokens, &outputTokens, &cacheReadTokens, &cacheCreateTokens, &evicted, &folded, &turn); err != nil {
+		if err := rows.Scan(&id, &role, &content, &toolCallsJSON, &toolUseID, &toolResultJSON, &sessionCtx, &msgAgentID, &taskID, &timestamp, &tokenCount, &costUSD, &inputTokens, &outputTokens, &cacheReadTokens, &cacheCreateTokens, &model, &effort, &cacheCreate1h, &cacheCreate5m, &thinkingTokens, &evicted, &folded, &turn); err != nil {
 			return nil, fmt.Errorf("failed to scan message: %w", err)
 		}
 
@@ -1233,9 +1280,15 @@ func scanMessages(rows pgx.Rows) ([]agent.Message, error) {
 			OutputTokens:      outputTokens,
 			CacheReadTokens:   cacheReadTokens,
 			CacheCreateTokens: cacheCreateTokens,
-			Evicted:           evicted,
-			Folded:            folded,
-			Turn:              turn,
+			Model:             model,
+			Effort:            effort,
+
+			CacheCreate1hTokens: cacheCreate1h,
+			CacheCreate5mTokens: cacheCreate5m,
+			ThinkingTokens:      thinkingTokens,
+			Evicted:             evicted,
+			Folded:              folded,
+			Turn:                turn,
 		}
 
 		if content != nil {
@@ -1301,6 +1354,7 @@ var _ agent.RunAttribution = (*SessionStore)(nil)
 var _ agent.ConversationRouting = (*SessionStore)(nil)
 var _ agent.ToolHistory = (*SessionStore)(nil)
 var _ agent.Rewinder = (*SessionStore)(nil)
+var _ agent.TurnCounter = (*SessionStore)(nil)
 
 // SessionsInRun returns every session stamped with this run_id. Same
 // semantics as the SQLite backend.
@@ -1413,59 +1467,52 @@ func (s *SessionStore) Holding(ctx context.Context, sessionID string) (string, e
 	return holding, nil
 }
 
-// TakeTurn claims a session for a turn by holder: taken when nobody holds it,
-// when replacing names the holder now on it, or when the claim was last
-// refreshed before staleBefore. The claim and the read are one transaction.
-func (s *SessionStore) TakeTurn(ctx context.Context, sessionID, holder, replacing string, staleBefore time.Time) (agent.TurnClaim, error) {
-	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.take_turn")
+// TurnCount reports how many turns the session has had (agent.TurnCounter).
+// A session with no row, or one the caller does not own, has had none.
+func (s *SessionStore) TurnCount(ctx context.Context, sessionID string) (int64, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.turn_count")
 	defer s.tracer.EndSpan(span)
 
-	claim := agent.TurnClaim{}
+	var n int64
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		user := UserIDFromContext(ctx)
-		if _, err := tx.Exec(ctx,
-			`UPDATE sessions SET turn_holder = $1, turn_since = $2
-			 WHERE id = $3 AND user_id = $4 AND deleted_at IS NULL
-			   AND (turn_holder = '' OR turn_holder = $5 OR turn_since < $6)`,
-			holder, time.Now().UnixMilli(), sessionID, user, replacing, staleBefore.UnixMilli()); err != nil {
-			return err
-		}
 		err := tx.QueryRow(ctx,
-			`SELECT turn_holder, turns FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
-			sessionID, user).Scan(&claim.Holder, &claim.Turns)
+			`SELECT turns FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
+			sessionID, UserIDFromContext(ctx)).Scan(&n)
 		if errors.Is(err, pgx.ErrNoRows) {
+			n = 0
 			return nil
 		}
-		if err != nil {
-			return err
-		}
-		claim.Exists, claim.Taken = true, claim.Holder == holder
-		return nil
+		return err
 	})
 	if err != nil {
 		span.RecordError(err)
-		return agent.TurnClaim{}, fmt.Errorf("take a turn in session %s: %w", sessionID, err)
+		return 0, fmt.Errorf("read the turn count of session %s: %w", sessionID, err)
 	}
-	return claim, nil
+	return n, nil
 }
 
-// KeepTurn refreshes a held claim, so a long turn is not taken as stale.
-func (s *SessionStore) KeepTurn(ctx context.Context, sessionID, holder string) error {
-	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
-			`UPDATE sessions SET turn_since = $1 WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL AND turn_holder = $4`,
-			time.Now().UnixMilli(), sessionID, UserIDFromContext(ctx), holder)
-		return err
-	})
-}
+// CountTurn adds one to the session's turn count and reports the new count
+// (agent.TurnCounter). A session with no row is not counted and reports 0.
+func (s *SessionStore) CountTurn(ctx context.Context, sessionID string) (int64, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.count_turn")
+	defer s.tracer.EndSpan(span)
 
-// EndTurn releases a held claim and counts the turn.
-func (s *SessionStore) EndTurn(ctx context.Context, sessionID, holder string) error {
-	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
-			`UPDATE sessions SET turn_holder = '', turn_since = 0, turns = turns + 1
-			 WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL AND turn_holder = $3`,
-			sessionID, UserIDFromContext(ctx), holder)
+	var n int64
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		err := tx.QueryRow(ctx,
+			`UPDATE sessions SET turns = turns + 1
+			 WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
+			 RETURNING turns`,
+			sessionID, UserIDFromContext(ctx)).Scan(&n)
+		if errors.Is(err, pgx.ErrNoRows) {
+			n = 0
+			return nil
+		}
 		return err
 	})
+	if err != nil {
+		span.RecordError(err)
+		return 0, fmt.Errorf("count a turn of session %s: %w", sessionID, err)
+	}
+	return n, nil
 }

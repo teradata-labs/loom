@@ -15,6 +15,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -97,6 +98,42 @@ type SegmentedMemory struct {
 	// a whole row, and a folded form each cache separately.
 	msgTokenCache map[string]int
 
+	// thinkingPrefix maps an assistant message's thinking blocks
+	// (thinkingBlocksKey) to the fingerprint of the compiled context it was
+	// written after, so compile can keep a settled turn's blocks while that
+	// context is unchanged (context_compilation.go). In memory only, like the
+	// blocks themselves.
+	thinkingPrefix map[[sha256.Size]byte][sha256.Size]byte
+
+	// foldedTurn is the turn in which a committed fold last dropped the
+	// thinking blocks of the rows it kept (dropThinkingLocked). While that
+	// turn is the current one, its tool-calling rows have no blocks
+	// (FoldedThisTurn). In memory only, like the blocks themselves.
+	foldedTurn int64
+
+	// requestModel and requestToolsDigest identify the provider call beyond
+	// its messages (SetRequestIdentity); they seed the thinkingPrefix
+	// fingerprint.
+	requestModel       string
+	requestToolsDigest [sha256.Size]byte
+
+	// transientTail is the content of the reminder the agent is about to send
+	// and has not pinned yet (SetTransientTail), counted by the estimate.
+	transientTail string
+
+	// turnNotes are the reminders sent on this turn's provider calls
+	// (PinTurnNotes). Compile emits each at the position it was sent from,
+	// for the rest of its turn, so a later call of the turn never removes
+	// what an earlier one sent (context_compilation.go). In memory only.
+	turnNotes []turnNote
+
+	// arrivals counts the rows ever appended to L1 (AddMessage,
+	// ReplayMessages). Relief removing or folding rows doesn't lower it, so
+	// two provider calls with no new row between them (a send and its resend
+	// after a refusal) see the same value. PinTurnNotes uses it to send an
+	// event note once per step (TurnReminder).
+	arrivals uint64
+
 	// Memory compression (the fold compressor)
 	compressor MemoryCompressor
 
@@ -107,24 +144,15 @@ type SegmentedMemory struct {
 	// bound, persist-time row bound, retrieval page bound. Bytes.
 	threshold int
 
-	// snapshotDir, when non-empty, makes every §4.1 truncation tail cite the
-	// tool result's workspace snapshot (ToolSnapshotPath). Render-side only —
-	// the spill itself happens at the persist seam. Empty (default) keeps the
-	// narrow-and-re-run tail: an embedding whose tools run elsewhere (cloud
-	// sandbox) must never cite a path its file tools cannot see.
-	snapshotDir string
-
-	// protectedRecentTurns is K (HLD §5.1): the K newest turns are never
-	// touched by relief.
+	// protectedRecentTurns is K as the agent's Config set it; 0 means not set
+	// in code, and protectedTurnsLocked falls back to the profile, then the
+	// default. The fold keeps the last K turns of either role; the pressure
+	// ladder starts at K.
 	protectedRecentTurns int
 
 	// reliefInFlight guards ReleasePressure: fold releases the lock across
 	// its compressor call, and this keeps a second pass from interleaving.
 	reliefInFlight bool
-
-	// board accumulates the model's logical_task_boundary declarations —
-	// the running summary a declared fold installs (boundary_fold.go).
-	board boardState
 
 	// compressorFailedThisPass records that a fold's compressor already
 	// failed in the current relief pass, so later folds in the same pass skip
@@ -201,20 +229,19 @@ func NewSegmentedMemoryWithCompression(romContent string, maxContextTokens, rese
 	tokenBudget := NewTokenBudget(maxContextTokens, reservedOutputTokens)
 
 	sm := &SegmentedMemory{
-		romContent:           romContent,
-		tools:                make([]string, 0),
-		contextMessages:      make([]Message, 0),
-		sessionStore:         nil, // Set via SetSessionStore
-		sessionID:            "",  // Set via SetSessionStore
-		tokenCounter:         tokenCounter,
-		tokenBudget:          tokenBudget,
-		compressor:           nil,                           // Set via SetCompressor after initialization
-		tracer:               observability.NewNoOpTracer(), // Set via SetTracer
-		maxL1Tokens:          profile.MaxL1Tokens,
-		minL1Messages:        profile.MinL1Messages,
-		compressionProfile:   profile,
-		threshold:            int(storage.DefaultSharedMemoryThreshold),
-		protectedRecentTurns: defaultProtectedRecentTurns,
+		romContent:         romContent,
+		tools:              make([]string, 0),
+		contextMessages:    make([]Message, 0),
+		sessionStore:       nil, // Set via SetSessionStore
+		sessionID:          "",  // Set via SetSessionStore
+		tokenCounter:       tokenCounter,
+		tokenBudget:        tokenBudget,
+		compressor:         nil,                           // Set via SetCompressor after initialization
+		tracer:             observability.NewNoOpTracer(), // Set via SetTracer
+		maxL1Tokens:        profile.MaxL1Tokens,
+		minL1Messages:      profile.MinL1Messages,
+		compressionProfile: profile,
+		threshold:          int(storage.DefaultSharedMemoryThreshold),
 	}
 
 	// Initialize all per-layer token caches
@@ -273,17 +300,8 @@ func (sm *SegmentedMemory) SetSessionStore(store SessionStorage, sessionID strin
 	sm.sessionID = sessionID
 }
 
-// SetToolSnapshotDir sets the workspace-relative directory the truncation
-// tails cite (empty disables snapshot tails; see the field doc).
-func (sm *SegmentedMemory) SetToolSnapshotDir(dir string) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	sm.snapshotDir = dir
-}
-
 // SetThreshold sets the one threshold value in bytes (HLD §5.1: one value,
-// three roles — compile-time offload bound, persist-time row bound, retrieval
-// page bound). Non-positive values keep the current threshold; positive values
+// three roles — arrival bound, stored-row bound, retrieval page bound). Non-positive values keep the current threshold; positive values
 // below minThreshold clamp to it — the truncation tail alone runs ~150 bytes,
 // so a tinier bound could not hold stored = core + tail ≤ threshold.
 func (sm *SegmentedMemory) SetThreshold(bytes int64) {
@@ -334,7 +352,9 @@ func (sm *SegmentedMemory) AddMessage(ctx context.Context, msg Message) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
+	sm.recordThinkingPrefixLocked(&msg)
 	sm.contextMessages = append(sm.contextMessages, msg)
+	sm.arrivals++
 
 	// Incremental L1 token update (reporting only).
 	msgTokens := 10 + sm.tokenCounter.CountTokens(msg.Content) // 10 = message overhead
@@ -466,6 +486,7 @@ func (sm *SegmentedMemory) ReplayMessages(ctx context.Context, messages []Messag
 	}
 
 	sm.contextMessages = append(sm.contextMessages, messages...)
+	sm.arrivals += uint64(len(messages))
 	sm.l1Dirty = true
 	sm.updateTokenCount()
 	sm.tokenCountDirty = false
@@ -597,6 +618,24 @@ func (sm *SegmentedMemory) recountKernel() {
 	sm.cachedKernelTokens = tokenFigure(sm.kernelBytes)
 }
 
+// SettledMessagesForLLM is the compiled context without the pending pair —
+// the last assistant row and the results after it. It is what the fold call
+// sends: the summary covers the settled past, and the pending pair is kept
+// whole by the fold, so the call need not carry the step's results. It is
+// the previous call's request exactly, and reads all of it from the cache.
+func (sm *SegmentedMemory) SettledMessagesForLLM() []Message {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	settled := sm.contextMessages
+	for i := len(settled) - 1; i >= 0; i-- {
+		if settled[i].Role == "assistant" {
+			settled = settled[:i]
+			break
+		}
+	}
+	return sm.compileMessagesLocked(settled, sm.currentTurnLocked())
+}
+
 // GetMessagesForLLM builds the compiled context for the LLM call
 // (ContextCompilation, HLD §5.2 steps 1–7).
 func (sm *SegmentedMemory) GetMessagesForLLM() []Message {
@@ -677,6 +716,10 @@ func (sm *SegmentedMemory) ResetContext() {
 	sm.contextMessages = sm.contextMessages[:0]
 	sm.summary = summaryState{}
 	sm.patternName = ""
+	sm.thinkingPrefix = nil
+	sm.foldedTurn = 0
+	sm.transientTail = ""
+	sm.turnNotes = nil
 
 	sm.fullRecount()
 	sm.tokenCountDirty = false

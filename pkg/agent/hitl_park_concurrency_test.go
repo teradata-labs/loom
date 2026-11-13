@@ -102,7 +102,7 @@ func TestPark_ConcurrentResumesExecuteTheBatchOnce(t *testing.T) {
 
 	// Exactly one resume may succeed; the other must say so rather than
 	// silently returning success for work it did not do. Which terminal the
-	// loser gets depends on where it lost — refused at the turn claim
+	// loser gets depends on where it lost — refused at the session lease
 	// (ErrSessionBusy), at the request claim (ErrUnknownRequest), or arriving
 	// after the winner finished the turn (ErrNothingParked). All are correct
 	// refusals; silence is not.

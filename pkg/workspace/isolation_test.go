@@ -37,9 +37,9 @@ func TestCreate_DirectoryIsPerOwnerAndBuiltFromTheID(t *testing.T) {
 	m := newManager(t, store)
 	ctx := context.Background()
 
-	annNamed, err := m.Create(ctx, "ann", "tera", KindScratch)
+	annNamed, err := m.Create(ctx, "ann", "proj", KindScratch)
 	require.NoError(t, err, "ann creates a workspace")
-	bobNamed, err := m.Create(ctx, "bob", "tera", KindScratch)
+	bobNamed, err := m.Create(ctx, "bob", "proj", KindScratch)
 	require.NoError(t, err, "bob creates a workspace with the same name")
 	annPersonal, err := m.EnsurePersonal(ctx, "ann")
 	require.NoError(t, err, "ann's personal workspace")
@@ -48,7 +48,7 @@ func TestCreate_DirectoryIsPerOwnerAndBuiltFromTheID(t *testing.T) {
 
 	seen := map[string]string{}
 	for label, ws := range map[string]*Workspace{
-		"ann/tera": annNamed, "bob/tera": bobNamed, "ann/personal": annPersonal, "bob/personal": bobPersonal,
+		"ann/proj": annNamed, "bob/proj": bobNamed, "ann/personal": annPersonal, "bob/personal": bobPersonal,
 	} {
 		if other, dup := seen[ws.RootPath]; dup {
 			t.Errorf("%s and %s share the directory %s", label, other, ws.RootPath)
@@ -112,9 +112,9 @@ func TestCreate_ARefusedDuplicateLeavesNoDirectory(t *testing.T) {
 	m := newManager(t, store)
 	ctx := context.Background()
 
-	_, err := m.Create(ctx, "ann", "tera", KindScratch)
+	_, err := m.Create(ctx, "ann", "proj", KindScratch)
 	require.NoError(t, err, "first create")
-	_, err = m.Create(ctx, "ann", "tera", KindScratch)
+	_, err = m.Create(ctx, "ann", "proj", KindScratch)
 	require.ErrorIs(t, err, ErrExists, "a second workspace of the same name")
 
 	entries, err := os.ReadDir(filepath.Join(m.Root, OwnerDir("ann")))

@@ -15,9 +15,11 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"sort"
@@ -28,6 +30,8 @@ import (
 	"github.com/google/uuid"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/communication"
+	"github.com/teradata-labs/loom/pkg/decision/sites"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/fabric"
 	"github.com/teradata-labs/loom/pkg/llm"
 	mcpadapter "github.com/teradata-labs/loom/pkg/mcp/adapter"
@@ -127,6 +131,11 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 		a.config.PatternConfig = DefaultPatternConfig()
 	}
 
+	// Decision layer: resolve the configured decider against the LLMs the
+	// options just installed. Off unless configured.
+	a.initDecisionRouter()
+	a.attachSkillRouteDecision()
+
 	// Initialize automatic graph memory extraction if graph memory is enabled.
 	if a.graphMemoryStore != nil && a.graphMemoryConfig != nil &&
 		a.graphMemoryConfig.Enabled && a.graphMemoryConfig.EnableExtraction {
@@ -194,7 +203,7 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 		a.memory.SetContextLimits(a.config.MaxContextTokens, a.config.ReservedOutputTokens)
 	}
 
-	// K — protected newest user turns (HLD §5.1, §9).
+	// K — the recent turns of either role a fold keeps (HLD §5.1, §9).
 	if a.config.ProtectedRecentTurns > 0 {
 		a.memory.SetProtectedRecentTurns(a.config.ProtectedRecentTurns)
 	}
@@ -270,15 +279,18 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	// Note: tool_search is registered by AgentRegistry when a global tool registry is available
 	// Individual agents don't have access to the global tool registry during construction
 
-	// recall retrieves summary-cited conversation spans (HLD §6). Registered by
-	// default — its door is printed by the summary's citations — through
-	// RegisterTool, so the WithoutBuiltinTool suppression set is honoured.
-	// An oversize result renders truncated with a tail naming where the rest
-	// is, so the producing tool itself is the only other door.
+	// query_tool_result pages a current-turn tool result whole and recall
+	// retrieves summary-cited conversation spans (HLD §6). Both are registered by
+	// default — their doors are printed by a cut result's tail and the summary's
+	// citations respectively — through RegisterTool, so the WithoutBuiltinTool
+	// suppression set is honoured.
+	queryTool := shuttle.Tool(NewQueryToolResultTool(a))
 	recallTool := shuttle.Tool(NewRecallTool(a))
 	if a.prompts != nil {
+		queryTool = shuttle.NewPromptAwareTool(queryTool, a.prompts, "tools.query_tool_result")
 		recallTool = shuttle.NewPromptAwareTool(recallTool, a.prompts, "tools.recall")
 	}
+	a.RegisterTool(queryTool)
 	a.RegisterTool(recallTool)
 
 	// task_list: the session's working checklist. Opt-in (WithTaskList, or
@@ -306,6 +318,7 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	a.checkAndRegisterTaskBoardTool()
 	a.checkAndRegisterManageSkillsTool()
 	a.checkAndRegisterLoadPatternTool()
+	a.checkAndRegisterDecideTool()
 
 	// Auto-wire the skill task emitter when both the skill subsystem AND
 	// the task subsystem are configured. The emitter is the bridge between
@@ -548,9 +561,32 @@ func WithPrompts(registry prompts.PromptRegistry) Option {
 	}
 }
 
-// WithConfig sets the agent configuration.
+// WithConfig replaces the entire agent configuration. Apply it before options
+// that set individual configuration fields.
 func WithConfig(config *Config) Option {
 	return func(a *Agent) {
+		if config == nil {
+			return
+		}
+		// Identity fields that other options write (WithName, WithDescription,
+		// WithSystemPrompt) survive a later WithConfig whose copy of them is
+		// empty. Every registry- and CLI-built agent applied WithSystemPrompt
+		// and then WithConfig with a fresh Config, and lost its system prompt;
+		// agents configured to hold a stance answered on the merits instead.
+		if prev := a.config; prev != nil {
+			if config.Name == "" {
+				config.Name = prev.Name
+			}
+			if config.Description == "" {
+				config.Description = prev.Description
+			}
+			if config.SystemPrompt == "" {
+				config.SystemPrompt = prev.SystemPrompt
+			}
+			if config.SystemPromptKey == "" {
+				config.SystemPromptKey = prev.SystemPromptKey
+			}
+		}
 		a.config = config
 	}
 }
@@ -710,6 +746,20 @@ func WithDescription(description string) Option {
 	}
 }
 
+// WithROM sets the ROM identifier used to compose the system prompt.
+func WithROM(rom string) Option {
+	return func(a *Agent) {
+		a.config.Rom = rom
+	}
+}
+
+// WithMetadata sets a copy of the agent metadata.
+func WithMetadata(metadata map[string]string) Option {
+	return func(a *Agent) {
+		a.config.Metadata = maps.Clone(metadata)
+	}
+}
+
 // WithMessageQueue enables async agent-to-agent messaging.
 // When set, agents can send/receive messages via the queue, enabling
 // fire-and-forget, request-response, and acknowledgment-based communication.
@@ -788,6 +838,16 @@ func WithSkillDiscovery(d *discovery.Discovery) Option {
 func WithSkillTaskEmitter(e *skilltasks.Emitter) Option {
 	return func(a *Agent) {
 		a.skillTaskEmitter = e
+	}
+}
+
+// WithEventLog enables the durable, tool-call-granularity execution log
+// (issue #229) for crash-resumable conversation loops. A nil store leaves
+// recording disabled — every write-ahead call becomes a no-op, and
+// ResumeSession is unavailable (returns ErrEventLogDisabled).
+func WithEventLog(store eventlog.EventLogStore) Option {
+	return func(a *Agent) {
+		a.eventLog = store
 	}
 }
 
@@ -1845,6 +1905,18 @@ func (a *Agent) getGuidanceMessage(ctx context.Context, key string, vars map[str
 			name = n
 		}
 		return fmt.Sprintf("(note: this is call %s in a row to %s with identical arguments. Read this result before calling again: change the arguments, try a different approach, or finish. Calling again is fine when the data can change between calls, for example when polling a job that is still running.)", count, name)
+	case "step_results_too_large":
+		count := "these"
+		if c, ok := vars["count"].(string); ok && c != "" {
+			count = c
+		}
+		return fmt.Sprintf("These %s tool results, from one step, were together too large for the context, so they were removed. Each call ran: do not repeat an action that changed something. Call fewer tools at once, or narrow each call (a range, a filter, LIMIT), and continue.", count)
+	case "step_results_too_large_at_synthesis":
+		count := "these"
+		if c, ok := vars["count"].(string); ok && c != "" {
+			count = c
+		}
+		return fmt.Sprintf("These %s tool results, from the last step, were together too large for the context, so they were removed. Each call ran. Answer from what you had before them, and say which of these results you could not read.", count)
 	default:
 		return "An unexpected situation occurred. Please try again."
 	}
@@ -2003,15 +2075,7 @@ func truncatePreview(s string) string {
 // telemetry — shared by the three public chat entry points. See chatParams for
 // how each entry point tailors span name, multimodal content, and progress
 // reporting.
-func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, p chatParams) (*Response, error) {
-	// One turn at a time in a session, whoever runs it: claimed before the
-	// session is loaded or written, released on every way out.
-	endTurn, err := a.takeTurn(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer endTurn()
-
+func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, p chatParams) (_ *Response, retErr error) {
 	// Providers build the request exclusively from ContentBlocks when present,
 	// dropping Content — so an image-only block set would silently send the
 	// image without the question text. Keep userMessage truly canonical by
@@ -2084,6 +2148,26 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 
 	// Get or create session with agent metadata for proper ReferenceStore namespacing
 	session := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+
+	// With an event log, one process at a time drives a session's loop
+	// (session_lease.go): a concurrent turn or crash resume would otherwise
+	// record events and dispatch calls at the same steps. Taken after the
+	// session exists, because the lease row references it.
+	ctx, releaseLease, err := a.holdSessionLease(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLease()
+	defer func() { retErr = leaseLostError(ctx, retErr) }()
+
+	// Another agent object may have taken a turn in the session, or rewound
+	// it, since this object loaded its copy: the copy is then dropped and
+	// loaded again here, under the lease (session_turns.go). The turn is
+	// counted on every way out, before the lease is released.
+	if a.freshCopy(ctx, sessionID) {
+		session = a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	}
+	defer a.countTurn(ctx, sessionID)
 
 	// A session holding backend leases from a previous turn starts this turn
 	// in the RESOURCE_HOLDER class — the previous turn's SlotInfo died with
@@ -2174,6 +2258,26 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// Run conversation loop
 	response, err := a.runConversationLoop(agentCtx)
 
+	// Ledger-grounded lesson pass (PR #357): mine verified error→fix
+	// transitions from the tool ledger. Runs at the end of every Chat()
+	// call — i.e. per USER MESSAGE, not per conversation — because that is
+	// where the ledger drains, so only within-turn transitions are
+	// mineable. Runs regardless of outcome: a failed turn may still contain
+	// verified intermediate fixes.
+	if a.enableGraphMemoryExtraction {
+		a.graphExtractionWG.Add(1)
+		go func() {
+			defer a.graphExtractionWG.Done()
+			// Consumes the tool ledger AND the error-lane injection record
+			// (outcome credit) — no synchronous clear here, or the async
+			// pass would race with it and lose the credit evidence.
+			a.extractLessonsAtEnd(context.WithoutCancel(ctx), sessionID)
+		}()
+	} else {
+		// Error-triggered lesson tracking is per-conversation state.
+		a.clearErrorLessonState(sessionID)
+	}
+
 	// Close the turn's recorded task, if the runtime recorded one. Deferred
 	// until after the loop so the task spans the whole turn, and run even on
 	// error — a turn that failed still finished, and leaving the row IN_PROGRESS
@@ -2261,12 +2365,17 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// call's Usage (last-turn); intermediate tool-use turns already wrote
 	// their own rows above, so SUM(messages.cost) over the session equals
 	// the whole conversation's cost. A turn a tool ended has no final call:
-	// its words were stored with the call that ended it.
+	// its words were stored with the call that ended it, and the loop pruned
+	// that call's step when it resolved (pruneStepIfResolved), so the reply is
+	// not reported as persisted here and the turn's events are kept.
+	replyPersisted := false
 	if _, ended := response.Metadata["ended_by"]; !ended {
-		a.appendMessage(ctx, session, Message{
+		_, replyPersisted = a.appendMessage(ctx, session, Message{
 			Role: "assistant",
-			// Turn-ending message: thinking text rides for persistence; blocks
-			// would be stripped by the next turn's compile, so none are carried.
+			// Turn-ending message: thinking text rides for persistence; no blocks
+			// are carried, as no later call of this turn replays them. (Settled
+			// tool-loop messages keep theirs while the context before them is
+			// unchanged: thinkingPrefix in context_compilation.go.)
 			Content:           response.Content,
 			Thinking:          response.Thinking,
 			AgentID:           a.GetID(), // Track which agent generated this response
@@ -2284,6 +2393,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 			Effort:              response.Usage.Effort,
 		}, false)
 	}
+	a.pruneFinishedTurn(ctx, session.ID, replyPersisted)
 
 	// Persist session
 	if err := a.memory.PersistSession(ctx, session); err != nil {
@@ -2375,6 +2485,17 @@ func (a *Agent) recordConversationMetrics(sessionID string, response *Response, 
 }
 
 // addUsage folds one LLM call's usage into a running turn total.
+// carryFoldCost is a call's usage with the cost of the fold calls before it
+// added: the money and the output, so a row's cost is what was spent to reach
+// it. The input figures stay the call's own, which is the prompt it sent.
+func carryFoldCost(u, fold Usage) Usage {
+	u.CostUSD += fold.CostUSD
+	u.OutputTokens += fold.OutputTokens
+	u.TotalTokens += fold.TotalTokens
+	u.ThinkingTokens += fold.ThinkingTokens
+	return u
+}
+
 func addUsage(dst *Usage, u Usage) {
 	// RateLimitTokens stays zero until some call sets it (so a turn of calls
 	// that never set it still equals their plain sum); once any call does, it
@@ -2388,6 +2509,9 @@ func addUsage(dst *Usage, u Usage) {
 	dst.TotalTokens += u.TotalTokens
 	dst.CacheReadInputTokens += u.CacheReadInputTokens
 	dst.CacheCreationInputTokens += u.CacheCreationInputTokens
+	dst.CacheCreation1hInputTokens += u.CacheCreation1hInputTokens
+	dst.CacheCreation5mInputTokens += u.CacheCreation5mInputTokens
+	dst.ThinkingTokens += u.ThinkingTokens
 	dst.CostUSD += u.CostUSD
 }
 
@@ -2410,21 +2534,41 @@ func (a *Agent) observePromptUsage(session *Session, u Usage) {
 // event (HLD §4.5). Persist failures are logged, never fatal.
 //
 // A tool result is bounded here, at the door, and nowhere else: above the
-// threshold it enters as its first bytes plus the tail that names the file
-// holding the whole of it (§4.1), and the agent reads that file when it needs
-// the rest. What enters memory, what is stored and what the model is sent are
+// threshold it enters as its first bytes plus the tail (§4.1). The whole of it
+// is kept for this turn; when query_tool_result is registered the tail names
+// the result's tool_use_id, and the agent pages the rest with it. What enters memory, what is stored and what the model is sent are
 // then the same bytes, so nothing is ever cut, stubbed or re-rendered later —
 // the context only grows, and the fold is the only thing that changes it.
 func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message, turnStart bool) (Message, bool) {
+	// A new turn frees the last turn's whole results: they are held for the
+	// turn that produced them only.
+	if turnStart && a.memory != nil {
+		a.memory.dropWhole(session.ID)
+	}
 	// The whole of a bounded result is kept for this turn, out of the context,
-	// for a host tool that stages it by message id (InTurnPayload).
+	// for query_tool_result and for a host tool that stages it by id
+	// (InTurnPayload, InTurnPayloadByToolUseID).
 	var whole string
 	if msg.Role == "tool" && a.memory != nil && !a.memory.exempt(toolNameOf(session, msg.ToolUseID)) {
-		bounded := SpillAndTruncateToolRow(msg.Content, a.memory.thresholdOrDefault(), a.memory.toolSnapshotDir, msg.ToolUseID)
+		threshold := a.memory.thresholdOrDefault()
+		// The tail names query_tool_result only when the agent can call it:
+		// it is registered at construction unless suppressed.
+		pageBy := ""
+		if msg.ToolUseID != "" && a.tools != nil && a.tools.IsRegistered("query_tool_result") {
+			pageBy = msg.ToolUseID
+		}
+		bounded := boundToolRow(msg.Content, threshold, pageBy)
 		if bounded != msg.Content {
 			whole = msg.Content
 		}
 		msg.Content = bounded
+		// The raw result record is bounded with its content: the store drops a
+		// record over the bound, and memory holds the same row the store does.
+		if msg.ToolResult != nil {
+			if raw, err := json.Marshal(msg.ToolResult); err != nil || len(raw) > threshold {
+				msg.ToolResult = nil
+			}
+		}
 	}
 	// A replay/import override (WeaveRequest.occurred_at → WithOccurredAt)
 	// anchors every row persisted during the call at the conversation's
@@ -2465,9 +2609,8 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 	}
 
 	if whole != "" {
-		if id, err := strconv.ParseInt(msg.ID, 10, 64); err == nil {
-			a.memory.keepWhole(session.ID, msg.Turn, id, whole)
-		}
+		id, _ := strconv.ParseInt(msg.ID, 10, 64)
+		a.memory.keepWhole(session.ID, msg.Turn, id, msg.ToolUseID, whole)
 	}
 
 	session.AddMessage(ctx, msg)
@@ -2550,6 +2693,27 @@ func (a *Agent) InTurnPayload(sessionID string, messageID int64) (string, error)
 	return "", fmt.Errorf("%w: message %d", ErrNotThisTurn, messageID)
 }
 
+// InTurnPayloadByToolUseID returns the whole of the tool result answering
+// toolUseID iff it belongs to the session's current turn — the id the model
+// sees on the result and in its truncation tail. Any other case is
+// ErrNotThisTurn.
+func (a *Agent) InTurnPayloadByToolUseID(sessionID, toolUseID string) (string, error) {
+	session, ok := a.memory.GetSession(sessionID)
+	if !ok || session == nil || toolUseID == "" {
+		return "", fmt.Errorf("%w: tool_use_id %q", ErrNotThisTurn, toolUseID)
+	}
+	turn := sessionCurrentTurn(session)
+	if whole, ok := a.memory.wholeOfUse(sessionID, turn, toolUseID); ok {
+		return whole, nil
+	}
+	if m, ok := session.FindMessage(func(m Message) bool {
+		return m.Role == "tool" && m.ToolUseID == toolUseID && m.Turn == turn
+	}); ok {
+		return m.Content, nil
+	}
+	return "", fmt.Errorf("%w: tool_use_id %q", ErrNotThisTurn, toolUseID)
+}
+
 // SetOffloadExemptTools names the tools whose results enter the conversation
 // whole, for existing and future sessions: the arrival bound does not apply to
 // them. The set replaces the previous one.
@@ -2576,6 +2740,21 @@ type Response struct {
 	// An embedder metering a turn must read this, not Usage: a turn that ran
 	// N tool-loop iterations has N−1 calls that Usage does not represent.
 	TurnUsage Usage
+
+	// TurnLLMCalls is the number of successful LLM calls that TurnUsage sums:
+	// every call of the conversation loop (tool-loop iterations, the
+	// empty-response and hygiene retries, the final synthesis). A scripted
+	// replay turn (WithScriptedResponse) makes no call and counts 0.
+	// Orchestration reports it as the agent's LLM call count; one turn with N
+	// tool-loop iterations is N+ calls, not one.
+	//
+	// Not counted, here or in TurnUsage: LLM calls made outside the
+	// conversation loop's provider call. Examples are graph-memory recall
+	// (extractSearchQuery, rerankMemories), graph-memory extraction and lesson
+	// mining (both in the background), the memory compressor, segmented-memory
+	// reranking, the skills router, and the pattern intent classifier and
+	// reranker.
+	TurnLLMCalls int
 
 	// ToolExecutions contains tools that were executed
 	ToolExecutions []ToolExecution
@@ -2772,9 +2951,11 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 	turnCount := 0
 	toolExecutionCount := 0
 	var allToolExecutions []ToolExecution
+	turnCalls := 0                              // count of the calls in turnUsage → Response.TurnLLMCalls
 	emptyRetried := false                       // one-shot flag: retry empty LLM response at most once per conversation
 	foldPending := false                        // in-loop fold: this call carries the fold instruction; its reply is the summary
-	foldRetries := 0                            // malformed fold replies re-asked at most once; then the pressure path is the failsafe
+	foldRetries := 0                            // unusable fold replies asked again once; then the step goes on unfolded
+	var foldUsage Usage                         // what fold calls cost; no row of their own, so the next row the loop writes carries it
 	hygieneRetries := 0                         // capped count of REQUIRE_FIX retries the end-of-turn auditor has triggered
 	var hygieneLast *hygiene.EnforcementOutcome // last outcome, surfaced into Response.Metadata
 	var prevToolNames []string                  // names advertised on this turn's previous provider call; nil before the first
@@ -2806,25 +2987,21 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 	{
 		msgs := session.GetMessages()
 		for i := len(msgs) - 1; i >= 0; i-- {
-			if msgs[i].Role == "user" {
+			if msgs[i].Role == "user" && !IsSystemReminder(msgs[i]) {
 				a.evaluateLazyTools(msgs[i].Content)
 				break
 			}
 		}
 	}
 
-	// Inject graph memory context (if enabled and available). A resumed turn
-	// skips it: the loop is being RE-entered for a turn that already got its
-	// context block before it parked, so injecting again would duplicate the
-	// block in the prompt and pay a second recall round-trip per resume.
-	// A resumed turn already ran this once — but only if the block SURVIVED.
-	// injectGraphMemoryContext appends through Session.AddMessage, which is
-	// in-memory only and never persisted, so a resume in a fresh process finds
-	// nothing there. Suppressing on "is a resume" alone would leave exactly
-	// the turn carrying the human-approved action with no recall at all.
-	if !isResumedTurn(ctx) || !hasGraphMemoryContext(session) {
-		a.injectGraphMemoryContext(ctx, session)
-	}
+	// Recall graph memory for this turn (if enabled and available). The note
+	// rides this turn's LLM calls as a <system-reminder> user message
+	// (withReminder: pinned after the turn's user message for the rest of the
+	// turn), never the stored session: it changes with every user message, and
+	// as a system message it would land in the provider's system field at the
+	// head of the request and miss the prompt cache on every call. A resumed
+	// turn recalls again, since nothing of it was stored.
+	memoryNote := a.graphMemoryNote(ctx, session)
 
 	// Extract the incoming user message only after recall, in parallel with the LLM
 	// call. A resume has no new user message, so it must not extract again.
@@ -2838,9 +3015,29 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 		}()
 	}
 
+	// stepIndex is the durable execution-event-log step counter for this
+	// invocation, read once at loop entry (see EventLogStore.NextStepIndex)
+	// and advanced once per loop iteration (see thisStep below).
+	stepIndex, stepErr := a.currentStepIndex(ctx, session.ID)
+	if stepErr != nil {
+		return nil, fmt.Errorf("reading the execution-event step counter: %w", stepErr)
+	}
+
 	// Conversation loop
 	for turnCount < a.config.MaxTurns && toolExecutionCount < a.config.MaxToolExecutions {
+		if leaseErr := sessionLeaseLost(ctx); leaseErr != nil {
+			return nil, leaseErr
+		}
 		turnCount++
+
+		// thisStep is captured once per iteration, before any branch
+		// (continue/return/fall-through) can run, so exactly one step_index
+		// is consumed per iteration regardless of which exit path it takes.
+		// See the two `continue` statements below in the zero-tool-call
+		// branch: neither reaches a loop-tail increment, so the increment
+		// must happen here instead.
+		thisStep := stepIndex
+		stepIndex++
 
 		// Record turn start on conversation_loop span
 		span.AddEvent("turn.started", map[string]interface{}{
@@ -2856,21 +3053,24 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 		// === FEATURE INTEGRATION: Soft Reminders ===
 		// Compute reminders if approaching limits (non-intrusive, doesn't remove
 		// tools). Thresholds: 75% of max (but minimum of 10 tools / 8 turns).
-		// The reminder is applied transiently at the provider call — appended as
-		// a trailing system message, never onto the ROM message (which would
-		// invalidate the ROM cache prefix at exactly the high-pressure moment)
-		// and never persisted, so it survives any relief recompile of messages.
-		softReminder := ""
+		// The reminder is added at the provider call (withReminder): pinned as a
+		// <system-reminder> user message for the rest of the turn, never onto
+		// the ROM message (which would invalidate the ROM cache prefix at
+		// exactly the high-pressure moment) and never persisted. Each budget
+		// reminder is sent once per turn, on the first call that crosses its
+		// threshold (TurnReminder): its count is the one at that call.
+		reminders := []TurnReminder{{Kind: ReminderGraphMemory, Text: memoryNote}}
 		if session.SegmentedMem != nil {
 			// Check tool execution reminder
 			toolReminder := buildSoftReminder(toolExecutionCount, a.config.MaxToolExecutions)
 			// Check turn count reminder
 			turnReminder := buildTurnReminder(turnCount, a.config.MaxTurns)
 
-			// Combine reminders if both are active
-			softReminder = toolReminder + turnReminder
+			reminders = append(reminders,
+				TurnReminder{Kind: ReminderToolBudget, Text: toolReminder},
+				TurnReminder{Kind: ReminderTurnBudget, Text: turnReminder})
 
-			if softReminder != "" {
+			if toolReminder != "" || turnReminder != "" {
 				span.AddEvent("soft_reminder.added", map[string]interface{}{
 					"tool_count":        toolExecutionCount,
 					"turn_count":        turnCount,
@@ -2884,11 +3084,23 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 			}
 		}
 
-		// The repeat-call note from the last tool batch rides this provider call
-		// only (see withReminder). The orchestrator is per turn, so an unsent note
-		// cannot reach a later turn.
+		// The repeat-call note from the last tool batch is sent on this provider
+		// call, and stays where it was sent for the rest of the turn (see
+		// withReminder). It is an event note: a later batch's hint is sent too.
+		// The orchestrator is per turn, so an unsent note cannot reach a later
+		// turn.
 		if note := recovery.takeRepeatHint(); note != "" {
-			softReminder = strings.TrimSpace(softReminder + "\n" + note)
+			reminders = append(reminders, TurnReminder{Text: note})
+		}
+
+		// The task list (the opt-in task_list tool) goes first, as an event
+		// note: it is rendered again for every provider call, so a list that
+		// changed since the last pinned copy is sent again after the rows that
+		// changed it, and an unchanged list is not repeated.
+		if session.Tasks != nil {
+			if block := session.Tasks.Render(taskListRenderBudget); block != "" {
+				reminders = append([]TurnReminder{{Text: block}}, reminders...)
+			}
 		}
 
 		// Emit LLM generation progress
@@ -2905,7 +3117,12 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 		// part of the compiled artifact and feed releasePressure's estimate.
 		// Recomputed per provider call, which covers every registration change.
 		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
-			segMem.SetAdvertisedToolsBytes(advertisedToolsBytes(tools))
+			a.setAdvertisedTools(segMem, tools)
+			// The reminders known before relief runs: the recall note, the soft
+			// reminders and the repeat hint. Reminders the turn already sent are
+			// compiled or not sent again; the rest count as the pending tail
+			// until sendChat pins them.
+			segMem.SetTransientTail(reminders...)
 		}
 
 		// Mutation-debug: the per-session tool projection about to be advertised
@@ -2922,75 +3139,40 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 				zap.Strings("advertised", advertised))
 		}
 
-		// Relief runs at compile, before the send: ReleasePressure self-gates on
-		// loom's own estimate (§5.1) — a no-op under the start mark, otherwise it
-		// sheds to the release mark. On a shed, recompile messages and the
-		// advertised tool set so a fold-deactivated skill's tools do not linger.
-		// Declared-boundary fold first: the model marked a seam and the
-		// droppable region cleared the economics gate. A declared fold that
-		// sheds enough spares the pressure path below entirely.
-		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
-			if shed, estimate := segMem.ReleaseDeclared(ctx); shed {
-				zap.L().Info("declared fold: shed before send",
-					zap.String("session_id", session.ID),
-					zap.Int("estimate_tokens", estimate))
-				messages = session.GetMessages()
-				tools = a.advertisedTools(session)
-				tools = recovery.activeTools(tools)
-				segMem.SetAdvertisedToolsBytes(advertisedToolsBytes(tools))
-			}
-		}
-		// In-loop fold first: past the start mark, the next call carries the
-		// fold instruction and its reply is consumed as the summary — the
-		// agent summarises itself on its own warm cache. The pressure path
-		// below stays as the failsafe, entered only after the in-loop fold
-		// has failed its retries.
-		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldPending && foldRetries < 2 && segMem.NeedsFold() {
+		// The in-loop fold sheds the settled past before a send: past G, the
+		// next call carries the fold instruction and its reply is consumed as
+		// the summary — the agent summarises itself on its own warm cache. The
+		// step in flight is fitted to the window below (fitStepToWindow).
+		// A prompt the provider still refuses as too long is answered where the
+		// refusal happens: one relief pass and one resend, then the step's
+		// results replaced and one more.
+		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldPending && foldRetries < 2 && !scriptedTurn(ctx) && segMem.NeedsFold() {
 			foldPending = true
 			zap.L().Info("inloopFold: armed",
 				zap.String("session_id", session.ID),
 				zap.Int("attempt", foldRetries+1))
-		}
-		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldPending {
-			shed, estimate, target := segMem.ReleasePressure(ctx, 0)
-			if shed {
-				zap.L().Info("relief: shed before send",
-					zap.String("session_id", session.ID),
-					zap.Int("estimate_tokens", estimate),
-					zap.Int("target_tokens", target))
-				messages = session.GetMessages()
-				tools = a.advertisedTools(session)
-				tools = recovery.activeTools(tools)
-				segMem.SetAdvertisedToolsBytes(advertisedToolsBytes(tools))
-			}
+			span.AddEvent("fold.armed", map[string]interface{}{"turn": turnCount, "attempt": foldRetries + 1})
 		}
 
-		// withReminder appends the transient tail — task-list block first,
-		// then the turn's soft reminder and any tool-change note — as one
-		// trailing message on a copy: transient, past every cache breakpoint,
-		// never stored, carried by both the normal send and the recovery
-		// resend. The task block is re-rendered every iteration, so a status
-		// update between calls changes only this trailing message and no
-		// cached byte.
-		taskBlock := ""
-		if session.Tasks != nil {
-			taskBlock = session.Tasks.Render(taskListRenderBudget)
-		}
+		// withReminder adds the reminder notes — the graph memory recall note,
+		// the turn's soft reminder and, with behavior.tool_change_note on, the
+		// tool-set delta — to the messages of this send. With segmented memory
+		// they are pinned (PinTurnNotes): sent as a <system-reminder> user
+		// message after the turn's rows so far, and kept at that position for
+		// the rest of the turn, so a later call never removes what an earlier
+		// one sent before the model's thinking (the provider rejects a
+		// replayed thinking block whose preceding messages changed). A
+		// reminder the turn already sent is not sent again (TurnReminder).
+		// Both the normal send and the recovery resend go through here.
+		// Without segmented memory the notes ride a trailing message on a copy
+		// (withSystemReminder).
 		withReminder := func(msgs []Message, toolNote string) []Message {
-			tail := strings.TrimSpace(taskBlock + "\n\n" + softReminder + "\n" + toolNote)
-			if tail == "" {
-				return msgs
+			rs := append(reminders[:len(reminders):len(reminders)], TurnReminder{Text: toolNote})
+			if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
+				segMem.PinTurnNotes(rs...)
+				return session.GetMessages()
 			}
-			out := make([]Message, len(msgs), len(msgs)+1)
-			copy(out, msgs)
-			// USER role, never system: gateways fold trailing system-role
-			// messages into the Anthropic system parameter at the HEAD of the
-			// request, where this mutating block would invalidate every cache
-			// segment on every call. A trailing user message stays in place —
-			// after the till-NOW breakpoint, outside every cached segment.
-			// The reminder tag marks it as harness state, not a user ask.
-			return append(out, Message{Role: "user",
-				Content: "<system-reminder>\n" + tail + "\n</system-reminder>"})
+			return withSystemReminder(msgs, reminderTexts(rs)...)
 		}
 
 		// sendChat is the one provider call of this iteration. With
@@ -2999,16 +3181,38 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 		// refused send is reported again by the resend instead of being swallowed.
 		// A pending in-loop fold rides every send of this iteration, the
 		// context-too-long resend included: its reply is the summary.
+		// A fold call sends the settled context — everything before the
+		// pending pair — and the fold instruction. The summary covers the
+		// settled past and the fold keeps the pending pair whole, so the call
+		// need not carry the step's results: it is the previous call's request
+		// exactly, read whole from the cache, and a step that returned more
+		// than the window holds can never reach a fold call.
 		outgoing := func(toolNote string) []Message {
-			msgs := withReminder(messages, toolNote)
 			if foldPending {
-				msgs = append(msgs, Message{Role: "user", Content: foldInstruction})
+				if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
+					// No reminder is pinned on a fold call: one pinned here
+					// would sit after the pending pair, outside the previous
+					// request. The next send pins what is due.
+					return append(segMem.SettledMessagesForLLM(),
+						Message{Role: "user", Content: a.foldAsk(ctx)})
+				}
 			}
-			return msgs
+			return withReminder(messages, toolNote)
+		}
+		// A fold call's reply is the harness's, never the user's: it is sent
+		// with no progress callback, so the summary is not streamed out.
+		callCtx := Context(ctx)
+		if foldPending {
+			if ac, ok := ctx.(*agentContext); ok {
+				quiet := *ac
+				quiet.progressCallback = nil
+				callCtx = &quiet
+			}
 		}
 		sendChat := func(ts []shuttle.Tool) (*LLMResponse, error) {
 			if !a.config.ToolChangeNote {
-				return a.chatWithRetry(ctx, outgoing(""), ts)
+				msgs := outgoing("")
+				return a.chatWithRetry(a.foldedTurnCtx(callCtx, session, msgs), msgs, ts)
 			}
 			names := make([]string, 0, len(ts))
 			for _, t := range ts {
@@ -3022,18 +3226,37 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 			if note != "" {
 				span.AddEvent("tools.changed", map[string]interface{}{"note": note})
 			}
-			resp, err := a.chatWithRetry(ctx, outgoing(note), ts)
+			msgs := outgoing(note)
+			resp, err := a.chatWithRetry(a.foldedTurnCtx(callCtx, session, msgs), msgs, ts)
 			if err == nil {
 				prevToolNames = names
 			}
 			return resp, err
 		}
 
-		// Call LLM. Relief is proactive (above) — loom keeps the context under its
-		// own window. The provider refusal is only a backstop: if a clean
-		// context-too-long still comes back (loom's estimate under-counted), shed
-		// and resend once; a second refusal ends the turn with the recoverable
-		// context_exhausted error.
+		// The step in flight must fit the provider's window (fitStepToWindow).
+		// A fold call does not carry it.
+		if !foldPending && !scriptedTurn(ctx) {
+			note := ""
+			if a.config.ToolChangeNote && prevToolNames != nil {
+				names := make([]string, 0, len(tools))
+				for _, t := range tools {
+					names = append(names, t.Name())
+				}
+				note = toolDeltaNote(prevToolNames, names)
+			}
+			// The turn's other reminders are the pending tail the count already
+			// holds (SetTransientTail); the tool-change note is not among them.
+			if a.fitStepToWindow(ctx, session, "step_results_too_large", len(note), span, turnCount) {
+				messages = session.GetMessages()
+			}
+		}
+
+		// Call LLM. The in-loop fold keeps the settled context under G, and the
+		// check above keeps the step in flight inside the provider's window. The
+		// provider refusal is a backstop: on a context-too-long, shed and resend
+		// once, then replace the step's results; a refusal after that ends the
+		// turn with the recoverable context_exhausted error.
 		//
 		// Generation-free replay (WeaveRequest.replay_assistant_message): when a
 		// scripted assistant turn is threaded through the context, substitute it
@@ -3045,10 +3268,18 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 		// override is ignored (falls through to a normal provider call).
 		var llmResp *LLMResponse
 		var err error
+		providerCalled := true // false for a scripted replay: no call to count
 		if scripted, ok := scriptedResponseFromContext(ctx); ok && strings.TrimSpace(scripted) != "" {
 			llmResp = &LLMResponse{Content: scripted, StopReason: "end_turn"}
+			providerCalled = false
 		} else {
+			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.llm.Model()); intentErr != nil {
+				return nil, fmt.Errorf("recording LLM call intent: %w", intentErr)
+			}
 			llmResp, err = sendChat(tools)
+			if err == nil {
+				a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+			}
 		}
 		if err != nil && errors.Is(err, llm.ErrContextTooLong) {
 			if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
@@ -3064,9 +3295,40 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 				tools = a.advertisedTools(session)
 				tools = recovery.activeTools(tools)
 				if segMem2, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem2 != nil {
-					segMem2.SetAdvertisedToolsBytes(advertisedToolsBytes(tools))
+					a.setAdvertisedTools(segMem2, tools)
 				}
+				// Same logical step: a resend after ErrContextTooLong is the
+				// same LLM call with a shorter context, so it reuses the
+				// intent already recorded at thisStep (re-recording it with
+				// the new message count would conflict) and records only
+				// the result.
 				llmResp, err = sendChat(tools)
+				if err == nil {
+					a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+				}
+				// Still refused, and the step in flight has results: they are
+				// what does not fit, and no relief may remove them. They are
+				// replaced with a note saying so — each call ran; call fewer
+				// at once, or narrower — and the model re-plans on one more
+				// send, instead of the turn ending. A fold call sends no
+				// results, so a refused fold call replaces none.
+				if err != nil && errors.Is(err, llm.ErrContextTooLong) && !foldPending {
+					if segMem3, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem3 != nil {
+						if n := segMem3.InFlightResults(); n > 0 {
+							note := a.getGuidanceMessage(ctx, "step_results_too_large", map[string]interface{}{"count": strconv.Itoa(n)})
+							replaced := segMem3.ReplaceInFlightResults(ctx, note)
+							zap.L().Warn("context too long: the step's results did not fit; replaced with a note, resending once",
+								zap.String("session_id", session.ID),
+								zap.Int("results", replaced))
+							span.AddEvent("turn.step_results_replaced", map[string]interface{}{"turn": turnCount, "results": replaced})
+							messages = session.GetMessages()
+							llmResp, err = sendChat(tools)
+							if err == nil {
+								a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+							}
+						}
+					}
+				}
 				if err != nil && errors.Is(err, llm.ErrContextTooLong) {
 					zap.L().Error("context too long after relief: turn ends",
 						zap.String("session_id", session.ID),
@@ -3086,7 +3348,24 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 			return nil, fmt.Errorf("LLM call failed: %w", err)
 		}
 		addUsage(&turnUsage, llmResp.Usage)
-		a.observePromptUsage(session, llmResp.Usage)
+		if providerCalled {
+			turnCalls++
+		}
+		// Calibration compares what a call billed with loom's count of the
+		// context it sent. A fold call sends only the settled context, not the
+		// compiled whole, so it is left out rather than skew the factor.
+		if !foldPending {
+			a.observePromptUsage(session, llmResp.Usage)
+		}
+		// A fold call writes no row. What it cost rides on the row this call
+		// writes, so the session's rows still sum to what the turn spent. The
+		// prompt figures stay this call's own: they measure what was sent.
+		if foldPending {
+			addUsage(&foldUsage, llmResp.Usage)
+		} else if foldUsage != (Usage{}) {
+			llmResp.Usage = carryFoldCost(llmResp.Usage, foldUsage)
+			foldUsage = Usage{}
+		}
 
 		// Record LLM response on conversation_loop span
 		llmEvent := map[string]interface{}{
@@ -3244,20 +3523,21 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 
 		// In-loop fold reply: consumed by the harness — parsed, applied,
 		// never appended, never streamed onward, never returned. The loop
-		// continues on the collapsed context. A model that answered with
-		// tool calls instead ignored the instruction: execute them normally
-		// and re-arm at the next seam. A malformed reply is re-asked once;
-		// after that the pressure path is the failsafe.
+		// continues on the collapsed context. A reply that is not a summary —
+		// malformed, or tool calls made without the step's results the fold
+		// call left out — is discarded and asked again once; after two the
+		// step goes on unfolded and the fold re-arms at the next seam.
 		if foldPending {
 			foldPending = false
-			if len(llmResp.ToolCalls) == 0 {
-				if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
+			if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
+				if len(llmResp.ToolCalls) == 0 {
 					if summary, okParse := parseFoldReply(llmResp.Content); okParse {
 						if applied, estimate := segMem.ApplyFoldReply(ctx, summary); applied {
 							foldRetries = 0
 							zap.L().Info("inloopFold: applied",
 								zap.String("session_id", session.ID),
 								zap.Int("estimate_tokens", estimate))
+							span.AddEvent("fold.applied", map[string]interface{}{"turn": turnCount, "estimate_tokens": estimate})
 							messages = session.GetMessages()
 							tools = a.advertisedTools(session)
 							tools = recovery.activeTools(tools)
@@ -3265,21 +3545,32 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 							continue
 						}
 					}
-					foldRetries++
-					zap.L().Warn("inloopFold: reply unusable — will retry or fall back to pressure relief",
-						zap.String("session_id", session.ID),
-						zap.Int("fold_retries", foldRetries))
-					continue
 				}
+				foldRetries++
+				zap.L().Warn("inloopFold: reply unusable — asked again, or the step goes on unfolded",
+					zap.String("session_id", session.ID),
+					zap.Int("fold_retries", foldRetries),
+					zap.Bool("tool_calls", len(llmResp.ToolCalls) > 0))
+				span.AddEvent("fold.unusable", map[string]interface{}{"turn": turnCount, "fold_retries": foldRetries})
+				continue
 			}
-			// Tool calls came back: the model kept working. Fall through and
-			// execute them; the fold re-arms at the next seam.
+		} else {
+			// A step that went on unfolded clears the count: the fold is asked
+			// for again at the next seam.
 			foldRetries = 0
 		}
 
 		// If LLM returned text (no tool calls), we're done — unless the response
 		// is empty, in which case we retry once with a nudge message.
 		if len(llmResp.ToolCalls) == 0 {
+			// Zero tool calls means this step is fully resolved the instant
+			// the LLM responds — there is no tool_call_intent to await a
+			// result for. Prune here, before any of this branch's three
+			// exits (two `continue` retries below, or the final `return`),
+			// since none of them reach the loop-tail prune call. No tool rows
+			// belong to this step, so there is nothing whose durability to
+			// check.
+			a.pruneStepIfResolved(ctx, session.ID, thisStep, true)
 			if strings.TrimSpace(llmResp.Content) == "" && !emptyRetried {
 				// One-shot retry: nudge the LLM to produce a response.
 				emptyRetried = true
@@ -3347,6 +3638,7 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 				Content:        content,
 				Usage:          llmResp.Usage,
 				TurnUsage:      turnUsage,
+				TurnLLMCalls:   turnCalls,
 				ToolExecutions: allToolExecutions,
 				Thinking:       llmResp.Thinking,
 				Metadata:       meta,
@@ -3386,7 +3678,7 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 		// assistantPersisted alone reports success for a batch that was never
 		// written anywhere — exactly the stranding this gate exists to stop.
 		if a.hitlPark != nil && assistantPersisted && a.memory.HasStore() {
-			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage); parkErr != nil {
+			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage, tools); parkErr != nil {
 				return nil, parkErr
 			}
 		}
@@ -3417,6 +3709,7 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 			tools:              &tools,
 			recovery:           recovery,
 			turnDedup:          make(map[string]*shuttle.Result),
+			stepIndex:          thisStep,
 			parkableTail:       a.hitlPark != nil && assistantPersisted && a.memory.HasStore(),
 			batchIDCount:       batchIDCount,
 		}
@@ -3435,14 +3728,48 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 
 		// Resource-await park (park_resource.go): calls held during dispatch
 		// end the turn HERE, after every other call's row and sidecar landed.
+		// It runs before the lesson lane so the park sees the batch tail
+		// exactly as it did before lessons existed; a parked turn ends here
+		// and re-queries the lesson partition on resume instead.
 		if parkErr := a.maybeParkResourceBatch(ctx, session, st, llmResp); parkErr != nil {
 			return nil, parkErr
 		}
+
+		// Error-triggered lesson recall: failures in this batch re-query the
+		// lesson partition with the error text, so a lesson whose trigger is
+		// the error itself (invisible to the conversation-start lane, which
+		// matches task wording) lands right before the model's retry turn.
+		// A turn a tool ended has no retry turn, so it recalls none.
+		if len(st.errTexts) > 0 && st.endedBy == "" {
+			a.injectErrorLessons(ctx, session, st.errTexts)
+		}
+
+		// This step's batch finished dispatching inline (the common, non-crash
+		// path), so the step is NORMALLY fully resolved and carries no further
+		// replay value. A step that ended in an ExecutionGap or a parked HITL
+		// batch never reaches this line (the loop returns/parks earlier), so
+		// its events are correctly retained.
+		//
+		// "Normally" is the whole point: this line is also reached when the
+		// MaxToolExecutions break above stopped the per-call loop partway
+		// through the batch, so not every call got a row — and any of the
+		// fail-open result/persist writes inside dispatchOneCall can have
+		// silently failed. Whether the step is actually resolved is therefore
+		// not knowable from here, which is why pruneStepIfResolved verifies
+		// intent↔result pairing against the log itself before deleting
+		// anything rather than trusting this call site. It also needs the
+		// batch's rows to be durable: if the assistant message or a tool row
+		// failed to persist, a resume after a crash reads a session without
+		// them and must find this step's events to avoid re-running a call.
+		a.pruneStepIfResolved(ctx, session.ID, thisStep, assistantPersisted && !st.rowNotPersisted)
+
+		// A tool that ends the turn ends it here, after its batch is recorded.
 		if st.endedBy != "" {
 			return &Response{
 				Content:        llmResp.Content,
 				Usage:          llmResp.Usage,
 				TurnUsage:      turnUsage,
+				TurnLLMCalls:   turnCalls,
 				ToolExecutions: allToolExecutions,
 				Thinking:       llmResp.Thinking,
 				Metadata: map[string]interface{}{
@@ -3457,7 +3784,7 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 	// If we hit max turns/executions, make one final LLM call to synthesize results
 	// This ensures the agent provides meaningful output instead of a generic error message
 	emitProgress(ctx, StageSynthesis, 90, "Synthesizing tool execution results", "")
-	return a.synthesizeFinalResponse(ctx, session, turnCount, toolExecutionCount, allToolExecutions, turnUsage)
+	return a.synthesizeFinalResponse(ctx, session, memoryNote, turnCount, toolExecutionCount, allToolExecutions, turnUsage, turnCalls)
 }
 
 // batchState carries the loop-level state the per-call dispatch body reads
@@ -3473,6 +3800,11 @@ type batchState struct {
 	allToolExecutions  *[]ToolExecution
 	tools              *[]shuttle.Tool
 	recovery           *recoveryOrchestrator
+	// noProjection is set by the resume path when the parked batch carries
+	// no record of the tools its provider call advertised. Calls then get no
+	// projection on their context, so a script engine refuses to run
+	// instead of trusting the resume-time set.
+	noProjection bool
 
 	turnToolCount   int
 	turnDedup       map[string]*shuttle.Result
@@ -3480,6 +3812,23 @@ type batchState struct {
 	// endedBy names a tool whose result ended the turn: the model is not
 	// asked for anything more once it is in place.
 	endedBy string
+
+	stepIndex int // the execution-event-log step this batch's calls are recorded under
+	// stepErr is set when stepIndex could not be resolved. No call may be
+	// recorded under a guessed step, and an unrecorded call must not run, so
+	// every dispatch fails its intent with this error.
+	stepErr error
+
+	// rowNotPersisted is set when a tool row for a call in this batch failed to
+	// persist (appendMessage is fail-open). The step's events are then the
+	// only durable record of that call, so the step must not be pruned.
+	rowNotPersisted bool
+
+	// errTexts: tool-error messages from this batch, buffered for the
+	// error-triggered lesson lane (graph_memory_lessons.go). It rides on
+	// batchState rather than the loop because dispatchOneCall — which fills
+	// it — is shared with ResumeChat's parked-batch completion.
+	errTexts []string
 
 	// Resource-await park (park_resource.go). parkableTail mirrors the
 	// pre-scan's durability gate and is set ONLY by the conversation loop —
@@ -3519,27 +3868,48 @@ func (a *Agent) dispatchOneCall(ctx Context, session *Session, toolCall ToolCall
 	if finished {
 		return
 	}
-	result, err := a.runCall(ctx, pc, session.ID)
+	var result *shuttle.Result
+	var err error
+	if pc.intentErr == nil {
+		result, err = a.runCall(ctx, pc, session.ID)
+	}
 	a.settleCall(ctx, session, pc, st, result, err)
 }
 
-// preparedCall is one call that passed the per-turn cap and dedup checks and
-// is ready to execute: the call, its batch index, its dedup key, and the open
-// tool span that settleCall ends.
+// preparedCall is one call that passed the per-turn cap and dedup checks: the
+// call, its batch index, its dedup key, and the open tool span that settleCall
+// ends. intentErr is set when the call's intent could not be recorded; the
+// call must then not run, and settleCall commits its error row.
 type preparedCall struct {
-	call     ToolCall
-	index    int
-	dedupKey string
-	toolSpan *observability.Span
+	call      ToolCall
+	index     int
+	dedupKey  string
+	toolSpan  *observability.Span
+	intentErr error
+	// projection is the advertised tool set runCall attaches to the call's
+	// context; noProjection means attach none (a resumed batch with no
+	// recorded projection), so a script engine fails closed.
+	projection   []shuttle.Tool
+	noProjection bool
 }
 
 // prepareCall is the sequential front half of dispatchOneCall: the per-turn
-// cap row, the dedup replay row, the two counter increments, and the
-// contact_human / implicit-task / tool-started-progress block, ending with the
-// tool span opened. finished is true when a row was already committed (cap or
-// dedup); pc is then nil and the caller must not run the call.
+// cap row, the dedup replay row, the two counter increments, the
+// contact_human / implicit-task / tool-started-progress block, the tool span
+// and the intent record. finished is true when the call needs nothing more:
+// a row was already committed (cap or dedup), or the session lease is lost
+// (no row); pc is then nil and the caller must not run the call. Otherwise
+// the caller runs pc unless pc.intentErr is set, then settles it.
 func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i int, st *batchState) (pc *preparedCall, finished bool) {
 	span := st.span
+
+	// After the session lease is lost, another process may be dispatching
+	// this batch, so this one must not start the call. Returning before the
+	// intent and the tool row leaves the call "never attempted", which is how
+	// the new holder's resume will see it.
+	if sessionLeaseLost(ctx) != nil {
+		return nil, true
+	}
 
 	// Per-turn cap: skip remaining calls with an error result
 	if st.turnToolCount >= st.maxPerTurn {
@@ -3637,7 +4007,53 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 		toolSpan.SetAttribute("dispatch.barrier_reason", st.barrierReason)
 	}
 
-	return &preparedCall{call: toolCall, index: i, dedupKey: dedupKey, toolSpan: toolSpan}, false
+	intentErr := st.stepErr
+	if intentErr == nil {
+		intentErr = a.recordToolIntent(ctx, session.ID, st.stepIndex, i, toolCall)
+	}
+	// A failed intent is returned on the prepared call, not committed here: the
+	// call must not run, and settleCall commits its error row so that a group
+	// member's row still lands after the rows of the members before it.
+	//
+	// The call's context will record the tools this provider call advertised
+	// (after recovery filtering), so a script engine never re-derives a wider
+	// set. On resume st.tools is the requesting call's recorded projection,
+	// narrowed by the resume-time set (completeParkedBatch); with no record
+	// the call gets no projection and a script engine fails closed. Read here,
+	// in the sequential front half, so a parallel group sees the same set.
+	pc = &preparedCall{call: toolCall, index: i, dedupKey: dedupKey, toolSpan: toolSpan, intentErr: intentErr, noProjection: st.noProjection}
+	if !st.noProjection && st.tools != nil {
+		pc.projection = *st.tools
+	}
+	return pc, false
+}
+
+// settleUnrecordedCall commits the row of a call whose intent could not be
+// recorded. Same treatment as an LLM-intent failure: the call never runs. The
+// batch loop has no per-call error return, so this synthesizes a tool-result
+// error like the turn_limit_exceeded path does, and the turn continues instead
+// of the whole conversation loop failing on one event-log hiccup.
+func (a *Agent) settleUnrecordedCall(ctx Context, session *Session, pc *preparedCall, st *batchState) {
+	toolCall := pc.call
+	result := &shuttle.Result{
+		Success: false,
+		Error:   &shuttle.Error{Code: "event_log_intent_failed", Message: pc.intentErr.Error()},
+	}
+	// Traced like any failed call, so the span is not read as a success.
+	addToolExecutionEvent(st, pc, result, nil)
+	endToolSpan(ctx, pc.toolSpan, result, nil)
+	a.appendMessage(ctx, session, Message{
+		Role:       "tool",
+		Content:    fmt.Sprintf("event_log_intent_failed — could not durably record this call before executing it: %v. Not executed.", pc.intentErr),
+		ToolUseID:  toolCall.ID,
+		ToolResult: result,
+		AgentID:    a.id,
+		Timestamp:  time.Now(),
+	}, false)
+	*st.allToolExecutions = append(*st.allToolExecutions, ToolExecution{ToolName: toolCall.Name, Input: toolCall.Input, Error: pc.intentErr})
+	// No *st.toolExecutionCount++ here: prepareCall already advanced the
+	// counter before the intent check. A call that never ran must consume
+	// exactly one unit of the MaxToolExecutions budget, not two.
 }
 
 // runCall is the execution middle of dispatchOneCall: the circuit breaker and
@@ -3646,20 +4062,30 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 // cache or the transcript — settleCall owns all of those. See runTool for the
 // shared state executor.Execute can still reach.
 func (a *Agent) runCall(ctx Context, pc *preparedCall, sessionID string) (*shuttle.Result, error) {
-	return a.runTool(ctx, pc.call.Name, pc.call.Input, sessionID)
+	callCtx := ctx
+	if !pc.noProjection {
+		callCtx = withAdvertisedProjection(ctx, pc.projection)
+	}
+	return a.runTool(callCtx, pc.call.Name, pc.call.Input, sessionID)
 }
 
 // settleCall is the sequential back half of dispatchOneCall: lease events and
 // guardrails bookkeeping, tier-1 circuit-breaker recovery, the span events,
 // ending the tool span, the resource-await hold, and the committed tool row.
-// Calls must be settled in call order.
+// Calls must be settled in call order. A call whose intent was not recorded
+// (pc.intentErr) was never run; it settles as its error row alone.
 func (a *Agent) settleCall(ctx Context, session *Session, pc *preparedCall, st *batchState, result *shuttle.Result, err error) {
+	if pc.intentErr != nil {
+		a.settleUnrecordedCall(ctx, session, pc, st)
+		return
+	}
 	span := st.span
 	toolCall := pc.call
 	i := pc.index
 	toolSpan := pc.toolSpan
 
-	a.settleExecution(ctx, session.ID, toolCall.Input, result, err)
+	a.settleExecution(ctx, session.ID, toolCall.Name, toolCall.Input, result, err)
+	a.recordToolResult(ctx, session.ID, st.stepIndex, i, toolCall.ID, result, err)
 
 	// Tier 1: if tool CB fired, disable tool and inject synthetic result.
 	if err != nil && strings.Contains(err.Error(), "circuit breaker open") && st.recovery != nil {
@@ -3668,26 +4094,7 @@ func (a *Agent) settleCall(ctx Context, session *Session, pc *preparedCall, st *
 		err = nil
 	}
 
-	// Record tool execution on conversation_loop span
-	{
-		toolSuccess := err == nil && (result == nil || result.Success)
-		toolEvent := map[string]interface{}{
-			"turn":      st.turnCount,
-			"tool_name": toolCall.Name,
-			"success":   toolSuccess,
-			"index":     i + 1,
-			"total":     st.batchLen,
-		}
-		if err != nil {
-			toolEvent["error"] = err.Error()
-		} else if result != nil && !result.Success && result.Error != nil {
-			toolEvent["error"] = result.Error.Message
-		}
-		if result != nil {
-			toolEvent["execution_time_ms"] = result.ExecutionTimeMs
-		}
-		span.AddEvent("turn.tool_execution", toolEvent)
-	}
+	addToolExecutionEvent(st, pc, result, err)
 
 	// Add instrumentation for HITL completion
 	if toolCall.Name == "contact_human" {
@@ -3713,24 +4120,7 @@ func (a *Agent) settleCall(ctx Context, session *Session, pc *preparedCall, st *
 		}
 	}
 
-	// Record tool execution results on span
-	{
-		success := err == nil && (result == nil || result.Success)
-
-		if err != nil {
-			toolSpan.RecordError(err)
-		} else if result != nil && !result.Success && result.Error != nil {
-			toolSpan.RecordError(fmt.Errorf("%s: %s", result.Error.Code, result.Error.Message))
-			toolSpan.SetAttribute("error.code", result.Error.Code)
-			toolSpan.SetAttribute("error.message", result.Error.Message)
-		}
-
-		toolSpan.SetAttribute("success", fmt.Sprintf("%t", success))
-		if result != nil {
-			toolSpan.SetAttribute("execution_time_ms", fmt.Sprintf("%d", result.ExecutionTimeMs))
-		}
-		ctx.Tracer().EndSpan(toolSpan)
-	}
+	endToolSpan(ctx, toolSpan, result, err)
 
 	// Resource-await hold (park_resource.go): a successful result asking to be
 	// awaited is withheld from the transcript — no execution record, no tool
@@ -3741,6 +4131,42 @@ func (a *Agent) settleCall(ctx Context, session *Session, pc *preparedCall, st *
 	}
 
 	a.commitToolRow(ctx, session, toolCall, st, result, err, toolSpan)
+}
+
+// addToolExecutionEvent records a settled call on the conversation loop span.
+func addToolExecutionEvent(st *batchState, pc *preparedCall, result *shuttle.Result, err error) {
+	toolEvent := map[string]interface{}{
+		"turn":      st.turnCount,
+		"tool_name": pc.call.Name,
+		"success":   err == nil && (result == nil || result.Success),
+		"index":     pc.index + 1,
+		"total":     st.batchLen,
+	}
+	if err != nil {
+		toolEvent["error"] = err.Error()
+	} else if result != nil && !result.Success && result.Error != nil {
+		toolEvent["error"] = result.Error.Message
+	}
+	if result != nil {
+		toolEvent["execution_time_ms"] = result.ExecutionTimeMs
+	}
+	st.span.AddEvent("turn.tool_execution", toolEvent)
+}
+
+// endToolSpan records a settled call's outcome on its tool span and ends it.
+func endToolSpan(ctx Context, toolSpan *observability.Span, result *shuttle.Result, err error) {
+	if err != nil {
+		toolSpan.RecordError(err)
+	} else if result != nil && !result.Success && result.Error != nil {
+		toolSpan.RecordError(fmt.Errorf("%s: %s", result.Error.Code, result.Error.Message))
+		toolSpan.SetAttribute("error.code", result.Error.Code)
+		toolSpan.SetAttribute("error.message", result.Error.Message)
+	}
+	toolSpan.SetAttribute("success", fmt.Sprintf("%t", err == nil && (result == nil || result.Success)))
+	if result != nil {
+		toolSpan.SetAttribute("execution_time_ms", fmt.Sprintf("%d", result.ExecutionTimeMs))
+	}
+	ctx.Tracer().EndSpan(toolSpan)
 }
 
 // commitToolRow is the commit tail of dispatchOneCall — execution record,
@@ -3839,14 +4265,26 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 	}
 
 	// Add tool result to conversation
-	a.appendMessage(ctx, session, Message{
+	if _, persisted := a.appendMessage(ctx, session, Message{
 		Role:       "tool",
 		Content:    formattedResult,
 		ToolUseID:  toolCall.ID, // Store ID for Bedrock/Anthropic format conversion
 		ToolResult: result,
 		AgentID:    a.GetID(), // Track which agent executed this tool
 		Timestamp:  time.Now(),
-	}, false)
+	}, false); !persisted {
+		st.rowNotPersisted = true
+	}
+
+	// Mining ledger (graph_memory_lessons.go): record the execution now,
+	// before compilation can evict this turn.
+	a.recordToolLedger(session.ID, toolCall, result)
+
+	// Collect failure text for error-triggered lesson recall (injected AFTER
+	// the whole batch — never between a tool_use and its tool_result).
+	if result != nil && result.Error != nil && result.Error.Message != "" {
+		st.errTexts = append(st.errTexts, result.Error.Message)
+	}
 
 	// If the tool signaled a text_body sidecar (e.g. manage_skills(load)
 	// — the skill body belongs under the user-instruction slot, not the
@@ -3884,7 +4322,7 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 // conversation loop exhausts its turn/execution budget, so the agent yields
 // meaningful output instead of a generic limit error. Moved verbatim from
 // the loop tail when the batch body was extracted into dispatchOneCall.
-func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage) (*Response, error) {
+func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, memoryNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int) (*Response, error) {
 	// Add a synthesis request to the conversation
 	// Include explicit format instructions since they may have been compressed in context
 	synthesisPrompt := "You must provide your final answer NOW with whatever information you have gathered so far. Summarize your findings: what actions were taken, what results were produced, and any remaining steps the user would need to complete manually. Be concise and actionable. You MUST respond with text — do not return an empty response."
@@ -3897,27 +4335,37 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, turnCount
 
 	// Make final LLM call WITHOUT tools to force synthesis. It reaches here
 	// exactly when the loop ran out of budget — the turn is at its largest —
-	// so it gets the same relief as a loop send: advertise no tool bytes (this
-	// call carries none), shed before the send, and on a provider refusal shed
-	// deeper and resend once.
+	// so it gets the same handling as a loop send: advertise no tool bytes
+	// (this call carries none), and on a provider refusal shed and resend once.
 	segMem, _ := session.SegmentedMem.(*SegmentedMemory)
 	if segMem != nil {
-		segMem.SetAdvertisedToolsBytes(0)
-		if shed, estimate, target := segMem.ReleasePressure(ctx, 0); shed {
-			zap.L().Info("relief: shed before synthesis",
-				zap.String("session_id", session.ID),
-				zap.Int("estimate_tokens", estimate),
-				zap.Int("target_tokens", target))
-		}
+		a.setAdvertisedTools(segMem, nil)
+		segMem.SetTransientTail(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote})
 	}
-	finalResp, err := a.chatWithRetry(ctx, session.GetMessages(), nil)
+	// The loop ends here when the last step used up the tool budget, so this
+	// send can carry that step's results: the same check as a loop send.
+	a.fitStepToWindow(ctx, session, "step_results_too_large_at_synthesis", 0, nil, turnCount)
+	// The recall note was pinned by the loop's first call; pinning again is a
+	// no-op then, and pins it here when the loop never sent it.
+	synthesisMessages := func() []Message {
+		if segMem != nil {
+			segMem.PinTurnNotes(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote})
+			return session.GetMessages()
+		}
+		return withSystemReminder(session.GetMessages(), memoryNote)
+	}
+	sendSynthesis := func() (*LLMResponse, error) {
+		msgs := synthesisMessages()
+		return a.chatWithRetry(a.foldedTurnCtx(ctx, session, msgs), msgs, nil)
+	}
+	finalResp, err := sendSynthesis()
 	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil {
 		_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
 		zap.L().Info("context too long at synthesis: relief pass complete, resending once",
 			zap.String("session_id", session.ID),
 			zap.Int("estimate_tokens", estimate),
 			zap.Int("target_tokens", target))
-		finalResp, err = a.chatWithRetry(ctx, session.GetMessages(), nil)
+		finalResp, err = sendSynthesis()
 	}
 	if err == nil {
 		a.observePromptUsage(session, finalResp.Usage)
@@ -3929,6 +4377,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, turnCount
 			Content:        maxTurnsMessage,
 			Usage:          Usage{},
 			TurnUsage:      turnUsage, // the loop's calls were still billed
+			TurnLLMCalls:   turnCalls,
 			ToolExecutions: allToolExecutions,
 			Metadata: map[string]interface{}{
 				"turns":           turnCount,
@@ -3947,10 +4396,12 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, turnCount
 	}
 
 	addUsage(&turnUsage, finalResp.Usage)
+	turnCalls++
 	return &Response{
 		Content:        content,
 		Usage:          finalResp.Usage,
 		TurnUsage:      turnUsage,
+		TurnLLMCalls:   turnCalls,
 		ToolExecutions: allToolExecutions,
 		Thinking:       finalResp.Thinking,
 		Metadata: map[string]interface{}{
@@ -3966,6 +4417,39 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, turnCount
 // advertisedToolsBytes measures the serialized bytes of the advertised tool
 // schemas as they ride the provider tools parameter (name + description +
 // input schema JSON).
+// advertisedToolsDigest is a digest of the advertised tool schemas in the
+// order they are sent: what a settled thinking block's fingerprint is bound
+// to besides the model and the messages (SetRequestIdentity).
+func advertisedToolsDigest(tools []shuttle.Tool) [sha256.Size]byte {
+	h := sha256.New()
+	for _, t := range tools {
+		writeField(h, t.Name())
+		writeField(h, t.Description())
+		schema := ""
+		if s := t.InputSchema(); s != nil {
+			if b, err := json.Marshal(s); err == nil {
+				schema = string(b)
+			}
+		}
+		writeField(h, schema)
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// setAdvertisedTools records the tools a provider call sends on the session's
+// segmented memory: their schema bytes for the relief estimate, and with the
+// model ID the request identity settled thinking is bound to.
+func (a *Agent) setAdvertisedTools(segMem *SegmentedMemory, tools []shuttle.Tool) {
+	segMem.SetAdvertisedToolsBytes(advertisedToolsBytes(tools))
+	model := ""
+	if a.llm != nil {
+		model = a.llm.Model()
+	}
+	segMem.SetRequestIdentity(model, advertisedToolsDigest(tools))
+}
+
 func advertisedToolsBytes(tools []shuttle.Tool) int {
 	bytes := 0
 	for _, t := range tools {
@@ -3977,6 +4461,116 @@ func advertisedToolsBytes(tools []shuttle.Tool) int {
 		}
 	}
 	return bytes
+}
+
+// foldedTurnCtx returns the context for one provider call of the conversation
+// loop or of the synthesis send. It is ctx, except in a turn that a fold has
+// rewritten: a committed fold drops the thinking blocks of the rows it keeps
+// (SegmentedMemory.dropThinkingLocked), so the turn in flight then sends a
+// tool-calling assistant message with no block. The enabled+budget thinking
+// form refuses that message while thinking is on, which would end the turn
+// on the first send after the fold. Such a send goes out with thinking off
+// (llm.ContextSuppressThinking, which only that form reads; an adaptive model
+// accepts the message and keeps thinking). The next turn has thinking on
+// again. This is the same answer providerCtx gives a turn rebuilt from the
+// store; the trigger here is the fold, not a resume.
+func (a *Agent) foldedTurnCtx(ctx Context, session *Session, messages []Message) Context {
+	segMem, ok := session.SegmentedMem.(*SegmentedMemory)
+	if !ok || segMem == nil || !segMem.FoldedThisTurn() || !rebuiltToolTurn(messages) {
+		return ctx
+	}
+	if ac, ok := ctx.(*agentContext); ok {
+		off := *ac
+		off.Context = llm.ContextSuppressThinking(ac.Context)
+		return &off
+	}
+	return thinkingOffContext{Context: ctx, values: llm.ContextSuppressThinking(ctx)}
+}
+
+// thinkingOffContext is a Context whose values come from values: the same
+// session, tracer, progress callback, deadline and cancellation as the Context
+// it wraps, with the thinking-suppression mark added. foldedTurnCtx uses it
+// for a Context implementation it cannot copy.
+type thinkingOffContext struct {
+	Context
+	values context.Context
+}
+
+// Value returns the value for key from the marked context, so the provider
+// clients see the suppression mark and every value of the wrapped Context.
+func (c thinkingOffContext) Value(key any) any { return c.values.Value(key) }
+
+// wireMaxTokens is the max_tokens the agent's client sends, which
+// fitStepToWindow reserves. The client in use is asked first
+// (types.MaxTokensReporter): an agent on a provider pool entry, and an
+// agent after a runtime model switch (SetLLMProvider), run on a client that
+// was not built from the agent's config, so Config.MaxTokens is not that
+// client's figure. Reserving less than the client sends lets through a step
+// the provider then refuses, which ends the turn on a provider that does not
+// label the refusal. A client that does not report (an embedder's own
+// provider) leaves Config.MaxTokens. Returns 0 when neither states one.
+func (a *Agent) wireMaxTokens() int {
+	a.mu.RLock()
+	client := a.llm
+	a.mu.RUnlock()
+	if r, ok := client.(types.MaxTokensReporter); ok {
+		if n := r.MaxTokens(); n > 0 {
+			return n
+		}
+	}
+	return a.config.MaxTokens
+}
+
+// fitStepToWindow keeps the step in flight inside the provider's window.
+// Overflow can come only from it: everything before it was in a send the
+// provider accepted, each result is bounded at arrival, and the model sets how
+// many there are. The send — with extraBytes for what it adds past memory — is
+// counted (StepSendCount) against the provider's ceiling (ProviderPromptCeiling:
+// the served window, else the listed one; max_context_tokens only when
+// nothing lists the model), less the reply reservation; past it the results
+// are replaced with the note named by noteKey, as on a refusal. Every provider
+// is covered, whether or not it labels its refusal. Reports whether it
+// replaced them.
+func (a *Agent) fitStepToWindow(ctx Context, session *Session, noteKey string, extraBytes int, span *observability.Span, turnCount int) bool {
+	segMem, ok := session.SegmentedMem.(*SegmentedMemory)
+	if !ok || segMem == nil {
+		return false
+	}
+	n := segMem.InFlightResults()
+	if n == 0 {
+		return false
+	}
+	// The reply reservation is the max_tokens the client sends: the provider
+	// accepts the prompt up to its window less that. The client in use states
+	// it (wireMaxTokens), else the builder's figure stands. When neither
+	// states one, it is the fold's reservation, the larger of the config's and
+	// the memory's.
+	reserved := a.wireMaxTokens()
+	if reserved <= 0 {
+		reserved = a.config.ReservedOutputTokens
+		if r := segMem.ReservedOutputTokens(); r > reserved {
+			reserved = r
+		}
+	}
+	provider, model := a.GetLLMProviderName(), a.GetLLMModel()
+	// A model nothing lists, with no window configured, has no ceiling here:
+	// the memory's default window is loom's own figure, not the provider's,
+	// and the refusal path answers as it does on main.
+	ceiling := ProviderPromptCeiling(provider, model, reserved, a.config.MaxContextTokens, a.config.MaxModelContextTokens)
+	count := segMem.StepSendCount(extraBytes, ceiling, unsampledStepCalibration(provider, model))
+	if ceiling <= 0 || count <= ceiling {
+		return false
+	}
+	replaced := segMem.ReplaceInFlightResults(ctx, a.getGuidanceMessage(ctx, noteKey, map[string]interface{}{"count": strconv.Itoa(n)}))
+	zap.L().Warn("the step's results do not fit the provider's window; replaced with a note before the send",
+		zap.String("session_id", session.ID),
+		zap.Int("results", replaced),
+		zap.Int("count_tokens", count),
+		zap.Int("ceiling_tokens", ceiling))
+	if span != nil {
+		span.AddEvent("turn.step_results_replaced", map[string]interface{}{"turn": turnCount, "results": replaced, "before_send": true})
+	}
+	return true
 }
 
 // toolDeltaNote describes how the advertised tool names changed between two
@@ -4121,7 +4715,7 @@ func (a *Agent) runTool(ctx Context, toolName string, input map[string]interface
 // settleExecution is the session-shared bookkeeping for an executed tool
 // result: lease events and guardrails error tracking. It must run sequentially
 // and in call order. A call the breaker rejected never ran, so it is skipped.
-func (a *Agent) settleExecution(ctx Context, sessionID string, input map[string]interface{}, result *shuttle.Result, err error) {
+func (a *Agent) settleExecution(ctx Context, sessionID, toolName string, input map[string]interface{}, result *shuttle.Result, err error) {
 	var breakerOpen *toolBreakerOpenError
 	if errors.As(err, &breakerOpen) {
 		return
@@ -4133,6 +4727,12 @@ func (a *Agent) settleExecution(ctx Context, sessionID string, input map[string]
 	// path replays cached results without re-executing, so replayed events
 	// are never double-applied).
 	a.applyLeaseEvents(ctx, sessionID, result)
+
+	// Decision layer shadow (plan Phase 1, site tool.failure_kind): classify
+	// this result in the background and record it against what the Success
+	// flag and InferErrorType say. Brake-only by design once live; today it
+	// only records.
+	a.shadowFailureKind(ctx, sessionID, toolName, input, result, err)
 
 	// If execution succeeded and guardrails enabled, clear error record
 	if err == nil && result != nil && result.Success && a.guardrails != nil {
@@ -4253,27 +4853,59 @@ func (a *Agent) FlushGraphMemoryExtraction() {
 	a.graphExtractionWG.Wait()
 }
 
-// graphMemoryContextMarker opens the injected graph-memory block, and is how a
-// resumed turn tells "already injected" from "injected in a process that is
-// gone" — the block lives only in memory (Session.AddMessage is not persisted).
-const graphMemoryContextMarker = "[Graph Memory Context]"
-
-// hasGraphMemoryContext reports whether this session still carries an injected
-// graph-memory block.
-func hasGraphMemoryContext(session *types.Session) bool {
-	for _, m := range session.GetMessages() {
-		if strings.HasPrefix(m.Content, graphMemoryContextMarker) {
-			return true
-		}
+// withSystemReminder returns msgs with the non-empty notes appended as one
+// trailing user message wrapped in <system-reminder> tags (a copy; msgs is
+// not changed), or msgs itself when there are none.
+//
+// USER role, never system: providers and gateways fold system-role messages
+// into the system prompt at the HEAD of the request (Anthropic's "system"
+// field), where a note that changes with every request would invalidate
+// every cached segment after it. A trailing user message stays in place,
+// after the till-NOW breakpoint, outside every cached segment. The tag marks
+// it as harness state, not a user ask.
+func withSystemReminder(msgs []Message, notes ...string) []Message {
+	content := systemReminderContent(notes...)
+	if content == "" {
+		return msgs
 	}
-	return false
+	out := make([]Message, len(msgs), len(msgs)+1)
+	copy(out, msgs)
+	return append(out, Message{Role: "user", Content: content})
 }
 
-// injectGraphMemoryContext queries graph memory for the current topic and injects
-// relevant context into the conversation as a system message.
-func (a *Agent) injectGraphMemoryContext(ctx context.Context, session *types.Session) {
+// IsSystemReminder reports whether m is a reminder message (withSystemReminder,
+// PinTurnNotes) rather than something the user wrote. The compiled view of a
+// session holds the current turn's pinned reminders until the next turn, so a
+// reader that shows the conversation leaves these rows out.
+func IsSystemReminder(m Message) bool {
+	return m.Role == "user" && strings.HasPrefix(m.Content, "<system-reminder>\n")
+}
+
+// systemReminderContent is the content of the message withSystemReminder
+// appends for notes, or "" when every note is empty.
+func systemReminderContent(notes ...string) string {
+	var parts []string
+	for _, note := range notes {
+		if note = strings.TrimSpace(note); note != "" {
+			parts = append(parts, note)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "<system-reminder>\n" + strings.Join(parts, "\n\n") + "\n</system-reminder>"
+}
+
+// graphMemoryContextMarker opens the graph memory recall note.
+const graphMemoryContextMarker = "[Graph Memory Context]"
+
+// graphMemoryNote queries graph memory for the current topic and returns the
+// relevant memories as a note for this turn's LLM calls, or "" when there are
+// none. The note is never added to the stored session; it is pinned for the
+// rest of the turn only (PinTurnNotes).
+func (a *Agent) graphMemoryNote(ctx context.Context, session *types.Session) string {
 	if a.graphMemoryStore == nil || a.graphMemoryConfig == nil || !a.graphMemoryConfig.Enabled {
-		return
+		return ""
 	}
 	// The recall path had zero observability: every gate below returned
 	// silently, which is how a fleet ran with recall dead and nobody knew
@@ -4293,21 +4925,21 @@ func (a *Agent) injectGraphMemoryContext(ctx context.Context, session *types.Ses
 	budget := a.graphMemoryTokenBudget()
 	if budget <= 0 {
 		outcome = "no_budget"
-		return
+		return ""
 	}
 
 	// Get the last user message.
 	var userMessage string
 	msgs := session.GetMessages()
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == "user" && msgs[i].Content != "" {
+		if msgs[i].Role == "user" && msgs[i].Content != "" && !IsSystemReminder(msgs[i]) {
 			userMessage = msgs[i].Content
 			break
 		}
 	}
 	if userMessage == "" {
 		outcome = "no_user_message"
-		return
+		return ""
 	}
 
 	// Use LLM to distill the user message into a search query for memory recall.
@@ -4320,7 +4952,7 @@ func (a *Agent) injectGraphMemoryContext(ctx context.Context, session *types.Ses
 	span.SetAttribute("recall.query_source", querySource)
 	if searchQuery == "" {
 		outcome = "no_query"
-		return
+		return ""
 	}
 	span.SetAttribute("recall.query", truncatePreview(searchQuery))
 
@@ -4390,26 +5022,55 @@ func (a *Agent) injectGraphMemoryContext(ctx context.Context, session *types.Ses
 	// visible instead of being hidden behind a successful injection.
 	span.SetAttribute("recall.store_error", storeFailed)
 	span.SetAttribute("recall.candidates", len(candidates))
-	if len(candidates) == 0 {
+
+	// Dedicated lesson lane (PR #357): verified working knowledge rides
+	// regardless of the echo-memory ranking below. Fleet-shared only when
+	// GraphMemoryConfig.fleet_lesson_sharing is opted in; private otherwise.
+	// No probation here — nothing scores what a conversation-start injection
+	// leads to, so a demoted lesson offered here would be cost without
+	// evidence (see fleetLessons). Queried BEFORE the no-candidates return:
+	// an agent that mostly does tool work can hold lessons and no ordinary
+	// memory that matches, and its lessons must still reach the first request.
+	lessons := a.fleetLessons(ctx, searchQuery, budget, false)
+	span.SetAttribute("recall.lessons", len(lessons))
+	if len(candidates) == 0 && len(lessons) == 0 {
 		if storeFailed {
 			// Distinct from no_candidates: the store failed, this is not a miss.
 			outcome = "store_error"
 		} else {
 			outcome = "no_candidates"
 		}
-		return
+		return ""
 	}
 
-	// LLM re-rank: ask the LLM which candidates are actually relevant.
+	// LLM re-rank: ask the LLM which candidates are actually relevant
+	// (no candidates, no call — rerankMemories returns nil).
 	relevant := a.rerankMemories(ctx, userMessage, candidates)
-	if len(relevant) == 0 {
+	if len(relevant) == 0 && len(lessons) == 0 {
 		outcome = "rerank_none"
-		return
+		return ""
 	}
-	span.SetAttribute("recall.injected", len(relevant))
+	// recall.injected is the total the block carries; the two breakdowns
+	// split it the way lesson.injected / lesson.injected_verified /
+	// lesson.injected_probation split the error-time lane.
+	span.SetAttribute("recall.injected", len(relevant)+len(lessons))
+	span.SetAttribute("recall.injected_memories", len(relevant))
+	span.SetAttribute("recall.injected_lessons", len(lessons))
 
 	var sb strings.Builder
-	sb.WriteString("Relevant memories from past conversations:\n\n")
+	if len(lessons) > 0 {
+		sb.WriteString(a.lessonPrompt(ctx, lessonPromptHeadingStart))
+		sb.WriteString("\n")
+		for _, m := range lessons {
+			sb.WriteString("- ")
+			sb.WriteString(m.Content)
+			sb.WriteString("\n")
+		}
+		sb.WriteString("\n")
+	}
+	if len(relevant) > 0 {
+		sb.WriteString("Relevant memories from past conversations:\n\n")
+	}
 	for _, m := range relevant {
 		sb.WriteString("- ")
 		if m.EventDate != "" {
@@ -4424,11 +5085,8 @@ func (a *Agent) injectGraphMemoryContext(ctx context.Context, session *types.Ses
 		sb.WriteString("\n")
 	}
 
-	session.AddMessage(ctx, types.Message{
-		Role:    "system",
-		Content: graphMemoryContextMarker + "\n" + sb.String(),
-	})
 	outcome = "injected"
+	return graphMemoryContextMarker + "\n" + strings.TrimRight(sb.String(), "\n")
 }
 
 // multiHopRecall finds the user entity and traverses 2 hops outward to collect
@@ -4509,9 +5167,41 @@ func (a *Agent) findUserEntity(ctx context.Context, agentID string) *memory.Enti
 	return nil
 }
 
-// rerankMemories uses the LLM to select the most relevant memories for a user message
-// from a pool of FTS5 candidates. Returns only the memories the LLM deems relevant.
+// rerankMemories selects the most relevant memories for a user message from a
+// pool of FTS5 candidates (site recall.rerank).
+//
+// With a live band, the decider answers first and, when the band says to act,
+// its per-candidate relevance is the result and the generative rerank is
+// skipped. Otherwise the existing LLM rerank decides and the decider's answer
+// (already obtained on a live band, obtained in the background on a shadow
+// band) is recorded against it as shadow rows.
 func (a *Agent) rerankMemories(ctx context.Context, userMessage string, candidates []*memory.Memory) []*memory.Memory {
+	sessionID := sessionIDFromContext(ctx)
+	if kept, acted, req, out, notActed := a.liveRerank(ctx, sessionID, sites.SiteRecallRerank, userMessage, candidates); acted {
+		// Live: nothing to compare against; the row records what was acted
+		// on, with each candidate's provenance as its subject. Candidates
+		// kept without acting on their answer are recorded as FALLBACK.
+		a.recordDecisionAsync(ctx, sessionID, req, out, sites.RerankActedReferences(len(candidates), memorySubjects(candidates), notActed))
+		return kept
+	} else if req != nil {
+		// Live band, but the decider did not clear it: the LLM decides and
+		// the answer already in hand is recorded against it.
+		kept := a.rerankMemoriesLLM(ctx, userMessage, candidates)
+		a.recordDecisionAsync(ctx, sessionID, req, out,
+			sites.RerankReferenceSubjects(len(candidates), keptIndexes(candidates, kept), sites.ReferenceSourceLLMRerank, memorySubjects(candidates)))
+		return kept
+	}
+	kept := a.rerankMemoriesLLM(ctx, userMessage, candidates)
+	if a.decisionRouter != nil && len(candidates) > 0 {
+		a.shadowRerank(ctx, sessionID, sites.SiteRecallRerank, userMessage, candidates, kept, sites.ReferenceSourceLLMRerank)
+	}
+	return kept
+}
+
+// rerankMemoriesLLM is the generative rerank: a numbered candidate list and a
+// "return only the numbers" instruction. Returns only the memories the LLM
+// deems relevant; on any failure it returns every candidate.
+func (a *Agent) rerankMemoriesLLM(ctx context.Context, userMessage string, candidates []*memory.Memory) []*memory.Memory {
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -4767,6 +5457,12 @@ func (a *Agent) DeleteSession(sessionID string) {
 	// nil-receiver-safe, and a.implicitTasks is nil until a task manager is
 	// wired.
 	a.implicitTasks.ForgetSession(sessionID)
+	// Drop the lesson miner's per-session state (ledger, history-coverage
+	// marker, error-lane injection record) for the same reason.
+	a.forgetLessonSession(sessionID)
+	// Release the session's decision-layer budget accounting, which is
+	// likewise bounded by live sessions only because retirement frees it.
+	a.decisionRouter.ForgetSession(sessionID)
 }
 
 // StampSessionRunID binds a session to the loop run that created it. Idempotent:
@@ -5001,16 +5697,17 @@ var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 // to remove. Doing both means the reload sees the truncated history, which is
 // why the memory eviction is not an optimisation here but the point.
 //
-// A rewind takes the session's turn claim, like a turn. While a turn runs in
-// the session, in this agent object or another, it returns ErrSessionBusy and
-// removes nothing: that turn would write its result on top of the rewind. The
-// claim also counts as a turn taken, so every other agent object drops its
-// copy of the session before its next turn.
+// A rewind takes the session lease, like a turn (session_lease.go; with an
+// event log only). While a turn runs in the session, in this agent object or
+// another, it returns ErrSessionBusy and removes nothing: that turn would write
+// its result on top of the rewind. The rewind also counts as a turn
+// (session_turns.go), so every other agent object drops its copy of the
+// session before its next turn.
 //
 // What the removed turns billed is kept, their tool executions are removed,
 // and a rewind into folded history is refused with ErrRewindCrossesFold; see
 // Rewinder.TruncateFrom, which does those in one transaction.
-func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) (int, error) {
+func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) (_ int, retErr error) {
 	if turns <= 0 {
 		return 0, fmt.Errorf("turns must be positive, got %d", turns)
 	}
@@ -5019,22 +5716,26 @@ func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) 
 		return 0, ErrRewindUnsupported
 	}
 
-	// Read once before the claim. A session this caller cannot rewind (not
+	// Read once before the lease. A session this caller cannot rewind (not
 	// found, not owned) fails here or reads as having no turns, and a session
-	// with no turns has nothing to undo. Both return before the claim, which
-	// would give a session with no row its row, as it does for a first turn.
+	// with no turns has nothing to undo. Both return before the lease, which
+	// references the session's row.
 	if turnsNow, err := store.MaxTurn(ctx, sessionID); err != nil {
 		return 0, err
 	} else if turnsNow == 0 {
 		return 0, nil
 	}
-	endTurn, err := a.takeTurn(ctx, sessionID)
+	ctx, releaseLease, err := a.holdSessionLease(ctx, sessionID)
 	if err != nil {
 		return 0, err
 	}
-	defer endTurn()
+	defer releaseLease()
+	defer func() { retErr = leaseLostError(ctx, retErr) }()
+	// The rewind counts as a turn, so every other agent object drops its copy
+	// of the session before its next turn (session_turns.go).
+	defer a.countTurn(ctx, sessionID)
 
-	// Read again under the claim: a turn may have ended between the two.
+	// Read again under the lease: a turn may have ended between the two.
 	maxTurn, err := store.MaxTurn(ctx, sessionID)
 	if err != nil {
 		return 0, err
@@ -5105,6 +5806,7 @@ func (a *Agent) ClearAllSessions() {
 	a.sessionToolLedger = make(map[string]map[string]bool)
 	a.mu.Unlock()
 	a.leases.reset()
+	a.decisionRouter.ForgetAllSessions()
 }
 
 // CreateSession creates a new session without sending a message to the LLM.
@@ -5336,33 +6038,25 @@ func (a *Agent) GetAllRoleLLMs() map[loomv1.LLMRole]LLMProvider {
 	return result
 }
 
-// SetToolSnapshotDir enables §4.1 result snapshots: every oversize tool
-// result is spilled whole to dir (workspace-relative) once at persist, and
-// every truncation tail cites the file. Empty (the default) disables —
-// embeddings whose file tools run elsewhere (cloud sandbox) must never cite
-// a path those tools cannot see.
-func (a *Agent) SetToolSnapshotDir(dir string) {
-	if a.memory != nil {
-		a.memory.SetToolSnapshotDir(dir)
-	}
-}
-
 // SetSharedMemoryThreshold configures the byte bound above which a tool result
-// renders truncated. Non-positive values mean storage.DefaultSharedMemoryThreshold —
-// the bound is unconditional, so no input can disable it.
+// enters truncated, and the tool executor's large-parameter threshold.
+// The arrival bound takes positive values only and otherwise keeps the bound
+// it has (storage.DefaultSharedMemoryThreshold unless set): it is
+// unconditional, so no input disables it. For the executor, as on main: -1 is the default, 0 stores
+// every tool parameter by reference, >0 only those over N bytes.
 func (a *Agent) SetSharedMemoryThreshold(threshold int64) {
 	a.sharedMemoryThreshold = threshold
-	eff := int64(storage.DefaultSharedMemoryThreshold)
-	if threshold > 0 {
-		eff = threshold
-	}
-	// One value, every site: the executor's persist bound and the compile-time
-	// render bound are pushed the same number, so the two can never diverge.
 	if a.executor != nil && a.sharedMemory != nil {
+		eff := int64(storage.DefaultSharedMemoryThreshold)
+		if threshold >= 0 {
+			eff = threshold
+		}
 		a.executor.SetSharedMemory(a.sharedMemory, eff)
 	}
+	// The arrival bound takes positive values only; anything else keeps the
+	// bound it has (Memory.SetThresholdBytes ignores it).
 	if a.memory != nil {
-		a.memory.SetThresholdBytes(eff)
+		a.memory.SetThresholdBytes(threshold)
 	}
 }
 

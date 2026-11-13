@@ -759,7 +759,7 @@ Cross-agent access (blocked):
 
 **Large Tool Result Bounding**:
 
-A tool result is bounded once, at arrival (`appendMessage`, `pkg/agent/agent.go`). Above the threshold it enters the conversation as its first bytes plus a tail that says how to reach the rest: the workspace snapshot file holding the whole result when a snapshot directory is configured, otherwise a narrower re-run of the call. The in-memory row, the stored row and the bytes the model is sent are the same, so a session reloaded from the store renders exactly what the producing session did.
+A tool result is bounded once, at arrival (`appendMessage`, `pkg/agent/agent.go`). Above the threshold it enters the conversation as its first bytes plus a tail that says how much was cut and names the result's `tool_use_id`, with which `query_tool_result` pages the whole of it this turn (registered by default, as on main; when it is suppressed, the tail says to narrow the call and re-run). The in-memory row, the stored row and the bytes the model is sent are the same, so a session reloaded from the store renders exactly what the producing session did. The one exception is a step whose results together do not fit the window the model is served with (`max_model_context_tokens` when set, else the model's listed window): the send is counted before it goes, a cheap byte count first and the tokenizer when that is over, and past that window less the output reservation the results are replaced by a note telling the model to call fewer tools at once, in memory and in the store. A provider refusal does the same.
 
 Compile applies no size bound of its own and never rewrites a row: a tool row renders with the bytes it holds. Because no row is ever rewritten behind the prompt-cache breakpoint, a compiled prefix stays valid for the life of the session, and the fold is the only thing that invalidates it. The fold, not the threshold, is what controls context size.
 
@@ -1621,7 +1621,7 @@ Graph memory operates alongside the segmented memory system. While segmented mem
 | Retrieval | Chronological (L1/L2/Swap) | Salience-ranked + FTS search |
 | Budget | Manages full context window | Consumes ~20% of context budget (default) |
 
-**Integration**: Graph memory context is injected as a system message at each conversation turn, alongside the segmented memory layers. The token budget for graph memory injection is configurable (default 20% of context window via `DefaultGraphMemoryConfig()`).
+**Integration**: Graph memory context is recalled once per turn and sent as a `<system-reminder>` user message pinned after the turn's user message for every LLM call of that turn (`SegmentedMemory.PinTurnNotes`, so a later call never removes what an earlier one sent before the model's thinking); it is never stored in the session. It is not a system message: providers such as Anthropic move system messages into the request's `system` field ahead of the conversation, where a note that changes every turn would make every cache breakpoint miss. The token budget for graph memory injection is configurable (default 20% of context window via `DefaultGraphMemoryConfig()`).
 
 See [Graph Memory Architecture](graph-memory.md) for the full design.
 

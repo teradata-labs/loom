@@ -48,6 +48,19 @@ type commandSpec struct {
 	// overflow is closed when a capture passes its limit. Nil when the
 	// captures have no limit.
 	overflow <-chan struct{}
+
+	// prepared, when set, is the command to start instead of binary and
+	// args: the jailed shell, which shelljail.Runner.Command built with its
+	// own directory, environment, stdin and process group. dir and env are
+	// not applied to it.
+	prepared *exec.Cmd
+	// afterStart, when set, is called right after Start, whether Start
+	// succeeded or not (shelljail.Child.Started).
+	afterStart func()
+	// killTreeAtEnd kills the whole process group also when the command
+	// ended by itself, so nothing it started in the background outlives the
+	// call. Jailed mode sets it.
+	killTreeAtEnd bool
 }
 
 // commandOutcome says how one command ended. At most one of timedOut,
@@ -79,12 +92,16 @@ func runCommand(ctx context.Context, spec commandSpec) (out commandOutcome) {
 		return out
 	}
 
-	cmd := exec.Command(spec.binary, spec.args...) // #nosec G204 -- binary is one of the shells detectShell found; the command text is the tool's purpose
-	cmd.Dir = spec.dir
-	cmd.Env = spec.env
-	// Own process group (a Job Object on Windows), so a stop reaches every
-	// process the shell started, not only the shell.
-	setProcessGroup(cmd)
+	cmd := spec.prepared
+	if cmd == nil {
+		cmd = exec.Command(spec.binary, spec.args...) // #nosec G204 -- binary is one of the shells detectShell found; the command text is the tool's purpose
+		cmd.Dir = spec.dir
+		cmd.Env = spec.env
+		// Own process group (a Job Object on Windows), so a stop reaches every
+		// process the shell started, not only the shell. A prepared command
+		// already leads its own group.
+		setProcessGroup(cmd)
+	}
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -96,8 +113,12 @@ func runCommand(ctx context.Context, spec commandSpec) (out commandOutcome) {
 		out.err, out.exitCode = fmt.Errorf("create stderr pipe: %w", err), -1
 		return out
 	}
-	if err := cmd.Start(); err != nil {
-		out.err, out.exitCode = fmt.Errorf("start command: %w", err), -1
+	startErr := cmd.Start()
+	if spec.afterStart != nil {
+		spec.afterStart()
+	}
+	if startErr != nil {
+		out.err, out.exitCode = fmt.Errorf("start command: %w", startErr), -1
 		return out
 	}
 	tree, err := containProcessTree(cmd)
@@ -171,6 +192,10 @@ func runCommand(ctx context.Context, spec commandSpec) (out commandOutcome) {
 	case <-spec.overflow:
 		out.overflowed = true
 		stop()
+	}
+	if spec.killTreeAtEnd {
+		// What the command started in the background dies with the call.
+		killProcessTree(tree)
 	}
 
 	if out.stopped() {

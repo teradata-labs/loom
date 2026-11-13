@@ -26,16 +26,21 @@ func TestLoadMigrations(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, migrations, "should have embedded migrations")
 
-	// The set has to be contiguous from 1, which is the invariant that matters: a
-	// gap means a migration was embedded under the wrong number or lost, and the
-	// migrator would apply the rest anyway.
-	//
-	// Asserted as a shape rather than a count. A hand-maintained number goes stale
-	// the first time somebody adds a migration without editing this line, and then
-	// says nothing about the set at all.
-	for i, m := range migrations {
-		assert.Equal(t, i+1, m.Version, "migration %d is numbered %d — the set has a gap", i+1, m.Version)
-	}
+	// Verify we have all 35 migrations.
+	// Bumped from 11 by 000012_skill_index and 000013_task_idempotency
+	// (skills overhaul Phases 4 and 8), then 000014_analytics_views,
+	// 000015_rls_infrastructure_tables, 000016_rls_honor_jwt_sub,
+	// 000017_graph_rls_honor_jwt, 000018_tool_outcomes_policy_denied,
+	// 000019_context_compilation, 000020_tool_exec_admission_decision,
+	// 000021_human_request_kind_summary, 000022_human_request_params,
+	// 000023_tool_outcomes_admission_decision, 000024_task_attribution,
+	// 000025_workflow_checkpoints, 000026_execution_events,
+	// 000027_decision_shadow (typed decision layer, pkg/decision),
+	// 000028_decision_shadow_error and 000029_decision_shadow_subject, then
+	// 000030_message_billing, then the state-machine work's
+	// 000031_session_holding, 000032_session_turns, 000033_workspaces,
+	// 000034_workspace_rls and 000035_tool_execution_turn.
+	assert.Len(t, migrations, 35, "should have 35 migration versions")
 
 	// Verify ordering
 	for i := 1; i < len(migrations); i++ {
@@ -76,6 +81,17 @@ func TestLoadMigrations_SpecificVersions(t *testing.T) {
 		{8, "tool_exec_snapshot_user_id", "ALTER TABLE tool_executions ADD COLUMN"},
 		{9, "session_name", "ADD COLUMN IF NOT EXISTS name"},
 		{10, "graph_memory", "graph_entities"},
+		{25, "workflow_checkpoints", "CREATE TABLE IF NOT EXISTS workflow_checkpoints"},
+		{26, "execution_events", "CREATE TABLE execution_events"},
+		{27, "decision_shadow", "CREATE TABLE IF NOT EXISTS decision_shadow"},
+		{28, "decision_shadow_error", "ADD COLUMN IF NOT EXISTS error"},
+		{29, "decision_shadow_subject", "ADD COLUMN IF NOT EXISTS subject"},
+		{30, "message_billing", "cache_create_1h_tokens"},
+		{31, "session_holding", "ADD COLUMN IF NOT EXISTS holding"},
+		{32, "session_turns", "ADD COLUMN IF NOT EXISTS turns"},
+		{33, "workspaces", "CREATE TABLE IF NOT EXISTS loom_workspaces"},
+		{34, "workspace_rls", "FORCE ROW LEVEL SECURITY"},
+		{35, "tool_execution_turn", "ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS turn"},
 	}
 
 	for _, tt := range tests {
@@ -140,7 +156,7 @@ func TestLoadMigrations_DuplicateVersionIsAnError(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			migrations, err := loadMigrationsFrom(tc.files, "migrations")
+			migrations, err := loadMigrationsFrom(tc.files)
 			if tc.wantErr == nil {
 				require.NoError(t, err, "a clean file set must load")
 				var got []int

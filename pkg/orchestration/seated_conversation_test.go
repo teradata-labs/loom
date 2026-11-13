@@ -1,12 +1,22 @@
-// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+// Copyright 2026 Teradata
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package orchestration
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,7 +24,9 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/storage/backend"
 )
 
 // escalatedToManager is a worker that cannot go on, and the manager it
@@ -63,15 +75,28 @@ func TestAStepWaitsForItsSeatsConversation(t *testing.T) {
 	seatBusyRetry = 10 * time.Millisecond
 	t.Cleanup(func() { seatBusyRetry = was })
 
-	store := machineStore(t)
-	manager := &hearingLLM{replies: []string{"planned", "settled\nclose"}}
-	managerAgent := machineAgent(t, "manager", store, manager)
+	// The session lease needs an event log; the SQLite backend gives one over
+	// the same database as the sessions.
 	ctx := context.Background()
-	_, err := managerAgent.Chat(ctx, "planning", "plan the greeter")
+	sb, err := backend.NewSQLiteBackend(&loomv1.SQLiteStorageConfig{Path: filepath.Join(t.TempDir(), "loom.db")}, observability.NewNoOpTracer())
+	require.NoError(t, err, "open the SQLite backend")
+	t.Cleanup(func() { _ = sb.Close() })
+	require.NoError(t, sb.Migrate(ctx), "migrate the SQLite backend")
+	store, ok := sb.SessionStorage().(*agent.SessionStore)
+	require.True(t, ok, "the SQLite backend's session store")
+	leases := sb.EventLogStore()
+
+	manager := &hearingLLM{replies: []string{"planned", "settled\nclose"}}
+	cfg := agent.DefaultConfig()
+	cfg.PatternConfig = agent.DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	managerAgent := agent.NewAgent(&mockBackend{}, manager, agent.WithName("manager"), agent.WithConfig(cfg),
+		agent.WithMemory(agent.NewMemoryWithStore(store)), agent.WithEventLog(leases))
+	_, err = managerAgent.Chat(ctx, "planning", "plan the greeter")
+	require.NoError(t, err, "the manager's own turn")
+	won, err := leases.AcquireSessionLease(ctx, "planning", "the-person-talking", time.Hour)
 	require.NoError(t, err)
-	claim, err := store.TakeTurn(ctx, "planning", "1@elsewhere#1", "", time.Now().Add(-time.Hour))
-	require.NoError(t, err)
-	require.True(t, claim.Taken)
+	require.True(t, won, "the person's turn must hold the conversation")
 
 	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", costedAgent(t, "worker", store, call{say: "stuck\nescalate"}))
@@ -89,7 +114,7 @@ func TestAStepWaitsForItsSeatsConversation(t *testing.T) {
 		t.Fatalf("the step went ahead while its seat's conversation was busy: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
-	require.NoError(t, store.EndTurn(ctx, "planning", "1@elsewhere#1"))
+	require.NoError(t, leases.ReleaseSessionLease(ctx, "planning", "the-person-talking"), "end the person's turn")
 	select {
 	case err := <-done:
 		require.NoError(t, err, "the run stopped rather than waiting its turn")

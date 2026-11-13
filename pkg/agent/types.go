@@ -17,9 +17,13 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/communication"
+	"github.com/teradata-labs/loom/pkg/decision"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/fabric"
 	mcpadapter "github.com/teradata-labs/loom/pkg/mcp/adapter"
 	"github.com/teradata-labs/loom/pkg/memory"
@@ -30,6 +34,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/skills"
 	"github.com/teradata-labs/loom/pkg/skills/discovery"
 	"github.com/teradata-labs/loom/pkg/skills/hygiene"
+	skillindex "github.com/teradata-labs/loom/pkg/skills/index"
 	skilltasks "github.com/teradata-labs/loom/pkg/skills/tasks"
 	"github.com/teradata-labs/loom/pkg/storage"
 	"github.com/teradata-labs/loom/pkg/task"
@@ -80,6 +85,16 @@ type Agent struct {
 	// human decision ends the turn (TurnParkedError) instead of holding it.
 	hitlPark *hitlParkConfig
 
+	// eventLog, when non-nil, enables the durable, tool-call-granularity
+	// execution log (issue #229) for crash-resumable conversation loops. Nil
+	// disables it: every write-ahead call becomes a no-op, and ResumeSession
+	// is unavailable (returns ErrEventLogDisabled).
+	eventLog eventlog.EventLogStore
+
+	// leaseTTL overrides eventlog.DefaultSessionLeaseTTL for the session lease
+	// (session_lease.go). Zero uses the default; tests set it short.
+	leaseTTL time.Duration
+
 	// resourceAwait, when non-nil (WithResourceAwait), enables resource-await
 	// park: a successful tool result carrying AwaitResource ends the turn
 	// parked until the named resource reaches a terminal state. Requires
@@ -117,6 +132,19 @@ type Agent struct {
 	orchestratorLLM LLMProvider // For merge/synthesis in fork-join orchestration
 	classifierLLM   LLMProvider // For intent classification / pattern selection
 	compressorLLM   LLMProvider // For memory compression / semantic search reranking
+
+	// Decision layer (pkg/decision). decisionCfg and decisionShadowStore come
+	// from WithDecisionConfig; initDecisionRouter builds decisionRouter and
+	// decisionRecorder from them after options are applied. decisionWG tracks
+	// background shadow evaluations so tests and shutdown can wait.
+	decisionCfg         *loomv1.DecisionConfig
+	decisionShadowStore decision.ShadowStore
+	decisionRouter      *decision.Router
+	decisionRecorder    *decision.ShadowRecorder
+	decisionWG          sync.WaitGroup
+	// skillRouteRouters are the skill routers BuildSkillsOptions built for
+	// this agent; attachSkillRouteDecision gives them decisionRouter.
+	skillRouteRouters []*skillindex.Router
 
 	// Tracer for observability
 	tracer observability.Tracer
@@ -264,6 +292,26 @@ type Agent struct {
 	graphExtractionCadence             int
 	graphToolExecutionsSinceExtraction int
 	graphExtractionWG                  sync.WaitGroup // tracks in-flight async extractions
+	// toolLedgerMu guards toolLedgers: per-session tool-execution ledgers
+	// for the lesson miner (graph_memory_lessons.go). Recorded at execution
+	// time so mining is immune to context compilation evicting early turns
+	// from the compiled message view.
+	toolLedgerMu sync.Mutex
+	toolLedgers  map[string][]minedEvent
+	// lessonCoveredSessions (also guarded by toolLedgerMu) marks the
+	// sessions whose history the lesson miner must not walk again: every
+	// session that recorded a ledger in this process, and every session the
+	// whole-history fallback already mined. Freed by DeleteSession.
+	lessonCoveredSessions map[string]struct{}
+	// errorLessonMu guards errorLessonState: per-session tracking for
+	// error-triggered lesson recall (graph_memory_lessons.go) — which
+	// lessons were already injected and how many injections have fired.
+	errorLessonMu    sync.Mutex
+	errorLessonState map[string]*errorLessonSession
+	// lessonTrials counts error-lane lesson recalls; every
+	// lessonRetrialInterval-th one carries a demoted lesson so demotion
+	// stays reversible (graph_memory_lessons.go).
+	lessonTrials atomic.Uint64
 
 	// Conversation-turn-based graph extraction (fires on LLM responses, not tool use).
 	graphConversationExtractionCadence int // 0 = disabled
@@ -279,6 +327,11 @@ type Agent struct {
 	// Shares the context-dump switch; a no-op on the production path. See
 	// context_debug.go.
 	ctxDebug *contextDebug
+
+	// Time source of the throttle-patience budget and its waits (see
+	// throttlePatience in llm_retry.go). Nil means the real clock; tests set
+	// a fake so a 10-minute budget runs without real sleeps.
+	throttleClock throttleClock
 }
 
 // WorkflowCommunicationContext contains dynamic workflow communication info injected into prompts
@@ -339,15 +392,33 @@ type Config struct {
 	// Backend configuration
 	BackendConfig map[string]interface{}
 
-	// MaxContextTokens is the model's context window size (0 = use defaults/auto-detect)
+	// Retry configuration for LLM calls
+	Retry RetryConfig
+
+	// MaxContextTokens is the window loom budgets against: the fold keeps the
+	// settled conversation under the profile's threshold of it. It may sit
+	// below the model's window (0 = the model's window).
 	MaxContextTokens int
+
+	// MaxModelContextTokens is the window the model is served with, when it
+	// is below the model's listed window (a vLLM --max-model-len, an Ollama
+	// num_ctx). Less the reply reservation, it is the ceiling a step in flight
+	// is fitted to before the send (0 = the model's listed window).
+	MaxModelContextTokens int
 
 	// ReservedOutputTokens is the number of tokens reserved for model output (0 = use defaults, typically 10%)
 	ReservedOutputTokens int
 
-	// ProtectedRecentTurns is K (HLD §5.1): the top rung of relief's halving
-	// ladder — the newest turns relief tries hardest to keep, though the ladder
-	// walks toward T−1 when shedding at K is not enough. 0 = default (16).
+	// MaxTokens is the max_tokens the agent's client sends. The provider
+	// accepts a prompt up to its window less this, so it is what a step in
+	// flight is fitted against before the send; the fold keeps its own, wider
+	// reservation (0 = not stated, the fold's reservation is used).
+	MaxTokens int
+
+	// ProtectedRecentTurns is K: what a fold keeps of the recent thread. The
+	// in-loop fold keeps the last K turns, user messages and assistant steps
+	// alike, before the pending one; the pressure ladder behind it keeps the
+	// newest K user turns, then K/2 … 1. 0 = default (16).
 	ProtectedRecentTurns int
 
 	// PatternConfig controls pattern injection (nil = use defaults)
@@ -418,6 +489,24 @@ type PatternConfig struct {
 	UseLLMClassifier bool
 }
 
+// RetryConfig configures exponential backoff retry logic for LLM calls
+type RetryConfig struct {
+	// MaxRetries is the maximum number of retry attempts (0 = no retries)
+	MaxRetries int
+
+	// InitialDelay is the initial delay before the first retry
+	InitialDelay time.Duration
+
+	// MaxDelay is the maximum delay between retries
+	MaxDelay time.Duration
+
+	// Multiplier is the exponential backoff multiplier (e.g., 2.0 for doubling)
+	Multiplier float64
+
+	// Enabled enables retry logic
+	Enabled bool
+}
+
 // DefaultConfig returns a Config with sensible defaults.
 func DefaultConfig() *Config {
 	return &Config{
@@ -428,6 +517,13 @@ func DefaultConfig() *Config {
 		EnableTracing:     true,
 		EnableSelfHealing: true,
 		BackendConfig:     make(map[string]interface{}),
+		Retry: RetryConfig{
+			Enabled:      true,
+			MaxRetries:   3,
+			InitialDelay: 100 * time.Millisecond,
+			MaxDelay:     5 * time.Second,
+			Multiplier:   2.0,
+		},
 	}
 }
 

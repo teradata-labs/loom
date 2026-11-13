@@ -1,7 +1,16 @@
-// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+// Copyright 2026 Teradata
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package agent
 
@@ -111,34 +120,6 @@ func taskListFail(code, msg string) *shuttle.Result {
 	return &shuttle.Result{Success: false, Error: &shuttle.Error{Code: code, Message: msg}}
 }
 
-// declareIfClosed files a terminal transition with the span fold: the item's
-// own in_progress/done turns bracket its transcript span, its title and
-// completion summary become the board line. The model is told nothing;
-// context work happens at the compile seam (boundary_fold.go).
-func (t *TaskListTool) declareIfClosed(sess *Session, sm *SegmentedMemory, id int, status string) {
-	if sm == nil || sess.Tasks == nil || (status != "done" && status != "cancelled") {
-		return
-	}
-	it, ok := sess.Tasks.Item(id)
-	if !ok {
-		return
-	}
-	line := it.Title
-	if status == "cancelled" {
-		if it.Reason != "" {
-			line += " — " + it.Reason
-		}
-		sm.DeclareClosedSpan(it.StartTurn, it.EndTurn, line, true)
-		return
-	}
-	if it.Summary != "" {
-		line += " — " + it.Summary
-	} else if it.Criteria != "" {
-		line += " — criteria verified: " + it.Criteria
-	}
-	sm.DeclareClosedSpan(it.StartTurn, it.EndTurn, line, false)
-}
-
 // persist stores the session, and with it the task list, after a change.
 // Execute calls it. The list in memory is already changed and the turn's end
 // stores the session again, so a failure here is logged and does not fail the
@@ -220,7 +201,6 @@ func (t *TaskListTool) Execute(ctx context.Context, input map[string]interface{}
 					continue
 				}
 				lines = append(lines, fmt.Sprintf("#%d → %s", int(idF), status))
-				t.declareIfClosed(sess, sm, int(idF), status)
 			}
 			if failed < len(raw) {
 				t.persist(ctx, sess)
@@ -238,7 +218,6 @@ func (t *TaskListTool) Execute(ctx context.Context, input map[string]interface{}
 		if err := sess.Tasks.UpdateWithSummary(int(idF), status, reason, summary, turn); err != nil {
 			return taskListFail("invalid_input", err.Error()), nil
 		}
-		t.declareIfClosed(sess, sm, int(idF), status)
 		t.persist(ctx, sess)
 		return &shuttle.Result{Success: true, Data: fmt.Sprintf("#%d → %s", int(idF), status)}, nil
 

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +23,10 @@ import (
 	"github.com/teradata-labs/loom/pkg/artifacts"
 	"github.com/teradata-labs/loom/pkg/config"
 	"github.com/teradata-labs/loom/pkg/session"
+	"github.com/teradata-labs/loom/pkg/shelljail"
+	"github.com/teradata-labs/loom/pkg/shellpolicy"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"go.uber.org/zap"
 )
 
 const (
@@ -36,6 +40,12 @@ const (
 	// DefaultMaxOutputBytes is the most output a single command may produce
 	// (1MB). A command that passes it is stopped with OUTPUT_OVERFLOW.
 	DefaultMaxOutputBytes = 1024 * 1024
+
+	// PassEnvVar names the environment variable holding a comma-separated list
+	// of server variables passed to commands even though their names look
+	// sensitive (for example GH_TOKEN for the gh CLI). Every other sensitive
+	// server variable is withheld from commands.
+	PassEnvVar = "LOOM_SHELL_PASS_ENV" // #nosec G101 -- an environment variable name, not a credential
 )
 
 // ShellExecuteTool provides cross-platform shell command execution.
@@ -48,7 +58,33 @@ type ShellExecuteTool struct {
 	restrictWrites bool     // Enforce write restrictions (default: true)
 	restrictReads  string   // Read restriction level: "session" or "all_sessions"
 	also           []string // Folders beyond its own a placed tool may run in
+	// passEnv names sensitive-looking server variables that commands still
+	// receive; set from LOOM_SHELL_PASS_ENV or SetPassEnv.
+	passEnv map[string]bool
+	// jail, when set, runs commands in the jailed runner instead of bash
+	// (tools.shell_execute.mode: jailed).
+	jail *shelljail.Runner
+	// logger receives the names (never values) of withheld server
+	// variables; nil means zap.L().
+	logger *zap.Logger
 }
+
+// defaultJail is the runner every ShellExecuteTool created after SetShellJail
+// uses. serve sets it once at startup, before any agent is built.
+var defaultJail atomic.Pointer[shelljail.Runner]
+
+// SetShellJail makes every ShellExecuteTool created from now on run commands
+// in r (jailed mode); nil restores bash. Tools already created keep the
+// runner they were created with.
+func SetShellJail(r *shelljail.Runner) { defaultJail.Store(r) }
+
+// ShellJail returns the runner SetShellJail installed, or nil.
+func ShellJail() *shelljail.Runner { return defaultJail.Load() }
+
+// testHookAfterWorkingDirCheck, when set by a test, runs after the working
+// directory has been checked and before the command starts. Always nil in
+// production.
+var testHookAfterWorkingDirCheck func()
 
 // NewShellExecuteTool creates a new shell execution tool.
 // A tool built with a baseDir starts its commands there: whoever builds the
@@ -71,6 +107,8 @@ func NewShellExecuteTool(baseDir string) *ShellExecuteTool {
 		loomDataDir:    os.Getenv("LOOM_DATA_DIR"), // Will be set from config in agent initialization
 		restrictWrites: true,                       // Default to restricted writes
 		restrictReads:  "session",                  // Default to session-only reads
+		passEnv:        parsePassEnv(os.Getenv(PassEnvVar)),
+		jail:           defaultJail.Load(),
 	}
 }
 
@@ -83,20 +121,35 @@ func (t *ShellExecuteTool) Allow(dirs ...string) {
 	}
 }
 
-// pathWithin reports whether path is dir itself or sits beneath it. A bare
-// strings.HasPrefix accepts a sibling whose name merely starts the same way —
-// /work/proj also admitting /work/proj-evil — so containment is tested on
-// whole path segments.
-func pathWithin(path, dir string) bool {
-	if dir == "" || path == "" {
-		return false
+// SetJail makes this tool run commands in r; nil means bash.
+func (t *ShellExecuteTool) SetJail(r *shelljail.Runner) { t.jail = r }
+
+// SetLogger sets the logger the tool reports withheld environment names to;
+// nil restores zap.L().
+func (t *ShellExecuteTool) SetLogger(l *zap.Logger) { t.logger = l }
+
+func (t *ShellExecuteTool) log() *zap.Logger {
+	if t.logger != nil {
+		return t.logger
 	}
-	path = filepath.Clean(path)
-	dir = filepath.Clean(dir)
-	if path == dir {
-		return true
+	return zap.L()
+}
+
+// SetPassEnv replaces the list of sensitive-looking server variables that
+// commands still receive. Names match exactly.
+func (t *ShellExecuteTool) SetPassEnv(names []string) {
+	t.passEnv = parsePassEnv(strings.Join(names, ","))
+}
+
+// parsePassEnv turns a comma-separated list into a set, skipping blanks.
+func parsePassEnv(list string) map[string]bool {
+	set := make(map[string]bool)
+	for _, name := range strings.Split(list, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			set[name] = true
+		}
 	}
-	return strings.HasPrefix(path, dir+string(filepath.Separator))
+	return set
 }
 
 // SetLoomDataDir sets the LOOM_DATA_DIR for path validation.
@@ -269,6 +322,34 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 		workingDir = wd // Explicit override always wins
 	}
 
+	// Jailed mode resolves the working directory and the read/write roots the
+	// same way the command-policy hook did when it admitted the call: the
+	// session scratchpad by default, relative paths against it.
+	var jailOpt shellpolicy.Options
+	if t.jail != nil {
+		if st, ok := params["shell"].(string); ok && st != "" && st != "default" && st != "bash" && st != "sh" {
+			return refuse("INVALID_PARAMS",
+				fmt.Sprintf("shell %q is not available: commands run in the jailed bash-compatible interpreter", st),
+				"Omit the shell parameter")
+		}
+		// The command-policy hook judges, and a person approves, one command
+		// per call (shellpolicy.CommandParam). A batch cannot be admitted that
+		// way, so jailed mode runs single commands only.
+		if batchMode {
+			return refuse("INVALID_PARAMS",
+				"'commands' is not available: in jailed mode each call runs one command",
+				"Send each command in its own call with 'command'")
+		}
+		wd, _ := params["working_dir"].(string)
+		opt, err := t.jail.Options(sessionID, wd)
+		if err != nil {
+			return refuse("JAIL_UNAVAILABLE", fmt.Sprintf("the jailed shell cannot run this call: %v", err),
+				"Run the command inside a session")
+		}
+		jailOpt = opt
+		workingDir = opt.WorkingDir
+	}
+
 	// timeout_seconds is the limit of the single command, or of each command
 	// of a batch (they run at the same time, so it also bounds the call).
 	timeoutSeconds := DefaultShellTimeout
@@ -322,23 +403,39 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 		}
 	}
 
-	// Security: Block execution in sensitive system directories
-	if isBlockedWorkingDir(cleanWorkingDir) {
+	// Security: Block execution in sensitive system directories, judged on both
+	// the path as given and where its symlinks lead.
+	resolvedWorkingDir := resolvedAbs(cleanWorkingDir)
+	if isBlockedWorkingDir(cleanWorkingDir) || isBlockedWorkingDir(resolvedWorkingDir) {
 		return refuse("UNSAFE_PATH", fmt.Sprintf("Cannot execute commands in system directory: %s", cleanWorkingDir),
 			"Execute commands in your project directory or user data directories")
 	}
 
-	// Session-based path restrictions
+	// Session-based path restrictions. Containment is judged on
+	// symlink-resolved paths (see mayRunIn).
 	if loomDataDir != "" && sessionID != "" {
-		if !t.mayRunIn(cleanWorkingDir, loomDataDir, turnDir) {
+		if !t.mayRunIn(resolvedWorkingDir, loomDataDir, turnDir) {
 			return refuse("PATH_RESTRICTED", fmt.Sprintf("Working directory outside LOOM_DATA_DIR: %s", cleanWorkingDir),
 				"Execute commands within LOOM_SANDBOX_DIR, LOOM_DATA_DIR, or /tmp")
 		}
 	}
 
-	// Environment: the system environment, then the call's own variables with
-	// the sensitive ones removed, then what a session's commands are told.
-	env := os.Environ()
+	if testHookAfterWorkingDirCheck != nil {
+		testHookAfterWorkingDirCheck()
+	}
+
+	if t.jail != nil {
+		return t.runJailed(ctx, start, jailedRun{
+			command: command, opt: jailOpt, dir: resolvedWorkingDir, shownDir: cleanWorkingDir,
+			sessionID: sessionID, loomDataDir: loomDataDir, envVars: envVars,
+			timeoutSeconds: timeoutSeconds, maxOutputBytes: maxOutputBytes,
+		}), nil
+	}
+
+	// Environment: the server's environment minus anything that looks like a
+	// credential (unless the operator passed it by name), then the call's own
+	// variables filtered the same way, then what a session's commands are told.
+	env := inheritedEnv(os.Environ(), t.passEnv, t.log().With(zap.String("session_id", sessionID)))
 	for k, v := range filterSensitiveEnvVars(envVars) {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
 	}
@@ -355,10 +452,13 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 		}
 	}
 
+	// Commands run in the directory the checks above approved.
+	// cleanWorkingDir may be a symlink, and a link repointed after the check
+	// would otherwise carry the command outside LOOM_DATA_DIR.
 	if batchMode {
 		return t.runBatch(ctx, start, batchRun{
 			cmds: batchCmds, notRun: batchNotRun, shellType: shellType,
-			dir: cleanWorkingDir, env: env, timeout: timeout,
+			dir: resolvedWorkingDir, shownDir: cleanWorkingDir, env: env, timeout: timeout,
 		}), nil
 	}
 
@@ -369,56 +469,99 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 			"Ensure bash/sh (Unix) or PowerShell/cmd (Windows) is installed")
 	}
 
-	// Both streams count toward one limit. The first byte over it stops the
-	// command at once: a command that floods its output is not left running
-	// to its timeout.
-	overflow := make(chan struct{})
-	var overflowOnce sync.Once
-	signalOverflow := func() { overflowOnce.Do(func() { close(overflow) }) }
-	var produced atomic.Int64
-	keep := int(min(maxOutputBytes, int64(math.MaxInt32)))
-	stdoutCap := &outputCapture{headMax: keep, limit: maxOutputBytes, shared: &produced, overflow: signalOverflow}
-	stderrCap := &outputCapture{headMax: keep, limit: maxOutputBytes, shared: &produced, overflow: signalOverflow}
-
+	stdoutCap, stderrCap, overflow := singleCommandCaptures(maxOutputBytes)
 	outcome := runCommand(ctx, commandSpec{
-		binary: shellBinary, args: shellArgs, dir: cleanWorkingDir, env: env,
+		binary: shellBinary, args: shellArgs, dir: resolvedWorkingDir, env: env,
 		timeout: timeout, stdout: stdoutCap, stderr: stderrCap, overflow: overflow,
 	})
 
 	rawStdout, _, _ := stdoutCap.parts()
 	rawStderr, _, _ := stderrCap.parts()
-	stdout := compactShellOutput(streamText(rawStdout))
-	stderr := compactShellOutput(streamText(rawStderr))
-	outputBytes := stdoutCap.bytesSeen() + stderrCap.bytesSeen()
+	return singleCommandResult(start, singleRun{
+		command: command, shell: actualShellType, shownDir: cleanWorkingDir,
+		timeoutSeconds: timeoutSeconds, maxOutputBytes: maxOutputBytes,
+		outcome:     outcome,
+		stdout:      compactShellOutput(streamText(rawStdout)),
+		stderr:      compactShellOutput(streamText(rawStderr)),
+		outputBytes: stdoutCap.bytesSeen() + stderrCap.bytesSeen(),
+	}), nil
+}
 
+// singleCommandCaptures returns the two captures of a single command and the
+// channel that says its output overflowed. Both streams count toward one
+// limit, maxOutputBytes. The first byte over it closes the channel, and
+// runCommand stops the command at once: a command that floods its output is
+// not left running to its timeout. Execute (bash mode) and runJailed use it.
+func singleCommandCaptures(maxOutputBytes int64) (stdout, stderr *outputCapture, overflow <-chan struct{}) {
+	ch := make(chan struct{})
+	var once sync.Once
+	signal := func() { once.Do(func() { close(ch) }) }
+	produced := &atomic.Int64{}
+	keep := int(min(maxOutputBytes, int64(math.MaxInt32)))
+	stdout = &outputCapture{headMax: keep, limit: maxOutputBytes, shared: produced, overflow: signal}
+	stderr = &outputCapture{headMax: keep, limit: maxOutputBytes, shared: produced, overflow: signal}
+	return stdout, stderr, ch
+}
+
+// singleRun is one command that runCommand ran, as singleCommandResult needs
+// it.
+type singleRun struct {
+	command        string
+	shell          string
+	shownDir       string
+	timeoutSeconds int
+	maxOutputBytes int64
+	outcome        commandOutcome
+	stdout         string
+	stderr         string
+	outputBytes    int64
+	// jail is what the jailed shell reported; nil in bash mode.
+	jail *shelljail.Result
+}
+
+// singleCommandResult renders the result of a single command. Execute (bash
+// mode) and runJailed call it, so both modes report a timeout, a
+// cancellation, an output overflow and an exit code the same way.
+func singleCommandResult(start time.Time, r singleRun) *shuttle.Result {
 	// stoppedData is the payload of a command that was stopped. What it had
 	// printed goes in Data, with the notice after it: Error.Message and
 	// Error.Suggestion are not part of the rendered tool result, so a payload
 	// with only a flag tells the model nothing.
 	stoppedData := func(notice string) map[string]interface{} {
 		text := notice
-		if stdout != "" {
-			text = stdout + "\n" + notice
+		if r.stdout != "" {
+			text = r.stdout + "\n" + notice
 		}
-		return map[string]interface{}{
+		data := map[string]interface{}{
 			"result":      text,
-			"stdout":      stdout,
-			"stderr":      stderr,
+			"stdout":      r.stdout,
+			"stderr":      r.stderr,
 			"exit_code":   -1,
-			"shell":       actualShellType,
-			"working_dir": cleanWorkingDir,
-			"timed_out":   outcome.timedOut,
-			"cancelled":   outcome.cancelled,
+			"shell":       r.shell,
+			"working_dir": r.shownDir,
+			"timed_out":   r.outcome.timedOut,
+			"cancelled":   r.outcome.cancelled,
 		}
+		if r.jail != nil {
+			data["jail"] = jailData(r.jail)
+		}
+		return data
 	}
 
 	switch {
-	case outcome.err != nil:
-		return refuse("EXECUTION_FAILED", fmt.Sprintf("Command execution error: %v", outcome.err),
-			"Check command syntax and ensure required executables are available")
+	case r.outcome.err != nil:
+		return &shuttle.Result{
+			Success: false,
+			Error: &shuttle.Error{
+				Code:       "EXECUTION_FAILED",
+				Message:    fmt.Sprintf("Command execution error: %v", r.outcome.err),
+				Suggestion: "Check command syntax and ensure required executables are available",
+			},
+			ExecutionTimeMs: time.Since(start).Milliseconds(),
+		}
 
-	case outcome.overflowed:
-		message := fmt.Sprintf("output exceeded maximum size (%d bytes)", maxOutputBytes)
+	case r.outcome.overflowed:
+		message := fmt.Sprintf("output exceeded maximum size (%d bytes)", r.maxOutputBytes)
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{
@@ -428,53 +571,56 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 			},
 			Data:            stoppedData("OUTPUT OVERFLOW: " + message + " — the command and every process it started were stopped. Reduce the output with a filter (grep, head, tail) or raise max_output_bytes."),
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+		}
 
-	case outcome.timedOut:
+	case r.outcome.timedOut:
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{
 				Code:    "TIMEOUT",
-				Message: fmt.Sprintf("Command execution timeout after %d seconds", timeoutSeconds),
+				Message: fmt.Sprintf("Command execution timeout after %d seconds", r.timeoutSeconds),
 				// Split first; raising the limit is the last resort, not the first.
 				Suggestion: "Split the command into smaller steps and send them as one parallel batch; raise timeout_seconds only if the step cannot be split",
 				Retryable:  false,
 			},
-			Data:            stoppedData(timedOutAdvice(timeoutSeconds)),
+			Data:            stoppedData(timedOutAdvice(r.timeoutSeconds)),
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+		}
 
-	case outcome.cancelled:
+	case r.outcome.cancelled:
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{
 				Code:      "CANCELLED",
-				Message:   fmt.Sprintf("The call was cancelled after %s; the command was stopped", roundElapsed(outcome.elapsed)),
+				Message:   fmt.Sprintf("The call was cancelled after %s; the command was stopped", roundElapsed(r.outcome.elapsed)),
 				Retryable: false,
 			},
-			Data:            stoppedData(cancelledNotice(outcome.elapsed)),
+			Data:            stoppedData(cancelledNotice(r.outcome.elapsed)),
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+		}
 	}
 
-	exitCode := outcome.exitCode
+	exitCode := r.outcome.exitCode
 	success := exitCode == 0
-
+	data := map[string]interface{}{
+		"stdout":      r.stdout,
+		"stderr":      r.stderr,
+		"exit_code":   exitCode,
+		"shell":       r.shell,
+		"working_dir": r.shownDir,
+		"timed_out":   false,
+	}
+	if r.jail != nil {
+		data["jail"] = jailData(r.jail)
+	}
 	result := &shuttle.Result{
 		Success: success,
-		Data: map[string]interface{}{
-			"stdout":      stdout,
-			"stderr":      stderr,
-			"exit_code":   exitCode,
-			"shell":       actualShellType,
-			"working_dir": cleanWorkingDir,
-			"timed_out":   false,
-		},
+		Data:    data,
 		Metadata: map[string]interface{}{
-			"command":      sanitizeCommandForTracing(command),
-			"shell_type":   actualShellType,
+			"command":      sanitizeCommandForTracing(r.command),
+			"shell_type":   r.shell,
 			"shell_os":     runtime.GOOS,
-			"output_bytes": outputBytes,
+			"output_bytes": r.outputBytes,
 			"exit_code":    exitCode,
 		},
 		ExecutionTimeMs: time.Since(start).Milliseconds(),
@@ -488,9 +634,113 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 			Suggestion: "Check stderr output for details",
 			Retryable:  true, // Non-zero exit might be transient
 		}
+		if r.jail != nil && len(r.jail.Blocked) > 0 {
+			result.Error.Message += "; the shell policy blocked: " + describeBlocked(r.jail.Blocked)
+			result.Error.Suggestion = "A program that is not on the shell allowlist runs only with a person's approval, and only when the command names it literally. Call again with it written out (not computed through a variable or substitution) so it can be approved, or use an allowed program."
+		}
+		if r.jail != nil && r.jail.Limit != "" {
+			result.Error.Message += "; the command hit the jail's " + r.jail.Limit + " limit"
+			result.Error.Retryable = false
+		}
+	}
+	return result
+}
+
+// jailedRun is what runJailed needs from Execute: the command and everything
+// Execute already checked and resolved for the call.
+type jailedRun struct {
+	command string
+	opt     shellpolicy.Options
+	// dir is where the command runs: the symlink-resolved directory the
+	// checks approved. shownDir is that directory as the call named it.
+	dir            string
+	shownDir       string
+	sessionID      string
+	loomDataDir    string
+	envVars        map[string]string
+	timeoutSeconds int
+	maxOutputBytes int64
+}
+
+// runJailed runs one command in the jailed shell (tools.shell_execute.mode:
+// jailed) and renders its result. Execute calls it after every check on the
+// call has passed. The jail child is the interpreter in a process of its own:
+// it judges every launch against the policy and what a person approved for
+// this call (the admission grants), with an environment built from scratch.
+// runCommand starts, bounds and stops it as it does a bash command, and also
+// kills what it left running in the background.
+func (t *ShellExecuteTool) runJailed(ctx context.Context, start time.Time, run jailedRun) *shuttle.Result {
+	sessionVars := map[string]string{"LOOM_DATA_DIR": run.loomDataDir, "SESSION_ID": run.sessionID}
+	if d, err := artifacts.GetArtifactDir(run.sessionID, artifacts.SourceAgent); err == nil {
+		sessionVars["SESSION_ARTIFACT_DIR"] = d
+	}
+	if d, err := artifacts.GetScratchpadDir(run.sessionID); err == nil {
+		sessionVars["SESSION_SCRATCHPAD_DIR"] = d
+	}
+	// Run in the directory the checks approved, as bash mode does.
+	run.opt.WorkingDir = run.dir
+	env, dropped := t.jail.BaseEnv(run.opt.WorkingDir, sessionVars, run.envVars)
+	grant := shellpolicy.MergeGrants(shuttle.AdmissionGrantsFromContext(ctx))
+	timeout := time.Duration(run.timeoutSeconds) * time.Second
+	spec := t.jail.Spec(run.command, run.opt, grant, env, timeout)
+	child, err := t.jail.Command(spec)
+	if err != nil {
+		return &shuttle.Result{
+			Success:         false,
+			Error:           &shuttle.Error{Code: "JAIL_UNAVAILABLE", Message: fmt.Sprintf("cannot start the jailed shell: %v", err)},
+			ExecutionTimeMs: time.Since(start).Milliseconds(),
+		}
+	}
+	defer child.Started() // idempotent safety net; runCommand calls it right after Start
+
+	stdoutCap, stderrCap, overflow := singleCommandCaptures(run.maxOutputBytes)
+	outcome := runCommand(ctx, commandSpec{
+		prepared: child.Cmd, afterStart: child.Started, killTreeAtEnd: true,
+		timeout: timeout, stdout: stdoutCap, stderr: stderrCap, overflow: overflow,
+	})
+
+	// A call cancelled before the start never started the child; the host's
+	// end of the result pipe must still be closed before Result reads it.
+	child.Started()
+	res := child.Result()
+	res.EnvDropped = mergeNames(dropped, res.EnvDropped)
+
+	rawStdout, _, _ := stdoutCap.parts()
+	rawStderr, _, _ := stderrCap.parts()
+	stderrText := streamText(rawStderr)
+	// A jail child that died for lack of memory before its watchdog saw it
+	// (RLIMIT_DATA on Linux) reports nothing and leaves a Go runtime crash
+	// dump on stderr. Settle names the memory limit and keeps the dump out of
+	// the result. Only the dump's first line (the runtime's own failure
+	// message) and its size are logged, at Debug: the rest is goroutine
+	// stacks, and anything a background program wrote after it.
+	// A timeout is named first, so Settle never reads a timed-out command's
+	// own output as a memory death (review #431 N1). A cancelled command is
+	// not settled for the same reason; its stderr is kept whole.
+	if outcome.timedOut && res.Limit == "" {
+		res.Limit = "timeout"
+	}
+	if !outcome.cancelled {
+		visible, dump := child.Settle(&res, stderrText)
+		if dump != "" {
+			first, _, _ := strings.Cut(dump, "\n")
+			t.log().Debug("shell_execute: the jailed shell died at its memory limit; runtime output withheld from the result",
+				zap.String("session_id", run.sessionID),
+				zap.String("runtime_message", first[:runeBoundaryBefore(first, 200)]),
+				zap.Int("withheld_bytes", len(dump)))
+		}
+		stderrText = visible
 	}
 
-	return result, nil
+	return singleCommandResult(start, singleRun{
+		command: run.command, shell: "jailed", shownDir: run.shownDir,
+		timeoutSeconds: run.timeoutSeconds, maxOutputBytes: run.maxOutputBytes,
+		outcome:     outcome,
+		stdout:      compactShellOutput(streamText(rawStdout)),
+		stderr:      compactShellOutput(stderrText),
+		outputBytes: stdoutCap.bytesSeen() + stderrCap.bytesSeen(),
+		jail:        &res,
+	})
 }
 
 // mayRunIn reports whether a session's command may run in dir. Execute calls
@@ -505,43 +755,88 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 // in that place and in the folders it was allowed (Allow), and not in the
 // sandbox or the temp directory: the sandbox is one value for the process,
 // and two agents for two places can live in it.
+//
+// Containment is judged on symlink-resolved paths (resolvedAbs) with a
+// path-component comparison (pathWithin), never a string prefix: a link
+// inside LOOM_DATA_DIR or the turn's directory that points elsewhere is
+// elsewhere, and "/tmpfoo" is not inside "/tmp". dir must already be
+// resolved; Execute passes the resolved working directory.
 func (t *ShellExecuteTool) mayRunIn(dir, loomDataDir, turnDir string) bool {
-	absDir, _ := filepath.Abs(dir)
-	if absData, _ := filepath.Abs(loomDataDir); pathWithin(absDir, absData) {
+	within := func(root string) bool {
+		return root != "" && pathWithin(dir, resolvedAbs(root))
+	}
+	if within(loomDataDir) || within(turnDir) {
 		return true
 	}
-	if turnDir != "" {
-		if absTurn, _ := filepath.Abs(turnDir); pathWithin(absDir, absTurn) {
-			return true
-		}
-	}
 	if t.placed {
-		if pathWithin(absDir, t.baseDir) {
+		if within(t.baseDir) {
 			return true
 		}
 		for _, d := range t.also {
-			if pathWithin(absDir, d) {
+			if within(d) {
 				return true
 			}
 		}
 		return false
 	}
-	if absSandbox, _ := filepath.Abs(config.GetLoomSandboxDir()); pathWithin(absDir, absSandbox) {
+	if within(config.GetLoomSandboxDir()) {
 		return true
 	}
 	if runtime.GOOS != "windows" {
-		return pathWithin(absDir, "/tmp")
+		return within("/tmp")
 	}
-	if temp := os.Getenv("TEMP"); temp != "" {
-		if absTemp, _ := filepath.Abs(temp); pathWithin(absDir, absTemp) {
-			return true
-		}
-	}
-	return false
+	return within(os.Getenv("TEMP"))
 }
 
 func (t *ShellExecuteTool) Backend() string {
 	return "" // Backend-agnostic
+}
+
+// jailData renders a jail result for the tool's Data.
+func jailData(r *shelljail.Result) map[string]interface{} {
+	if r == nil {
+		return nil
+	}
+	blocked := make([]map[string]interface{}, 0, len(r.Blocked))
+	for _, b := range r.Blocked {
+		blocked = append(blocked, map[string]interface{}{"name": b.Name, "reason": b.Reason, "pos": b.Pos})
+	}
+	out := map[string]interface{}{"blocked": blocked, "env_dropped": r.EnvDropped, "limit": r.Limit}
+	if r.Error != "" {
+		out["error"] = r.Error
+	}
+	return out
+}
+
+// describeBlocked lists blocked items for an error message, at most five.
+func describeBlocked(blocked []shelljail.Blocked) string {
+	parts := make([]string, 0, 5)
+	for i, b := range blocked {
+		if i == 5 {
+			parts = append(parts, fmt.Sprintf("and %d more", len(blocked)-5))
+			break
+		}
+		at := ""
+		if b.Pos != "" {
+			at = " (" + b.Pos + ")"
+		}
+		parts = append(parts, b.Name+at+": "+b.Reason)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// mergeNames returns the sorted union of two name lists.
+func mergeNames(a, b []string) []string {
+	set := map[string]bool{}
+	for _, n := range append(append([]string{}, a...), b...) {
+		set[n] = true
+	}
+	out := make([]string, 0, len(set))
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // detectShell determines which shell to use based on OS and user preference.
@@ -671,29 +966,66 @@ func isBlockedWorkingDir(path string) bool {
 
 // filterSensitiveEnvVars removes sensitive environment variables from user input.
 func filterSensitiveEnvVars(envVars map[string]string) map[string]string {
-	// Sensitive environment variables to block
-	blockedVars := map[string]bool{
-		"AWS_SECRET_ACCESS_KEY": true,
-		"AWS_SESSION_TOKEN":     true,
-		"GITHUB_TOKEN":          true,
-		"ANTHROPIC_API_KEY":     true,
-		"OPENAI_API_KEY":        true,
-		"DATABASE_PASSWORD":     true,
-		"DB_PASSWORD":           true,
-		"DB_PASS":               true,
-		"MYSQL_PASSWORD":        true,
-		"POSTGRES_PASSWORD":     true,
-	}
-
 	filtered := make(map[string]string)
 	for k, v := range envVars {
-		keyUpper := strings.ToUpper(k)
-		if !blockedVars[keyUpper] && !strings.Contains(keyUpper, "SECRET") && !strings.Contains(keyUpper, "PASSWORD") {
+		if !isSensitiveEnvName(k) && !hasURLCredentials(v) {
 			filtered[k] = v
 		}
 	}
-
 	return filtered
+}
+
+// inheritedEnv returns the server environment a command receives: every
+// "NAME=value" entry except those whose name looks like a credential or whose
+// value is a URL carrying a password, unless passEnv names the variable. It
+// logs the withheld names at Debug (never their values), so an operator
+// whose command lost a token can see which one and pass it with
+// LOOM_SHELL_PASS_ENV.
+func inheritedEnv(environ []string, passEnv map[string]bool, logger *zap.Logger) []string {
+	out := make([]string, 0, len(environ))
+	var dropped []string
+	seen := map[string]bool{}
+	for _, kv := range environ {
+		name, value, _ := strings.Cut(kv, "=")
+		if passEnv[name] || (!isSensitiveEnvName(name) && !hasURLCredentials(value)) {
+			out = append(out, kv)
+			continue
+		}
+		if !seen[name] {
+			seen[name] = true
+			dropped = append(dropped, name)
+		}
+	}
+	if len(dropped) > 0 && logger != nil {
+		sort.Strings(dropped)
+		logger.Debug("shell_execute withheld credential-like server environment variables from the command",
+			zap.Strings("names", dropped),
+			zap.String("pass_with", PassEnvVar))
+	}
+	return out
+}
+
+// isSensitiveEnvName reports whether an environment variable's name looks like
+// it holds a credential. The rules live in shelljail so bash mode and jailed
+// mode withhold the same names.
+func isSensitiveEnvName(name string) bool { return shelljail.SensitiveEnvName(name) }
+
+// hasURLCredentials reports whether value is a URL with a password in its
+// userinfo (postgres://user:pw@host, http://user:pw@proxy).
+func hasURLCredentials(value string) bool { return shelljail.URLHasPassword(value) }
+
+// resolvedAbs returns path made absolute and with its symlinks resolved. When
+// resolution fails (the path does not exist yet), it returns the cleaned
+// absolute path.
+func resolvedAbs(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = filepath.Clean(path)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
 }
 
 // sanitizeCommandForTracing redacts sensitive information from commands for tracing.
@@ -752,4 +1084,20 @@ func checkCommandTokenSize(command string) error {
 	}
 
 	return nil
+}
+
+// pathWithin reports whether path is dir itself or sits beneath it. A bare
+// strings.HasPrefix accepts a sibling whose name merely starts the same way —
+// /work/proj also admitting /work/proj-evil — so containment is tested on
+// whole path segments. Neither path is symlink-resolved; callers that need
+// that pass resolvedAbs paths.
+func pathWithin(path, dir string) bool {
+	if dir == "" || path == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

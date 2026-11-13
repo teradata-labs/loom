@@ -317,18 +317,15 @@ func (m *Migrator) validateAppliedMigrations(ctx context.Context) error {
 
 // loadMigrations reads all embedded SQL migration files and pairs up/down files.
 func loadMigrations() ([]Migration, error) {
-	return loadMigrationsFrom(migrationFS, "migrations")
+	return loadMigrationsFrom(migrationFS)
 }
 
-// loadMigrationsFrom reads the SQL migration files in dir of fsys and pairs
-// up/down files by version. loadMigrations calls it with the embedded files;
-// the unit tests call it with a file set of their own.
-//
-// Two up files, or two down files, with the same version are an error that
-// names both. NewMigrator returns it, so a binary built from a branch that
-// collides with another branch's migration number does not start.
-func loadMigrationsFrom(fsys fs.FS, dir string) ([]Migration, error) {
-	entries, err := fs.ReadDir(fsys, dir)
+// loadMigrationsFrom reads the migrations directory of fsys. Two up files
+// (or two down files) with the same version are an error naming both:
+// keyed by version, the later file would silently replace the earlier one,
+// and a fresh database would then skip the replaced migration.
+func loadMigrationsFrom(fsys fs.FS) ([]Migration, error) {
+	entries, err := fs.ReadDir(fsys, "migrations")
 	if err != nil {
 		return nil, fmt.Errorf("failed to read migrations directory: %w", err)
 	}
@@ -337,9 +334,6 @@ func loadMigrationsFrom(fsys fs.FS, dir string) ([]Migration, error) {
 	upFiles := make(map[int]string)
 	downFiles := make(map[int]string)
 	descriptions := make(map[int]string)
-	// The file each version was read from, per direction. A second file with
-	// the same version is an error: the maps above would keep one of the two
-	// and the other migration would never be applied, with nothing to say so.
 	upNames := make(map[int]string)
 	downNames := make(map[int]string)
 
@@ -363,7 +357,7 @@ func loadMigrationsFrom(fsys fs.FS, dir string) ([]Migration, error) {
 			continue
 		}
 
-		content, err := fs.ReadFile(fsys, dir+"/"+name)
+		content, err := fs.ReadFile(fsys, "migrations/"+name)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read migration file %s: %w", name, err)
 		}
@@ -371,16 +365,16 @@ func loadMigrationsFrom(fsys fs.FS, dir string) ([]Migration, error) {
 		// Extract description from filename
 		remainder := parts[1]
 		if strings.HasSuffix(remainder, ".up.sql") {
-			if first, dup := upNames[version]; dup {
-				return nil, fmt.Errorf("two migration files share version %d: %s and %s; renumber one of them", version, first, name)
+			if prev, dup := upNames[version]; dup {
+				return nil, fmt.Errorf("duplicate migration version %d: %s and %s", version, prev, name)
 			}
 			upNames[version] = name
 			desc := strings.TrimSuffix(remainder, ".up.sql")
 			descriptions[version] = desc
 			upFiles[version] = string(content)
 		} else if strings.HasSuffix(remainder, ".down.sql") {
-			if first, dup := downNames[version]; dup {
-				return nil, fmt.Errorf("two migration files share version %d: %s and %s; renumber one of them", version, first, name)
+			if prev, dup := downNames[version]; dup {
+				return nil, fmt.Errorf("duplicate migration version %d: %s and %s", version, prev, name)
 			}
 			downNames[version] = name
 			downFiles[version] = string(content)

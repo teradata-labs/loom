@@ -21,8 +21,10 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,12 +56,51 @@ const syntheticFailedResult = "[no result recorded — the call did not complete
 // render cases, with pair atomicity restored by synthetic failed results.
 // Must hold lock.
 func (sm *SegmentedMemory) compileLocked() []Message {
-	out := make([]Message, 0, len(sm.contextMessages)+2)
+	// Fingerprinting hashes the whole context; it is only read when a
+	// settled thinking row has a recorded fingerprint to compare against.
+	out, _ := sm.compilePrefixLocked(sm.contextMessages, sm.currentTurnLocked(), len(sm.thinkingPrefix) > 0)
+	return out
+}
+
+// compileMessagesLocked is compileLocked over msgs, rendered for turn t. The
+// fold call compiles the settled context — everything before the pending pair
+// — through it, rendered for the same turn as the call before it, so its
+// bytes and breakpoints are that call's prefix. Must hold lock.
+func (sm *SegmentedMemory) compileMessagesLocked(msgs []Message, t int64) []Message {
+	out, _ := sm.compilePrefixLocked(msgs, t, len(sm.thinkingPrefix) > 0)
+	return out
+}
+
+// compilePrefixLocked compiles msgs, rendered for turn t, and, when
+// fingerprint is set, returns the fingerprint of the compiled list (see
+// thinkingPrefix); without it no settled turn keeps its thinking blocks and
+// the sum is zero. Must hold lock.
+func (sm *SegmentedMemory) compilePrefixLocked(msgs []Message, t int64, fingerprint bool) ([]Message, [sha256.Size]byte) {
+	out := make([]Message, 0, len(msgs)+2)
+
+	// prefix fingerprints out as it grows: every append goes through push, so
+	// prefix.Sum at any point is the fingerprint of everything before the next
+	// message. It starts from the request identity — the model and the
+	// advertised tool schemas — which the provider also checks a replayed
+	// thinking block against, and which a tool or model change alters without
+	// changing a message.
+	var prefix hash.Hash
+	if fingerprint {
+		prefix = sha256.New()
+		writeField(prefix, sm.requestModel)
+		writeField(prefix, string(sm.requestToolsDigest[:]))
+	}
+	push := func(m Message) {
+		out = append(out, m)
+		if prefix != nil {
+			writeMessageFingerprint(prefix, &out[len(out)-1])
+		}
+	}
 
 	// Step 2: ROM. Its own cache breakpoint — the most stable prefix; survives a
 	// fold, which only invalidates from the summary downward.
 	if sm.romContent != "" {
-		out = append(out, Message{Role: "system", Content: sm.romContent, CacheBreakpoint: true})
+		push(Message{Role: "system", Content: sm.romContent, CacheBreakpoint: true})
 	}
 
 	// Step 3: the summary's newest version — CONVERSATION content, not system.
@@ -74,13 +115,10 @@ func (sm *SegmentedMemory) compileLocked() []Message {
 	// lastStable/till-NOW markers like any other row, and a fold invalidates
 	// from HERE down — ROM and the tool schemas stay cached across folds.
 	if sm.summary.text != "" {
-		out = append(out, Message{Role: "user",
+		push(Message{Role: "user",
 			Content: summaryRowPrefix + sm.summary.text +
 				"\n\nExact values quoted in this summary (expected outputs, literals, paths, interfaces) are unverified — the summary may restate them imprecisely. Before relying on one, read it from its source.\n</system-reminder>"})
 	}
-
-	// Step 5: T — the session's current turn number.
-	t := sm.currentTurnLocked()
 
 	// Render cases + pair atomicity. Track the message cache breakpoint: the
 	// last message before any CURRENT-TURN content that can re-render at
@@ -89,10 +127,32 @@ func (sm *SegmentedMemory) compileLocked() []Message {
 	// mismatch the next call's prefix. Non-exempt over-threshold rows render
 	// their truncated §4.1 bytes from the first compile and never change;
 	// they sit behind the same freeze conservatively.
-	msgs := sm.contextMessages
 	lastStable, frozen := len(out)-1, false
+	// The turn's pinned reminders (turnNotes), each after the current-turn
+	// rows that preceded it when it was sent. A reminder is gone once the turn
+	// settles, so like (a) and (b) it freezes the message breakpoint: the next
+	// turn can read the cache up to the row before the turn's first reminder.
+	notes := sm.turnNotesLocked(t)
+	seen := 0
+	flushNotes := func(all bool) {
+		for len(notes) > 0 && (all || notes[0].after <= seen) {
+			push(Message{Role: "user", Content: notes[0].content, Turn: t})
+			frozen = true
+			notes = notes[1:]
+		}
+	}
 	emit := func(m *Message) {
-		out = append(out, sm.renderLocked(m, t))
+		if m.Turn == t {
+			seen++
+		}
+		r := sm.renderLocked(m, t)
+		if prefix != nil && m.Role == "assistant" && len(m.ThinkingBlocks) > 0 && r.ThinkingBlocks == nil &&
+			sm.thinkingPrefixMatchesLocked(m, prefix) {
+			// A settled turn keeps its thinking blocks while everything before
+			// them renders as it did when the model wrote them (thinkingPrefix).
+			r.ThinkingBlocks = m.ThinkingBlocks
+		}
+		push(r)
 		// Advance only onto messages that can carry a wire cache marker: a
 		// text-empty message (an assistant tool-call shell) gets no
 		// cache_control from the provider clients, so parking the breakpoint
@@ -124,7 +184,7 @@ func (sm *SegmentedMemory) compileLocked() []Message {
 			}
 			for _, c := range m.ToolCalls {
 				if c.ID != "" && missing[c.ID] {
-					out = append(out, Message{
+					push(Message{
 						Role:      "tool",
 						ToolUseID: c.ID,
 						Content:   syntheticFailedResult,
@@ -136,7 +196,9 @@ func (sm *SegmentedMemory) compileLocked() []Message {
 			}
 			i = j - 1
 		}
+		flushNotes(false)
 	}
+	flushNotes(true)
 
 	// The message breakpoint (ROM/summary already carry their own).
 	if lastStable >= 0 && !out[lastStable].CacheBreakpoint {
@@ -158,7 +220,110 @@ func (sm *SegmentedMemory) compileLocked() []Message {
 		}
 	}
 
-	return out
+	var sum [sha256.Size]byte
+	if prefix != nil {
+		prefix.Sum(sum[:0])
+	}
+	return out, sum
+}
+
+// Settled-turn thinking blocks (thinkingPrefix). Current models keep earlier
+// turns' thinking blocks in context, so leaving them out of a settled turn
+// changes the request from that turn's first assistant message on: the
+// prompt cache misses there on the next message. They may only be sent while
+// everything before them is unchanged, though: the provider checks that a
+// replayed block follows the same system prompt, tools and messages it was
+// written after (an edit is a 400 on enforced accounts), and loom does edit
+// settled history — offload stubs re-render at the settle boundary, the turn
+// end drops payloads, relief evicts and folds. So AddMessage records, for each
+// assistant message with thinking blocks, the fingerprint of the compiled
+// context the model had just been sent, and compile keeps the blocks on a
+// settled turn only while the context before them still fingerprints the
+// same. The fingerprint starts from the model ID and a digest of the
+// advertised tool schemas (SetRequestIdentity), so a tool-set change (lazy
+// disclosure, a skill load, a circuit-breaker filter) or a model switch drops
+// the blocks too; either already misses the prompt cache from the tool list
+// on, so dropping them costs no cache. The turn's reminders (turnNotes) are
+// compiled in place, so they are inside the fingerprint: a block written after
+// a reminder is not replayed once the turn settles and the reminder is gone.
+
+// recordThinkingPrefixLocked records the compiled-context fingerprint for an
+// assistant message about to be appended. Must hold the write lock.
+func (sm *SegmentedMemory) recordThinkingPrefixLocked(msg *Message) {
+	if msg.Role != "assistant" || len(msg.ThinkingBlocks) == 0 {
+		return
+	}
+	_, sum := sm.compilePrefixLocked(sm.contextMessages, sm.currentTurnLocked(), true)
+	if sm.thinkingPrefix == nil {
+		sm.thinkingPrefix = make(map[[sha256.Size]byte][sha256.Size]byte)
+	}
+	if len(sm.thinkingPrefix) > 4096 { // bound: entries for folded-away rows are never read again
+		sm.thinkingPrefix = make(map[[sha256.Size]byte][sha256.Size]byte)
+	}
+	sm.thinkingPrefix[thinkingBlocksKey(msg.ThinkingBlocks)] = sum
+}
+
+// thinkingPrefixMatchesLocked reports whether m's thinking blocks were
+// written after a context that fingerprints as prefix does now.
+func (sm *SegmentedMemory) thinkingPrefixMatchesLocked(m *Message, prefix hash.Hash) bool {
+	want, ok := sm.thinkingPrefix[thinkingBlocksKey(m.ThinkingBlocks)]
+	if !ok {
+		return false
+	}
+	var got [sha256.Size]byte
+	prefix.Sum(got[:0])
+	return got == want
+}
+
+// thinkingBlocksKey identifies an assistant message by its thinking blocks
+// (signatures are unique per response).
+func thinkingBlocksKey(blocks []ThinkingBlock) [sha256.Size]byte {
+	h := sha256.New()
+	for _, b := range blocks {
+		writeField(h, b.Type)
+		writeField(h, b.Thinking)
+		writeField(h, b.Signature)
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// writeMessageFingerprint writes every field of a compiled message that
+// reaches the provider (not CacheBreakpoint, which changes call to call
+// without changing the content).
+func writeMessageFingerprint(h hash.Hash, m *Message) {
+	writeField(h, m.Role)
+	writeField(h, m.Content)
+	for _, b := range m.ContentBlocks {
+		writeField(h, b.Type)
+		writeField(h, b.Text)
+		if b.Image != nil {
+			writeField(h, b.Image.Source.Type)
+			writeField(h, b.Image.Source.MediaType)
+			writeField(h, b.Image.Source.Data)
+			writeField(h, b.Image.Source.URL)
+		}
+	}
+	for _, b := range m.ThinkingBlocks {
+		writeField(h, b.Type)
+		writeField(h, b.Thinking)
+		writeField(h, b.Signature)
+	}
+	for _, c := range m.ToolCalls {
+		writeField(h, c.ID)
+		writeField(h, c.Name)
+		input, _ := json.Marshal(c.Input) // map keys marshal sorted
+		writeField(h, string(input))
+	}
+	writeField(h, m.ToolUseID)
+	writeField(h, "\x1e") // message separator
+}
+
+// writeField writes s length-prefixed, so field boundaries cannot shift.
+func writeField(h hash.Hash, s string) {
+	h.Write([]byte(strconv.Itoa(len(s)) + ":"))
+	h.Write([]byte(s))
 }
 
 // renderLocked applies the render cases — first matching case wins.
@@ -173,9 +338,9 @@ func (sm *SegmentedMemory) compileLocked() []Message {
 // invalidates it.
 func (sm *SegmentedMemory) renderLocked(m *Message, t int64) Message {
 	if m.Role == "assistant" && len(m.ThinkingBlocks) > 0 && m.Turn < t {
-		// Settled turns render without thinking blocks: the provider ignores
-		// them there, and the strip is a deterministic render (same one-time
-		// prefix rewrite as the stub re-render at the settle boundary).
+		// Settled turns render without thinking blocks here (the fold
+		// compressor's input). compileLocked puts them back while the prefix
+		// they were written after is unchanged (thinkingPrefix).
 		r := *m
 		r.ThinkingBlocks = nil
 		return r
@@ -353,7 +518,8 @@ func (sm *SegmentedMemory) estimateLocked() int { return sm.estimateOptLocked(fa
 // estimateOptLocked is estimateLocked with one option: skipSummary leaves the
 // summary row out of the count. The fold trigger uses it — the summary is the
 // floor the next fold stands on, not something a fold can shed. The pressure
-// path never sets it: against the provider window the whole prompt counts.
+// path never sets it: the summary counts there. Neither path counts the step
+// in flight, which StepSendCount fits separately.
 // Both tiers are scaled by the provider calibration factor, so the cheap
 // tier's early exit compares like with like. Must hold lock.
 func (sm *SegmentedMemory) estimateOptLocked(skipSummary bool) int {
@@ -369,8 +535,8 @@ func (sm *SegmentedMemory) estimateOptLocked(skipSummary bool) int {
 	// that cannot commit (the collapse finds nothing removable), and the
 	// pressure failsafe then churns the prefix on every call. The batch is
 	// consumed by the model's next response, ages into excisable past, and
-	// counts from then on. The provider refusal backstop still covers real
-	// overflow.
+	// counts from then on. The batch is fitted to the provider's window
+	// before the send (StepSendCount), not here.
 	lastAssistant := -1
 	for i := range compiled {
 		if compiled[i].Role == "assistant" {
@@ -382,7 +548,7 @@ func (sm *SegmentedMemory) estimateOptLocked(skipSummary bool) int {
 	}
 
 	// Cheap tier — byte bound, no tokenization.
-	bytes := sm.kernelBytes
+	bytes := sm.kernelBytes + len(sm.transientTail)
 	for i := range compiled {
 		if inFlight(i) || isSummary(i) {
 			continue
@@ -414,12 +580,16 @@ func (sm *SegmentedMemory) estimateOptLocked(skipSummary bool) int {
 		}
 		tokens += sm.msgTokensLocked(tc, &compiled[i])
 	}
+	if sm.transientTail != "" {
+		tokens += sm.msgTokensLocked(tc, &Message{Role: "user", Content: sm.transientTail})
+	}
 	return int(float64(tokens) * f)
 }
 
-// accurateTokensLocked is the uncalibrated tiktoken count of KERNEL plus every
-// compiled message — the whole prompt as sent, in-flight batch and summary
-// included. Must hold lock.
+// accurateTokensLocked is the uncalibrated tiktoken count of KERNEL, every
+// compiled message — the whole prompt as sent, in-flight batch, summary and
+// pinned turn notes included — and the pending tail (SetTransientTail). Must
+// hold lock.
 func (sm *SegmentedMemory) accurateTokensLocked(compiled []Message) int {
 	tc := sm.tokenCounter
 	if tc == nil {
@@ -428,6 +598,9 @@ func (sm *SegmentedMemory) accurateTokensLocked(compiled []Message) int {
 	tokens := tokenFigure(sm.kernelBytes)
 	for i := range compiled {
 		tokens += sm.msgTokensLocked(tc, &compiled[i])
+	}
+	if sm.transientTail != "" {
+		tokens += sm.msgTokensLocked(tc, &Message{Role: "user", Content: sm.transientTail})
 	}
 	return tokens
 }
@@ -449,7 +622,25 @@ const (
 	// calibrationMinSampleTokens skips small prompts, where fixed provider
 	// overhead (tool-use system text, framing) dominates the ratio.
 	calibrationMinSampleTokens = 2000
+	// claudeUnsampledStepCalibration scales a Claude model's step count
+	// (StepSendCount) until the provider's first count is observed: the
+	// undercount measured above, which is Claude's. The fold's marks sit below
+	// the window by design and start at 1.0; the step count is held against
+	// the provider's exact refusal line, where a known undercount passes a
+	// step the provider refuses.
+	claudeUnsampledStepCalibration = 1.25
 )
+
+// unsampledStepCalibration is the factor a step count runs at before the
+// provider's first count is observed: the measured undercount for the models
+// it was measured on (Claude, on any provider), and 1.0 for every other, where
+// tiktoken is the provider's own tokenizer or no undercount is known.
+func unsampledStepCalibration(provider, model string) float64 {
+	if provider == "anthropic" || strings.Contains(strings.ToLower(model), "claude") {
+		return claudeUnsampledStepCalibration
+	}
+	return 1.0
+}
 
 // calibrationLocked returns the current estimate scale factor. Must hold lock.
 func (sm *SegmentedMemory) calibrationLocked() float64 {
@@ -481,8 +672,14 @@ func (sm *SegmentedMemory) ObservePromptTokens(actual int) {
 		return
 	}
 	ratio := min(max(float64(actual)/float64(counted), calibrationMin), calibrationMax)
-	f := sm.calibrationLocked()
-	sm.estimateCalibration = min(max(f+calibrationAlpha*(ratio-f), calibrationMin), calibrationMax)
+	if sm.estimateCalibration == 0 {
+		// The first sample is the calibration: averaging it with 1.0 would
+		// leave the factor below a measured undercount for the next sends.
+		sm.estimateCalibration = ratio
+	} else {
+		f := sm.calibrationLocked()
+		sm.estimateCalibration = min(max(f+calibrationAlpha*(ratio-f), calibrationMin), calibrationMax)
+	}
 	zap.L().Debug("relief: estimate calibration",
 		zap.String("session_id", sm.sessionID),
 		zap.Int("provider_prompt_tokens", actual),
@@ -577,28 +774,31 @@ func (sm *SegmentedMemory) marksLocked() (start, release int) {
 	return start, release
 }
 
-// startMarkLocked is the HWM: begin relief when the estimate reaches it. The
-// configured MaxTokens IS G — the growth budget (fold every ~G of sheddable
-// conversation), an absolute the same for every model, NOT a fraction of a
-// provider window. The provider's real ceiling is enforced only by the
-// refusal backstop. penalty (percentage points) lowers the mark for the
+// startMarkLocked is G, the start mark: fold when the estimate reaches it. G is
+// the profile's critical threshold percent of the usable window — the window
+// less the reply reservation, which is where the provider refuses. The share
+// left above G is room for what the trigger does not count but the fold call
+// still sends: the summary, the batch in flight, the fold instruction, and the
+// estimate's error. A user moves G with critical_threshold_percent, or with
+// max_context_tokens. penalty (percentage points) lowers the mark for the
 // recovery pass. Must hold lock.
 func (sm *SegmentedMemory) startMarkLocked(penalty int) int {
-	return applyPenalty(100, penalty) * sm.tokenBudget.MaxTokens / 100
+	start, _ := sm.marksLocked()
+	return applyPenalty(start, penalty) * sm.usableLocked() / 100
 }
 
-// releaseMarkLocked is the LWM: shed down to it — the profile's release
-// percentage applied to G. penalty lowers it in step with startMarkLocked so
-// the recovery pass sheds deeper. Must hold lock.
+// releaseMarkLocked is the LWM: shed down to it — the profile's warning
+// threshold percent of the usable window. penalty lowers it in step with
+// startMarkLocked so the recovery pass sheds deeper. Must hold lock.
 func (sm *SegmentedMemory) releaseMarkLocked(penalty int) int {
 	_, release := sm.marksLocked()
-	return applyPenalty(release, penalty) * sm.tokenBudget.MaxTokens / 100
+	return applyPenalty(release, penalty) * sm.usableLocked() / 100
 }
 
 // --- releasePressure (HLD §5.2) ----------------------------------------------
 
-// ReleasePressure is the relief pass, called at compile before every send. It
-// SELF-GATES on loom's own accounting: if the estimate is under the start mark
+// ReleasePressure is the pressure ladder, run once after the provider refuses a
+// send as too long. It SELF-GATES on loom's own accounting: if the estimate is under the start mark
 // (HWM, §5.1) there is no pressure and it is a no-op. Otherwise it sheds to the
 // release mark (LWM) via the escalating fold ladder below — recompiling and
 // re-estimating after each op, returning the instant the estimate reaches the
@@ -642,10 +842,7 @@ func (sm *SegmentedMemory) ReleasePressure(ctx context.Context, penalty int) (sh
 	defer func() { sm.reliefInFlight = false }()
 
 	t := sm.currentTurnLocked()
-	k := int64(sm.protectedRecentTurns)
-	if k <= 0 {
-		k = defaultProtectedRecentTurns
-	}
+	k := int64(sm.protectedTurnsLocked())
 	target = sm.releaseMarkLocked(penalty)
 	estimate = -1
 
@@ -899,48 +1096,7 @@ func (sm *SegmentedMemory) foldLocked(ctx context.Context, b int64) bool {
 		}
 	}
 
-	// Skills whose load pair folds are deactivated (§4.5). Accumulate them on the
-	// memory and re-pin the FULL set as a note at the END of the summary, so the
-	// model sees which capability went out with the folded conversation and can
-	// reload it if still in use. Tracking it as state (not just this fold's text)
-	// keeps the note alive when a later fold's compressor paraphrases the summary.
-	//
-	// A skill whose load pair ALSO appears after the region was reloaded and its
-	// newer load is still in live context: that activation is current, so it is
-	// neither deactivated nor noted, and a note left by an earlier fold is
-	// dropped. Deactivation is by name, so without this a fold of an old load
-	// pair kills a reload from the very turn that asked for it.
-	stillLoaded := make(map[string]bool)
-	// Pass 0, not the current turn: this scan asks which skills are loaded in
-	// live context, and a reload made THIS turn is the most live activation
-	// there is — skipping it would leave an earlier fold's note standing over
-	// a skill that is active again.
-	for _, name := range foldedSkillLoads(sm.contextMessages[count:], 0) {
-		stillLoaded[name] = true
-		delete(sm.foldedSkills, name)
-	}
-	var newlyFolded []string
-	for _, name := range foldedSkillLoads(region, sm.currentTurnLocked()) {
-		if !stillLoaded[name] {
-			newlyFolded = append(newlyFolded, name)
-		}
-	}
-	if len(newlyFolded) > 0 && sm.foldedSkills == nil {
-		sm.foldedSkills = make(map[string]bool)
-	}
-	for _, name := range newlyFolded {
-		sm.foldedSkills[name] = true
-	}
-	if len(sm.foldedSkills) > 0 {
-		names := make([]string, 0, len(sm.foldedSkills))
-		for n := range sm.foldedSkills {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		newText = strings.TrimRight(newText, "\n") +
-			fmt.Sprintf("\n\n[Folded active skill(s): %s — reload with manage_skills if still in use.]",
-				strings.Join(names, ", "))
-	}
+	newlyFolded, newText := sm.noteFoldedSkillsLocked(region, sm.contextMessages[count:], newText)
 
 	n1 := sm.summary.n + 1
 
@@ -976,6 +1132,8 @@ func (sm *SegmentedMemory) foldLocked(ctx context.Context, b int64) bool {
 	remaining = append(remaining, protected...)
 	remaining = append(remaining, sm.contextMessages[count:]...)
 	sm.contextMessages = remaining
+	// What stays was made on the region that just left (dropThinkingLocked).
+	sm.dropThinkingLocked()
 	sm.l1Dirty = true
 	sm.updateTokenCount()
 	sm.tokenCountDirty = false
@@ -1082,10 +1240,25 @@ func foldedSkillLoads(region []Message, currentTurn int64) []string {
 	return names
 }
 
-// defaultProtectedRecentTurns is K (HLD §5.1): the top rung of the halving
-// escalation ladder — the newest user turns relief tries hardest to keep. The
-// ladder folds at K, K/2, K/4 … 1 (§5.2).
-const defaultProtectedRecentTurns = 4
+// defaultProtectedRecentTurns is K when nothing sets it, as on main. For the
+// in-loop fold it is the recent turns kept before the pending one, user
+// messages and assistant steps alike (foldSplitLocked). For the pressure
+// ladder behind it, it is the top rung; the ladder folds at K, K/2, K/4 … 1
+// (§5.2).
+const defaultProtectedRecentTurns = 16
+
+// protectedTurnsLocked is K: what the agent's Config set
+// (SetProtectedRecentTurns), else the compression profile's
+// protected_recent_turns, else the default. Must hold lock.
+func (sm *SegmentedMemory) protectedTurnsLocked() int {
+	if sm.protectedRecentTurns > 0 {
+		return sm.protectedRecentTurns
+	}
+	if sm.compressionProfile.ProtectedRecentTurns > 0 {
+		return sm.compressionProfile.ProtectedRecentTurns
+	}
+	return defaultProtectedRecentTurns
+}
 
 // SetProtectedRecentTurns configures K (config ProtectedRecentTurns, §9).
 func (sm *SegmentedMemory) SetProtectedRecentTurns(k int) {
@@ -1111,6 +1284,212 @@ func (sm *SegmentedMemory) SetAdvertisedToolsBytes(bytes int) {
 	sm.kernelDirty = false
 	sm.updateTokenCount()
 	sm.tokenCountDirty = false
+}
+
+// noteFoldedSkillsLocked is what a fold does about skills (§4.5): it returns the
+// skills whose manage_skills load pair lies in the folded region, and the
+// summary text with the full set of folded skills pinned at its end, so the
+// model sees which capability went out with the folded conversation and can
+// reload it. Tracking the set as state keeps the note alive when a later fold
+// paraphrases the summary.
+//
+// A skill whose load pair also appears in what stays was reloaded and is
+// current: it is neither deactivated nor noted, and a note an earlier fold
+// left for it is dropped. Deactivation is by name, so without this a fold of
+// an old load pair kills a reload from the very turn that asked for it. Must
+// hold lock.
+func (sm *SegmentedMemory) noteFoldedSkillsLocked(region, stays []Message, text string) ([]string, string) {
+	stillLoaded := make(map[string]bool)
+	// Pass 0, not the current turn: this asks which skills are loaded in live
+	// context, and a reload made this turn is the most live activation there is.
+	for _, name := range foldedSkillLoads(stays, 0) {
+		stillLoaded[name] = true
+		delete(sm.foldedSkills, name)
+	}
+	var newlyFolded []string
+	for _, name := range foldedSkillLoads(region, sm.currentTurnLocked()) {
+		if !stillLoaded[name] {
+			newlyFolded = append(newlyFolded, name)
+		}
+	}
+	if len(newlyFolded) > 0 && sm.foldedSkills == nil {
+		sm.foldedSkills = make(map[string]bool)
+	}
+	for _, name := range newlyFolded {
+		sm.foldedSkills[name] = true
+	}
+	if len(sm.foldedSkills) > 0 {
+		names := make([]string, 0, len(sm.foldedSkills))
+		for n := range sm.foldedSkills {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		text = strings.TrimRight(text, "\n") +
+			fmt.Sprintf("\n\n[Folded active skill(s): %s — reload with manage_skills if still in use.]",
+				strings.Join(names, ", "))
+	}
+	return newlyFolded, text
+}
+
+// TurnReminder is one note the agent sends on a provider call as harness
+// state: the graph memory recall note, a soft budget reminder, the context
+// relief warning, a repeat-call hint, the tool-change note.
+//
+// Kind names a status reminder whose text changes from call to call (the
+// tool budget's count, the relief warning's percentage). A turn sends at most
+// one reminder of each kind, the first: a later call can't replace it, since
+// the turn's request only grows (PinTurnNotes), and sending each new value
+// would stack contradictory copies. An empty Kind is an event note (a repeat
+// hint, a tool-set delta), new information each time; it is skipped only when
+// the same text was already pinned since the turn's last new row, which is the
+// resend of a refused call. The same text on a later step is a new event (a
+// tool added again after relief removed it) and is sent again.
+type TurnReminder struct {
+	Kind string
+	Text string
+}
+
+// Reminder kinds the agent sends at most once per turn (TurnReminder.Kind).
+const (
+	ReminderGraphMemory = "graph_memory"
+	ReminderToolBudget  = "tool_budget"
+	ReminderTurnBudget  = "turn_budget"
+)
+
+// key is what makes two reminders the same: the kind, or for an event note
+// its text. A kind is matched against the whole turn, an event note only
+// against the notes pinned since the last new row (unsentRemindersLocked).
+func (r TurnReminder) key() string {
+	if r.Kind != "" {
+		return "kind:" + r.Kind
+	}
+	return "text:" + r.Text
+}
+
+// unsentRemindersLocked returns the reminders of rs, trimmed, that turn t
+// has not sent yet, each key once: a status kind sent anywhere in the turn is
+// skipped, an event note only when a note pinned since the last new row
+// (same arrivals) carries the same text. Must hold lock.
+func (sm *SegmentedMemory) unsentRemindersLocked(t int64, rs []TurnReminder) []TurnReminder {
+	sent := make(map[string]bool)
+	for _, n := range sm.turnNotesLocked(t) {
+		for _, k := range n.keys {
+			if strings.HasPrefix(k, "kind:") || n.arrivals == sm.arrivals {
+				sent[k] = true
+			}
+		}
+	}
+	var out []TurnReminder
+	for _, r := range rs {
+		r.Text = strings.TrimSpace(r.Text)
+		if r.Text == "" || sent[r.key()] {
+			continue
+		}
+		sent[r.key()] = true
+		out = append(out, r)
+	}
+	return out
+}
+
+func reminderTexts(rs []TurnReminder) []string {
+	texts := make([]string, len(rs))
+	for i, r := range rs {
+		texts[i] = r.Text
+	}
+	return texts
+}
+
+// SetTransientTail records the reminders the agent is about to send on its
+// next provider call and has not pinned yet (PinTurnNotes). Reminders this
+// turn already sent are compiled, or are not sent again (TurnReminder), so
+// they are left out here. The pending reminder counts in the relief estimate
+// like the advertised tool schemas do. Set it before ReleasePressure;
+// PinTurnNotes clears it at the send.
+func (sm *SegmentedMemory) SetTransientTail(reminders ...TurnReminder) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	pending := sm.unsentRemindersLocked(sm.currentTurnLocked(), reminders)
+	sm.transientTail = systemReminderContent(reminderTexts(pending)...)
+}
+
+// turnNote is one reminder message sent on a provider call of turn (PinTurnNotes).
+type turnNote struct {
+	turn    int64
+	after   int      // current-turn rows that preceded it when it was sent
+	keys    []string // its reminders' keys (TurnReminder.key), so a later call skips them
+	content string   // the <system-reminder> message (systemReminderContent)
+	// arrivals is SegmentedMemory.arrivals when it was sent: a call with no
+	// new row since (a resend) doesn't send its event notes again.
+	arrivals uint64
+}
+
+// PinTurnNotes records the reminders the agent is about to send on a
+// provider call. Reminders the turn already sent are skipped (TurnReminder:
+// a status kind once per turn, an event note once per step), and the rest
+// become one <system-reminder> user message that compile emits at this
+// position for the rest of the turn.
+//
+// The reminder can't be a tail that each call appends and the next one
+// drops: the model's thinking blocks of this turn were written after it, and
+// the provider rejects a replayed block whose preceding messages changed
+// (preserved thinking: "a thinking block stays valid only while everything
+// you sent before it is unchanged"). Pinned in place, the request only grows
+// within the turn. When the next turn starts the notes are no longer
+// compiled, and the thinking fingerprint (thinkingPrefix) keeps the blocks
+// written after them from being replayed.
+//
+// It also clears the pending tail (SetTransientTail): once pinned, the notes
+// are counted as compiled messages.
+func (sm *SegmentedMemory) PinTurnNotes(reminders ...TurnReminder) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.transientTail = ""
+	t := sm.currentTurnLocked()
+	sm.turnNotes = sm.turnNotesLocked(t)
+	fresh := sm.unsentRemindersLocked(t, reminders)
+	if len(fresh) == 0 {
+		return
+	}
+	after := 0
+	for i := range sm.contextMessages {
+		if sm.contextMessages[i].Turn == t {
+			after++
+		}
+	}
+	keys := make([]string, len(fresh))
+	for i, r := range fresh {
+		keys[i] = r.key()
+	}
+	sm.turnNotes = append(sm.turnNotes, turnNote{
+		turn:     t,
+		after:    after,
+		keys:     keys,
+		content:  systemReminderContent(reminderTexts(fresh)...),
+		arrivals: sm.arrivals,
+	})
+}
+
+// turnNotesLocked returns the pinned notes of turn t, in the order they were
+// sent; notes of other turns are never compiled again. Must hold lock.
+func (sm *SegmentedMemory) turnNotesLocked(t int64) []turnNote {
+	var kept []turnNote
+	for _, n := range sm.turnNotes {
+		if n.turn == t {
+			kept = append(kept, n)
+		}
+	}
+	return kept
+}
+
+// SetRequestIdentity records what the provider call is made with besides the
+// compiled messages: the model ID and a digest of the advertised tool schemas
+// (advertisedToolsDigest). Settled thinking blocks are replayed only while it
+// is the one they were written under (thinkingPrefix).
+func (sm *SegmentedMemory) SetRequestIdentity(model string, toolsDigest [sha256.Size]byte) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.requestModel = model
+	sm.requestToolsDigest = toolsDigest
 }
 
 // SetSkillDeactivationHook wires the skills orchestrator's deactivation path,

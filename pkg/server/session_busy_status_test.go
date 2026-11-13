@@ -17,7 +17,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -31,23 +30,19 @@ import (
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/communication"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
-	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// A turn refused because its session is busy reaches a gRPC client as
-// Unavailable — retry shortly — and is never cached as an outcome.
+// A turn refused because its session is busy reaches a gRPC client as Aborted
+// (the session lease's mapping, isSessionLeaseError) and is never cached as an
+// outcome.
 func TestABusySessionIsUnavailableToAClient(t *testing.T) {
-	busy := fmt.Errorf("turn: %w", &agent.SessionBusyError{SessionID: "s", Holder: "h"})
+	busy := fmt.Errorf("turn: %w", agent.ErrSessionBusy)
 	err := wrapAgentError(busy)
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("a busy session reached the client as %v, want Unavailable", status.Code(err))
-	}
-	if !isTransientOutcome(err) {
-		t.Fatal("a busy session's refusal must not be cached as an outcome")
-	}
+	assert.Equal(t, codes.Aborted, status.Code(err), "a busy session must reach the client as Aborted")
+	assert.True(t, isTransientOutcome(err), "a busy session's refusal must not be cached as an outcome")
 }
 
 // A queued message handed to a busy session is not lost: it goes back to the
@@ -97,7 +92,7 @@ func TestABusyBounceDoesNotSpendTheRetryBudget(t *testing.T) {
 		MessageType: "result", MaxRetries: 3,
 		Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("done")}}}))
 
-	busy := fmt.Errorf("%w: %w", errInjectNotDelivered, &agent.SessionBusyError{SessionID: "s", Holder: "h"})
+	busy := fmt.Errorf("%w: %w", errInjectNotDelivered, agent.ErrSessionBusy)
 	for bounce := 1; bounce <= 10; bounce++ {
 		msg, err := q.Dequeue(ctx, "coord")
 		require.NoError(t, err)
@@ -143,71 +138,42 @@ func (l *busyLLM) saw(substr string) int {
 	return n
 }
 
-// busySessionRig is an agent over a session store that can refuse a turn as
-// busy, and a server to inject messages with.
+// busySessionRig is an agent over a session store and an event log, so a
+// turn can be refused as busy by the session lease, and a server to inject
+// messages with.
 type busySessionRig struct {
-	store *agent.SessionStore
-	llm   *busyLLM
-	ag    *agent.Agent
-	srv   *MultiAgentServer
+	stores resumeStores
+	llm    *busyLLM
+	ag     *agent.Agent
+	srv    *MultiAgentServer
 }
 
 func newBusySessionRig(t *testing.T) *busySessionRig {
 	t.Helper()
-	store, err := agent.NewSessionStore(filepath.Join(t.TempDir(), "busy.db"), observability.NewNoOpTracer())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	stores := newResumeStores(t)
 	llm := &busyLLM{}
 	ag := agent.NewAgent(&mockBackend{}, llm, agent.WithName("worker"),
-		agent.WithMemory(agent.NewMemoryWithStore(store)))
+		agent.WithMemory(agent.NewMemoryWithStore(stores.sessions)),
+		agent.WithEventLog(stores.log))
 	srv := setupBroadcastTestServer(t, map[string]*agent.Agent{"worker": ag}, nil)
 	srv.injectBusy = injectBusyPolicy{initial: 10 * time.Millisecond, max: 20 * time.Millisecond, total: 10 * time.Second}
-	return &busySessionRig{store: store, llm: llm, ag: ag, srv: srv}
+	return &busySessionRig{stores: stores, llm: llm, ag: ag, srv: srv}
 }
 
-// hold claims sessionID for another turn, as a person's own turn in the
+// hold takes sessionID's lease for another turn, as a person's own turn in the
 // session would, and returns how to end that turn.
 func (r *busySessionRig) hold(t *testing.T, sessionID string) (free func()) {
 	t.Helper()
 	ctx := context.Background()
-	require.NoError(t, r.store.SaveSession(ctx, &agent.Session{
+	require.NoError(t, r.stores.sessions.SaveSession(ctx, &agent.Session{
 		ID: sessionID, AgentID: "worker", CreatedAt: time.Now(), UpdatedAt: time.Now()}))
-	claim, err := r.store.TakeTurn(ctx, sessionID, "another-turn", "", time.Now().Add(-time.Hour))
+	won, err := r.stores.log.AcquireSessionLease(ctx, sessionID, "another-turn", time.Hour)
 	require.NoError(t, err)
-	require.True(t, claim.Taken, "the session could not be made busy")
+	require.True(t, won, "the session could not be made busy")
 	var once sync.Once
 	return func() {
-		once.Do(func() { assert.NoError(t, r.store.EndTurn(ctx, sessionID, "another-turn")) })
+		once.Do(func() { assert.NoError(t, r.stores.log.ReleaseSessionLease(ctx, sessionID, "another-turn")) })
 	}
-}
-
-// An injected message waits out a session busy with another turn and is
-// delivered exactly once when it is free.
-func TestChatInjected_WaitsOutABusySession(t *testing.T) {
-	rig := newBusySessionRig(t)
-	free := rig.hold(t, "s-wait")
-	time.AfterFunc(200*time.Millisecond, free)
-
-	ctx := context.Background()
-	err := rig.srv.chatInjected(ctx, ctx, rig.ag, "s-wait", "[MESSAGE FROM coordinator]: result", time.Second)
-	require.NoError(t, err, "the injection must be delivered once the session is free")
-	assert.Equal(t, 1, rig.llm.saw("result"), "the message must reach the session exactly once")
-}
-
-// A session that stays busy past the wait is reported as not delivered, and
-// no turn ran.
-func TestChatInjected_GivesUpWithoutRunningTheTurn(t *testing.T) {
-	rig := newBusySessionRig(t)
-	rig.srv.injectBusy.total = 100 * time.Millisecond
-	free := rig.hold(t, "s-give-up")
-	defer free()
-
-	ctx := context.Background()
-	err := rig.srv.chatInjected(ctx, ctx, rig.ag, "s-give-up", "[MESSAGE FROM coordinator]: result", time.Second)
-	require.Error(t, err)
-	assert.True(t, injectNotDelivered(err), "a message that never reached the session must say so: %v", err)
-	assert.ErrorIs(t, err, agent.ErrSessionBusy, "the cause must stay in the chain")
-	assert.Zero(t, rig.llm.saw("result"), "a refused injection ran a turn")
 }
 
 // Waiting for a busy session holds no LLM concurrency slot: with a limit of

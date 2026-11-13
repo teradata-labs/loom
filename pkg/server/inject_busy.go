@@ -17,13 +17,12 @@ package server
 // Delivery of messages injected into an agent's session by the multi-agent
 // plumbing (a worker's reply to its coordinator, a broadcast, a message to a
 // spawned agent). Injection runs Chat on a session another turn may already be
-// driving. Chat refuses that with agent.ErrSessionBusy instead of waiting, and
-// the refusal happens before the turn touches the conversation, so the same
-// prompt can be offered again. Treating it like any other Chat failure would
-// acknowledge, or drop, a message that was never delivered.
-//
-// This file depends only on errors.Is(err, agent.ErrSessionBusy), not on how
-// the agent decides that a session is busy.
+// driving. With an event log configured, Chat refuses that with
+// agent.ErrSessionBusy instead of waiting (the session lease,
+// agent/session_lease.go), and the refusal happens before the turn touches the
+// conversation, so the same prompt can be offered again. Treating it like any
+// other Chat failure would acknowledge, or drop, a message that was never
+// delivered.
 
 import (
 	"context"
@@ -32,6 +31,7 @@ import (
 	"time"
 
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 )
 
 // errInjectNotDelivered marks an injection whose prompt never reached the
@@ -51,18 +51,15 @@ type injectBusyPolicy struct {
 	total   time.Duration // give up once the next wait would pass this
 }
 
-// defaultInjectBusyTotal is how long one injection waits for a busy session
-// before it reports the message as not delivered. A queued message is then
-// offered again by the queue monitor; a bus message is lost, so the wait is
-// long enough for an ordinary turn to end.
-const defaultInjectBusyTotal = 2 * time.Minute
-
-// defaultInjectBusyPolicy is the policy a server uses when none is set.
+// defaultInjectBusyPolicy waits long enough to outlast a lease a crashed
+// process left behind (it only expires after the lease TTL), plus a margin. A
+// queued message still refused after that is offered again by the queue
+// monitor; a bus message is lost.
 func defaultInjectBusyPolicy() injectBusyPolicy {
 	return injectBusyPolicy{
 		initial: 250 * time.Millisecond,
 		max:     5 * time.Second,
-		total:   defaultInjectBusyTotal,
+		total:   eventlog.DefaultSessionLeaseTTL + 30*time.Second,
 	}
 }
 

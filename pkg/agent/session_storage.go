@@ -16,6 +16,9 @@ package agent
 import (
 	"context"
 	"errors"
+	"sync"
+
+	"go.uber.org/zap"
 )
 
 // SessionStorage defines the backend-agnostic interface for session persistence.
@@ -60,13 +63,9 @@ type SessionStorage interface {
 	// Tool executions
 	SaveToolExecution(ctx context.Context, sessionID string, exec ToolExecution) error
 
-	// Relief transactions (HLD §5.2 — write-once flags, one transaction per
-	// operation, set only inside releasePressure):
+	// Relief transaction (HLD §5.2 — write-once flags, one transaction per
+	// operation):
 	//
-	// MarkEvicted is kept for implementations written against it. Nothing in
-	// loom calls it: a tool result is bounded once at arrival and never evicted
-	// afterwards, so loom's own stores implement it as a no-op.
-	MarkEvicted(ctx context.Context, sessionID string, seqs []int64) error
 	// FoldMessages writes summary version n (snapshot_type='fold', content =
 	// JSON {"n","text"}) and sets the region's folded flags in ONE transaction
 	// (HLD §5.4.6) — a fold never stands in memory without its row.
@@ -117,8 +116,8 @@ type ToolHistory interface {
 
 // Rewinder removes exchanges that should not have happened. Distinct from
 // relief, which shrinks what a turn costs while keeping it in the history.
-// Agent.RewindSession is the caller; it holds the session's turn claim while
-// it calls TruncateFrom.
+// Agent.RewindSession is the caller; it holds the session lease (with an event
+// log) while it calls TruncateFrom.
 type Rewinder interface {
 	// TruncateFrom removes every message from the given turn onward and
 	// reports how many message rows went. Turn is the unit because a turn
@@ -149,6 +148,32 @@ var ErrRewindCrossesFold = errors.New("rewind crosses a fold")
 // rewound turns (see Rewinder.TruncateFrom). Both of loom's stores write it.
 const RewoundUsageContent = "[usage of rewound turns]"
 
+// CostStorage is the optional operation a store offers when it can sum what a
+// session cost where the rows are kept, so a host shows a cost without loading
+// the messages. loom's SQLite and Postgres stores implement it; use a type
+// assertion:
+//
+//	if cs, ok := store.(CostStorage); ok {
+//	    usd, err := cs.SessionCost(ctx, sessionID)
+//	}
+type CostStorage interface {
+	// SessionCost is the sum of cost_usd over every message of the session,
+	// the rows relief folded away included: a fold hides a row from the
+	// model, not from the ledger. A session the caller does not own reads as
+	// zero, as it reads as missing everywhere else.
+	SessionCost(ctx context.Context, sessionID string) (float64, error)
+}
+
+// ResultRewriter is the optional operation a store offers to replace the
+// content of tool result rows. It exists for one case: a step whose results
+// together are too large for the context is answered by replacing them with a
+// note the model can act on, and the stored rows must say what the model was
+// sent. loom's SQLite and Postgres stores implement it; a row the caller does
+// not own is left unchanged.
+type ResultRewriter interface {
+	RewriteToolResults(ctx context.Context, sessionID string, seqs []int64, content string) error
+}
+
 // SoftDeleteStorage defines optional soft-delete operations.
 // Not all backends support soft-delete (SQLite does hard delete).
 // Use type assertion to check if a SessionStorage supports soft-delete:
@@ -174,3 +199,13 @@ var _ RunAttribution = (*SessionStore)(nil)
 var _ ConversationRouting = (*SessionStore)(nil)
 var _ ToolHistory = (*SessionStore)(nil)
 var _ Rewinder = (*SessionStore)(nil)
+
+// warnOnce logs msg the first time key is seen in this process.
+func warnOnce(key, msg string, fields ...zap.Field) {
+	if _, done := warnedOnce.LoadOrStore(key, true); done {
+		return
+	}
+	zap.L().Warn(msg, fields...)
+}
+
+var warnedOnce sync.Map

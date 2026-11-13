@@ -1,7 +1,16 @@
-// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+// Copyright 2026 Teradata
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package workspace
 
@@ -32,10 +41,10 @@ func storeConformance(t *testing.T, store Store, newSession func(t *testing.T, i
 	ctx := context.Background()
 
 	t.Run("names are unique per owner, not globally", func(t *testing.T) {
-		require.NoError(t, store.Create(ctx, &Workspace{ID: "c1", OwnerUserID: "ann", Name: "tera", Kind: KindSoftwareDelivery, Status: StatusActive}))
-		err := store.Create(ctx, &Workspace{ID: "c2", OwnerUserID: "ann", Name: "tera", Kind: KindScratch, Status: StatusActive})
+		require.NoError(t, store.Create(ctx, &Workspace{ID: "c1", OwnerUserID: "ann", Name: "proj", Kind: KindSoftwareDelivery, Status: StatusActive}))
+		err := store.Create(ctx, &Workspace{ID: "c2", OwnerUserID: "ann", Name: "proj", Kind: KindScratch, Status: StatusActive})
 		assert.ErrorIs(t, err, ErrExists)
-		assert.NoError(t, store.Create(ctx, &Workspace{ID: "c3", OwnerUserID: "bob", Name: "tera", Kind: KindScratch, Status: StatusActive}))
+		assert.NoError(t, store.Create(ctx, &Workspace{ID: "c3", OwnerUserID: "bob", Name: "proj", Kind: KindScratch, Status: StatusActive}))
 	})
 
 	t.Run("one personal workspace per owner", func(t *testing.T) {
@@ -53,10 +62,10 @@ func storeConformance(t *testing.T, store Store, newSession func(t *testing.T, i
 	t.Run("get by id and by name, and missing is not found", func(t *testing.T) {
 		got, err := store.Get(ctx, "ann", "c1")
 		require.NoError(t, err)
-		assert.Equal(t, "tera", got.Name)
+		assert.Equal(t, "proj", got.Name)
 		assert.Equal(t, KindSoftwareDelivery, got.Kind)
 
-		got, err = store.GetByName(ctx, "ann", "tera")
+		got, err = store.GetByName(ctx, "ann", "proj")
 		require.NoError(t, err)
 		assert.Equal(t, "c1", got.ID)
 

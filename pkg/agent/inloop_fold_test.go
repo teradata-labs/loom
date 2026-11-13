@@ -26,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/prompts"
 )
 
 func seedInloopSession(sm *SegmentedMemory) {
@@ -54,9 +56,10 @@ func TestInloopFold_ParseLenient(t *testing.T) {
 	assert.False(t, ok)
 }
 
-// TestInloopFold_FullCollapseSemantics — one call: operator rows survive
-// verbatim, recent assistant text survives stripped of calls, the pending
-// pair is whole, everything else is gone, the summary is L2.
+// TestInloopFold_FullCollapseSemantics — one call: the last k turns before the
+// pending pair survive as text, whichever role they are; the pending pair is
+// whole; everything else is gone, the opening ask with it, and the summary is
+// L2.
 func TestInloopFold_FullCollapseSemantics(t *testing.T) {
 	sm := newCompileMemory(t)
 	sm.SetProtectedRecentTurns(2)
@@ -66,12 +69,13 @@ func TestInloopFold_FullCollapseSemantics(t *testing.T) {
 
 	require.True(t, applied)
 	assert.Contains(t, sm.summary.text, "nulls in discounts")
-	var users, results, keptAssistants int
+	var users []string
+	var results, keptAssistants int
 	var pendingWhole bool
 	for _, m := range sm.GetMessages() {
 		switch m.Role {
 		case "user":
-			users++
+			users = append(users, m.Content)
 		case "tool":
 			results++
 		case "assistant":
@@ -79,14 +83,52 @@ func TestInloopFold_FullCollapseSemantics(t *testing.T) {
 			if m.Content == "current work" {
 				pendingWhole = len(m.ToolCalls) == 1
 			} else {
-				assert.Nil(t, m.ToolCalls, "kept recent thread is stripped of calls")
+				assert.Nil(t, m.ToolCalls, "a kept turn is stripped of its calls")
 			}
 		}
 	}
-	assert.Equal(t, 2, users, "the JOB and the mid-session ruling both survive verbatim")
+	assert.Equal(t, []string{"operator ruling: keep it exact"}, users,
+		"the ruling is one of the last 2 turns and stays; the opening ask is older and folds")
 	assert.Equal(t, 1, results, "only the pending pair's result remains")
 	assert.True(t, pendingWhole, "the pending pair keeps its call signature")
-	assert.GreaterOrEqual(t, keptAssistants, 2, "recent thread text + pending assistant")
+	assert.Equal(t, 2, keptAssistants, "the last step's text + the pending assistant")
+}
+
+// A user's pasted file is a turn like any other: inside the last k turns it
+// stays whole, and once the work has moved past it, it folds into the summary.
+func TestInloopFold_APasteFoldsOnceTheWorkMovesPastIt(t *testing.T) {
+	ctx := context.Background()
+	paste := "here is the log:\n" + strings.Repeat("ERROR something failed at line 42\n", 500)
+	build := func(stepsAfter int) *SegmentedMemory {
+		sm := newCompileMemory(t)
+		sm.SetProtectedRecentTurns(3)
+		sm.AddMessage(ctx, Message{Role: "user", Content: paste, Turn: 1})
+		for i := 0; i <= stepsAfter; i++ {
+			id := "c" + strconv.Itoa(i)
+			sm.AddMessage(ctx, Message{Role: "assistant", Content: "looking at it " + strconv.Itoa(i), Turn: 1,
+				ToolCalls: []ToolCall{{ID: id, Name: "shell_execute"}}})
+			sm.AddMessage(ctx, Message{Role: "tool", ToolUseID: id, Content: "ok", Turn: 1})
+		}
+		return sm
+	}
+	holds := func(sm *SegmentedMemory) bool {
+		for _, m := range sm.GetMessages() {
+			if m.Role == "user" && m.Content == paste {
+				return true
+			}
+		}
+		return false
+	}
+
+	recent := build(2) // paste, two steps, the pending one: the paste is the 3rd turn back
+	applied, _ := recent.ApplyFoldReply(ctx, "reading the log")
+	require.True(t, applied)
+	assert.True(t, holds(recent), "a paste inside the last k turns was folded")
+
+	old := build(6) // six steps after it: the paste is far outside the window
+	applied, _ = old.ApplyFoldReply(ctx, "the log showed a failure at line 42")
+	require.True(t, applied)
+	assert.False(t, holds(old), "a paste the work has moved past is still in context")
 }
 
 // TestInloopFold_EmptySummaryRefused — a fold without a summary is amnesia.
@@ -106,11 +148,17 @@ func TestInloopFold_EmptySummaryRefused(t *testing.T) {
 func TestInloopFold_NeedsFoldTracksMark(t *testing.T) {
 	sm := NewSegmentedMemory("ROM", 4000, 400) // tiny window: mark ≈ a few K tokens
 	sm.SetThreshold(1024)
+	sm.SetProtectedRecentTurns(4)
 	assert.False(t, sm.NeedsFold())
 	for turn := int64(1); turn <= 9; turn++ {
 		sm.AddMessage(context.Background(), Message{Role: "assistant", Content: strings.Repeat("x ", 800), Turn: turn})
 	}
 	assert.True(t, sm.NeedsFold())
+
+	// Past the mark with every turn among the last K kept, a fold would remove
+	// nothing: it does not arm.
+	sm.SetProtectedRecentTurns(16)
+	assert.False(t, sm.NeedsFold(), "a fold armed with nothing to remove")
 }
 
 // TestInloopFold_InFlightResultsNeverTrigger — the estimate excludes tool
@@ -170,4 +218,94 @@ func TestInloopFold_SummaryNotCountedByTrigger(t *testing.T) {
 	}
 	sm.AddMessage(ctx, Message{Role: "assistant", Content: "done reading", Turn: 13})
 	assert.True(t, sm.NeedsFold(), "the past has crossed the mark on its own")
+}
+
+// A skill loaded long ago and loaded again by the step in flight is current:
+// the in-loop fold excises the old load pair but neither deactivates the skill
+// nor notes it as folded. One loaded only in what is excised is deactivated
+// and noted.
+func TestInloopFold_KeepsASkillReloadedByTheStepInFlight(t *testing.T) {
+	sm := newCompileMemory(t)
+	var deactivated []string
+	sm.SetSkillDeactivationHook(func(_, name string) { deactivated = append(deactivated, name) })
+	load := func(turn int64, id, name string) {
+		sm.AddMessage(context.Background(), Message{Role: "assistant", Turn: turn, ToolCalls: []ToolCall{{
+			ID: id, Name: "manage_skills", Input: map[string]interface{}{"action": "load", "name": name}}}})
+		sm.AddMessage(context.Background(), Message{Role: "tool", ToolUseID: id, Content: "Skill loaded: " + name, Turn: turn})
+	}
+	sm.AddMessage(context.Background(), Message{Role: "user", Content: "the JOB", Turn: 1})
+	load(1, "l-alpha", "alpha")
+	load(1, "l-beta", "beta")
+	sm.AddMessage(context.Background(), Message{Role: "assistant", Content: "done 1", Turn: 1})
+	sm.AddMessage(context.Background(), Message{Role: "user", Content: "next", Turn: 2})
+	load(2, "l-alpha-again", "alpha") // the step in flight
+
+	applied, _ := sm.ApplyFoldReply(context.Background(), "state of work")
+	require.True(t, applied)
+	assert.Equal(t, []string{"beta"}, deactivated, "only the skill the fold took away is deactivated")
+	assert.Contains(t, sm.summary.text, "beta")
+	assert.NotContains(t, sm.summary.text, "alpha", "a skill loaded again by the step in flight is noted as folded")
+}
+
+// The fold ask lives in the prompt registry with every other prompt loom
+// sends, so an embedder changes it without a rebuild. Shipped, it is the ask
+// the harness was written against; an agent with no registry sends that one.
+func TestInloopFold_TheAskComesFromTheRegistry(t *testing.T) {
+	reg := prompts.NewFileRegistry("../../prompts")
+	require.NoError(t, reg.Reload(context.Background()))
+	shipped, err := reg.Get(context.Background(), foldPromptKey, nil)
+	require.NoError(t, err)
+	assert.Equal(t, strings.TrimSpace(foldInstruction), strings.TrimSpace(shipped), "the shipped prompt file and the built-in ask differ")
+
+	withRegistry := &Agent{prompts: reg}
+	assert.Equal(t, strings.TrimSpace(shipped), withRegistry.foldAsk(context.Background()))
+	assert.Equal(t, foldInstruction, (&Agent{}).foldAsk(context.Background()), "an agent with no registry sends the built-in ask")
+}
+
+// Before the model has answered once, the user's request is the pending turn:
+// a fold on a first turn whose message alone reaches the start mark never
+// removes that message.
+func TestInloopFold_AFirstTurnNeverFoldsTheUsersRequest(t *testing.T) {
+	sm := NewSegmentedMemory("ROM", 20000, 2000)
+	request := strings.Repeat("analyse this table carefully. ", 3000)
+	sm.AddMessage(context.Background(), Message{Role: "user", Content: request, Turn: 1})
+
+	sm.ApplyFoldReply(context.Background(), "state of work")
+	var kept bool
+	for _, m := range sm.GetMessages() {
+		if m.Role == "user" && m.Content == request {
+			kept = true
+		}
+	}
+	assert.True(t, kept, "a first-turn fold removed the user's own request")
+}
+
+// A loaded skill's instructions within the kept turns survive the fold: the
+// skill stays active, so its body is what tells the model how to use it.
+func TestInloopFold_KeptTurnsKeepTheSkillTheyLoaded(t *testing.T) {
+	sm := NewSegmentedMemory("ROM", 200000, 2000)
+	ctx := context.Background()
+	body := "## Skill: grant-review\nCheck the passenger table scope before any grant."
+	for _, m := range []Message{
+		{Role: "user", Content: "review the grants", Turn: 1},
+		{Role: "assistant", Content: "Loading the skill.", Turn: 1,
+			ToolCalls: []ToolCall{{ID: "s1", Name: "manage_skills", Input: map[string]interface{}{"action": "load", "name": "grant-review"}}}},
+		{Role: "tool", Content: "Skill loaded: grant-review", ToolUseID: "s1", Turn: 1},
+		{Role: roleSkillBody, Content: body, Turn: 1},
+		{Role: "assistant", Content: "Reading the scope.", Turn: 1, ToolCalls: []ToolCall{{ID: "c2", Name: "execute_query"}}},
+		{Role: "tool", Content: "scope rows", ToolUseID: "c2", Turn: 1},
+		{Role: "assistant", Content: "Checking grants.", Turn: 1, ToolCalls: []ToolCall{{ID: "c3", Name: "execute_query"}}},
+		{Role: "tool", Content: "grant rows", ToolUseID: "c3", Turn: 1},
+	} {
+		sm.AddMessage(ctx, m)
+	}
+
+	sm.ApplyFoldReply(ctx, "state of work")
+	var kept bool
+	for _, m := range sm.GetMessages() {
+		if m.Role == roleSkillBody && m.Content == body {
+			kept = true
+		}
+	}
+	assert.True(t, kept, "the fold cut the instructions of a skill its kept turns loaded")
 }

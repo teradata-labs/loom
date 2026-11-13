@@ -147,9 +147,13 @@ type batchRun struct {
 	cmds      []batchCmd
 	notRun    []batchCmd
 	shellType string
-	dir       string
-	env       []string
-	timeout   time.Duration
+	// dir is where the commands run: the symlink-resolved directory the
+	// checks approved. shownDir is that directory as the call named it, for
+	// the result.
+	dir      string
+	shownDir string
+	env      []string
+	timeout  time.Duration
 }
 
 // runBatch runs every command of a batch at the same time and returns the
@@ -226,7 +230,7 @@ func (t *ShellExecuteTool) runBatch(ctx context.Context, start time.Time, run ba
 			"failed":      tally.failed,
 			"exit_code":   tally.firstExit,
 			"shell":       shellName,
-			"working_dir": run.dir,
+			"working_dir": run.shownDir,
 			"timed_out":   tally.timedOut,
 			"cancelled":   tally.cancelled,
 		},

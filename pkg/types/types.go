@@ -125,9 +125,12 @@ type Message struct {
 	Thinking string
 
 	// ThinkingBlocks carries the assistant's extended-thinking blocks for
-	// in-turn replay (tool-loop continuations). Opaque: signatures are
-	// provider-signed and never interpreted. Never persisted — the compile
-	// strips settled turns and the persist seam drops them entirely.
+	// replay: always within the turn (tool-loop continuations), and on a
+	// settled turn only while the compiled context before the message — with
+	// the model ID and the advertised tool schemas — fingerprints as it did
+	// when the model wrote them (pkg/agent thinkingPrefix). Opaque: signatures
+	// are provider-signed and never interpreted. Never persisted — the persist
+	// seam drops them, so a reloaded session has none to replay.
 	ThinkingBlocks []ThinkingBlock
 
 	// ToolUseID is the ID of the tool_use block this result corresponds to (if role is tool)
@@ -338,6 +341,19 @@ type HealthChecker interface {
 	HealthCheck(ctx context.Context) error
 }
 
+// MaxTokensReporter is an optional interface a provider implements to report
+// the max_tokens it puts on each request. A provider accepts a prompt up to
+// its window less that figure, so the agent fits a step in flight against it
+// before the send. The agent asks the client in use, because the figure in
+// the agent's own config is not that client's when the agent runs on a pool
+// entry or after a runtime model switch. A provider that does not implement
+// it, or reports 0, leaves the agent with its configured figure.
+type MaxTokensReporter interface {
+	// MaxTokens returns the max_tokens sent on each request, or 0 when the
+	// provider does not know it.
+	MaxTokens() int
+}
+
 // TokenCallback is called for each token/chunk during streaming.
 // Implementations should be lightweight and non-blocking.
 type TokenCallback func(token string)
@@ -545,9 +561,6 @@ func (s *Session) RestoreStoredContext() error {
 	return nil
 }
 
-// MessageCount returns the total number of messages in the session.
-// Thread-safe via RLock.
-// Returns int32 capped at MaxInt32 to prevent overflow when used in proto messages.
 // FindMessage returns the newest message, in the flat history, for which match
 // holds. The history is read under the session's lock.
 func (s *Session) FindMessage(match func(Message) bool) (Message, bool) {
@@ -561,6 +574,9 @@ func (s *Session) FindMessage(match func(Message) bool) (Message, bool) {
 	return Message{}, false
 }
 
+// MessageCount returns the total number of messages in the session.
+// Thread-safe via RLock.
+// Returns int32 capped at MaxInt32 to prevent overflow when used in proto messages.
 func (s *Session) MessageCount() int32 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

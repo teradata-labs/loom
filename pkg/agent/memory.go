@@ -52,7 +52,7 @@ type Memory struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session
 	// turnsSeen is, per session held in sessions, how many turns it had when
-	// this object's copy was last current (turn_lock.go).
+	// this object's copy was last current (session_turns.go).
 	turnsSeen            map[string]int64
 	store                SessionStorage             // Optional persistent storage (SQLite, PostgreSQL, etc.)
 	sharedMemory         *storage.SharedMemoryStore // Optional shared memory for large data
@@ -65,7 +65,6 @@ type Memory struct {
 	compressionProfile   *CompressionProfile        // Optional compression profile for new sessions (nil = use defaults)
 	compressor           MemoryCompressor           // Optional LLM compressor for L2 compaction (nil = fold drops with an "(unsummarized)" marker)
 	thresholdBytes       int64                      // Offload / row / page bound in bytes (0 = default; HLD §5.1)
-	toolSnapshotDir      string                     // Non-empty: §4.1 tails cite ToolSnapshotPath and persist spills the full bytes there
 	exemptTools          map[string]bool            // Tools whose results enter whole: the arrival bound does not apply to them
 	turnPayloads         map[string]turnPayloads    // Per session: whole bytes of this turn's bounded tool results, by message id
 
@@ -212,7 +211,9 @@ func (m *Memory) SetOffloadExemptTools(names []string) {
 	defer m.mu.Unlock()
 	m.exemptTools = make(map[string]bool, len(names))
 	for _, n := range names {
-		m.exemptTools[n] = true
+		if n != "" {
+			m.exemptTools[n] = true
+		}
 	}
 }
 
@@ -226,11 +227,13 @@ func (m *Memory) exempt(tool string) bool {
 type turnPayloads struct {
 	turn  int64
 	whole map[int64]string
+	byUse map[string]string // the same bytes by tool_use_id, the id the model sees
 }
 
-// keepWhole records a bounded tool result's whole bytes under its message id,
-// for this turn only: a later turn's first record replaces the set.
-func (m *Memory) keepWhole(sessionID string, turn, id int64, content string) {
+// keepWhole records a bounded tool result's whole bytes under its message id
+// (when the store assigned one) and its tool_use_id (when it has one), for
+// this turn only: a later turn's first record replaces the set.
+func (m *Memory) keepWhole(sessionID string, turn, id int64, toolUseID, content string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.turnPayloads == nil {
@@ -238,10 +241,35 @@ func (m *Memory) keepWhole(sessionID string, turn, id int64, content string) {
 	}
 	tp := m.turnPayloads[sessionID]
 	if tp.whole == nil || tp.turn != turn {
-		tp = turnPayloads{turn: turn, whole: map[int64]string{}}
+		tp = turnPayloads{turn: turn, whole: map[int64]string{}, byUse: map[string]string{}}
 	}
-	tp.whole[id] = content
+	if id > 0 {
+		tp.whole[id] = content
+	}
+	if toolUseID != "" {
+		tp.byUse[toolUseID] = content
+	}
 	m.turnPayloads[sessionID] = tp
+}
+
+// dropWhole frees a session's whole results: a new turn has started, and a
+// result does not outlive its turn.
+func (m *Memory) dropWhole(sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.turnPayloads, sessionID)
+}
+
+// wholeOfUse is a tool result's whole bytes by tool_use_id if it is one of turn's.
+func (m *Memory) wholeOfUse(sessionID string, turn int64, toolUseID string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tp, ok := m.turnPayloads[sessionID]
+	if !ok || tp.turn != turn {
+		return "", false
+	}
+	content, ok := tp.byUse[toolUseID]
+	return content, ok
 }
 
 // wholeOf is a tool result's whole bytes if it is one of turn's.
@@ -254,22 +282,6 @@ func (m *Memory) wholeOf(sessionID string, turn, id int64) (string, bool) {
 	}
 	content, ok := tp.whole[id]
 	return content, ok
-}
-
-// SetToolSnapshotDir sets the workspace-relative directory for §4.1 result
-// snapshots, for existing and future sessions. Non-empty: the persist seam
-// spills each oversize tool result there once (the last moment the full bytes
-// exist) and every truncation tail cites the file. Empty (default) disables —
-// an embedding whose tools run elsewhere must never cite a local path.
-func (m *Memory) SetToolSnapshotDir(dir string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.toolSnapshotDir = dir
-	for _, session := range m.sessions {
-		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
-			segMem.SetToolSnapshotDir(dir)
-		}
-	}
 }
 
 // thresholdOrDefault returns the configured threshold, else the default bound.
@@ -348,7 +360,6 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 	compProfile := m.compressionProfile
 	compressor := m.compressor
 	thresholdBytes := m.thresholdBytes
-	snapshotDir := m.toolSnapshotDir
 	logger := m.logger
 	ctxDebug := m.ctxDebug
 	skillDeactivation := m.skillDeactivation
@@ -458,7 +469,6 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 	if thresholdBytes > 0 {
 		segMem.SetThreshold(thresholdBytes)
 	}
-	segMem.SetToolSnapshotDir(snapshotDir)
 	segMem.SetContextDebug(ctxDebug)
 	segMem.SetSkillDeactivationHook(skillDeactivation)
 	if protectedTurns > 0 {
@@ -603,8 +613,9 @@ func newestFold(ctx context.Context, store SessionStorage, sessionID string) (in
 	return bestN, bestText, nil
 }
 
-// SetProtectedRecentTurns configures K — protected newest user turns (HLD
-// §5.1; config ProtectedRecentTurns) — for existing and future sessions.
+// SetProtectedRecentTurns configures K (config ProtectedRecentTurns) — the
+// recent turns of either role the in-loop fold keeps, the user turns the
+// pressure ladder starts from — for existing and future sessions.
 func (m *Memory) SetProtectedRecentTurns(k int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -696,7 +707,6 @@ func (m *Memory) ensureSessionMemory(session *Session, sessionID string,
 		if m.thresholdBytes > 0 {
 			segMem.SetThreshold(m.thresholdBytes)
 		}
-		segMem.SetToolSnapshotDir(m.toolSnapshotDir)
 		segMem.SetContextDebug(m.ctxDebug)
 		segMem.SetSkillDeactivationHook(m.skillDeactivation)
 		if m.protectedRecentTurns > 0 {
@@ -726,7 +736,8 @@ func (m *Memory) DeleteSession(sessionID string) {
 
 // staleCopy is whether this object holds a copy of a session that may be
 // older than the session: one from a number of turns other than the
-// session's own. The turn claim calls it with the session's turn count.
+// session's own. freshCopy (session_turns.go) calls it with the session's
+// turn count.
 //
 // A copy whose number this object never saw is stale only when the session
 // has had a turn. A session with zero turns has had no turn in any agent
@@ -785,6 +796,7 @@ func (m *Memory) ClearAll() {
 	defer m.mu.Unlock()
 
 	m.sessions = make(map[string]*Session)
+	m.turnPayloads = nil
 }
 
 // HasStore reports whether a persistent session store is configured. Every
@@ -843,7 +855,7 @@ func (m *Memory) PersistMessage(ctx context.Context, sessionID string, msg *Mess
 		stored := *msg
 		// Snapshot spill + truncation (§4.1): persist is the last moment the
 		// full bytes exist — the stored row below IS the truncation.
-		stored.Content = SpillAndTruncateToolRow(stored.Content, threshold, m.toolSnapshotDir, msg.ToolUseID)
+		stored.Content = truncateToolRowContent(stored.Content, threshold)
 		// The raw ToolResult record rides the row as tool_result_json; a payload
 		// copy above the threshold would defeat the §4.1 row bound, so it is
 		// dropped from the stored copy (content already carries the rendered

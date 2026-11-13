@@ -41,7 +41,6 @@ type Client struct {
 	maxTokens         int
 	temperature       float64
 	rateLimiter       *llm.RateLimiter
-	toolNameMap       map[string]string // sanitized name → original name
 }
 
 // Config holds configuration for the Gemini client.
@@ -111,6 +110,11 @@ func (c *Client) Model() string {
 	return c.model
 }
 
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.maxTokens }
+
 // Chat sends a conversation to Google Gemini and returns the response.
 func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
 	// Convert messages to Gemini format
@@ -118,10 +122,10 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 
 	// Convert tools to Gemini format
 	var functionDeclarations []FunctionDeclaration
-	c.toolNameMap = make(map[string]string)
+	nameMap := make(map[string]string) // per request: the client is shared across sessions
 	if len(tools) > 0 {
 		var err error
-		functionDeclarations, err = c.convertTools(ctx, tools, c.toolNameMap)
+		functionDeclarations, err = c.convertTools(ctx, tools, nameMap)
 		if err != nil {
 			return nil, err
 		}
@@ -151,7 +155,7 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 	}
 
 	// Convert response
-	return c.convertResponse(resp), nil
+	return c.convertResponse(resp, nameMap), nil
 }
 
 // callAPI makes the HTTP request to Gemini's API.
@@ -197,7 +201,12 @@ func (c *Client) callAPI(ctx context.Context, req *GenerateContentRequest) (*Gen
 
 	// Check status code
 	if httpResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		err := llm.WrapHTTPStatus(httpResp.StatusCode,
+			fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody)))
+		if llm.IsGeminiContextTooLong(httpResp.StatusCode, string(respBody)) {
+			return nil, llm.AsContextTooLong(err)
+		}
+		return nil, err
 	}
 
 	// Parse response
@@ -208,7 +217,12 @@ func (c *Client) callAPI(ctx context.Context, req *GenerateContentRequest) (*Gen
 
 	// Check for API errors
 	if resp.Error != nil {
-		return nil, fmt.Errorf("gemini API error: %s (code: %d)", resp.Error.Message, resp.Error.Code)
+		err := llm.WrapHTTPStatus(geminiErrorHTTPStatus(resp.Error.Code),
+			fmt.Errorf("gemini API error: %s (code: %d)", resp.Error.Message, resp.Error.Code))
+		if llm.IsGeminiContextTooLong(geminiErrorHTTPStatus(resp.Error.Code), resp.Error.Message) {
+			return nil, llm.AsContextTooLong(err)
+		}
+		return nil, err
 	}
 
 	return &resp, nil
@@ -239,12 +253,24 @@ func (c *Client) sendOnce(apiURL string, body []byte) func(context.Context) (int
 				fmt.Errorf("API error (status 429): %s", string(respBody)),
 				llm.RetryAfterFromHeaders(resp.Header))
 		}
+		// 500/502/503/504/529: retried by the rate limiter under the throttle
+		// budget; status known before any content streams.
+		if llm.IsTransientStatus(resp.StatusCode) {
+			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, llm.MaxErrorBodyBytes))
+			_ = resp.Body.Close()
+			return nil, llm.NewTransientError(
+				fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(respBody)),
+				resp.StatusCode, llm.RetryAfterFromHeaders(resp.Header))
+		}
 		return resp, nil
 	}
 }
 
 // convertResponse converts Gemini response to agent format.
-func (c *Client) convertResponse(resp *GenerateContentResponse) *llmtypes.LLMResponse {
+// convertResponse converts a Gemini response to the agent format. nameMap is
+// this request's sanitized → original tool-name table from convertTools; nil
+// leaves function-call names as the API returned them.
+func (c *Client) convertResponse(resp *GenerateContentResponse, nameMap map[string]string) *llmtypes.LLMResponse {
 	llmResp := &llmtypes.LLMResponse{
 		Usage: llmtypes.Usage{
 			// InputTokens/TotalTokens exclude cached tokens (loom convention);
@@ -290,7 +316,7 @@ func (c *Client) convertResponse(resp *GenerateContentResponse) *llmtypes.LLMRes
 
 			if part.FunctionCall != nil {
 				llmResp.StopReason = "tool_use"
-				reversedName := llm.ReverseToolName(c.toolNameMap, part.FunctionCall.Name)
+				reversedName := llm.ReverseToolName(nameMap, part.FunctionCall.Name)
 				llmResp.ToolCalls = append(llmResp.ToolCalls, llmtypes.ToolCall{
 					ID:               reversedName, // Gemini doesn't provide call IDs
 					Name:             reversedName,
@@ -641,10 +667,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// 1. Build request body (reuse existing message and tool conversion)
 	contents := convertMessages(messages)
 	var functionDeclarations []FunctionDeclaration
-	c.toolNameMap = make(map[string]string)
+	nameMap := make(map[string]string) // per request: the client is shared across sessions
 	if len(tools) > 0 {
 		var err error
-		functionDeclarations, err = c.convertTools(ctx, tools, c.toolNameMap)
+		functionDeclarations, err = c.convertTools(ctx, tools, nameMap)
 		if err != nil {
 			return nil, err
 		}
@@ -701,7 +727,12 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// Check status code before streaming
 	if httpResp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(httpResp.Body)
-		return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		err := llm.WrapHTTPStatus(httpResp.StatusCode,
+			fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody)))
+		if llm.IsGeminiContextTooLong(httpResp.StatusCode, string(respBody)) {
+			return nil, llm.AsContextTooLong(err)
+		}
+		return nil, err
 	}
 
 	// 3. Process Server-Sent Events stream
@@ -738,7 +769,12 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 
 		// Check for API errors
 		if chunk.Error != nil {
-			return nil, fmt.Errorf("gemini API error: %s (code: %d)", chunk.Error.Message, chunk.Error.Code)
+			err := llm.WrapHTTPStatus(geminiErrorHTTPStatus(chunk.Error.Code),
+				fmt.Errorf("gemini API error: %s (code: %d)", chunk.Error.Message, chunk.Error.Code))
+			if llm.IsGeminiContextTooLong(geminiErrorHTTPStatus(chunk.Error.Code), chunk.Error.Message) {
+				return nil, llm.AsContextTooLong(err)
+			}
+			return nil, err
 		}
 
 		if len(chunk.Candidates) > 0 {
@@ -760,7 +796,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				// Extract tool calls. A function-call part never reaches
 				// tokenCallback (text only); report it as stream activity.
 				if part.FunctionCall != nil {
-					reversedName := llm.ReverseToolName(c.toolNameMap, part.FunctionCall.Name)
+					reversedName := llm.ReverseToolName(nameMap, part.FunctionCall.Name)
 					toolCalls = append(toolCalls, llmtypes.ToolCall{
 						ID:               reversedName,
 						Name:             reversedName,
@@ -864,3 +900,10 @@ var _ llmtypes.LLMProvider = (*Client)(nil)
 
 // Ensure Client implements StreamingLLMProvider interface.
 var _ llmtypes.StreamingLLMProvider = (*Client)(nil)
+
+func geminiErrorHTTPStatus(code int) int {
+	if code >= 100 && code < 600 {
+		return code
+	}
+	return 0
+}

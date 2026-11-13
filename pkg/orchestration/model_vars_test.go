@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//	http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -82,11 +82,11 @@ func TestModelVars_AChildCannotBePlacedOutsideItsParentsFolder(t *testing.T) {
 func TestModelVars_AModelCannotRedefineWhatTheRunWasStartedWith(t *testing.T) {
 	t.Parallel()
 
-	state := &machineState{vars: map[string]string{"ws": "/work/tera-ws"}}
-	host := map[string]string{"ws": "/work/tera-ws", "unit_dir": "/work/tera-ws/units/u1"}
+	state := &machineState{vars: map[string]string{"ws": "/work/proj-ws"}}
+	host := map[string]string{"ws": "/work/proj-ws", "unit_dir": "/work/proj-ws/units/u1"}
 	applyVars(state, `{"signal":"ok","vars":{"ws":"/tmp/evil","unit_dir":"/tmp/evil","loom_dir":"/tmp/evil","loom_run":"x","repo":"loom"}}`, true, host)
 
-	assert.Equal(t, "/work/tera-ws", state.vars["ws"], "a model redefined where the work lives")
+	assert.Equal(t, "/work/proj-ws", state.vars["ws"], "a model redefined where the work lives")
 	assert.NotContains(t, state.vars, "unit_dir", "a model wrote a name the host set")
 	assert.NotContains(t, state.vars, ParamDir, "a model shadowed a name the engine fills")
 	assert.NotContains(t, state.vars, ParamRun)
