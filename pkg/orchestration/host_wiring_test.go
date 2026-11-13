@@ -211,6 +211,60 @@ func TestAgentToolsLendsOnlyTheToolsOfTheWorkflowsOwnAgents(t *testing.T) {
 	assert.Equal(t, 1, bOnly.count(), "workflow B's tool state calls its agent's tool once")
 }
 
+// A delegate state that names its child by workflow_name has no inline
+// workflow, so the parent's own scope does not list the child's agents, and
+// scoping it must not fail on the missing child. The child runs as part of
+// the parent's run: it inherits the parent's scope. A saved child of tool
+// states only can therefore use a tool of the parent's agent, but not a tool
+// of an agent that no workflow in the run's tree names.
+func TestAgentToolsScopesAMachineWithANamedDelegate(t *testing.T) {
+	store := machineStore(t)
+	model := &answers{say: func(string, int, string) string { return `{"signal":"ok"}` }}
+	probe := &countingTool{name: "probe", answer: "ran"}
+	outside := &countingTool{name: "outside_only", answer: "ran"}
+	owner := machineAgent(t, "owner", store, model)
+	owner.RegisterTool(probe)
+	stranger := machineAgent(t, "stranger", store, model)
+	stranger.RegisterTool(outside)
+	orch := NewOrchestrator(Config{
+		Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		// The saved child has only a tool state: it names no agents.
+		WorkflowResolver: func(_ context.Context, name string) (*loomv1.WorkflowPattern, error) {
+			return toolStep(name), nil
+		},
+	})
+	orch.RegisterAgent("owner", owner)
+	orch.RegisterAgent("stranger", stranger)
+	orch.SetToolExecutor(AgentTools(orch))
+	ctx := context.Background()
+
+	parent := func(id, child string) *loomv1.WorkflowPattern {
+		p := toolStep("probe", "owner")
+		p.WorkflowId = id
+		sm := p.GetStateMachine()
+		sm.States["CALL"] = &loomv1.WorkflowState{
+			Body:  &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{WorkflowName: child}},
+			Route: map[string]*loomv1.Transition{"done": to("DONE")},
+		}
+		sm.States["RUN"].Route["ran"] = to("CALL")
+		return p
+	}
+
+	assert.Empty(t, ExtractAgentIDs(nil), "no pattern names no agents")
+	inherits := parent("named-delegate", "probe")
+	require.NotPanics(t, func() {
+		require.NoError(t, orch.CanWalk(ctx, inherits), "a machine with a named delegate can be walked")
+	}, "scoping a machine with a named delegate does not panic")
+	_, err := orch.ExecutePattern(ctx, inherits)
+	require.NoError(t, err, "the tool-only child uses the tool of its parent's agent")
+	assert.Equal(t, 2, probe.count(), "the parent's tool state and the child's tool state each call the tool once")
+
+	_, err = orch.ExecutePattern(ctx, parent("named-delegate-outside", "outside_only"))
+	// The park that stops the parent keeps the child's refusal as text.
+	require.ErrorContains(t, err, ErrNoAgentHasTool.Error(), "the child cannot use a tool of an agent that no workflow of the run names")
+	assert.Equal(t, 0, outside.count(), "the outside agent's tool is never called")
+}
+
 // LoadSavedWorkflow resolves only a bare name inside its directory, and
 // WorkflowsIn gives the engine the same rule for a delegate state that names
 // a workflow.

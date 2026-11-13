@@ -88,12 +88,13 @@ func NewStateMachineExecutor(orchestrator *Orchestrator, pattern *loomv1.StateMa
 
 // tools is the ToolExecutor of this run: the orchestrator's executor,
 // narrowed to the tools of the agents this machine names when the executor
-// is AgentTools (toolsFor). validate and every tool state, edge hook and
+// is AgentTools (toolsFor): the agents this machine names and the agents
+// its parent runs name (ctx). validate and every tool state, edge hook and
 // computed destination use it, so a machine cannot use a tool of an agent
 // that only another workflow on the same orchestrator names. It is nil when
 // the orchestrator has no executor.
-func (e *StateMachineExecutor) tools() ToolExecutor {
-	return toolsFor(e.orchestrator.toolExecutor, e.pattern)
+func (e *StateMachineExecutor) tools(ctx context.Context) ToolExecutor {
+	return toolsFor(ctx, e.orchestrator.toolExecutor, e.pattern)
 }
 
 // machineState is the walk state of a run. It is built fresh by Execute and
@@ -1768,7 +1769,7 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	if _, ok := e.pattern.GetStates()[entry]; !ok {
 		return fmt.Errorf("entry_state %q is not a state in this machine", entry)
 	}
-	if err := validateToolCoverage(e.pattern, e.tools()); err != nil {
+	if err := validateToolCoverage(e.pattern, e.tools(ctx)); err != nil {
 		return err
 	}
 
@@ -1816,7 +1817,7 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	}
 	// The agents the machine names are loaded by now, so an executor that
 	// lends their tools (AgentTools) can say which tools it has.
-	if err := validateToolsKnown(e.pattern, e.tools()); err != nil {
+	if err := validateToolsKnown(e.pattern, e.tools(ctx)); err != nil {
 		return err
 	}
 	return distinctChildIDs(e.pattern)
@@ -1938,10 +1939,13 @@ func isNested(ctx context.Context) bool {
 // any depth: a step there that cannot go on has someone above to hear it.
 type managedKey struct{}
 
-// handDown is the context a child of this machine runs in: nested, and
-// beneath a manager when this machine has one or runs beneath one itself.
+// handDown is the context a child of this machine runs in: nested, with this
+// run's tool scope, and beneath a manager when this machine has one or runs
+// beneath one itself.
 func (e *StateMachineExecutor) handDown(ctx context.Context) context.Context {
 	ctx = markNested(ctx)
+	// The child inherits this run's tool scope (scopeAgents).
+	ctx = withToolScope(ctx, scopeAgents(ctx, e.pattern))
 	if e.pattern.GetLogicSeat() != "" {
 		ctx = context.WithValue(ctx, managedKey{}, true)
 	}

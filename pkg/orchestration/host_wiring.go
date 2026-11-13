@@ -46,7 +46,8 @@ var ErrNoAgentHasTool = errors.New("no agent of this workflow has the tool")
 //
 // The engine narrows it to each run: a state machine's tool states can use
 // only the tools of the agents that the machine itself names
-// (ExtractAgentIDs). An orchestrator is often shared by many workflows (the
+// (ExtractAgentIDs), and the agents that its parent runs name, when it runs
+// as a delegated child. An orchestrator is often shared by many workflows (the
 // looms serve scheduler loads the agents of every scheduled workflow into
 // one), so without this a tool state could use a tool of an agent that only
 // another workflow names. A call made on the returned executor directly, not
@@ -86,17 +87,41 @@ func (t *agentTools) forAgents(ids []string) ToolExecutor {
 	return &agentTools{o: t.o, only: only}
 }
 
-// toolsFor returns exec narrowed to the agents that sm names, when exec is an
-// agentScoper, or exec as it is. The state-machine executor calls it for
-// every tool check and every tool call (StateMachineExecutor.tools).
-func toolsFor(exec ToolExecutor, sm *loomv1.StateMachinePattern) ToolExecutor {
+// toolScopeKey marks a context with the agent ids whose tools a child run
+// inherits from the runs above it.
+type toolScopeKey struct{}
+
+// scopeAgents is the agent ids of a run's tool scope: the agents that sm
+// names, and the agents that the runs above it name (inherited from ctx). A
+// child run is a part of its parent's run, so a child that names no agents
+// (a saved workflow of tool states only) can use its parent's tools. A run
+// never gets an agent that no workflow in its own tree names: only the
+// engine sets the key, through StateMachineExecutor.handDown.
+func scopeAgents(ctx context.Context, sm *loomv1.StateMachinePattern) []string {
+	inherited, _ := ctx.Value(toolScopeKey{}).([]string)
+	own := ExtractAgentIDs(&loomv1.WorkflowPattern{
+		Pattern: &loomv1.WorkflowPattern_StateMachine{StateMachine: sm},
+	})
+	ids := make([]string, 0, len(inherited)+len(own))
+	ids = append(ids, inherited...)
+	return append(ids, own...)
+}
+
+// withToolScope returns ctx marked with ids as the tool scope a child run
+// inherits.
+func withToolScope(ctx context.Context, ids []string) context.Context {
+	return context.WithValue(ctx, toolScopeKey{}, ids)
+}
+
+// toolsFor returns exec narrowed to the run's tool scope (scopeAgents), when
+// exec is an agentScoper, or exec as it is. The state-machine executor calls
+// it for every tool check and every tool call (StateMachineExecutor.tools).
+func toolsFor(ctx context.Context, exec ToolExecutor, sm *loomv1.StateMachinePattern) ToolExecutor {
 	scoper, ok := exec.(agentScoper)
 	if !ok {
 		return exec
 	}
-	return scoper.forAgents(ExtractAgentIDs(&loomv1.WorkflowPattern{
-		Pattern: &loomv1.WorkflowPattern_StateMachine{StateMachine: sm},
-	}))
+	return scoper.forAgents(scopeAgents(ctx, sm))
 }
 
 // owner is the first agent, in order of agent id, that is in scope and has

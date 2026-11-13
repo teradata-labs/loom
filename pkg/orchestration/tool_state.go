@@ -104,7 +104,7 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 		}()
 	}
 
-	tools := e.tools()
+	tools := e.tools(ctx)
 	if tools == nil {
 		return "", "", fmt.Errorf("state %q calls tool %q but no ToolExecutor is configured", stateName, t.GetTool())
 	}

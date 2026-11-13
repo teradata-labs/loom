@@ -28,6 +28,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/orchestration"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -44,6 +45,15 @@ func (e *echoTool) Execute(context.Context, map[string]interface{}) (*shuttle.Re
 	e.calls++
 	return &shuttle.Result{Success: true, Data: "echoed"}, nil
 }
+
+// signalLLM answers every turn with one state-machine signal.
+type signalLLM struct{ signal string }
+
+func (l *signalLLM) Chat(context.Context, []llmtypes.Message, []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	return &llmtypes.LLMResponse{Content: `{"signal":"` + l.signal + `"}`}, nil
+}
+func (l *signalLLM) Name() string  { return "signal-llm" }
+func (l *signalLLM) Model() string { return "signal-llm" }
 
 // The orchestrator looms serve builds for ExecuteWorkflow runs a state
 // machine's tool state with the tool of the workflow's agent, finds a
@@ -68,16 +78,24 @@ spec:
       terminal: true
 `)
 	tool := &echoTool{}
-	ag := agent.NewAgent(nil, &mockLLMForMultiAgent{}, agent.WithName("worker"))
+	// worker has an event log, so an agent state can seat it. The parent
+	// names it, so the saved child, which names no agent, inherits its tools.
+	stores := newResumeStores(t)
+	ag := agent.NewAgent(&mockBackend{}, &signalLLM{signal: "ok"}, agent.WithName("worker"),
+		agent.WithMemory(agent.NewMemoryWithStore(stores.sessions)),
+		agent.WithEventLog(stores.log))
 	ag.RegisterTool(tool)
+	bare := agent.NewAgent(nil, &mockLLMForMultiAgent{}, agent.WithName("bare"))
 	remedy := "set execution_log.enabled: true in /etc/loom/looms.yaml"
-	orch := createOrchestratorWithProgress(map[string]*agent.Agent{"worker": ag}, s.registry,
+	orch := createOrchestratorWithProgress(map[string]*agent.Agent{"worker": ag, "bare": bare}, s.registry,
 		zaptest.NewLogger(t), observability.NewNoOpTracer(), nil, nil, remedy)
 	ctx := context.Background()
 
 	parent := &loomv1.WorkflowPattern{WorkflowId: "serve-parent", Pattern: &loomv1.WorkflowPattern_StateMachine{StateMachine: &loomv1.StateMachinePattern{
-		EntryState: "CALL",
+		EntryState: "ASK",
 		States: map[string]*loomv1.WorkflowState{
+			"ASK": {Body: &loomv1.WorkflowState_Agent{Agent: &loomv1.AgentState{AgentId: "worker", Instructions: "say ok"}},
+				Route: map[string]*loomv1.Transition{"ok": {Target: &loomv1.Transition_NextState{NextState: "CALL"}}}},
 			"CALL": {Body: &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{WorkflowName: "saved-child"}},
 				Route: map[string]*loomv1.Transition{"done": {Target: &loomv1.Transition_NextState{NextState: "DONE"}}}},
 			"DONE": {Terminal: true},
@@ -90,7 +108,7 @@ spec:
 	asks := &loomv1.WorkflowPattern{WorkflowId: "serve-asks", Pattern: &loomv1.WorkflowPattern_StateMachine{StateMachine: &loomv1.StateMachinePattern{
 		EntryState: "ASK",
 		States: map[string]*loomv1.WorkflowState{
-			"ASK": {Body: &loomv1.WorkflowState_Agent{Agent: &loomv1.AgentState{AgentId: "worker", Instructions: "do it"}},
+			"ASK": {Body: &loomv1.WorkflowState_Agent{Agent: &loomv1.AgentState{AgentId: "bare", Instructions: "do it"}},
 				Route: map[string]*loomv1.Transition{"ok": {Target: &loomv1.Transition_NextState{NextState: "DONE"}}}},
 			"DONE": {Terminal: true},
 		},

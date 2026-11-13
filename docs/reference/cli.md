@@ -512,7 +512,8 @@ For a state machine, `looms workflow run` does these things:
 `looms serve` gives the same tools and saved workflows to `ExecuteWorkflow`
 and to scheduled workflows. The scheduled workflows share one orchestrator,
 but a machine can use only the tools of the agents that it names, not the
-tools of an agent that only another scheduled workflow names. It does not
+tools of an agent that only another scheduled workflow names. A delegated
+child also gets the tools of the agents that its parent runs name. It does not
 turn the execution log on by itself,
 because its agents are shared by every chat and every workflow. Set
 `execution_log.enabled: true` (or `LOOM_EXECUTION_LOG_ENABLED=true`) and
