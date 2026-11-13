@@ -16,7 +16,6 @@ package orchestration
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -24,9 +23,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
-	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/observability"
-	"github.com/teradata-labs/loom/pkg/storage/backend"
 )
 
 // escalatedToManager is a worker that cannot go on, and the manager it
@@ -75,24 +72,13 @@ func TestAStepWaitsForItsSeatsConversation(t *testing.T) {
 	seatBusyRetry = 10 * time.Millisecond
 	t.Cleanup(func() { seatBusyRetry = was })
 
-	// The session lease needs an event log; the SQLite backend gives one over
-	// the same database as the sessions.
 	ctx := context.Background()
-	sb, err := backend.NewSQLiteBackend(&loomv1.SQLiteStorageConfig{Path: filepath.Join(t.TempDir(), "loom.db")}, observability.NewNoOpTracer())
-	require.NoError(t, err, "open the SQLite backend")
-	t.Cleanup(func() { _ = sb.Close() })
-	require.NoError(t, sb.Migrate(ctx), "migrate the SQLite backend")
-	store, ok := sb.SessionStorage().(*agent.SessionStore)
-	require.True(t, ok, "the SQLite backend's session store")
-	leases := sb.EventLogStore()
+	store := machineStore(t)
+	leases := machineEventLog(t, store)
 
 	manager := &hearingLLM{replies: []string{"planned", "settled\nclose"}}
-	cfg := agent.DefaultConfig()
-	cfg.PatternConfig = agent.DefaultPatternConfig()
-	cfg.PatternConfig.UseLLMClassifier = false
-	managerAgent := agent.NewAgent(&mockBackend{}, manager, agent.WithName("manager"), agent.WithConfig(cfg),
-		agent.WithMemory(agent.NewMemoryWithStore(store)), agent.WithEventLog(leases))
-	_, err = managerAgent.Chat(ctx, "planning", "plan the greeter")
+	managerAgent := machineAgent(t, "manager", store, manager)
+	_, err := managerAgent.Chat(ctx, "planning", "plan the greeter")
 	require.NoError(t, err, "the manager's own turn")
 	won, err := leases.AcquireSessionLease(ctx, "planning", "the-person-talking", time.Hour)
 	require.NoError(t, err)

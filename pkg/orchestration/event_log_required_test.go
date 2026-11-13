@@ -1,0 +1,73 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package orchestration
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zaptest"
+
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/observability"
+)
+
+// A state machine runs one turn at a time per session only under the session
+// lease, and the lease exists only with an event log. A machine whose agent
+// has no event log is refused before any state runs: by CanWalk, at Execute,
+// and at Resume. The error names execution_log, so an operator knows what to
+// set. With an event log the same machine walks.
+func TestAStateMachineRefusesAnAgentWithoutAnEventLog(t *testing.T) {
+	model := &answers{say: func(string, int, string) string { return "done\n" + `{"signal":"ok"}` }}
+	store := machineStore(t)
+	cfg := agent.DefaultConfig()
+	cfg.PatternConfig = agent.DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	noLog := agent.NewAgent(&mockBackend{}, model, agent.WithName("worker"), agent.WithConfig(cfg),
+		agent.WithMemory(agent.NewMemoryWithStore(store)))
+	require.False(t, noLog.HasEventLog(), "the agent under test has no event log")
+
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch.RegisterAgent("worker", noLog)
+	ctx := context.Background()
+	p := oneStep("ASK")
+	p.WorkflowId = "no-event-log"
+
+	err := orch.CanWalk(ctx, p)
+	require.ErrorIs(t, err, ErrNoEventLog, "CanWalk must refuse the machine")
+	assert.ErrorContains(t, err, "execution_log", "the refusal must name the setting to change")
+	assert.ErrorContains(t, err, `"worker"`, "the refusal must name the agent")
+
+	_, err = orch.ExecutePattern(ctx, p)
+	require.ErrorIs(t, err, ErrNoEventLog, "Execute must refuse the machine")
+	var notWalkable *NotWalkable
+	assert.ErrorAs(t, err, &notWalkable, "the refusal is a NotWalkable")
+	assert.Empty(t, model.told("ASK"), "no state may run when the machine is refused")
+
+	exec := NewStateMachineExecutor(orch, p.GetStateMachine(), p.WorkflowId)
+	_, err = exec.Resume(ctx, &loomv1.WorkflowCheckpoint{WorkflowId: p.WorkflowId, StatePath: []string{"ASK"}},
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.ErrorIs(t, err, ErrNoEventLog, "Resume must refuse the machine")
+	assert.Empty(t, model.told("ASK"), "no state may run when a resume is refused")
+
+	withLog := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	withLog.RegisterAgent("worker", machineAgent(t, "worker", store, model))
+	require.NoError(t, withLog.CanWalk(ctx, p), "an agent with an event log may run the machine")
+	_, err = withLog.ExecutePattern(ctx, p)
+	require.NoError(t, err, "the same machine walks when the agent has an event log")
+}

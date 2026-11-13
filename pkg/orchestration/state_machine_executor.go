@@ -1667,6 +1667,17 @@ func (e *StateMachineExecutor) result(state *machineState, output string, startT
 // NotWalkable is a machine the engine will not walk as it is defined: a
 // manager that cannot be seated, a seat nobody fills, a route to a state that
 // is not there. Nothing of it has run.
+// ErrNoEventLog is the reason a state machine is not walkable when one of its
+// agent states names an agent built without an event log. A state machine
+// relies on one turn at a time per session: a seat's step and the
+// conversation a person holds with that seat share a session. That rule is
+// the session lease (agent.Agent.HasEventLog), and the lease exists only with
+// an event log. validate refuses the machine before any state runs, at Execute
+// and at Resume, and CanWalk reports it to a host. The fix is to give every
+// agent the machine names an event log: execution_log.enabled in looms, or
+// agent.WithEventLog for an embedder.
+var ErrNoEventLog = errors.New("a state machine needs an event log on every agent it runs (set execution_log.enabled, or build the agent with agent.WithEventLog): without one the session lease is off and two turns can run in one session")
+
 type NotWalkable struct{ Err error }
 
 func (n *NotWalkable) Error() string { return n.Err.Error() }
@@ -1719,8 +1730,12 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 			if b.GetAgentId() == "" {
 				return fmt.Errorf("state %q has an agent body with no agent_id", name)
 			}
-			if _, err := e.orchestrator.GetAgent(ctx, b.GetAgentId()); err != nil {
+			ag, err := e.orchestrator.GetAgent(ctx, b.GetAgentId())
+			if err != nil {
 				return fmt.Errorf("state %q: %w", name, err)
+			}
+			if !ag.HasEventLog() {
+				return fmt.Errorf("state %q: agent %q: %w", name, b.GetAgentId(), ErrNoEventLog)
 			}
 		}
 		for signal, tr := range st.GetRoute() {

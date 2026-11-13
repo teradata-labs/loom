@@ -851,6 +851,15 @@ func WithEventLog(store eventlog.EventLogStore) Option {
 	}
 }
 
+// HasEventLog reports whether the agent was built with an event log
+// (WithEventLog). Without one the session lease is a no-op
+// (holdSessionLease), so two turns in one session are not kept apart. The
+// state-machine executor in pkg/orchestration calls it to refuse a machine
+// whose agents could run two turns in one session at once.
+func (a *Agent) HasEventLog() bool {
+	return a.eventLog != nil
+}
+
 // captureBaseTools records the always-advertised tool set — every tool present
 // before any event-driven (session-scoped) registration. Idempotent: the first
 // call wins, so it must run before the first skill-required or progressive-

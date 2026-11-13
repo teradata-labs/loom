@@ -3813,6 +3813,12 @@ func (x *ScheduleStats) GetLastError() string {
 	return ""
 }
 
+// StateMachinePattern is the graph of a state machine. Every agent its states
+// name must have an event log (looms: execution_log.enabled; an embedder:
+// agent.WithEventLog). A seat's step and a person's conversation with that
+// seat can share a session, and only the session lease, which needs an event
+// log, keeps two turns in one session apart. A machine with an agent that has
+// none is refused before any state runs (ErrNoEventLog in pkg/orchestration).
 type StateMachinePattern struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Where the walk begins. Must name a key in states.

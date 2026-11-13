@@ -9663,7 +9663,8 @@
           },
           "description": "signal -\u003e the payload fields that signal must carry. A signal arriving\nwithout them is an answer the machine cannot use: it goes back to the\nagent once, naming what is missing, and still without them it is the\nstep's escalation."
         }
-      }
+      },
+      "description": "StateMachinePattern is the graph of a state machine. Every agent its states\nname must have an event log (looms: execution_log.enabled; an embedder:\nagent.WithEventLog). A seat's step and a person's conversation with that\nseat can share a session, and only the session lease, which needs an event\nlog, keeps two turns in one session apart. A machine with an agent that has\nnone is refused before any state runs (ErrNoEventLog in pkg/orchestration)."
     },
     "v1StepResult": {
       "type": "object",

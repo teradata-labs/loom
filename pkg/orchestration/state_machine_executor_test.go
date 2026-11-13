@@ -17,7 +17,6 @@ package orchestration
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -26,8 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/storage/backend"
 	"go.uber.org/zap/zaptest"
 	"google.golang.org/protobuf/proto"
 )
@@ -36,24 +37,39 @@ import (
 // fixtures
 // ---------------------------------------------------------------------------
 
-// machineStore opens a session store on disk. A shared, durable store is not
-// incidental to these tests: first entry versus return is decided from the
-// seat's stored conversation, so a per-agent in-memory store would make every
-// re-entry look like a first entry and the assertions would pass for the wrong
-// reason.
+// machineLogs maps each store machineStore opened to the event log over the
+// same database. machineAgent reads it: a state machine refuses an agent with
+// no event log (ErrNoEventLog), and the SQLite lease row references the
+// session row, so the log must share the session store's database.
+var machineLogs sync.Map // *agent.SessionStore -> eventlog.EventLogStore
+
+// machineStore opens a migrated SQLite backend in a temporary directory and
+// returns its session store. Its event log is kept in machineLogs.
 func machineStore(t *testing.T) *agent.SessionStore {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "sessions.db")
-	store, err := agent.NewSessionStore(path, observability.NewNoOpTracer())
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = store.Close()
-		_ = os.Remove(path)
-	})
+	ctx := context.Background()
+	sb, err := backend.NewSQLiteBackend(&loomv1.SQLiteStorageConfig{Path: filepath.Join(t.TempDir(), "sessions.db")}, observability.NewNoOpTracer())
+	require.NoError(t, err, "open the SQLite backend")
+	t.Cleanup(func() { _ = sb.Close() })
+	require.NoError(t, sb.Migrate(ctx), "migrate the SQLite backend")
+	store, ok := sb.SessionStorage().(*agent.SessionStore)
+	require.True(t, ok, "the SQLite backend's session store")
+	machineLogs.Store(store, sb.EventLogStore())
+	t.Cleanup(func() { machineLogs.Delete(store) })
 	return store
 }
 
-// machineAgent builds a scripted agent backed by the shared store.
+// machineEventLog is the event log machineStore opened with store.
+func machineEventLog(t *testing.T, store *agent.SessionStore) eventlog.EventLogStore {
+	t.Helper()
+	v, ok := machineLogs.Load(store)
+	require.True(t, ok, "the store was not opened by machineStore")
+	log, _ := v.(eventlog.EventLogStore)
+	return log
+}
+
+// machineAgent builds a scripted agent backed by the shared store and its
+// event log.
 func machineAgent(t *testing.T, name string, store *agent.SessionStore, llm agent.LLMProvider) *agent.Agent {
 	t.Helper()
 	cfg := agent.DefaultConfig()
@@ -65,6 +81,7 @@ func machineAgent(t *testing.T, name string, store *agent.SessionStore, llm agen
 		agent.WithName(name),
 		agent.WithConfig(cfg),
 		agent.WithMemory(agent.NewMemoryWithStore(store)),
+		agent.WithEventLog(machineEventLog(t, store)),
 	)
 }
 
