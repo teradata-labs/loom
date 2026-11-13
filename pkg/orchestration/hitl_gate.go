@@ -66,6 +66,13 @@ func (s *WorkflowSuspended) Error() string {
 			ckpt.GetStatePath(), ckpt.GetError())
 	}
 	if gate := ckpt.GetPendingGate(); gate != nil {
+		// A state machine's gate stands at a state, not a stage: its
+		// stage_number is the count of transitions taken, which names no
+		// place in the machine.
+		if path := ckpt.GetStatePath(); len(path) > 0 {
+			return fmt.Sprintf("workflow suspended awaiting human decision at %v (%s)",
+				path, gate.GetStageAgentId())
+		}
 		return fmt.Sprintf("workflow suspended awaiting human decision at stage %d (%s)",
 			gate.GetStageNumber(), gate.GetStageAgentId())
 	}

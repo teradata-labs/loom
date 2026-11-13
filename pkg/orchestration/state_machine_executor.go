@@ -1055,10 +1055,9 @@ func (e *StateMachineExecutor) dismiss(_ context.Context, name string) error {
 	if name == DismissAll {
 		for _, ag := range e.orchestrator.registeredAgents() {
 			for _, s := range ag.ListSessions() {
-				if !strings.HasPrefix(s.ID, e.workflowID+"-") {
-					continue
+				if e.ownSeatSession(s.ID) {
+					ag.DeleteSession(s.ID)
 				}
-				ag.DeleteSession(s.ID)
 			}
 		}
 		return nil
@@ -1080,6 +1079,30 @@ func (e *StateMachineExecutor) dismiss(_ context.Context, name string) error {
 		}
 	}
 	return nil
+}
+
+// ownSeatSession says id is a conversation this run keeps for one of its own
+// seats, as sessionID names it: <run>-<agent>, or <run>-<agent>-<suffix> for
+// a seat keyed by a suffix. dismiss calls it for DismissAll. A match on the
+// prefix <run>- alone would also end the conversations of another run whose
+// id begins with this run's id followed by a hyphen, and of this run's
+// children, which end their own. A conversation a run variable names
+// (session:<agent>) is not the run's, and is not ended either.
+func (e *StateMachineExecutor) ownSeatSession(id string) bool {
+	for _, st := range e.pattern.GetStates() {
+		b := st.GetAgent()
+		if b == nil {
+			continue
+		}
+		base := e.workflowID + "-" + b.GetAgentId()
+		if id == base {
+			return true
+		}
+		if strings.TrimSpace(b.GetSessionKeySuffix()) != "" && strings.HasPrefix(id, base+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 // runState executes a state's body and returns its routing signal and output.
@@ -1317,8 +1340,13 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 	// Stamp the workflow id onto the session so cost/token roll-ups can find
 	// every phase-agent session of this run with one WHERE clause — a turn that
 	// failed spent money too. Idempotent on subsequent visits; a stamp error is
-	// logged but not fatal.
-	if e.workflowID != "" {
+	// logged but not fatal. A conversation a run variable names
+	// (session:<agent>) was not made by this run and can serve several runs:
+	// the stamp is written once and keeps the first run, so a roll-up of a
+	// later run would miss its turns there and the first run would carry
+	// them. Such a conversation is not stamped; what this run spent in it is
+	// in this run's results (AgentResult.cost) all the same.
+	if e.workflowID != "" && e.ownSeatSession(sessionID) {
 		if err := ag.StampSessionRunID(ctx, sessionID, e.workflowID); err != nil {
 			e.orchestrator.logger.Warn("stamp run_id failed; roll-ups will miss this session",
 				zap.String("session_id", sessionID),

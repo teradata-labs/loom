@@ -117,7 +117,13 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		// takes up at the step that ended it. What it ended with is spent by
 		// this entry.
 		if at := state.vars[stoppedAtKey(name)]; at != "" {
-			ctx = withReentry(ctx, at, decodeVars(state.vars[stoppedVarsKey(name)]))
+			worked, err := decodeVars(state.vars[stoppedVarsKey(name)])
+			if err != nil {
+				// Taken up without them, the child would start its step again
+				// with nothing it had worked out, and nobody would know why.
+				return "", "", fmt.Errorf("state %q: the variables of the child that stopped could not be read: %w", name, err)
+			}
+			ctx = withReentry(ctx, at, worked)
 		}
 		delete(state.vars, stoppedAtKey(name))
 		delete(state.vars, stoppedVarsKey(name))
@@ -179,7 +185,13 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 			// run's variables are as they were before it was tried.
 			return "", "", &refusedAnswer{blocked.err}
 		default:
-			_ = e.keep(state, name, kept.ckpt)
+			if err := e.keep(state, name, kept.ckpt); err != nil {
+				// The child is still held on its own record; only this run's
+				// copy of where it stopped is lost. Say both.
+				e.orchestrator.logger.Error("Could not keep the stopped child",
+					zap.String("state", name), zap.String("run_id", e.workflowID), zap.Error(err))
+				return "", "", errors.Join(blocked.err, err)
+			}
 		}
 		return "", "", blocked.err
 	}
@@ -473,6 +485,13 @@ func (e *StateMachineExecutor) settledBudget(state *machineState, d *loomv1.Dele
 	return budget, nil
 }
 
+// DefaultMaxParallelChildren is how many children of one delegate state run
+// at once when the state sets no max_parallel. The list of items is often a
+// model's words, so its length is not bounded; without a cap every item would
+// start a child, an agent turn and its goroutines at the same moment. The
+// children past the cap wait for a free slot, in the order of the list.
+const DefaultMaxParallelChildren = 8
+
 // runChildren runs the pending children, up to max_parallel at a time, and
 // returns what each finished as. The first suspension is carried back: a parked
 // child is the parent's business, and the ones that finished are not re-run.
@@ -494,7 +513,10 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 	)
 
 	limit := int(d.GetMaxParallel())
-	if limit <= 0 || limit > len(pending) {
+	if limit <= 0 {
+		limit = DefaultMaxParallelChildren
+	}
+	if limit > len(pending) {
 		limit = len(pending)
 	}
 	slots := make(chan struct{}, limit)
@@ -962,7 +984,9 @@ func (e *StateMachineExecutor) childDir(d *loomv1.DelegateState, en listEntry) (
 		return "", fmt.Errorf("child %q is placed at %q, which is not under its parent's folder", en.Item, sub)
 	}
 	if e.dir == "" {
-		return sub, nil
+		// A folder relative to nothing is relative to the server's working
+		// directory: the child would be made wherever the process started.
+		return "", fmt.Errorf("child %q is placed at %q, but its parent's run has no folder to place it under: give the top run a dir", en.Item, sub)
 	}
 	return filepath.Join(e.dir, sub), nil
 }
@@ -1147,12 +1171,18 @@ func varsJSON(vars map[string]string) string {
 	return string(b)
 }
 
-func decodeVars(s string) map[string]string {
+// decodeVars reads what varsJSON wrote. A value that cannot be read is an
+// error, as keptAt's is: the run does not go on as if the child had worked
+// out nothing.
+func decodeVars(s string) (map[string]string, error) {
 	out := map[string]string{}
-	if s != "" {
-		_ = json.Unmarshal([]byte(s), &out)
+	if s == "" {
+		return out, nil
 	}
-	return out
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return nil, fmt.Errorf("decode run variables: %w", err)
+	}
+	return out, nil
 }
 
 // ownPrefix opens the name of every variable the engine keeps for a machine's

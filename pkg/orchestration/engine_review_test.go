@@ -557,8 +557,10 @@ func TestAParkSaysWhereTheRunStandsAndWhy(t *testing.T) {
 				SuspendReason: loomv1.SuspendReason_SUSPEND_REASON_GATE,
 				PendingGate:   &loomv1.HITLGateRequest{StageNumber: 2, StageAgentId: "reviewer"},
 			},
-			want: []string{"stage 2", "reviewer"},
-			not:  "SUSPEND_REASON",
+			// A state machine's gate stands at a state: its stage_number is
+			// the count of transitions taken, and names no place.
+			want: []string{"[REVIEW]", "reviewer"},
+			not:  "stage 2",
 		},
 	}
 	for _, tt := range tests {
