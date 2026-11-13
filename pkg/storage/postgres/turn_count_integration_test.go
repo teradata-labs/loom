@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build integration
-
 package postgres
 
 import (
@@ -30,11 +28,11 @@ import (
 // turn adds one, a session with no row is not counted, and another user's
 // session reads as having none and is not counted.
 func TestTurnCount_CountsTheTurnsOfItsOwnersSession(t *testing.T) {
-	pool := testPool(t)
-	store := testSessionStore(t, pool)
-	user := uniqueID("turns-user")
+	pool := migratedAdminPool(t)
+	store := newPGTestSessionStore(pool)
+	user := testUID("turns-user")
 	ctx := ContextWithUserID(context.Background(), user)
-	id := uniqueID("turns-session")
+	id := testUID("turns-session")
 	require.NoError(t, store.SaveSession(ctx, &agent.Session{ID: id, CreatedAt: time.Now(), UpdatedAt: time.Now()}),
 		"save the session")
 
@@ -51,11 +49,11 @@ func TestTurnCount_CountsTheTurnsOfItsOwnersSession(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 3, n, "the count must be what CountTurn reported")
 
-	none, err := store.CountTurn(ctx, uniqueID("no-such-session"))
+	none, err := store.CountTurn(ctx, testUID("no-such-session"))
 	require.NoError(t, err, "counting a session with no row is not an error")
 	require.EqualValues(t, 0, none, "a session with no row must not be counted")
 
-	other := ContextWithUserID(context.Background(), uniqueID("someone-else"))
+	other := ContextWithUserID(context.Background(), testUID("someone-else"))
 	theirs, err := store.TurnCount(other, id)
 	require.NoError(t, err)
 	require.EqualValues(t, 0, theirs, "another user must not read the count")

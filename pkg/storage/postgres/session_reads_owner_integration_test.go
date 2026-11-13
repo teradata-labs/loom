@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build integration
-
 package postgres
 
 import (
@@ -29,11 +27,11 @@ import (
 // to read. Another user who names the session reads nothing, as if it were not
 // there.
 func TestSessionReads_AnotherUsersSessionReadsAsMissing(t *testing.T) {
-	pool := testPool(t)
-	store := testSessionStore(t, pool)
-	owner := ContextWithUserID(context.Background(), uniqueID("owner"))
-	other := ContextWithUserID(context.Background(), uniqueID("other"))
-	id := uniqueID("owned-session")
+	pool := migratedAdminPool(t)
+	store := newPGTestSessionStore(pool)
+	owner := ContextWithUserID(context.Background(), testUID("owner"))
+	other := ContextWithUserID(context.Background(), testUID("other"))
+	id := testUID("owned-session")
 
 	require.NoError(t, store.SaveSession(owner, &agent.Session{ID: id, CreatedAt: time.Now(), UpdatedAt: time.Now()}))
 	require.NoError(t, store.SaveMessage(owner, id, &agent.Message{Role: "user", Content: "hi", Timestamp: time.Now()}, true))
@@ -60,10 +58,10 @@ func TestSessionReads_AnotherUsersSessionReadsAsMissing(t *testing.T) {
 // a conversation is an error, not "nobody"; a write to a session that is not
 // there, or is another user's, is an error, not a silent no-op.
 func TestHolding_ReportsFailuresAndMissingSessions(t *testing.T) {
-	pool := testPool(t)
-	store := testSessionStore(t, pool)
-	userID := uniqueID("user-hold")
-	sessionID := createTestSession(t, store, userID, uniqueID("sess-hold"), "hold-agent")
+	pool := migratedAdminPool(t)
+	store := newPGTestSessionStore(pool)
+	userID := testUID("user-hold")
+	sessionID := saveTestSession(t, store, userID, testUID("sess-hold"), "hold-agent")
 	ctx := ContextWithUserID(context.Background(), userID)
 
 	require.NoError(t, store.SetHolding(ctx, sessionID, "r1"), "set holding on an owned session")
@@ -78,14 +76,14 @@ func TestHolding_ReportsFailuresAndMissingSessions(t *testing.T) {
 	require.Error(t, err, "a failed lookup must not read as nobody holding it")
 
 	// A session with no row reads as nobody; a write to it is an error.
-	missing := uniqueID("no-such-session")
+	missing := testUID("no-such-session")
 	holding, err = store.Holding(ctx, missing)
 	require.NoError(t, err, "a missing session is not a failure to read")
 	require.Empty(t, holding, "a missing session is held by nobody")
 	require.Error(t, store.SetHolding(ctx, missing, "r2"), "a write that changed no row must be reported")
 
 	// Another user cannot hand the conversation to a run.
-	other := ContextWithUserID(context.Background(), uniqueID("someone-else"))
+	other := ContextWithUserID(context.Background(), testUID("someone-else"))
 	require.Error(t, store.SetHolding(other, sessionID, "r3"), "another user's write must be refused")
 	holding, err = store.Holding(ctx, sessionID)
 	require.NoError(t, err, "read holding after the refused write")

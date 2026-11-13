@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build integration
-
 package postgres
 
 import (
@@ -39,10 +37,10 @@ type rewindFixture struct {
 
 func newRewindFixture(t *testing.T) *rewindFixture {
 	t.Helper()
-	pool := testPool(t)
-	store := testSessionStore(t, pool)
-	userID := uniqueID("user-rewind")
-	sessionID := createTestSession(t, store, userID, uniqueID("sess-rewind"), "rewind-agent")
+	pool := migratedAdminPool(t)
+	store := newPGTestSessionStore(pool)
+	userID := testUID("user-rewind")
+	sessionID := saveTestSession(t, store, userID, testUID("sess-rewind"), "rewind-agent")
 	f := &rewindFixture{store: store, ctx: ContextWithUserID(context.Background(), userID), sessionID: sessionID}
 	f.turn(t, "first", "model-a", 0.10, 100, 10)
 	f.turn(t, "second", "model-a", 0.20, 200, 20)
@@ -171,7 +169,7 @@ func TestTruncateFrom_RefusesToCrossAFold(t *testing.T) {
 // Another user cannot rewind a session: nothing of it is removed.
 func TestTruncateFrom_IsOwnerScoped(t *testing.T) {
 	f := newRewindFixture(t)
-	other := ContextWithUserID(context.Background(), uniqueID("someone-else"))
+	other := ContextWithUserID(context.Background(), testUID("someone-else"))
 	rows, err := f.store.TruncateFrom(other, f.sessionID, 1)
 	require.NoError(t, err)
 	assert.Zero(t, rows, "another user's rewind removed messages")
@@ -185,10 +183,10 @@ func TestTruncateFrom_IsOwnerScoped(t *testing.T) {
 // a session with no turns returns before the session lease, which references
 // the session's row, and before the turn count is written.
 func TestRewindSession_OfAMissingSessionCreatesNothing(t *testing.T) {
-	pool := testPool(t)
-	store := testSessionStore(t, pool)
-	ctx := ContextWithUserID(context.Background(), uniqueID("user-rewind"))
-	missing := uniqueID("no-such-session")
+	pool := migratedAdminPool(t)
+	store := newPGTestSessionStore(pool)
+	ctx := ContextWithUserID(context.Background(), testUID("user-rewind"))
+	missing := testUID("no-such-session")
 	t.Cleanup(func() { _ = store.DeleteSession(ctx, missing) })
 
 	ag := agent.NewAgent(nil, nil, agent.WithMemory(agent.NewMemoryWithStore(store)))

@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build integration
-
 package postgres
 
 import (
@@ -31,10 +29,10 @@ import (
 // A session's task list is stored with the session row on PostgreSQL and
 // comes back on load, and the session's own context comes back unchanged.
 func TestSession_TaskListRoundTrips(t *testing.T) {
-	pool := testPool(t)
-	store := testSessionStore(t, pool)
-	userID := uniqueID("user-tasks")
-	sessionID := uniqueID("sess-tasks")
+	pool := migratedAdminPool(t)
+	store := newPGTestSessionStore(pool)
+	userID := testUID("user-tasks")
+	sessionID := testUID("sess-tasks")
 	ctx := ContextWithUserID(context.Background(), userID)
 	t.Cleanup(func() { _ = store.DeleteSession(ctx, sessionID) })
 
