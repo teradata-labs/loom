@@ -50,6 +50,8 @@ func TestAStateMachineRefusesAnAgentWithoutAnEventLog(t *testing.T) {
 
 	err := orch.CanWalk(ctx, p)
 	require.ErrorIs(t, err, ErrNoEventLog, "CanWalk must refuse the machine")
+	var canWalkRefusal *NotWalkable
+	assert.ErrorAs(t, err, &canWalkRefusal, "CanWalk's refusal is a NotWalkable")
 	assert.ErrorContains(t, err, "execution_log", "the refusal must name the setting to change")
 	assert.ErrorContains(t, err, `"worker"`, "the refusal must name the agent")
 
@@ -63,6 +65,8 @@ func TestAStateMachineRefusesAnAgentWithoutAnEventLog(t *testing.T) {
 	_, err = exec.Resume(ctx, &loomv1.WorkflowCheckpoint{WorkflowId: p.WorkflowId, StatePath: []string{"ASK"}},
 		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
 	require.ErrorIs(t, err, ErrNoEventLog, "Resume must refuse the machine")
+	var resumeRefusal *NotWalkable
+	assert.ErrorAs(t, err, &resumeRefusal, "Resume's refusal is a NotWalkable")
 	assert.Empty(t, model.told("ASK"), "no state may run when a resume is refused")
 
 	withLog := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})

@@ -1666,9 +1666,6 @@ func (e *StateMachineExecutor) result(state *machineState, output string, startT
 	}
 }
 
-// NotWalkable is a machine the engine will not walk as it is defined: a
-// manager that cannot be seated, a seat nobody fills, a route to a state that
-// is not there. Nothing of it has run.
 // ErrNoEventLog is the reason a state machine is not walkable when one of its
 // agent states names an agent built without an event log. A state machine
 // relies on one turn at a time per session: a seat's step and the
@@ -1680,20 +1677,28 @@ func (e *StateMachineExecutor) result(state *machineState, output string, startT
 // agent.WithEventLog for an embedder.
 var ErrNoEventLog = errors.New("a state machine needs an event log on every agent it runs (set execution_log.enabled, or build the agent with agent.WithEventLog): without one the session lease is off and two turns can run in one session")
 
+// NotWalkable is a machine the engine will not walk as it is defined: a
+// manager that cannot be seated, a seat nobody fills, a route to a state that
+// is not there, an agent with no event log. Nothing of it has run. Execute,
+// Resume and CanWalk return it, so a host tells a refused definition from a
+// failed run with errors.As.
 type NotWalkable struct{ Err error }
 
 func (n *NotWalkable) Error() string { return n.Err.Error() }
 func (n *NotWalkable) Unwrap() error { return n.Err }
 
 // CanWalk says why a workflow cannot be walked as it is defined, without
-// walking it; nil when it can. A host asks before it takes a run up, so a
+// walking it, as a *NotWalkable; nil when it can. A host asks before it takes a run up, so a
 // definition the engine would refuse is refused before the run is touched.
 func (o *Orchestrator) CanWalk(ctx context.Context, pattern *loomv1.WorkflowPattern) error {
 	sm := pattern.GetStateMachine()
 	if sm == nil {
 		return nil
 	}
-	return NewStateMachineExecutor(o, sm, pattern.GetWorkflowId()).validate(ctx)
+	if err := NewStateMachineExecutor(o, sm, pattern.GetWorkflowId()).validate(ctx); err != nil {
+		return &NotWalkable{err}
+	}
+	return nil
 }
 
 // validate rejects a machine that cannot be walked, before anything runs.
