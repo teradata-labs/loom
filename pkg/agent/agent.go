@@ -2785,10 +2785,12 @@ func latest(later, earlier string) string {
 }
 
 // TurnFailed is a turn that failed after its calls had spent something: the
-// failure, and what the turn spent before it.
+// failure, what the turn spent before it, and how many successful LLM calls
+// that spend is (counted as Response.TurnLLMCalls counts them).
 type TurnFailed struct {
 	Err   error
 	Spent Usage
+	Calls int
 }
 
 func (e *TurnFailed) Error() string { return e.Err.Error() }
@@ -2974,7 +2976,7 @@ func (a *Agent) runConversationLoop(ctx Context) (resp *Response, err error) {
 	// error carries it, so whoever ran the turn can count it.
 	defer func() {
 		if err != nil && (turnUsage.CostUSD > 0 || turnUsage.TotalTokens > 0) {
-			err = &TurnFailed{Err: err, Spent: turnUsage}
+			err = &TurnFailed{Err: err, Spent: turnUsage, Calls: turnCalls}
 		}
 	}()
 

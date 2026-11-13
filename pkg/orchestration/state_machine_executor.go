@@ -1339,6 +1339,7 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 					InputTokens:  types.SafeInt32(failed.Spent.InputTokens),
 					OutputTokens: types.SafeInt32(failed.Spent.OutputTokens),
 					CostUsd:      failed.Spent.CostUSD,
+					LlmCalls:     types.SafeInt32(failed.Calls),
 				},
 			})
 		}
@@ -1372,6 +1373,7 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 			InputTokens:  types.SafeInt32(spent.InputTokens),
 			OutputTokens: types.SafeInt32(spent.OutputTokens),
 			CostUsd:      spent.CostUSD,
+			LlmCalls:     types.SafeInt32(response.TurnLLMCalls),
 		},
 	}
 	e.record(state, name, b.GetAgentId(), result)
@@ -2281,12 +2283,26 @@ func machineCost(results []*loomv1.AgentResult) *loomv1.WorkflowCost {
 		}
 		cost.TotalCostUsd += r.Cost.CostUsd
 		cost.TotalTokens += r.Cost.TotalTokens
-		if r.Cost.TotalTokens > 0 {
-			cost.LlmCalls++
-		}
+		cost.LlmCalls += machineResultCalls(r.Cost)
 		cost.AgentCostsUsd[r.AgentId] += r.Cost.CostUsd
 	}
 	return cost
+}
+
+// machineResultCalls is the number of LLM calls behind one result of a state
+// machine, for machineCost and spentBy. A result that states its calls (an
+// agent turn, a delegated child's whole run) counts them. A result with tokens
+// and no count comes from a producer that predates llm_calls and counts one,
+// as resultLLMCalls does. A result with neither, such as a tool state's, made
+// no LLM call and counts none.
+func machineResultCalls(c *loomv1.AgentExecutionCost) int32 {
+	if c.GetLlmCalls() > 0 {
+		return c.GetLlmCalls()
+	}
+	if c.GetTotalTokens() > 0 {
+		return 1
+	}
+	return 0
 }
 
 // nestedSignal is what a finished sub-workflow reports to the state that ran
@@ -2311,13 +2327,17 @@ func sinceResume(whole, before *loomv1.AgentExecutionCost) *loomv1.AgentExecutio
 	if whole == nil {
 		return nil
 	}
-	c := &loomv1.AgentExecutionCost{CostUsd: whole.CostUsd, TotalTokens: whole.TotalTokens}
+	c := &loomv1.AgentExecutionCost{CostUsd: whole.CostUsd, TotalTokens: whole.TotalTokens, LlmCalls: whole.LlmCalls}
 	if before != nil {
 		c.CostUsd -= before.CostUsd
 		c.TotalTokens -= before.TotalTokens
+		c.LlmCalls -= before.LlmCalls
 	}
 	if c.CostUsd <= 0 && c.TotalTokens <= 0 {
 		return nil
+	}
+	if c.LlmCalls < 0 {
+		c.LlmCalls = 0
 	}
 	return c
 }
@@ -2329,6 +2349,7 @@ func nestedCost(sub *loomv1.WorkflowResult) *loomv1.AgentExecutionCost {
 	return &loomv1.AgentExecutionCost{
 		TotalTokens: sub.Cost.TotalTokens,
 		CostUsd:     sub.Cost.TotalCostUsd,
+		LlmCalls:    sub.Cost.LlmCalls,
 	}
 }
 

@@ -854,6 +854,7 @@ func spentBy(ckpt *loomv1.WorkflowCheckpoint) *loomv1.AgentExecutionCost {
 		if r.Cost != nil {
 			total.CostUsd += r.Cost.CostUsd
 			total.TotalTokens += r.Cost.TotalTokens
+			total.LlmCalls += machineResultCalls(r.Cost)
 		}
 	}
 	return total

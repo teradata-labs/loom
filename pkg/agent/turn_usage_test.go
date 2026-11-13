@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 
@@ -211,4 +212,38 @@ func TestResponse_ScriptedReplayCountsNoLLMCall(t *testing.T) {
 	require.Zero(t, served, "precondition: the provider was not called")
 	assert.Zero(t, resp.TurnLLMCalls, "a replayed turn made no LLM call")
 	assert.Equal(t, Usage{}, resp.TurnUsage, "a replayed turn has no usage")
+}
+
+// failAfterLLM answers with its script, then fails every later call.
+type failAfterLLM struct {
+	usageScriptLLM
+}
+
+func (m *failAfterLLM) Chat(ctx context.Context, msgs []Message, tools []shuttle.Tool) (*LLMResponse, error) {
+	m.mu.Lock()
+	past := m.idx >= len(m.responses)
+	m.mu.Unlock()
+	if past {
+		return nil, errors.New("provider is down")
+	}
+	return m.usageScriptLLM.Chat(ctx, msgs, tools)
+}
+
+// A turn that fails after a call that was billed returns a *TurnFailed that
+// carries what the turn spent and how many calls that was, so an orchestrator
+// can report the calls (llm_calls) as well as the cost.
+func TestTurnFailed_CarriesTheSpendAndTheCallCount(t *testing.T) {
+	llm := &failAfterLLM{usageScriptLLM{responses: []*LLMResponse{{
+		ToolCalls:  []llmtypes.ToolCall{{ID: "c1", Name: "echo_tool", Input: map[string]interface{}{"n": 1}}},
+		StopReason: "tool_use",
+		Usage:      llmtypes.Usage{InputTokens: 100, OutputTokens: 10, TotalTokens: 110, CostUSD: 0.01},
+	}}}}
+	ag := newUsageTestAgent(llm)
+
+	_, err := ag.Chat(context.Background(), "turn-failed-session", "run the tool")
+	require.Error(t, err, "the second call fails, so the turn fails")
+	var failed *TurnFailed
+	require.ErrorAs(t, err, &failed, "a turn that spent something must fail with *TurnFailed")
+	assert.Equal(t, 110, failed.Spent.TotalTokens, "the spend of the call that succeeded")
+	assert.Equal(t, 1, failed.Calls, "one call succeeded before the failure")
 }
