@@ -124,7 +124,13 @@ func TestDismissAllEndsOnlyThisRunsSeats(t *testing.T) {
 	for _, id := range []string{"r1-worker", "r1-worker-unit", "r1-b-worker", "r1-WORK-child-worker", "planning"} {
 		require.NotNil(t, ag.CreateSession(ctx, id, id), "open conversation %s", id)
 	}
-	require.NoError(t, e.dismiss(ctx, DismissAll), "dismiss all")
+	// The run opened its two seats; the walk records them as noteSeat does.
+	state := &machineState{vars: map[string]string{SessionVarPrefix + "manager": "planning"}}
+	keyed := sm.GetStates()["KEYED"].GetAgent()
+	e.noteSeat(state, sm.GetStates()["WORK"].GetAgent(), "r1-worker")
+	e.noteSeat(state, keyed, "r1-worker-unit")
+	require.NoError(t, e.dismiss(ctx, state, DismissAll), "dismiss all")
+	assert.NotContains(t, state.vars, seatKey("r1-worker"), "the record of an ended seat must go")
 
 	left := map[string]bool{}
 	for _, s := range ag.ListSessions() {

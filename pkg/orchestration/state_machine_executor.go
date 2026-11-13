@@ -1020,7 +1020,7 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 		// design — so the seam meant to bound a per-surface conversation never
 		// ended one.
 		name = interpolateRun(name, map[string]string{ParamDir: e.dir}, state.vars)
-		if err := e.dismiss(ctx, name); err != nil {
+		if err := e.dismiss(ctx, state, name); err != nil {
 			return "", err
 		}
 	}
@@ -1060,7 +1060,7 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 // dismiss says a role is not needed for now: its session leaves memory and its
 // history stays in storage. The next entry into that role finds the history and
 // resumes it, so a dismissal never costs a seat what it has already worked out.
-func (e *StateMachineExecutor) dismiss(_ context.Context, name string) error {
+func (e *StateMachineExecutor) dismiss(_ context.Context, state *machineState, name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil
@@ -1068,9 +1068,14 @@ func (e *StateMachineExecutor) dismiss(_ context.Context, name string) error {
 	if name == DismissAll {
 		for _, ag := range e.orchestrator.registeredAgents() {
 			for _, s := range ag.ListSessions() {
-				if e.ownSeatSession(s.ID) {
+				if e.ownSeatSession(state, s.ID) {
 					ag.DeleteSession(s.ID)
 				}
+			}
+		}
+		for k := range state.vars {
+			if strings.HasPrefix(k, seatPrefix) {
+				delete(state.vars, k)
 			}
 		}
 		return nil
@@ -1091,31 +1096,39 @@ func (e *StateMachineExecutor) dismiss(_ context.Context, name string) error {
 			}
 		}
 	}
+	delete(state.vars, seatKey(id))
 	return nil
 }
 
-// ownSeatSession says id is a conversation this run keeps for one of its own
-// seats, as sessionID names it: <run>-<agent>, or <run>-<agent>-<suffix> for
-// a seat keyed by a suffix. dismiss calls it for DismissAll. A match on the
-// prefix <run>- alone would also end the conversations of another run whose
-// id begins with this run's id followed by a hyphen, and of this run's
-// children, which end their own. A conversation a run variable names
-// (session:<agent>) is not the run's, and is not ended either.
-func (e *StateMachineExecutor) ownSeatSession(id string) bool {
-	for _, st := range e.pattern.GetStates() {
-		b := st.GetAgent()
-		if b == nil {
-			continue
-		}
-		base := e.workflowID + "-" + b.GetAgentId()
-		if id == base {
-			return true
-		}
-		if strings.TrimSpace(b.GetSessionKeySuffix()) != "" && strings.HasPrefix(id, base+"-") {
-			return true
-		}
+// seatPrefix opens the name of the variable that records one conversation
+// this run opened for one of its own seats. The record is among the
+// machine's own variables, so it goes with the checkpoint and is there after
+// a resume.
+const seatPrefix = ownPrefix + "seat:"
+
+// seatKey is where the run records that it opened conversation id for a seat.
+func seatKey(id string) string { return seatPrefix + id }
+
+// noteSeat records that this run opened conversation id for agent state b.
+// runAgentState calls it for every turn. A conversation a run variable names
+// (session:<agent>) is not the run's, and is not recorded.
+func (e *StateMachineExecutor) noteSeat(state *machineState, b *loomv1.AgentState, id string) {
+	if strings.TrimSpace(state.vars[SessionVarPrefix+b.GetAgentId()]) != "" {
+		return
 	}
-	return false
+	state.vars[seatKey(id)] = "1"
+}
+
+// ownSeatSession says id is a conversation this run opened for one of its own
+// seats. The run records each one (noteSeat) when a seat takes a turn in it,
+// and this is an exact match on that record. dismiss calls it for DismissAll,
+// and runAgentState calls it before it stamps the run's id. A match on a
+// prefix such as <run>-<agent>- would also end the conversations of another
+// run whose id is <run>-<agent>, and of this run's children, which end their
+// own. A conversation a run variable names (session:<agent>) is not recorded,
+// so it is not ended and not stamped.
+func (e *StateMachineExecutor) ownSeatSession(state *machineState, id string) bool {
+	return state.vars[seatKey(id)] != ""
 }
 
 // runState executes a state's body and returns its routing signal and output.
@@ -1252,6 +1265,7 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 	}
 
 	sessionID := e.sessionID(b, state.vars)
+	e.noteSeat(state, b, sessionID)
 
 	// Which prompt depends on whether this conversation has happened before,
 	// in memory or in storage. Reading memory alone would make every cold
@@ -1360,7 +1374,7 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 	// later run would miss its turns there and the first run would carry
 	// them. Such a conversation is not stamped; what this run spent in it is
 	// in this run's results (AgentResult.cost) all the same.
-	if e.workflowID != "" && e.ownSeatSession(sessionID) {
+	if e.workflowID != "" && e.ownSeatSession(state, sessionID) {
 		if err := ag.StampSessionRunID(ctx, sessionID, e.workflowID); err != nil {
 			e.orchestrator.logger.Warn("stamp run_id failed; roll-ups will miss this session",
 				zap.String("session_id", sessionID),
