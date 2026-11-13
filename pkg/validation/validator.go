@@ -568,7 +568,7 @@ func validatePatternSpecificFields(spec map[string]interface{}, patternType stri
 				Level:    LevelStructure,
 				Field:    "spec.states",
 				Message:  "Missing required field for state-machine pattern",
-				Expected: "states: a map of state name to {agent|action|nested, route}",
+				Expected: "states: a map of state name to {agent|tool|delegate, route}, or {terminal: true}",
 				Fix:      "Add a 'states:' block under spec",
 			})
 		} else if stateMap, ok := states.(map[string]interface{}); ok && len(stateMap) == 0 {
