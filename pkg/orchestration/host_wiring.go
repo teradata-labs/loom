@@ -33,37 +33,83 @@ import (
 // states, and the workflows its delegate states name.
 
 // ErrNoAgentHasTool is the reason a tool call through AgentTools is refused:
-// no agent registered with the orchestrator has a tool of that name.
+// no agent that the running workflow names has a tool of that name.
 var ErrNoAgentHasTool = errors.New("no agent of this workflow has the tool")
 
 // AgentTools returns a ToolExecutor that runs a state machine's tool states,
 // edge hooks and computed destinations with the tools of the agents
 // registered with o. A call goes to the first agent, in order of agent id,
 // that has a tool of that name, and runs through that agent's executor
-// (agent.Agent.ExecuteTool). The walker therefore can call only a tool that
-// one of the workflow's own agents has, under that agent's admission chain
-// and permission checker. looms serve and looms workflow run use it; an
-// embedder can use it or give its own ToolExecutor.
+// (agent.Agent.ExecuteTool), under that agent's admission chain and
+// permission checker. looms serve and looms workflow run use it; an embedder
+// can use it or give its own ToolExecutor.
+//
+// The engine narrows it to each run: a state machine's tool states can use
+// only the tools of the agents that the machine itself names
+// (ExtractAgentIDs). An orchestrator is often shared by many workflows (the
+// looms serve scheduler loads the agents of every scheduled workflow into
+// one), so without this a tool state could use a tool of an agent that only
+// another workflow names. A call made on the returned executor directly, not
+// through the engine, is not narrowed.
 //
 // The agents are read at each call, so an agent the orchestrator loads from
 // its registry while it validates the machine is seen. validate refuses a
-// machine that names a tool none of these agents has, before any state runs.
+// machine that names a tool none of its agents has, before any state runs.
 func AgentTools(o *Orchestrator) ToolExecutor {
 	return &agentTools{o: o}
 }
 
 // agentTools is the ToolExecutor AgentTools returns.
-type agentTools struct{ o *Orchestrator }
+type agentTools struct {
+	o *Orchestrator
+	// only holds the ids of the agents whose tools can run. It is nil for the
+	// executor AgentTools returns, and set by forAgents for one run.
+	only map[string]bool
+}
 
-// owner is the first agent, in order of agent id, that has the tool, or nil.
+// agentScoper is a ToolExecutor that the engine can narrow to the tools of
+// the agents one workflow names. agentTools implements it; an embedder's
+// executor does not, and the engine uses that executor as it is.
+type agentScoper interface {
+	forAgents(ids []string) ToolExecutor
+}
+
+// forAgents returns a copy of t that uses only the tools of the agents ids.
+// An empty ids gives an executor that has no tools.
+func (t *agentTools) forAgents(ids []string) ToolExecutor {
+	only := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			only[id] = true
+		}
+	}
+	return &agentTools{o: t.o, only: only}
+}
+
+// toolsFor returns exec narrowed to the agents that sm names, when exec is an
+// agentScoper, or exec as it is. The state-machine executor calls it for
+// every tool check and every tool call (StateMachineExecutor.tools).
+func toolsFor(exec ToolExecutor, sm *loomv1.StateMachinePattern) ToolExecutor {
+	scoper, ok := exec.(agentScoper)
+	if !ok {
+		return exec
+	}
+	return scoper.forAgents(ExtractAgentIDs(&loomv1.WorkflowPattern{
+		Pattern: &loomv1.WorkflowPattern_StateMachine{StateMachine: sm},
+	}))
+}
+
+// owner is the first agent, in order of agent id, that is in scope and has
+// the tool, or nil.
 func (t *agentTools) owner(name string) *agent.Agent {
 	t.o.mu.RLock()
 	ids := make([]string, 0, len(t.o.agents))
-	for id := range t.o.agents {
-		ids = append(ids, id)
-	}
 	agents := make(map[string]*agent.Agent, len(t.o.agents))
 	for id, ag := range t.o.agents {
+		if t.only != nil && !t.only[id] {
+			continue
+		}
+		ids = append(ids, id)
 		agents[id] = ag
 	}
 	t.o.mu.RUnlock()
@@ -85,8 +131,8 @@ func (t *agentTools) Execute(ctx context.Context, toolName string, params map[st
 	return ag.ExecuteTool(ctx, toolName, params)
 }
 
-// HasTool reports whether an agent of the workflow has the tool. validate
-// calls it through toolLister.
+// HasTool reports whether an agent in scope has the tool. validate calls it
+// through toolLister.
 func (t *agentTools) HasTool(name string) bool {
 	return t.owner(name) != nil
 }

@@ -503,14 +503,17 @@ For a state machine, `looms workflow run` does these things:
   run stops before any agent is built, and the error names the cause.
   `execution_log.enabled: true` turns the log on for every other pattern too.
 - It runs tool states, edge hooks and computed destinations with the tools of
-  the workflow's own agents. The call goes through the admission chain of the
-  agent that has the tool. A machine that names a tool that no agent has is
-  refused before any state runs.
+  the workflow's own agents: the agents that the machine names. The call goes
+  through the admission chain of the agent that has the tool. A machine that
+  names a tool that none of its agents has is refused before any state runs.
 - It finds a delegate state's named workflow (`delegate: {workflow: <name>}`)
   as `$LOOM_DATA_DIR/workflows/<name>.yaml`.
 
 `looms serve` gives the same tools and saved workflows to `ExecuteWorkflow`
-and to scheduled workflows. It does not turn the execution log on by itself,
+and to scheduled workflows. The scheduled workflows share one orchestrator,
+but a machine can use only the tools of the agents that it names, not the
+tools of an agent that only another scheduled workflow names. It does not
+turn the execution log on by itself,
 because its agents are shared by every chat and every workflow. Set
 `execution_log.enabled: true` (or `LOOM_EXECUTION_LOG_ENABLED=true`) and
 restart it. Without the log, `ExecuteWorkflow` refuses a state machine with

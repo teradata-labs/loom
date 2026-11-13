@@ -104,7 +104,8 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 		}()
 	}
 
-	if e.orchestrator.toolExecutor == nil {
+	tools := e.tools()
+	if tools == nil {
 		return "", "", fmt.Errorf("state %q calls tool %q but no ToolExecutor is configured", stateName, t.GetTool())
 	}
 
@@ -127,7 +128,7 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 		params[k] = interpolateRun(v, reserved, vars)
 	}
 
-	result, err := e.orchestrator.toolExecutor.Execute(ctx, t.GetTool(), params)
+	result, err := tools.Execute(ctx, t.GetTool(), params)
 	if err != nil {
 		return "", "", fmt.Errorf("state %q tool %q failed: %w", stateName, t.GetTool(), err)
 	}

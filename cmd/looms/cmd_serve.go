@@ -3215,7 +3215,9 @@ func runServe(cmd *cobra.Command, args []string) {
 			Prompts:          promptRegistry,
 		})
 		// A scheduled state machine's tool states run with the tools of the
-		// agents this orchestrator has loaded (orchestration.AgentTools).
+		// agents that the machine names (orchestration.AgentTools). This
+		// orchestrator loads the agents of every scheduled workflow, and the
+		// engine narrows the executor to each machine's own agents.
 		workflowOrchestrator.SetToolExecutor(orchestration.AgentTools(workflowOrchestrator))
 
 		// Create and start scheduler

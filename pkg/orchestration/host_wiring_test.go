@@ -56,18 +56,30 @@ func (c *countingTool) count() int {
 	return len(c.calls)
 }
 
-// toolStep is a machine whose only step is a tool state.
-func toolStep(tool string) *loomv1.WorkflowPattern {
-	return wrap(&loomv1.StateMachinePattern{EntryState: "RUN", States: map[string]*loomv1.WorkflowState{
+// toolStep is a machine that walks one agent state for each of agents, in
+// order, and then a tool state. The agent states make the machine name the
+// agents, so AgentTools lends their tools to it.
+func toolStep(tool string, agents ...string) *loomv1.WorkflowPattern {
+	states := map[string]*loomv1.WorkflowState{
 		"RUN": {Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: tool, Params: map[string]string{"where": "{loom_state}"}}},
 			Route: map[string]*loomv1.Transition{"ran": to("DONE")}},
 		"DONE": {Terminal: true},
-	}})
+	}
+	entry := "RUN"
+	for i := len(agents) - 1; i >= 0; i-- {
+		name := "ASK_" + agents[i]
+		states[name] = &loomv1.WorkflowState{
+			Body:  &loomv1.WorkflowState_Agent{Agent: &loomv1.AgentState{AgentId: agents[i], Instructions: "say ok"}},
+			Route: map[string]*loomv1.Transition{"ok": to(entry)},
+		}
+		entry = name
+	}
+	return wrap(&loomv1.StateMachinePattern{EntryState: entry, States: states})
 }
 
-// AgentTools runs a tool state with the tool of an agent registered with the
-// orchestrator, and refuses, before any state runs, a machine that names a
-// tool none of them has. With two agents that have the tool, the first in
+// AgentTools runs a tool state with the tool of an agent the machine names,
+// and refuses, before any state runs, a machine that names a tool none of
+// them has. With two agents that have the tool, the first in
 // order of agent id runs it, so the choice is the same on every run.
 func TestAgentToolsRunsAToolStateWithAnAgentsTool(t *testing.T) {
 	store := machineStore(t)
@@ -85,7 +97,7 @@ func TestAgentToolsRunsAToolStateWithAnAgentsTool(t *testing.T) {
 	orch.SetToolExecutor(AgentTools(orch))
 	ctx := context.Background()
 
-	p := toolStep("probe")
+	p := toolStep("probe", "alpha", "beta")
 	p.WorkflowId = "agent-tools"
 	require.NoError(t, orch.CanWalk(ctx, p), "a tool an agent has can be walked")
 	_, err := orch.ExecutePattern(ctx, p)
@@ -96,7 +108,7 @@ func TestAgentToolsRunsAToolStateWithAnAgentsTool(t *testing.T) {
 	assert.Equal(t, "RUN", first.calls[0]["where"], "the tool gets the state's interpolated parameters")
 	first.mu.Unlock()
 
-	unknown := toolStep("not_a_tool")
+	unknown := toolStep("not_a_tool", "alpha", "beta")
 	unknown.WorkflowId = "agent-tools-unknown"
 	err = orch.CanWalk(ctx, unknown)
 	require.ErrorIs(t, err, ErrNoAgentHasTool, "a tool that no agent has is refused by CanWalk")
@@ -136,6 +148,67 @@ func TestAgentToolsIsSafeForConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 	assert.Equal(t, 8, tool.count(), "every call reached the owner's tool")
+}
+
+// Two workflows share one orchestrator, as the scheduled workflows of looms
+// serve do. Workflow B names an agent that has the tool "b_only"; workflow A
+// names only an agent that does not. A tool state, an edge hook or a computed
+// destination in A cannot use B's tool: A is refused before any state runs,
+// and the tool is never called. B, the control, runs it.
+func TestAgentToolsLendsOnlyTheToolsOfTheWorkflowsOwnAgents(t *testing.T) {
+	store := machineStore(t)
+	model := &answers{say: func(string, int, string) string { return `{"signal":"ok"}` }}
+	bOnly := &countingTool{name: "b_only", answer: "ran"}
+	aAgent := machineAgent(t, "a-agent", store, model)
+	bAgent := machineAgent(t, "b-agent", store, model)
+	bAgent.RegisterTool(bOnly)
+
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch.RegisterAgent("a-agent", aAgent)
+	orch.RegisterAgent("b-agent", bAgent)
+	orch.SetToolExecutor(AgentTools(orch))
+	ctx := context.Background()
+
+	withHook := func() *loomv1.WorkflowPattern {
+		p := toolStep("probe_unused", "a-agent")
+		sm := p.GetStateMachine()
+		delete(sm.States, "RUN")
+		sm.States["ASK_a-agent"].Route["ok"] = &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: "DONE"}, Hook: &loomv1.ToolState{Tool: "b_only"}}
+		return p
+	}
+	withNext := func() *loomv1.WorkflowPattern {
+		p := toolStep("probe_unused", "a-agent")
+		sm := p.GetStateMachine()
+		delete(sm.States, "RUN")
+		sm.States["ASK_a-agent"].Route["ok"] = &loomv1.Transition{Target: &loomv1.Transition_NextTool{NextTool: &loomv1.ToolState{Tool: "b_only"}}}
+		return p
+	}
+	tests := []struct {
+		name    string
+		pattern *loomv1.WorkflowPattern
+	}{
+		{name: "tool state", pattern: toolStep("b_only", "a-agent")},
+		{name: "edge hook", pattern: withHook()},
+		{name: "computed destination", pattern: withNext()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.pattern.WorkflowId = "workflow-a-" + tc.name
+			err := orch.CanWalk(ctx, tc.pattern)
+			require.ErrorIs(t, err, ErrNoAgentHasTool, "CanWalk refuses a tool that only another workflow's agent has")
+			_, err = orch.ExecutePattern(ctx, tc.pattern)
+			require.ErrorIs(t, err, ErrNoAgentHasTool, "Execute refuses a tool that only another workflow's agent has")
+			var notWalkable *NotWalkable
+			assert.ErrorAs(t, err, &notWalkable, "the refusal comes before any state runs")
+			assert.Equal(t, 0, bOnly.count(), "workflow A never calls workflow B's tool")
+		})
+	}
+
+	b := toolStep("b_only", "b-agent")
+	b.WorkflowId = "workflow-b"
+	_, err := orch.ExecutePattern(ctx, b)
+	require.NoError(t, err, "workflow B runs the tool of its own agent")
+	assert.Equal(t, 1, bOnly.count(), "workflow B's tool state calls its agent's tool once")
 }
 
 // LoadSavedWorkflow resolves only a bare name inside its directory, and
