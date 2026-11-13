@@ -30,6 +30,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/orchestration"
 	"github.com/teradata-labs/loom/pkg/patterns"
+	"github.com/teradata-labs/loom/pkg/prompts"
 	"github.com/teradata-labs/loom/pkg/scheduler"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/shuttle/builtin"
@@ -191,6 +192,10 @@ type MultiAgentServer struct {
 	// workflowEventLogRemedy ends a state machine's ErrNoEventLog refusal
 	// (SetWorkflowEventLogRemedy); "" keeps the engine's default.
 	workflowEventLogRemedy string
+
+	// workflowPrompts is the prompt registry the state-machine engine reads
+	// its text from (SetWorkflowPrompts); nil uses the Go defaults.
+	workflowPrompts prompts.PromptRegistry
 }
 
 // workflowSubAgentContext tracks a running workflow sub-agent for message notifications
@@ -4131,6 +4136,16 @@ func (s *MultiAgentServer) SetWorkflowEventLogRemedy(remedy string) {
 	s.workflowEventLogRemedy = remedy
 }
 
+// SetWorkflowPrompts sets the prompt registry that the state-machine engine
+// of ExecuteWorkflow and StreamWorkflow reads its text from
+// (orchestration.Config.Prompts). looms serve passes the registry of
+// prompts.source; nil uses the engine's Go defaults.
+func (s *MultiAgentServer) SetWorkflowPrompts(registry prompts.PromptRegistry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.workflowPrompts = registry
+}
+
 // ListWorkflows returns the saved workflow definitions runnable by name via
 // ExecuteWorkflow's workflow_ref.
 func (s *MultiAgentServer) ListWorkflows(_ context.Context, _ *loomv1.ListWorkflowsRequest) (*loomv1.ListWorkflowsResponse, error) {
@@ -4258,9 +4273,10 @@ func (s *MultiAgentServer) executeWorkflowInternalWithProgress(ctx context.Conte
 		tracer = observability.NewNoOpTracer()
 	}
 	s.mu.RLock()
-	remedy := s.workflowEventLogRemedy
+	remedy, texts := s.workflowEventLogRemedy, s.workflowPrompts
 	s.mu.RUnlock()
 	orchestrator := createOrchestratorWithProgress(agents, registry, s.logger, tracer, progressCallback, s.taskManager, remedy)
+	orchestrator.SetPrompts(texts)
 
 	// Execute pattern
 	result, err := orchestrator.ExecutePattern(ctx, pattern)

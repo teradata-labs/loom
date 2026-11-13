@@ -16,6 +16,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/collaboration"
 	"github.com/teradata-labs/loom/pkg/communication"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/prompts"
 	"github.com/teradata-labs/loom/pkg/task"
 	"go.uber.org/zap"
 )
@@ -164,6 +165,10 @@ type Orchestrator struct {
 	// eventLogRemedy is how this host gives an agent an event log; see
 	// Config.EventLogRemedy.
 	eventLogRemedy string
+
+	// prompts holds the text the state-machine engine sends to a model
+	// (EngineTextKeys); nil uses the Go defaults.
+	prompts prompts.PromptRegistry
 }
 
 // taskTrackingKey is a context key to prevent recursive task tracking.
@@ -228,6 +233,12 @@ type Config struct {
 	// DefaultEventLogRemedy, which is right for an embedder. looms serve sets
 	// the config key and file to change.
 	EventLogRemedy string
+
+	// Prompts is the prompt registry the state-machine engine reads its text
+	// from (optional): the signal contract, the way out, the send-back turn
+	// and the manager's step map (EngineTextKeys). Without one, or for a key
+	// the registry has no usable text for, the Go default is used.
+	Prompts prompts.PromptRegistry
 }
 
 // WorkflowResolver finds a workflow by the name a state delegates to. The
@@ -261,6 +272,7 @@ func NewOrchestrator(config Config) *Orchestrator {
 		hitlHandler:      config.HITLHandler,
 		toolExecutor:     config.ToolExecutor,
 		eventLogRemedy:   config.EventLogRemedy,
+		prompts:          config.Prompts,
 	}
 
 	// Initialize collaboration engine with orchestrator as provider
@@ -304,6 +316,14 @@ func (o *Orchestrator) SetEventLogRemedy(remedy string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.eventLogRemedy = remedy
+}
+
+// SetPrompts sets or updates the prompt registry the state-machine engine
+// reads its text from (see Config.Prompts).
+func (o *Orchestrator) SetPrompts(registry prompts.PromptRegistry) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.prompts = registry
 }
 
 // noEventLogRemedy is the text that ends an ErrNoEventLog refusal.

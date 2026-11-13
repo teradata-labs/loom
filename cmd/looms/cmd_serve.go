@@ -2852,6 +2852,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	// A state machine refuses an agent with no event log. Tell the operator
 	// the key and the file that turn the log on for this server.
 	loomService.SetWorkflowEventLogRemedy(serveEventLogRemedy(configFileUsed))
+	// The state-machine engine reads its text from the same prompt registry
+	// as the agents (nil: the Go defaults).
+	loomService.SetWorkflowPrompts(promptRegistry)
 
 	// Set clarification timeouts from config
 	if config.Server.Clarification.ChannelSendTimeoutMs > 0 {
@@ -3211,6 +3214,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			TaskManager:      taskManager, // persistent workflow tracking (nil = disabled)
 			WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
 			EventLogRemedy:   serveEventLogRemedy(configFileUsed),
+			Prompts:          promptRegistry,
 		})
 		// A scheduled state machine's tool states run with the tools of the
 		// agents this orchestrator has loaded (orchestration.AgentTools).

@@ -1158,6 +1158,11 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	logger.Info("LLM concurrency limit configured for workflow execution",
 		zap.Int("limit", llmConcurrencyLimit))
 
+	workflowPrompts, err := createPromptRegistry(config, logger)
+	if err != nil {
+		return fmt.Errorf("failed to create prompt registry: %w", err)
+	}
+
 	// HITL gates: prompt on the terminal when interactive, otherwise leave
 	// the handler nil so gates suspend with a durable checkpoint.
 	var hitlHandler orchestration.HITLHandler
@@ -1179,6 +1184,9 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		// workflows, as ExecuteWorkflow's workflow_ref does in looms serve.
 		WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
 		EventLogRemedy:   cliEventLogRemedy,
+		// The engine's text comes from prompts.source when it is set, as in
+		// looms serve; otherwise from the Go defaults.
+		Prompts: workflowPrompts,
 	})
 	// Tool states, edge hooks and computed destinations run with the tools of
 	// the workflow's own agents, under each agent's admission chain.
