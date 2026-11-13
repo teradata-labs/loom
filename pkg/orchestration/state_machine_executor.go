@@ -26,6 +26,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/observability"
@@ -266,11 +268,18 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 	// children's, and a child — whose record its parent has just opened —
 	// drops its children's. A run sent back in at a step keeps them: taking
 	// its earlier children up is what it was sent back in for.
+	fresh := false
 	if at, _ := ctx.Value(enterKey{}).(string); at == "" && !carriesWorked(ctx) {
+		// A fresh run is a new walk, whatever its variables say.
+		fresh = true
+		delete(state.vars, walkVar)
+	}
+	ctx = e.joinWalk(ctx, state)
+	if fresh {
 		if isNested(ctx) {
-			e.orchestrator.places.forgetChildren(e.workflowID)
+			e.orchestrator.places.forgetChildren(ctx, e.workflowID)
 		} else {
-			e.orchestrator.places.forget(e.workflowID)
+			e.orchestrator.places.forget(ctx, e.workflowID)
 		}
 	}
 
@@ -293,11 +302,33 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 // that is over. A run that parked or failed keeps them — it may be resumed —
 // and a child's records are its top run's to drop.
 func (e *StateMachineExecutor) ended(ctx context.Context, startTime time.Time, state *machineState) (*loomv1.WorkflowResult, error) {
+	if !isNested(ctx) {
+		walk := walkOf(ctx)
+		e.orchestrator.places.beginWalk(walk)
+		defer e.orchestrator.places.endWalk(walk)
+	}
 	result, err := e.walk(ctx, startTime, state)
 	if err == nil && !isNested(ctx) {
-		e.orchestrator.places.forget(e.workflowID)
+		e.orchestrator.places.forget(ctx, e.workflowID)
 	}
 	return result, err
+}
+
+// joinWalk puts ctx inside the walk this run belongs to, which keys the
+// engine's records (memRecords). A top run keeps its walk among its own
+// variables (walkVar), so a resume from its checkpoint is the same walk; a
+// top run without one, fresh or from an older checkpoint, starts a new walk.
+// A child is inside its parent's walk already. Execute and Resume call it.
+func (e *StateMachineExecutor) joinWalk(ctx context.Context, state *machineState) context.Context {
+	if isNested(ctx) && walkOf(ctx) != "" {
+		return ctx
+	}
+	walk := state.vars[walkVar]
+	if walk == "" {
+		walk = uuid.NewString()
+		state.vars[walkVar] = walk
+	}
+	return withWalk(ctx, walk)
 }
 
 // Resume continues a suspended machine from a WorkflowCheckpoint.
@@ -393,6 +424,9 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	// The checkpoint's vars are what the run has worked out; the seed is only
 	// what it started with, so it fills gaps and never overwrites.
 	state.vars = seedWorked(ctx, seedRunVars(ctx, state.vars))
+	// A resume is the same walk as the run it takes up: it finds the records
+	// that run left.
+	ctx = e.joinWalk(ctx, state)
 	// What this walk held when it was sent back in is for this walk only.
 	ctx = withWorked(ctx, nil)
 	// A child stands where it stopped on its own record. A child a state held

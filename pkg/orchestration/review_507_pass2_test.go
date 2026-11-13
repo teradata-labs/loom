@@ -25,6 +25,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
 // dismiss("*") ends the conversations this run opened for its seats, and no
@@ -200,4 +201,125 @@ func TestARunObserverMayKeepTheVarsItIsHanded(t *testing.T) {
 	keeper.mu.Lock()
 	defer keeper.mu.Unlock()
 	assert.Greater(t, keeper.handled, 3, "the observer must hear the moves and the children's ends")
+}
+
+// overlapTools orders two runs with one id, step by step. Each run lists one
+// item, alpha; alpha's child walks PREP, REVIEW, CHECK. The first run's
+// REVIEW waits for reviewGo and its CHECK waits for checkGo. The second
+// run's list waits for listGo. inReview, listing and inCheck say that a run
+// has come that far.
+type overlapTools struct {
+	mu                         sync.Mutex
+	calls                      map[string]int
+	reviewGo, listGo, checkGo  chan struct{}
+	inReview, listing, inCheck chan struct{}
+}
+
+func newOverlapTools() *overlapTools {
+	return &overlapTools{
+		calls:    map[string]int{},
+		reviewGo: make(chan struct{}), listGo: make(chan struct{}), checkGo: make(chan struct{}),
+		inReview: make(chan struct{}), listing: make(chan struct{}), inCheck: make(chan struct{}),
+	}
+}
+
+func (o *overlapTools) Execute(_ context.Context, name string, _ map[string]interface{}) (*shuttle.Result, error) {
+	o.mu.Lock()
+	o.calls[name]++
+	n := o.calls[name]
+	o.mu.Unlock()
+	switch name {
+	case "list_repos":
+		if n == 2 {
+			close(o.listing)
+			<-o.listGo
+		}
+		return &shuttle.Result{Success: true, Data: `{"signal": "listed", "repos": "alpha"}`}, nil
+	case "review":
+		if n == 1 {
+			close(o.inReview)
+			<-o.reviewGo
+		}
+	case "check":
+		if n == 1 {
+			close(o.inCheck)
+			<-o.checkGo
+		}
+	}
+	return &shuttle.Result{Success: true, Data: name + " done\nok"}, nil
+}
+
+// overlapPattern lists items and runs a child per item that walks PREP,
+// REVIEW and CHECK.
+func overlapPattern() *loomv1.WorkflowPattern {
+	step := func(tool, next string) *loomv1.WorkflowState {
+		return &loomv1.WorkflowState{
+			Body:  &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: tool}},
+			Vocab: []string{"ok"},
+			Route: map[string]*loomv1.Transition{"ok": to(next)},
+		}
+	}
+	child := wrap(&loomv1.StateMachinePattern{EntryState: "PREP", States: map[string]*loomv1.WorkflowState{
+		"PREP": step("prep", "REVIEW"), "REVIEW": step("review", "CHECK"), "CHECK": step("check", "CLEAR"),
+		"CLEAR": {Terminal: true},
+	}})
+	p := fanPattern("")
+	p.GetStateMachine().States["FAN"].GetDelegate().Workflow = child
+	p.GetStateMachine().States["FAN"].GetDelegate().DirTemplate = ""
+	return p
+}
+
+// Two runs with one workflow id on one orchestrator (the scheduler's RESUME
+// mode, with skip_if_running off) each walk every step of every child. The
+// second run's child must not take up the first run's child where the first
+// one stands, which skips the steps before it.
+func TestTwoRunsWithOneIDOnOneOrchestratorEachWalkTheirChildren(t *testing.T) {
+	t.Parallel()
+	tools := newOverlapTools()
+	orch := NewOrchestrator(Config{
+		Logger:       zaptest.NewLogger(t),
+		Tracer:       observability.NewNoOpTracer(),
+		ToolExecutor: tools,
+	})
+
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	run := func(i int) {
+		defer wg.Done()
+		_, errs[i] = orch.ExecutePattern(context.Background(), overlapPattern())
+	}
+	wg.Add(2)
+	go run(0)
+	<-tools.inReview // the first run's alpha is in REVIEW
+	go run(1)
+	<-tools.listing // the second run started fresh and is listing
+	close(tools.reviewGo)
+	<-tools.inCheck // the first run's alpha moved to CHECK
+	close(tools.listGo)
+	// The second run's alpha does not wait on the first run. Let it finish
+	// before the first run's CHECK goes on.
+	deadline := time.After(10 * time.Second)
+	for {
+		tools.mu.Lock()
+		checks := tools.calls["check"]
+		tools.mu.Unlock()
+		if checks >= 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the second run's child did not reach CHECK")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	close(tools.checkGo)
+	wg.Wait()
+
+	require.NoError(t, errs[0], "the first run must finish")
+	require.NoError(t, errs[1], "the second run must finish")
+	tools.mu.Lock()
+	defer tools.mu.Unlock()
+	assert.Equal(t, 2, tools.calls["prep"], "each run's child must run PREP")
+	assert.Equal(t, 2, tools.calls["review"], "each run's child must run REVIEW")
+	assert.Equal(t, 2, tools.calls["check"], "each run's child must run CHECK")
 }

@@ -116,17 +116,70 @@ func (o *Orchestrator) observers() []RunObserver {
 // Without that, a second run under a reused id would take a child of the
 // first up where it stood and skip the states before it, and the map would
 // grow for the life of the orchestrator.
+//
+// Records are keyed by the walk and the run id (recordKey). Two top runs with
+// one id can walk at the same time on one orchestrator: the scheduler's
+// RESUME mode gives every run of a schedule the schedule's id. Keyed by the
+// run id alone, the second run's child took up the first run's child where it
+// stood, and the second run's fresh start dropped the first run's records.
 type memRecords struct {
 	mu   sync.Mutex
 	runs map[string]*Place
-	// children is each run's children by id, as the engine reported them
+	// children is each run's children by key, as the engine reported them
 	// (ChildStarted, ChildEnded). A child's id begins with its parent's, but
 	// so may an unrelated run's: the tree is kept, not guessed from names.
 	children map[string]map[string]struct{}
+	// walking counts the top walks in progress, by walk (beginWalk).
+	walking map[string]int
 }
 
 func newMemRecords() *memRecords {
-	return &memRecords{runs: map[string]*Place{}, children: map[string]map[string]struct{}{}}
+	return &memRecords{runs: map[string]*Place{}, children: map[string]map[string]struct{}{}, walking: map[string]int{}}
+}
+
+// walkKey carries the walk a context belongs to: one top run, from its fresh
+// start through every resume, and every child beneath it.
+type walkKey struct{}
+
+// walkVar is the variable a top run keeps its walk under, so a resume from
+// its checkpoint is the same walk and finds the records it left.
+const walkVar = ownPrefix + "walk"
+
+// withWalk is ctx inside walk.
+func withWalk(ctx context.Context, walk string) context.Context {
+	return context.WithValue(ctx, walkKey{}, walk)
+}
+
+// walkOf is the walk ctx is inside, or "" for a context outside every walk.
+func walkOf(ctx context.Context) string {
+	w, _ := ctx.Value(walkKey{}).(string)
+	return w
+}
+
+// recordSep joins a walk and a run id in a record key. A run id does not
+// hold it.
+const recordSep = "\x1f"
+
+// recordKey is where memRecords keeps the record of run id in the walk of ctx.
+func recordKey(ctx context.Context, id string) string {
+	return walkOf(ctx) + recordSep + id
+}
+
+// beginWalk counts a top walk in progress; endWalk ends the count. The
+// executor calls both around a top run's walk, so a fresh start of another
+// walk with the same id does not drop this walk's records (forget).
+func (m *memRecords) beginWalk(walk string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.walking[walk]++
+}
+
+func (m *memRecords) endWalk(walk string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.walking[walk]--; m.walking[walk] <= 0 {
+		delete(m.walking, walk)
+	}
 }
 
 // link notes that child is a child of parent. Callers hold mu.
@@ -137,49 +190,61 @@ func (m *memRecords) link(parent, child string) {
 	m.children[parent][child] = struct{}{}
 }
 
-// forget drops the record of a run and of every run beneath it. The walk
-// calls it for a top run that is started fresh, and for one that has ended.
-func (m *memRecords) forget(id string) {
+// forget drops the record of run id in the walk of ctx and of every run
+// beneath it. The walk calls it for a top run that is started fresh, and for
+// one that has ended. A fresh start also drops what an earlier walk of the
+// same id left, unless that walk is still in progress: a parked run that a
+// fresh run of its id replaced is not taken up again.
+func (m *memRecords) forget(ctx context.Context, id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.drop(id)
+	m.drop(recordKey(ctx, id))
+	suffix := recordSep + id
+	for key := range m.runs {
+		walk, ok := strings.CutSuffix(key, suffix)
+		if ok && m.walking[walk] == 0 {
+			m.drop(key)
+		}
+	}
 }
 
 // forgetChildren drops the records of every run beneath a run, and keeps the
 // run's own. The walk calls it for a child that is started fresh: its own
 // record was just opened by ChildStarted, and what the children of an earlier
 // walk of it left is not this walk's to take up.
-func (m *memRecords) forgetChildren(id string) {
+func (m *memRecords) forgetChildren(ctx context.Context, id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for child := range m.children[id] {
+	key := recordKey(ctx, id)
+	for child := range m.children[key] {
 		m.drop(child)
 	}
-	delete(m.children, id)
+	delete(m.children, key)
 }
 
-// drop removes a run's record and its tree. Callers hold mu.
-func (m *memRecords) drop(id string) {
-	for child := range m.children[id] {
+// drop removes a run's record and its tree, by key. Callers hold mu.
+func (m *memRecords) drop(key string) {
+	for child := range m.children[key] {
 		m.drop(child)
 	}
-	delete(m.children, id)
-	delete(m.runs, id)
+	delete(m.children, key)
+	delete(m.runs, key)
 }
 
-func (m *memRecords) at(id string) *Place {
-	p := m.runs[id]
+// at is the record under key, made when there is none. Callers hold mu.
+func (m *memRecords) at(key string) *Place {
+	p := m.runs[key]
 	if p == nil {
 		p = &Place{}
-		m.runs[id] = p
+		m.runs[key] = p
 	}
 	return p
 }
 
-func (m *memRecords) PlaceOf(_ context.Context, id string) (Place, bool) {
+func (m *memRecords) PlaceOf(ctx context.Context, id string) (Place, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p, ok := m.runs[id]
+	p, ok := m.runs[recordKey(ctx, id)]
 	if !ok {
 		return Place{}, false
 	}
@@ -189,61 +254,63 @@ func (m *memRecords) PlaceOf(_ context.Context, id string) (Place, bool) {
 	return out, true
 }
 
-func (m *memRecords) Answer(_ context.Context, id, message string, vars map[string]string) error {
+func (m *memRecords) Answer(ctx context.Context, id, message string, vars map[string]string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.at(id)
+	p := m.at(recordKey(ctx, id))
 	p.Message = message
 	p.Vars = maps.Clone(vars)
 	return nil
 }
 
-func (m *memRecords) Entering(_ context.Context, id, state, message string) {
+func (m *memRecords) Entering(ctx context.Context, id, state, message string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.at(id)
+	p := m.at(recordKey(ctx, id))
 	p.StatePath, p.Message, p.StopWord = []string{state}, message, ""
 	p.Ended, p.Terminal = false, ""
 }
 
-func (m *memRecords) StoppedOn(_ context.Context, id, state, word string, vars map[string]string) {
+func (m *memRecords) StoppedOn(ctx context.Context, id, state, word string, vars map[string]string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.at(id)
+	p := m.at(recordKey(ctx, id))
 	p.StatePath, p.StopWord, p.Vars = []string{state}, word, maps.Clone(vars)
 }
 
-func (m *memRecords) Noted(_ context.Context, id, state string, vars map[string]string) {
+func (m *memRecords) Noted(ctx context.Context, id, state string, vars map[string]string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.at(id)
+	p := m.at(recordKey(ctx, id))
 	p.StatePath, p.Vars = []string{state}, maps.Clone(vars)
 }
 
 func (m *memRecords) ChildStarted(ctx context.Context, parentID, _ string, child *loomv1.WorkflowPattern) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.link(parentID, child.GetWorkflowId())
-	p := m.at(child.GetWorkflowId())
+	key := recordKey(ctx, child.GetWorkflowId())
+	m.link(recordKey(ctx, parentID), key)
+	p := m.at(key)
 	// The child begins with what it is given and, sent back in, with what it
 	// had worked out: its record says both from the start.
 	*p = Place{StatePath: []string{EntryOf(ctx, child.GetStateMachine())}, Vars: seedWorked(ctx, maps.Clone(RunVarsFromContext(ctx)))}
 }
 
-func (m *memRecords) Transitioned(_ context.Context, id, _, _, entering string, vars map[string]string, _ float64) {
+func (m *memRecords) Transitioned(ctx context.Context, id, _, _, entering string, vars map[string]string, _ float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.at(id)
+	p := m.at(recordKey(ctx, id))
 	p.StatePath, p.Vars, p.StopWord = []string{entering}, maps.Clone(vars), ""
 }
 
-func (m *memRecords) ChildEnded(_ context.Context, parentID, parentState, childID, terminal string, parentVars map[string]string) {
+func (m *memRecords) ChildEnded(ctx context.Context, parentID, parentState, childID, terminal string, parentVars map[string]string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.link(parentID, childID)
-	c := m.at(childID)
+	key := recordKey(ctx, childID)
+	m.link(recordKey(ctx, parentID), key)
+	c := m.at(key)
 	c.Ended, c.Terminal, c.StatePath, c.StopWord = true, terminal, nil, ""
-	p := m.at(parentID)
+	p := m.at(recordKey(ctx, parentID))
 	p.StatePath, p.Vars = []string{parentState}, maps.Clone(parentVars)
 }
 

@@ -138,7 +138,7 @@ func TestChildrenThatStopTogetherParkTheRunOneAtATime(t *testing.T) {
 	word, said := stopOf(first.Checkpoint)
 	require.Equal(t, EscalatedSignal, word)
 	require.Contains(t, said, "a=escalated\n\nFrom: EACH (a) › WRITE\n")
-	place, ok := orch.places.PlaceOf(context.Background(), "together-parked-EACH-b")
+	place, ok := orch.places.anyWalkPlaceOf(t, "together-parked-EACH-b")
 	require.True(t, ok)
 	require.Equal(t, "WRITE", place.At(), "the other stopped child does not stand where it stopped")
 
@@ -211,7 +211,7 @@ func TestAStopCaughtByACeilingIsAskedAgain(t *testing.T) {
 	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, capped.Checkpoint.GetSuspendReason())
 	require.Equal(t, []string{"PHASE"}, capped.Checkpoint.GetStatePath())
 	require.Len(t, model.told("MANAGE"), 1)
-	place, ok := orch.places.PlaceOf(context.Background(), "ceiling-PHASE")
+	place, ok := orch.places.anyWalkPlaceOf(t, "ceiling-PHASE")
 	require.True(t, ok)
 	require.Equal(t, "WRITE", place.At(), "the child does not stand where it stopped")
 

@@ -770,7 +770,7 @@ func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
 	_, err := orch.ExecutePattern(ctx, prepThenWork("e8"))
 	var stopped *WorkflowSuspended
 	require.ErrorAs(t, err, &stopped, "the first run must stop where its child escalated")
-	place, ok := orch.places.PlaceOf(ctx, "e8-RUN")
+	place, ok := orch.places.anyWalkPlaceOf(t, "e8-RUN")
 	require.True(t, ok, "a stopped child keeps its record: the run may be resumed")
 	require.Equal(t, "WORK", place.At())
 
@@ -784,7 +784,7 @@ func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
 
 	// The run is over: nothing is kept of it.
 	for _, id := range []string{"e8", "e8-RUN"} {
-		_, kept := orch.places.PlaceOf(ctx, id)
+		_, kept := orch.places.anyWalkPlaceOf(t, id)
 		assert.False(t, kept, "the engine still holds a record of %s after the run ended", id)
 	}
 	orch.places.mu.Lock()
@@ -1080,11 +1080,11 @@ func TestAChildThatEndsAsTheWalkIsStoppedIsRecordedAsEnded(t *testing.T) {
 	_, err := orch.ExecutePattern(ctx, p)
 	require.ErrorIs(t, err, context.Canceled, "the walk was stopped")
 
-	place, ok := orch.places.PlaceOf(context.Background(), "e15-stop-RUN")
+	place, ok := orch.places.anyWalkPlaceOf(t, "e15-stop-RUN")
 	require.True(t, ok, "the child has a record")
 	assert.True(t, place.Ended, "a child that reached its terminal stands on its record as still running")
 	assert.Equal(t, "DONE", place.Terminal)
-	parent, ok := orch.places.PlaceOf(context.Background(), "e15-stop")
+	parent, ok := orch.places.anyWalkPlaceOf(t, "e15-stop")
 	require.True(t, ok, "the parent has a record")
 	assert.Equal(t, "=DONE", parent.Vars[outcomesKeyFor("RUN")], "the parent's record does not hold the child's outcome")
 }
