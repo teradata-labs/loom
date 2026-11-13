@@ -629,7 +629,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 				if word == "" {
 					return nil, e.suspendOnError(ctx, state, err)
 				}
-				signal, output = e.escalateFailure(state, word, err)
+				signal, output = e.escalateFailure(ctx, state, word, err)
 				failed = true
 			}
 
@@ -649,7 +649,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 		// with the answer: a person at the step's gate is asked about an answer
 		// the loop can use, or about the escalation.
 		if st.GetAgent() != nil && !failed && !approved {
-			if reason := e.unusable(st, signal, output); reason != "" {
+			if reason := e.unusable(e.orchestrator.texts(ctx), st, signal, output); reason != "" {
 				if !state.sentBack {
 					state.sentBack = true
 					state.sendBack = sendBackText(e.orchestrator.texts(ctx), signalText(output), reason)
@@ -658,7 +658,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 					state.carry = len(state.allResults) - state.entered
 					continue
 				}
-				signal, output = e.escalateUnusable(state, output, reason)
+				signal, output = e.escalateUnusable(ctx, state, output, reason)
 			}
 			state.sentBack = false
 		}
@@ -752,7 +752,7 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 		// What runs on the way out — a commit after the step — failing is
 		// the step failing: it escalates the same way.
 		if word := e.escalationOf(ctx, state.current, st); word != "" {
-			signal, output = e.escalateFailure(state, word, err)
+			signal, output = e.escalateFailure(ctx, state, word, err)
 			failed = true
 			next, err = e.resolveTransition(ctx, state, st, state.current, signal, output)
 		}
@@ -774,7 +774,7 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	e.takeList(state, next, ownWords(st, output))
 	switch {
 	case failed:
-		state.message = e.raisedHere(state.current, st) + "\n\n" + handoff(output, "")
+		state.message = e.raisedHere(ctx, state.current, st) + "\n\n" + handoff(output, "")
 	case st.GetDelegate() != nil:
 		// A list state's output is not a seat's reply with a signal line at
 		// the end: it is the record of how its children finished, and that
@@ -783,9 +783,9 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	case st.GetAgent() != nil && normalizeSignal(signal) == EscalateSignal && e.managersWordFor(state.current) != "":
 		// A step's escalation to its machine's manager says where it came
 		// from before what was said, as one raised from below does.
-		state.message = e.raisedHere(state.current, st)
+		state.message = e.raisedHere(ctx, state.current, st)
 		if said := handoff(output, e.listField(next)); said != "" {
-			state.message += "\n\nIt said:\n" + said
+			state.message += "\n\n" + e.orchestrator.texts(ctx).render(TextItSaid, map[string]string{"said": said})
 		}
 	default:
 		state.message = handoff(output, e.listField(next))
@@ -859,26 +859,35 @@ func endsOf(st *loomv1.WorkflowState) string {
 }
 
 // canEndWith is the line that tells whoever hears an escalation what the step
-// that raised it can end with: its own words, and the escalation that reaches
-// the hearer.
-func canEndWith(ends string) string {
+// that raised it can end with: its own words (ends, as endsOf writes them),
+// and the escalation that reaches the hearer. raisedHere and raisedText call
+// it.
+func canEndWith(texts engineTexts, ends string) string {
 	if ends == "" {
-		return "This step can end with: " + EscalateSignal + " → you"
+		return texts.render(TextCanEndWithOnlyEscalate, map[string]string{"escalate": EscalateSignal})
 	}
-	return "This step can end with: " + ends + " · " + EscalateSignal + " → you"
+	return texts.render(TextCanEndWith, map[string]string{"ends": ends, "escalate": EscalateSignal})
 }
 
 // raisedHere is where an escalation of one of the machine's own steps came
 // from, as its manager is told: the step, what it can end with, and the
-// manager's word that sends the walk back to it.
-func (e *StateMachineExecutor) raisedHere(name string, st *loomv1.WorkflowState) string {
-	routed := proto.Clone(st).(*loomv1.WorkflowState)
+// manager's word that sends the walk back to it. A step whose escalation goes
+// to a manager above this machine has no word here, and the line is left out.
+func (e *StateMachineExecutor) raisedHere(ctx context.Context, name string, st *loomv1.WorkflowState) string {
+	texts := e.orchestrator.texts(ctx)
+	routed, ok := proto.Clone(st).(*loomv1.WorkflowState)
+	if !ok {
+		routed = &loomv1.WorkflowState{}
+	}
 	delete(routed.Route, EscalateSignal)
-	return strings.Join([]string{
-		"From: " + name,
-		canEndWith(endsOf(routed)),
-		fmt.Sprintf("Your word `%s` sends the loop back to this step.", e.managersWordFor(name)),
-	}, "\n")
+	lines := []string{
+		texts.render(TextRaisedFrom, map[string]string{"path": name}),
+		canEndWith(texts, endsOf(routed)),
+	}
+	if word := e.managersWordFor(name); word != "" {
+		lines = append(lines, texts.render(TextManagerWordHere, map[string]string{"word": word}))
+	}
+	return strings.Join(lines, "\n")
 }
 
 // stamp marks the results of the visit under way with what the state
@@ -906,37 +915,38 @@ func stamp(state *machineState, signal string) {
 // word came without what the loop's spec says it carries. A word of the step
 // that nothing routes is usable — that is the step's own judgement, and stops
 // the run where it stands.
-func (e *StateMachineExecutor) unusable(st *loomv1.WorkflowState, signal, output string) string {
+func (e *StateMachineExecutor) unusable(texts engineTexts, st *loomv1.WorkflowState, signal, output string) string {
 	word := normalizeSignal(signal)
 	if _, routed := st.GetRoute()[word]; !routed {
 		if allowed := stateVocab(st); len(allowed) > 0 && !contains(allowed, word) {
-			return whyUnread(output)
+			return whyUnread(texts, output)
 		}
 	}
 	if missing := e.missingFields(signal, output); len(missing) > 0 {
-		return fmt.Sprintf("%q came without %s", word, strings.Join(missing, ", "))
+		return texts.render(TextReasonMissingFields, map[string]string{"word": strconv.Quote(word), "fields": strings.Join(missing, ", ")})
 	}
 	return ""
 }
 
 // whyUnread is what is wrong with a last line that gave no word of the step.
-func whyUnread(output string) string {
+// unusable calls it; the text is the reason of the send-back turn.
+func whyUnread(texts engineTexts, output string) string {
 	text := signalText(output)
 	if text == "" {
-		return "the answer is empty"
+		return texts.render(TextReasonEmpty, nil)
 	}
 	if strings.HasPrefix(text, "{") {
 		var payload map[string]any
 		if err := json.Unmarshal([]byte(text), &payload); err != nil {
-			return "it is not valid JSON: " + err.Error()
+			return texts.render(TextReasonNotJSON, map[string]string{"error": err.Error()})
 		}
 		word, ok := payload["signal"].(string)
 		if !ok {
-			return `it has no "signal"`
+			return texts.render(TextReasonNoSignal, nil)
 		}
-		return fmt.Sprintf("%q is not a word this step can end with", word)
+		return texts.render(TextReasonNotAWord, map[string]string{"word": strconv.Quote(word)})
 	}
-	return "it is not a word this step can end with"
+	return texts.render(TextReasonNotAWordPlain, nil)
 }
 
 // signalText is the end of an answer as the loop read it for its signal: the
@@ -967,10 +977,10 @@ func sendBackText(texts engineTexts, line, reason string) string {
 // given; the escalation is the engine's, recorded after it, and says what
 // whoever hears it needs: the step, the line, what is wrong with it, and what
 // the step said.
-func (e *StateMachineExecutor) escalateUnusable(state *machineState, output, reason string) (string, string) {
+func (e *StateMachineExecutor) escalateUnusable(ctx context.Context, state *machineState, output, reason string) (string, string) {
 	name := state.current
-	said := fmt.Sprintf("%s ended twice with a response the loop could not read.\nThe line: %s\nWhat is wrong with it: %s",
-		name, signalText(output), reason)
+	texts := e.orchestrator.texts(ctx)
+	said := texts.render(TextUnusableEscalation, map[string]string{"state": name, "line": signalText(output), "reason": reason})
 	// What the step said is above its last line; an agent that sent only the
 	// line again said it in the answer that was sent back.
 	words := handoff(output, "")
@@ -978,7 +988,7 @@ func (e *StateMachineExecutor) escalateUnusable(state *machineState, output, rea
 		words = handoff(state.allResults[i].GetOutput(), "")
 	}
 	if words != "" {
-		said += "\nWhat it said: " + words
+		said += "\n" + texts.render(TextUnusableSaid, map[string]string{"said": words})
 	}
 	escalation := said + "\n" + `{"signal":"` + EscalateSignal + `"}`
 	e.record(state, name, name, &loomv1.AgentResult{
@@ -1015,9 +1025,10 @@ func (e *StateMachineExecutor) escalationOf(ctx context.Context, name string, st
 // escalateFailure makes a step that could not run the step's escalation. The
 // escalation is the engine's, recorded as the step's result, and says what the
 // manager needs: the step, and what stopped it.
-func (e *StateMachineExecutor) escalateFailure(state *machineState, word string, cause error) (string, string) {
+func (e *StateMachineExecutor) escalateFailure(ctx context.Context, state *machineState, word string, cause error) (string, string) {
 	name := state.current
-	escalation := fmt.Sprintf("%s could not run: %v", name, cause) + "\n" + `{"signal":"` + word + `"}`
+	escalation := e.orchestrator.texts(ctx).render(TextCouldNotRun, map[string]string{"state": name, "cause": cause.Error()}) +
+		"\n" + `{"signal":"` + word + `"}`
 	e.record(state, name, name, &loomv1.AgentResult{
 		AgentId:         name,
 		Output:          escalation,

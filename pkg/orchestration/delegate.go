@@ -217,7 +217,7 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 			// judges it. Whatever else a child stops on — a gate, a ceiling, a
 			// step that could not run, a wait — parks the tree for a person.
 			if suspended.GetSuspendReason() == loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE {
-				return e.escalated(state, name, fanned, len(entries), item, suspended, startTime)
+				return e.escalated(ctx, state, name, fanned, len(entries), item, suspended, startTime)
 			}
 			return "", "", &nestedSuspension{state: name, inner: suspended}
 		}
@@ -1328,23 +1328,28 @@ func decodeCheckpoint(raw string) (*loomv1.WorkflowCheckpoint, error) {
 // go on. The child stands where it stopped, on its own record; this state
 // notes which child it reported, so that the answer, when the walk comes back
 // with it, is written on that child's record.
-func (e *StateMachineExecutor) escalated(state *machineState, name string, fanned bool, children int, item string, ckpt *loomv1.WorkflowCheckpoint, startTime time.Time) (string, string, error) {
+func (e *StateMachineExecutor) escalated(ctx context.Context, state *machineState, name string, fanned bool, children int, item string, ckpt *loomv1.WorkflowCheckpoint, startTime time.Time) (string, string, error) {
 	output := EscalatedSignal
 	if fanned {
 		output = item + "=" + EscalatedSignal
 	}
 	// Whoever hears it is told where it came from before what was said: the
 	// step that stopped, down through every loop between, what that step can
-	// end with, and the word that reaches it.
-	output += "\n\n" + e.raisedFrom(name, item, ckpt)
+	// end with, and the word that reaches it. The same facts go on the
+	// result's metadata, so a state above that reports this one's stop reads
+	// them there and not from the text.
+	from := e.raisedFrom(name, item, ckpt)
+	output += "\n\n" + e.raisedText(ctx, from, e.managersWordFor(name))
 	state.vars[askedKey(name)] = "item:" + item
+	meta := map[string]string{
+		"state":    name,
+		"children": fmt.Sprintf("%d", children),
+	}
+	from.note(meta)
 	e.record(state, name, name, &loomv1.AgentResult{
-		AgentId: name,
-		Output:  output,
-		Metadata: map[string]string{
-			"state":    name,
-			"children": fmt.Sprintf("%d", children),
-		},
+		AgentId:         name,
+		Output:          output,
+		Metadata:        meta,
 		ConfidenceScore: 1.0,
 		DurationMs:      time.Since(startTime).Milliseconds(),
 		Cost:            &loomv1.AgentExecutionCost{},
@@ -1367,60 +1372,88 @@ func (e *StateMachineExecutor) endedOtherwise(name, terminal, output string, end
 	return terminal, output
 }
 
-// raisedFrom is where an escalation a state raises for a child came from, as
-// whoever hears it is told: the states down to the step that stopped, each
-// with the item it was running; what that step can end with; and, in a machine
-// with a manager, the word of the manager's that reaches it — which reaches
-// that step and no other.
-func (e *StateMachineExecutor) raisedFrom(name, item string, ckpt *loomv1.WorkflowCheckpoint) string {
+// The metadata keys of a result that reports a child's escalation (escalated):
+// where it came from, what the step that raised it can end with, and what that
+// step said. A state above reads them from its child's last result, so the
+// engine never reads its own rendered text back.
+const (
+	raisedPathKey      = "raised_path"
+	raisedEndsKey      = "raised_ends"
+	raisedEndsKnownKey = "raised_ends_known"
+	raisedSaidKey      = "raised_said"
+)
+
+// raised is where an escalation came from, as the engine keeps it: the path
+// of states down to the step that raised it, each with the item it ran; the
+// words that step can end with (endsOf), and whether they are known; and
+// what the step said.
+type raised struct {
+	path      string
+	ends      string
+	endsKnown bool
+	said      string
+}
+
+// note writes r on the metadata of the result that reports it.
+func (r raised) note(meta map[string]string) {
+	meta[raisedPathKey] = r.path
+	meta[raisedEndsKey] = r.ends
+	if r.endsKnown {
+		meta[raisedEndsKnownKey] = "true"
+	}
+	meta[raisedSaidKey] = r.said
+}
+
+// raisedFrom is where an escalation a state raises for a child came from: the
+// states down to the step that stopped, each with the item it was running;
+// what that step can end with; and what it said. A child that is itself a
+// state reporting its own child's stop has it on its last result's metadata
+// (raised.note): this state's place goes in front of that path.
+func (e *StateMachineExecutor) raisedFrom(name, item string, ckpt *loomv1.WorkflowCheckpoint) raised {
 	here := name
 	if item != "" {
 		here += " (" + item + ")"
 	}
 	word, said, ends := "", "", ""
+	var meta map[string]string
 	if results := ckpt.GetAllResults(); len(results) > 0 {
 		last := results[len(results)-1]
-		word = normalizeSignal(last.GetMetadata()["signal"])
+		meta = last.GetMetadata()
+		word = normalizeSignal(meta["signal"])
 		said = strings.TrimSpace(last.GetOutput())
-		ends = last.GetMetadata()[endsKey]
+		ends = meta[endsKey]
 	}
-	manager := ""
-	if w := e.managersWordFor(name); w != "" {
-		manager = fmt.Sprintf("Your word `%s` goes back to this step only. No other step runs until this one ends with its word.", w)
-	}
-	// A child that is itself a step reporting its own child's stop already
-	// says where the stop came from: this state's place goes in front of it.
-	if word == EscalatedSignal {
-		if at := strings.Index(said, "From: "); at >= 0 {
-			below := said[at+len("From: "):]
-			head, rest, _ := strings.Cut(below, "\n\nIt said:")
-			lines := strings.Split(head, "\n")
-			out := []string{"From: " + here + " › " + lines[0]}
-			for _, l := range lines[1:] {
-				if !strings.HasPrefix(l, "Your word `") {
-					out = append(out, l)
-				}
-			}
-			if manager != "" {
-				out = append(out, manager)
-			}
-			text := strings.Join(out, "\n")
-			if rest != "" {
-				text += "\n\nIt said:" + rest
-			}
-			return text
+	if below := meta[raisedPathKey]; word == EscalatedSignal && below != "" {
+		return raised{
+			path:      here + " › " + below,
+			ends:      meta[raisedEndsKey],
+			endsKnown: meta[raisedEndsKnownKey] == "true",
+			said:      meta[raisedSaidKey],
 		}
 	}
-	lines := []string{"From: " + here + " › " + firstOf(ckpt.GetStatePath())}
-	if ends != "" || word != "" {
-		lines = append(lines, canEndWith(ends))
+	return raised{
+		path:      here + " › " + firstOf(ckpt.GetStatePath()),
+		ends:      ends,
+		endsKnown: ends != "" || word != "",
+		said:      said,
 	}
-	if manager != "" {
-		lines = append(lines, manager)
+}
+
+// raisedText is r as the hearer of the escalation reads it. In a machine with
+// a manager, word is the manager's word that reaches the step that raised it,
+// and reaches that step and no other; "" leaves the line out.
+func (e *StateMachineExecutor) raisedText(ctx context.Context, r raised, word string) string {
+	texts := e.orchestrator.texts(ctx)
+	lines := []string{texts.render(TextRaisedFrom, map[string]string{"path": r.path})}
+	if r.endsKnown {
+		lines = append(lines, canEndWith(texts, r.ends))
+	}
+	if word != "" {
+		lines = append(lines, texts.render(TextManagerWordBelow, map[string]string{"word": word}))
 	}
 	text := strings.Join(lines, "\n")
-	if said != "" {
-		text += "\n\nIt said:\n" + said
+	if r.said != "" {
+		text += "\n\n" + texts.render(TextItSaid, map[string]string{"said": r.said})
 	}
 	return text
 }

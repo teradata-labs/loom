@@ -54,6 +54,39 @@ const (
 	TextStepMapChild        = "orchestration.state_machine.step_map_child"
 	TextStepMapToolNamed    = "orchestration.state_machine.step_map_tool_named"
 	TextStepMapTool         = "orchestration.state_machine.step_map_tool"
+
+	// TextRaisedFrom is the first line of an escalation as its hearer gets
+	// it: the path down to the step that raised it.
+	TextRaisedFrom = "orchestration.state_machine.raised_from"
+	// TextCanEndWith says what the step that raised an escalation can end
+	// with; TextCanEndWithOnlyEscalate is the line for a step with no words of
+	// its own.
+	TextCanEndWith             = "orchestration.state_machine.can_end_with"
+	TextCanEndWithOnlyEscalate = "orchestration.state_machine.can_end_with_only_escalate"
+	// TextManagerWordHere is the manager's word that sends the walk back to
+	// one of its machine's own steps.
+	TextManagerWordHere = "orchestration.state_machine.manager_word_here"
+	// TextManagerWordBelow is the manager's word that sends the walk back to
+	// the step below that raised the escalation, and to no other.
+	TextManagerWordBelow = "orchestration.state_machine.manager_word_below"
+	// TextItSaid carries what the step that raised an escalation said.
+	TextItSaid = "orchestration.state_machine.it_said"
+	// TextUnusableEscalation is the escalation of a step whose answer the loop
+	// could not read twice; TextUnusableSaid adds what the step said.
+	TextUnusableEscalation = "orchestration.state_machine.unusable_escalation"
+	TextUnusableSaid       = "orchestration.state_machine.unusable_said"
+	// TextCouldNotRun is the escalation of a step that could not run.
+	TextCouldNotRun = "orchestration.state_machine.could_not_run"
+
+	// The TextReason keys say why the loop cannot use an agent step's answer.
+	// The reason goes into the send-back turn and the unusable-answer
+	// escalation.
+	TextReasonEmpty         = "orchestration.state_machine.reason_empty"
+	TextReasonNotJSON       = "orchestration.state_machine.reason_not_json"
+	TextReasonNoSignal      = "orchestration.state_machine.reason_no_signal"
+	TextReasonNotAWord      = "orchestration.state_machine.reason_not_a_word"
+	TextReasonNotAWordPlain = "orchestration.state_machine.reason_not_a_word_plain"
+	TextReasonMissingFields = "orchestration.state_machine.reason_missing_fields"
 )
 
 // engineTextDefaults is the fallback text of each key. A test keeps the
@@ -75,6 +108,24 @@ var engineTextDefaults = map[string]string{
 	TextStepMapChild:        "- {{.state}}: runs a child loop (not a step you can name)",
 	TextStepMapToolNamed:    "- `{{.word}}` → {{.state}}: a fixed step the loop runs itself; sent back, it runs again",
 	TextStepMapTool:         "- {{.state}}: a fixed step the loop runs itself (not a step you can name)",
+
+	TextRaisedFrom:             "From: {{.path}}",
+	TextCanEndWith:             "This step can end with: {{.ends}} · {{.escalate}} → you",
+	TextCanEndWithOnlyEscalate: "This step can end with: {{.escalate}} → you",
+	TextManagerWordHere:        "Your word `{{.word}}` sends the loop back to this step.",
+	TextManagerWordBelow:       "Your word `{{.word}}` goes back to this step only. No other step runs until this one ends with its word.",
+	TextItSaid:                 "It said:\n{{.said}}",
+	TextUnusableEscalation: "{{.state}} ended twice with a response the loop could not read.\nThe line: {{.line}}\n" +
+		"What is wrong with it: {{.reason}}",
+	TextUnusableSaid: "What it said: {{.said}}",
+	TextCouldNotRun:  "{{.state}} could not run: {{.cause}}",
+
+	TextReasonEmpty:         "the answer is empty",
+	TextReasonNotJSON:       "it is not valid JSON: {{.error}}",
+	TextReasonNoSignal:      `it has no "signal"`,
+	TextReasonNotAWord:      "{{.word}} is not a word this step can end with",
+	TextReasonNotAWordPlain: "it is not a word this step can end with",
+	TextReasonMissingFields: "{{.word}} came without {{.fields}}",
 }
 
 // EngineTextKeys returns every key the state-machine engine asks the prompt

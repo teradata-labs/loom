@@ -125,3 +125,126 @@ prompts:
     metadata:
       version: "v1.0"
       description: "Step map line: a tool step the manager cannot name."
+
+  - id: raised_from
+    content: |
+      From: {{.path}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "First line of an escalation as its hearer gets it. path is the states down to the step that raised it, joined with ' › ', each with its item in parentheses."
+
+  - id: can_end_with
+    content: |
+      This step can end with: {{.ends}} · {{.escalate}} → you
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "What the step that raised an escalation can end with. ends is its words, each with the state it leads to; escalate is the escalation word."
+
+  - id: can_end_with_only_escalate
+    content: |
+      This step can end with: {{.escalate}} → you
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "The can_end_with line for a step that has no words of its own."
+
+  - id: manager_word_here
+    content: |
+      Your word `{{.word}}` sends the loop back to this step.
+    tags: [orchestration, state_machine, escalation, manager]
+    metadata:
+      version: "v1.0"
+      description: "The manager's word that sends the walk back to one of its machine's own steps."
+
+  - id: manager_word_below
+    content: |
+      Your word `{{.word}}` goes back to this step only. No other step runs until this one ends with its word.
+    tags: [orchestration, state_machine, escalation, manager]
+    metadata:
+      version: "v1.0"
+      description: "The manager's word that sends the walk back to the step in a child loop that raised the escalation."
+
+  - id: it_said
+    content: |
+      It said:
+      {{.said}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "What the step that raised an escalation said."
+
+  - id: unusable_escalation
+    content: |
+      {{.state}} ended twice with a response the loop could not read.
+      The line: {{.line}}
+      What is wrong with it: {{.reason}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "The escalation of a step whose answer the loop could not read after it was sent back once."
+
+  - id: unusable_said
+    content: |
+      What it said: {{.said}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "Added to unusable_escalation: what the step said above its last line."
+
+  - id: could_not_run
+    content: |
+      {{.state}} could not run: {{.cause}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "The escalation of a step that could not run. cause is the error."
+
+  - id: reason_empty
+    content: |
+      the answer is empty
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: it is empty. Goes into send_back and unusable_escalation as reason."
+
+  - id: reason_not_json
+    content: |
+      it is not valid JSON: {{.error}}
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its last line starts with { but is not JSON. error is the parser's error."
+
+  - id: reason_no_signal
+    content: |
+      it has no "signal"
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its JSON line has no signal."
+
+  - id: reason_not_a_word
+    content: |
+      {{.word}} is not a word this step can end with
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its signal is not one of the step's words. word is quoted."
+
+  - id: reason_not_a_word_plain
+    content: |
+      it is not a word this step can end with
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its last line is not a JSON signal and not one of the step's words."
+
+  - id: reason_missing_fields
+    content: |
+      {{.word}} came without {{.fields}}
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its signal came without the payload fields the spec names. word is quoted; fields is a comma-separated list."

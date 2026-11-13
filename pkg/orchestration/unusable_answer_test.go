@@ -244,9 +244,9 @@ func TestAWordWithoutWhatItCarriesIsSentBackThenEscalated(t *testing.T) {
 // What is wrong with a last line is said as it is: a JSON object that names no
 // signal, and a signal that is not one of the step's words.
 func TestWhatIsWrongWithALastLine(t *testing.T) {
-	require.Equal(t, `it has no "signal"`, whyUnread("done\n"+`{"status":"ok"}`))
-	require.Equal(t, `"banana" is not a word this step can end with`, whyUnread("done\n"+`{"signal":"banana"}`))
-	require.Equal(t, "the answer is empty", whyUnread("\n"))
+	require.Equal(t, `it has no "signal"`, whyUnread(engineTexts{}, "done\n"+`{"status":"ok"}`))
+	require.Equal(t, `"banana" is not a word this step can end with`, whyUnread(engineTexts{}, "done\n"+`{"signal":"banana"}`))
+	require.Equal(t, "the answer is empty", whyUnread(engineTexts{}, "\n"))
 }
 
 // A step's gate comes after: the person is asked about an answer the loop can
