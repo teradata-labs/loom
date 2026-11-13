@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/checkpoint"
@@ -1192,6 +1193,10 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		// The engine's text comes from prompts.source when it is set, as in
 		// looms serve; otherwise from the Go defaults.
 		Prompts: workflowPrompts,
+		// The operator runs a file of their own: its tool states keep the
+		// agents' tools as configured. Its dir is held to workflows.dir_roots,
+		// as on looms serve.
+		PatternPolicy: config.Workflows.patternPolicy(viper.ConfigFileUsed(), false),
 	})
 	// Tool states, edge hooks and computed destinations run with the tools of
 	// the workflow's own agents, under each agent's admission chain.

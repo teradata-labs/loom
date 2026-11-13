@@ -19,6 +19,28 @@ import (
 	"strings"
 )
 
+// yoloWithheldKey marks a context on which YOLO mode does not apply.
+type yoloWithheldKey struct{}
+
+// WithoutYOLO marks ctx so that a PermissionChecker in YOLO mode still applies
+// its rules to the call: disabled_tools, allowed_tools and require_approval,
+// as with YOLO off. A host sets it on a call that neither the operator nor a
+// model of the operator's agent made. The state-machine engine sets it on
+// each tool-state call of a workflow from a remote caller
+// (orchestration.PatternPolicy.Remote).
+func WithoutYOLO(ctx context.Context) context.Context {
+	return context.WithValue(ctx, yoloWithheldKey{}, true)
+}
+
+// yoloWithheld reports whether ctx carries WithoutYOLO.
+func yoloWithheld(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	withheld, _ := ctx.Value(yoloWithheldKey{}).(bool)
+	return withheld
+}
+
 // PermissionChecker checks if a tool can be executed based on configuration.
 // Entries in the allow/deny lists match a tool name either exactly or, when the
 // entry ends with "*", by prefix. This lets a whole MCP server's tools be
@@ -146,8 +168,9 @@ func (pc *PermissionChecker) CheckPermission(ctx context.Context, toolName strin
 // canonical registry name. A disabled match on either name wins over an allow
 // match, so an alias cannot bypass an operator deny.
 func (pc *PermissionChecker) checkPermissionNames(ctx context.Context, toolName, canonicalToolName string, params map[string]interface{}) error {
-	// YOLO mode bypasses all checks
-	if pc.yolo {
+	// YOLO mode bypasses all checks, except on a call whose host withheld it
+	// (WithoutYOLO).
+	if pc.yolo && !yoloWithheld(ctx) {
 		return nil
 	}
 

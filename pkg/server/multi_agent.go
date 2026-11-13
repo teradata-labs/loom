@@ -193,6 +193,11 @@ type MultiAgentServer struct {
 	// (SetWorkflowEventLogRemedy); "" keeps the engine's default.
 	workflowEventLogRemedy string
 
+	// workflowPolicy is what this server allows the state machines that
+	// ExecuteWorkflow and StreamWorkflow run (SetWorkflowPatternPolicy). Every
+	// such machine is remote: createOrchestratorWithProgress sets Remote.
+	workflowPolicy orchestration.PatternPolicy
+
 	// workflowPrompts is the prompt registry the state-machine engine reads
 	// its text from (SetWorkflowPrompts); nil uses the Go defaults.
 	workflowPrompts prompts.PromptRegistry
@@ -4109,16 +4114,23 @@ func (s *MultiAgentServer) resolveWorkflowPattern(req *loomv1.ExecuteWorkflowReq
 	return pattern, nil
 }
 
-// workflowFailure maps a failed workflow run to its gRPC status. A workflow
-// the engine refused before any state ran (orchestration.NotWalkable: for
-// example a state machine whose agent has no event log) is
-// FailedPrecondition, because the operator must change the server's
-// configuration or the workflow; anything else is Internal.
+// workflowFailure maps a failed workflow run to its gRPC status. A state
+// machine whose dir is not in a folder the server allows
+// (orchestration.ErrDirNotAllowed), or whose tool state names a tool the
+// server does not let a remote workflow run
+// (orchestration.ErrRemoteToolNotAllowed), is PermissionDenied: the caller may
+// not do that here. Any other workflow the engine refused before any state
+// ran (orchestration.NotWalkable: for example a state machine whose agent has
+// no event log) is FailedPrecondition, because the operator must change the
+// server's configuration or the workflow; anything else is Internal.
 func (s *MultiAgentServer) workflowFailure(executionID string, err error) error {
 	if s.logger != nil {
 		s.logger.Error("Workflow execution failed",
 			zap.String("execution_id", executionID),
 			zap.Error(err))
+	}
+	if errors.Is(err, orchestration.ErrDirNotAllowed) || errors.Is(err, orchestration.ErrRemoteToolNotAllowed) {
+		return status.Errorf(codes.PermissionDenied, "workflow refused: %v", err)
 	}
 	var notWalkable *orchestration.NotWalkable
 	if errors.As(err, &notWalkable) {
@@ -4134,6 +4146,19 @@ func (s *MultiAgentServer) SetWorkflowEventLogRemedy(remedy string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.workflowEventLogRemedy = remedy
+}
+
+// SetWorkflowPatternPolicy sets what this server allows the state machines of
+// ExecuteWorkflow and StreamWorkflow: the folders a machine's dir may be in,
+// and the tools a machine's tool states may run. looms serve fills it from the
+// workflows section of looms.yaml. The server marks the policy Remote
+// whatever the caller passes: a pattern that arrives over RPC, or a saved
+// workflow that an RPC caller's agent may have written, is not the
+// operator's own.
+func (s *MultiAgentServer) SetWorkflowPatternPolicy(policy orchestration.PatternPolicy) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.workflowPolicy = policy
 }
 
 // SetWorkflowPrompts sets the prompt registry that the state-machine engine
@@ -4273,9 +4298,9 @@ func (s *MultiAgentServer) executeWorkflowInternalWithProgress(ctx context.Conte
 		tracer = observability.NewNoOpTracer()
 	}
 	s.mu.RLock()
-	remedy, texts := s.workflowEventLogRemedy, s.workflowPrompts
+	remedy, texts, policy := s.workflowEventLogRemedy, s.workflowPrompts, s.workflowPolicy
 	s.mu.RUnlock()
-	orchestrator := createOrchestratorWithProgress(agents, registry, s.logger, tracer, progressCallback, s.taskManager, remedy)
+	orchestrator := createOrchestratorWithProgress(agents, registry, s.logger, tracer, progressCallback, s.taskManager, remedy, policy)
 	orchestrator.SetPrompts(texts)
 
 	// Execute pattern
@@ -4487,8 +4512,10 @@ func (s *MultiAgentServer) StreamWorkflow(req *loomv1.ExecuteWorkflowRequest, st
 // agents (orchestration.AgentTools), and a delegate state that names a workflow
 // finds it among the registry's saved workflows, as workflow_ref does.
 // eventLogRemedy ends the refusal of an agent with no event log; "" keeps the
-// engine's default.
-func createOrchestratorWithProgress(agents map[string]*agent.Agent, registry *agent.Registry, logger *zap.Logger, tracer observability.Tracer, progressCallback orchestration.WorkflowProgressCallback, taskManager *task.Manager, eventLogRemedy string) *orchestration.Orchestrator {
+// engine's default. policy is what the server allows the machines it runs
+// (SetWorkflowPatternPolicy); it is marked Remote here, so a machine from an
+// RPC caller is held to the remote tool list on every path.
+func createOrchestratorWithProgress(agents map[string]*agent.Agent, registry *agent.Registry, logger *zap.Logger, tracer observability.Tracer, progressCallback orchestration.WorkflowProgressCallback, taskManager *task.Manager, eventLogRemedy string, policy orchestration.PatternPolicy) *orchestration.Orchestrator {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
@@ -4505,6 +4532,7 @@ func createOrchestratorWithProgress(agents map[string]*agent.Agent, registry *ag
 		ProgressCallback: progressCallback, // Wire up progress callback
 		TaskManager:      taskManager,      // Persistent workflow tracking
 		EventLogRemedy:   eventLogRemedy,
+		PatternPolicy:    remotePolicy(policy),
 	})
 	orchestrator.SetToolExecutor(orchestration.AgentTools(orchestrator))
 	if registry != nil {
@@ -4517,6 +4545,15 @@ func createOrchestratorWithProgress(agents map[string]*agent.Agent, registry *ag
 	}
 
 	return orchestrator
+}
+
+// remotePolicy is policy with Remote set. createOrchestratorWithProgress
+// calls it: every machine this server runs came from a remote caller.
+func remotePolicy(policy orchestration.PatternPolicy) orchestration.PatternPolicy {
+	policy.Remote = true
+	policy.DirRoots = append([]string(nil), policy.DirRoots...)
+	policy.RemoteTools = append([]string(nil), policy.RemoteTools...)
+	return policy
 }
 
 // workflowExecutionToProto converts an internal WorkflowExecution to a proto WorkflowExecution message.

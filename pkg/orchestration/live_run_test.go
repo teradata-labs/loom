@@ -57,6 +57,8 @@ func TestLiveRun_PublishDeliverValidate(t *testing.T) {
 		Logger:       zaptest.NewLogger(t),
 		Tracer:       observability.NewNoOpTracer(),
 		ToolExecutor: shuttle.NewExecutor(registry),
+		// The run's folder is a test folder, which this host allows.
+		PatternPolicy: PatternPolicy{DirRoots: []string{dir}},
 	})
 
 	sh := func(cmd string) *loomv1.WorkflowState_Tool {

@@ -1,0 +1,283 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package orchestration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/config"
+	"github.com/teradata-labs/loom/pkg/shuttle"
+)
+
+// What a host allows the state machines an orchestrator runs.
+//
+// A machine's dir is where its agents' file tools and shell work
+// (agent_dir, shuttle.ContextWithWorkDir) and where its children are
+// placed. A machine's tool states run tools with parameters from the spec and
+// no model in the loop. Both come from the workflow definition, and a
+// definition can come from a remote caller: looms serve takes an inline
+// pattern in ExecuteWorkflow and StreamWorkflow, runs saved workflows that
+// the weaver's create_workflow writes, and runs schedules that an RPC
+// creates. PatternPolicy is the host's word on both.
+
+// PatternPolicy is what a host allows the state machines an orchestrator
+// runs. The zero value allows a machine's dir under LOOM_DATA_DIR only, and
+// treats every machine as the operator's own: its tool states run every tool
+// its agents have, under each agent's permission checker as configured.
+type PatternPolicy struct {
+	// DirRoots are the folders a machine's dir, and the folder its agent
+	// steps work in, must be in after symlinks are resolved. A relative dir
+	// is under the first root. Empty means LOOM_DATA_DIR only. Every machine
+	// is held to it, whatever its source.
+	DirRoots []string
+
+	// Remote says the machines this orchestrator runs came from a remote
+	// caller, not from the operator. A remote machine's tool states, edge
+	// hooks and computed destinations may run only the tools RemoteTools
+	// names, and each call is held to the lending agent's permission checker
+	// with YOLO mode withheld (shuttle.WithoutYOLO).
+	Remote bool
+
+	// RemoteTools are the tools a remote machine's tool states may run: a
+	// tool name, or a prefix that ends with "*". Empty allows none.
+	RemoteTools []string
+
+	// DirRootsRemedy and RemoteToolsRemedy end the two refusals: how the
+	// operator changes each list on this host. Empty uses the defaults,
+	// which name the PatternPolicy fields.
+	DirRootsRemedy    string
+	RemoteToolsRemedy string
+}
+
+// ErrDirNotAllowed is the refusal of a machine whose dir, or whose agent
+// steps' folder, is not in a folder the host allows (PatternPolicy.DirRoots).
+// The machine does not run. A host maps it to a permission refusal.
+var ErrDirNotAllowed = errors.New("the folder is not in a folder this host allows workflows to use")
+
+// ErrRemoteToolNotAllowed is the refusal of a remote machine that names a tool
+// the host has not listed for remote tool states (PatternPolicy.RemoteTools).
+// The machine does not run. A host maps it to a permission refusal.
+var ErrRemoteToolNotAllowed = errors.New("a workflow from a remote caller may not run this tool in a tool state")
+
+// DefaultDirRootsRemedy and DefaultRemoteToolsRemedy end the refusals when the
+// host gives no remedy of its own.
+const (
+	DefaultDirRootsRemedy    = "the host allows the folders in orchestration.PatternPolicy.DirRoots (default: LOOM_DATA_DIR)"
+	DefaultRemoteToolsRemedy = "the host lists the tools a remote workflow may run in orchestration.PatternPolicy.RemoteTools"
+)
+
+// SetPatternPolicy sets or updates what the host allows the state machines
+// this orchestrator runs (see Config.PatternPolicy). A walk reads it when it
+// starts or resumes.
+func (o *Orchestrator) SetPatternPolicy(p PatternPolicy) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.policy = p
+}
+
+// patternPolicy is a copy of the host's policy. validate, agentDir and tools
+// read it.
+func (o *Orchestrator) patternPolicy() PatternPolicy {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	p := o.policy
+	p.DirRoots = append([]string(nil), p.DirRoots...)
+	p.RemoteTools = append([]string(nil), p.RemoteTools...)
+	return p
+}
+
+// roots are the allowed folders, absolute and with symlinks resolved. A root
+// that cannot be resolved is left out.
+func (p PatternPolicy) roots() []string {
+	given := p.DirRoots
+	if len(given) == 0 {
+		given = []string{config.GetLoomDataDir()}
+	}
+	out := make([]string, 0, len(given))
+	for _, root := range given {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		if resolved, err := resolvePath(root); err == nil {
+			out = append(out, resolved)
+		}
+	}
+	return out
+}
+
+// placeDir is where a machine whose spec says dir works: dir, under the first
+// root when it is relative, with symlinks resolved. It must be in a root, or
+// placeDir returns ErrDirNotAllowed. validate calls it before any state runs.
+func (p PatternPolicy) placeDir(dir string) (string, error) {
+	roots := p.roots()
+	if !filepath.IsAbs(dir) {
+		if !filepath.IsLocal(dir) {
+			return "", fmt.Errorf("dir %q climbs out of the folder it is relative to: %w; %s", dir, ErrDirNotAllowed, p.dirRemedy())
+		}
+		if len(roots) == 0 {
+			return "", fmt.Errorf("dir %q is relative and no allowed folder can be resolved: %w; %s", dir, ErrDirNotAllowed, p.dirRemedy())
+		}
+		dir = filepath.Join(roots[0], dir)
+	}
+	return p.allowDir("dir", dir)
+}
+
+// allowDir resolves an absolute folder and checks that it is in a root.
+// what names the folder in the refusal. placeDir and agentDir call it.
+func (p PatternPolicy) allowDir(what, dir string) (string, error) {
+	resolved, err := resolvePath(dir)
+	if err != nil {
+		return "", fmt.Errorf("%s %q cannot be resolved: %w", what, dir, err)
+	}
+	for _, root := range p.roots() {
+		if within(root, resolved) {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("%s %q (%s): %w; %s", what, dir, resolved, ErrDirNotAllowed, p.dirRemedy())
+}
+
+func (p PatternPolicy) dirRemedy() string {
+	if p.DirRootsRemedy != "" {
+		return p.DirRootsRemedy
+	}
+	return DefaultDirRootsRemedy
+}
+
+func (p PatternPolicy) toolsRemedy() string {
+	if p.RemoteToolsRemedy != "" {
+		return p.RemoteToolsRemedy
+	}
+	return DefaultRemoteToolsRemedy
+}
+
+// resolvePath is path made absolute and clean, with the symlinks of its
+// longest existing part resolved. A folder that does not exist yet is judged
+// by where its existing parent leads, so a link cannot take it out of a root
+// before it is made.
+func resolvePath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	rest := ""
+	for dir := abs; ; dir = filepath.Dir(dir) {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(resolved, rest), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return abs, nil
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+	}
+}
+
+// allowsRemote reports whether a remote machine may run tool name: the list
+// names it, or a prefix of it that ends with "*".
+func (p PatternPolicy) allowsRemote(name string) bool {
+	for _, entry := range p.RemoteTools {
+		entry = strings.TrimSpace(entry)
+		if prefix, ok := strings.CutSuffix(entry, "*"); ok {
+			if strings.HasPrefix(name, prefix) {
+				return true
+			}
+		} else if entry == name {
+			return true
+		}
+	}
+	return false
+}
+
+// checkRemoteTools refuses a remote machine that names a tool the host has not
+// listed, in a tool state, an edge hook or a computed destination. validate
+// calls it before any state runs; a machine that is not remote passes.
+func (p PatternPolicy) checkRemoteTools(sm *loomv1.StateMachinePattern) error {
+	if !p.Remote {
+		return nil
+	}
+	names := make([]string, 0, len(sm.GetStates()))
+	for name := range sm.GetStates() {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		st := sm.GetStates()[name]
+		if t := st.GetTool(); t != nil && !p.allowsRemote(t.GetTool()) {
+			return fmt.Errorf("state %q calls tool %q: %w; %s", name, t.GetTool(), ErrRemoteToolNotAllowed, p.toolsRemedy())
+		}
+		signals := make([]string, 0, len(st.GetRoute()))
+		for signal := range st.GetRoute() {
+			signals = append(signals, signal)
+		}
+		sort.Strings(signals)
+		for _, signal := range signals {
+			tr := st.GetRoute()[signal]
+			for _, t := range []*loomv1.ToolState{tr.GetNextTool(), tr.GetHook()} {
+				if t != nil && !p.allowsRemote(t.GetTool()) {
+					return fmt.Errorf("state %q signal %q runs tool %q: %w; %s", name, signal, t.GetTool(), ErrRemoteToolNotAllowed, p.toolsRemedy())
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// guard is the executor a machine's tool states run through. For a remote
+// machine it refuses a tool the host has not listed, and holds each call to
+// the lending agent's permission checker with YOLO mode withheld. tools calls
+// it; for an operator's machine it returns exec as it is.
+func (p PatternPolicy) guard(exec ToolExecutor) ToolExecutor {
+	if !p.Remote || exec == nil {
+		return exec
+	}
+	return &remoteTools{inner: exec, policy: p}
+}
+
+// remoteTools is the executor of a remote machine's tool states (guard).
+type remoteTools struct {
+	inner  ToolExecutor
+	policy PatternPolicy
+}
+
+// Execute runs a listed tool, with YOLO mode withheld from the permission
+// check. validate already refused an unlisted tool; this is the check at the
+// call, for a tool named by a computed destination's result or a resolver.
+func (r *remoteTools) Execute(ctx context.Context, toolName string, params map[string]interface{}) (*shuttle.Result, error) {
+	if !r.policy.allowsRemote(toolName) {
+		return nil, fmt.Errorf("tool %q: %w; %s", toolName, ErrRemoteToolNotAllowed, r.policy.toolsRemedy())
+	}
+	return r.inner.Execute(shuttle.WithoutYOLO(ctx), toolName, params)
+}
+
+// HasTool says what the wrapped executor says (toolLister); an executor that
+// cannot say is taken to have the tool, as validateToolsKnown does.
+func (r *remoteTools) HasTool(name string) bool {
+	if lister, ok := r.inner.(toolLister); ok {
+		return lister.HasTool(name)
+	}
+	return true
+}

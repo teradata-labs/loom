@@ -747,9 +747,12 @@ func (t *ShellExecuteTool) runJailed(ctx context.Context, start time.Time, run j
 // it when the call has a session and a data directory.
 //
 // LOOM_DATA_DIR is open to every tool. So is the turn's directory (turnDir,
-// from shuttle.ContextWithWorkDir) and what is beneath it: the host that runs
-// the turn set it, in code, and it is where file_read and file_write already
-// work in that turn. A model cannot set it; the working_dir a model passes is
+// from shuttle.ContextWithWorkDir) and what is beneath it: it is where
+// file_read and file_write already work in that turn. The model of the turn
+// cannot set it, but a workflow definition can: a state machine installs its
+// agent_dir, and a definition can come from a remote caller. The engine holds
+// that folder to the host's allowed folders (orchestration.PatternPolicy) before
+// it installs it, so this check trusts it. The working_dir a model passes is
 // held to the places listed here. A tool built with no place also runs in
 // LOOM_SANDBOX_DIR and in the temp directory. A tool built for a place runs
 // in that place and in the folders it was allowed (Allow), and not in the

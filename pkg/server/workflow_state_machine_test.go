@@ -87,8 +87,10 @@ spec:
 	ag.RegisterTool(tool)
 	bare := agent.NewAgent(nil, &mockLLMForMultiAgent{}, agent.WithName("bare"))
 	remedy := "set execution_log.enabled: true in /etc/loom/looms.yaml"
+	// A remote workflow's tool state runs only a tool the server lists.
 	orch := createOrchestratorWithProgress(map[string]*agent.Agent{"worker": ag, "bare": bare}, s.registry,
-		zaptest.NewLogger(t), observability.NewNoOpTracer(), nil, nil, remedy)
+		zaptest.NewLogger(t), observability.NewNoOpTracer(), nil, nil, remedy,
+		orchestration.PatternPolicy{RemoteTools: []string{"echo"}})
 	ctx := context.Background()
 
 	parent := &loomv1.WorkflowPattern{WorkflowId: "serve-parent", Pattern: &loomv1.WorkflowPattern_StateMachine{StateMachine: &loomv1.StateMachinePattern{
@@ -128,6 +130,8 @@ func TestWorkflowFailure(t *testing.T) {
 		want codes.Code
 	}{
 		{name: "a refused machine", err: fmt.Errorf("orchestrator execution failed: %w", &orchestration.NotWalkable{Err: orchestration.ErrNoEventLog}), want: codes.FailedPrecondition},
+		{name: "a dir the server does not allow", err: fmt.Errorf("orchestrator execution failed: %w", &orchestration.NotWalkable{Err: orchestration.ErrDirNotAllowed}), want: codes.PermissionDenied},
+		{name: "a tool a remote workflow may not run", err: fmt.Errorf("orchestrator execution failed: %w", &orchestration.NotWalkable{Err: orchestration.ErrRemoteToolNotAllowed}), want: codes.PermissionDenied},
 		{name: "a failed run", err: errors.New("state RUN failed"), want: codes.Internal},
 	}
 	for _, tt := range tests {

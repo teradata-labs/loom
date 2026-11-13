@@ -91,7 +91,9 @@ func lookOnce(t *testing.T, built, run, agentDir string, vars map[string]string)
 	seat := machineAgent(t, "looker", store, model)
 	seat.RegisterTool(builtin.NewShellExecuteTool(built))
 	seat.RegisterTool(builtin.NewFileReadTool(built))
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	// The folders placed made are the ones this host allows.
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{DirRoots: []string{filepath.Dir(run)}}})
 	orch.RegisterAgent("looker", seat)
 	p := wrap(&loomv1.StateMachinePattern{EntryState: "LOOK", Dir: run, AgentDir: agentDir,
 		States: map[string]*loomv1.WorkflowState{

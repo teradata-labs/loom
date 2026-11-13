@@ -29,7 +29,8 @@ func TestAChildsAgentDirIsHeldToTheHostsFolders(t *testing.T) {
 	t.Parallel()
 
 	top := withHostDirs(WithRunVars(context.Background(), map[string]string{"ws": "/work/ws", "feature": "not-a-path"}))
-	e := &StateMachineExecutor{pattern: &loomv1.StateMachinePattern{AgentDir: "{unit_dir}"}, dir: "/work/ws/runs/r1/child"}
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{DirRoots: []string{"/work", "/somewhere"}}})
+	e := &StateMachineExecutor{orchestrator: orch, pattern: &loomv1.StateMachinePattern{AgentDir: "{unit_dir}"}, dir: "/work/ws/runs/r1/child"}
 
 	// A child's context: its parent handed it different variables.
 	child := withHostDirs(handDown(top, map[string]string{"unit_dir": "/somewhere/else"}))

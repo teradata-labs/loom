@@ -132,9 +132,9 @@ func TestDelegate_RunsOnePerItemInItsOwnDirectory(t *testing.T) {
 	assert.Equal(t, "DONE", result.Metadata["terminal_state"])
 
 	assert.ElementsMatch(t, []string{"alpha", "beta", "gamma"}, tools.ran)
-	assert.Equal(t, filepath.Join("set", "repos", "alpha"), tools.dirs["alpha"],
+	assert.Equal(t, filepath.Join(testLoomDataDir, "set", "repos", "alpha"), tools.dirs["alpha"],
 		"a child works on its own part of the world, not its parent's")
-	assert.Equal(t, filepath.Join("set", "repos", "gamma"), tools.dirs["gamma"])
+	assert.Equal(t, filepath.Join(testLoomDataDir, "set", "repos", "gamma"), tools.dirs["gamma"])
 }
 
 // A parked child parks the whole set — and the ones that finished stay

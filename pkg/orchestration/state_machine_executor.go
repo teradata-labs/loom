@@ -97,7 +97,7 @@ func NewStateMachineExecutor(orchestrator *Orchestrator, pattern *loomv1.StateMa
 // that only another workflow on the same orchestrator names. It is nil when
 // the orchestrator has no executor.
 func (e *StateMachineExecutor) tools(ctx context.Context) ToolExecutor {
-	return toolsFor(ctx, e.orchestrator.toolExecutor, e.pattern)
+	return e.orchestrator.patternPolicy().guard(toolsFor(ctx, e.orchestrator.toolExecutor, e.pattern))
 }
 
 // machineState is the walk state of a run. It is built fresh by Execute and
@@ -1277,14 +1277,18 @@ func (e *StateMachineExecutor) agentDir(ctx context.Context, vars map[string]str
 	if strings.ContainsAny(dir, "{}") {
 		return "", fmt.Errorf("agent_dir %q names a variable this run does not have", declared)
 	}
+	policy := e.orchestrator.patternPolicy()
 	if !filepath.IsAbs(dir) {
 		if dir != "" && !filepath.IsLocal(dir) {
 			return "", fmt.Errorf("agent_dir %q is %q, which is not under the run's folder", declared, dir)
 		}
-		if e.dir != "" {
-			dir = filepath.Join(e.dir, dir)
+		if e.dir == "" {
+			// A folder relative to nothing is relative to the server's
+			// working directory: the step's shell and file tools would work
+			// wherever the process started.
+			return "", fmt.Errorf("agent_dir %q is %q, which is relative, and the run has no dir to place it under: give the run a dir", declared, dir)
 		}
-		return filepath.Clean(dir), nil
+		return policy.allowDir("agent_dir", filepath.Join(e.dir, dir))
 	}
 	dir = filepath.Clean(dir)
 	roots, _ := ctx.Value(hostDirsKey{}).([]string)
@@ -1293,7 +1297,9 @@ func (e *StateMachineExecutor) agentDir(ctx context.Context, vars map[string]str
 	}
 	for _, root := range roots {
 		if within(root, dir) {
-			return dir, nil
+			// The folder is where the step's tools work, so it is held to
+			// the host's allowed folders too, after symlinks.
+			return policy.allowDir("agent_dir", dir)
 		}
 	}
 	return "", fmt.Errorf("agent_dir %q is %q, which is not under the run's folder or a folder the run was started with", declared, dir)
@@ -1823,6 +1829,22 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	e.pattern = seated
 	if len(e.pattern.GetStates()) == 0 {
 		return fmt.Errorf("state machine has no states")
+	}
+	// What the host allows, checked before any state runs, at every depth: a
+	// child's folder is under its parent's, but a link made inside the
+	// parent's folder can lead out of it. A machine's dir is held to the
+	// allowed folders whatever its source; a remote machine's tool states
+	// are held to the tools the host listed.
+	policy := e.orchestrator.patternPolicy()
+	if e.dir != "" {
+		dir, err := policy.placeDir(e.dir)
+		if err != nil {
+			return err
+		}
+		e.dir = dir
+	}
+	if err := policy.checkRemoteTools(e.pattern); err != nil {
+		return err
 	}
 	entry := e.pattern.GetEntryState()
 	if entry == "" {

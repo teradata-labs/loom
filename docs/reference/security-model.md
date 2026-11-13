@@ -17,6 +17,7 @@ admin token authentication, and deployment requirements.
 - [What Loom Validates](#what-loom-validates)
 - [What Loom Does NOT Do](#what-loom-does-not-do)
 - [Trust Model: Tool Servers](#trust-model-tool-servers)
+- [Trust Model: State-Machine Workflows](#trust-model-state-machine-workflows)
 - [PostgreSQL Row-Level Security (RLS)](#postgresql-row-level-security-rls)
 - [Admin Token Authentication](#admin-token-authentication)
 - [Deployment Requirements](#deployment-requirements)
@@ -197,6 +198,49 @@ turning off graph-memory extraction (`enable_extraction: false`) for it.
 `fleet_lesson_sharing`** (it is off by default), and should strip or ignore
 tool-supplied metadata keys at the adapter boundary.
 
+
+## Trust Model: State-Machine Workflows
+
+A state-machine workflow's definition says where its agent steps work
+(`dir`, `agent_dir`) and which tools its tool states run, with parameters
+from the definition and no model in the loop. A definition can come from a
+remote caller, so the operator lists what a workflow may use, in the
+`workflows` section of `looms.yaml` (`orchestration.PatternPolicy`).
+
+| Key | Default | Applies to | Effect |
+|-----|---------|------------|--------|
+| `workflows.dir_roots` | `[]` = `LOOM_DATA_DIR` only | every workflow, at every depth | A machine's `dir`, and the folder its agent steps work in, must be in one of these folders after symlinks are resolved. A relative `dir` is placed under the first folder. Otherwise the workflow is refused before any state runs. |
+| `workflows.remote_tool_state_tools` | `[]` = no tool | workflows that `looms serve` runs | A tool state, edge hook or computed destination may call only a listed tool (a name, or a prefix that ends with `*`). Otherwise the workflow is refused before any state runs. |
+
+**Sources.** `looms serve` treats every workflow it runs as a remote
+caller's: an inline `ExecuteWorkflow` or `StreamWorkflow` pattern, a saved
+workflow (by `workflow_ref`, or named by a delegate state; the weaver's
+`create_workflow` writes these files), and a scheduled workflow. `looms
+workflow run` on a file is the operator's own run: its tool states use the
+agents' tools as configured. Both are held to `workflows.dir_roots`.
+
+**Permission checks.** A listed tool of a remote workflow goes through the
+lending agent's admission chain and permission checker. `tools.permissions.yolo`
+does not let such a call past `disabled_tools` or `require_approval`
+(`shuttle.WithoutYOLO`). A tool-state call carries no session, so a listed
+`shell_execute` is held only to the blocked system folders, not to
+`LOOM_DATA_DIR`. List `shell_execute` only if every caller of the server may
+run commands as the server's user.
+
+**Refusals.** On `looms serve` both refusals answer `PermissionDenied` and
+name the key and the config file. A relative `agent_dir` in a machine with no
+`dir` stops the step for every source.
+
+```yaml
+workflows:
+  dir_roots:
+    - /srv/loom/runs        # LOOM_DATA_DIR is no longer allowed once the list is set; list it too if needed
+  remote_tool_state_tools:
+    - publish
+    - "repo:*"
+```
+
+Source code: `pkg/orchestration/pattern_policy.go`, `pkg/shuttle/permission_checker.go` (`WithoutYOLO`), `pkg/server/multi_agent.go` (`SetWorkflowPatternPolicy`, `workflowFailure`).
 
 ## PostgreSQL Row-Level Security (RLS)
 

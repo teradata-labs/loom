@@ -75,10 +75,12 @@ func TestAFanWithoutMaxParallelRunsAtMostTheDefaultAtOnce(t *testing.T) {
 		names = append(names, fmt.Sprintf("r%02d", i))
 	}
 	tools := &concurrencyTools{items: strings.Join(names, ",")}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	dir := t.TempDir()
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{DirRoots: []string{dir}}})
 
 	p := fanPattern(tools.items)
-	p.GetStateMachine().Dir = t.TempDir()
+	p.GetStateMachine().Dir = dir
 	require.Zero(t, p.GetStateMachine().GetStates()["FAN"].GetDelegate().GetMaxParallel(), "precondition: max_parallel is unset")
 
 	res, err := orch.ExecutePattern(context.Background(), p)

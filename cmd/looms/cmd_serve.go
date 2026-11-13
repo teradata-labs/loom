@@ -2850,6 +2850,11 @@ func runServe(cmd *cobra.Command, args []string) {
 	// A state machine refuses an agent with no event log. Tell the operator
 	// the key and the file that turn the log on for this server.
 	loomService.SetWorkflowEventLogRemedy(serveEventLogRemedy(configFileUsed))
+	// What the state machines of ExecuteWorkflow and StreamWorkflow may use:
+	// the folders of workflows.dir_roots, and the tools of
+	// workflows.remote_tool_state_tools (default none). The server marks them
+	// remote.
+	loomService.SetWorkflowPatternPolicy(config.Workflows.patternPolicy(configFileUsed, true))
 	// The state-machine engine reads its text from the same prompt registry
 	// as the agents (nil: the Go defaults).
 	loomService.SetWorkflowPrompts(promptRegistry)
@@ -3213,6 +3218,9 @@ func runServe(cmd *cobra.Command, args []string) {
 			WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
 			EventLogRemedy:   serveEventLogRemedy(configFileUsed),
 			Prompts:          promptRegistry,
+			// A schedule can be created over RPC, and its workflow file can be
+			// written by the weaver: a scheduled workflow is a remote one.
+			PatternPolicy: config.Workflows.patternPolicy(configFileUsed, true),
 		})
 		// A scheduled state machine's tool states run with the tools of the
 		// agents that the machine names (orchestration.AgentTools). This

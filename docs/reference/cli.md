@@ -508,6 +508,11 @@ For a state machine, `looms workflow run` does these things:
   names a tool that none of its agents has is refused before any state runs.
 - It finds a delegate state's named workflow (`delegate: {workflow: <name>}`)
   as `$LOOM_DATA_DIR/workflows/<name>.yaml`.
+- It holds the machine's `dir`, and the folder its agent steps work in, to the
+  folders of `workflows.dir_roots` in `looms.yaml` (default: `LOOM_DATA_DIR`
+  only). A relative `dir` is placed under the first folder. A machine outside
+  them is refused before any state runs. A relative `agent_dir` with no `dir`
+  stops the step.
 
 `looms serve` gives the same tools and saved workflows to `ExecuteWorkflow`
 and to scheduled workflows. The scheduled workflows share one orchestrator,
@@ -519,6 +524,15 @@ because its agents are shared by every chat and every workflow. Set
 `execution_log.enabled: true` (or `LOOM_EXECUTION_LOG_ENABLED=true`) and
 restart it. Without the log, `ExecuteWorkflow` refuses a state machine with
 `FailedPrecondition`, and the message names the config file to change.
+
+`looms serve` treats every workflow it runs as a remote caller's (an inline
+pattern, a saved workflow, a schedule). Its tool states, edge hooks and
+computed destinations may call only the tools in
+`workflows.remote_tool_state_tools` (default: none), and each call is held to
+the agent's permission checker with `tools.permissions.yolo` withheld. A
+workflow that names another tool, or whose `dir` is outside
+`workflows.dir_roots`, is refused with `PermissionDenied`. See
+[Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows).
 
 
 ### looms learning

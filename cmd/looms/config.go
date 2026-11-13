@@ -30,6 +30,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/decision/jev"
 	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/orchestration"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/zalando/go-keyring"
 	"gopkg.in/yaml.v3"
@@ -103,6 +104,11 @@ type Config struct {
 
 	// Scheduler configuration (for cron-based workflow execution)
 	Scheduler SchedulerConfig `mapstructure:"scheduler"`
+
+	// Workflows is what this install allows the state-machine workflows it
+	// runs: the folders their dir may be in, and the tools the tool states of
+	// a workflow from a remote caller may run.
+	Workflows WorkflowsConfig `mapstructure:"workflows"`
 
 	// Providers is the global named provider pool.
 	// Backward-compat: if empty and LLM is set, a "default" entry is auto-created.
@@ -1034,6 +1040,46 @@ type LearningConfig struct {
 }
 
 // SchedulerConfig holds workflow scheduler configuration.
+// WorkflowsConfig is the workflows section of looms.yaml: what this install
+// allows the state-machine workflows it runs (orchestration.PatternPolicy).
+// looms serve and looms workflow run read it.
+type WorkflowsConfig struct {
+	// DirRoots are the folders a state machine's dir, and the folder its
+	// agent steps work in, must be in after symlinks are resolved. A relative
+	// dir is under the first folder. Empty (the default) means LOOM_DATA_DIR
+	// only. Every workflow is held to it: a file the operator runs with
+	// looms workflow run, and every workflow looms serve runs.
+	DirRoots []string `mapstructure:"dir_roots"`
+
+	// RemoteToolStateTools are the tools that a tool state, edge hook or
+	// computed destination of a workflow that looms serve runs may call: a
+	// tool name, or a prefix that ends with "*". Empty (the default) allows
+	// none. looms serve treats every workflow it runs as remote: an inline
+	// ExecuteWorkflow or StreamWorkflow pattern, a saved workflow (the
+	// weaver's create_workflow writes them), and a schedule. A listed tool
+	// still goes through the lending agent's permission checker, with
+	// tools.permissions.yolo withheld. looms workflow run is the operator's
+	// own run and is not held to this list.
+	RemoteToolStateTools []string `mapstructure:"remote_tool_state_tools"`
+}
+
+// patternPolicy is the orchestration.PatternPolicy of this install, with the
+// remedy texts of looms serve. configFile is the file serve loaded; "" names
+// the first place serve looks. remote marks the workflows as a remote
+// caller's (looms serve).
+func (w WorkflowsConfig) patternPolicy(configFile string, remote bool) orchestration.PatternPolicy {
+	if configFile == "" {
+		configFile = filepath.Join(loomconfig.GetLoomDataDir(), DefaultConfigFileName+".yaml")
+	}
+	return orchestration.PatternPolicy{
+		DirRoots:          append([]string(nil), w.DirRoots...),
+		Remote:            remote,
+		RemoteTools:       append([]string(nil), w.RemoteToolStateTools...),
+		DirRootsRemedy:    fmt.Sprintf("add the folder to workflows.dir_roots in %s (default: LOOM_DATA_DIR only)", configFile),
+		RemoteToolsRemedy: fmt.Sprintf("add the tool to workflows.remote_tool_state_tools in %s and restart looms serve", configFile),
+	}
+}
+
 type SchedulerConfig struct {
 	// Enabled enables the workflow scheduler (default: false)
 	Enabled bool `mapstructure:"enabled"`
@@ -1509,6 +1555,11 @@ func setDefaults() {
 	viper.SetDefault("communication.store.path", defaultDBPath) // Reuse same database as sessions
 	viper.SetDefault("communication.gc.enabled", true)
 	viper.SetDefault("execution_log.enabled", false)
+	// What a state-machine workflow may use. Neutral defaults: a machine's dir
+	// is held to LOOM_DATA_DIR, and a workflow looms serve runs may run no tool
+	// in a tool state.
+	viper.SetDefault("workflows.dir_roots", []string{})
+	viper.SetDefault("workflows.remote_tool_state_tools", []string{})
 	viper.SetDefault("communication.gc.strategy", "ref_counting")
 	viper.SetDefault("communication.gc.interval", 300) // 5 minutes
 	viper.SetDefault("communication.auto_promote.enabled", true)
@@ -2307,6 +2358,14 @@ storage:
   #     cleanup_interval_seconds: 86400 # 1 day
   migration:
     auto_migrate: true
+
+# What a state-machine workflow may use (docs/reference/security-model.md).
+# dir_roots: the folders a machine's dir may be in ([] = LOOM_DATA_DIR only).
+# remote_tool_state_tools: the tools the tool states of a workflow that
+# looms serve runs may call ([] = none).
+# workflows:
+#   dir_roots: []
+#   remote_tool_state_tools: []
 
 observability:
   enabled: false

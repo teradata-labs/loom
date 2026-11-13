@@ -172,6 +172,10 @@ type Orchestrator struct {
 	// prompts holds the text the state-machine engine sends to a model
 	// (EngineTextKeys); nil uses the Go defaults.
 	prompts prompts.PromptRegistry
+
+	// policy is what the host allows the state machines this orchestrator
+	// runs; see Config.PatternPolicy.
+	policy PatternPolicy
 }
 
 // taskTrackingKey is a context key to prevent recursive task tracking.
@@ -242,6 +246,14 @@ type Config struct {
 	// and the manager's step map (EngineTextKeys). Without one, or for a key
 	// the registry has no usable text for, the Go default is used.
 	Prompts prompts.PromptRegistry
+
+	// PatternPolicy is what the host allows the state machines this
+	// orchestrator runs (optional): the folders a machine's dir may be in
+	// (default LOOM_DATA_DIR only, for every machine), and, for machines from
+	// a remote caller, the tools their tool states may run (default none).
+	// looms serve marks its orchestrators Remote and fills both lists from
+	// the workflows section of looms.yaml.
+	PatternPolicy PatternPolicy
 }
 
 // WorkflowResolver finds a workflow by the name a state delegates to. The
@@ -276,6 +288,7 @@ func NewOrchestrator(config Config) *Orchestrator {
 		toolExecutor:     config.ToolExecutor,
 		eventLogRemedy:   config.EventLogRemedy,
 		prompts:          config.Prompts,
+		policy:           config.PatternPolicy,
 	}
 
 	// Initialize collaboration engine with orchestrator as provider

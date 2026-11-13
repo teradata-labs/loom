@@ -696,7 +696,8 @@ func TestAnAgentDirOutsideTheRunsFoldersStopsTheStep(t *testing.T) {
 			set, err := json.Marshal(map[string]any{"signal": "set", "vars": map[string]string{"repo": tt.repo}})
 			require.NoError(t, err)
 			tools := &toolsBy{say: func(string, map[string]interface{}) string { return string(set) }}
-			orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+			orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools,
+				PatternPolicy: PatternPolicy{DirRoots: []string{root}}})
 			orch.RegisterAgent("looker", machineAgent(t, "looker", store, seat))
 			p := wrap(&loomv1.StateMachinePattern{
 				EntryState: "SET", Dir: run, AgentDir: tt.agentDir,
