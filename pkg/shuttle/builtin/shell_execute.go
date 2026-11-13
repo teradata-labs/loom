@@ -280,7 +280,7 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 	commandBudget := defaultCommandBudget
 	if mob, ok := params["max_output_bytes"].(float64); ok && mob > 0 {
 		maxOutputBytes = int64(mob)
-		commandBudget = int(mob)
+		commandBudget = batchBudget(mob)
 	}
 
 	batchCmds, batchNotRun, batchMode, batchErr := parseBatchCommands(params, commandBudget)

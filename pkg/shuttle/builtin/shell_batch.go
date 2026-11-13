@@ -58,7 +58,22 @@ const (
 	perCommandTimeoutSecs = 270
 	// batchBudgetHint is added to the cut notice of a batch section.
 	batchBudgetHint = ", or raise max_output_bytes"
+	// maxCommandBudget is the largest budget one batch command may have,
+	// whatever max_output_bytes asks for: the most one single command may
+	// produce by default. A command keeps up to its budget of head and of
+	// tail in memory, so the model's number must not set that size alone.
+	maxCommandBudget = DefaultMaxOutputBytes
 )
+
+// batchBudget is a batch command's output budget for a max_output_bytes the
+// caller gave, clamped to maxCommandBudget. Execute and parseBatchCommands
+// call it for the call's and each command's max_output_bytes.
+func batchBudget(requested float64) int {
+	if requested >= maxCommandBudget {
+		return maxCommandBudget
+	}
+	return int(requested)
+}
 
 // batchCmd is one entry of "commands".
 type batchCmd struct {
@@ -125,7 +140,7 @@ func parseBatchCommands(params map[string]interface{}, defaultBudget int) (run, 
 				c.label = strings.Join(strings.Fields(label), " ")
 			}
 			if mob, ok := v["max_output_bytes"].(float64); ok && mob > 0 {
-				c.budget = int(mob)
+				c.budget = batchBudget(mob)
 			}
 		default:
 			return nil, nil, true, fmt.Errorf("commands[%d] must be a shell command string or an object {\"command\": \"...\", \"label\"?: str, \"max_output_bytes\"?: int}", i)
