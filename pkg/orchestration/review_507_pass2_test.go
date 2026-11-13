@@ -15,7 +15,9 @@ package orchestration
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -143,4 +145,59 @@ func TestParseList_ReadsEveryFormAndRefusesWhatItCannotUse(t *testing.T) {
 			assert.Equal(t, tc.want, items, "the items of %q", tc.raw)
 		})
 	}
+}
+
+// varsKeeper keeps every vars map it is handed and reads them from another
+// goroutine while the walk goes on, as a host's store may.
+type varsKeeper struct {
+	wg      sync.WaitGroup
+	mu      sync.Mutex
+	handled int
+}
+
+func (k *varsKeeper) keep(vars map[string]string) {
+	k.mu.Lock()
+	k.handled++
+	k.mu.Unlock()
+	k.wg.Add(1)
+	go func() {
+		defer k.wg.Done()
+		for i := 0; i < 50; i++ {
+			for key, v := range vars {
+				_, _ = key, v
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+}
+
+func (k *varsKeeper) ChildStarted(context.Context, string, string, *loomv1.WorkflowPattern) {}
+func (k *varsKeeper) Transitioned(_ context.Context, _, _, _, _ string, vars map[string]string, _ float64) {
+	k.keep(vars)
+}
+func (k *varsKeeper) ChildEnded(_ context.Context, _, _, _, _ string, vars map[string]string) {
+	k.keep(vars)
+}
+
+// An observer may keep the vars it is handed: each call gets its own copy,
+// so the walk's later writes do not race with the observer's reads. Run with
+// -race; the race detector fails the test on the live map.
+func TestARunObserverMayKeepTheVarsItIsHanded(t *testing.T) {
+	t.Parallel()
+	keeper := &varsKeeper{}
+	tools := newListTools(`{"signal": "listed", "repos": "alpha,beta,gamma"}`)
+	p := listPattern(false)
+	p.GetStateMachine().States["FAN"].GetDelegate().MaxParallel = 2
+	orch := NewOrchestrator(Config{
+		Logger:       zaptest.NewLogger(t),
+		Tracer:       observability.NewNoOpTracer(),
+		ToolExecutor: tools,
+		RunObserver:  keeper,
+	})
+	_, err := orch.ExecutePattern(context.Background(), p)
+	require.NoError(t, err, "the run must finish")
+	keeper.wg.Wait()
+	keeper.mu.Lock()
+	defer keeper.mu.Unlock()
+	assert.Greater(t, keeper.handled, 3, "the observer must hear the moves and the children's ends")
 }

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -702,8 +703,10 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 			// are done. mu serialises this with the other children.
 			if t, ok := results[item]; ok {
 				e.recordChildOutcome(state, d, name, item, t)
+				// Each observer gets its own copy, taken under mu: one that
+				// keeps the map must not race with the next child's write.
 				for _, obs := range e.orchestrator.observers() {
-					obs.ChildEnded(ctx, e.workflowID, name, id, t, state.vars)
+					obs.ChildEnded(ctx, e.workflowID, name, id, t, maps.Clone(state.vars))
 				}
 			}
 		}(i, en, opens)

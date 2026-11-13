@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -766,8 +767,10 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 			spent += r.Cost.CostUsd
 		}
 	}
+	// Each observer gets its own copy of the vars: one that keeps the map
+	// must not race with the walk's later writes.
 	for _, obs := range e.orchestrator.observers() {
-		obs.Transitioned(ctx, e.workflowID, state.current, normalizeSignal(signal), next, state.vars, spent)
+		obs.Transitioned(ctx, e.workflowID, state.current, normalizeSignal(signal), next, maps.Clone(state.vars), spent)
 	}
 	// The visit is recorded: a stop before the next state runs has spent
 	// nothing of its own.

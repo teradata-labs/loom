@@ -68,13 +68,16 @@ type RunObserver interface {
 	ChildStarted(ctx context.Context, parentID, parentState string, child *loomv1.WorkflowPattern)
 	// Transitioned is called after a state completes and the next state is
 	// decided, for the top machine and every child. vars is what the run has
-	// worked out so far; cost is what the completed state spent, less what a
+	// worked out so far, as a copy the observer owns and may keep; cost is
+	// what the completed state spent, less what a
 	// StopObserver was already told of when the visit stopped before the move
 	// (a gate or a cost ceiling that was then approved).
 	Transitioned(ctx context.Context, workflowID, from, signal, entering string, vars map[string]string, cost float64)
 	// ChildEnded is called when a delegated child reaches a terminal, with the
 	// terminal it reached and the parent's vars as they now stand — which is
-	// where the parent keeps which of its children have finished.
+	// where the parent keeps which of its children have finished. parentVars
+	// is a copy the observer owns and may keep; other children may still be
+	// running and writing the parent's own map.
 	ChildEnded(ctx context.Context, parentID, parentState, childID, terminal string, parentVars map[string]string)
 }
 
