@@ -478,7 +478,7 @@ redacted `AgentInfo`. `ListAgents` omits `config` entirely. Agent YAML is
 environment-expanded before loading; arbitrary fields such as `system_prompt`
 and metadata are not secret-filtered, so do not embed credentials there.
 
-**Large tool results**: a result is bounded once, at arrival. Above the threshold it enters the conversation as its first bytes plus a tail that says how much was cut and names the result's `tool_use_id`, with which `query_tool_result` pages the whole of it this turn (registered by default, as on main; when it is suppressed, the tail says to narrow the call and re-run). What enters memory, what is stored and what the model is sent are the same bytes, so a compiled prefix stays valid for the whole session and the fold — not the threshold — is what controls context size. The one exception: a step whose results together do not fit the window the model is served with has them replaced, before the send, by a note telling the model to call fewer tools at once. That window is `max_model_context_tokens` when set, else the model's listed window (catalog, then prefix table; `max_context_tokens` only when nothing lists the model). No provider has a rule of its own: an Ollama server running a smaller `num_ctx` states it in `max_model_context_tokens`.
+**Large tool results**: a result is bounded once, at arrival. Above the threshold it enters the conversation as its first bytes plus a tail that says how much was cut and names the result's `tool_use_id`, with which `query_tool_result` pages the whole of it this turn (registered by default; when it is suppressed, the tail says to narrow the call and re-run). What enters memory, what is stored and what the model is sent are the same bytes, so a compiled prefix stays valid for the whole session and the fold — not the threshold — is what controls context size. The one exception: a step whose results together do not fit the window the model is served with has them replaced, before the send, by a note telling the model to call fewer tools at once. That window is `max_model_context_tokens` when set, else the model's listed window (catalog, then prefix table; `max_context_tokens` only when nothing lists the model). No provider has a rule of its own: an Ollama server running a smaller `num_ctx` states it in `max_model_context_tokens`.
 
 ---
 
@@ -586,7 +586,7 @@ Under `spec.config` (k8s-style) or `agent.behavior` (legacy).
 | `timeout_seconds` | `int` | `300` | Timeout per message (seconds) |
 | `allow_code_execution` | `bool` | `false` | Allow shell execution |
 | `allowed_domains` | `[]string` | `[]` | Domain whitelist for web access |
-| `max_turns` | `int` | `25` | Max conversation turns |
+| `max_turns` | `int` | `25` | Max loop passes for one user message: the LLM calls before the final synthesis call. Each in-loop fold call uses one pass, whether its reply is usable or not. |
 | `max_tool_executions` | `int` | `50` | Max tool calls per conversation |
 | `output_token_cb_threshold` | `int` | `8` | Consecutive truncated-tool-call turns before circuit breaker fires. `0` = default (8). `-1` = disabled. |
 | `patterns` | object | optional | See [Pattern Configuration](#pattern-configuration) |

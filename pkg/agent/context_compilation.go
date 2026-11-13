@@ -331,7 +331,8 @@ func writeField(h hash.Hash, s string) {
 // a tool row renders with the bytes the row holds. Those bytes were bounded at
 // arrival (appendMessage, §4.1): an over-threshold result entered as core +
 // tail, and the stored row is the same bytes, so a session reloaded from the
-// store renders exactly what the producing session did.
+// store renders exactly what the producing session did. (The calls an in-loop
+// fold removed from a kept row are removed on reload too: dropFoldedCalls.)
 //
 // What compile guarantees is byte-stability: no row is ever rewritten in
 // place, so a compiled prefix stays valid and the fold is the only thing that
@@ -1240,7 +1241,7 @@ func foldedSkillLoads(region []Message, currentTurn int64) []string {
 	return names
 }
 
-// defaultProtectedRecentTurns is K when nothing sets it, as on main. For the
+// defaultProtectedRecentTurns is K when nothing sets it (16, unchanged). For the
 // in-loop fold it is the recent turns kept before the pending one, user
 // messages and assistant steps alike (foldSplitLocked). For the pressure
 // ladder behind it, it is the top rung; the ladder folds at K, K/2, K/4 … 1
@@ -1332,11 +1333,11 @@ func (sm *SegmentedMemory) noteFoldedSkillsLocked(region, stays []Message, text 
 }
 
 // TurnReminder is one note the agent sends on a provider call as harness
-// state: the graph memory recall note, a soft budget reminder, the context
-// relief warning, a repeat-call hint, the tool-change note.
+// state: the graph memory recall note, a soft budget reminder, a repeat-call
+// hint, the tool-change note.
 //
 // Kind names a status reminder whose text changes from call to call (the
-// tool budget's count, the relief warning's percentage). A turn sends at most
+// tool budget's count, the turn budget's count). A turn sends at most
 // one reminder of each kind, the first: a later call can't replace it, since
 // the turn's request only grows (PinTurnNotes), and sending each new value
 // would stack contradictory copies. An empty Kind is an event note (a repeat

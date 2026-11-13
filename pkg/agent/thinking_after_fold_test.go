@@ -64,8 +64,17 @@ type thinkingProvider struct {
 	offBeforeFold int
 }
 
-func (p *thinkingProvider) Name() string  { return "anthropic" }
-func (p *thinkingProvider) Model() string { return "thinking-model" }
+func (p *thinkingProvider) Name() string { return "anthropic" }
+
+// Model names the form the fake answers in, as the provider clients decide it
+// (llm.IsAdaptiveThinkingModel). Neither name is in the catalog, so the
+// window figures stay the configured ones.
+func (p *thinkingProvider) Model() string {
+	if p.budgetForm {
+		return "thinking-model"
+	}
+	return "thinking-model-opus-5"
+}
 
 // pastFingerprint is what a thinking block is bound to: every message before
 // it, by role, text, tool calls and tool result id.
@@ -171,7 +180,8 @@ func TestThinkingBinding_ATurnThatFoldsIsAcceptedByTheProvider(t *testing.T) {
 			cfg.MaxIterations = 100
 			cfg.MaxTurns = 200
 			cfg.MaxToolExecutions = 100
-			ag := NewAgent(&mockBackend{}, model, WithConfig(cfg), WithMemory(NewMemoryWithStore(store)))
+			tracer := observability.NewMockTracer()
+			ag := NewAgent(&mockBackend{}, model, WithConfig(cfg), WithMemory(NewMemoryWithStore(store)), WithTracer(tracer))
 			ag.RegisterTool(&shuttle.MockTool{
 				MockName: "step",
 				MockExecute: func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
@@ -191,6 +201,29 @@ func TestThinkingBinding_ATurnThatFoldsIsAcceptedByTheProvider(t *testing.T) {
 			if tt.budgetForm {
 				assert.Positive(t, model.thinkingOff, "after the fold the tool-calling message has no block, so thinking must be off for the rest of the turn")
 			}
+
+			// Hawk sees why thinking stopped: each send with thinking off
+			// records it on the loop span, and only after a fold.
+			loops := tracer.GetSpansByName("agent.conversation_loop")
+			require.Len(t, loops, 1, "the turn did not record its loop span")
+			folded, suppressed := false, 0
+			for _, e := range loops[0].Events {
+				switch e.Name {
+				case "fold.applied":
+					folded = true
+				case "llm.thinking_suppressed":
+					assert.True(t, folded, "thinking was marked off before any fold")
+					assert.Equal(t, "fold", e.Attributes["reason"], "the event does not say why thinking is off")
+					wantForm := "adaptive"
+					if tt.budgetForm {
+						wantForm = "budget"
+					}
+					assert.Equal(t, wantForm, e.Attributes["form"], "the event does not say which thinking form the model uses")
+					assert.Equal(t, tt.budgetForm, e.Attributes["thinking_off"], "the event does not say whether thinking was really off")
+					suppressed++
+				}
+			}
+			assert.Positive(t, suppressed, "no span event says that thinking was off after the fold")
 		})
 	}
 }
