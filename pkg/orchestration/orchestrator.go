@@ -701,6 +701,9 @@ func GetPatternType(pattern *loomv1.WorkflowPattern) string {
 		return "iterative_pipeline"
 	case *loomv1.WorkflowPattern_Swarm:
 		return "swarm"
+	case *loomv1.WorkflowPattern_StateMachine:
+		// The name the state-machine executor writes in WorkflowResult.
+		return "state_machine"
 	default:
 		return "unknown"
 	}
