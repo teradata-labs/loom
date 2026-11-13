@@ -15,7 +15,6 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -54,7 +53,7 @@ func UserIDFromContext(ctx context.Context) string {
 func execInTx(ctx context.Context, pool *pgxpool.Pool, fn func(ctx context.Context, tx pgx.Tx) error) error {
 	userID := UserIDFromContext(ctx)
 	if userID == "" {
-		return ErrNoUserID
+		return fmt.Errorf("user ID is required in context for database operations")
 	}
 
 	tx, err := pool.Begin(ctx)
@@ -99,20 +98,4 @@ func execInTxNoRLS(ctx context.Context, pool *pgxpool.Pool, fn func(ctx context.
 	}
 
 	return nil
-}
-
-// ErrNoUserID is ExecInTx called with a context that names no user.
-var ErrNoUserID = errors.New("user ID is required in context for database operations")
-
-// ExecInTx is execInTx for stores outside this package: one transaction under
-// the caller's identity, so row-level security applies to everything fn does.
-// Like execInTx it refuses a context that names no user, with ErrNoUserID: a
-// store that falls back to a default user here would read and write another
-// identity's rows without anyone having asked for it. A caller that means the
-// single-user identity says so: ContextWithUserID(ctx, types.DefaultUserID).
-func ExecInTx(ctx context.Context, pool *pgxpool.Pool, fn func(ctx context.Context, tx pgx.Tx) error) error {
-	if UserIDFromContext(ctx) == "" {
-		return ErrNoUserID
-	}
-	return execInTx(ctx, pool, fn)
 }
