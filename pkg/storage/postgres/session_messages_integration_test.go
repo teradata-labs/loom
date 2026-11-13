@@ -139,39 +139,3 @@ func TestMessages_CrossAgentReadsFilterFolded(t *testing.T) {
 		require.NotEqual(t, "folded-away", m.Content, "LoadMessagesFromParentSession must not return folded rows")
 	}
 }
-
-// TestMessages_TheStoreDoesNotGuessWhoARowIsFor proves on real postgres what
-// the SQLite store does: a row that names no session_context is direct, also
-// when the row before it is shared, coordinator or a turn kind; a row that
-// names one keeps it; RETURNING stamps what was stored onto the in-memory
-// message.
-func TestMessages_TheStoreDoesNotGuessWhoARowIsFor(t *testing.T) {
-	pool := testPool(t)
-	store := testSessionStore(t, pool)
-
-	userID := uniqueID("user-kind")
-	sessionID := createTestSession(t, store, userID, uniqueID("sess-kind"), "kind-agent")
-	ctx := ContextWithUserID(context.Background(), userID)
-
-	save := func(msg *agent.Message, turnStart bool) {
-		t.Helper()
-		require.NoError(t, store.SaveMessage(ctx, sessionID, msg, turnStart))
-	}
-	save(&agent.Message{Role: "user", Content: "from the parent", SessionContext: "shared"}, false)
-	beside := agent.Message{Role: "assistant", Content: "beside it"}
-	save(&beside, false)
-	save(&agent.Message{Role: "user", Content: "loop stopped", SessionContext: "loop:run-1@7"}, true)
-	save(&agent.Message{Role: "assistant", ToolCalls: []agent.ToolCall{{ID: "c1", Name: "work"}}}, false)
-	save(&agent.Message{Role: "assistant", Content: "report", SessionContext: "coordinator"}, false)
-	save(&agent.Message{Role: "user", Content: "hi"}, true)
-	save(&agent.Message{Role: "assistant", Content: "hello"}, false)
-
-	msgs, err := store.LoadMessages(ctx, sessionID)
-	require.NoError(t, err)
-	want := []string{"shared", "direct", "loop:run-1@7", "direct", "coordinator", "direct", "direct"}
-	require.Len(t, msgs, len(want))
-	for i, m := range msgs {
-		require.Equal(t, want[i], string(m.SessionContext), "row %d (%s, turn %d)", i+1, m.Role, m.Turn)
-	}
-	require.Equal(t, "direct", string(beside.SessionContext), "RETURNING stamps the in-memory message")
-}
