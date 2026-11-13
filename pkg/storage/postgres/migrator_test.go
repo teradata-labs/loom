@@ -39,7 +39,7 @@ func TestLoadMigrations(t *testing.T) {
 	// 000028_decision_shadow_error and 000029_decision_shadow_subject, then
 	// 000030_message_billing, then the state-machine work's
 	// 000031_session_holding, 000032_session_turns and
-	// 000035_tool_execution_turn.
+	// 000033_tool_execution_turn.
 	assert.Len(t, migrations, 33, "should have 33 migration versions")
 
 	// Verify ordering
@@ -89,7 +89,7 @@ func TestLoadMigrations_SpecificVersions(t *testing.T) {
 		{30, "message_billing", "cache_create_1h_tokens"},
 		{31, "session_holding", "ADD COLUMN IF NOT EXISTS holding"},
 		{32, "session_turns", "ADD COLUMN IF NOT EXISTS turns"},
-		{35, "tool_execution_turn", "ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS turn"},
+		{33, "tool_execution_turn", "ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS turn"},
 	}
 
 	for _, tt := range tests {
