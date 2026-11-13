@@ -2324,9 +2324,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				if !toolsMinimalActive() {
 					var shellTool shuttle.Tool
 					if cfg.Name == "weaver" {
-						weaverBaseDir := filepath.Join(loomDataDir, "examples", "reference")
-						shellTool = builtin.NewShellExecuteTool(weaverBaseDir)
-						logger.Info("    Auto-registered shell_execute tool (baseDir: LOOM_DATA_DIR/examples/reference)")
+						shellTool = newWeaverShellTool(loomDataDir, logger)
 					} else {
 						shellTool = builtin.NewShellExecuteTool("")
 						logger.Info("    Auto-registered shell_execute tool")
@@ -3615,9 +3613,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			if !toolsMinimalActive() {
 				var shellTool shuttle.Tool
 				if agentConfig.Name == "weaver" {
-					weaverBaseDir := filepath.Join(loomDataDir, "examples", "reference")
-					shellTool = builtin.NewShellExecuteTool(weaverBaseDir)
-					logger.Info("  Auto-registered shell_execute tool (baseDir: LOOM_DATA_DIR/examples/reference)")
+					shellTool = newWeaverShellTool(loomDataDir, logger)
 				} else {
 					shellTool = builtin.NewShellExecuteTool("")
 					logger.Info("  Auto-registered shell_execute tool")

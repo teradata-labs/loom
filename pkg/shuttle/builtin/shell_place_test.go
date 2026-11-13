@@ -54,3 +54,51 @@ func TestAPlacedShellRunsOnlyWhereItWasPlaced(t *testing.T) {
 	tool.Allow(extra)
 	require.True(t, runs(tool, extra), "refused in a folder it was allowed")
 }
+
+// A refused call's suggestion names only the folders the tool allows. A placed
+// tool may not use LOOM_SANDBOX_DIR or /tmp, so a suggestion that names them
+// sends the model to a second refusal.
+func TestARefusalNamesOnlyThePlacesTheToolAllows(t *testing.T) {
+	root := t.TempDir()
+	data, place := filepath.Join(root, "data"), filepath.Join(root, "place")
+	require.NoError(t, os.MkdirAll(place, 0o750), "make the tool's folder")
+	t.Setenv("LOOM_DATA_DIR", data)
+	t.Setenv("LOOM_SANDBOX_DIR", "")
+	ctx := session.WithSessionID(context.Background(), "s-hint")
+
+	tests := []struct {
+		name       string
+		tool       *ShellExecuteTool
+		workingDir string
+		wantCode   string
+		mustName   []string
+		mustNot    []string
+	}{
+		{
+			name: "placed tool, folder outside", tool: NewShellExecuteTool(place), workingDir: "/tmp",
+			wantCode: "PATH_RESTRICTED", mustName: []string{place, data}, mustNot: []string{"/tmp", "LOOM_SANDBOX_DIR"},
+		},
+		{
+			name: "placed tool, folder missing", tool: NewShellExecuteTool(place), workingDir: filepath.Join(place, "gone"),
+			wantCode: "INVALID_WORKDIR", mustName: []string{place}, mustNot: []string{"/tmp", "LOOM_SANDBOX_DIR"},
+		},
+		{
+			name: "tool without a folder, folder outside", tool: NewShellExecuteTool(""), workingDir: root,
+			wantCode: "PATH_RESTRICTED", mustName: []string{"LOOM_SANDBOX_DIR", "/tmp", data},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := tt.tool.Execute(ctx, map[string]interface{}{"command": "pwd", "working_dir": tt.workingDir})
+			require.NoError(t, err, "Execute returns refusals in the result")
+			require.NotNil(t, res.Error, "the call must be refused")
+			require.Equal(t, tt.wantCode, res.Error.Code, "refusal code")
+			for _, want := range tt.mustName {
+				require.Contains(t, res.Error.Suggestion, want, "the suggestion must name a place the tool allows")
+			}
+			for _, bad := range tt.mustNot {
+				require.NotContains(t, res.Error.Suggestion, bad, "the suggestion names a place this tool refuses")
+			}
+		})
+	}
+}

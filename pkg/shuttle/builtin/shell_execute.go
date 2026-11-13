@@ -386,7 +386,7 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 	cleanWorkingDir, err := resolveWorkingDir(workingDir, baseDir)
 	if err != nil {
 		return refuse("INVALID_WORKDIR", fmt.Sprintf("Invalid working directory: %v", err),
-			"Provide a valid, accessible directory path")
+			"Provide a valid, accessible directory path "+t.runPlaces(loomDataDir, turnDir))
 	}
 
 	// TOKEN SIZE CHECK: Prevent commands with huge content from executing
@@ -416,7 +416,7 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 	if loomDataDir != "" && sessionID != "" {
 		if !t.mayRunIn(resolvedWorkingDir, loomDataDir, turnDir) {
 			return refuse("PATH_RESTRICTED", fmt.Sprintf("Working directory outside LOOM_DATA_DIR: %s", cleanWorkingDir),
-				"Execute commands within LOOM_SANDBOX_DIR, LOOM_DATA_DIR, or /tmp")
+				"Execute commands "+t.runPlaces(loomDataDir, turnDir))
 		}
 	}
 
@@ -786,6 +786,34 @@ func (t *ShellExecuteTool) mayRunIn(dir, loomDataDir, turnDir string) bool {
 		return within("/tmp")
 	}
 	return within(os.Getenv("TEMP"))
+}
+
+// runPlaces names the folders mayRunIn grants, for the suggestion of a
+// refused call. Execute calls it when it refuses a working directory. A placed
+// tool may not use LOOM_SANDBOX_DIR or the temporary directory, so its text
+// does not name them: a model that follows the suggestion is refused again.
+func (t *ShellExecuteTool) runPlaces(loomDataDir, turnDir string) string {
+	places := make([]string, 0, 4+len(t.also))
+	if turnDir != "" {
+		places = append(places, "this turn's folder ("+turnDir+")")
+	}
+	if t.placed {
+		places = append(places, "this tool's folder ("+t.baseDir+")")
+		places = append(places, t.also...)
+	} else {
+		places = append(places, "LOOM_SANDBOX_DIR")
+	}
+	if loomDataDir != "" {
+		places = append(places, "LOOM_DATA_DIR ("+loomDataDir+")")
+	}
+	if !t.placed {
+		if runtime.GOOS != "windows" {
+			places = append(places, "/tmp")
+		} else {
+			places = append(places, "TEMP")
+		}
+	}
+	return "within " + strings.Join(places, ", ")
 }
 
 func (t *ShellExecuteTool) Backend() string {
