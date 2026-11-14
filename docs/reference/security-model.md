@@ -228,6 +228,15 @@ gets this default. To give a machine its agents' tools as configured, set
 caller can write. `looms workflow run` sets it for a local file. `pkg/server`
 clears it on every orchestrator it builds, whatever the host passes.
 
+**Engine variables.** A run variable whose name begins with `__` (for
+example `__walk`, or `__seat:<id>`, which `dismiss: ["*"]` reads) is the
+engine's own. A run started with one is refused
+(`orchestration.ErrEngineVariable`). A tool state's or an agent state's
+output cannot write one; the engine drops it and logs a warning. A host
+`RunObserver` is handed the variables without these names. The checkpoint
+keeps them, and so does a host that keeps every run's record
+(`PlaceReader` and `RecordObserver`), because a run is taken up from either.
+
 **Permission checks.** A listed tool of a remote workflow goes through the
 lending agent's admission chain and permission checker. `tools.permissions.yolo`
 does not let such a call past `disabled_tools` or `require_approval`

@@ -68,7 +68,10 @@ type RunObserver interface {
 	ChildStarted(ctx context.Context, parentID, parentState string, child *loomv1.WorkflowPattern)
 	// Transitioned is called after a state completes and the next state is
 	// decided, for the top machine and every child. vars is what the run has
-	// worked out so far, as a copy the observer owns and may keep; cost is
+	// worked out so far, as a copy the observer owns and may keep. It holds
+	// no engine variable (a name that begins with "__") unless the observer
+	// is also the host's record keeper (PlaceReader and RecordObserver),
+	// which takes runs up and needs them, as a checkpoint does; cost is
 	// what the completed state spent, less what a
 	// StopObserver was already told of when the visit stopped before the move
 	// (a gate or a cost ceiling that was then approved).
@@ -77,7 +80,8 @@ type RunObserver interface {
 	// terminal it reached and the parent's vars as they now stand — which is
 	// where the parent keeps which of its children have finished. parentVars
 	// is a copy the observer owns and may keep; other children may still be
-	// running and writing the parent's own map.
+	// running and writing the parent's own map. It leaves out the engine
+	// variables as Transitioned does; a record keeper gets them all.
 	ChildEnded(ctx context.Context, parentID, parentState, childID, terminal string, parentVars map[string]string)
 }
 

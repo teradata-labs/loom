@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -246,7 +245,11 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 		workflowSpan.SetAttribute("machine.state_count", fmt.Sprintf("%d", len(e.pattern.GetStates())))
 	}
 
-	if err := e.validate(ctx); err != nil {
+	err := checkStartVars(RunVarsFromContext(ctx))
+	if err == nil {
+		err = e.validate(ctx)
+	}
+	if err != nil {
 		return nil, &NotWalkable{err}
 	}
 	ctx = withHostDirs(ctx)
@@ -739,7 +742,10 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	// will fan over, the task a cursor has reached. It rides the same JSON
 	// line the signal does, because a state that has just worked something
 	// out is the only thing that knows it.
-	applyVars(state, ownWords(st, output), st.GetAgent() != nil, RunVarsFromContext(ctx))
+	if dropped := applyVars(state, ownWords(st, output), st.GetAgent() != nil, RunVarsFromContext(ctx)); len(dropped) > 0 {
+		e.orchestrator.logger.Warn("A state wrote engine variables; they were dropped",
+			zap.String("workflow_id", e.workflowID), zap.String("state", state.current), zap.Strings("vars", dropped))
+	}
 
 	if _, routed := st.GetRoute()[normalizeSignal(signal)]; !routed &&
 		isNested(ctx) && contains(e.pattern.GetBubbleSignals(), normalizeSignal(signal)) {
@@ -804,7 +810,7 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	// Each observer gets its own copy of the vars: one that keeps the map
 	// must not race with the walk's later writes.
 	for _, obs := range e.orchestrator.observers() {
-		obs.Transitioned(ctx, e.workflowID, state.current, normalizeSignal(signal), next, maps.Clone(state.vars), spent)
+		obs.Transitioned(ctx, e.workflowID, state.current, normalizeSignal(signal), next, observedVars(obs, state.vars), spent)
 	}
 	// The visit is recorded: a stop before the next state runs has spent
 	// nothing of its own.
@@ -2059,17 +2065,23 @@ func ownWords(st *loomv1.WorkflowState, output string) string {
 
 // applyVars keeps what a state worked out on its way out: the `vars` of the
 // object it ended on. The walk and Resume call it with ownWords, so a delegate
-// state never reaches it with a child's text.
-func applyVars(state *machineState, output string, byModel bool, started map[string]string) {
+// state never reaches it with a child's text. It returns the engine's names
+// (ownPrefix) that the output tried to write: no state may write them, a
+// tool state included, and leave logs them.
+func applyVars(state *machineState, output string, byModel bool, started map[string]string) (dropped []string) {
 	payload := parseSignalPayload(output)
 	raw, ok := payload["vars"].(map[string]any)
 	if !ok {
-		return
+		return nil
 	}
 	if state.vars == nil {
 		state.vars = map[string]string{}
 	}
 	for k, v := range raw {
+		if strings.HasPrefix(k, ownPrefix) {
+			dropped = append(dropped, k)
+			continue
+		}
 		if byModel && (engineKey(k) || reservedParam(k)) {
 			continue
 		}
@@ -2078,6 +2090,33 @@ func applyVars(state *machineState, output string, byModel bool, started map[str
 		}
 		state.vars[k] = fmt.Sprintf("%v", v)
 	}
+	sort.Strings(dropped)
+	return dropped
+}
+
+// ErrEngineVariable is the refusal of a run started with a variable whose
+// name begins with "__". Those names are the engine's notes on a walk (its
+// walk id, the conversations its seats opened, its lists and budgets), and
+// only the engine writes them. Execute returns it inside NotWalkable.
+var ErrEngineVariable = errors.New(`a variable whose name begins with "__" is the engine's own and cannot be given to a run`)
+
+// checkStartVars refuses a run whose starting variables (WithRunVars) name
+// an engine variable. Execute calls it before validate, for a top run and for
+// every child. Resume does not: a host may hand a checkpoint's variables back
+// as the run's variables, and the engine's notes are taken from the
+// checkpoint only (seedRunVars leaves them out).
+func checkStartVars(vars map[string]string) error {
+	names := make([]string, 0, len(vars))
+	for k := range vars {
+		if strings.HasPrefix(k, ownPrefix) {
+			names = append(names, k)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	return fmt.Errorf("run variable %q: %w", names[0], ErrEngineVariable)
 }
 
 // reservedParam is a name the engine fills itself wherever a state speaks.

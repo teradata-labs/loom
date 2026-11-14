@@ -94,6 +94,26 @@ func (o *Orchestrator) record() runRecord {
 	return o.places
 }
 
+// observedVars is the copy of a run's variables that obs is handed in
+// Transitioned and ChildEnded; obs owns it. A record keeper (runRecord: the
+// engine's memRecords, or a host that keeps every run's record) is where a
+// run is taken up from, as from a checkpoint, and gets every variable. Any
+// other observer gets the run's variables without the engine's notes (names
+// that begin with ownPrefix, "__"): those are the engine's own, may change
+// between versions, and are not what the run has worked out.
+func observedVars(obs RunObserver, vars map[string]string) map[string]string {
+	if _, keeper := obs.(runRecord); keeper {
+		return maps.Clone(vars)
+	}
+	out := make(map[string]string, len(vars))
+	for k, v := range vars {
+		if !strings.HasPrefix(k, ownPrefix) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // observers is everything told what a walk does: the host's observer, and
 // the engine's own records when the host keeps none.
 func (o *Orchestrator) observers() []RunObserver {

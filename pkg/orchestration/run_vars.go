@@ -83,6 +83,10 @@ func RunVarsFromContext(ctx context.Context) map[string]string {
 // run has since worked out, and a seed is only what it began with. Re-seeding
 // over a checkpoint would reset a cursor mid-walk — the run would repeat work it
 // had already finished, which is worse than not seeding at all.
+//
+// An engine variable (a name that begins with ownPrefix) is never seeded: a
+// fresh start with one is refused (checkStartVars), and a resume takes the
+// engine's notes from its checkpoint, not from what the host hands it.
 func seedRunVars(ctx context.Context, vars map[string]string) map[string]string {
 	seed := RunVarsFromContext(ctx)
 	if len(seed) == 0 {
@@ -92,6 +96,9 @@ func seedRunVars(ctx context.Context, vars map[string]string) map[string]string 
 		vars = make(map[string]string, len(seed))
 	}
 	for k, v := range seed {
+		if strings.HasPrefix(k, ownPrefix) {
+			continue
+		}
 		if _, exists := vars[k]; !exists {
 			vars[k] = v
 		}

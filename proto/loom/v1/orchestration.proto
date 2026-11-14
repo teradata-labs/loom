@@ -362,7 +362,13 @@ message WorkflowCheckpoint {
 
   // Run state: what the loop keeps across states — the items it is working
   // through, what its children finished as, where its cursor is. Restored on
-  // resume, so a list survives a park exactly as a position does.
+  // resume, so a list survives a park exactly as a position does. A name that
+  // begins with "__" is the engine's own note on the walk (for example
+  // "__walk", the walk id, and "__seat:<id>", a conversation a seat of this
+  // run opened). Only the engine writes those names: a run started with one
+  // is refused, a state's output cannot write one, and on resume they are
+  // read from this map only. A host keeps them with the checkpoint and gives
+  // them back unchanged.
   map<string, string> vars = 21;
 
   // What went wrong, when suspend_reason is ERROR.
