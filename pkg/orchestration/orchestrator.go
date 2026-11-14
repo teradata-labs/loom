@@ -119,6 +119,9 @@ type Orchestrator struct {
 	mu sync.RWMutex
 
 	// observer, when set, is told every child started and every transition made.
+	// It is fixed at construction (Config.RunObserver) and never written
+	// afterwards, so record and observers read it without mu. A setter
+	// added later must take mu, and so must those readers.
 	observer RunObserver
 	// places keeps runs' records when the observer keeps none.
 	places *memRecords

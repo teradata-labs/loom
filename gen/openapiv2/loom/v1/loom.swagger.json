@@ -9654,7 +9654,7 @@
         },
         "logicSeat": {
           "type": "string",
-          "description": "The state that is this machine's manager: where a step that cannot go on\nis sent, and from where the machine is sent back to a step by its name.\nAn agent step's escalation and a single child machine's every end but done\ngo to it unless the step routes them itself; its own escalation is the\nonly way anything leaves the machine. Empty for a machine with none."
+          "description": "The state that is this machine's manager: where a step that cannot go on\nis sent, and from where the machine is sent back to a step by its name.\nAn agent step's escalation and a single child machine's every end but done\ngo to it unless the step routes them itself; its own escalation is the\nonly way anything leaves the machine. Empty for a machine with none.\n\"Done\" is a child that ended in the terminal state named DONE (compared\nwithout case; orchestration.DoneTerminal). Every other terminal of a\nchild is an end its manager hears, by the terminal's name in lower case."
         },
         "signalFields": {
           "type": "object",

@@ -151,7 +151,7 @@ func seated(spec *loomv1.StateMachinePattern, find func(name string) (*loomv1.Wo
 func childEnds(child *loomv1.WorkflowPattern) []string {
 	var out []string
 	for name, st := range child.GetStateMachine().GetStates() {
-		if st.GetTerminal() && !strings.EqualFold(name, "DONE") {
+		if st.GetTerminal() && !strings.EqualFold(name, DoneTerminal) {
 			out = append(out, strings.ToLower(name))
 		}
 	}

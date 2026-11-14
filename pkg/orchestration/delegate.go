@@ -45,6 +45,20 @@ const FannedSignal = "fanned"
 // before the walk re-enters for the next.
 const SteppedSignal = "stepped"
 
+// DoneTerminal is the name of the terminal state that means a child machine
+// finished its work, compared without case. A child that ends in it is done:
+// its parent goes on and sends no end of it to its manager, a list does not
+// report it as a child to look at, and a child sent back in after it is
+// entered again at the step its route names. A child that ends in any other
+// terminal reports that terminal, lower-cased, as its word (childEnds).
+// DoneSignal is the same word as a signal: a state a manager sent the walk
+// to returns the walk to the state that waits on its answer when it ends on
+// it (leaving).
+const (
+	DoneTerminal = "DONE"
+	DoneSignal   = "done"
+)
+
 // recordChildOutcome remembers one child's terminal, so re-entering the set
 // runs only what still has to run.
 func (e *StateMachineExecutor) recordChildOutcome(state *machineState, d *loomv1.DelegateState, name, item, terminal string) {
@@ -237,7 +251,7 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		// child by — rather than with the word for one that did.
 		item := pending[0].Item
 		signal, output = SteppedSignal, item+"="+done[item]
-		if !strings.EqualFold(done[item], "DONE") {
+		if !strings.EqualFold(done[item], DoneTerminal) {
 			signal, output = e.endedOtherwise(name, done[item], output, ended[item])
 		}
 	case single:
@@ -248,7 +262,7 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		// sends it to can judge it and send it back to that step.
 		terminal := done[entries[0].Item]
 		signal, output = terminal, terminal
-		if r := ended[entries[0].Item]; r != nil && !strings.EqualFold(terminal, "DONE") {
+		if r := ended[entries[0].Item]; r != nil && !strings.EqualFold(terminal, DoneTerminal) {
 			signal, output = e.endedOtherwise(name, terminal, terminal, r)
 			if at := r.GetMetadata()["last_state"]; at != "" {
 				state.vars[stoppedAtKey(name)] = at
@@ -680,7 +694,7 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 					// It stopped, or its walk died: it is taken up where its
 					// own record says it stands.
 					takeUp = &place
-				case i == 0 && enterAt != "" && place.Ended && strings.EqualFold(place.Terminal, "DONE"):
+				case i == 0 && enterAt != "" && place.Ended && strings.EqualFold(place.Terminal, DoneTerminal):
 					// Sent back in after it ran to done: taken up at the step
 					// the route names, which runs its last child again.
 					if again := sentBackIn(place.Vars, enterAt); again != nil {

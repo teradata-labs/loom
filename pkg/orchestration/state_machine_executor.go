@@ -2554,12 +2554,14 @@ func sinceResume(whole, before *loomv1.AgentExecutionCost) *loomv1.AgentExecutio
 		c.TotalTokens -= before.TotalTokens
 		c.LlmCalls -= before.LlmCalls
 	}
-	if c.CostUsd <= 0 && c.TotalTokens <= 0 {
+	// A delta with calls but no cost or tokens (a free or unpriced model) is
+	// kept: the calls were made since the resume.
+	if c.CostUsd <= 0 && c.TotalTokens <= 0 && c.LlmCalls <= 0 {
 		return nil
 	}
-	if c.LlmCalls < 0 {
-		c.LlmCalls = 0
-	}
+	c.CostUsd = max(c.CostUsd, 0)
+	c.TotalTokens = max(c.TotalTokens, 0)
+	c.LlmCalls = max(c.LlmCalls, 0)
 	return c
 }
 
@@ -2586,7 +2588,7 @@ func (e *StateMachineExecutor) leaving(state *machineState, from, next, signal s
 	}
 	if back := state.vars[returnKey(from)]; back != "" {
 		delete(state.vars, returnKey(from))
-		if normalizeSignal(signal) == "done" && next != back {
+		if normalizeSignal(signal) == DoneSignal && next != back {
 			if _, ok := e.pattern.GetStates()[back]; ok {
 				next = back
 			}

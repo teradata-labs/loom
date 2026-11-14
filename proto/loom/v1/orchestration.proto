@@ -1069,6 +1069,9 @@ message StateMachinePattern {
   // An agent step's escalation and a single child machine's every end but done
   // go to it unless the step routes them itself; its own escalation is the
   // only way anything leaves the machine. Empty for a machine with none.
+  // "Done" is a child that ended in the terminal state named DONE (compared
+  // without case; orchestration.DoneTerminal). Every other terminal of a
+  // child is an end its manager hears, by the terminal's name in lower case.
   string logic_seat = 10;
 
   // signal -> the payload fields that signal must carry. A signal arriving
@@ -1121,6 +1124,10 @@ message WorkflowState {
 
 // An agent turn.
 message AgentState {
+  // Number 3 was never given to a field. It stays free, so a later field
+  // cannot take it by accident.
+  reserved 3;
+
   string agent_id = 1;
 
   // What the seat is to do in this state. Sent the first time the seat enters
@@ -1166,6 +1173,10 @@ message ToolState {
 // so a second round costs only what actually moved, and a parent resumed after
 // a park does not redo its finished children.
 message DelegateState {
+  // Number 6 was never given to a field. It stays free, so a later field
+  // cannot take it by accident.
+  reserved 6;
+
   // The workflow each child runs, written into the state. A state gives this
   // or workflow_name.
   WorkflowPattern workflow = 1;

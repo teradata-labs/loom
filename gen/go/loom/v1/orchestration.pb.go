@@ -3863,6 +3863,9 @@ type StateMachinePattern struct {
 	// An agent step's escalation and a single child machine's every end but done
 	// go to it unless the step routes them itself; its own escalation is the
 	// only way anything leaves the machine. Empty for a machine with none.
+	// "Done" is a child that ended in the terminal state named DONE (compared
+	// without case; orchestration.DoneTerminal). Every other terminal of a
+	// child is an end its manager hears, by the terminal's name in lower case.
 	LogicSeat string `protobuf:"bytes,10,opt,name=logic_seat,json=logicSeat,proto3" json:"logic_seat,omitempty"`
 	// signal -> the payload fields that signal must carry. A signal arriving
 	// without them is an answer the machine cannot use: it goes back to the
@@ -4943,19 +4946,19 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"RouteEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
 	"\x05value\x18\x02 \x01(\v2\x13.loom.v1.TransitionR\x05value:\x028\x01B\x06\n" +
-	"\x04body\"\x92\x01\n" +
+	"\x04body\"\x98\x01\n" +
 	"\n" +
 	"AgentState\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\"\n" +
 	"\finstructions\x18\x02 \x01(\tR\finstructions\x12,\n" +
 	"\x12session_key_suffix\x18\x04 \x01(\tR\x10sessionKeySuffix\x12\x17\n" +
-	"\afork_of\x18\x05 \x01(\tR\x06forkOf\"\x92\x01\n" +
+	"\afork_of\x18\x05 \x01(\tR\x06forkOfJ\x04\b\x03\x10\x04\"\x92\x01\n" +
 	"\tToolState\x12\x12\n" +
 	"\x04tool\x18\x01 \x01(\tR\x04tool\x126\n" +
 	"\x06params\x18\x02 \x03(\v2\x1e.loom.v1.ToolState.ParamsEntryR\x06params\x1a9\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x90\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x96\x03\n" +
 	"\rDelegateState\x124\n" +
 	"\bworkflow\x18\x01 \x01(\v2\x18.loom.v1.WorkflowPatternR\bworkflow\x12#\n" +
 	"\rworkflow_name\x18\t \x01(\tR\fworkflowName\x12\x1b\n" +
@@ -4969,7 +4972,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	" \x03(\tR\ainherit\x1a7\n" +
 	"\tVarsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe2\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x06\x10\a\"\xe2\x01\n" +
 	"\n" +
 	"Transition\x12\x1f\n" +
 	"\n" +

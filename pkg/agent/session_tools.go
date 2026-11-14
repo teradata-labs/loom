@@ -16,7 +16,6 @@ package agent
 
 import (
 	"context"
-	"database/sql"
 	"time"
 )
 
@@ -87,5 +86,3 @@ func (s *SessionStore) ToolExecutions(ctx context.Context, sessionID string) ([]
 	}
 	return out, rows.Err()
 }
-
-var _ = sql.ErrNoRows
