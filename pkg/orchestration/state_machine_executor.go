@@ -282,7 +282,7 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 		if isNested(ctx) {
 			e.orchestrator.places.forgetChildren(ctx, e.workflowID)
 		} else {
-			e.orchestrator.places.forget(ctx, e.workflowID)
+			e.orchestrator.places.forgetFresh(ctx, e.workflowID)
 		}
 	}
 

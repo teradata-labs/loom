@@ -211,11 +211,20 @@ func (m *memRecords) link(parent, child string) {
 }
 
 // forget drops the record of run id in the walk of ctx and of every run
-// beneath it. The walk calls it for a top run that is started fresh, and for
-// one that has ended. A fresh start also drops what an earlier walk of the
-// same id left, unless that walk is still in progress: a parked run that a
-// fresh run of its id replaced is not taken up again.
+// beneath it, and no other walk's. ended calls it for a top run that reached
+// a terminal: another walk of the same id may be parked, and its records are
+// what it is taken up from.
 func (m *memRecords) forget(ctx context.Context, id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.drop(recordKey(ctx, id))
+}
+
+// forgetFresh is forget for a top run that is started fresh. It also drops
+// what an earlier walk of the same id left, unless that walk is still in
+// progress: a parked run that a fresh run of its id replaced is not taken up
+// again. Execute calls it.
+func (m *memRecords) forgetFresh(ctx context.Context, id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.drop(recordKey(ctx, id))
