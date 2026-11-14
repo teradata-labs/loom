@@ -157,7 +157,8 @@ func TestAStepThatCouldNotRunDeepBelowGoesToTheNearestManager(t *testing.T) {
 	kept := &shelf{}
 	model := &byStep{says: map[string][]string{"MANAGE": {"the box is back\n" + `{"signal":"phase"}`}}}
 	tools := byTool{"bench": {fails: 1}}
-	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	// The child is found by name, so it is remote: its tool is listed.
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true, RemoteTools: []string{"bench"}}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: tools, WorkflowResolver: kept.find})
 	orch.RegisterAgent("boss", machineAgent(t, "boss", machineStore(t), model))
 	p := deepUnder("boss", kept)
@@ -176,7 +177,8 @@ func TestAStepThatCouldNotRunDeepBelowGoesToTheNearestManager(t *testing.T) {
 // a person, on what stopped it.
 func TestAStepThatCouldNotRunWithNoManagerAnywhereStopsTheRun(t *testing.T) {
 	kept := &shelf{}
-	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	// The child is found by name, so it is remote: its tool is listed.
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true, RemoteTools: []string{"bench"}}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: byTool{"bench": {fails: 99}}, WorkflowResolver: kept.find})
 	p := deepUnder("", kept)
 	p.WorkflowId = "deep-2"

@@ -105,7 +105,7 @@ func startSampleRuntime(t *testing.T, llm agent.LLMProvider) (*workflowRuntime, 
 	require.NoError(t, err, "newWorkflowRuntime")
 	t.Cleanup(rt.Close)
 	rt.newLLM = func() (agent.LLMProvider, string) { return llm, "scripted" }
-	require.NoError(t, rt.startOrchestrator(pattern, false), "start the orchestrator as looms workflow run does")
+	require.NoError(t, rt.startOrchestrator(pattern, false, true), "start the orchestrator as looms workflow run does for a file outside the saved-workflows folder")
 	return rt, pattern
 }
 

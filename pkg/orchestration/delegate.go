@@ -1572,6 +1572,11 @@ func (r *refusedAnswer) Unwrap() error { return r.err }
 // tree: a workflow that reaches itself again through the workflows it
 // delegates to would never end, and is refused where it closes, with the
 // chain named.
+//
+// A child found by name is never the operator's (PatternPolicy.Operator):
+// the context it returns marks it, and everything beneath it, as found by
+// name (withFoundByName), so the child's tool states are held to the remote
+// list whatever the host's trust in the definition that named it.
 func (e *StateMachineExecutor) childOf(ctx context.Context, d *loomv1.DelegateState, state string) (*loomv1.WorkflowPattern, context.Context, error) {
 	if inline := d.GetWorkflow(); inline != nil {
 		return inline, ctx, nil
@@ -1591,7 +1596,7 @@ func (e *StateMachineExecutor) childOf(ctx context.Context, d *loomv1.DelegateSt
 	if err != nil {
 		return nil, ctx, fmt.Errorf("state %q delegates to %q: %w", state, name, err)
 	}
-	return found, context.WithValue(ctx, delegatedKey{}, append(append([]string(nil), chain...), name)), nil
+	return found, withFoundByName(context.WithValue(ctx, delegatedKey{}, append(append([]string(nil), chain...), name))), nil
 }
 
 // delegatedKey carries the names of the workflows delegated to by name, from

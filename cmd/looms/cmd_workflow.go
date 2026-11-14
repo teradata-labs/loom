@@ -63,6 +63,7 @@ var (
 	resumeRevise      string
 	resumeWorkflowID  string
 	workflowUser      string
+	workflowTrustFlag bool
 )
 
 // workflowCmd represents the workflow command
@@ -128,6 +129,14 @@ Flags:
   --threads   Comma-separated list of thread IDs to register (optional)
   --dry-run   Validate workflow without executing
   --timeout   Execution timeout in seconds (default: 3600)
+  --trust     Run a file in the saved-workflows folder as your own
+
+Only the file named here is trusted: its tool states use the tools of its
+agents as configured. A file in the saved-workflows folder
+($LOOM_DATA_DIR/workflows), which a remote caller of looms serve can write
+through the weaver, is not trusted unless --trust is given. A saved workflow
+that a delegate state names is never trusted. A workflow that is not trusted
+may run only the tools in workflows.remote_tool_state_tools in a tool state.
 
 Examples:
   # Execute workflow with default threads
@@ -163,6 +172,9 @@ checkpoint records no fingerprint. It records the state the run stands in, and
 the resume goes on under the definition as it is now; it is refused only when
 that state is no longer in the definition. Check the file yourself before you
 resume a state machine.
+
+The workflow file is trusted as it is for 'looms workflow run': not when it is
+in the saved-workflows folder, unless --trust is given.
 
 If the checkpoint file no longer exists (e.g. resuming on a different
 machine, or after the local file was lost), pass --workflow-id with the ID
@@ -226,6 +238,7 @@ func init() {
 	runCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds")
 	runCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the HITL gate checkpoint to this file on suspension (default: <workflow>.checkpoint.pb; also disables interactive gate prompts)")
 	runCmd.Flags().StringVar(&workflowUser, "user", "", workflowUserFlagHelp)
+	runCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
 
 	// Flags for resume command
 	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue")
@@ -235,6 +248,7 @@ func init() {
 	resumeCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds")
 	resumeCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the next HITL gate checkpoint to this file if the run suspends again")
 	resumeCmd.Flags().StringVar(&workflowUser, "user", "", workflowUserFlagHelp)
+	resumeCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
 
 	// Flags for list command
 	listCmd.Flags().StringVarP(&workflowDir, "dir", "d", "", "Directory to search (default: auto-detect)")
@@ -259,6 +273,69 @@ func runValidate(cmd *cobra.Command, args []string) {
 	printPatternSummary(pattern)
 }
 
+// savedWorkflowsDir is the folder of saved workflows: where a delegate
+// state's named workflow is found (startOrchestrator's WorkflowResolver), and
+// where the weaver's create_workflow and update_workflow write, which a
+// remote caller of looms serve can reach.
+func savedWorkflowsDir() string {
+	return filepath.Join(loomconfig.GetLoomDataDir(), "workflows")
+}
+
+// workflowFileTrusted reports whether the workflow file named on the command
+// line is the operator's own (orchestration.PatternPolicy.Operator). It is,
+// unless it is in savedDir, the saved-workflows folder that a remote caller
+// can write: such a file is the operator's only with --trust (trust).
+// Symlinks are resolved on both sides before they are compared, and a folder
+// is compared by identity (os.SameFile), so a link, or a path spelled in
+// another case on a case-insensitive disk, does not move the file out of the
+// folder. runWorkflow and runResume call it. A saved workflow that a delegate
+// state names is never trusted; the engine sees to that.
+func workflowFileTrusted(path, savedDir string, trust bool) (bool, error) {
+	if trust {
+		return true, nil
+	}
+	file, err := filepath.Abs(path)
+	if err != nil {
+		return false, fmt.Errorf("cannot resolve the workflow file %q: %w", path, err)
+	}
+	if file, err = filepath.EvalSymlinks(file); err != nil {
+		return false, fmt.Errorf("cannot resolve the workflow file %q: %w", path, err)
+	}
+	saved, err := os.Stat(savedDir)
+	if errors.Is(err, os.ErrNotExist) {
+		// No saved-workflows folder: no file is in it.
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot read the saved-workflows folder %q: %w", savedDir, err)
+	}
+	for dir := filepath.Dir(file); ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil && os.SameFile(info, saved) {
+			return false, nil
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return true, nil
+		}
+	}
+}
+
+// workflowTrust is workflowFileTrusted for the command's file and --trust,
+// with a line that says so when the file is not trusted. It exits on an
+// error: a file whose place cannot be judged is not run.
+func workflowTrust(path string) bool {
+	trusted, err := workflowFileTrusted(path, savedWorkflowsDir(), workflowTrustFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+		os.Exit(1)
+	}
+	if !trusted {
+		fmt.Printf("   Trust: remote. The file is in the saved-workflows folder (%s), which a remote caller can write,\n"+
+			"   so its tool states may run only the tools in workflows.remote_tool_state_tools. Pass --trust to run it as your own.\n",
+			savedWorkflowsDir())
+	}
+	return trusted
+}
+
 // runWorkflow executes a workflow
 func runWorkflow(cmd *cobra.Command, args []string) {
 	filePath := args[0]
@@ -278,10 +355,11 @@ func runWorkflow(cmd *cobra.Command, args []string) {
 		fmt.Println("\n✅ Dry-run successful (workflow not executed)")
 		return
 	}
+	trusted := workflowTrust(filePath)
 
 	// Interactive gate prompting only makes sense on a TTY without an
 	// explicit suspend target; otherwise HITL gates suspend to a checkpoint.
-	rt, err := setupWorkflowRuntime(pattern, workflowSuspendTo == "" && stdinIsTTY())
+	rt, err := setupWorkflowRuntime(pattern, workflowSuspendTo == "" && stdinIsTTY(), trusted)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 		os.Exit(1)
@@ -367,7 +445,7 @@ func runResume(cmd *cobra.Command, args []string) {
 		return
 	}
 
-	if err := rt.startOrchestrator(pattern, false); err != nil {
+	if err := rt.startOrchestrator(pattern, false, workflowTrust(workflowPath)); err != nil {
 		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 		os.Exit(1)
 	}
@@ -437,6 +515,9 @@ func handleWorkflowOutcome(rt *workflowRuntime, workflowPath string, result *loo
 	}
 	printWorkflowResult(result, duration)
 }
+
+// workflowTrustFlagHelp is the --trust help text shared by run and resume.
+const workflowTrustFlagHelp = "Run the workflow file as your own even though it is in the saved-workflows folder ($LOOM_DATA_DIR/workflows), which a remote caller can write. A saved workflow that a delegate state names is never trusted"
 
 // workflowUserFlagHelp is the --user help text shared by run and resume.
 const workflowUserFlagHelp = "Tenant user ID that owns the workflow checkpoint in the storage backend (postgres: required for run and for resume --workflow-id; a resume from a checkpoint file uses the tenant the file records)"
@@ -878,12 +959,12 @@ func (rt *workflowRuntime) Close() {
 // then creates and registers every referenced agent with the standard
 // auto-injected tools. When promptGates is true, HITL gates are decided
 // interactively on the terminal; otherwise they suspend with a checkpoint.
-func setupWorkflowRuntime(pattern *loomv1.WorkflowPattern, promptGates bool) (*workflowRuntime, error) {
+func setupWorkflowRuntime(pattern *loomv1.WorkflowPattern, promptGates, trusted bool) (*workflowRuntime, error) {
 	rt, err := newWorkflowRuntime()
 	if err != nil {
 		return nil, err
 	}
-	if err := rt.startOrchestrator(pattern, promptGates); err != nil {
+	if err := rt.startOrchestrator(pattern, promptGates, trusted); err != nil {
 		rt.Close()
 		return nil, err
 	}
@@ -1035,7 +1116,12 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 // execution log on every agent, the agents' tools for its tool states
 // (orchestration.AgentTools), and the saved workflows in
 // $LOOM_DATA_DIR/workflows for its delegate states that name one.
-func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, promptGates bool) error {
+//
+// trusted marks pattern as the operator's own (workflowFileTrusted): its tool
+// states keep the agents' tools as configured. A saved workflow that one of
+// its delegate states names is held to workflows.remote_tool_state_tools
+// whatever trusted says.
+func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, promptGates, trusted bool) error {
 	logger, tracer := rt.logger, rt.tracer
 
 	// Initialize LLM provider
@@ -1193,10 +1279,11 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		// The engine's text comes from prompts.source when it is set, as in
 		// looms serve; otherwise from the Go defaults.
 		Prompts: workflowPrompts,
-		// The operator runs a file of their own: its tool states keep the
-		// agents' tools as configured. Its dir is held to workflows.dir_roots,
-		// as on looms serve.
-		PatternPolicy: config.Workflows.patternPolicy(viper.ConfigFileUsed(), true),
+		// The file named on the command line keeps the agents' tools as
+		// configured when it is the operator's own (trusted); a saved
+		// workflow it names by a delegate state never does. Every dir is
+		// held to workflows.dir_roots, as on looms serve.
+		PatternPolicy: runPolicy(config.Workflows, viper.ConfigFileUsed(), trusted),
 	})
 	// Tool states, edge hooks and computed destinations run with the tools of
 	// the workflow's own agents, under each agent's admission chain.

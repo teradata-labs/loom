@@ -210,23 +210,35 @@ remote caller, so the operator lists what a workflow may use, in the
 | Key | Default | Applies to | Effect |
 |-----|---------|------------|--------|
 | `workflows.dir_roots` | `[]` = `LOOM_DATA_DIR` only | every workflow, at every depth | A machine's `dir`, and the folder its agent steps work in, must be in one of these folders after symlinks are resolved. A relative `dir` is placed under the first folder. Otherwise the workflow is refused before any state runs. |
-| `workflows.remote_tool_state_tools` | `[]` = no tool | workflows that `looms serve` runs | A tool state, edge hook or computed destination may call only a listed tool (a name, or a prefix that ends with `*`). Otherwise the workflow is refused before any state runs. |
+| `workflows.remote_tool_state_tools` | `[]` = no tool | remote workflows: every workflow that `looms serve` runs, and, under `looms workflow run`, a saved workflow that a delegate state names and a saved file named without `--trust` | A tool state, edge hook or computed destination may call only a listed tool (a name, or a prefix that ends with `*`). Otherwise the workflow is refused before any state runs. |
 
-**Sources.** `looms serve` treats every workflow it runs as a remote
-caller's: an inline `ExecuteWorkflow` or `StreamWorkflow` pattern, a saved
-workflow (by `workflow_ref`, or named by a delegate state; the weaver's
-`create_workflow` writes these files), and a scheduled workflow. `looms
-workflow run` on a file is the operator's own run: its tool states use the
-agents' tools as configured. Both are held to `workflows.dir_roots`.
+**Sources.** Trust belongs to a definition, not to the process that runs it.
+`looms serve` treats every workflow it runs as a remote caller's: an inline
+`ExecuteWorkflow` or `StreamWorkflow` pattern, a saved workflow (by
+`workflow_ref`, or named by a delegate state; the weaver's `create_workflow`
+and `update_workflow` write these files), and a scheduled workflow. `looms
+workflow run` trusts only the file named on its command line: its tool
+states, and those of a child written inline into it, use the agents' tools as
+configured. That file is not trusted when it is in the saved-workflows folder
+(`$LOOM_DATA_DIR/workflows`, compared after symlinks are resolved), unless
+the command is given `--trust`. A saved workflow that a delegate state names
+is always remote, under `looms workflow run` too, and so is every child
+beneath it. All of them are held to `workflows.dir_roots`.
 
 **Embedders.** The zero value of `orchestration.PatternPolicy` is the
 remote case: tool states, edge hooks and computed destinations may call no
 tool (`RemoteTools` is empty), and YOLO mode is withheld from every call
 they make. An embedder that builds its own orchestrator and sets no policy
 gets this default. To give a machine its agents' tools as configured, set
-`PatternPolicy.Operator`, and set it only for definitions that no remote
-caller can write. `looms workflow run` sets it for a local file. `pkg/server`
-clears it on every orchestrator it builds, whatever the host passes.
+`PatternPolicy.Operator`, and set it only when no remote caller can write
+the definitions you hand to `ExecutePattern` and `ResumeWorkflow`.
+`Operator` covers those definitions and the children written inline into
+them. It never covers a definition that the `WorkflowResolver` returns, or
+anything beneath one: the engine treats such a child as remote whatever the
+policy says. A host that runs definitions of both kinds uses one
+orchestrator for each kind. `looms workflow run` sets `Operator` for the
+file it trusts. `pkg/server` clears it on every orchestrator it builds,
+whatever the host passes.
 
 **Engine variables.** A run variable whose name begins with `__` (for
 example `__walk`, or `__seat:<id>`, which `dismiss: ["*"]` reads) is the

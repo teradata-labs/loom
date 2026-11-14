@@ -1,0 +1,123 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/orchestration"
+)
+
+// Only the file named on the command line is the operator's own, and not
+// when it is in the saved-workflows folder, which a remote caller of looms
+// serve can write through the weaver. --trust makes such a file the
+// operator's own. Symlinks are resolved before the file is judged.
+func TestWorkflowFileTrusted(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	saved := filepath.Join(root, "workflows")
+	require.NoError(t, os.MkdirAll(filepath.Join(saved, "team"), 0o750), "make the saved-workflows folder")
+	write := func(path string) string {
+		require.NoError(t, os.WriteFile(path, []byte("kind: Workflow\n"), 0o600), "write %s", path)
+		return path
+	}
+	outside := write(filepath.Join(root, "mine.yaml"))
+	inside := write(filepath.Join(saved, "helper.yaml"))
+	nested := write(filepath.Join(saved, "team", "deep.yaml"))
+	link := filepath.Join(root, "link.yaml")
+	require.NoError(t, os.Symlink(inside, link), "link a file outside the folder to a saved workflow")
+	savedLink := filepath.Join(root, "saved-link")
+	require.NoError(t, os.Symlink(saved, savedLink), "link a folder to the saved-workflows folder")
+
+	tests := []struct {
+		name  string
+		path  string
+		saved string
+		trust bool
+		want  bool
+	}{
+		{name: "a file outside the saved-workflows folder is the operator's", path: outside, saved: saved, want: true},
+		{name: "a saved workflow is remote", path: inside, saved: saved},
+		{name: "a saved workflow in a subfolder is remote", path: nested, saved: saved},
+		{name: "a link outside the folder to a saved workflow is remote", path: link, saved: saved},
+		{name: "a saved workflow reached through a linked folder is remote", path: filepath.Join(savedLink, "helper.yaml"), saved: saved},
+		{name: "a saved-workflows folder given through a link still holds its files", path: inside, saved: savedLink},
+		{name: "--trust makes a saved workflow the operator's", path: inside, saved: saved, trust: true, want: true},
+		{name: "with no saved-workflows folder no file is in it", path: outside, saved: filepath.Join(root, "none"), want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := workflowFileTrusted(tt.path, tt.saved, tt.trust)
+			require.NoError(t, err, "the file's place can be judged")
+			assert.Equal(t, tt.want, got, "trust of %s", tt.path)
+		})
+	}
+
+	_, err := workflowFileTrusted(filepath.Join(root, "missing.yaml"), saved, false)
+	assert.Error(t, err, "a file that cannot be resolved is not judged trusted")
+}
+
+// The shipped sample's CHECK state runs shell_execute. Run through the
+// runtime of looms workflow run from the saved-workflows folder, it is held to
+// workflows.remote_tool_state_tools (empty) and refused before any state runs;
+// with --trust it walks to its terminal.
+func TestWorkflowRun_ASavedFileIsRemoteUnlessTrusted(t *testing.T) {
+	for _, trust := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without --trust", true: "with --trust"}[trust], func(t *testing.T) {
+			llm := &noteLLM{}
+			isolateWorkflowStorage(t)
+			installSampleAgents(t)
+			raw, err := os.ReadFile(filepath.Join(sampleMachineDir, "workflows", "note-and-check.yaml")) // #nosec G304 -- a fixed path in this repository
+			require.NoError(t, err, "read the sample")
+			require.NoError(t, os.MkdirAll(savedWorkflowsDir(), 0o750), "make the saved-workflows folder")
+			path := filepath.Join(savedWorkflowsDir(), "note-and-check.yaml")
+			require.NoError(t, os.WriteFile(path, raw, 0o600), "save the sample as a saved workflow")
+			pattern, err := orchestration.LoadWorkflowFromYAML(path)
+			require.NoError(t, err, "load the saved sample")
+
+			trusted, err := workflowFileTrusted(path, savedWorkflowsDir(), trust)
+			require.NoError(t, err, "judge the file")
+			require.Equal(t, trust, trusted, "a saved file is trusted only with --trust")
+
+			rt, err := newWorkflowRuntime()
+			require.NoError(t, err, "newWorkflowRuntime")
+			t.Cleanup(rt.Close)
+			rt.newLLM = func() (agent.LLMProvider, string) { return llm, "scripted" }
+			require.NoError(t, rt.startOrchestrator(pattern, false, trusted), "start the orchestrator as looms workflow run does")
+
+			ctx := rt.runContext(context.Background())
+			err = rt.orchestrator.CanWalk(ctx, pattern)
+			if !trust {
+				require.ErrorIs(t, err, orchestration.ErrRemoteToolNotAllowed, "a saved file's shell_execute is not listed")
+				assert.ErrorContains(t, err, "--trust", "the refusal names --trust")
+				_, err = rt.orchestrator.ExecutePattern(ctx, pattern)
+				require.ErrorIs(t, err, orchestration.ErrRemoteToolNotAllowed, "the run is refused")
+				assert.Empty(t, llm.turns(), "no state runs")
+				return
+			}
+			require.NoError(t, err, "a trusted file can be walked")
+			_, err = rt.orchestrator.ExecutePattern(ctx, pattern)
+			require.NoError(t, err, "a trusted file walks to its terminal")
+			assert.Len(t, llm.turns(), 1, "its agent state ran")
+		})
+	}
+}

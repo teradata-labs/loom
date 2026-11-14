@@ -227,7 +227,9 @@ func TestAgentToolsScopesAMachineWithANamedDelegate(t *testing.T) {
 	stranger := machineAgent(t, "stranger", store, model)
 	stranger.RegisterTool(outside)
 	orch := NewOrchestrator(Config{
-		PatternPolicy: PatternPolicy{Operator: true},
+		// The saved child is found by name, so it is remote: its tools are
+		// listed, and the scope below is what still refuses outside_only.
+		PatternPolicy: PatternPolicy{Operator: true, RemoteTools: []string{"probe", "outside_only"}},
 		Logger:        zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		// The saved child has only a tool state: it names no agents.
 		WorkflowResolver: func(_ context.Context, name string) (*loomv1.WorkflowPattern, error) {

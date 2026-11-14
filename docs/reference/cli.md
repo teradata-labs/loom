@@ -63,7 +63,8 @@ Command reference for `loom` (client) and `looms` (server).
 | `looms pattern create` | Create a new pattern | `<name>`, `--thread`, `--file` |
 | `looms pattern watch` | Watch pattern updates | `--thread`, `--category` |
 | `looms workflow validate` | Validate workflow YAML | `<file>` |
-| `looms workflow run` | Execute a workflow | `<file>`, `--threads`, `--dry-run`, `--timeout` |
+| `looms workflow run` | Execute a workflow | `<file>`, `--threads`, `--dry-run`, `--timeout`, `--suspend-to`, `--user`, `--trust` |
+| `looms workflow resume` | Resume a workflow that suspended | `<file>`, `[checkpoint-file]`, `--approve`, `--revise`, `--reject`, `--workflow-id`, `--trust` |
 | `looms workflow list` | List workflow files | `[directory]`, `--dir` |
 | `looms learning analyze` | Analyze pattern effectiveness | `--domain`, `--agent`, `--window` |
 | `looms learning proposals` | List improvement proposals | `--status`, `--domain`, `--limit` |
@@ -439,6 +440,7 @@ looms workflow <subcommand> [flags]
 |------------|-------------|
 | `validate <file>` | Validate a workflow YAML file |
 | `run <file>` | Execute a workflow from YAML file |
+| `resume <file> [checkpoint-file]` | Resume a workflow that suspended, from its checkpoint file or, with `--workflow-id`, from the storage backend |
 | `list [directory]` | List available workflow files |
 
 **Flags (run):**
@@ -448,6 +450,44 @@ looms workflow <subcommand> [flags]
 | `--threads` | stringSlice | `[]` | Comma-separated thread IDs to register |
 | `--dry-run` | bool | `false` | Validate without executing |
 | `--timeout` | int | `3600` | Execution timeout in seconds |
+| `--suspend-to` | string | `""` | Write the checkpoint to this file when the run suspends (default: `<workflow>.checkpoint.pb`); also turns off interactive gate prompts |
+| `--user` | string | `""` | Tenant user ID that owns the workflow checkpoint in the storage backend (required on Postgres) |
+| `--trust` | bool | `false` | Run the file as your own although it is in the saved-workflows folder (`$LOOM_DATA_DIR/workflows`). See "Trust" below |
+
+**Flags (resume):**
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--approve` | bool | `false` | Approve the pending gate and continue |
+| `--revise` | string | `""` | Request a revision with this feedback |
+| `--reject` | bool | `false` | Reject the pending gate and end the workflow |
+| `--workflow-id` | string | `""` | Read the checkpoint stored under this ID in the storage backend, instead of a checkpoint file |
+| `--timeout` | int | `3600` | Execution timeout in seconds |
+| `--suspend-to` | string | `""` | Write the next checkpoint to this file if the run suspends again |
+| `--user` | string | `""` | Tenant user ID that owns the checkpoint (Postgres) |
+| `--trust` | bool | `false` | As for `run`: resume the file as your own although it is in the saved-workflows folder |
+
+Give exactly one of `--approve`, `--revise` and `--reject`.
+
+**Trust.** `looms workflow run` and `looms workflow resume` trust only the
+workflow file named on the command line. Its tool states, edge hooks and
+computed destinations, and those of a child written inline into it, run with
+the tools of the workflow's agents as configured
+(`orchestration.PatternPolicy.Operator`). Two kinds of workflow are not
+trusted, and their tool states may call only the tools in
+`workflows.remote_tool_state_tools` (default: none), with
+`tools.permissions.yolo` withheld:
+
+- a file in the saved-workflows folder, `$LOOM_DATA_DIR/workflows`, unless the
+  command is given `--trust`. The weaver's `create_workflow` and
+  `update_workflow` write that folder, and a remote caller of `looms serve`
+  can reach them. The command resolves symlinks before it compares the
+  file's folder with that folder, and prints a `Trust: remote` line for such
+  a file.
+- a saved workflow that a delegate state names, and every child beneath it.
+  `--trust` does not change this.
+
+A refused workflow names `workflows.remote_tool_state_tools` and `--trust`.
 
 **Flags (list):**
 
@@ -504,12 +544,17 @@ For a state machine, `looms workflow run` does these things:
   `execution_log.enabled: true` turns the log on for every other pattern too.
 - It runs tool states, edge hooks and computed destinations with the tools of
   the workflow's own agents: the agents that the machine names. The call goes
-  through the admission chain of the agent that has the tool. A local file is
-  the operator's own run (`orchestration.PatternPolicy.Operator`), so these
-  calls are not held to `workflows.remote_tool_state_tools`. A machine that
-  names a tool that none of its agents has is refused before any state runs.
+  through the admission chain of the agent that has the tool. The file named
+  on the command line is the operator's own run
+  (`orchestration.PatternPolicy.Operator`), so these calls are not held to
+  `workflows.remote_tool_state_tools`, unless the file is in the
+  saved-workflows folder and `--trust` is not given (see "Trust" above). A
+  machine that names a tool that none of its agents has is refused before any
+  state runs.
 - It finds a delegate state's named workflow (`delegate: {workflow: <name>}`)
-  as `$LOOM_DATA_DIR/workflows/<name>.yaml`.
+  as `$LOOM_DATA_DIR/workflows/<name>.yaml`. That workflow is not the
+  operator's own: its tool states are held to
+  `workflows.remote_tool_state_tools`.
 - It holds the machine's `dir`, and the folder its agent steps work in, to the
   folders of `workflows.dir_roots` in `looms.yaml` (default: `LOOM_DATA_DIR`
   only). A relative `dir` is placed under the first folder. A machine outside

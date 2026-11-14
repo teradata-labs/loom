@@ -43,8 +43,19 @@ import (
 // runs. The zero value is the safe one: a machine's dir must be under
 // LOOM_DATA_DIR, its tool states, edge hooks and computed destinations may
 // run no tool (RemoteTools is empty), and YOLO mode is withheld from every
-// call they make. A host that runs a definition of the operator's own sets
-// Operator; looms workflow run does this for a local file.
+// call they make. A host that hands the orchestrator a definition of the
+// operator's own sets Operator; looms workflow run does this for the file
+// named on its command line.
+//
+// Trust belongs to a definition, not to the orchestrator. Operator covers
+// only the definitions the host hands to ExecutePattern and ResumeWorkflow,
+// and the children written inline into them. A definition that the
+// WorkflowResolver returns (a delegate state that names a workflow) is never
+// the operator's, and neither is anything beneath it: a saved workflow can be
+// written by a remote caller (the weaver's create_workflow and
+// update_workflow write that folder). A host that runs definitions of both
+// kinds uses one orchestrator for each kind, as pkg/server does for each
+// request.
 type PatternPolicy struct {
 	// DirRoots are the folders a machine's dir, and the folder its agent
 	// steps work in, must be in after symlinks are resolved. A relative dir
@@ -52,12 +63,14 @@ type PatternPolicy struct {
 	// is held to it, whatever its source.
 	DirRoots []string
 
-	// Operator says the machines this orchestrator runs are the operator's
-	// own, for example a local file that looms workflow run reads. An
-	// operator's machine's tool states run every tool its agents have, under
-	// each agent's permission checker as configured, YOLO included. When it
-	// is false (the default), the machines are taken to come from a remote
-	// caller: their tool states, edge hooks and computed destinations may run
+	// Operator says the definitions the host hands this orchestrator are the
+	// operator's own, for example the file that looms workflow run reads. The
+	// tool states of such a machine, and of a child written inline into it,
+	// run every tool its agents have, under each agent's permission checker
+	// as configured, YOLO included. A child found by name (WorkflowResolver)
+	// is not covered, whatever this says. When it is false (the default), or
+	// for a child found by name, the machine is taken to come from a remote
+	// caller: its tool states, edge hooks and computed destinations may run
 	// only the tools RemoteTools names, and each call is held to the lending
 	// agent's permission checker with YOLO mode withheld
 	// (shuttle.WithoutYOLO). Set it only for definitions that no remote
@@ -103,8 +116,7 @@ func (o *Orchestrator) SetPatternPolicy(p PatternPolicy) {
 	p.warnUnresolvedRoots(o.logger)
 }
 
-// patternPolicy is a copy of the host's policy. validate, agentDir and tools
-// read it.
+// patternPolicy is a copy of the host's policy. policyFor reads it.
 func (o *Orchestrator) patternPolicy() PatternPolicy {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -112,6 +124,36 @@ func (o *Orchestrator) patternPolicy() PatternPolicy {
 	p.DirRoots = append([]string(nil), p.DirRoots...)
 	p.RemoteTools = append([]string(nil), p.RemoteTools...)
 	return p
+}
+
+// policyFor is the policy of the machine walked under ctx: the host's policy,
+// with Operator cleared when the machine is a definition the WorkflowResolver
+// returned or a child beneath one (foundByName). validate, agentDir and tools
+// read it, so the trust a host gives a definition does not reach a saved
+// workflow that the definition names.
+func (o *Orchestrator) policyFor(ctx context.Context) PatternPolicy {
+	p := o.patternPolicy()
+	if foundByName(ctx) {
+		p.Operator = false
+	}
+	return p
+}
+
+// byNameKey marks a context as walking a definition the WorkflowResolver
+// returned, at any depth beneath it.
+type byNameKey struct{}
+
+// withFoundByName is ctx for the children of a definition found by name.
+// childOf sets it when it resolves a delegate state's workflow name.
+func withFoundByName(ctx context.Context) context.Context {
+	return context.WithValue(ctx, byNameKey{}, true)
+}
+
+// foundByName reports whether ctx walks a definition found by name, or a child
+// beneath one. policyFor reads it.
+func foundByName(ctx context.Context) bool {
+	v, _ := ctx.Value(byNameKey{}).(bool)
+	return v
 }
 
 // roots are the allowed folders, absolute and with symlinks resolved. A root

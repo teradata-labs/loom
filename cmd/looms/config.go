@@ -1057,28 +1057,46 @@ type WorkflowsConfig struct {
 	// ExecuteWorkflow or StreamWorkflow pattern, a saved workflow (the
 	// weaver's create_workflow writes them), and a schedule. A listed tool
 	// still goes through the lending agent's permission checker, with
-	// tools.permissions.yolo withheld. looms workflow run is the operator's
-	// own run (orchestration.PatternPolicy.Operator) and is not held to this
-	// list.
+	// tools.permissions.yolo withheld. looms workflow run holds a workflow to
+	// this list too when the workflow is not the operator's own: a saved
+	// workflow that a delegate state names, and a file in the saved-workflows
+	// folder named without --trust (workflowFileTrusted). The file it is
+	// given otherwise is the operator's own run
+	// (orchestration.PatternPolicy.Operator) and is not held to this list.
 	RemoteToolStateTools []string `mapstructure:"remote_tool_state_tools"`
 }
 
 // patternPolicy is the orchestration.PatternPolicy of this install, with the
-// remedy texts of looms serve. configFile is the file serve loaded; "" names
-// the first place serve looks. operator marks the workflows as the
-// operator's own (looms workflow run on a local file); looms serve passes
-// false.
-func (w WorkflowsConfig) patternPolicy(configFile string, operator bool) orchestration.PatternPolicy {
+// remedy texts of the command that runs it. configFile is the file the
+// command loaded; "" names the first place it looks. forRun picks the remedy
+// of looms workflow run; looms serve passes false. Operator is never set
+// here: looms workflow run sets it for the file it was given when
+// workflowFileTrusted says so, and looms serve never sets it.
+func (w WorkflowsConfig) patternPolicy(configFile string, forRun bool) orchestration.PatternPolicy {
 	if configFile == "" {
 		configFile = filepath.Join(loomconfig.GetLoomDataDir(), DefaultConfigFileName+".yaml")
 	}
+	toolsRemedy := fmt.Sprintf("add the tool to workflows.remote_tool_state_tools in %s and restart looms serve", configFile)
+	if forRun {
+		toolsRemedy = fmt.Sprintf("add the tool to workflows.remote_tool_state_tools in %s; a saved workflow that a delegate state names is always held to this list, "+
+			"and a file in the saved-workflows folder is held to it unless looms workflow run is given --trust", configFile)
+	}
 	return orchestration.PatternPolicy{
 		DirRoots:          append([]string(nil), w.DirRoots...),
-		Operator:          operator,
 		RemoteTools:       append([]string(nil), w.RemoteToolStateTools...),
 		DirRootsRemedy:    fmt.Sprintf("add the folder to workflows.dir_roots in %s (default: LOOM_DATA_DIR only)", configFile),
-		RemoteToolsRemedy: fmt.Sprintf("add the tool to workflows.remote_tool_state_tools in %s and restart looms serve", configFile),
+		RemoteToolsRemedy: toolsRemedy,
 	}
+}
+
+// runPolicy is the policy looms workflow run builds its orchestrator with:
+// the install's policy with the remedy of looms workflow run, and Operator
+// set when the file named on the command line is the operator's own
+// (trusted, from workflowFileTrusted). startOrchestrator calls it.
+func runPolicy(w WorkflowsConfig, configFile string, trusted bool) orchestration.PatternPolicy {
+	p := w.patternPolicy(configFile, true)
+	p.Operator = trusted
+	return p
 }
 
 // SchedulerConfig holds workflow scheduler configuration.

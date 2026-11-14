@@ -96,7 +96,7 @@ func NewStateMachineExecutor(orchestrator *Orchestrator, pattern *loomv1.StateMa
 // that only another workflow on the same orchestrator names. It is nil when
 // the orchestrator has no executor.
 func (e *StateMachineExecutor) tools(ctx context.Context) ToolExecutor {
-	return e.orchestrator.patternPolicy().guard(toolsFor(ctx, e.orchestrator.toolExecutor, e.pattern), e.orchestrator.logger)
+	return e.orchestrator.policyFor(ctx).guard(toolsFor(ctx, e.orchestrator.toolExecutor, e.pattern), e.orchestrator.logger)
 }
 
 // machineState is the walk state of a run. It is built fresh by Execute and
@@ -1297,7 +1297,7 @@ func (e *StateMachineExecutor) agentDir(ctx context.Context, vars map[string]str
 	if strings.ContainsAny(dir, "{}") {
 		return "", fmt.Errorf("agent_dir %q names a variable this run does not have", declared)
 	}
-	policy := e.orchestrator.patternPolicy()
+	policy := e.orchestrator.policyFor(ctx)
 	if !filepath.IsAbs(dir) {
 		if dir != "" && !filepath.IsLocal(dir) {
 			return "", fmt.Errorf("agent_dir %q is %q, which is not under the run's folder", declared, dir)
@@ -1867,7 +1867,7 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	// parent's folder can lead out of it. A machine's dir is held to the
 	// allowed folders whatever its source; a remote machine's tool states
 	// are held to the tools the host listed.
-	policy := e.orchestrator.patternPolicy()
+	policy := e.orchestrator.policyFor(ctx)
 	if e.dir != "" {
 		dir, err := policy.placeDir(e.dir)
 		if err != nil {
