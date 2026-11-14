@@ -15,6 +15,7 @@
 package orchestration
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -464,12 +466,20 @@ func listEntryOf(raw json.RawMessage) (listEntry, error) {
 		return listEntry{Item: item}, nil
 	}
 	var obj map[string]any
-	if !strings.HasPrefix(text, "{") || json.Unmarshal(raw, &obj) != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !strings.HasPrefix(text, "{") || dec.Decode(&obj) != nil {
 		return listEntry{}, fmt.Errorf("an entry is a string or an object, not %s", firstLineOf(text))
 	}
 	en := listEntry{Vars: map[string]string{}}
 	for k, v := range obj {
-		value := strings.TrimSpace(fmt.Sprint(v))
+		value, present, err := entryField(k, v)
+		if err != nil {
+			return listEntry{}, err
+		}
+		if !present {
+			continue
+		}
 		switch k {
 		case "item":
 			en.Item = value
@@ -483,6 +493,34 @@ func listEntryOf(raw json.RawMessage) (listEntry, error) {
 		return listEntry{}, errors.New(`the entry has no "item"`)
 	}
 	return en, nil
+}
+
+// entryField is the text of field k of a list entry object. A JSON null is
+// an absent field (present is false): a model often writes null for a field
+// it has no value for, and its text "<nil>" would name a child or a folder.
+// "item" and "dir" must be a string, or for "item" a number; any other field
+// may also be true or false. An object or an array is refused: its Go text
+// ("map[...]") is not what the model wrote. listEntryOf calls it.
+func entryField(k string, v any) (value string, present bool, err error) {
+	switch x := v.(type) {
+	case nil:
+		return "", false, nil
+	case string:
+		value = strings.TrimSpace(x)
+	case json.Number:
+		if k == "dir" {
+			return "", false, fmt.Errorf("%q is a number, not a folder", k)
+		}
+		value = x.String()
+	case bool:
+		if k == "item" || k == "dir" {
+			return "", false, fmt.Errorf("%q is true or false, not a string", k)
+		}
+		value = strconv.FormatBool(x)
+	default:
+		return "", false, fmt.Errorf("%q is an object or an array, not a string", k)
+	}
+	return value, true, nil
 }
 
 // childBudget divides what the parent has left between the children still to

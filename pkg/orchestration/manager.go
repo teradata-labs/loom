@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
 
@@ -270,15 +271,27 @@ func walkOrder(sm *loomv1.StateMachinePattern) []string {
 	return append(out, rest...)
 }
 
-// firstLineOf is a prompt's first line of words, short enough for a map.
+// firstLineMax is the most bytes of a line firstLineOf keeps.
+const firstLineMax = 140
+
+// firstLineOf is a prompt's first line of words, short enough for a map. The
+// manager's step map and the refusal of a list entry use it; the second
+// carries a model's words into a checkpoint's error and a result's output,
+// which are proto strings and must be valid UTF-8. A line longer than
+// firstLineMax bytes is cut at the last rune that starts at or before it, so
+// a character is never split.
 func firstLineOf(prompt string) string {
 	for _, line := range strings.Split(prompt, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		if len(line) > 140 {
-			line = line[:140] + "…"
+		if len(line) > firstLineMax {
+			cut := firstLineMax
+			for cut > 0 && !utf8.RuneStart(line[cut]) {
+				cut--
+			}
+			line = line[:cut] + "…"
 		}
 		return line
 	}
