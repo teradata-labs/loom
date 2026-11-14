@@ -99,7 +99,7 @@ func innermost(ckpt *loomv1.WorkflowCheckpoint) *loomv1.WorkflowCheckpoint {
 func TestASeatAtAnyDepthCanSayItCannotDoTheWork(t *testing.T) {
 	store := machineStore(t)
 	model := &blockedThenTold{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("tester", machineAgent(t, "tester", store, model))
 	p := threeDeep()
 

@@ -156,7 +156,7 @@ func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 func TestAStateTakenUpAgainIsRecordedWithBothAttempts(t *testing.T) {
 	store := machineStore(t)
 	records := &stepRecords{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
 	orch.RegisterAgent("worker", costedAgent(t, "worker", store, script(
 		call{tool: "look", cost: 0.30}, // works a while…
 		outage(),                       // …and the model goes away
@@ -186,7 +186,7 @@ func TestAStateTakenUpAgainIsRecordedWithBothAttempts(t *testing.T) {
 func TestAStateThatCouldNotRunRecordsNothingTwice(t *testing.T) {
 	store := machineStore(t)
 	records := &stepRecords{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
 	orch.RegisterAgent("reviewer", costedAgent(t, "reviewer", store, call{say: "reviewed\nescalate", cost: 0.51}))
 	orch.RegisterAgent("manager", costedAgent(t, "manager", store, script(
 		outage(), // its first call finds the credentials expired
@@ -241,7 +241,7 @@ func (f *twiceParked) Execute(_ context.Context, name string, params map[string]
 func TestAChildTakenUpAgainIsCountedOnceInItsParent(t *testing.T) {
 	store := machineStore(t)
 	records := &stepRecords{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: &twiceParked{looked: map[string]int{}}, RunObserver: records})
 	orch.RegisterAgent("doer", costedAgent(t, "doer", store, call{say: "did it\ndone", cost: 0.50}))
 	orch.RegisterAgent("finisher", costedAgent(t, "finisher", store, call{say: "finished\ndone", cost: 0.25}))
@@ -292,7 +292,7 @@ func TestAChildTakenUpAgainIsCountedOnceInItsParent(t *testing.T) {
 func TestAGateIsRecordedOnce(t *testing.T) {
 	store := machineStore(t)
 	records := &stepRecords{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
 	orch.RegisterAgent("writer", costedAgent(t, "writer", store, call{say: "drafted\nready", cost: 0.40}))
 	p := wrap(&loomv1.StateMachinePattern{EntryState: "DRAFT", States: map[string]*loomv1.WorkflowState{
 		"DRAFT": {Body: &loomv1.WorkflowState_Agent{Agent: &loomv1.AgentState{AgentId: "writer"}},
@@ -315,7 +315,7 @@ func TestAGateIsRecordedOnce(t *testing.T) {
 func TestARestatedSignalIsTheSameVisit(t *testing.T) {
 	store := machineStore(t)
 	records := &stepRecords{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
 	orch.RegisterAgent("worker", costedAgent(t, "worker", store,
 		call{say: "all of it is done", cost: 0.30},
 		call{say: "done\nnext", cost: 0.20},
@@ -338,7 +338,7 @@ func TestARestatedSignalIsTheSameVisit(t *testing.T) {
 func TestAnEscalatedStateRunAgainIsASecondVisit(t *testing.T) {
 	store := machineStore(t)
 	records := &stepRecords{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
 	orch.RegisterAgent("worker", costedAgent(t, "worker", store,
 		call{say: "stuck\nescalate", cost: 0.30},
 		call{say: "done\nnext", cost: 0.20},
@@ -364,7 +364,7 @@ func TestAnEscalatedStateRunAgainIsASecondVisit(t *testing.T) {
 func TestARestatedPayloadIsTheSameVisit(t *testing.T) {
 	store := machineStore(t)
 	records := &stepRecords{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: records})
 	orch.RegisterAgent("worker", costedAgent(t, "worker", store,
 		call{say: "found it\n{\"signal\":\"next\"}", cost: 0.30},
 		call{say: "{\"signal\":\"next\",\"problem\":\"the port is taken\"}", cost: 0.20},
@@ -391,7 +391,7 @@ func TestAStateSentBackAtItsGateIsASecondVisit(t *testing.T) {
 		{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: "shorter"},
 		{Action: loomv1.GateAction_GATE_ACTION_APPROVE},
 	}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		RunObserver: records, HITLHandler: handler})
 	orch.RegisterAgent("writer", costedAgent(t, "writer", store,
 		call{say: "drafted\nready", cost: 0.40},

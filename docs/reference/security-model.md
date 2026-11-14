@@ -219,6 +219,15 @@ workflow (by `workflow_ref`, or named by a delegate state; the weaver's
 workflow run` on a file is the operator's own run: its tool states use the
 agents' tools as configured. Both are held to `workflows.dir_roots`.
 
+**Embedders.** The zero value of `orchestration.PatternPolicy` is the
+remote case: tool states, edge hooks and computed destinations may call no
+tool (`RemoteTools` is empty), and YOLO mode is withheld from every call
+they make. An embedder that builds its own orchestrator and sets no policy
+gets this default. To give a machine its agents' tools as configured, set
+`PatternPolicy.Operator`, and set it only for definitions that no remote
+caller can write. `looms workflow run` sets it for a local file. `pkg/server`
+clears it on every orchestrator it builds, whatever the host passes.
+
 **Permission checks.** A listed tool of a remote workflow goes through the
 lending agent's admission chain and permission checker. `tools.permissions.yolo`
 does not let such a call past `disabled_tools` or `require_approval`

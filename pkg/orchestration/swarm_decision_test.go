@@ -44,7 +44,7 @@ func runTiedSwarm(t *testing.T, judge *agent.Agent) (*loomv1.WorkflowResult, err
 // runTiedSwarmQuestion is runTiedSwarm with the swarm question given.
 func runTiedSwarmQuestion(t *testing.T, judge *agent.Agent, question string) (*loomv1.WorkflowResult, error) {
 	t.Helper()
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	votes := []string{
 		"VOTE: PostgreSQL\nCONFIDENCE: 0.8\nREASONING: ACID compliance",
 		"VOTE: PostgreSQL\nCONFIDENCE: 0.9\nREASONING: Mature ecosystem",

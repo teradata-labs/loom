@@ -60,10 +60,11 @@ func TestDelegate_AChildReportsWhatItWasGivenAmongItsVars(t *testing.T) {
 	tools := newFanTools("alpha")
 	witness := &varsWitness{}
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
-		RunObserver:  witness,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
+		RunObserver:   witness,
 	})
 	pattern := fanPattern("alpha")
 	fan := pattern.GetStateMachine().States["FAN"].GetDelegate()

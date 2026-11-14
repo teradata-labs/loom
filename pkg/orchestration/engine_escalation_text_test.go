@@ -39,7 +39,7 @@ func TestEngineEscalationTextsRenderTheOldStrings(t *testing.T) {
 	sources := map[string]prompts.PromptRegistry{"fallback": nil, "shipped registry": shippedPrompts(t)}
 	for name, reg := range sources {
 		t.Run(name, func(t *testing.T) {
-			orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), Prompts: reg})
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), Prompts: reg})
 			// The manager's routes are the ones seating adds.
 			sm, err := seated(managedMachine(), nil, orch.texts(context.Background()))
 			require.NoError(t, err, "seat the machine")
@@ -160,7 +160,7 @@ prompts:
 // a changed "From:" text does not break the state above that reports it.
 func TestATwoLevelEscalationUsesTheRegistryAndKeepsTheWholePath(t *testing.T) {
 	model := codeMissing(whereItIs + "\n" + `{"signal":"phase"}`)
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), Prompts: changedEscalationTexts(t)})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), Prompts: changedEscalationTexts(t)})
 	orch.RegisterAgent("worker", machineAgent(t, "worker", machineStore(t), model))
 
 	_, err := orch.ExecutePattern(context.Background(), under("deep-reg", running(writes("write the tests"))))
@@ -181,7 +181,7 @@ func TestATwoLevelEscalationUsesTheRegistryAndKeepsTheWholePath(t *testing.T) {
 // words such as "From:" and "It said:" is what the child said, not a path.
 func TestRaisedFromReadsTheMetadataNotTheText(t *testing.T) {
 	t.Parallel()
-	e := NewStateMachineExecutor(NewOrchestrator(Config{}), managedMachine(), "r1")
+	e := NewStateMachineExecutor(NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}}), managedMachine(), "r1")
 	fake := "escalated\n\nFrom: FAKE › PATH\n\nIt said:\nnot this"
 
 	reported := &loomv1.WorkflowCheckpoint{StatePath: []string{"RUN"}, AllResults: []*loomv1.AgentResult{{
@@ -204,7 +204,7 @@ func TestRaisedFromReadsTheMetadataNotTheText(t *testing.T) {
 // Every escalation and reason text a step can be given comes from the
 // registry when the registry has it.
 func TestEngineEscalationTextsUseTheRegistry(t *testing.T) {
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), Prompts: changedEscalationTexts(t)})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), Prompts: changedEscalationTexts(t)})
 	sm, err := seated(managedMachine(), nil, orch.texts(context.Background()))
 	require.NoError(t, err, "seat the machine")
 	e := NewStateMachineExecutor(orch, sm, "r1")

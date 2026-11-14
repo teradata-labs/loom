@@ -77,7 +77,7 @@ func oneStep(step string) *loomv1.WorkflowPattern {
 
 func orchestratorOn(t *testing.T, model *answers, kept *shelf) *Orchestrator {
 	t.Helper()
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), WorkflowResolver: kept.find})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), WorkflowResolver: kept.find})
 	orch.RegisterAgent("worker", machineAgent(t, "worker", machineStore(t), model))
 	return orch
 }

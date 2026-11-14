@@ -57,7 +57,7 @@ func TestAnEdgeCheckpointReachesTheHostAndResumes(t *testing.T) {
 	t.Parallel()
 	host := &keepsCheckpoints{}
 	tools := each{"plan": "planned", "build": "built"}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: tools, RunObserver: host})
 	p := wrap(&loomv1.StateMachinePattern{
 		EntryState: "PLAN",
@@ -84,7 +84,7 @@ func TestAnEdgeCheckpointReachesTheHostAndResumes(t *testing.T) {
 	// does not run again.
 	again := each{"plan": "planned", "build": "built"}
 	ran := &countingTools{inner: again}
-	orch2 := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: ran})
+	orch2 := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: ran})
 	resumed, err := orch2.ResumeWorkflow(context.Background(), p, ckpt,
 		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
 	require.NoError(t, err)

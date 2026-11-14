@@ -184,8 +184,9 @@ func TestSwarmPattern(t *testing.T) {
 			tracer := observability.NewNoOpTracer()
 
 			orchestrator := NewOrchestrator(Config{
-				Logger: logger,
-				Tracer: tracer,
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        logger,
+				Tracer:        tracer,
 			})
 
 			// Create mock agents
@@ -352,8 +353,9 @@ func TestSwarmCostTracking(t *testing.T) {
 	tracer := observability.NewNoOpTracer()
 
 	orchestrator := NewOrchestrator(Config{
-		Logger: logger,
-		Tracer: tracer,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        logger,
+		Tracer:        tracer,
 	})
 
 	// Create 3 agents with known costs
@@ -427,8 +429,9 @@ func TestSwarmErrorHandling(t *testing.T) {
 			tracer := observability.NewNoOpTracer()
 
 			orchestrator := NewOrchestrator(Config{
-				Logger: logger,
-				Tracer: tracer,
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        logger,
+				Tracer:        tracer,
 			})
 
 			if tt.setupFunc != nil {
@@ -458,8 +461,9 @@ func TestSwarmConcurrentVoting(t *testing.T) {
 	tracer := observability.NewNoOpTracer()
 
 	orchestrator := NewOrchestrator(Config{
-		Logger: logger,
-		Tracer: tracer,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        logger,
+		Tracer:        tracer,
 	})
 
 	// Create 5 agents
@@ -499,8 +503,9 @@ func TestSwarmCollaborativeVoting(t *testing.T) {
 	tracer := observability.NewNoOpTracer()
 
 	orchestrator := NewOrchestrator(Config{
-		Logger: logger,
-		Tracer: tracer,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        logger,
+		Tracer:        tracer,
 	})
 
 	// Create agents with sequential responses that might be influenced by previous votes
@@ -545,8 +550,9 @@ func TestSwarmJudgeTieBreaker(t *testing.T) {
 	tracer := observability.NewNoOpTracer()
 
 	orchestrator := NewOrchestrator(Config{
-		Logger: logger,
-		Tracer: tracer,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        logger,
+		Tracer:        tracer,
 	})
 
 	// Create agents with a tie
@@ -596,8 +602,9 @@ func TestSwarmMetadata(t *testing.T) {
 	tracer := observability.NewNoOpTracer()
 
 	orchestrator := NewOrchestrator(Config{
-		Logger: logger,
-		Tracer: tracer,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        logger,
+		Tracer:        tracer,
 	})
 
 	// Create agents

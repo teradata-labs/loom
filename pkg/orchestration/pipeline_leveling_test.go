@@ -24,8 +24,9 @@ import (
 func newLevelingTestOrchestrator(t *testing.T) *Orchestrator {
 	t.Helper()
 	return NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 }
 

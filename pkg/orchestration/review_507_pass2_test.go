@@ -38,7 +38,7 @@ func TestDismissAllMatchesTheRunsOwnSeatsExactly(t *testing.T) {
 	store := machineStore(t)
 	dev := machineAgent(t, "dev", store, &hearingLLM{})
 	lead := machineAgent(t, "dev-lead", store, &hearingLLM{})
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("dev", dev)
 	orch.RegisterAgent("dev-lead", lead)
 
@@ -92,9 +92,10 @@ func TestListState_AnEntryWithNoItemStopsTheState(t *testing.T) {
 	t.Parallel()
 	tools := newListTools(`{"signal": "listed", "repos": [{"item": "alpha"}, {"name": "beta"}]}`)
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 	_, err := orch.ExecutePattern(context.Background(), listPattern(false))
 	require.Error(t, err, "a list with an unusable entry must not run to done")
@@ -190,10 +191,11 @@ func TestARunObserverMayKeepTheVarsItIsHanded(t *testing.T) {
 	p := listPattern(false)
 	p.GetStateMachine().States["FAN"].GetDelegate().MaxParallel = 2
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
-		RunObserver:  keeper,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
+		RunObserver:   keeper,
 	})
 	_, err := orch.ExecutePattern(context.Background(), p)
 	require.NoError(t, err, "the run must finish")
@@ -277,9 +279,10 @@ func TestTwoRunsWithOneIDOnOneOrchestratorEachWalkTheirChildren(t *testing.T) {
 	t.Parallel()
 	tools := newOverlapTools()
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 
 	errs := make([]error, 2)

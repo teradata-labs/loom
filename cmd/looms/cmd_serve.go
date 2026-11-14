@@ -2854,7 +2854,7 @@ func runServe(cmd *cobra.Command, args []string) {
 	// the folders of workflows.dir_roots, and the tools of
 	// workflows.remote_tool_state_tools (default none). The server marks them
 	// remote.
-	loomService.SetWorkflowPatternPolicy(config.Workflows.patternPolicy(configFileUsed, true))
+	loomService.SetWorkflowPatternPolicy(config.Workflows.patternPolicy(configFileUsed, false))
 	// The state-machine engine reads its text from the same prompt registry
 	// as the agents (nil: the Go defaults).
 	loomService.SetWorkflowPrompts(promptRegistry)
@@ -3220,7 +3220,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			Prompts:          promptRegistry,
 			// A schedule can be created over RPC, and its workflow file can be
 			// written by the weaver: a scheduled workflow is a remote one.
-			PatternPolicy: config.Workflows.patternPolicy(configFileUsed, true),
+			PatternPolicy: config.Workflows.patternPolicy(configFileUsed, false),
 		})
 		// A scheduled state machine's tool states run with the tools of the
 		// agents that the machine names (orchestration.AgentTools). This

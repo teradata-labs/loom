@@ -34,9 +34,10 @@ func TestIterativePipeline_BasicExecution(t *testing.T) {
 
 	// Create orchestrator
 	orchestrator := NewOrchestrator(Config{
-		LLMProvider: llm,
-		Tracer:      tracer,
-		Logger:      logger,
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   llm,
+		Tracer:        tracer,
+		Logger:        logger,
 	})
 
 	orchestrator.RegisterAgent("stage1", agent1)
@@ -103,10 +104,11 @@ func TestIterativePipeline_WithRestartCoordination(t *testing.T) {
 
 	// Create orchestrator with MessageBus
 	orchestrator := NewOrchestrator(Config{
-		LLMProvider: llm,
-		Tracer:      tracer,
-		Logger:      logger,
-		MessageBus:  messageBus,
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   llm,
+		Tracer:        tracer,
+		Logger:        logger,
+		MessageBus:    messageBus,
 	})
 
 	orchestrator.RegisterAgent("stage1", agent1)
@@ -213,9 +215,10 @@ func TestIterativePipeline_RestartValidation(t *testing.T) {
 	tracer := observability.NewNoOpTracer()
 
 	orchestrator := NewOrchestrator(Config{
-		LLMProvider: newMockLLMProvider(),
-		Tracer:      tracer,
-		Logger:      logger,
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   newMockLLMProvider(),
+		Tracer:        tracer,
+		Logger:        logger,
 	})
 
 	tests := []struct {
@@ -358,10 +361,11 @@ func TestIterativePipeline_MaxIterations(t *testing.T) {
 	agent1 := createMockAgent(t, "stage1", llm)
 
 	orchestrator := NewOrchestrator(Config{
-		LLMProvider: llm,
-		Tracer:      tracer,
-		Logger:      logger,
-		MessageBus:  messageBus,
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   llm,
+		Tracer:        tracer,
+		Logger:        logger,
+		MessageBus:    messageBus,
 	})
 
 	orchestrator.RegisterAgent("stage1", agent1)
@@ -418,10 +422,11 @@ func TestIterativePipeline_Cooldown(t *testing.T) {
 	agent2 := createMockAgent(t, "stage2", llm)
 
 	orchestrator := NewOrchestrator(Config{
-		LLMProvider: llm,
-		Tracer:      tracer,
-		Logger:      logger,
-		MessageBus:  messageBus,
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   llm,
+		Tracer:        tracer,
+		Logger:        logger,
+		MessageBus:    messageBus,
 	})
 
 	orchestrator.RegisterAgent("stage1", agent1)
@@ -465,9 +470,10 @@ func TestIterativePipeline_FallbackToStandardPipeline(t *testing.T) {
 	agent2 := createMockAgent(t, "stage2", llm)
 
 	orchestrator := NewOrchestrator(Config{
-		LLMProvider: llm,
-		Tracer:      tracer,
-		Logger:      logger,
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   llm,
+		Tracer:        tracer,
+		Logger:        logger,
 	})
 
 	orchestrator.RegisterAgent("stage1", agent1)
@@ -510,9 +516,10 @@ func TestIterativePipeline_Instrumentation(t *testing.T) {
 	agent2 := createMockAgent(t, "stage2", llm)
 
 	orchestrator := NewOrchestrator(Config{
-		LLMProvider: llm,
-		Tracer:      tracer,
-		Logger:      logger,
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   llm,
+		Tracer:        tracer,
+		Logger:        logger,
 	})
 
 	orchestrator.RegisterAgent("stage1", agent1)

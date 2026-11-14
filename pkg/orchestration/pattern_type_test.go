@@ -65,8 +65,9 @@ func TestAStateMachineReportsItsPatternTypeInProgress(t *testing.T) {
 	var mu sync.Mutex
 	var types []string
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 		ProgressCallback: func(ev WorkflowProgressEvent) {
 			mu.Lock()
 			defer mu.Unlock()

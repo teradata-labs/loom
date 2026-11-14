@@ -186,7 +186,7 @@ prompts:
 	assert.Equal(t, invalidResponse("x", "y"), sendBackText(texts, "x", "y"), "a text with a placeholder the engine does not fill falls back")
 	assert.Equal(t, engineTextDefaults[TextStepMapHeader], texts.render(TextStepMapHeader, nil), "a key the registry does not have falls back")
 
-	orch := NewOrchestrator(Config{Prompts: reg})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Prompts: reg})
 	assert.Equal(t, "Work in /w only.", orch.texts(context.Background()).render(TextWorkingFolder, map[string]string{"dir": "/w"}),
 		"Config.Prompts reaches the engine")
 	orch.SetPrompts(nil)

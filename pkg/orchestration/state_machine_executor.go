@@ -97,7 +97,7 @@ func NewStateMachineExecutor(orchestrator *Orchestrator, pattern *loomv1.StateMa
 // that only another workflow on the same orchestrator names. It is nil when
 // the orchestrator has no executor.
 func (e *StateMachineExecutor) tools(ctx context.Context) ToolExecutor {
-	return e.orchestrator.patternPolicy().guard(toolsFor(ctx, e.orchestrator.toolExecutor, e.pattern))
+	return e.orchestrator.patternPolicy().guard(toolsFor(ctx, e.orchestrator.toolExecutor, e.pattern), e.orchestrator.logger)
 }
 
 // machineState is the walk state of a run. It is built fresh by Execute and

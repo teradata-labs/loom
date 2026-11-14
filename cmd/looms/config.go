@@ -1059,21 +1059,23 @@ type WorkflowsConfig struct {
 	// weaver's create_workflow writes them), and a schedule. A listed tool
 	// still goes through the lending agent's permission checker, with
 	// tools.permissions.yolo withheld. looms workflow run is the operator's
-	// own run and is not held to this list.
+	// own run (orchestration.PatternPolicy.Operator) and is not held to this
+	// list.
 	RemoteToolStateTools []string `mapstructure:"remote_tool_state_tools"`
 }
 
 // patternPolicy is the orchestration.PatternPolicy of this install, with the
 // remedy texts of looms serve. configFile is the file serve loaded; "" names
-// the first place serve looks. remote marks the workflows as a remote
-// caller's (looms serve).
-func (w WorkflowsConfig) patternPolicy(configFile string, remote bool) orchestration.PatternPolicy {
+// the first place serve looks. operator marks the workflows as the
+// operator's own (looms workflow run on a local file); looms serve passes
+// false.
+func (w WorkflowsConfig) patternPolicy(configFile string, operator bool) orchestration.PatternPolicy {
 	if configFile == "" {
 		configFile = filepath.Join(loomconfig.GetLoomDataDir(), DefaultConfigFileName+".yaml")
 	}
 	return orchestration.PatternPolicy{
 		DirRoots:          append([]string(nil), w.DirRoots...),
-		Remote:            remote,
+		Operator:          operator,
 		RemoteTools:       append([]string(nil), w.RemoteToolStateTools...),
 		DirRootsRemedy:    fmt.Sprintf("add the folder to workflows.dir_roots in %s (default: LOOM_DATA_DIR only)", configFile),
 		RemoteToolsRemedy: fmt.Sprintf("add the tool to workflows.remote_tool_state_tools in %s and restart looms serve", configFile),

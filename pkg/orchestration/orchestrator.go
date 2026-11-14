@@ -249,10 +249,12 @@ type Config struct {
 
 	// PatternPolicy is what the host allows the state machines this
 	// orchestrator runs (optional): the folders a machine's dir may be in
-	// (default LOOM_DATA_DIR only, for every machine), and, for machines from
-	// a remote caller, the tools their tool states may run (default none).
-	// looms serve marks its orchestrators Remote and fills both lists from
-	// the workflows section of looms.yaml.
+	// (default LOOM_DATA_DIR only, for every machine), and the tools the
+	// tool states of a machine that is not the operator's may run (default
+	// none, with YOLO mode withheld). The zero value treats every machine as
+	// a remote caller's. looms workflow run sets PatternPolicy.Operator for
+	// a local file; looms serve never does, and fills both lists from the
+	// workflows section of looms.yaml.
 	PatternPolicy PatternPolicy
 }
 

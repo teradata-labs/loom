@@ -122,9 +122,10 @@ func TestDelegate_RunsOnePerItemInItsOwnDirectory(t *testing.T) {
 
 	tools := newFanTools("alpha\nbeta\ngamma")
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 
 	result, err := orch.ExecutePattern(context.Background(), fanPattern("alpha\nbeta\ngamma"))
@@ -144,9 +145,10 @@ func TestDelegate_ParkedChildParksTheSetAndFinishedChildrenAreNotRerun(t *testin
 
 	tools := newFanTools("alpha\nbeta\ngamma", "beta")
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 	pattern := fanPattern("alpha\nbeta\ngamma")
 
@@ -185,9 +187,10 @@ func TestDelegate_RefusesToStarveChildren(t *testing.T) {
 
 	tools := newFanTools("alpha\nbeta\ngamma")
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 
 	pattern := fanPattern("alpha\nbeta\ngamma")
@@ -208,9 +211,10 @@ func TestDelegate_SingleChildAnswersWithItsTerminal(t *testing.T) {
 
 	tools := newFanTools("")
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 
 	pattern := wrap(&loomv1.StateMachinePattern{
@@ -268,9 +272,10 @@ func TestDelegate_AChildIsToldItsItemAndTheConstantsItWasGiven(t *testing.T) {
 
 	tools := newFanTools("alpha\nbeta")
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 	pattern := fanPattern("alpha\nbeta")
 	fan := pattern.GetStateMachine().States["FAN"].GetDelegate()
@@ -322,9 +327,10 @@ func TestDelegate_AStoppedChildIsHeardWholeAndTakenUpWhereItStopped(t *testing.T
 
 	tools := &stopTools{told: map[string][]string{}}
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 	child := wrap(&loomv1.StateMachinePattern{
 		EntryState: "FIRST",

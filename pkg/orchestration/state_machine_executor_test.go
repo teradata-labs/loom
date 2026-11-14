@@ -189,9 +189,10 @@ func planCycleOrchestrator(t *testing.T, store *agent.SessionStore, handler HITL
 	reviewerLLM := newRecordingLLMProvider("needs work\ndeltas", "looks good\nconverged")
 
 	orch := NewOrchestrator(Config{
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
-		HITLHandler: handler,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		HITLHandler:   handler,
 	})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, devleadLLM))
 	orch.RegisterAgent("plan_reviewer", machineAgent(t, "plan_reviewer", store, reviewerLLM))
@@ -250,9 +251,10 @@ func TestStateMachine_ActionOnlyWalkCostsNothing(t *testing.T) {
 	}
 
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: actions,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  actions,
 	})
 
 	pattern := wrap(&loomv1.StateMachinePattern{
@@ -309,7 +311,7 @@ func TestStateMachine_ParksAndResumesCold(t *testing.T) {
 	revived := &loomv1.WorkflowCheckpoint{}
 	require.NoError(t, proto.Unmarshal(raw, revived))
 
-	orch2 := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch2 := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	devleadLLM2 := newRecordingLLMProvider("plan v2\nplanned")
 	reviewerLLM2 := newRecordingLLMProvider("looks good\nconverged")
 	orch2.RegisterAgent("devlead", machineAgent(t, "devlead", store, devleadLLM2))
@@ -360,9 +362,10 @@ func TestStateMachine_EdgeFiresHookDismissesAndAdvances(t *testing.T) {
 
 	leadLLM := newRecordingLLMProvider("accepting\naccepted")
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: actions,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  actions,
 	})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, leadLLM))
 
@@ -419,9 +422,10 @@ func TestStateMachine_AdvanceToUnknownStateFails(t *testing.T) {
 	actions.advances = map[string][]string{"advance:nowhere": {"NO_SUCH_STATE"}}
 
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: actions,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  actions,
 	})
 
 	pattern := wrap(&loomv1.StateMachinePattern{
@@ -456,7 +460,7 @@ func TestStateMachine_UnroutableSignalSuspends(t *testing.T) {
 	// egress, and the engine must not argue with it.
 	leadLLM := newRecordingLLMProvider("cannot proceed\nescalate")
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, leadLLM))
 
 	sm := &loomv1.StateMachinePattern{
@@ -507,7 +511,7 @@ func TestStateMachine_OffVocabularySignalIsRetriedOnce(t *testing.T) {
 	store := machineStore(t)
 	leadLLM := newRecordingLLMProvider("rambling with no signal\nbanana", "sorry\nplanned")
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, leadLLM))
 
 	pattern := wrap(&loomv1.StateMachinePattern{
@@ -543,7 +547,7 @@ func TestStateMachine_OffVocabularyRetryIsOfferedOnce(t *testing.T) {
 	store := machineStore(t)
 	leadLLM := newRecordingLLMProvider("no\nbanana", "still no\nkumquat")
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, leadLLM))
 
 	pattern := wrap(&loomv1.StateMachinePattern{
@@ -579,7 +583,7 @@ func TestStateMachine_SignalPayloadContractRetriesOnce(t *testing.T) {
 		`{"signal": "planned", "plan_path": "plan/v1.md"}`,
 	)
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, leadLLM))
 
 	pattern := wrap(&loomv1.StateMachinePattern{
@@ -635,9 +639,10 @@ func TestStateMachine_BubblingSignalRisesToTheOwningScope(t *testing.T) {
 	}}
 
 	orch := NewOrchestrator(Config{
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
-		HITLHandler: handler,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		HITLHandler:   handler,
 	})
 	orch.RegisterAgent("coder", machineAgent(t, "coder", store,
 		newRecordingLLMProvider("parked for a human\nhitl")))
@@ -685,7 +690,7 @@ func TestStateMachine_ApprovingACostCapGoesOnFromTheCappedStatesAnswer(t *testin
 	firstLLM := newRecordingLLMProvider("the plan is written\ngo", "must not be asked twice\ngo")
 	secondLLM := newRecordingLLMProvider("built from the plan\nstop")
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, firstLLM))
 	orch.RegisterAgent("builder", machineAgent(t, "builder", store, secondLLM))
 
@@ -747,7 +752,7 @@ func TestStateMachine_ValidationRejectsBrokenGraphs(t *testing.T) {
 	llm := newRecordingLLMProvider("x\ngo")
 
 	newOrch := func() *Orchestrator {
-		o := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+		o := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 		o.RegisterAgent("devlead", machineAgent(t, "devlead", store, llm))
 		return o
 	}
@@ -969,7 +974,7 @@ func TestStateMachine_NestedRunParksAndResumesInward(t *testing.T) {
 	coderLLM := newRecordingLLMProvider("task output\ndone")
 	leadLLM := newRecordingLLMProvider("accepting\naccepted")
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("coder", machineAgent(t, "coder", store, coderLLM))
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, leadLLM))
 
@@ -1086,9 +1091,10 @@ func TestStateMachine_LoadsFromYAMLAndWalks(t *testing.T) {
 	actions.signals = map[string]string{"publish": "published"}
 
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: actions,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  actions,
 	})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store,
 		newRecordingLLMProvider("plan v1\nplanned", "plan v2\nplanned")))
@@ -1188,7 +1194,7 @@ func TestStateMachine_NestsFourDeepAndResumesFromTheBottom(t *testing.T) {
 	})
 	cycle.WorkflowId = "deep-1"
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("coder", machineAgent(t, "coder", store,
 		newRecordingLLMProvider("the code\ncode-ready")))
 	orch.RegisterAgent("releaser", machineAgent(t, "releaser", store,

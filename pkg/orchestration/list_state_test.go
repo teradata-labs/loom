@@ -96,9 +96,10 @@ func listPattern(step bool) *loomv1.WorkflowPattern {
 func runList(t *testing.T, tools *listTools, p *loomv1.WorkflowPattern) {
 	t.Helper()
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 	_, err := orch.ExecutePattern(context.Background(), p)
 	require.NoError(t, err)
@@ -207,9 +208,10 @@ func TestListState_ASetOfOneRunsAgainWhenEnteredAgainAndItsConstantsAreSpelledFr
 		Route: map[string]*loomv1.Transition{"clear": to("DONE")},
 	}
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 	_, err := orch.ExecutePattern(WithRunVars(context.Background(), map[string]string{"ws": "/w"}), p)
 	var suspended *WorkflowSuspended
@@ -232,9 +234,10 @@ func TestListState_AnEntryFillsTheConstantsTheSpecDeclared(t *testing.T) {
 	fan.Vars = map[string]string{"repo": "", "parent_item": "{item}", "run": "{loom_run}"}
 	fan.Workflow.GetStateMachine().States["REVIEW"].GetTool().Params = map[string]string{"told": "{item} in {repo} of {parent_item} run {run} {secret}"}
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: tools,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  tools,
 	})
 	_, err := orch.ExecutePattern(WithRunVars(context.Background(), map[string]string{"item": "D-8"}), p)
 	require.NoError(t, err)

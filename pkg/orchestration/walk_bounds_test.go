@@ -64,7 +64,7 @@ func cycle(loopback []string) *loomv1.WorkflowPattern {
 func TestWalk_ACycleOutsideTheLoopbackStatesStillStops(t *testing.T) {
 	t.Parallel()
 	tools := &pingPong{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 
 	done := make(chan struct{})
 	go func() {
@@ -85,7 +85,7 @@ func TestWalk_ACycleOutsideTheLoopbackStatesStillStops(t *testing.T) {
 func TestWalk_ACycleThroughLoopbackStatesParksAtItsBound(t *testing.T) {
 	t.Parallel()
 	tools := &pingPong{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 	_, _ = orch.ExecutePattern(context.Background(), cycle([]string{"A", "B"}))
 	assert.LessOrEqual(t, tools.calls.Load(), int64(2*5+2))
 }
@@ -97,7 +97,7 @@ func TestWalk_ACancelledWalkStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tools := &pingPong{cancel: cancel, after: 3}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 
 	_, err := orch.ExecutePattern(ctx, cycle(nil))
 	require.ErrorIs(t, err, context.Canceled)

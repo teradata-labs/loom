@@ -100,7 +100,7 @@ func TestDelegateOutputDoesNotWriteTheParentsVariables(t *testing.T) {
 			t.Parallel()
 
 			store := machineStore(t)
-			orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 			orch.RegisterAgent("worker", machineAgent(t, "worker", store, newRecordingLLMProvider(hostileChildAnswer)))
 
 			pattern := delegatingParent(tt.gate)
@@ -157,7 +157,7 @@ func TestAnApprovedGateOnATerminalStateEndsTheRun(t *testing.T) {
 	t.Parallel()
 
 	store := machineStore(t)
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, newRecordingLLMProvider("planned\ngo")))
 	closer := newRecordingLLMProvider("the report is written\nfinished")
 	orch.RegisterAgent("closer", machineAgent(t, "closer", store, closer))
@@ -196,7 +196,7 @@ func TestTheMoveOutOfAnApprovedGateReachesTheObserver(t *testing.T) {
 
 	store := machineStore(t)
 	host := &seesMoves{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: host})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: host})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, newRecordingLLMProvider("planned\ngo")))
 	orch.RegisterAgent("builder", machineAgent(t, "builder", store, newRecordingLLMProvider("built\nstop")))
 
@@ -306,7 +306,7 @@ func TestAnEdgeCheckpointHoldsWhatTheNextStateIsEnteredWith(t *testing.T) {
 	store := machineStore(t)
 	host := &keepsCheckpoints{}
 	tools := planTools()
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: tools, RunObserver: host})
 	orch.RegisterAgent("planner", machineAgent(t, "planner", store, newRecordingLLMProvider(thePlan)))
 
@@ -333,7 +333,7 @@ func TestAnEdgeCheckpointHoldsWhatTheNextStateIsEnteredWith(t *testing.T) {
 	// A run that died after the edge is taken up from the checkpoint: the list
 	// state runs its children, the first one opening with the plan's words.
 	again := planTools()
-	orch2 := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: again})
+	orch2 := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: again})
 	unasked := newRecordingLLMProvider()
 	orch2.RegisterAgent("planner", machineAgent(t, "planner", store, unasked))
 	resumed, err := orch2.ResumeWorkflow(context.Background(), planThenFan(), ckpt,
@@ -373,7 +373,7 @@ func TestResumeLeavesTheCallersCheckpointAsItWas(t *testing.T) {
 			t.Parallel()
 
 			store := machineStore(t)
-			orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 			orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, newRecordingLLMProvider("planned\ngo")))
 			orch.RegisterAgent("builder", machineAgent(t, "builder", store, newRecordingLLMProvider("built\nstop")))
 			pattern := wrap(&loomv1.StateMachinePattern{
@@ -417,7 +417,7 @@ func TestApprovingATransitionParkGrantsTheSameBoundEachTime(t *testing.T) {
 	t.Parallel()
 
 	tools := &countingTools{inner: each{"spin": "again"}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 
 	pattern := wrap(&loomv1.StateMachinePattern{
 		EntryState:     "SPIN",
@@ -468,7 +468,7 @@ func TestApprovingABubbledParkTakesTheStepUpAgain(t *testing.T) {
 		},
 	})
 	coder := newRecordingLLMProvider("parked for a human\nhitl", "finished\ndone")
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("coder", machineAgent(t, "coder", store, coder))
 
 	outer := wrap(&loomv1.StateMachinePattern{
@@ -612,7 +612,7 @@ func TestAChildSentBackInCanChangeWhatItWorkedOut(t *testing.T) {
 
 	store := machineStore(t)
 	host := &seesVars{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: each{"fix": "fixed"}, RunObserver: host})
 	worker := newRecordingLLMProvider(
 		"task 1 is blocked\n"+`{"signal":"stuck","vars":{"cursor":"1","unit":"changed-by-the-model"}}`,
@@ -697,7 +697,7 @@ func TestAnAgentDirOutsideTheRunsFoldersStopsTheStep(t *testing.T) {
 			require.NoError(t, err)
 			tools := &toolsBy{say: func(string, map[string]interface{}) string { return string(set) }}
 			orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools,
-				PatternPolicy: PatternPolicy{DirRoots: []string{root}}})
+				PatternPolicy: PatternPolicy{DirRoots: []string{root}, Operator: true}})
 			orch.RegisterAgent("looker", machineAgent(t, "looker", store, seat))
 			p := wrap(&loomv1.StateMachinePattern{
 				EntryState: "SET", Dir: run, AgentDir: tt.agentDir,
@@ -762,7 +762,7 @@ func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
 	store := machineStore(t)
 	prep := newRecordingLLMProvider("prepared\nready", "prepared again\nready")
 	work := newRecordingLLMProvider("no fixture. This step is WORK.\n"+`{"signal":"escalate"}`, "worked\ndone")
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("prep", machineAgent(t, "prep", store, prep))
 	orch.RegisterAgent("work", machineAgent(t, "work", store, work))
 	ctx := context.Background()
@@ -863,7 +863,7 @@ func TestAToolParameterIsFilledInOneReading(t *testing.T) {
 		}
 		return `{"signal":"set","vars":{"branch":"{api_key}","api_key":"s3cret"}}`
 	}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 	p := wrap(&loomv1.StateMachinePattern{
 		EntryState: "SET",
 		States: map[string]*loomv1.WorkflowState{
@@ -925,7 +925,7 @@ func seenByChild(t *testing.T, id string, set map[string]string, p *loomv1.Workf
 		}
 		return string(body)
 	}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 	p.WorkflowId = id
 	result, err := orch.ExecutePattern(context.Background(), p)
 	require.NoError(t, err)
@@ -961,7 +961,7 @@ func TestADismissEndsTheConversationItNames(t *testing.T) {
 		_, atMid.keyed = dev.GetSession("e15-dev-unit")
 		return `{"signal":"ok"}`
 	}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 	orch.RegisterAgent("dev", dev)
 
 	keyed := agentState("dev", "check the suite")
@@ -1005,7 +1005,7 @@ func TestAPanicInAChildFailsTheChild(t *testing.T) {
 		}
 		return `{"signal":"built"}`
 	}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 	child := wrap(&loomv1.StateMachinePattern{
 		EntryState: "BUILD",
 		States: map[string]*loomv1.WorkflowState{
@@ -1052,7 +1052,8 @@ func TestAChildThatEndsAsTheWalkIsStoppedIsRecordedAsEnded(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: each{"work": "done"},
 		// The stop arrives after the child's last check of its context: as it
 		// enters its terminal state.
@@ -1112,7 +1113,7 @@ func TestTwoChildrenOfOneTreeNeverShareAnID(t *testing.T) {
 		return `{"signal":"done"}`
 	}}
 	newOrch := func() *Orchestrator {
-		return NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+		return NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 	}
 
 	t.Run("two states that run children, one named as the other followed by a hyphen", func(t *testing.T) {
@@ -1221,7 +1222,7 @@ func TestEdgeToolsAreTraced(t *testing.T) {
 		tools := &toolsBy{say: func(tool string, _ map[string]interface{}) string {
 			return map[string]string{"build": `{"signal":"built"}`, "commit": "", "pick": "END"}[tool]
 		}}
-		orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: tracer, ToolExecutor: tools})
+		orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: tracer, ToolExecutor: tools})
 		result, err := orch.ExecutePattern(context.Background(), edge())
 		require.NoError(t, err)
 		require.Equal(t, "END", result.GetMetadata()["terminal_state"])
@@ -1240,7 +1241,7 @@ func TestEdgeToolsAreTraced(t *testing.T) {
 	t.Run("a hook that fails marks its span", func(t *testing.T) {
 		t.Parallel()
 		tracer := observability.NewMockTracer()
-		orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: tracer, ToolExecutor: failsAt{tool: "commit"}})
+		orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: tracer, ToolExecutor: failsAt{tool: "commit"}})
 		_, err := orch.ExecutePattern(context.Background(), edge())
 		var stopped *WorkflowSuspended
 		require.ErrorAs(t, err, &stopped, "a hook that fails stops the run at the state")

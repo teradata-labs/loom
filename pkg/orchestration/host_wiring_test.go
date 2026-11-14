@@ -91,7 +91,7 @@ func TestAgentToolsRunsAToolStateWithAnAgentsTool(t *testing.T) {
 	beta := machineAgent(t, "beta", store, model)
 	beta.RegisterTool(second)
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("beta", beta)
 	orch.RegisterAgent("alpha", alpha)
 	orch.SetToolExecutor(AgentTools(orch))
@@ -126,7 +126,7 @@ func TestAgentToolsRunsAToolStateWithAnAgentsTool(t *testing.T) {
 func TestAgentToolsIsSafeForConcurrentUse(t *testing.T) {
 	store := machineStore(t)
 	model := &answers{say: func(string, int, string) string { return `{"signal":"ok"}` }}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	tools := AgentTools(orch)
 	tool := &countingTool{name: "probe", answer: "ran"}
 	owner := machineAgent(t, "owner", store, model)
@@ -163,7 +163,7 @@ func TestAgentToolsLendsOnlyTheToolsOfTheWorkflowsOwnAgents(t *testing.T) {
 	bAgent := machineAgent(t, "b-agent", store, model)
 	bAgent.RegisterTool(bOnly)
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("a-agent", aAgent)
 	orch.RegisterAgent("b-agent", bAgent)
 	orch.SetToolExecutor(AgentTools(orch))
@@ -227,7 +227,8 @@ func TestAgentToolsScopesAMachineWithANamedDelegate(t *testing.T) {
 	stranger := machineAgent(t, "stranger", store, model)
 	stranger.RegisterTool(outside)
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		// The saved child has only a tool state: it names no agents.
 		WorkflowResolver: func(_ context.Context, name string) (*loomv1.WorkflowPattern, error) {
 			return toolStep(name), nil

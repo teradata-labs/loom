@@ -26,8 +26,8 @@ type yoloWithheldKey struct{}
 // its rules to the call: disabled_tools, allowed_tools and require_approval,
 // as with YOLO off. A host sets it on a call that neither the operator nor a
 // model of the operator's agent made. The state-machine engine sets it on
-// each tool-state call of a workflow from a remote caller
-// (orchestration.PatternPolicy.Remote).
+// each tool-state call of a workflow that is not the operator's own
+// (orchestration.PatternPolicy.Operator is false, the default).
 func WithoutYOLO(ctx context.Context) context.Context {
 	return context.WithValue(ctx, yoloWithheldKey{}, true)
 }

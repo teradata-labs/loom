@@ -33,9 +33,10 @@ func TestGetMergeLLM_ExplicitProviderTakesPriority(t *testing.T) {
 	explicitLLM := newMockLLMProvider("explicit response")
 
 	o := NewOrchestrator(Config{
-		LLMProvider: explicitLLM,
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   explicitLLM,
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Also register an agent with its own LLM
@@ -54,9 +55,10 @@ func TestGetMergeLLM_ExplicitProviderTakesPriority(t *testing.T) {
 func TestGetMergeLLM_FallsBackToAgentOrchestratorLLM(t *testing.T) {
 	// When no explicit LLM provider, it should fall back to agents' orchestrator role LLM
 	o := NewOrchestrator(Config{
-		LLMProvider: nil, // No explicit provider
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   nil, // No explicit provider
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Register an agent -- its GetLLMForRole(ORCHESTRATOR) will return its main LLM
@@ -76,9 +78,10 @@ func TestGetMergeLLM_FallsBackToAgentOrchestratorLLM(t *testing.T) {
 func TestGetMergeLLM_WithDedicatedOrchestratorLLM(t *testing.T) {
 	// When an agent has a dedicated orchestrator LLM, it should be used
 	o := NewOrchestrator(Config{
-		LLMProvider: nil, // No explicit provider
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   nil, // No explicit provider
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Create agent with a dedicated orchestrator LLM
@@ -100,9 +103,10 @@ func TestGetMergeLLM_WithDedicatedOrchestratorLLM(t *testing.T) {
 func TestGetMergeLLM_NoProviderNoAgents_ReturnsNil(t *testing.T) {
 	// When no explicit provider and no agents, should return nil
 	o := NewOrchestrator(Config{
-		LLMProvider: nil,
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   nil,
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Act
@@ -115,9 +119,10 @@ func TestGetMergeLLM_NoProviderNoAgents_ReturnsNil(t *testing.T) {
 func TestGetMergeLLM_ConcurrentAccess(t *testing.T) {
 	// Verify GetMergeLLM is safe under concurrent access
 	o := NewOrchestrator(Config{
-		LLMProvider: nil,
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   nil,
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	agentLLM := newMockLLMProvider("agent response")
@@ -142,9 +147,10 @@ func TestGetMergeLLM_ConcurrentAccess(t *testing.T) {
 // TestGetMergeLLM_MultipleAgents verifies that GetMergeLLM can find an LLM from any registered agent.
 func TestGetMergeLLM_MultipleAgents(t *testing.T) {
 	o := NewOrchestrator(Config{
-		LLMProvider: nil,
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   nil,
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Register multiple agents
@@ -167,9 +173,10 @@ func TestGetMergeLLM_MultipleAgents(t *testing.T) {
 // so this test verifies it works in the agent-with-dedicated-llm-only case).
 func TestGetMergeLLM_AgentWithOrchestratorRole(t *testing.T) {
 	o := NewOrchestrator(Config{
-		LLMProvider: nil,
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   nil,
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Create an agent with a dedicated orchestrator LLM
@@ -200,9 +207,10 @@ func TestGetMergeLLM_MultipleAgents_WarnsNonDeterministic(t *testing.T) {
 	logger := zap.New(core)
 
 	o := NewOrchestrator(Config{
-		LLMProvider: nil,
-		Logger:      logger,
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   nil,
+		Logger:        logger,
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Register multiple agents, each with an orchestrator LLM
@@ -249,9 +257,10 @@ func TestGetMergeLLM_SingleAgent_NoWarning(t *testing.T) {
 	logger := zap.New(core)
 
 	o := NewOrchestrator(Config{
-		LLMProvider: nil,
-		Logger:      logger,
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   nil,
+		Logger:        logger,
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	llm := newMockLLMProvider("only agent response")
@@ -277,9 +286,10 @@ func TestGetMergeLLM_ExplicitProvider_NoWarning(t *testing.T) {
 	explicitLLM := newMockLLMProvider("explicit")
 
 	o := NewOrchestrator(Config{
-		LLMProvider: explicitLLM,
-		Logger:      logger,
-		Tracer:      observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   explicitLLM,
+		Logger:        logger,
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Register multiple agents

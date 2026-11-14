@@ -1196,7 +1196,7 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		// The operator runs a file of their own: its tool states keep the
 		// agents' tools as configured. Its dir is held to workflows.dir_roots,
 		// as on looms serve.
-		PatternPolicy: config.Workflows.patternPolicy(viper.ConfigFileUsed(), false),
+		PatternPolicy: config.Workflows.patternPolicy(viper.ConfigFileUsed(), true),
 	})
 	// Tool states, edge hooks and computed destinations run with the tools of
 	// the workflow's own agents, under each agent's admission chain.

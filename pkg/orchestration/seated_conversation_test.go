@@ -49,7 +49,7 @@ func TestASeatGivenAConversationTakesItsTurnsThere(t *testing.T) {
 	_, err := managerAgent.Chat(ctx, "planning", "plan the greeter")
 	require.NoError(t, err)
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", costedAgent(t, "worker", store, call{say: "stuck\nescalate"}))
 	orch.RegisterAgent("manager", managerAgent)
 	p := escalatedToManager()
@@ -84,7 +84,7 @@ func TestAStepWaitsForItsSeatsConversation(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, won, "the person's turn must hold the conversation")
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", costedAgent(t, "worker", store, call{say: "stuck\nescalate"}))
 	orch.RegisterAgent("manager", managerAgent)
 	p := escalatedToManager()

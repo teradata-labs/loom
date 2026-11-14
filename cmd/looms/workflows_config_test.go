@@ -22,6 +22,8 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/orchestration"
 )
 
 // The workflows section has neutral defaults: a state machine's dir is held
@@ -35,13 +37,14 @@ func TestWorkflows_DefaultsAreNeutral(t *testing.T) {
 	assert.Empty(t, viper.GetStringSlice("workflows.remote_tool_state_tools"), "workflows.remote_tool_state_tools must default to empty (no tool)")
 
 	var empty WorkflowsConfig
-	served := empty.patternPolicy("/etc/loom/looms.yaml", true)
-	assert.True(t, served.Remote, "looms serve marks its workflows remote")
+	served := empty.patternPolicy("/etc/loom/looms.yaml", false)
+	assert.False(t, served.Operator, "looms serve never marks its workflows as the operator's")
 	assert.Empty(t, served.DirRoots, "no dir_roots means LOOM_DATA_DIR only")
 	assert.Empty(t, served.RemoteTools, "no tool is listed by default")
 	assert.Contains(t, served.DirRootsRemedy, "workflows.dir_roots in /etc/loom/looms.yaml", "the dir refusal names the key and the file")
 	assert.Contains(t, served.RemoteToolsRemedy, "workflows.remote_tool_state_tools in /etc/loom/looms.yaml", "the tool refusal names the key and the file")
-	assert.False(t, empty.patternPolicy("", false).Remote, "looms workflow run is the operator's own run")
+	assert.True(t, empty.patternPolicy("", true).Operator, "looms workflow run is the operator's own run")
+	assert.False(t, orchestration.PatternPolicy{}.Operator, "the zero policy is not the operator's")
 }
 
 // The workflows section decodes from looms.yaml.
@@ -60,7 +63,7 @@ func TestWorkflows_LoadFromYAML(t *testing.T) {
 	require.NoError(t, err, "load the config")
 	assert.Equal(t, []string{"/srv/loom/runs"}, cfg.Workflows.DirRoots, "dir_roots decodes")
 	assert.Equal(t, []string{"publish", "repo:*"}, cfg.Workflows.RemoteToolStateTools, "remote_tool_state_tools decodes")
-	p := cfg.Workflows.patternPolicy(cfgPath, true)
+	p := cfg.Workflows.patternPolicy(cfgPath, false)
 	assert.Equal(t, []string{"/srv/loom/runs"}, p.DirRoots, "the policy has the folders")
 	assert.Equal(t, []string{"publish", "repo:*"}, p.RemoteTools, "the policy has the tools")
 }

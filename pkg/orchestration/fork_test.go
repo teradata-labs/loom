@@ -107,7 +107,7 @@ func TestASeatStartsFromTheConversationTheRunNamesForIt(t *testing.T) {
 	store := machineStore(t)
 	designer := &hearingLLM{replies: []string{"DK-1: the greeter takes a name, because the ticket says so\ndesigned"}}
 	planner := &hearingLLM{replies: []string{"first cut\nagain", "second cut\nplanned"}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: namesTheParent{}})
 	orch.RegisterAgent("designer", machineAgent(t, "designer", store, designer))
 	orch.RegisterAgent("planner", machineAgent(t, "planner", store, planner))
@@ -147,7 +147,7 @@ func TestASeatWhoseNamedParentIsAbsentStartsCold(t *testing.T) {
 	store := machineStore(t)
 	designer := &hearingLLM{replies: []string{"DK-1: a decision\ndesigned"}}
 	planner := &hearingLLM{replies: []string{"cold cut\nplanned"}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: namesTheParent{absent: true}})
 	orch.RegisterAgent("designer", machineAgent(t, "designer", store, designer))
 	orch.RegisterAgent("planner", machineAgent(t, "planner", store, planner))
@@ -181,7 +181,7 @@ func TestWhatAGatedStateSaidSurvivesTheGate(t *testing.T) {
 	store := machineStore(t)
 	designer := &hearingLLM{replies: []string{"DK-1: the greeter takes a name\ndesigned"}}
 	planner := &hearingLLM{replies: []string{"the plan\nplanned"}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: gateNamesTheParent{}})
 	orch.RegisterAgent("designer", machineAgent(t, "designer", store, designer))
 	orch.RegisterAgent("planner", machineAgent(t, "planner", store, planner))

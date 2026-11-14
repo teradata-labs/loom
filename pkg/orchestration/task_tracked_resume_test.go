@@ -43,10 +43,11 @@ func TestTaskTrackedResume_RootTaskExcludedFromStageMapping(t *testing.T) {
 	mgr := task.NewManager(sqlite.NewTaskStore(db, observability.NewNoOpTracer()), nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
 
 	o := NewOrchestrator(Config{
-		LLMProvider: newMockLLMProvider("merged"),
-		TaskManager: mgr,
-		Tracer:      observability.NewNoOpTracer(),
-		Logger:      zaptest.NewLogger(t),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   newMockLLMProvider("merged"),
+		TaskManager:   mgr,
+		Tracer:        observability.NewNoOpTracer(),
+		Logger:        zaptest.NewLogger(t),
 	})
 
 	// Distinct per-agent outputs: without them a shifted mapping could still
@@ -142,10 +143,11 @@ func newTrackedRig(t *testing.T) (*TaskTrackedOrchestrator, *Orchestrator, *task
 	require.NoError(t, mig.MigrateUp(context.Background()))
 	mgr := task.NewManager(sqlite.NewTaskStore(db, observability.NewNoOpTracer()), nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
 	o := NewOrchestrator(Config{
-		LLMProvider: newMockLLMProvider("merged"),
-		TaskManager: mgr,
-		Tracer:      observability.NewNoOpTracer(),
-		Logger:      zaptest.NewLogger(t),
+		PatternPolicy: PatternPolicy{Operator: true},
+		LLMProvider:   newMockLLMProvider("merged"),
+		TaskManager:   mgr,
+		Tracer:        observability.NewNoOpTracer(),
+		Logger:        zaptest.NewLogger(t),
 	})
 	o.RegisterAgent("f1", createMockAgent(t, "f1", newMockLLMProvider("FORK-ONE-OUTPUT")))
 	o.RegisterAgent("f2", createMockAgent(t, "f2", newMockLLMProvider("FORK-TWO-OUTPUT")))

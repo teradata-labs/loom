@@ -240,10 +240,11 @@ func TestMachineWalks_EngineFollowsTheWrittenWalk(t *testing.T) {
 				sm := replayable(t, machine, len(steps))
 				replayer := newWalkReplayer(sm, steps)
 				orch := NewOrchestrator(Config{
-					Logger:       zaptest.NewLogger(t),
-					Tracer:       observability.NewNoOpTracer(),
-					ToolExecutor: replayer,
-					RunObserver:  replayer,
+					PatternPolicy: PatternPolicy{Operator: true},
+					Logger:        zaptest.NewLogger(t),
+					Tracer:        observability.NewNoOpTracer(),
+					ToolExecutor:  replayer,
+					RunObserver:   replayer,
 				})
 
 				// One run per segment: a line after a park or an end starts

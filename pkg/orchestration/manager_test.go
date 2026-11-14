@@ -92,7 +92,7 @@ func TestAManagedMachinesStepEscalatesToItsManagerAndIsSentBack(t *testing.T) {
 		"CHECK":  {"fine\n" + `{"signal":"ok"}`},
 		"MANAGE": {"branch: main\n" + `{"signal":"do"}`},
 	}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", machineAgent(t, "worker", store, model))
 	spec := managed("MANAGE")
 	p := wrap(spec)
@@ -126,7 +126,7 @@ func TestAChildMachinesManagerIsSeatedWhereverTheChildRuns(t *testing.T) {
 		"CHECK":  {"fine\n" + `{"signal":"ok"}`},
 		"MANAGE": {"branch: main\n" + `{"signal":"do"}`},
 	}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", machineAgent(t, "worker", store, model))
 	runs := func(child *loomv1.WorkflowPattern) *loomv1.WorkflowPattern {
 		return wrap(&loomv1.StateMachinePattern{EntryState: "RUN", States: map[string]*loomv1.WorkflowState{
@@ -150,7 +150,7 @@ func TestAMachineWhoseManagerCannotBeSeatedDoesNotRun(t *testing.T) {
 	for seat, why := range map[string]string{"NOPE": "is not a state of this loop", "FIN": "is not an agent state"} {
 		store := machineStore(t)
 		model := &byStep{says: map[string][]string{"DO": {"x\n" + `{"signal":"done"}`}}}
-		orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+		orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 		orch.RegisterAgent("worker", machineAgent(t, "worker", store, model))
 		p := wrap(managed(seat))
 		p.WorkflowId = "bad-" + seat
@@ -169,7 +169,7 @@ func TestAParkedManagedMachineIsTakenUpOnItsSpec(t *testing.T) {
 		"CHECK":  {"fine\n" + `{"signal":"ok"}`},
 		"MANAGE": {"only the person knows the branch\n" + `{"signal":"escalate"}`, "branch: main\n" + `{"signal":"do"}`},
 	}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", machineAgent(t, "worker", store, model))
 	p := wrap(managed("MANAGE"))
 	p.WorkflowId = "parks"

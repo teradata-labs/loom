@@ -105,7 +105,7 @@ func TestAMachineWhoseDirIsNotAllowedDoesNotRun(t *testing.T) {
 				seat := machineAgent(t, "looker", store, model)
 				seat.RegisterTool(builtin.NewShellExecuteTool(""))
 				orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
-					PatternPolicy: PatternPolicy{DirRoots: []string{allowed}, Remote: remote, DirRootsRemedy: "add it to workflows.dir_roots"}})
+					PatternPolicy: PatternPolicy{DirRoots: []string{allowed}, Operator: !remote, DirRootsRemedy: "add it to workflows.dir_roots"}})
 				orch.RegisterAgent("looker", seat)
 
 				_, err := orch.ExecutePattern(context.Background(), lookMachine("outside", tc.dir, "{loom_dir}"))
@@ -140,7 +140,7 @@ func TestAMachineWhoseDirIsNotAllowedDoesNotRun(t *testing.T) {
 // PatternPolicy, that is LOOM_DATA_DIR.
 func TestARelativeDirIsPlacedUnderTheFirstAllowedFolder(t *testing.T) {
 	t.Parallel()
-	e := NewStateMachineExecutor(NewOrchestrator(Config{}), &loomv1.StateMachinePattern{}, "r1")
+	e := NewStateMachineExecutor(NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}}), &loomv1.StateMachinePattern{}, "r1")
 	got, err := e.orchestrator.patternPolicy().placeDir("runs/r1")
 	require.NoError(t, err, "a relative dir under LOOM_DATA_DIR is allowed")
 	assert.Equal(t, filepath.Join(testLoomDataDir, "runs", "r1"), got, "a relative dir is under LOOM_DATA_DIR by default")
@@ -158,7 +158,7 @@ func TestARelativeAgentDirWithNoDirStopsTheStep(t *testing.T) {
 				seat := machineAgent(t, "looker", store, model)
 				seat.RegisterTool(builtin.NewShellExecuteTool(""))
 				orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
-					PatternPolicy: PatternPolicy{Remote: remote}})
+					PatternPolicy: PatternPolicy{Operator: !remote}})
 				orch.RegisterAgent("looker", seat)
 
 				_, err := orch.ExecutePattern(context.Background(), lookMachine("rel", "", agentDir))
@@ -247,7 +247,7 @@ func TestARemoteToolStateRunsOnlyTheToolsTheHostListed(t *testing.T) {
 		return err
 	}
 
-	err = run(PatternPolicy{Remote: true, RemoteToolsRemedy: "add it to workflows.remote_tool_state_tools"})
+	err = run(PatternPolicy{RemoteToolsRemedy: "add it to workflows.remote_tool_state_tools"})
 	require.Error(t, err, "a remote tool state must not run shell_execute by default")
 	assert.ErrorIs(t, err, ErrRemoteToolNotAllowed, "the refusal says why")
 	var refused *NotWalkable
@@ -255,7 +255,7 @@ func TestARemoteToolStateRunsOnlyTheToolsTheHostListed(t *testing.T) {
 	assert.ErrorContains(t, err, "workflows.remote_tool_state_tools", "the refusal names the host's remedy")
 	assert.NoFileExists(t, marker, "the shell ran")
 
-	require.NoError(t, run(PatternPolicy{}), "the operator's machine runs its tool state")
+	require.NoError(t, run(PatternPolicy{Operator: true}), "the operator's machine runs its tool state")
 	assert.FileExists(t, marker, "the operator's tool state ran the shell")
 }
 
@@ -269,10 +269,10 @@ func TestAListedRemoteToolIsHeldToThePermissionChecker(t *testing.T) {
 		disabled []string
 		runs     bool
 	}{
-		{name: "remote, listed, disabled", policy: PatternPolicy{Remote: true, RemoteTools: []string{"danger"}}, disabled: []string{"danger"}},
-		{name: "remote, listed by prefix, disabled", policy: PatternPolicy{Remote: true, RemoteTools: []string{"dan*"}}, disabled: []string{"danger"}},
-		{name: "remote, listed", policy: PatternPolicy{Remote: true, RemoteTools: []string{"danger"}}, runs: true},
-		{name: "operator, disabled, YOLO on", disabled: []string{"danger"}, runs: true},
+		{name: "remote, listed, disabled", policy: PatternPolicy{RemoteTools: []string{"danger"}}, disabled: []string{"danger"}},
+		{name: "remote, listed by prefix, disabled", policy: PatternPolicy{RemoteTools: []string{"dan*"}}, disabled: []string{"danger"}},
+		{name: "remote, listed", policy: PatternPolicy{RemoteTools: []string{"danger"}}, runs: true},
+		{name: "operator, disabled, YOLO on", policy: PatternPolicy{Operator: true}, disabled: []string{"danger"}, runs: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -304,16 +304,43 @@ func TestTheRemoteExecutorChecksEachCall(t *testing.T) {
 		sawCtx = ctx
 		return &shuttle.Result{Success: true, Data: "ran"}, nil
 	})
-	guarded := PatternPolicy{Remote: true, RemoteTools: []string{"ok"}}.guard(inner)
+	guarded := PatternPolicy{RemoteTools: []string{"ok"}}.guard(inner, zaptest.NewLogger(t))
 	_, err := guarded.Execute(context.Background(), "other", nil)
 	assert.ErrorIs(t, err, ErrRemoteToolNotAllowed, "an unlisted tool is refused at the call")
 	_, err = guarded.Execute(context.Background(), "ok", nil)
 	require.NoError(t, err, "a listed tool runs")
 	pc := shuttle.NewPermissionChecker(shuttle.PermissionConfig{YOLO: true, DisabledTools: []string{"ok"}})
 	assert.Error(t, pc.CheckPermission(sawCtx, "ok", nil), "the call's context must withhold YOLO")
-	_, wrapped := PatternPolicy{}.guard(inner).(*remoteTools)
+	_, wrapped := PatternPolicy{Operator: true}.guard(inner, nil).(*remoteTools)
 	assert.False(t, wrapped, "an operator machine's executor is not wrapped")
+	_, wrapped = PatternPolicy{}.guard(inner, nil).(*remoteTools)
+	assert.True(t, wrapped, "the zero policy wraps the executor")
 	assert.False(t, errors.Is(pc.CheckPermission(context.Background(), "ok", nil), ErrRemoteToolNotAllowed), "control")
+}
+
+// An embedder that builds an orchestrator and sets no PatternPolicy gets the
+// safe default: a tool state is refused before any state runs, and a listed
+// tool runs with YOLO withheld. Before, the zero value treated the machine as
+// the operator's and ran every tool its agents had, YOLO included.
+func TestAnOrchestratorWithNoPolicyRefusesAToolState(t *testing.T) {
+	dir, err := os.MkdirTemp(testLoomDataDir, "no-policy-")
+	require.NoError(t, err, "make the run folder under LOOM_DATA_DIR")
+	marker := filepath.Join(dir, "RAN")
+	params := map[string]string{"command": "touch RAN && echo ran", "working_dir": "{loom_dir}"}
+
+	ag := lender(t)
+	ag.RegisterTool(builtin.NewShellExecuteTool(""))
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch.RegisterAgent("lender", ag)
+	orch.SetToolExecutor(AgentTools(orch))
+
+	_, err = orch.ExecutePattern(context.Background(), toolMachine("no-policy", dir, "shell_execute", params))
+	require.Error(t, err, "an orchestrator with no policy must not run a tool state")
+	assert.ErrorIs(t, err, ErrRemoteToolNotAllowed, "the refusal says why")
+	var refused *NotWalkable
+	assert.ErrorAs(t, err, &refused, "the machine is refused before any state runs")
+	assert.ErrorContains(t, err, "PatternPolicy.RemoteTools", "the default remedy names the field")
+	assert.NoFileExists(t, marker, "the shell ran")
 }
 
 // toolExecutorFunc is a ToolExecutor made of a function.

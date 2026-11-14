@@ -120,7 +120,7 @@ func under(id string, child *loomv1.WorkflowPattern) *loomv1.WorkflowPattern {
 
 func orchestratorWith(t *testing.T, model *answers) *Orchestrator {
 	t.Helper()
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", machineAgent(t, "worker", machineStore(t), model))
 	return orch
 }
@@ -163,7 +163,7 @@ func codeMissing(manage ...string) *answers {
 func TestADeepStepsEscalationReachesTheManagerAboveAndTheStepIsSentBack(t *testing.T) {
 	model := codeMissing(whereItIs + "\n" + `{"signal":"phase"}`)
 	seen := &starts{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: seen})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: seen})
 	orch.RegisterAgent("worker", machineAgent(t, "worker", machineStore(t), model))
 	p := under("deep", running(writes("write the tests")))
 	// The child is promised the whole of a ceiling that, once the run has

@@ -63,9 +63,10 @@ func TestReleaseFixture_WalksWithAgentsAndChildren(t *testing.T) {
 	actions.advances = map[string][]string{"next-unit": {"INSPECT"}}
 
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: actions,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  actions,
 	})
 	leadLLM := newRecordingLLMProvider(
 		"plan v1\nplanned",       // PLAN, first entry
@@ -129,9 +130,10 @@ func TestReleaseFixture_UnroutedChildSignalStopsTheRun(t *testing.T) {
 	actions.signals = map[string]string{"announce": "announced", "run-build": "needs-person"}
 
 	orch := NewOrchestrator(Config{
-		Logger:       zaptest.NewLogger(t),
-		Tracer:       observability.NewNoOpTracer(),
-		ToolExecutor: actions,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		ToolExecutor:  actions,
 	})
 	orch.RegisterAgent("lead", machineAgent(t, "lead", store,
 		newRecordingLLMProvider("plan\nplanned")))

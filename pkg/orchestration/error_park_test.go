@@ -61,7 +61,7 @@ func TestAStateThatCannotRunIsWhereTheRunWaits(t *testing.T) {
 	store := machineStore(t)
 	designer := &hearingLLM{replies: []string{"the design\ndesigned"}}
 	planner := &unreachableOnce{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: namesTheParent{absent: true}})
 	orch.RegisterAgent("designer", machineAgent(t, "designer", store, designer))
 	orch.RegisterAgent("planner", machineAgent(t, "planner", store, planner))
@@ -97,7 +97,7 @@ func TestAStoppedWalkIsNotParkedAsAnError(t *testing.T) {
 	t.Parallel()
 
 	store := machineStore(t)
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: namesTheParent{}})
 	orch.RegisterAgent("designer", machineAgent(t, "designer", store, &unreachableOnce{}))
 	orch.RegisterAgent("planner", machineAgent(t, "planner", store, &unreachableOnce{}))

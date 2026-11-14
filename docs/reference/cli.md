@@ -504,7 +504,9 @@ For a state machine, `looms workflow run` does these things:
   `execution_log.enabled: true` turns the log on for every other pattern too.
 - It runs tool states, edge hooks and computed destinations with the tools of
   the workflow's own agents: the agents that the machine names. The call goes
-  through the admission chain of the agent that has the tool. A machine that
+  through the admission chain of the agent that has the tool. A local file is
+  the operator's own run (`orchestration.PatternPolicy.Operator`), so these
+  calls are not held to `workflows.remote_tool_state_tools`. A machine that
   names a tool that none of its agents has is refused before any state runs.
 - It finds a delegate state's named workflow (`delegate: {workflow: <name>}`)
   as `$LOOM_DATA_DIR/workflows/<name>.yaml`.

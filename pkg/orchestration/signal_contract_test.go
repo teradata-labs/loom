@@ -39,7 +39,7 @@ func TestEveryAgentTurnEndsWithItsStatesLegalSignals(t *testing.T) {
 		"first look\n"+`{"signal":"deltas"}`,
 		"second look\n"+`{"signal":"bounce","problem":"the plan names no repo"}`,
 	)
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("reviewer", machineAgent(t, "reviewer", store, llm))
 
 	pattern := wrap(&loomv1.StateMachinePattern{

@@ -254,7 +254,7 @@ func TestWhatIsWrongWithALastLine(t *testing.T) {
 func TestAGatedStepsAnswerIsSentBackBeforeThePersonIsAsked(t *testing.T) {
 	gate := &scriptedHITLHandler{decisions: []*loomv1.GateDecision{{Action: loomv1.GateAction_GATE_ACTION_APPROVE}}}
 	model := newRecordingLLMProvider("fine\nbanana", "fine\nconverged")
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), HITLHandler: gate})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), HITLHandler: gate})
 	orch.RegisterAgent("worker", machineAgent(t, "worker", machineStore(t), model))
 	p := gatedCheck("")
 	p.WorkflowId = "gated-inline"

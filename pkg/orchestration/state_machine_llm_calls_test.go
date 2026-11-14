@@ -56,7 +56,7 @@ func TestAStateMachineReportsTheLLMCallsOfEveryTurnAndChild(t *testing.T) {
 	t.Parallel()
 	store := machineStore(t)
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("tooler", machineToolTurnAgent(t, "tooler", "worked", store))
 	orch.RegisterAgent("childer", machineToolTurnAgent(t, "childer", "finished", store))
 

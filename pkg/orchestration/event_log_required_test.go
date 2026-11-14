@@ -43,7 +43,7 @@ func TestAStateMachineRefusesAnAgentWithoutAnEventLog(t *testing.T) {
 		agent.WithMemory(agent.NewMemoryWithStore(store)))
 	require.False(t, noLog.HasEventLog(), "the agent under test has no event log")
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", noLog)
 	ctx := context.Background()
 	p := oneStep("ASK")
@@ -77,7 +77,7 @@ func TestAStateMachineRefusesAnAgentWithoutAnEventLog(t *testing.T) {
 	assert.ErrorAs(t, err, &resumeRefusal, "Resume's refusal is a NotWalkable")
 	assert.Empty(t, model.told("ASK"), "no state may run when a resume is refused")
 
-	withLog := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	withLog := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	withLog.RegisterAgent("worker", machineAgent(t, "worker", store, model))
 	require.NoError(t, withLog.CanWalk(ctx, p), "an agent with an event log may run the machine")
 	_, err = withLog.ExecutePattern(ctx, p)

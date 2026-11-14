@@ -38,7 +38,7 @@ func TestASeatsNextStateBringsThatStatesInstructions(t *testing.T) {
 
 	store := machineStore(t)
 	lead := newRecordingLLMProvider("did a\nnext", "did b\nfinish")
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, lead))
 
 	pattern := wrap(&loomv1.StateMachinePattern{
@@ -68,7 +68,7 @@ func TestAStateWhoseNameExtendsAnothersIsStillAFirstEntry(t *testing.T) {
 
 	store := machineStore(t)
 	lead := newRecordingLLMProvider("wrote\nnext", "reviewed\nfinish")
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, lead))
 
 	pattern := wrap(&loomv1.StateMachinePattern{
@@ -98,7 +98,7 @@ func TestEveryTurnCarriesItsStepsInstructions(t *testing.T) {
 	store := machineStore(t)
 	lead := newRecordingLLMProvider("plan v1\nplanned", "plan v1 stands\nplanned")
 	reviewer := newRecordingLLMProvider("deltas", "converged")
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, lead))
 	orch.RegisterAgent("plan_reviewer", machineAgent(t, "plan_reviewer", store, reviewer))
 
@@ -126,7 +126,7 @@ func TestAGateRevisionReachesTheReturningSeatAsFeedback(t *testing.T) {
 	}}
 	lead := newRecordingLLMProvider("plan v1\nplanned", "plan v2\nplanned")
 	reviewer := newRecordingLLMProvider("looks fine\nconverged", "looks fine\nconverged")
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), HITLHandler: handler})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), HITLHandler: handler})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, lead))
 	orch.RegisterAgent("plan_reviewer", machineAgent(t, "plan_reviewer", store, reviewer))
 
@@ -151,7 +151,7 @@ func TestADismissedSeatReturnsToItsStoredConversation(t *testing.T) {
 	store := machineStore(t)
 	lead := newRecordingLLMProvider("plan v1\nplanned", "plan v2\nplanned")
 	reviewer := newRecordingLLMProvider("needs work\ndeltas", "looks good\nconverged")
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("devlead", machineAgent(t, "devlead", store, lead))
 	orch.RegisterAgent("plan_reviewer", machineAgent(t, "plan_reviewer", store, reviewer))
 
@@ -205,7 +205,7 @@ func TestFoldedInstructionsAreSentAgain(t *testing.T) {
 	require.Len(t, seqs, 1, "the lead's first entry is stored with its marker")
 	require.NoError(t, store.FoldMessages(ctx, "fold-1-devlead", seqs, 1, "summary of the plan turn"))
 
-	orch2 := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch2 := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	lead2 := newRecordingLLMProvider("plan v2\nplanned")
 	orch2.RegisterAgent("devlead", machineAgent(t, "devlead", store, lead2))
 	orch2.RegisterAgent("plan_reviewer", machineAgent(t, "plan_reviewer", store, newRecordingLLMProvider("looks good\nconverged")))

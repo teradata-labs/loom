@@ -31,8 +31,9 @@ func TestPipelineRetry_SchemaValidationFailureRetried(t *testing.T) {
 
 	// Need a merge LLM for validation (not used for schema validation, but needed for LLM validation)
 	orch := NewOrchestrator(Config{
-		Logger: logger,
-		Tracer: tracer,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        logger,
+		Tracer:        tracer,
 	})
 	orch.RegisterAgent("data-agent", ag)
 
@@ -144,9 +145,10 @@ func TestPipelineRetry_BothSchemaAndLLMValidation(t *testing.T) {
 	validationLLM := newMockLLMProvider("no, the result is incomplete", "yes, this is valid")
 
 	orch := NewOrchestrator(Config{
-		Logger:      logger,
-		Tracer:      tracer,
-		LLMProvider: validationLLM,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        logger,
+		Tracer:        tracer,
+		LLMProvider:   validationLLM,
 	})
 	orch.RegisterAgent("agent", ag)
 
@@ -189,7 +191,7 @@ func TestPipelineRetry_GracefulDegradation(t *testing.T) {
 	)
 	ag := createMockAgent(t, "bad-agent", agentLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("bad-agent", ag)
 
 	pattern := &loomv1.WorkflowPattern{
@@ -227,7 +229,7 @@ func TestPipelineRetry_NoRetryPolicyFatalError(t *testing.T) {
 	agentLLM := newMockLLMProvider("not json")
 	ag := createMockAgent(t, "agent", agentLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("agent", ag)
 
 	pattern := &loomv1.WorkflowPattern{
@@ -262,7 +264,7 @@ func TestPipelineRetry_SchemaOnlyNoValidationPrompt(t *testing.T) {
 	agentLLM := newMockLLMProvider(`{"name": "test", "value": 123}`)
 	ag := createMockAgent(t, "agent", agentLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("agent", ag)
 
 	pattern := &loomv1.WorkflowPattern{
@@ -296,7 +298,7 @@ func TestPipelineRetry_ExtractJSONFromMixedText(t *testing.T) {
 	agentLLM := newMockLLMProvider(`Here is the result: {"name": "extracted", "count": 5} That's the data.`)
 	ag := createMockAgent(t, "agent", agentLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("agent", ag)
 
 	pattern := &loomv1.WorkflowPattern{
@@ -334,7 +336,7 @@ func TestPipelineRetry_RetryCallCount(t *testing.T) {
 	)
 	ag := createMockAgent(t, "agent", agentLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("agent", ag)
 
 	pattern := &loomv1.WorkflowPattern{

@@ -47,7 +47,7 @@ func (s *starts) ChildStarted(ctx context.Context, _, _ string, child *loomv1.Wo
 func TestAChildTakenUpAgainSaysWhereItBegins(t *testing.T) {
 	tools := &stopTools{told: map[string][]string{}}
 	seen := &starts{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: tools, RunObserver: seen})
 	child := wrap(&loomv1.StateMachinePattern{EntryState: "FIRST", States: map[string]*loomv1.WorkflowState{
 		"FIRST": {Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "first"}},
@@ -78,7 +78,7 @@ func TestAChildTakenUpAgainSaysWhereItBegins(t *testing.T) {
 func TestProgressSaysWhichLoopAndStepItComesFrom(t *testing.T) {
 	store := machineStore(t)
 	seen := &starts{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: seen})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), RunObserver: seen})
 	orch.RegisterAgent("planner", costedAgent(t, "planner", store, call{tool: "look", cost: 0.1}, call{say: "planned\nnext", cost: 0.1}))
 	orch.RegisterAgent("builder", costedAgent(t, "builder", store, call{tool: "look", cost: 0.1}, call{say: "built\ndone", cost: 0.1}))
 	child := wrap(&loomv1.StateMachinePattern{EntryState: "BUILD", States: map[string]*loomv1.WorkflowState{

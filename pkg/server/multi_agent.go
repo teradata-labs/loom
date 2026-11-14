@@ -195,7 +195,7 @@ type MultiAgentServer struct {
 
 	// workflowPolicy is what this server allows the state machines that
 	// ExecuteWorkflow and StreamWorkflow run (SetWorkflowPatternPolicy). Every
-	// such machine is remote: createOrchestratorWithProgress sets Remote.
+	// such machine is remote: createOrchestratorWithProgress clears Operator.
 	workflowPolicy orchestration.PatternPolicy
 
 	// workflowPrompts is the prompt registry the state-machine engine reads
@@ -4151,10 +4151,10 @@ func (s *MultiAgentServer) SetWorkflowEventLogRemedy(remedy string) {
 // SetWorkflowPatternPolicy sets what this server allows the state machines of
 // ExecuteWorkflow and StreamWorkflow: the folders a machine's dir may be in,
 // and the tools a machine's tool states may run. looms serve fills it from the
-// workflows section of looms.yaml. The server marks the policy Remote
-// whatever the caller passes: a pattern that arrives over RPC, or a saved
-// workflow that an RPC caller's agent may have written, is not the
-// operator's own.
+// workflows section of looms.yaml. The server clears
+// PatternPolicy.Operator whatever the caller passes: a pattern that arrives
+// over RPC, or a saved workflow that an RPC caller's agent may have written,
+// is not the operator's own.
 func (s *MultiAgentServer) SetWorkflowPatternPolicy(policy orchestration.PatternPolicy) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -4513,8 +4513,8 @@ func (s *MultiAgentServer) StreamWorkflow(req *loomv1.ExecuteWorkflowRequest, st
 // finds it among the registry's saved workflows, as workflow_ref does.
 // eventLogRemedy ends the refusal of an agent with no event log; "" keeps the
 // engine's default. policy is what the server allows the machines it runs
-// (SetWorkflowPatternPolicy); it is marked Remote here, so a machine from an
-// RPC caller is held to the remote tool list on every path.
+// (SetWorkflowPatternPolicy); its Operator flag is cleared here, so a machine
+// from an RPC caller is held to the remote tool list on every path.
 func createOrchestratorWithProgress(agents map[string]*agent.Agent, registry *agent.Registry, logger *zap.Logger, tracer observability.Tracer, progressCallback orchestration.WorkflowProgressCallback, taskManager *task.Manager, eventLogRemedy string, policy orchestration.PatternPolicy) *orchestration.Orchestrator {
 	if logger == nil {
 		logger = zap.NewNop()
@@ -4547,10 +4547,10 @@ func createOrchestratorWithProgress(agents map[string]*agent.Agent, registry *ag
 	return orchestrator
 }
 
-// remotePolicy is policy with Remote set. createOrchestratorWithProgress
+// remotePolicy is policy with Operator cleared. createOrchestratorWithProgress
 // calls it: every machine this server runs came from a remote caller.
 func remotePolicy(policy orchestration.PatternPolicy) orchestration.PatternPolicy {
-	policy.Remote = true
+	policy.Operator = false
 	policy.DirRoots = append([]string(nil), policy.DirRoots...)
 	policy.RemoteTools = append([]string(nil), policy.RemoteTools...)
 	return policy

@@ -64,7 +64,7 @@ func TestAStepThatCouldNotRunGoesToTheManager(t *testing.T) {
 		"MANAGE": {"the box is back\n" + `{"signal":"run"}`},
 	}}
 	bench := &failsUntil{fails: 1}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: bench})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: bench})
 	orch.RegisterAgent("boss", machineAgent(t, "boss", store, model))
 	p := commanded("boss")
 	p.WorkflowId = "bench-1"
@@ -84,7 +84,7 @@ func TestAStepThatCouldNotRunGoesToTheManager(t *testing.T) {
 // the run stops there for a person, as any step of a machine without one does.
 func TestAManagerThatCouldNotRunStopsTheRunForAPerson(t *testing.T) {
 	store := machineStore(t)
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: &failsUntil{fails: 99}})
 	orch.RegisterAgent("boss", machineAgent(t, "boss", store, &unreachableOnce{}))
 	p := commanded("boss")
@@ -112,7 +112,7 @@ func (b byTool) Execute(ctx context.Context, name string, params map[string]inte
 func TestAStepsCommitThatFailsGoesToTheManager(t *testing.T) {
 	model := &byStep{says: map[string][]string{"MANAGE": {"the box is back\n" + `{"signal":"run"}`}}}
 	tools := byTool{"bench": {}, "commit": {fails: 1}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 	orch.RegisterAgent("boss", machineAgent(t, "boss", machineStore(t), model))
 	p := commanded("boss")
 	p.GetStateMachine().States["RUN"].Route["done"].Hook = &loomv1.ToolState{Tool: "commit"}
@@ -157,7 +157,7 @@ func TestAStepThatCouldNotRunDeepBelowGoesToTheNearestManager(t *testing.T) {
 	kept := &shelf{}
 	model := &byStep{says: map[string][]string{"MANAGE": {"the box is back\n" + `{"signal":"phase"}`}}}
 	tools := byTool{"bench": {fails: 1}}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: tools, WorkflowResolver: kept.find})
 	orch.RegisterAgent("boss", machineAgent(t, "boss", machineStore(t), model))
 	p := deepUnder("boss", kept)
@@ -176,7 +176,7 @@ func TestAStepThatCouldNotRunDeepBelowGoesToTheNearestManager(t *testing.T) {
 // a person, on what stopped it.
 func TestAStepThatCouldNotRunWithNoManagerAnywhereStopsTheRun(t *testing.T) {
 	kept := &shelf{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
 		ToolExecutor: byTool{"bench": {fails: 99}}, WorkflowResolver: kept.find})
 	p := deepUnder("", kept)
 	p.WorkflowId = "deep-2"

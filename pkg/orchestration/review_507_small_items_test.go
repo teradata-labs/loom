@@ -77,7 +77,7 @@ func TestAFanWithoutMaxParallelRunsAtMostTheDefaultAtOnce(t *testing.T) {
 	tools := &concurrencyTools{items: strings.Join(names, ",")}
 	dir := t.TempDir()
 	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), ToolExecutor: tools,
-		PatternPolicy: PatternPolicy{DirRoots: []string{dir}}})
+		PatternPolicy: PatternPolicy{DirRoots: []string{dir}, Operator: true}})
 
 	p := fanPattern(tools.items)
 	p.GetStateMachine().Dir = dir
@@ -112,7 +112,7 @@ func TestDismissAllEndsOnlyThisRunsSeats(t *testing.T) {
 	t.Parallel()
 	store := machineStore(t)
 	ag := machineAgent(t, "worker", store, newRecordingLLMProvider())
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", ag)
 
 	sm := &loomv1.StateMachinePattern{EntryState: "WORK", States: map[string]*loomv1.WorkflowState{
@@ -157,7 +157,7 @@ func TestARunDoesNotStampAConversationItWasGiven(t *testing.T) {
 	_, err := managerAgent.Chat(ctx, "planning", "plan the greeter")
 	require.NoError(t, err, "the person's own turn")
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("worker", costedAgent(t, "worker", store, call{say: "stuck\nescalate"}))
 	orch.RegisterAgent("manager", managerAgent)
 	p := escalatedToManager()

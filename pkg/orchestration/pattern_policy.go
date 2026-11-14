@@ -25,6 +25,7 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/config"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"go.uber.org/zap"
 )
 
 // What a host allows the state machines an orchestrator runs.
@@ -39,9 +40,11 @@ import (
 // creates. PatternPolicy is the host's word on both.
 
 // PatternPolicy is what a host allows the state machines an orchestrator
-// runs. The zero value allows a machine's dir under LOOM_DATA_DIR only, and
-// treats every machine as the operator's own: its tool states run every tool
-// its agents have, under each agent's permission checker as configured.
+// runs. The zero value is the safe one: a machine's dir must be under
+// LOOM_DATA_DIR, its tool states, edge hooks and computed destinations may
+// run no tool (RemoteTools is empty), and YOLO mode is withheld from every
+// call they make. A host that runs a definition of the operator's own sets
+// Operator; looms workflow run does this for a local file.
 type PatternPolicy struct {
 	// DirRoots are the folders a machine's dir, and the folder its agent
 	// steps work in, must be in after symlinks are resolved. A relative dir
@@ -49,15 +52,21 @@ type PatternPolicy struct {
 	// is held to it, whatever its source.
 	DirRoots []string
 
-	// Remote says the machines this orchestrator runs came from a remote
-	// caller, not from the operator. A remote machine's tool states, edge
-	// hooks and computed destinations may run only the tools RemoteTools
-	// names, and each call is held to the lending agent's permission checker
-	// with YOLO mode withheld (shuttle.WithoutYOLO).
-	Remote bool
+	// Operator says the machines this orchestrator runs are the operator's
+	// own, for example a local file that looms workflow run reads. An
+	// operator's machine's tool states run every tool its agents have, under
+	// each agent's permission checker as configured, YOLO included. When it
+	// is false (the default), the machines are taken to come from a remote
+	// caller: their tool states, edge hooks and computed destinations may run
+	// only the tools RemoteTools names, and each call is held to the lending
+	// agent's permission checker with YOLO mode withheld
+	// (shuttle.WithoutYOLO). Set it only for definitions that no remote
+	// caller can write.
+	Operator bool
 
-	// RemoteTools are the tools a remote machine's tool states may run: a
-	// tool name, or a prefix that ends with "*". Empty allows none.
+	// RemoteTools are the tools that the tool states of a machine that is not
+	// the operator's may run: a tool name, or a prefix that ends with "*".
+	// Empty (the default) allows none. It is not read when Operator is set.
 	RemoteTools []string
 
 	// DirRootsRemedy and RemoteToolsRemedy end the two refusals: how the
@@ -214,9 +223,9 @@ func (p PatternPolicy) allowsRemote(name string) bool {
 
 // checkRemoteTools refuses a remote machine that names a tool the host has not
 // listed, in a tool state, an edge hook or a computed destination. validate
-// calls it before any state runs; a machine that is not remote passes.
+// calls it before any state runs; an operator's machine passes.
 func (p PatternPolicy) checkRemoteTools(sm *loomv1.StateMachinePattern) error {
-	if !p.Remote {
+	if p.Operator {
 		return nil
 	}
 	names := make([]string, 0, len(sm.GetStates()))
@@ -246,21 +255,27 @@ func (p PatternPolicy) checkRemoteTools(sm *loomv1.StateMachinePattern) error {
 	return nil
 }
 
-// guard is the executor a machine's tool states run through. For a remote
-// machine it refuses a tool the host has not listed, and holds each call to
-// the lending agent's permission checker with YOLO mode withheld. tools calls
-// it; for an operator's machine it returns exec as it is.
-func (p PatternPolicy) guard(exec ToolExecutor) ToolExecutor {
-	if !p.Remote || exec == nil {
+// guard is the executor a machine's tool states run through. Unless the
+// machine is the operator's, it refuses a tool the host has not listed, and
+// holds each call to the lending agent's permission checker with YOLO mode
+// withheld. tools calls it; for an operator's machine it returns exec as it
+// is. logger hears each refusal at the call; nil logs nothing.
+func (p PatternPolicy) guard(exec ToolExecutor, logger *zap.Logger) ToolExecutor {
+	if p.Operator || exec == nil {
 		return exec
 	}
-	return &remoteTools{inner: exec, policy: p}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	return &remoteTools{inner: exec, policy: p, logger: logger}
 }
 
-// remoteTools is the executor of a remote machine's tool states (guard).
+// remoteTools is the executor of the tool states of a machine that is not the
+// operator's (guard).
 type remoteTools struct {
 	inner  ToolExecutor
 	policy PatternPolicy
+	logger *zap.Logger
 }
 
 // Execute runs a listed tool, with YOLO mode withheld from the permission
@@ -268,7 +283,10 @@ type remoteTools struct {
 // call, for a tool named by a computed destination's result or a resolver.
 func (r *remoteTools) Execute(ctx context.Context, toolName string, params map[string]interface{}) (*shuttle.Result, error) {
 	if !r.policy.allowsRemote(toolName) {
-		return nil, fmt.Errorf("tool %q: %w; %s", toolName, ErrRemoteToolNotAllowed, r.policy.toolsRemedy())
+		err := fmt.Errorf("tool %q: %w; %s", toolName, ErrRemoteToolNotAllowed, r.policy.toolsRemedy())
+		r.logger.Error("A workflow tool call was refused: the tool is not listed for workflows from a remote caller",
+			zap.String("tool", toolName), zap.String("remedy", r.policy.toolsRemedy()), zap.Error(err))
+		return nil, err
 	}
 	return r.inner.Execute(shuttle.WithoutYOLO(ctx), toolName, params)
 }

@@ -74,7 +74,7 @@ func oneCallAgent(t *testing.T, name string) *agent.Agent {
 // its final call) and the calls the executor makes itself (the merge).
 func TestForkJoinCost_CountsWholeTurnsAndTheMerge(t *testing.T) {
 	merge := &scriptedLLM{responses: []*types.LLMResponse{{Content: "merged", StopReason: "end_turn", Usage: usage(300, 0.03)}}}
-	o := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), LLMProvider: merge})
+	o := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), LLMProvider: merge})
 
 	result, err := o.Fork("analyze").
 		WithAgents(toolTurnAgent(t, "tooler"), oneCallAgent(t, "plain")).
@@ -105,7 +105,7 @@ func TestForkJoinCost_CountsWholeTurnsAndTheMerge(t *testing.T) {
 
 func TestParallelCost_CountsWholeTurnsAndTheMerge(t *testing.T) {
 	merge := &scriptedLLM{responses: []*types.LLMResponse{{Content: "merged", StopReason: "end_turn", Usage: usage(300, 0.03)}}}
-	o := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), LLMProvider: merge})
+	o := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), LLMProvider: merge})
 
 	result, err := o.Parallel().
 		WithTask(toolTurnAgent(t, "tooler"), "task a").
@@ -121,7 +121,7 @@ func TestParallelCost_CountsWholeTurnsAndTheMerge(t *testing.T) {
 
 func TestPipelineCost_CountsWholeTurnsAndValidation(t *testing.T) {
 	validator := &scriptedLLM{responses: []*types.LLMResponse{{Content: "valid", StopReason: "end_turn", Usage: usage(100, 0.01)}}}
-	o := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), LLMProvider: validator})
+	o := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), LLMProvider: validator})
 	tooler := toolTurnAgent(t, "tooler")
 	o.RegisterAgent("tooler", tooler)
 
@@ -307,9 +307,10 @@ func TestWorkflowCost_CountsClassifierAndDiscardedAttempts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			o := NewOrchestrator(Config{
-				Logger:      zaptest.NewLogger(t),
-				Tracer:      observability.NewNoOpTracer(),
-				LLMProvider: &scriptedLLM{responses: tt.validator},
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        zaptest.NewLogger(t),
+				Tracer:        observability.NewNoOpTracer(),
+				LLMProvider:   &scriptedLLM{responses: tt.validator},
 			})
 			for id, ag := range tt.agents {
 				o.RegisterAgent(id, ag)
@@ -379,7 +380,7 @@ func TestSwarmCost_CountsJudgeAndJudgeRetries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			o := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+			o := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 			o.RegisterAgent("voter1", scriptedAgent(t, "voter1", 200, "VOTE: PostgreSQL\nCONFIDENCE: 0.9\nREASONING: Best for OLTP"))
 			o.RegisterAgent("voter2", scriptedAgent(t, "voter2", 200, "VOTE: MySQL\nCONFIDENCE: 0.9\nREASONING: Simpler to manage"))
 			o.RegisterAgent("judge", scriptedAgent(t, "judge", 100, tt.judgeReplies...))
