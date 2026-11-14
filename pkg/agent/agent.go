@@ -67,6 +67,10 @@ func ContextWithProgressCallback(ctx context.Context, callback ProgressCallback)
 // ContextWithoutProgressCallback drops whatever progress callback the context
 // carries. Work that outlives the call it was started from — a loop walking in
 // the background — must not stream into the caller's reply.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. TestContextWithoutProgressCallbackDropsIt pins the
+// contract.
 func ContextWithoutProgressCallback(ctx context.Context) context.Context {
 	return context.WithValue(ctx, progressCallbackKey{}, nil)
 }
@@ -1991,6 +1995,9 @@ func (a *Agent) ChatWithProgress(ctx context.Context, sessionID string, userMess
 // session_context of its own takes it (the assistant's messages, the tool
 // calls and their results), also after the turn was parked and resumed. A
 // turn started with Chat or ChatWithProgress is direct throughout, as before.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. The tests in turn_kind_test.go pin the contract.
 func (a *Agent) ChatWithProgressAs(ctx context.Context, sessionID string, userMessage string, sessionContext types.SessionContext, progressCallback ProgressCallback) (*Response, error) {
 	return a.chat(ctx, sessionID, userMessage, chatParams{
 		spanName:         "agent.chat_with_progress",
@@ -5737,6 +5744,10 @@ func (a *Agent) SessionExists(ctx context.Context, sessionID string) (bool, erro
 // there is one — its read already leaves folded rows out — so a freshly built
 // process answers the same as the one that wrote the history. Without storage
 // the in-memory session is all there is.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. TestSessionHasUserTurnWithPrefix_ReadsTheLiveHistory pins
+// the contract.
 func (a *Agent) SessionHasUserTurnWithPrefix(ctx context.Context, sessionID, prefix string) (bool, error) {
 	var msgs []Message
 	if store := a.memory.GetStore(); store != nil {
@@ -5746,7 +5757,10 @@ func (a *Agent) SessionHasUserTurnWithPrefix(ctx context.Context, sessionID, pre
 		}
 		msgs = loaded
 	} else if sess, ok := a.memory.GetSession(sessionID); ok {
-		msgs = sess.GetMessages()
+		// The rows as appended, not the rendered context window: the window
+		// puts each user turn's arrival time in front of its words, and the
+		// prefix is the caller's words.
+		msgs = rawSessionMessages(sess)
 	}
 	for _, m := range msgs {
 		if m.Role == "user" && !m.Folded && strings.HasPrefix(m.Content, prefix) {
@@ -5782,6 +5796,10 @@ func (a *Agent) SessionHasUserTurnWithPrefix(ctx context.Context, sessionID, pre
 // fork's history is one a provider accepts: a tool call the parent has not
 // answered yet (the parent's turn is running, or parked) is not copied
 // without its result; see forkableHistory.
+//
+// Embedder API: in this repository only the state-machine engine calls it,
+// for a seat a host gave a `fork:<agent>` run variable; a host may also call
+// it directly. The tests in fork_session_test.go pin the contract.
 func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error) {
 	store := a.memory.GetStore()
 	if store == nil {
@@ -5939,6 +5957,9 @@ var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 // What the removed turns billed is kept, their tool executions are removed,
 // and a rewind into folded history is refused with ErrRewindCrossesFold; see
 // Rewinder.TruncateFrom, which does those in one transaction.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. The tests in session_rewind_test.go pin the contract.
 func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) (_ int, retErr error) {
 	if turns <= 0 {
 		return 0, fmt.Errorf("turns must be positive, got %d", turns)

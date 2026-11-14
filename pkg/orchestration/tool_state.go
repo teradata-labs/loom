@@ -43,6 +43,10 @@ const (
 // that conversation and continues it as its own. It is a variable, not a field
 // of the spec, because the parent is only known at run time — it is a
 // conversation some earlier state, or some earlier run, actually had.
+//
+// Embedder API: the engine reads it, and a host writes it through WithRunVars;
+// no host in this repository does. TestAHostGivenForkSeatsTheAgentInACopyOfTheConversation
+// pins the contract.
 const ForkVarPrefix = "fork:"
 
 // SessionVarPrefix names the run variable that seats an agent in a
@@ -51,6 +55,10 @@ const ForkVarPrefix = "fork:"
 // loop's manager is the agent that planned its work: the one the person talked
 // to, still holding that conversation, and still the one they are connected to
 // when the loop needs them.
+//
+// Embedder API: the engine reads it, and a host writes it through WithRunVars;
+// no host in this repository does. The tests in seated_conversation_test.go pin
+// the contract.
 const SessionVarPrefix = "session:"
 
 // ToolExecutor runs a tool by name. It is deliberately the shape of

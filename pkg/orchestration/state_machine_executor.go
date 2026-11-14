@@ -2279,12 +2279,16 @@ func (e *StateMachineExecutor) missingFields(signal, output string) []string {
 	return missing
 }
 
-// parseSignalPayload reads the JSON object a state may end with. Anything else
-// carries no fields.
 // SignalPayload is the object a state ended on, for callers outside the engine
 // that need the fields it carries — a bounce's `problem`, a park's reason.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. TestSignalPayloadReadsTheObjectAStateEndedOn pins the
+// contract.
 func SignalPayload(output string) map[string]any { return parseSignalPayload(output) }
 
+// parseSignalPayload reads the JSON object a state may end with. Anything else
+// carries no fields.
 func parseSignalPayload(output string) map[string]any {
 	if payload := parseJSONObject(signalLine(output)); payload != nil {
 		return payload

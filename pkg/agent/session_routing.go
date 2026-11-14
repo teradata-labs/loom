@@ -31,6 +31,9 @@ import (
 // values (a report from a run, a timer, a hand-over); the framework does not
 // know them, so the host that reads a thread says which of them the thread
 // holds. The zero value names none.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. TestThreadTagsComeFromTheCaller pins the contract.
 type ThreadKinds struct {
 	// Exact are whole session_context values.
 	Exact []types.SessionContext
@@ -96,6 +99,10 @@ type ThreadMessage struct {
 // and the host's own tags when kinds names them. The messages keep their
 // session_context, so the host can fold its machinery away from the person and
 // open it on request.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. The TestThread* tests in session_routing_test.go pin
+// the contract.
 func LoadThreadMessages(ctx context.Context, store SessionStorage, sessionIDs []string, kinds ThreadKinds) ([]ThreadMessage, error) {
 	seen := make(map[string]bool, len(sessionIDs))
 	var out []ThreadMessage

@@ -1601,6 +1601,11 @@ type delegatedKey struct{}
 // WithWorkflowName says the workflow about to be run or resumed is the one of
 // this name, so a workflow that delegates back to it by name is refused where
 // the chain closes rather than one level inside itself.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. A host that runs a saved workflow by its name sets it.
+// TestAWorkflowRunUnderItsNameThatDelegatesToItselfIsRefusedAtOnce pins the
+// contract.
 func WithWorkflowName(ctx context.Context, name string) context.Context {
 	if name == "" {
 		return ctx

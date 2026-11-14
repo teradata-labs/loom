@@ -434,6 +434,9 @@ func WithRunID(ctx context.Context, runID string) context.Context {
 
 // RunIDFromContext is the run whose step the turn in hand is, if any: what a
 // tool a step calls needs to read that run's record.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. TestRunIDFromContextNamesTheRunOfTheStep pins the contract.
 func RunIDFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(runIDKey{}).(string)
 	return id
