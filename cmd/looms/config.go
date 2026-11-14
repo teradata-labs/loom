@@ -1039,7 +1039,6 @@ type LearningConfig struct {
 	Domains []string `mapstructure:"domains"`
 }
 
-// SchedulerConfig holds workflow scheduler configuration.
 // WorkflowsConfig is the workflows section of looms.yaml: what this install
 // allows the state-machine workflows it runs (orchestration.PatternPolicy).
 // looms serve and looms workflow run read it.
@@ -1082,6 +1081,7 @@ func (w WorkflowsConfig) patternPolicy(configFile string, operator bool) orchest
 	}
 }
 
+// SchedulerConfig holds workflow scheduler configuration.
 type SchedulerConfig struct {
 	// Enabled enables the workflow scheduler (default: false)
 	Enabled bool `mapstructure:"enabled"`

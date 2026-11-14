@@ -42,9 +42,33 @@ looms workflow run workflows/note-and-check.yaml
 
 ## In `looms serve`
 
-`looms serve` gives the agents' tools and the saved workflows in the same
-way. It does not turn the execution log on by itself, because its agents are
-shared by every chat and every workflow. Set `execution_log.enabled: true` in
-`looms.yaml` (or `LOOM_EXECUTION_LOG_ENABLED=true`) and restart the server.
-Without it, `ExecuteWorkflow` refuses a state machine with
-`FailedPrecondition`, and the message names the file to change.
+`looms serve` needs two settings in `looms.yaml` to run this example.
+Restart the server after you change them.
+
+1. **The execution log.** `looms serve` does not turn the log on by itself,
+   because its agents are shared by every chat and every workflow. Set
+   `execution_log.enabled: true` (or `LOOM_EXECUTION_LOG_ENABLED=true`).
+   Without it, `ExecuteWorkflow` refuses a state machine with
+   `FailedPrecondition`, and the message names the file to change.
+2. **The tool of `CHECK`.** `looms serve` treats every workflow it runs as a
+   remote caller's, also a saved one. A remote workflow's tool states may
+   call only the tools in `workflows.remote_tool_state_tools`, and the
+   default is no tool. Without `shell_execute` in that list, `ExecuteWorkflow`
+   refuses this example with `PermissionDenied` before any state runs, and
+   the message names the key and the file.
+
+   Read the warning in
+   [the security model](../../../../docs/reference/security-model.md#trust-model-state-machine-workflows)
+   before you list `shell_execute`: a tool-state call has no session, so
+   every caller of the server can then run commands as the server's user.
+
+   ```yaml
+   execution_log:
+     enabled: true
+   workflows:
+     remote_tool_state_tools:
+       - shell_execute
+   ```
+
+The saved workflows are found as in `looms workflow run`: a `delegate` state
+that names a workflow reads `$LOOM_DATA_DIR/workflows/<name>.yaml`.

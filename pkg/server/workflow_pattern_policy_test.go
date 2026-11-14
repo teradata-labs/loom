@@ -152,3 +152,29 @@ func TestExecuteWorkflow_AnInlineToolStateIsRefusedByDefault(t *testing.T) {
 	asked, _ := llm.state()
 	assert.Zero(t, asked, "a state ran before the refusal")
 }
+
+// The shipped state-machine example (examples/reference/workflows/
+// state-machine) is refused on the serve defaults, as its README says: its
+// CHECK state calls shell_execute, and a remote workflow may call no tool
+// until workflows.remote_tool_state_tools lists it. With the tool listed, the
+// machine passes the policy and its first step runs.
+func TestExecuteWorkflow_TheShippedExampleNeedsItsToolListed(t *testing.T) {
+	pattern, err := orchestration.LoadWorkflowFromYAML("../../examples/reference/workflows/state-machine/workflows/note-and-check.yaml")
+	require.NoError(t, err, "load the shipped example")
+
+	s, llm := policyServer(t, orchestration.PatternPolicy{RemoteToolsRemedy: "add the tool to workflows.remote_tool_state_tools"})
+	s.agents["note-writer"] = s.agents["looker"]
+	_, err = s.ExecuteWorkflow(context.Background(), &loomv1.ExecuteWorkflowRequest{Pattern: pattern})
+	require.Error(t, err, "the example must be refused on the serve defaults")
+	assert.Equal(t, codes.PermissionDenied, status.Code(err), "the status code the README names")
+	assert.Contains(t, err.Error(), "workflows.remote_tool_state_tools", "the refusal names the key")
+	asked, _ := llm.state()
+	assert.Zero(t, asked, "no state ran")
+
+	s, llm = policyServer(t, orchestration.PatternPolicy{RemoteTools: []string{"shell_execute"}})
+	s.agents["note-writer"] = s.agents["looker"]
+	_, err = s.ExecuteWorkflow(context.Background(), &loomv1.ExecuteWorkflowRequest{Pattern: pattern})
+	assert.NotEqual(t, codes.PermissionDenied, status.Code(err), "with shell_execute listed the policy lets the example run: %v", err)
+	asked, _ = llm.state()
+	assert.NotZero(t, asked, "with shell_execute listed the first step runs")
+}
