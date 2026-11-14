@@ -888,10 +888,13 @@ type TaskItem struct {
 	EndTurn   int64
 }
 
-// MaxTaskItems is the most items a task list keeps, terminal items included.
-// The list is a model's writes and is stored with the session row (in the
-// stored context) on every save, so it has a bound. Create refuses a batch
-// that would go past it.
+// MaxTaskItems is the most items a task list keeps, finished (done or
+// cancelled) items included. The list is a model's writes and is stored with
+// the session row (in the stored context) on every save, so it has a bound.
+// When a Create would go past it, the oldest finished items are dropped to
+// make room. Create refuses a batch only when the unfinished items (pending
+// or in_progress) and the batch together are more than MaxTaskItems, so a
+// long-lived session can always go on creating tasks once it finishes some.
 const MaxTaskItems = 200
 
 // MaxTaskFieldBytes is the longest title, criteria, contract, summary or
@@ -958,14 +961,22 @@ func TaskListFromState(state TaskListState) *TaskList {
 
 // Create appends items (status pending) and returns their assigned IDs.
 // Empty titles reject the whole batch — partial creation would leave the
-// model unsure which IDs exist. So does a batch that would hold the list past
-// MaxTaskItems, or a field longer than MaxTaskFieldBytes.
+// model unsure which IDs exist. So does a field longer than
+// MaxTaskFieldBytes, and a batch that, with the unfinished items, is more
+// than MaxTaskItems. Past MaxTaskItems in all, the oldest finished items are
+// dropped (dropFinished); their ids are not given out again.
 func (tl *TaskList) Create(items []TaskItem) ([]int, error) {
 	tl.mu.Lock()
 	defer tl.mu.Unlock()
-	if len(tl.items)+len(items) > MaxTaskItems {
-		return nil, fmt.Errorf("the list has %d items and the batch has %d; a task list holds at most %d — nothing created",
-			len(tl.items), len(items), MaxTaskItems)
+	unfinished := 0
+	for _, it := range tl.items {
+		if !it.finished() {
+			unfinished++
+		}
+	}
+	if unfinished+len(items) > MaxTaskItems {
+		return nil, fmt.Errorf("the list has %d unfinished items and the batch has %d; a task list holds at most %d unfinished — finish or cancel some first; nothing created",
+			unfinished, len(items), MaxTaskItems)
 	}
 	for i, it := range items {
 		if strings.TrimSpace(it.Title) == "" {
@@ -991,7 +1002,33 @@ func (tl *TaskList) Create(items []TaskItem) ([]int, error) {
 		ids = append(ids, tl.nextID)
 		tl.nextID++
 	}
+	tl.dropFinished()
 	return ids, nil
+}
+
+// finished reports whether an item is done or cancelled.
+func (it *TaskItem) finished() bool {
+	return it.Status == "done" || it.Status == "cancelled"
+}
+
+// dropFinished drops the oldest finished items until the list holds at most
+// MaxTaskItems. Create calls it with mu held, after the unfinished items and
+// the batch were checked to fit, so it always gets there.
+func (tl *TaskList) dropFinished() {
+	over := len(tl.items) - MaxTaskItems
+	if over <= 0 {
+		return
+	}
+	kept := tl.items[:0]
+	for _, it := range tl.items {
+		if over > 0 && it.finished() {
+			over--
+			continue
+		}
+		kept = append(kept, it)
+	}
+	clear(tl.items[len(kept):])
+	tl.items = kept
 }
 
 // Update transitions one item's status. cancelled requires a non-empty

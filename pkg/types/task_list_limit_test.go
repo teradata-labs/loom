@@ -84,3 +84,67 @@ func TestTaskList_UpdateHoldsItsTextToTheFieldLimit(t *testing.T) {
 	require.True(t, ok, "the item exists")
 	assert.Equal(t, "pending", it.Status, "a refused update must not change the item")
 }
+
+// A long-lived session that has finished MaxTaskItems tasks can still create
+// one: the oldest finished items are dropped to make room, the unfinished ones
+// stay, and ids are not given out again. Before, every later create was
+// refused for the life of the session.
+func TestTaskList_CreateDropsTheOldestFinishedItemsToMakeRoom(t *testing.T) {
+	t.Parallel()
+	tl := NewTaskList()
+	batch := make([]TaskItem, MaxTaskItems)
+	for i := range batch {
+		batch[i] = TaskItem{Title: fmt.Sprintf("task %d", i+1)}
+	}
+	ids, err := tl.Create(batch)
+	require.NoError(t, err, "fill the list")
+	// Finish every item but #2, cancel #3: #2 stays open.
+	for _, id := range ids {
+		switch id {
+		case 2:
+			continue
+		case 3:
+			require.NoError(t, tl.Update(id, "cancelled", "not needed"), "cancel #3")
+		default:
+			require.NoError(t, tl.Update(id, "done", ""), "finish #%d", id)
+		}
+	}
+
+	more, err := tl.Create([]TaskItem{{Title: "next"}, {Title: "after"}})
+	require.NoError(t, err, "a create after the list is full of finished items must succeed")
+	assert.Equal(t, []int{MaxTaskItems + 1, MaxTaskItems + 2}, more, "new ids follow the old ones")
+
+	state := tl.State()
+	assert.Len(t, state.Items, MaxTaskItems, "the list stays at its limit")
+	_, kept1 := tl.Item(1)
+	assert.False(t, kept1, "the oldest finished item (#1) is dropped")
+	_, kept3 := tl.Item(3)
+	assert.False(t, kept3, "the next oldest finished item (#3, cancelled) is dropped")
+	open, kept2 := tl.Item(2)
+	require.True(t, kept2, "the unfinished item (#2) is kept")
+	assert.Equal(t, "pending", open.Status, "the unfinished item keeps its status")
+	_, kept4 := tl.Item(4)
+	assert.True(t, kept4, "a newer finished item (#4) is kept")
+}
+
+// A create is refused only when the unfinished items and the batch are more
+// than MaxTaskItems; the refusal tells the model what to do.
+func TestTaskList_CreateRefusesOnlyWhenTooManyAreUnfinished(t *testing.T) {
+	t.Parallel()
+	tl := NewTaskList()
+	batch := make([]TaskItem, MaxTaskItems)
+	for i := range batch {
+		batch[i] = TaskItem{Title: fmt.Sprintf("task %d", i+1)}
+	}
+	_, err := tl.Create(batch)
+	require.NoError(t, err, "fill the list with unfinished items")
+	_, err = tl.Create([]TaskItem{{Title: "one more"}})
+	require.Error(t, err, "a create past the unfinished limit is refused")
+	assert.Contains(t, err.Error(), "unfinished", "the refusal names the unfinished items")
+	assert.Contains(t, err.Error(), "finish or cancel", "the refusal says what to do")
+	assert.Len(t, tl.State().Items, MaxTaskItems, "a refused batch creates nothing")
+
+	require.NoError(t, tl.Update(1, "done", ""), "finish one item")
+	_, err = tl.Create([]TaskItem{{Title: "one more"}})
+	assert.NoError(t, err, "with one item finished there is room for one more")
+}
