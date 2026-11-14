@@ -251,8 +251,11 @@ Loom has no way yet to ask a person for an approval: with
 refused.
 
 **Refusals.** On `looms serve` both refusals answer `PermissionDenied` and
-name the key and the config file. A relative `agent_dir` in a machine with no
-`dir` stops the step for every source.
+name the key and the config file. Each refusal is also recorded on the
+run's `workflow.state_machine` span. A relative `agent_dir` in a machine with
+no `dir` stops the step for every source. A folder in `workflows.dir_roots`
+that cannot be resolved is left out, and the orchestrator logs a warning that
+names it and the key.
 
 ```yaml
 workflows:

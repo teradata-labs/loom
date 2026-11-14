@@ -250,6 +250,11 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 		err = e.validate(ctx)
 	}
 	if err != nil {
+		// A refusal (a policy refusal among them) marks the run's span, so a
+		// trace shows why the run did not walk.
+		if workflowSpan != nil {
+			workflowSpan.RecordError(err)
+		}
 		return nil, &NotWalkable{err}
 	}
 	ctx = withHostDirs(ctx)
@@ -365,6 +370,15 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	startTime := time.Now()
 
 	if err := e.validate(ctx); err != nil {
+		// The resume's span opens below, once the checkpoint is read; a
+		// refusal (a policy refusal among them) is traced on a span of the
+		// same name, so a trace shows why the run was not taken up.
+		_, refusedSpan := e.orchestrator.tracer.StartSpan(ctx, "workflow.state_machine.resume")
+		if refusedSpan != nil {
+			refusedSpan.SetAttribute("workflow.id", e.workflowID)
+			refusedSpan.RecordError(err)
+		}
+		e.orchestrator.tracer.EndSpan(refusedSpan)
 		return nil, &NotWalkable{err}
 	}
 
@@ -1297,12 +1311,24 @@ func (e *StateMachineExecutor) agentDir(ctx context.Context, vars map[string]str
 		return policy.allowDir("agent_dir", filepath.Join(e.dir, dir))
 	}
 	dir = filepath.Clean(dir)
+	// Both sides are compared with their symlinks resolved, as allowDir
+	// judges them: the run's dir was resolved by validate, so a literal path
+	// written through a link (/var on macOS is /private/var) would otherwise
+	// not be seen under it.
+	resolved, err := resolvePath(dir)
+	if err != nil {
+		return "", fmt.Errorf("agent_dir %q is %q, which cannot be resolved: %w", declared, dir, err)
+	}
 	roots, _ := ctx.Value(hostDirsKey{}).([]string)
 	if filepath.IsAbs(e.dir) {
 		roots = append([]string{filepath.Clean(e.dir)}, roots...)
 	}
 	for _, root := range roots {
-		if within(root, dir) {
+		r, err := resolvePath(root)
+		if err != nil {
+			continue
+		}
+		if within(r, resolved) {
 			// The folder is where the step's tools work, so it is held to
 			// the host's allowed folders too, after symlinks.
 			return policy.allowDir("agent_dir", dir)

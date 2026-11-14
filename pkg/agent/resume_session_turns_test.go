@@ -15,6 +15,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,4 +54,27 @@ func TestResumeSession_CountsItsTurnAndStartsFromACurrentCopy(t *testing.T) {
 	_, err = b.Chat(ctx, "s1", "three")
 	require.NoError(t, err, "turn three on b")
 	assert.Contains(t, llmB.lastCall(), "reply to crashed", "b kept a copy from before the resumed turn")
+}
+
+// A crash resume that is refused changes nothing in the session, so it does
+// not count a turn: other agent objects keep their copy. Here the last turn
+// finished, so there is nothing to resume.
+func TestResumeSession_ARefusedResumeCountsNoTurn(t *testing.T) {
+	store := turnStore(t)
+	a, _, _, _ := twoObjects(t, store)
+	ctx := context.Background()
+
+	_, err := a.Chat(ctx, "s1", "one")
+	require.NoError(t, err, "turn one on a")
+	before, err := store.TurnCount(ctx, "s1")
+	require.NoError(t, err, "read the turn count")
+
+	_, err = a.ResumeSession(ctx, "s1")
+	require.Error(t, err, "a session whose last turn finished has nothing to resume")
+	assert.True(t, errors.Is(err, ErrNothingParked) || errors.Is(err, ErrNotParkedTail),
+		"the refusal says there is nothing to resume: %v", err)
+
+	after, err := store.TurnCount(ctx, "s1")
+	require.NoError(t, err, "read the turn count")
+	assert.Equal(t, before, after, "a refused resume must not count a turn")
 }

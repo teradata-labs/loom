@@ -98,8 +98,9 @@ const (
 // starts or resumes.
 func (o *Orchestrator) SetPatternPolicy(p PatternPolicy) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	o.policy = p
+	o.mu.Unlock()
+	p.warnUnresolvedRoots(o.logger)
 }
 
 // patternPolicy is a copy of the host's policy. validate, agentDir and tools
@@ -114,22 +115,57 @@ func (o *Orchestrator) patternPolicy() PatternPolicy {
 }
 
 // roots are the allowed folders, absolute and with symlinks resolved. A root
-// that cannot be resolved is left out.
+// that cannot be resolved is left out (warnUnresolvedRoots logs it).
 func (p PatternPolicy) roots() []string {
+	out, _ := p.resolveRoots()
+	return out
+}
+
+// resolveRoots resolves the allowed folders: the ones that resolve, and the
+// error of each one that does not, by its configured text.
+func (p PatternPolicy) resolveRoots() ([]string, map[string]error) {
 	given := p.DirRoots
 	if len(given) == 0 {
 		given = []string{config.GetLoomDataDir()}
 	}
 	out := make([]string, 0, len(given))
+	var failed map[string]error
 	for _, root := range given {
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
-		if resolved, err := resolvePath(root); err == nil {
-			out = append(out, resolved)
+		resolved, err := resolvePath(root)
+		if err != nil {
+			if failed == nil {
+				failed = map[string]error{}
+			}
+			failed[root] = err
+			continue
 		}
+		out = append(out, resolved)
 	}
-	return out
+	return out, failed
+}
+
+// warnUnresolvedRoots logs, at Warn, each allowed folder that cannot be
+// resolved: the folder is left out, so a machine in it is refused, and the
+// refusal alone does not say why. The remedy names the configuration key.
+// NewOrchestrator and SetPatternPolicy call it once for each policy they are
+// given.
+func (p PatternPolicy) warnUnresolvedRoots(logger *zap.Logger) {
+	if logger == nil {
+		return
+	}
+	_, failed := p.resolveRoots()
+	roots := make([]string, 0, len(failed))
+	for root := range failed {
+		roots = append(roots, root)
+	}
+	sort.Strings(roots)
+	for _, root := range roots {
+		logger.Warn("An allowed workflow folder cannot be resolved; workflows in it are refused",
+			zap.String("dir_root", root), zap.String("remedy", p.dirRemedy()), zap.Error(failed[root]))
+	}
 }
 
 // placeDir is where a machine whose spec says dir works: dir, under the first

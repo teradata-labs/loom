@@ -24,7 +24,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
@@ -348,4 +350,91 @@ type toolExecutorFunc func(ctx context.Context, name string, params map[string]i
 
 func (f toolExecutorFunc) Execute(ctx context.Context, name string, params map[string]interface{}) (*shuttle.Result, error) {
 	return f(ctx, name, params)
+}
+
+// An allowed folder that cannot be resolved is left out, so a machine in it
+// is refused. The orchestrator logs a warning that names the folder and the
+// remedy (the configuration key), once for each policy it is given.
+func TestAnAllowedFolderThatCannotBeResolvedIsLogged(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "a-file")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o600), "write a file")
+	bad := filepath.Join(file, "sub") // a folder under a file cannot be resolved
+	core, logs := observer.New(zap.WarnLevel)
+	policy := PatternPolicy{DirRoots: []string{bad}, DirRootsRemedy: "add the folder to workflows.dir_roots in /etc/looms.yaml"}
+
+	orch := NewOrchestrator(Config{Logger: zap.New(core), PatternPolicy: policy})
+	entries := logs.FilterMessageSnippet("cannot be resolved").All()
+	require.Len(t, entries, 1, "NewOrchestrator logs the folder once")
+	fields := entries[0].ContextMap()
+	assert.Equal(t, bad, fields["dir_root"], "the log names the folder")
+	assert.Contains(t, fields["remedy"], "workflows.dir_roots", "the log names the configuration key")
+
+	orch.SetPatternPolicy(policy)
+	assert.Len(t, logs.FilterMessageSnippet("cannot be resolved").All(), 2, "SetPatternPolicy logs it again")
+
+	orch.SetPatternPolicy(PatternPolicy{DirRoots: []string{t.TempDir()}})
+	assert.Len(t, logs.FilterMessageSnippet("cannot be resolved").All(), 2, "a folder that resolves is not logged")
+}
+
+// A machine the policy refuses marks the workflow.state_machine span with the
+// refusal, at Execute and at Resume, so a trace shows why the run did not
+// walk.
+func TestAPolicyRefusalIsRecordedOnTheWorkflowSpan(t *testing.T) {
+	t.Parallel()
+	tracer := observability.NewMockTracer()
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: tracer,
+		PatternPolicy: PatternPolicy{DirRoots: []string{t.TempDir()}}})
+	_, err := orch.ExecutePattern(context.Background(), lookMachine("refused", "/", ""))
+	require.ErrorIs(t, err, ErrDirNotAllowed, "precondition: the policy refuses the machine")
+	spans := tracer.GetSpansByName("workflow.state_machine")
+	require.Len(t, spans, 1, "one workflow span")
+	assert.Equal(t, observability.StatusError, spans[0].Status.Code, "the refusal marks the span")
+	assert.Contains(t, spans[0].Status.Message, ErrDirNotAllowed.Error(), "the span says why")
+
+	_, err = orch.ResumeWorkflow(context.Background(), lookMachine("refused", "/", ""),
+		&loomv1.WorkflowCheckpoint{WorkflowId: "refused", StatePath: []string{"LOOK"}}, &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.ErrorIs(t, err, ErrDirNotAllowed, "precondition: the policy refuses the resume")
+	resumed := tracer.GetSpansByName("workflow.state_machine.resume")
+	require.Len(t, resumed, 1, "one resume span")
+	assert.Equal(t, observability.StatusError, resumed[0].Status.Code, "the refusal marks the resume span")
+}
+
+// A literal absolute agent_dir inside the run's dir, written through a
+// symlink (on macOS /var is /private/var), is not refused: both sides are
+// compared with their symlinks resolved. Before, the run's dir was resolved
+// and the literal agent_dir was not, so the folder was not seen under it.
+func TestALiteralAgentDirThroughASymlinkIsNotRefused(t *testing.T) {
+	target, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err, "resolve the target folder")
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(target, link), "link to the target folder")
+	work := filepath.Join(target, "work")
+	require.NoError(t, os.MkdirAll(work, 0o750), "make the work folder")
+	require.NoError(t, os.WriteFile(filepath.Join(work, "SECRET"), []byte("inside-file"), 0o600), "write the file")
+
+	store := machineStore(t)
+	model := &catsTheSecret{}
+	seat := machineAgent(t, "looker", store, model)
+	seat.RegisterTool(builtin.NewShellExecuteTool(""))
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{DirRoots: []string{target}}})
+	orch.RegisterAgent("looker", seat)
+
+	_, err = orch.ExecutePattern(context.Background(), lookMachine("linked", link, filepath.Join(link, "work")))
+	require.NoError(t, err, "an agent_dir inside the run's dir, written through a link, must run")
+	assert.Contains(t, model.saw, "inside-file", "the step's shell works in the agent_dir")
+
+	// Control: a literal agent_dir outside the run's dir is still refused.
+	other := filepath.Join(target, "..", filepath.Base(t.TempDir()))
+	model = &catsTheSecret{}
+	seat = machineAgent(t, "looker", store, model)
+	seat.RegisterTool(builtin.NewShellExecuteTool(""))
+	orch = NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{DirRoots: []string{target}}})
+	orch.RegisterAgent("looker", seat)
+	_, err = orch.ExecutePattern(context.Background(), lookMachine("outside", work, other))
+	var stopped *WorkflowSuspended
+	require.ErrorAs(t, err, &stopped, "an agent_dir outside the run's dir stops the step")
+	assert.Empty(t, model.saw, "the seat took no turn")
 }

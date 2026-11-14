@@ -105,10 +105,19 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// The resumed turn counts as a turn, and starts from a current copy of the
 	// session (session_turns.go), as in Chat and ResumeChat. Another agent
 	// object may have taken a turn since this object loaded its copy; resumed
-	// on the old copy, the crashed turn's words are not there. The count is
-	// written before the lease is released, on every way out.
+	// on the old copy, the crashed turn's words are not there. A resume
+	// counts only once it passes its refusals (parked, batch not saved,
+	// nothing to resume, not recorded) and starts to change the session: a
+	// refusal changes nothing, so other agent objects need not reload. Once
+	// it runs, the count is written before the lease is released, on every
+	// way out.
 	a.freshCopy(ctx, sessionID)
-	defer a.countTurn(ctx, sessionID)
+	ran := false
+	defer func() {
+		if ran {
+			a.countTurn(ctx, sessionID)
+		}
+	}()
 
 	ctx, span := a.tracer.StartSpan(ctx, "agent.conversation.resume_session")
 	defer a.tracer.EndSpan(span)
@@ -163,6 +172,7 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	}
 	if unansweredTurnTail(msgs) {
 		span.AddEvent("resume_session.unanswered_turn", nil)
+		ran = true
 		return a.finishResumedTurn(ctx, agentCtx, sess, handleCollector, &parkedAgain)
 	}
 
@@ -178,6 +188,7 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// batch's step may already be pruned, since its rows are durable.)
 	if len(rowless) == 0 {
 		span.AddEvent("resume_session.batch_complete", nil)
+		ran = true
 		return a.finishResumedTurn(ctx, agentCtx, sess, handleCollector, &parkedAgain)
 	}
 	step, eventPositions, recorded := recordedStepForBatch(events, batch)
@@ -185,6 +196,8 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 		span.AddEvent("resume_session.not_recorded", nil)
 		return nil, fmt.Errorf("session %s: %w", sessionID, ErrTurnNotRecorded)
 	}
+	// Past every refusal: from here the resume writes the batch's rows.
+	ran = true
 	span.SetAttribute("resume.step_index", step)
 
 	// The same recovery orchestrator the loop and ResumeChat give a batch, so

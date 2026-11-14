@@ -299,6 +299,7 @@ func NewOrchestrator(config Config) *Orchestrator {
 
 	// Initialize collaboration engine with orchestrator as provider
 	o.collaborationEngine = collaboration.NewEngineWithObservability(o, config.Tracer, config.Logger)
+	o.policy.warnUnresolvedRoots(o.logger)
 
 	return o
 }
