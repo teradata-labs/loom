@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -332,6 +333,92 @@ func (p PatternPolicy) checkRemoteTools(sm *loomv1.StateMachinePattern) error {
 	}
 	return nil
 }
+
+// checkChildTools holds the children a machine delegates to, at every depth,
+// to the remote-tool list before any state of the machine runs: a child
+// written inline, and a child named by a delegate state as far as the
+// WorkflowResolver can find it now. A child found by name, and everything
+// beneath it, is remote (policyFor), so it is checked with Operator cleared;
+// an inline child is checked with the policy of the machine it is written
+// in. byName says sm is itself found by name, and chain is the names already
+// followed down to it. A name the resolver cannot find now, or one that would
+// close a cycle, is left to childOf: that child is checked when its state
+// starts it, and is refused then. validate calls it after checkRemoteTools.
+func (e *StateMachineExecutor) checkChildTools(ctx context.Context, sm *loomv1.StateMachinePattern, policy PatternPolicy, byName bool, chain []string) error {
+	names := make([]string, 0, len(sm.GetStates()))
+	for name, st := range sm.GetStates() {
+		if st.GetDelegate() != nil {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		d := sm.GetStates()[name].GetDelegate()
+		child, childByName, below, label := d.GetWorkflow(), byName, chain, "written into it"
+		if child == nil {
+			wf := d.GetWorkflowName()
+			if wf == "" || slices.Contains(chain, wf) {
+				continue
+			}
+			found, err := e.orchestrator.workflowNamed(withPolicyCheck(ctx), wf)
+			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				continue
+			}
+			child, childByName, below, label = found, true, append(append([]string(nil), chain...), wf), fmt.Sprintf("%q, found by name", wf)
+		}
+		machine := child.GetStateMachine()
+		if machine == nil {
+			continue
+		}
+		p := policy
+		if childByName {
+			p.Operator = false
+		}
+		if err := p.checkRemoteTools(machine); err != nil {
+			return fmt.Errorf("state %q delegates to the workflow %s: %w", name, label, err)
+		}
+		if err := e.checkChildTools(ctx, machine, p, childByName, below); err != nil {
+			return fmt.Errorf("state %q delegates to the workflow %s: %w", name, label, err)
+		}
+	}
+	return nil
+}
+
+// policyCheckKey marks the context of a WorkflowResolver call that
+// checkChildTools makes: the definition is read to be checked, not to be
+// run. The child that runs is read again when its state is entered (childOf).
+type policyCheckKey struct{}
+
+func withPolicyCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, policyCheckKey{}, true)
+}
+
+// forPolicyCheck reports whether a resolver is asked for the policy check
+// (checkChildTools) and not for a state about to run the child.
+func forPolicyCheck(ctx context.Context) bool {
+	v, _ := ctx.Value(policyCheckKey{}).(bool)
+	return v
+}
+
+// isPolicyRefusal reports whether err is the host's refusal of a machine
+// (ErrDirNotAllowed or ErrRemoteToolNotAllowed), at any depth of wrapping.
+// runDelegateState asks it of a child that could not be walked: such a
+// child ends the walk with the refusal itself, matchable with errors.Is,
+// and is not escalated or parked as a step that could not run.
+func isPolicyRefusal(err error) bool {
+	return errors.Is(err, ErrRemoteToolNotAllowed) || errors.Is(err, ErrDirNotAllowed)
+}
+
+// policyRefusal is a child's policy refusal on its way up the walk. The walk
+// returns err as it is: no manager is asked, no park is written, and a resume
+// leaves the run parked as it was.
+type policyRefusal struct{ err error }
+
+func (r *policyRefusal) Error() string { return r.err.Error() }
+func (r *policyRefusal) Unwrap() error { return r.err }
 
 // guard is the executor a machine's tool states run through. Unless the
 // machine is the operator's, it refuses a tool the host has not listed, and

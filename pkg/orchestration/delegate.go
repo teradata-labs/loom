@@ -195,6 +195,14 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 	}
 	e.setOutcomes(state, name, done)
 	if blocked != nil {
+		if isPolicyRefusal(blocked.err) {
+			// The host does not allow the child (a child found by name only
+			// when its state started it, so validate could not check it).
+			// The walk ends with the refusal, which keeps its sentinel.
+			e.orchestrator.logger.Error("A delegated child was refused by the host's workflow policy",
+				zap.String("workflow_id", e.workflowID), zap.String("state", name), zap.Error(blocked.err))
+			return "", "", &policyRefusal{blocked.err}
+		}
 		// A child could not be run at all. Nothing of the others is lost: the
 		// ones that stopped stand where they stopped, on their own records.
 		switch {

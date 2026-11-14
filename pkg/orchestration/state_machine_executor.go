@@ -637,6 +637,13 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 				if errors.As(err, &refused) {
 					return nil, refused.err
 				}
+				// A child the host's policy refused ends the walk with that
+				// refusal: it is not a step that could not run, and no manager
+				// or person can make it allowed.
+				var policy *policyRefusal
+				if errors.As(err, &policy) {
+					return nil, policy.err
+				}
 				// A step that could not run is a step that cannot go on: it
 				// escalates like any other, with what went wrong — to its loop's
 				// manager, or, in a loop with none, up to the nearest manager
@@ -1853,7 +1860,8 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	// The manager is seated here, when the machine is taken up — started or
 	// resumed — and so for every machine at every depth: a child is taken up
 	// the same way. The children it names are not read for it: how a named
-	// child can end is read when the state that runs it is entered.
+	// child can end is read when the state that runs it is entered. (The
+	// policy check below reads them to check them, and nothing else.)
 	seated, err := seated(e.spec, nil, e.orchestrator.texts(ctx))
 	if err != nil {
 		return err
@@ -1876,6 +1884,13 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 		e.dir = dir
 	}
 	if err := policy.checkRemoteTools(e.pattern); err != nil {
+		return err
+	}
+	// The children it delegates to are held to the same list now, as far as
+	// their definitions can be found: a child refused only when its state
+	// starts it would let the states before that one run first.
+	chain, _ := ctx.Value(delegatedKey{}).([]string)
+	if err := e.checkChildTools(ctx, e.pattern, policy, foundByName(ctx), chain); err != nil {
 		return err
 	}
 	entry := e.pattern.GetEntryState()

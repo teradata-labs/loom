@@ -94,8 +94,7 @@ func TestASavedWorkflowThatADelegateStateNamesIsNeverTheOperators(t *testing.T) 
 		orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: operator}, Logger: zaptest.NewLogger(t),
 			Tracer: observability.NewNoOpTracer(), ToolExecutor: tools, WorkflowResolver: WorkflowsIn(saved)})
 		_, err := orch.ExecutePattern(context.Background(), delegating(&loomv1.DelegateState{WorkflowName: "helper"}))
-		require.Error(t, err, "operator=%v: the saved workflow's tool state is refused", operator)
-		assert.Contains(t, err.Error(), ErrRemoteToolNotAllowed.Error(), "operator=%v: the refusal is the remote-tool refusal", operator)
+		require.ErrorIs(t, err, ErrRemoteToolNotAllowed, "operator=%v: the saved workflow's tool state is refused with the sentinel", operator)
 		assert.NotContains(t, tools.called(), "shell_execute", "operator=%v: a saved (RPC-writable) workflow must not run with the operator's trust", operator)
 	}
 }
@@ -138,7 +137,7 @@ func TestTheOperatorsOwnDefinitionKeepsItsTrust(t *testing.T) {
 				return
 			}
 			require.Error(t, err, "the definition found by name is refused")
-			assert.Contains(t, err.Error(), ErrRemoteToolNotAllowed.Error(), "the refusal is the remote-tool refusal")
+			assert.ErrorIs(t, err, ErrRemoteToolNotAllowed, "the refusal keeps its sentinel")
 			assert.Empty(t, tools.called(), "no tool of the definition found by name runs")
 		})
 	}

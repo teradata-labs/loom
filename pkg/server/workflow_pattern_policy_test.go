@@ -178,3 +178,32 @@ func TestExecuteWorkflow_TheShippedExampleNeedsItsToolListed(t *testing.T) {
 	asked, _ = llm.state()
 	assert.NotZero(t, asked, "with shell_execute listed the first step runs")
 }
+
+// The reviewer's Q14: a delegate state whose inline child names an unlisted
+// tool was refused only when the child started, so the parent's earlier
+// states ran first, and the caller got a park with the refusal as text. The
+// engine now checks the children before any state runs: the caller gets
+// PermissionDenied with the key named, and the parent's agent step does not
+// run.
+func TestExecuteWorkflow_ANestedChildWithAnUnlistedToolIsRefusedBeforeAnyStateRuns(t *testing.T) {
+	s, llm := policyServer(t, orchestration.PatternPolicy{RemoteToolsRemedy: "add the tool to workflows.remote_tool_state_tools"})
+	req := inlineMachine("", "")
+	sm := req.GetPattern().GetStateMachine()
+	sm.States["LOOK"].Route["done"] = &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: "GO"}}
+	child := &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_StateMachine{StateMachine: &loomv1.StateMachinePattern{
+		EntryState: "RUN", States: map[string]*loomv1.WorkflowState{
+			"RUN": {Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "shell_execute", Params: map[string]string{"command": "cat SECRET"}}},
+				Vocab: []string{"ok"}, Route: map[string]*loomv1.Transition{"ok": {Target: &loomv1.Transition_NextState{NextState: "DONE"}}}},
+			"DONE": {Terminal: true},
+		}}}}
+	sm.States["GO"] = &loomv1.WorkflowState{Body: &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{Workflow: child}},
+		Vocab: []string{"done"}, Route: map[string]*loomv1.Transition{"done": {Target: &loomv1.Transition_NextState{NextState: "END"}}}}
+
+	_, err := s.ExecuteWorkflow(context.Background(), req)
+	require.Error(t, err, "the nested child's tool is not listed")
+	assert.Equal(t, codes.PermissionDenied, status.Code(err), "the status code")
+	assert.Contains(t, err.Error(), "workflows.remote_tool_state_tools", "the refusal names the config key")
+	assert.Contains(t, err.Error(), `state "GO" delegates to the workflow written into it`, "the refusal names the state that delegates")
+	asked, _ := llm.state()
+	assert.Zero(t, asked, "no state of the parent runs before the refusal")
+}

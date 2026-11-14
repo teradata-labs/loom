@@ -29,17 +29,24 @@ import (
 )
 
 // shelf is where a host keeps its workflows by name. What a name means can
-// change between one asking and the next, and every asking is kept.
+// change between one asking and the next, and every asking is kept: asked
+// for a state about to run the child, checked for the policy check a machine
+// makes of its children when it is taken up (checkChildTools).
 type shelf struct {
-	mu     sync.Mutex
-	byName map[string]*loomv1.WorkflowPattern
-	asked  []string
+	mu      sync.Mutex
+	byName  map[string]*loomv1.WorkflowPattern
+	asked   []string
+	checked []string
 }
 
-func (s *shelf) find(_ context.Context, name string) (*loomv1.WorkflowPattern, error) {
+func (s *shelf) find(ctx context.Context, name string) (*loomv1.WorkflowPattern, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.asked = append(s.asked, name)
+	if forPolicyCheck(ctx) {
+		s.checked = append(s.checked, name)
+	} else {
+		s.asked = append(s.asked, name)
+	}
 	found, ok := s.byName[name]
 	if !ok {
 		return nil, fmt.Errorf("no workflow %q on the shelf", name)
@@ -60,6 +67,12 @@ func (s *shelf) askedFor() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.asked...)
+}
+
+func (s *shelf) checkedFor() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.checked...)
 }
 
 // named is a delegating body that gives its child by name.
@@ -115,8 +128,9 @@ func TestANamedChildIsTheOneDefinedWhenItsStateIsEntered(t *testing.T) {
 
 	_, err := orch.ExecutePattern(context.Background(), p)
 	require.NoError(t, err)
-	require.Empty(t, askedBeforeRun, "the child was read before the walk reached the state that runs it")
+	require.Empty(t, askedBeforeRun, "the child was read to run before the walk reached the state that runs it")
 	require.Equal(t, []string{"child", "child"}, kept.askedFor(), "the child was not read each time its state was entered")
+	require.Equal(t, []string{"child"}, kept.checkedFor(), "the child is read once for the policy check, when the run starts")
 	require.Len(t, model.told("OLD"), 1)
 	require.Len(t, model.told("NEW"), 1, "the state entered again did not run the child as it is now defined")
 }

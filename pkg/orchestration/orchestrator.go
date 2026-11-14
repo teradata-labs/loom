@@ -266,8 +266,12 @@ type Config struct {
 }
 
 // WorkflowResolver finds a workflow by the name a state delegates to. The
-// engine asks each time such a state is entered: where workflows are kept,
-// and what a name means, is the host's to say.
+// engine asks each time such a state is entered, and runs what it gets then:
+// where workflows are kept, and what a name means, is the host's to say. It
+// also asks when a machine is started or resumed, to check the named
+// children's tool states against PatternPolicy before any state runs; a
+// name it cannot find then is checked when its state is entered. A
+// definition it returns is never the operator's (PatternPolicy.Operator).
 type WorkflowResolver func(ctx context.Context, name string) (*loomv1.WorkflowPattern, error)
 
 // NewOrchestrator creates a new orchestrator instance.

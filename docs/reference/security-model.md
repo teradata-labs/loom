@@ -209,8 +209,8 @@ remote caller, so the operator lists what a workflow may use, in the
 
 | Key | Default | Applies to | Effect |
 |-----|---------|------------|--------|
-| `workflows.dir_roots` | `[]` = `LOOM_DATA_DIR` only | every workflow, at every depth | A machine's `dir`, and the folder its agent steps work in, must be in one of these folders after symlinks are resolved. A relative `dir` is placed under the first folder. Otherwise the workflow is refused before any state runs. |
-| `workflows.remote_tool_state_tools` | `[]` = no tool | remote workflows: every workflow that `looms serve` runs, and, under `looms workflow run`, a saved workflow that a delegate state names and a saved file named without `--trust` | A tool state, edge hook or computed destination may call only a listed tool (a name, or a prefix that ends with `*`). Otherwise the workflow is refused before any state runs. |
+| `workflows.dir_roots` | `[]` = `LOOM_DATA_DIR` only | every workflow, at every depth | A machine's `dir`, and the folder its agent steps work in, must be in one of these folders after symlinks are resolved. A relative `dir` is placed under the first folder. Otherwise the workflow is refused (see "When the check runs"). |
+| `workflows.remote_tool_state_tools` | `[]` = no tool | remote workflows: every workflow that `looms serve` runs, and, under `looms workflow run`, a saved workflow that a delegate state names and a saved file named without `--trust` | A tool state, edge hook or computed destination may call only a listed tool (a name, or a prefix that ends with `*`). Otherwise the workflow is refused (see "When the check runs"). |
 
 **Sources.** Trust belongs to a definition, not to the process that runs it.
 `looms serve` treats every workflow it runs as a remote caller's: an inline
@@ -262,10 +262,24 @@ Loom has no way yet to ask a person for an approval: with
 `require_approval: true`, a listed tool that is not in `allowed_tools` is
 refused.
 
+**When the check runs.** A machine is checked when it is started or
+resumed, before any of its states runs. Its `dir` is checked then. Its tool
+list is checked then for the machine, for every child written inline into it,
+and for every child that a delegate state names and that the
+`WorkflowResolver` can find at that time, at every depth. Two checks come
+later: a child's `dir` is checked when its state starts it, because the
+parent places the child then; and a child that the resolver cannot find at
+the start is checked when its state starts it. Such a refusal ends the run
+with the same error, and the states before that state have run. A tool that
+a computed destination names is checked at the call.
+
 **Refusals.** On `looms serve` both refusals answer `PermissionDenied` and
-name the key and the config file. Each refusal is also recorded on the
-run's `workflow.state_machine` span. A relative `agent_dir` in a machine with
-no `dir` stops the step for every source. A folder in `workflows.dir_roots`
+name the key and the config file, for a nested child too: the error keeps
+`orchestration.ErrDirNotAllowed` or `orchestration.ErrRemoteToolNotAllowed`
+(`errors.Is`), and a child's refusal is not a park. A refusal at start is
+recorded on the run's `workflow.state_machine` span, and a refusal at resume
+on its `workflow.state_machine.resume` span. A relative `agent_dir` in a
+machine with no `dir` stops the step for every source. A folder in `workflows.dir_roots`
 that cannot be resolved is left out, and the orchestrator logs a warning that
 names it and the key.
 
