@@ -56,3 +56,17 @@ func TestPermissionChecker_WithoutYOLOAppliesTheRules(t *testing.T) {
 		})
 	}
 }
+
+// YOLOFor says YOLO mode applies to a call only when it is on and the host
+// did not withhold it.
+func TestPermissionChecker_YOLOForObeysWithoutYOLO(t *testing.T) {
+	t.Parallel()
+	on := NewPermissionChecker(PermissionConfig{YOLO: true})
+	off := NewPermissionChecker(PermissionConfig{})
+	var none *PermissionChecker
+	withheld := WithoutYOLO(context.Background())
+	assert.True(t, on.YOLOFor(context.Background()), "YOLO on, not withheld")
+	assert.False(t, on.YOLOFor(withheld), "YOLO on, withheld by the host")
+	assert.False(t, off.YOLOFor(context.Background()), "YOLO off")
+	assert.False(t, none.YOLOFor(context.Background()), "a nil checker has no YOLO mode")
+}

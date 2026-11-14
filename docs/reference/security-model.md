@@ -243,7 +243,12 @@ does not let such a call past `disabled_tools` or `require_approval`
 (`shuttle.WithoutYOLO`). A tool-state call carries no session, so a listed
 `shell_execute` is held only to the blocked system folders, not to
 `LOOM_DATA_DIR`. List `shell_execute` only if every caller of the server may
-run commands as the server's user.
+run commands as the server's user. A tool that makes a check of its own in
+YOLO mode reads it for the call (`PermissionChecker.YOLOFor`), so
+`manage_skills` asks for approval of a high-risk skill in such a call.
+Loom has no way yet to ask a person for an approval: with
+`require_approval: true`, a listed tool that is not in `allowed_tools` is
+refused.
 
 **Refusals.** On `looms serve` both refusals answer `PermissionDenied` and
 name the key and the config file. A relative `agent_dir` in a machine with no

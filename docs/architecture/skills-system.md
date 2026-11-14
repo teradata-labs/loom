@@ -129,7 +129,7 @@ Two actions, and only two:
   | High-risk gate                               |
   |   skill.IsHighRisk()                         |
   |   AND permissionChecker != nil               |
-  |   AND !permissionChecker.IsYOLOMode()        |
+  |   AND !permissionChecker.YOLOFor(ctx)        |
   |                                              |
   |   → Success=false, code "approval_required"  |
   |     Metadata{skill, risk, activated:false}   |
