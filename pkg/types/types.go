@@ -992,8 +992,17 @@ func TaskListFromState(state TaskListState) *TaskList {
 // model unsure which IDs exist. So does a field longer than
 // MaxTaskFieldBytes, and a batch that, with the unfinished items, is more
 // than MaxTaskItems. Past MaxTaskItems in all, the oldest finished items are
-// dropped (dropFinished); their ids are not given out again.
+// dropped (dropFinished); their ids are not given out again. Create is
+// CreateDropping without the ids of the dropped items.
 func (tl *TaskList) Create(items []TaskItem) ([]int, error) {
+	ids, _, err := tl.CreateDropping(items)
+	return ids, err
+}
+
+// CreateDropping is Create that also returns the ids of the finished items
+// it dropped to make room, oldest first (nil when it dropped none). The
+// task_list tool calls it, so it can log the drop and tell the model.
+func (tl *TaskList) CreateDropping(items []TaskItem) (ids []int, dropped []int, err error) {
 	tl.mu.Lock()
 	defer tl.mu.Unlock()
 	unfinished := 0
@@ -1003,22 +1012,22 @@ func (tl *TaskList) Create(items []TaskItem) ([]int, error) {
 		}
 	}
 	if unfinished+len(items) > MaxTaskItems {
-		return nil, fmt.Errorf("the list has %d unfinished items and the batch has %d; a task list holds at most %d unfinished — finish or cancel some first; nothing created",
+		return nil, nil, fmt.Errorf("the list has %d unfinished items and the batch has %d; a task list holds at most %d unfinished — finish or cancel some first; nothing created",
 			unfinished, len(items), MaxTaskItems)
 	}
 	for i, it := range items {
 		if strings.TrimSpace(it.Title) == "" {
-			return nil, fmt.Errorf("item %d has an empty title — nothing created", i+1)
+			return nil, nil, fmt.Errorf("item %d has an empty title — nothing created", i+1)
 		}
 		for _, f := range []struct{ what, value string }{
 			{"title", it.Title}, {"criteria", it.Criteria}, {"contract", it.Contract},
 		} {
 			if err := checkTaskField(fmt.Sprintf("item %d's %s", i+1, f.what), f.value); err != nil {
-				return nil, fmt.Errorf("%w — nothing created", err)
+				return nil, nil, fmt.Errorf("%w — nothing created", err)
 			}
 		}
 	}
-	ids := make([]int, 0, len(items))
+	ids = make([]int, 0, len(items))
 	for _, it := range items {
 		tl.items = append(tl.items, &TaskItem{
 			ID:       tl.nextID,
@@ -1030,8 +1039,7 @@ func (tl *TaskList) Create(items []TaskItem) ([]int, error) {
 		ids = append(ids, tl.nextID)
 		tl.nextID++
 	}
-	tl.dropFinished()
-	return ids, nil
+	return ids, tl.dropFinished(), nil
 }
 
 // finished reports whether an item is done or cancelled.
@@ -1040,23 +1048,27 @@ func (it *TaskItem) finished() bool {
 }
 
 // dropFinished drops the oldest finished items until the list holds at most
-// MaxTaskItems. Create calls it with mu held, after the unfinished items and
-// the batch were checked to fit, so it always gets there.
-func (tl *TaskList) dropFinished() {
+// MaxTaskItems, and returns their ids, oldest first. CreateDropping calls it
+// with mu held, after the unfinished items and the batch were checked to
+// fit, so it always gets there.
+func (tl *TaskList) dropFinished() []int {
 	over := len(tl.items) - MaxTaskItems
 	if over <= 0 {
-		return
+		return nil
 	}
+	var dropped []int
 	kept := tl.items[:0]
 	for _, it := range tl.items {
 		if over > 0 && it.finished() {
 			over--
+			dropped = append(dropped, it.ID)
 			continue
 		}
 		kept = append(kept, it)
 	}
 	clear(tl.items[len(kept):])
 	tl.items = kept
+	return dropped
 }
 
 // Update transitions one item's status. cancelled requires a non-empty

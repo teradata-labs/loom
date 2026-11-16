@@ -22,6 +22,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/config"
@@ -190,11 +191,17 @@ func (p PatternPolicy) resolveRoots() ([]string, map[string]error) {
 	return out, failed
 }
 
+// warnedRoots holds the allowed folders that warnUnresolvedRoots has logged
+// in this process, each with the error it logged, so a folder is logged once.
+// pkg/server builds an orchestrator for every ExecuteWorkflow and
+// StreamWorkflow call; without this, a bad folder was logged per request.
+var warnedRoots sync.Map
+
 // warnUnresolvedRoots logs, at Warn, each allowed folder that cannot be
 // resolved: the folder is left out, so a machine in it is refused, and the
 // refusal alone does not say why. The remedy names the configuration key.
-// NewOrchestrator and SetPatternPolicy call it once for each policy they are
-// given.
+// NewOrchestrator and SetPatternPolicy call it for each policy they are
+// given; a folder is logged once per process for each error it gives.
 func (p PatternPolicy) warnUnresolvedRoots(logger *zap.Logger) {
 	if logger == nil {
 		return
@@ -206,6 +213,9 @@ func (p PatternPolicy) warnUnresolvedRoots(logger *zap.Logger) {
 	}
 	sort.Strings(roots)
 	for _, root := range roots {
+		if _, logged := warnedRoots.LoadOrStore(root+"\x00"+failed[root].Error(), struct{}{}); logged {
+			continue
+		}
 		logger.Warn("An allowed workflow folder cannot be resolved; workflows in it are refused",
 			zap.String("dir_root", root), zap.String("remedy", p.dirRemedy()), zap.Error(failed[root]))
 	}

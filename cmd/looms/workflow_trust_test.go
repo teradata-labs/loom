@@ -223,3 +223,20 @@ func TestWorkflowResume_AStoppedChildIsTakenUpInANewProcess(t *testing.T) {
 	require.NoError(t, err, "read what PREP wrote")
 	assert.Equal(t, "prep\n", string(log), "PREP ran once: the child was taken up at REVIEW, not run again from its entry")
 }
+
+// The remedy that looms serve's refusal ends with is the text serve really
+// builds (WorkflowsConfig.patternPolicy with forRun false), not a text the
+// test supplies: it names workflows.remote_tool_state_tools, the config file
+// and the restart. The shipped example's CHECK state calls shell_execute,
+// which the serve defaults do not list.
+func TestServePolicy_TheShippedExampleIsRefusedWithServesRemedy(t *testing.T) {
+	rt, pattern := startSampleRuntime(t, &noteLLM{})
+	cfgPath := filepath.Join(t.TempDir(), "looms.yaml")
+	var empty WorkflowsConfig
+	rt.orchestrator.SetPatternPolicy(empty.patternPolicy(cfgPath, false))
+
+	err := rt.orchestrator.CanWalk(rt.runContext(context.Background()), pattern)
+	require.ErrorIs(t, err, orchestration.ErrRemoteToolNotAllowed, "the serve defaults list no tool")
+	assert.ErrorContains(t, err, "add the tool to workflows.remote_tool_state_tools in "+cfgPath+" and restart looms serve",
+		"the refusal ends with the remedy looms serve sets")
+}

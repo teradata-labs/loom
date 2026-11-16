@@ -108,9 +108,10 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// on the old copy, the crashed turn's words are not there. A resume
 	// counts only once it passes its refusals (parked, batch not saved,
 	// nothing to resume, not recorded) and starts to change the session: a
-	// refusal changes nothing, so other agent objects need not reload. Once
-	// it runs, the count is written before the lease is released, on every
-	// way out.
+	// refusal changes nothing, so other agent objects need not reload. A
+	// resume that stops at an ExecutionGap before it writes a row of the
+	// batch changes nothing either, and counts none. Once it runs, the count
+	// is written before the lease is released, on every way out.
 	a.freshCopy(ctx, sessionID)
 	ran := false
 	defer func() {
@@ -236,6 +237,9 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// store query_tool_result calls. This loom stores them.
 	var neverAttempted []ToolCall
 	var neverAttemptedPositions, neverAttemptedEventPositions []int
+	// wrote says a row of the batch was written: a gap met before that
+	// leaves the session as it was, and the resume counts no turn.
+	wrote := false
 	for j, call := range rowless {
 		eventPos := eventPositions[positions[j]]
 		intentEvt, resultEvt := findEventPair(events, step, eventPos)
@@ -252,6 +256,7 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 			// Known complete: backfill the row from the recorded result rather
 			// than re-invoking the tool.
 			persisted, err := a.backfillFromResultEvent(agentCtx, sess, call, *resultEvt)
+			wrote = true
 			if err != nil {
 				return nil, fmt.Errorf("backfilling call %s from recorded result: %w", call.ID, err)
 			}
@@ -264,6 +269,11 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 			// FindExecutionGap, the same function ResolveExecutionGap
 			// uses, so the gap resume reports is the gap resolve-gap resolves.
 			if gap := FindExecutionGap(sess, events); gap != nil {
+				if !wrote {
+					// Nothing of the batch was written: like a refusal,
+					// the resume changed nothing and counts no turn.
+					ran = false
+				}
 				return nil, gap
 			}
 			return nil, fmt.Errorf("internal: call %s at position %d has an intent but no result and FindExecutionGap did not report it", call.ID, eventPos)

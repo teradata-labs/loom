@@ -371,7 +371,14 @@ func TestAnAllowedFolderThatCannotBeResolvedIsLogged(t *testing.T) {
 	assert.Contains(t, fields["remedy"], "workflows.dir_roots", "the log names the configuration key")
 
 	orch.SetPatternPolicy(policy)
-	assert.Len(t, logs.FilterMessageSnippet("cannot be resolved").All(), 2, "SetPatternPolicy logs it again")
+	assert.Len(t, logs.FilterMessageSnippet("cannot be resolved").All(), 1, "SetPatternPolicy does not log the same folder again")
+	NewOrchestrator(Config{Logger: zap.New(core), PatternPolicy: policy})
+	assert.Len(t, logs.FilterMessageSnippet("cannot be resolved").All(), 1,
+		"a second orchestrator (pkg/server builds one per request) does not log the same folder again")
+
+	other := filepath.Join(file, "other")
+	orch.SetPatternPolicy(PatternPolicy{DirRoots: []string{other}})
+	assert.Len(t, logs.FilterMessageSnippet("cannot be resolved").All(), 2, "another folder that cannot be resolved is logged")
 
 	orch.SetPatternPolicy(PatternPolicy{DirRoots: []string{t.TempDir()}})
 	assert.Len(t, logs.FilterMessageSnippet("cannot be resolved").All(), 2, "a folder that resolves is not logged")

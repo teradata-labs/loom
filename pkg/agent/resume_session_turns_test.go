@@ -20,6 +20,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/eventlog"
+	llmtypes "github.com/teradata-labs/loom/pkg/types"
 )
 
 // A crash resume (ResumeSession) is an entry into the conversation loop that
@@ -77,4 +80,37 @@ func TestResumeSession_ARefusedResumeCountsNoTurn(t *testing.T) {
 	after, err := store.TurnCount(ctx, "s1")
 	require.NoError(t, err, "read the turn count")
 	assert.Equal(t, before, after, "a refused resume must not count a turn")
+}
+
+// A crash resume that stops at an ExecutionGap (a call whose intent is
+// recorded and whose result is not) before it writes a row of the batch
+// changes nothing in the session, so it does not count a turn either.
+func TestResumeSession_AGapBeforeAnyWriteCountsNoTurn(t *testing.T) {
+	store := turnStore(t)
+	log := &recordingEventLog{}
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	ag := NewAgent(&mockBackend{}, &mockSimpleLLM{}, WithConfig(cfg), WithMemory(NewMemoryWithStore(store)), WithEventLog(log))
+	tool := &crashingTool{}
+	ag.tools.Register(tool)
+	ctx := context.Background()
+
+	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, "s-gap-turns", ag.config.Name, "")
+	ag.appendMessage(ctx, sess, Message{Role: "user", Content: "run crashy"}, true)
+	ag.appendMessage(ctx, sess, Message{Role: "assistant",
+		ToolCalls: []llmtypes.ToolCall{{ID: "c1", Name: "crashy", Input: map[string]interface{}{}}}}, false)
+	recordTailBatch(t, log, sess, 0)
+	require.NoError(t, log.RecordIntent(ctx, sess.ID, 0, 0, eventlog.EventToolCallIntent, "c1", []byte(`{"tool_name":"crashy"}`)), "record the call's intent")
+	before, err := store.TurnCount(ctx, sess.ID)
+	require.NoError(t, err, "read the turn count")
+
+	_, err = ag.ResumeSession(ctx, sess.ID)
+	var gap *ExecutionGap
+	require.ErrorAs(t, err, &gap, "the resume stops at the gap")
+	assert.Zero(t, tool.calls, "the call of unknown outcome is not run again")
+
+	after, err := store.TurnCount(ctx, sess.ID)
+	require.NoError(t, err, "read the turn count")
+	assert.Equal(t, before, after, "a resume that stops at a gap before any write must not count a turn")
 }

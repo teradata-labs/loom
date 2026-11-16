@@ -508,10 +508,19 @@ func listEntryOf(raw json.RawMessage) (listEntry, error) {
 		return listEntry{}, fmt.Errorf("an entry is a string or an object, not %s", firstLineOf(text))
 	}
 	en := listEntry{Vars: map[string]string{}}
-	for k, v := range obj {
-		value, present, err := entryField(k, v)
+	// The fields are read in name order, and every bad one is named, so the
+	// refusal of an entry with two bad fields is the same on every run.
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var bad []any
+	for _, k := range keys {
+		value, present, err := entryField(k, obj[k])
 		if err != nil {
-			return listEntry{}, err
+			bad = append(bad, err)
+			continue
 		}
 		if !present {
 			continue
@@ -524,6 +533,9 @@ func listEntryOf(raw json.RawMessage) (listEntry, error) {
 		default:
 			en.Vars[k] = value
 		}
+	}
+	if len(bad) > 0 {
+		return listEntry{}, fmt.Errorf(strings.TrimSuffix(strings.Repeat("%w; ", len(bad)), "; "), bad...)
 	}
 	if en.Item == "" {
 		return listEntry{}, errors.New(`the entry has no "item"`)

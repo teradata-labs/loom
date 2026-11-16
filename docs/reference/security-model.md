@@ -281,7 +281,8 @@ recorded on the run's `workflow.state_machine` span, and a refusal at resume
 on its `workflow.state_machine.resume` span. A relative `agent_dir` in a
 machine with no `dir` stops the step for every source. A folder in `workflows.dir_roots`
 that cannot be resolved is left out, and the orchestrator logs a warning that
-names it and the key.
+names it and the key, once per process for each such folder (pkg/server builds
+an orchestrator for each request).
 
 ```yaml
 workflows:

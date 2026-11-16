@@ -167,13 +167,21 @@ func (t *TaskListTool) Execute(ctx context.Context, input map[string]interface{}
 		if sess.Tasks == nil {
 			sess.Tasks = types.NewTaskList()
 		}
-		ids, err := sess.Tasks.Create(items)
+		ids, dropped, err := sess.Tasks.CreateDropping(items)
 		if err != nil {
 			return taskListFail("invalid_input", err.Error()), nil
 		}
 		t.persist(ctx, sess)
-		return &shuttle.Result{Success: true,
-			Data: fmt.Sprintf("created %d task(s), ids %v — the list is shown to you on every step", len(ids), ids)}, nil
+		data := fmt.Sprintf("created %d task(s), ids %v — the list is shown to you on every step", len(ids), ids)
+		if len(dropped) > 0 {
+			// The list keeps at most types.MaxTaskItems items: the oldest
+			// finished ones made room. Say so, to the model and in the log,
+			// so a finished item that is gone is not a mystery.
+			zap.L().Info("task_list: finished items were dropped to make room",
+				zap.String("session_id", sess.ID), zap.Ints("dropped_ids", dropped), zap.Int("max_items", types.MaxTaskItems))
+			data += fmt.Sprintf("; to keep the list at %d items, the oldest finished task(s) were removed: ids %v", types.MaxTaskItems, dropped)
+		}
+		return &shuttle.Result{Success: true, Data: data}, nil
 
 	case "update":
 		if sess.Tasks == nil {

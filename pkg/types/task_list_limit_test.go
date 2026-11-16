@@ -110,9 +110,10 @@ func TestTaskList_CreateDropsTheOldestFinishedItemsToMakeRoom(t *testing.T) {
 		}
 	}
 
-	more, err := tl.Create([]TaskItem{{Title: "next"}, {Title: "after"}})
+	more, dropped, err := tl.CreateDropping([]TaskItem{{Title: "next"}, {Title: "after"}})
 	require.NoError(t, err, "a create after the list is full of finished items must succeed")
 	assert.Equal(t, []int{MaxTaskItems + 1, MaxTaskItems + 2}, more, "new ids follow the old ones")
+	assert.Equal(t, []int{1, 3}, dropped, "the create reports the finished items it dropped, oldest first")
 
 	state := tl.State()
 	assert.Len(t, state.Items, MaxTaskItems, "the list stays at its limit")

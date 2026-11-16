@@ -162,12 +162,15 @@ func TestExecuteWorkflow_TheShippedExampleNeedsItsToolListed(t *testing.T) {
 	pattern, err := orchestration.LoadWorkflowFromYAML("../../examples/reference/workflows/state-machine/workflows/note-and-check.yaml")
 	require.NoError(t, err, "load the shipped example")
 
-	s, llm := policyServer(t, orchestration.PatternPolicy{RemoteToolsRemedy: "add the tool to workflows.remote_tool_state_tools"})
+	// No remedy is given here: the refusal carries the engine's own text.
+	// The text looms serve sets (the key and the config file) is checked in
+	// cmd/looms, TestServePolicy_TheShippedExampleIsRefusedWithServesRemedy.
+	s, llm := policyServer(t, orchestration.PatternPolicy{})
 	s.agents["note-writer"] = s.agents["looker"]
 	_, err = s.ExecuteWorkflow(context.Background(), &loomv1.ExecuteWorkflowRequest{Pattern: pattern})
 	require.Error(t, err, "the example must be refused on the serve defaults")
 	assert.Equal(t, codes.PermissionDenied, status.Code(err), "the status code the README names")
-	assert.Contains(t, err.Error(), "workflows.remote_tool_state_tools", "the refusal names the key")
+	assert.Contains(t, err.Error(), orchestration.DefaultRemoteToolsRemedy, "the refusal ends with the remedy the host passed through")
 	asked, _ := llm.state()
 	assert.Zero(t, asked, "no state ran")
 
