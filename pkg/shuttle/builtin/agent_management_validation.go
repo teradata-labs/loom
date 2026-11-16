@@ -8,8 +8,6 @@ package builtin
 import (
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/teradata-labs/loom/pkg/config"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -100,13 +98,13 @@ func validateAgentReferences(workflowSpec map[string]interface{}) *shuttle.Error
 
 // checkAgentExists verifies that an agent configuration file exists.
 func checkAgentExists(agentsDir, agentID string) *shuttle.Error {
-	// Agent ID should match the filename (without .yaml extension)
-	filename := agentID
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
+	// Agent ID should match the filename (without .yaml extension), and be
+	// one plain file name in agentsDir: a stat outside it would tell the
+	// caller whether a file exists there.
+	filePath, err := configPath(agentsDir, agentID)
+	if err != nil {
+		return &shuttle.Error{Code: "INVALID_PARAMS", Message: err.Error()}
 	}
-
-	filePath := filepath.Join(agentsDir, filename)
 
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
 		return &shuttle.Error{

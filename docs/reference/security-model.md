@@ -216,7 +216,13 @@ remote caller, so the operator lists what a workflow may use, in the
 `looms serve` treats every workflow it runs as a remote caller's: an inline
 `ExecuteWorkflow` or `StreamWorkflow` pattern, a saved workflow (by
 `workflow_ref`, or named by a delegate state; the weaver's `create_workflow`
-and `update_workflow` write these files), and a scheduled workflow. `looms
+and `update_workflow` write these files), and a scheduled workflow. A remote
+caller writes workflow files only inside `$LOOM_DATA_DIR/workflows` (and
+agent and skill files only inside `agents` and `skills`): every weaver file
+action refuses, with `INVALID_PARAMS`, a name that is not one plain file name
+(empty, `.`, `..`, absolute, or with `/` or `\`), and a file in the folder
+that is a symbolic link to a file outside it (`configPath`,
+`pkg/shuttle/builtin/agent_management_paths.go`). `looms
 workflow run` trusts only the file named on its command line: its tool
 states, and those of a child written inline into it, use the agents' tools as
 configured. That file is not trusted when it is in the saved-workflows folder

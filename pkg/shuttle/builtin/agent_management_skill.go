@@ -9,8 +9,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/teradata-labs/loom/pkg/config"
@@ -180,12 +178,11 @@ func (t *AgentManagementTool) writeSkillFile(name, yamlContent string, isUpdate 
 		}, nil
 	}
 
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
+	// Construct file path: name must be one plain file name in dir.
+	filePath, perr := configPath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
 	}
-	filePath := filepath.Join(dir, filename)
 
 	// Check if file exists (for create vs update)
 	_, err := os.Stat(filePath)

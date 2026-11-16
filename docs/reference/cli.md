@@ -494,8 +494,9 @@ trusted, and their tool states may call only the tools in
 
 - a file in the saved-workflows folder, `$LOOM_DATA_DIR/workflows`, unless the
   command is given `--trust`. The weaver's `create_workflow` and
-  `update_workflow` write that folder, and a remote caller of `looms serve`
-  can reach them. The command resolves symlinks before it compares the
+  `update_workflow` write that folder, and only that folder (they refuse a
+  name that is not one plain file name), and a remote caller of
+  `looms serve` can reach them. The command resolves symlinks before it compares the
   file's folder with that folder, and prints a `Trust: remote` line for such
   a file.
 - a saved workflow that a delegate state names, and every child beneath it.

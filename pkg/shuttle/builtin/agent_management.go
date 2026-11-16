@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -526,12 +525,11 @@ func (t *AgentManagementTool) executeRead(ctx context.Context, configType string
 		dir = config.GetLoomSubDir("workflows")
 	}
 
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
+	// Construct file path: name must be one plain file name in dir.
+	filePath, perr := configPath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
 	}
-	filePath := filepath.Join(dir, filename)
 
 	// Read file - path validated and restricted to $LOOM_DATA_DIR/agents/, $LOOM_DATA_DIR/skills/, or $LOOM_DATA_DIR/workflows/
 	content, err := os.ReadFile(filePath) // #nosec G304 -- Path is validated and sanitized above
@@ -698,12 +696,11 @@ func (t *AgentManagementTool) executeDelete(ctx context.Context, configType stri
 		dir = config.GetLoomSubDir("workflows")
 	}
 
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
+	// Construct file path: name must be one plain file name in dir.
+	filePath, perr := configPath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
 	}
-	filePath := filepath.Join(dir, filename)
 
 	// Check if file exists
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
@@ -948,12 +945,11 @@ func (t *AgentManagementTool) writeAgentFile(name, yamlContent string, isUpdate 
 		}, nil
 	}
 
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
+	// Construct file path: name must be one plain file name in dir.
+	filePath, perr := configPath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
 	}
-	filePath := filepath.Join(dir, filename)
 
 	// Check if file exists (for create vs update)
 	_, err := os.Stat(filePath)
@@ -1050,12 +1046,11 @@ func (t *AgentManagementTool) writeWorkflowFile(name, yamlContent string, isUpda
 		}, nil
 	}
 
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
+	// Construct file path: name must be one plain file name in dir.
+	filePath, perr := configPath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
 	}
-	filePath := filepath.Join(dir, filename)
 
 	// Check if file exists (for create vs update)
 	_, err := os.Stat(filePath)
