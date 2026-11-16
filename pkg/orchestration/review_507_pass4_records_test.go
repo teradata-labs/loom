@@ -92,11 +92,10 @@ func TestAFreshRunOfTheSameIDKeepsAParkedWalksRecords(t *testing.T) {
 	_, err := orch.ExecutePattern(context.Background(), parkPeerPattern())
 	require.NoError(t, err, "walk 2 runs to its terminal")
 	require.Equal(t, 2, tools.count("prep"), "precondition: each walk ran PREP once")
-	// The checkpoint carries the records too, so the resume alone does not
-	// show what the fresh run did to the engine's own: read them first.
-	walk1 := withWalk(context.Background(), ckpt.GetVars()[walkVar])
-	place, kept := orch.places.PlaceOf(walk1, childID(ckpt.GetWorkflowId(), "FAN", "alpha"))
-	require.True(t, kept, "walk 2's fresh start and its end leave walk 1's child record in memory")
+	// Walk 1's records left memory when it parked (endWalk); its checkpoint
+	// carries them, and walk 2 cannot change a checkpoint.
+	place, kept := recordIn(t, ckpt, childID(ckpt.GetWorkflowId(), "FAN", "alpha"))
+	require.True(t, kept, "walk 1's checkpoint carries its child's record")
 	assert.Equal(t, "REVIEW", place.At(), "walk 1's child still stands where it stopped")
 
 	_, err = orch.ResumeWorkflow(context.Background(), parkPeerPattern(), ckpt, approve())

@@ -477,6 +477,11 @@ with an error that names the state, the child and the step it stopped at,
 and leaves the checkpoint in place. It does not run the child again from its
 entry. A checkpoint written before this change has no note of its stopped
 children: a resume of it runs such a child again from its entry, as before.
+The records in a checkpoint are at most 1 MiB of JSON
+(`orchestration.MaxRecordsBytes`). A run whose records are larger is not
+checkpointed: it fails when it would park, with an error
+(`orchestration.ErrRecordsTooLarge`) that names the size and the bound. Run
+fewer children at once, or keep less in their variables.
 
 **Trust.** `looms workflow run` and `looms workflow resume` trust only the
 workflow file named on the command line. Its tool states, edge hooks and
@@ -497,6 +502,11 @@ trusted, and their tool states may call only the tools in
   `--trust` does not change this.
 
 A refused workflow names `workflows.remote_tool_state_tools` and `--trust`.
+`looms serve` reads the same key from the same `looms.yaml`. A tool that you
+list there for a CLI run may also run in the tool states of every workflow that
+a remote caller of `looms serve` sends. To run a saved child with your own
+trust and not open the tool to `looms serve`, write the child inline into your
+file, or run the child's own file with `looms workflow run --trust`.
 
 **Flags (list):**
 

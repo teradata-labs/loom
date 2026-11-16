@@ -323,8 +323,8 @@ func TestAManagerThatEscalatesParksTheRunWithTheChildKept(t *testing.T) {
 	require.Nil(t, parked.Checkpoint.GetNestedCheckpoint())
 	require.Equal(t, "item:", parked.Checkpoint.GetVars()[askedKey("PHASE")], "the run does not note that its phase's child stopped and was heard")
 	for id, at := range map[string]string{"parks-deep-PHASE": "PHASE", "parks-deep-PHASE-PHASE": "WRITE"} {
-		place, ok := orch.places.anyWalkPlaceOf(t, id)
-		require.True(t, ok, "%s has no record", id)
+		place, ok := recordIn(t, parked.Checkpoint, id)
+		require.True(t, ok, "%s has no record in the checkpoint", id)
 		require.Equal(t, at, place.At(), "%s's own record is not where it stopped", id)
 		require.False(t, place.Ended, id)
 	}
@@ -394,7 +394,7 @@ func TestAnAnswerToAChildThatCannotBeTakenUpWaitsOnItsRecord(t *testing.T) {
 	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_ERROR, waits.Checkpoint.GetSuspendReason())
 	require.Contains(t, waits.Checkpoint.GetError(), "cannot be taken up where it stands")
 	require.Len(t, model.told("WRITE"), 1)
-	place, ok := orch.places.anyWalkPlaceOf(t, "refused-RUN")
+	place, ok := recordIn(t, waits.Checkpoint, "refused-RUN")
 	require.True(t, ok)
 	require.Equal(t, "WRITE", place.At())
 	require.Equal(t, whereItIs, place.Message, "the answer is not on the child's record")

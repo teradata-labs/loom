@@ -1079,7 +1079,8 @@ func (w WorkflowsConfig) patternPolicy(configFile string, forRun bool) orchestra
 	toolsRemedy := fmt.Sprintf("add the tool to workflows.remote_tool_state_tools in %s and restart looms serve", configFile)
 	if forRun {
 		toolsRemedy = fmt.Sprintf("add the tool to workflows.remote_tool_state_tools in %s; a saved workflow that a delegate state names is always held to this list, "+
-			"and a file in the saved-workflows folder is held to it unless looms workflow run is given --trust", configFile)
+			"and a file in the saved-workflows folder is held to it unless looms workflow run is given --trust. "+
+			"looms serve reads the same key: a tool listed there may also run in the tool states of every workflow a remote caller of looms serve sends", configFile)
 	}
 	return orchestration.PatternPolicy{
 		DirRoots:          append([]string(nil), w.DirRoots...),

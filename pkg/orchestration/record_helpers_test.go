@@ -14,8 +14,11 @@
 package orchestration
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 )
 
 // anyWalkPlaceOf is the engine's record of run id in whichever walk holds
@@ -40,4 +43,24 @@ func (m *memRecords) anyWalkPlaceOf(t *testing.T, id string) (Place, bool) {
 	}
 	t.Fatalf("%d walks hold a record of run %s", len(keys), id)
 	return Place{}, false
+}
+
+// recordIn is the record of run id that a top run's checkpoint carries
+// (recordsVar). A parked walk's records are no longer in memory (endWalk):
+// the checkpoint is where a test reads where a child stood when it parked.
+func recordIn(t *testing.T, ckpt *loomv1.WorkflowCheckpoint, id string) (Place, bool) {
+	t.Helper()
+	raw := ckpt.GetVars()[recordsVar]
+	if raw == "" {
+		return Place{}, false
+	}
+	var saved savedRecords
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		t.Fatalf("the checkpoint's records cannot be read: %v", err)
+	}
+	p, ok := saved.Runs[id]
+	if !ok {
+		return Place{}, false
+	}
+	return Place(p), true
 }

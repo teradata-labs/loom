@@ -47,6 +47,10 @@ func TestWorkflows_DefaultsAreNeutral(t *testing.T) {
 	assert.True(t, runPolicy(empty, "", true).Operator, "looms workflow run trusts a file that workflowFileTrusted trusts")
 	assert.False(t, runPolicy(empty, "", false).Operator, "looms workflow run does not trust a file that workflowFileTrusted does not")
 	assert.Contains(t, runPolicy(empty, "/etc/loom/looms.yaml", false).RemoteToolsRemedy, "--trust", "the CLI's tool refusal names --trust")
+	assert.Contains(t, runPolicy(empty, "/etc/loom/looms.yaml", false).RemoteToolsRemedy,
+		"looms serve reads the same key: a tool listed there may also run in the tool states of every workflow a remote caller of looms serve sends",
+		"the CLI's tool refusal says that the key also opens the tool to looms serve's remote callers")
+	assert.NotContains(t, served.RemoteToolsRemedy, "--trust", "serve's tool refusal does not name a CLI flag")
 	assert.False(t, orchestration.PatternPolicy{}.Operator, "the zero policy is not the operator's")
 }
 

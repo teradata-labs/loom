@@ -17,6 +17,8 @@ package orchestration
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -151,12 +153,16 @@ func (o *Orchestrator) observers() []RunObserver {
 // scheduler's RESUME mode gives every run of a schedule the schedule's id,
 // and two of them can walk at the same time on one orchestrator.
 //
-// A walk's records are kept until that walk reaches a terminal (forget). A
-// fresh run of the same id does not drop them: a parked walk that a fresh run
-// of its id followed is still taken up from its own records. A child started
-// fresh drops what its own earlier children left (forgetChildren). A parked
-// walk that is never resumed keeps its records for the life of the
-// orchestrator; its checkpoint carries them too (recordsVar).
+// A walk's records are kept in memory while the walk is in progress. When
+// its top run reaches a terminal or parks, the walk's records are dropped
+// (endWalk). A park's checkpoint carries them (recordsVar), and Resume gives
+// them back (restore), in this process or in another one. So a long-lived
+// orchestrator (the looms serve scheduler) does not grow with its parked
+// runs. A walk stopped any other way (its context ended, or an error that
+// wrote no checkpoint) keeps its records, which are then the only note of
+// where its children stand. A fresh run of the same
+// id never drops another walk's records: they are not its to drop. A child
+// started fresh drops what its own earlier children left (forgetChildren).
 type memRecords struct {
 	mu   sync.Mutex
 	runs map[string]*Place
@@ -209,11 +215,33 @@ func (m *memRecords) beginWalk(walk string) {
 	m.walking[walk]++
 }
 
-func (m *memRecords) endWalk(walk string) {
+// endWalk ends the count of a top walk in progress. With drop set, and when
+// no other run of the walk is in progress (two resumes of one checkpoint can
+// run at once), it also drops every record of the walk. ended sets drop when
+// the top run reached a terminal (nobody takes it up) or parked (its
+// checkpoint carries the records, recordsVar). A walk stopped any other way
+// — its context ended, or an error that wrote no checkpoint — keeps its
+// records: they are the only note of where its children stand.
+func (m *memRecords) endWalk(walk string, drop bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.walking[walk]--; m.walking[walk] <= 0 {
-		delete(m.walking, walk)
+	if m.walking[walk]--; m.walking[walk] > 0 {
+		return
+	}
+	delete(m.walking, walk)
+	if !drop {
+		return
+	}
+	prefix := walk + recordSep
+	for key := range m.runs {
+		if strings.HasPrefix(key, prefix) {
+			delete(m.runs, key)
+		}
+	}
+	for key := range m.children {
+		if strings.HasPrefix(key, prefix) {
+			delete(m.children, key)
+		}
 	}
 }
 
@@ -226,10 +254,9 @@ func (m *memRecords) link(parent, child string) {
 }
 
 // forget drops the record of run id in the walk of ctx and of every run
-// beneath it, and no other walk's. ended calls it for a top run that reached
-// a terminal, and Execute for a top run started fresh (a new walk, so there
-// is normally nothing to drop): another walk of the same id may be parked,
-// and its records are what it is taken up from.
+// beneath it, and no other walk's. Execute calls it for a top run started
+// fresh: that is a new walk, so there is normally nothing to drop, and
+// another walk of the same id is not touched.
 func (m *memRecords) forget(ctx context.Context, id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -298,8 +325,27 @@ func (m *memRecords) snapshot(walk, top string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if len(body) > MaxRecordsBytes {
+		return "", fmt.Errorf("the records of the walk's %d child runs are %d bytes: %w (%d bytes)", len(out.Runs), len(body), ErrRecordsTooLarge, MaxRecordsBytes)
+	}
 	return string(body), nil
 }
+
+// MaxRecordsBytes bounds the run records a top run's checkpoint carries
+// (recordsVar), as JSON: 1 MiB. A checkpoint goes to a file, to a storage
+// backend row and over gRPC, whose default message limit is 4 MiB; the
+// records are one part of it, next to the run's results and variables. A walk
+// whose records are larger is not checkpointed (ErrRecordsTooLarge): a
+// checkpoint without them could not take its stopped children up, and a
+// checkpoint with part of them would take some up and refuse the rest.
+const MaxRecordsBytes = 1 << 20
+
+// ErrRecordsTooLarge is the refusal to write a checkpoint whose run records
+// are larger than MaxRecordsBytes. The park or the edge checkpoint fails with
+// it, and nothing is written: the run is not left with a checkpoint that
+// lacks the records of its children. The fix is a walk with fewer children at
+// once, or children that keep less in their variables.
+var ErrRecordsTooLarge = errors.New("the run records are larger than a checkpoint may carry")
 
 // restore gives walk the records raw holds (snapshot), in place of what the
 // engine holds for it now: the checkpoint being resumed is the run's

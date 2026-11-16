@@ -75,6 +75,14 @@ func (s *shelf) checkedFor() []string {
 	return append([]string(nil), s.checked...)
 }
 
+// forPolicyCheck reports whether a resolver is asked for the policy check
+// (checkChildTools, which marks the call with withPolicyCheck) and not for a
+// state about to run the child. shelf.find reads it.
+func forPolicyCheck(ctx context.Context) bool {
+	v, _ := ctx.Value(policyCheckKey{}).(bool)
+	return v
+}
+
 // named is a delegating body that gives its child by name.
 func named(name string) *loomv1.WorkflowState_Delegate {
 	return &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{WorkflowName: name}}

@@ -400,17 +400,15 @@ func (e *StateMachineExecutor) checkChildTools(ctx context.Context, sm *loomv1.S
 // policyCheckKey marks the context of a WorkflowResolver call that
 // checkChildTools makes: the definition is read to be checked, not to be
 // run. The child that runs is read again when its state is entered (childOf).
+// No production code reads the mark, and it changes no resolver's answer.
+// The named-child tests read it (forPolicyCheck, named_child_test.go) to
+// tell the check's read from the read for a state that runs the child.
 type policyCheckKey struct{}
 
+// withPolicyCheck is ctx marked for a resolver call of the policy check.
+// checkChildTools calls it.
 func withPolicyCheck(ctx context.Context) context.Context {
 	return context.WithValue(ctx, policyCheckKey{}, true)
-}
-
-// forPolicyCheck reports whether a resolver is asked for the policy check
-// (checkChildTools) and not for a state about to run the child.
-func forPolicyCheck(ctx context.Context) bool {
-	v, _ := ctx.Value(policyCheckKey{}).(bool)
-	return v
 }
 
 // isPolicyRefusal reports whether err is the host's refusal of a machine

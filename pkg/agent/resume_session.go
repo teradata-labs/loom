@@ -256,10 +256,10 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 			// Known complete: backfill the row from the recorded result rather
 			// than re-invoking the tool.
 			persisted, err := a.backfillFromResultEvent(agentCtx, sess, call, *resultEvt)
-			wrote = true
 			if err != nil {
 				return nil, fmt.Errorf("backfilling call %s from recorded result: %w", call.ID, err)
 			}
+			wrote = true
 			if !persisted {
 				st.rowNotPersisted = true
 			}

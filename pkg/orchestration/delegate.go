@@ -209,11 +209,14 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 	}
 	e.setOutcomes(state, name, done)
 	if blocked != nil {
-		if isPolicyRefusal(blocked.err) {
+		var refused *walkRefusal
+		if isPolicyRefusal(blocked.err) || errors.As(blocked.err, &refused) {
 			// The host does not allow the child (a child found by name only
-			// when its state started it, so validate could not check it).
-			// The walk ends with the refusal, which keeps its sentinel.
-			e.orchestrator.logger.Error("A delegated child was refused by the host's workflow policy",
+			// when its state started it, so validate could not check it),
+			// or the child's own walk was refused (a stopped grandchild
+			// whose record is missing). The walk ends with the refusal,
+			// which keeps its sentinel.
+			e.orchestrator.logger.Error("A delegated child was refused",
 				zap.String("workflow_id", e.workflowID), zap.String("state", name), zap.Error(blocked.err))
 			return "", "", &walkRefusal{blocked.err}
 		}
@@ -515,7 +518,7 @@ func listEntryOf(raw json.RawMessage) (listEntry, error) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	var bad []any
+	var bad []error
 	for _, k := range keys {
 		value, present, err := entryField(k, obj[k])
 		if err != nil {
@@ -535,13 +538,28 @@ func listEntryOf(raw json.RawMessage) (listEntry, error) {
 		}
 	}
 	if len(bad) > 0 {
-		return listEntry{}, fmt.Errorf(strings.TrimSuffix(strings.Repeat("%w; ", len(bad)), "; "), bad...)
+		return listEntry{}, fieldErrors(bad)
 	}
 	if en.Item == "" {
 		return listEntry{}, errors.New(`the entry has no "item"`)
 	}
 	return en, nil
 }
+
+// fieldErrors is the refusal of a list entry with bad fields: each field's
+// error, in field-name order, on one line joined by "; ". Each error stays
+// matchable with errors.Is and errors.As. listEntryOf returns it.
+type fieldErrors []error
+
+func (f fieldErrors) Error() string {
+	texts := make([]string, len(f))
+	for i, err := range f {
+		texts[i] = err.Error()
+	}
+	return strings.Join(texts, "; ")
+}
+
+func (f fieldErrors) Unwrap() []error { return f }
 
 // entryField is the text of field k of a list entry object. A JSON null is
 // an absent field (present is false): a model often writes null for a field
@@ -756,6 +774,7 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 				})
 			}
 			var cannot *cannotRun
+			var refused *walkRefusal
 			switch {
 			case err == nil && ckpt == nil && result != nil:
 				// The child reached a terminal. That stands whether or not the
@@ -768,7 +787,10 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 				// not stop; it stands where its own record says.
 			case ckpt != nil:
 				stopped[item] = ckpt
-			case errors.As(err, &cannot):
+			case errors.As(err, &cannot), errors.As(err, &refused):
+				// A child that could not be run, or whose own walk was
+				// refused (a stopped grandchild whose record is missing),
+				// stops this state: it is nobody's outcome.
 				if blocked == nil {
 					blocked = &blockedChild{err: err, kept: mine != nil}
 				}
@@ -1654,8 +1676,13 @@ func (e *StateMachineExecutor) checkWaiting(ctx context.Context, name string, pe
 		if place, ok := rec.PlaceOf(ctx, id); ok && (place.Ended || len(place.StatePath) > 0) {
 			continue
 		}
-		return fmt.Errorf("state %q: its child %q (run %q) stopped at %q, and %w; it is not run again from its entry; %s",
-			name, en.Item, id, at, ErrChildRecordMissing, childRecordRemedy)
+		child := "its child"
+		if en.Item != "" {
+			// A state that runs one child has no item: the state names it.
+			child = fmt.Sprintf("its child %q", en.Item)
+		}
+		return fmt.Errorf("state %q: %s (run %q) stopped at %q, and %w; it is not run again from its entry; %s",
+			name, child, id, at, ErrChildRecordMissing, childRecordRemedy)
 	}
 	return nil
 }

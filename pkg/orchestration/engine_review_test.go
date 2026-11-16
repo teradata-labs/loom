@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 
@@ -757,7 +756,7 @@ func prepThenWork(id string) *loomv1.WorkflowPattern {
 // not take up a child the earlier run left stopped: the child starts at its
 // entry state, and the states before the one it stopped at run again. When a
 // run ends, the engine's own records of it and of its children are dropped.
-// The earlier run is parked, and keeps its records until it ends.
+// The earlier run is parked: its checkpoint carries its records.
 func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
 	t.Parallel()
 
@@ -773,8 +772,8 @@ func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
 	_, err := orch.ExecutePattern(ctx, prepThenWork("e8"))
 	var stopped *WorkflowSuspended
 	require.ErrorAs(t, err, &stopped, "the first run must stop where its child escalated")
-	place, ok := orch.places.anyWalkPlaceOf(t, "e8-RUN")
-	require.True(t, ok, "a stopped child keeps its record: the run may be resumed")
+	place, ok := recordIn(t, stopped.Checkpoint, "e8-RUN")
+	require.True(t, ok, "a stopped child keeps its record in the checkpoint: the run may be resumed")
 	require.Equal(t, "WORK", place.At())
 
 	// The same id is started again from the beginning, not resumed.
@@ -785,19 +784,14 @@ func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
 		"a fresh run took up the earlier run's child where it stood and skipped the state before it")
 	assert.Len(t, work.recordedPrompts(), 2)
 
-	// The second run is over: nothing is kept of it. The first run is parked
-	// and keeps its child's record, where a resume takes the child up.
-	parkedWalk := stopped.Checkpoint.GetVars()[walkVar] + recordSep
+	// Neither run is in memory: the second one is over, and the first one is
+	// parked, so its checkpoint carries its child's record.
 	orch.places.mu.Lock()
 	defer orch.places.mu.Unlock()
-	for key := range orch.places.runs {
-		assert.True(t, strings.HasPrefix(key, parkedWalk), "the engine still holds a record of the ended run: %q", key)
-	}
-	for key := range orch.places.children {
-		assert.True(t, strings.HasPrefix(key, parkedWalk), "the tree of the ended run is left in memory: %q", key)
-	}
-	kept := orch.places.runs[parkedWalk+"e8-RUN"]
-	require.NotNil(t, kept, "the parked run keeps its child's record")
+	assert.Empty(t, orch.places.runs, "records are left in memory after the runs stopped")
+	assert.Empty(t, orch.places.children, "a tree is left in memory after the runs stopped")
+	kept, ok := recordIn(t, stopped.Checkpoint, "e8-RUN")
+	require.True(t, ok, "the parked run's checkpoint carries its child's record")
 	assert.Equal(t, "WORK", kept.At(), "the parked run's child still stands where it stopped")
 }
 

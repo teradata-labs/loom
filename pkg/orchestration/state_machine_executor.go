@@ -303,24 +303,42 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 		zap.String("entry_state", state.current),
 		zap.Int("states", len(e.pattern.GetStates())))
 
-	return e.ended(ctx, startTime, state)
+	result, err := e.ended(ctx, startTime, state)
+	recordRefusal(workflowSpan, err)
+	return result, err
 }
 
-// ended walks the machine and, when a top run reaches a terminal, drops the
-// engine's own records of the run and its children: nothing takes up a run
-// that is over. A run that parked or failed keeps them — it may be resumed —
-// and a child's records are its top run's to drop.
-func (e *StateMachineExecutor) ended(ctx context.Context, startTime time.Time, state *machineState) (*loomv1.WorkflowResult, error) {
+// recordRefusal marks the run's span with a refusal that ended the walk
+// after it started: a child the host's policy refused when its state started
+// it, or a stopped child whose record is missing (ErrChildRecordMissing). A
+// refusal before the walk starts is marked where validate fails. Execute and
+// Resume call it with the walk's error; any other error leaves the span as it
+// is.
+func recordRefusal(span *observability.Span, err error) {
+	if span == nil || err == nil {
+		return
+	}
+	if isPolicyRefusal(err) || errors.Is(err, ErrChildRecordMissing) {
+		span.RecordError(err)
+	}
+}
+
+// ended walks the machine and, when a top run reaches a terminal or parks,
+// drops the engine's own records of the walk (endWalk). A run that is over is
+// taken up by nobody, and a parked run is taken up from its checkpoint, which
+// carries the records (recordsVar); so a long-lived orchestrator does not
+// keep the records of its parked runs. A walk stopped any other way keeps
+// them. A child's records are its top run's to drop.
+func (e *StateMachineExecutor) ended(ctx context.Context, startTime time.Time, state *machineState) (result *loomv1.WorkflowResult, err error) {
 	if !isNested(ctx) {
 		walk := walkOf(ctx)
 		e.orchestrator.places.beginWalk(walk)
-		defer e.orchestrator.places.endWalk(walk)
+		defer func() {
+			var parked *WorkflowSuspended
+			e.orchestrator.places.endWalk(walk, err == nil || errors.As(err, &parked))
+		}()
 	}
-	result, err := e.walk(ctx, startTime, state)
-	if err == nil && !isNested(ctx) {
-		e.orchestrator.places.forget(ctx, e.workflowID)
-	}
-	return result, err
+	return e.walk(ctx, startTime, state)
 }
 
 // joinWalk puts ctx inside the walk this run belongs to, which keys the
@@ -599,7 +617,9 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 		state.transitions--
 	}
 	state.carry = unfinished(state.allResults)
-	return e.ended(ctx, startTime, state)
+	result, err := e.ended(ctx, startTime, state)
+	recordRefusal(workflowSpan, err)
+	return result, err
 }
 
 // walk is the machine itself: run the state, route on what it emitted, repeat.
@@ -660,6 +680,12 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 				// from inside the run.
 				var refusal *walkRefusal
 				if errors.As(err, &refusal) {
+					if isNested(ctx) {
+						// The parent that ran this child refuses too, at
+						// every depth, and does not take it as a child
+						// that failed (runChildren).
+						return nil, refusal
+					}
 					return nil, refusal.err
 				}
 				// A step that could not run is a step that cannot go on: it

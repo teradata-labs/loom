@@ -110,7 +110,7 @@ func TestASeatAtAnyDepthCanSayItCannotDoTheWork(t *testing.T) {
 	word, said := stopOf(stopped.Checkpoint)
 	require.Equal(t, EscalatedSignal, word, "the run does not say the work below cannot go on")
 	require.Contains(t, said, "From: RUN › RUN › WRITE\n", "the run does not say which step could not go on")
-	place, ok := orch.places.anyWalkPlaceOf(t, "deep-RUN-RUN")
+	place, ok := recordIn(t, stopped.Checkpoint, "deep-RUN-RUN")
 	require.True(t, ok)
 	require.Equal(t, "WRITE", place.At(), "the step that could not go on does not stand where it stopped")
 	require.Equal(t, EscalateSignal, place.StopWord)
