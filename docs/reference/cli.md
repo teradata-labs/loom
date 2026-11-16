@@ -469,6 +469,15 @@ looms workflow <subcommand> [flags]
 
 Give exactly one of `--approve`, `--revise` and `--reject`.
 
+The checkpoint of a state machine also carries the engine's record of each
+child run (variable `__records`), so a child that stopped is taken up where
+it stopped by a resume in a new process. If a child's record is missing (for
+example, `__records` was removed from the checkpoint), the resume refuses
+with an error that names the state, the child and the step it stopped at,
+and leaves the checkpoint in place. It does not run the child again from its
+entry. A checkpoint written before this change has no note of its stopped
+children: a resume of it runs such a child again from its entry, as before.
+
 **Trust.** `looms workflow run` and `looms workflow resume` trust only the
 workflow file named on the command line. Its tool states, edge hooks and
 computed destinations, and those of a child written inline into it, run with

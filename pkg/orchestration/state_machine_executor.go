@@ -272,10 +272,11 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 
 	// A run started from its entry state with nothing carried in is a fresh
 	// run. What an earlier run of the same id left on the engine's records is
-	// not this run's to take up: a top run drops its own record and its
-	// children's, and a child — whose record its parent has just opened —
-	// drops its children's. A run sent back in at a step keeps them: taking
-	// its earlier children up is what it was sent back in for.
+	// not this run's to take up: a top run is a new walk, so it cannot see
+	// another walk's records, and a child — whose record its parent has just
+	// opened — drops its children's. A parked walk of the same id keeps its
+	// records. A run sent back in at a step keeps them: taking its earlier
+	// children up is what it was sent back in for.
 	fresh := false
 	if at, _ := ctx.Value(enterKey{}).(string); at == "" && !carriesWorked(ctx) {
 		// A fresh run is a new walk, whatever its variables say.
@@ -287,7 +288,7 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 		if isNested(ctx) {
 			e.orchestrator.places.forgetChildren(ctx, e.workflowID)
 		} else {
-			e.orchestrator.places.forgetFresh(ctx, e.workflowID)
+			e.orchestrator.places.forget(ctx, e.workflowID)
 		}
 	}
 
@@ -444,6 +445,22 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	// A resume is the same walk as the run it takes up: it finds the records
 	// that run left.
 	ctx = e.joinWalk(ctx, state)
+	// A top run's checkpoint carries its walk's records when the engine keeps
+	// them: they go back to the engine, so a run resumed in another process
+	// takes its children up where they stopped. They are not a variable of
+	// the run.
+	saved := state.vars[recordsVar]
+	delete(state.vars, recordsVar)
+	if saved != "" && !isNested(ctx) && e.orchestrator.keepsRecords() {
+		restored, err := e.orchestrator.places.restore(walkOf(ctx), saved)
+		if err != nil {
+			return nil, fmt.Errorf("resume: the run records the checkpoint carries cannot be read: %w", err)
+		}
+		if !restored {
+			e.orchestrator.logger.Info("The walk is in progress; its records in memory are kept, not the checkpoint's",
+				zap.String("workflow_id", e.workflowID))
+		}
+	}
 	// What this walk held when it was sent back in is for this walk only.
 	ctx = withWorked(ctx, nil)
 	// A child stands where it stopped on its own record. A child a state held
@@ -637,12 +654,13 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 				if errors.As(err, &refused) {
 					return nil, refused.err
 				}
-				// A child the host's policy refused ends the walk with that
-				// refusal: it is not a step that could not run, and no manager
-				// or person can make it allowed.
-				var policy *policyRefusal
-				if errors.As(err, &policy) {
-					return nil, policy.err
+				// A child the host's policy refused, or a stopped child whose
+				// record is gone, ends the walk with that refusal: it is not a
+				// step that could not run, and no manager or person can fix it
+				// from inside the run.
+				var refusal *walkRefusal
+				if errors.As(err, &refusal) {
+					return nil, refusal.err
 				}
 				// A step that could not run is a step that cannot go on: it
 				// escalates like any other, with what went wrong — to its loop's
@@ -1753,9 +1771,22 @@ func (e *StateMachineExecutor) edgeCheckpoint(ctx context.Context, state *machin
 // the words the state was entered with go into the checkpoint's variables
 // only.
 func (e *StateMachineExecutor) buildCheckpoint(ctx context.Context, state *machineState, reason loomv1.SuspendReason, gate *loomv1.HITLGateRequest) (*loomv1.WorkflowCheckpoint, error) {
-	vars := make(map[string]string, len(state.vars)+1)
+	vars := make(map[string]string, len(state.vars)+2)
 	for k, v := range state.vars {
 		vars[k] = v
+	}
+	// A top run's checkpoint carries its walk's records when the engine keeps
+	// them (recordsVar): a resume in another process has nothing else to take
+	// a stopped child up from.
+	delete(vars, recordsVar)
+	if !isNested(ctx) && e.orchestrator.keepsRecords() {
+		saved, err := e.orchestrator.places.snapshot(walkOf(ctx), e.workflowID)
+		if err != nil {
+			return nil, fmt.Errorf("the run records could not be written into the checkpoint: %w", err)
+		}
+		if saved != "" {
+			vars[recordsVar] = saved
+		}
 	}
 	// A park keeps the words the state it stopped at was entered with: taken
 	// up from the park, the state reads them again.

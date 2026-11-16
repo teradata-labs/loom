@@ -412,14 +412,6 @@ func isPolicyRefusal(err error) bool {
 	return errors.Is(err, ErrRemoteToolNotAllowed) || errors.Is(err, ErrDirNotAllowed)
 }
 
-// policyRefusal is a child's policy refusal on its way up the walk. The walk
-// returns err as it is: no manager is asked, no park is written, and a resume
-// leaves the run parked as it was.
-type policyRefusal struct{ err error }
-
-func (r *policyRefusal) Error() string { return r.err.Error() }
-func (r *policyRefusal) Unwrap() error { return r.err }
-
 // guard is the executor a machine's tool states run through. Unless the
 // machine is the operator's, it refuses a tool the host has not listed, and
 // holds each call to the lending agent's permission checker with YOLO mode

@@ -23,7 +23,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	loomconfig "github.com/teradata-labs/loom/pkg/config"
 	"github.com/teradata-labs/loom/pkg/orchestration"
 )
 
@@ -120,4 +122,104 @@ func TestWorkflowRun_ASavedFileIsRemoteUnlessTrusted(t *testing.T) {
 			assert.Len(t, llm.turns(), 1, "its agent state ran")
 		})
 	}
+}
+
+// stopOnceMachine is a state machine for the CLI runtime: the agent step
+// WRITE names the sample's agent (so the tool states may use its
+// shell_execute), then FAN runs an inline child whose PREP appends a line to
+// prep.log and whose REVIEW stops once on "hitl", a word the child's loop
+// does not route. The run parks with the child standing at REVIEW.
+func stopOnceMachine(dir string) string {
+	return `apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: stop-once
+spec:
+  type: state-machine
+  entry_state: WRITE
+  states:
+    WRITE:
+      agent:
+        agent_id: note-writer
+        instructions: Write one sentence.
+      vocab: [written]
+      route:
+        written: FAN
+    FAN:
+      delegate:
+        workflow:
+          type: state-machine
+          entry_state: PREP
+          states:
+            PREP:
+              tool:
+                name: shell_execute
+                params:
+                  command: "echo prep >> ` + dir + `/prep.log; echo ok"
+              vocab: [ok]
+              route:
+                ok: REVIEW
+            REVIEW:
+              tool:
+                name: shell_execute
+                params:
+                  command: "if [ -f ` + dir + `/reviewed ]; then echo ok; else touch ` + dir + `/reviewed; echo hitl; fi"
+              vocab: [ok, hitl]
+              route:
+                ok: DONE
+            DONE:
+              terminal: true
+      vocab: [done]
+      route:
+        done: DONE
+    DONE:
+      terminal: true
+`
+}
+
+// The reviewer's Q-A: looms workflow resume runs in a new process, where the
+// engine's records of the first process are gone, so a stopped child ran
+// again from its entry. The checkpoint file the CLI writes now carries the
+// records: a resume by a second runtime, from that file, takes the child up
+// at REVIEW, and PREP runs once.
+func TestWorkflowResume_AStoppedChildIsTakenUpInANewProcess(t *testing.T) {
+	isolateWorkflowStorage(t)
+	installSampleAgents(t)
+	work := filepath.Join(loomconfig.GetLoomDataDir(), "work")
+	require.NoError(t, os.MkdirAll(work, 0o750), "make the work folder")
+	file := filepath.Join(t.TempDir(), "stop-once.yaml")
+	require.NoError(t, os.WriteFile(file, []byte(stopOnceMachine(work)), 0o600), "write the workflow")
+	ckptPath := filepath.Join(t.TempDir(), "stop-once.checkpoint.pb")
+
+	process := func() *workflowRuntime {
+		pattern, err := orchestration.LoadWorkflowFromYAML(file)
+		require.NoError(t, err, "load the workflow")
+		rt, err := newWorkflowRuntime()
+		require.NoError(t, err, "newWorkflowRuntime")
+		rt.newLLM = func() (agent.LLMProvider, string) { return &noteLLM{}, "scripted" }
+		require.NoError(t, rt.startOrchestrator(pattern, false, true), "start the orchestrator as the CLI does")
+		return rt
+	}
+	pattern, err := orchestration.LoadWorkflowFromYAML(file)
+	require.NoError(t, err, "load the workflow")
+
+	first := process()
+	_, err = first.orchestrator.ExecutePattern(first.runContext(context.Background()), pattern)
+	var parked *orchestration.WorkflowSuspended
+	require.ErrorAs(t, err, &parked, "the child stops at REVIEW and the run parks")
+	_, err = persistCheckpoint(context.Background(), first.openCheckpoints, first.logger, ckptPath, parked.Checkpoint)
+	require.NoError(t, err, "write the checkpoint file as looms workflow run does")
+	first.Close()
+
+	second := process()
+	t.Cleanup(second.Close)
+	ckpt, err := readCheckpointFile(ckptPath)
+	require.NoError(t, err, "read the checkpoint file as looms workflow resume does")
+	_, err = second.orchestrator.ResumeWorkflow(second.runContext(context.Background()), pattern, ckpt,
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.NoError(t, err, "the resume in the second process runs to the terminal")
+
+	log, err := os.ReadFile(filepath.Join(work, "prep.log")) // #nosec G304 -- a file this test made
+	require.NoError(t, err, "read what PREP wrote")
+	assert.Equal(t, "prep\n", string(log), "PREP ran once: the child was taken up at REVIEW, not run again from its entry")
 }

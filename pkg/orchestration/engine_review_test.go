@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -756,6 +757,7 @@ func prepThenWork(id string) *loomv1.WorkflowPattern {
 // not take up a child the earlier run left stopped: the child starts at its
 // entry state, and the states before the one it stopped at run again. When a
 // run ends, the engine's own records of it and of its children are dropped.
+// The earlier run is parked, and keeps its records until it ends.
 func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
 	t.Parallel()
 
@@ -783,15 +785,20 @@ func TestAFreshRunDoesNotTakeUpAnEarlierRunsChild(t *testing.T) {
 		"a fresh run took up the earlier run's child where it stood and skipped the state before it")
 	assert.Len(t, work.recordedPrompts(), 2)
 
-	// The run is over: nothing is kept of it.
-	for _, id := range []string{"e8", "e8-RUN"} {
-		_, kept := orch.places.anyWalkPlaceOf(t, id)
-		assert.False(t, kept, "the engine still holds a record of %s after the run ended", id)
-	}
+	// The second run is over: nothing is kept of it. The first run is parked
+	// and keeps its child's record, where a resume takes the child up.
+	parkedWalk := stopped.Checkpoint.GetVars()[walkVar] + recordSep
 	orch.places.mu.Lock()
 	defer orch.places.mu.Unlock()
-	assert.Empty(t, orch.places.runs, "records are left in memory after the only run ended")
-	assert.Empty(t, orch.places.children, "the tree of an ended run is left in memory")
+	for key := range orch.places.runs {
+		assert.True(t, strings.HasPrefix(key, parkedWalk), "the engine still holds a record of the ended run: %q", key)
+	}
+	for key := range orch.places.children {
+		assert.True(t, strings.HasPrefix(key, parkedWalk), "the tree of the ended run is left in memory: %q", key)
+	}
+	kept := orch.places.runs[parkedWalk+"e8-RUN"]
+	require.NotNil(t, kept, "the parked run keeps its child's record")
+	assert.Equal(t, "WORK", kept.At(), "the parked run's child still stands where it stopped")
 }
 
 // A value put into a text is not read again for placeholders, and the result

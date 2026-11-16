@@ -16,7 +16,9 @@ package orchestration
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -35,8 +37,14 @@ import (
 // elsewhere first — is taken up from its record with its own words.
 //
 // The host keeps the records when it can (a RunObserver that is also a
-// PlaceReader and a RecordObserver); otherwise the engine keeps them for the
-// life of the orchestrator.
+// PlaceReader and a RecordObserver). Otherwise the engine keeps them in
+// memory (memRecords), and every checkpoint of a top run carries its walk's
+// records (recordsVar), so a run resumed in another process, or on another
+// orchestrator, takes its children up where they stopped.
+//
+// A child that stopped is never run again from its entry because its record
+// is missing: the state that ran it notes it (waitingKey), and a re-entry
+// that cannot find the record refuses (ErrChildRecordMissing).
 
 // Place is a run's record as the engine reads it.
 type Place struct {
@@ -94,6 +102,14 @@ func (o *Orchestrator) record() runRecord {
 	return o.places
 }
 
+// keepsRecords reports whether the engine keeps runs' records itself
+// (memRecords), because the host keeps none. Only then does a top run's
+// checkpoint carry them (recordsVar).
+func (o *Orchestrator) keepsRecords() bool {
+	_, host := o.observer.(runRecord)
+	return !host
+}
+
 // observedVars is the copy of a run's variables that obs is handed in
 // Transitioned and ChildEnded; obs owns it. A record keeper (runRecord: the
 // engine's memRecords, or a host that keeps every run's record) is where a
@@ -130,18 +146,17 @@ func (o *Orchestrator) observers() []RunObserver {
 // memRecords keeps runs' records in memory, for an orchestrator whose host
 // keeps none.
 //
-// A record is kept while its run can still be taken up, and no longer: a run
-// started fresh drops what an earlier run of the same id left (forget,
-// forgetChildren), and a top run that reaches a terminal drops its own tree.
-// Without that, a second run under a reused id would take a child of the
-// first up where it stood and skip the states before it, and the map would
-// grow for the life of the orchestrator.
+// Records are keyed by the walk and the run id (recordKey). Every fresh top
+// run is a new walk, so two top runs with one id never share a record: the
+// scheduler's RESUME mode gives every run of a schedule the schedule's id,
+// and two of them can walk at the same time on one orchestrator.
 //
-// Records are keyed by the walk and the run id (recordKey). Two top runs with
-// one id can walk at the same time on one orchestrator: the scheduler's
-// RESUME mode gives every run of a schedule the schedule's id. Keyed by the
-// run id alone, the second run's child took up the first run's child where it
-// stood, and the second run's fresh start dropped the first run's records.
+// A walk's records are kept until that walk reaches a terminal (forget). A
+// fresh run of the same id does not drop them: a parked walk that a fresh run
+// of its id followed is still taken up from its own records. A child started
+// fresh drops what its own earlier children left (forgetChildren). A parked
+// walk that is never resumed keeps its records for the life of the
+// orchestrator; its checkpoint carries them too (recordsVar).
 type memRecords struct {
 	mu   sync.Mutex
 	runs map[string]*Place
@@ -212,29 +227,115 @@ func (m *memRecords) link(parent, child string) {
 
 // forget drops the record of run id in the walk of ctx and of every run
 // beneath it, and no other walk's. ended calls it for a top run that reached
-// a terminal: another walk of the same id may be parked, and its records are
-// what it is taken up from.
+// a terminal, and Execute for a top run started fresh (a new walk, so there
+// is normally nothing to drop): another walk of the same id may be parked,
+// and its records are what it is taken up from.
 func (m *memRecords) forget(ctx context.Context, id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.drop(recordKey(ctx, id))
 }
 
-// forgetFresh is forget for a top run that is started fresh. It also drops
-// what an earlier walk of the same id left, unless that walk is still in
-// progress: a parked run that a fresh run of its id replaced is not taken up
-// again. Execute calls it.
-func (m *memRecords) forgetFresh(ctx context.Context, id string) {
+// recordsVar is the checkpoint variable that carries a top run's walk's
+// records (savedRecords, as JSON), when the engine keeps them. buildCheckpoint
+// writes it; Resume reads it, gives the records back to memRecords (restore)
+// and removes it from the run's variables.
+const recordsVar = ownPrefix + "records"
+
+// savedRecords is the form recordsVar holds: every record of one walk but
+// the top run's own, by run id, and which runs are whose children.
+type savedRecords struct {
+	Runs     map[string]savedPlace `json:"runs"`
+	Children map[string][]string   `json:"children,omitempty"`
+}
+
+// savedPlace is a Place as recordsVar holds it.
+type savedPlace struct {
+	StatePath []string          `json:"state_path,omitempty"`
+	Vars      map[string]string `json:"vars,omitempty"`
+	Message   string            `json:"message,omitempty"`
+	StopWord  string            `json:"stop_word,omitempty"`
+	Ended     bool              `json:"ended,omitempty"`
+	Terminal  string            `json:"terminal,omitempty"`
+}
+
+// snapshot is the records of walk as recordsVar holds them, without the
+// record of top (the run whose checkpoint carries them: the checkpoint is
+// that record). It is "" when the walk has no other record.
+// buildCheckpoint calls it for a top run.
+func (m *memRecords) snapshot(walk, top string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.drop(recordKey(ctx, id))
-	suffix := recordSep + id
+	prefix := walk + recordSep
+	out := savedRecords{Runs: map[string]savedPlace{}}
+	for key, p := range m.runs {
+		id, ok := strings.CutPrefix(key, prefix)
+		if !ok || id == top {
+			continue
+		}
+		out.Runs[id] = savedPlace{StatePath: p.StatePath, Vars: p.Vars, Message: p.Message,
+			StopWord: p.StopWord, Ended: p.Ended, Terminal: p.Terminal}
+	}
+	if len(out.Runs) == 0 {
+		return "", nil
+	}
+	for key, kids := range m.children {
+		parent, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			continue
+		}
+		for kid := range kids {
+			if id, ok := strings.CutPrefix(kid, prefix); ok {
+				if out.Children == nil {
+					out.Children = map[string][]string{}
+				}
+				out.Children[parent] = append(out.Children[parent], id)
+			}
+		}
+		slices.Sort(out.Children[parent])
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
+}
+
+// restore gives walk the records raw holds (snapshot), in place of what the
+// engine holds for it now: the checkpoint being resumed is the run's
+// record. A walk in progress is left as it is, and restore reports false.
+// Resume calls it for a top run whose checkpoint carries records.
+func (m *memRecords) restore(walk, raw string) (bool, error) {
+	var in savedRecords
+	if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.walking[walk] > 0 {
+		return false, nil
+	}
+	prefix := walk + recordSep
 	for key := range m.runs {
-		walk, ok := strings.CutSuffix(key, suffix)
-		if ok && m.walking[walk] == 0 {
-			m.drop(key)
+		if strings.HasPrefix(key, prefix) {
+			delete(m.runs, key)
 		}
 	}
+	for key := range m.children {
+		if strings.HasPrefix(key, prefix) {
+			delete(m.children, key)
+		}
+	}
+	for id, p := range in.Runs {
+		m.runs[prefix+id] = &Place{StatePath: p.StatePath, Vars: p.Vars, Message: p.Message,
+			StopWord: p.StopWord, Ended: p.Ended, Terminal: p.Terminal}
+	}
+	for parent, kids := range in.Children {
+		for _, kid := range kids {
+			m.link(prefix+parent, prefix+kid)
+		}
+	}
+	return true, nil
 }
 
 // forgetChildren drops the records of every run beneath a run, and keeps the
@@ -375,7 +476,7 @@ const EscalatedSignal = "escalated"
 // heldPrefixes are the engine's notes on a run's record that are about a
 // walk in hand: none of them is carried when a run that ended is sent back in.
 var heldPrefixes = []string{keptPrefix, "__stopped:", "__stopped_vars:", "__enter:", "__budget:",
-	"__asked:", "__answering:", "__return:", messageKey}
+	"__asked:", "__answering:", "__return:", waitingPrefix, messageKey, recordsVar}
 
 // sentBackIn is what a run that ran to done starts with when a route sends it
 // back in at a step that runs a set: what it had worked out, with that step's

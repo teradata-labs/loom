@@ -153,6 +153,19 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 	if err != nil {
 		return "", "", err
 	}
+	// The children of this state that stopped stand on their own records. A
+	// record that is gone refuses the entry: run again from its entry, the
+	// child would repeat what it did before it stopped.
+	waiting, err := decodeWaiting(state.vars[waitingKey(name)])
+	if err != nil {
+		return "", "", fmt.Errorf("state %q: the note of its stopped children cannot be read: %w", name, err)
+	}
+	delete(state.vars, waitingKey(name))
+	if err := e.checkWaiting(ctx, name, pending, waiting, kept); err != nil {
+		e.orchestrator.logger.Error("A stopped child cannot be taken up: its record is missing",
+			zap.String("workflow_id", e.workflowID), zap.String("state", name), zap.Error(err))
+		return "", "", &walkRefusal{err}
+	}
 	// The words of this entry. Entered with the answer to what a child of
 	// this state asked, they are that child's alone: written on its record,
 	// and it is taken up with them. Any other entry takes a stopped child up
@@ -187,6 +200,7 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		// every child stands where it stood on its own record.
 		return "", "", ctx.Err()
 	}
+	e.noteWaiting(state, name, entries, waiting, results, stopped)
 	if blocked == nil {
 		delete(state.vars, enterChildKey(name))
 	}
@@ -201,7 +215,7 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 			// The walk ends with the refusal, which keeps its sentinel.
 			e.orchestrator.logger.Error("A delegated child was refused by the host's workflow policy",
 				zap.String("workflow_id", e.workflowID), zap.String("state", name), zap.Error(blocked.err))
-			return "", "", &policyRefusal{blocked.err}
+			return "", "", &walkRefusal{blocked.err}
 		}
 		// A child could not be run at all. Nothing of the others is lost: the
 		// ones that stopped stand where they stopped, on their own records.
@@ -1570,6 +1584,106 @@ type refusedAnswer struct{ err error }
 
 func (r *refusedAnswer) Error() string { return r.err.Error() }
 func (r *refusedAnswer) Unwrap() error { return r.err }
+
+// walkRefusal is a stop that ends the walk with err as it is: a child the
+// host's policy refused (isPolicyRefusal), or a stopped child whose record is
+// gone (ErrChildRecordMissing). No manager is asked and no park is written;
+// a resume that meets one leaves the run parked as it was.
+type walkRefusal struct{ err error }
+
+func (r *walkRefusal) Error() string { return r.err.Error() }
+func (r *walkRefusal) Unwrap() error { return r.err }
+
+// ErrChildRecordMissing is the refusal of a state whose child stopped, when
+// the child's record (where it stands and what it has worked out) cannot be
+// found. The child is not run again from its entry, which would repeat what
+// it did before it stopped. The refusal names the state, the child, its run
+// id and the step it stopped at.
+var ErrChildRecordMissing = errors.New("the record of a child that stopped cannot be found")
+
+// childRecordRemedy ends an ErrChildRecordMissing refusal.
+const childRecordRemedy = "resume from the last checkpoint the run wrote (a top run's checkpoint carries the engine's records), " +
+	"or give the orchestrator a RunObserver that keeps every run's record (PlaceReader and RecordObserver)"
+
+// waitingPrefix opens the note a state keeps of the children it ran that
+// stopped and stand on their own records: each child's item, and the step it
+// stopped at.
+const waitingPrefix = "__waiting:"
+
+func waitingKey(state string) string { return waitingPrefix + state }
+
+// decodeWaiting reads a waiting note; "" is no note.
+func decodeWaiting(raw string) (map[string]string, error) {
+	out := map[string]string{}
+	if raw == "" {
+		return out, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// checkWaiting refuses the entry of state name when a child it is about to
+// run stopped before (waiting) and has no record to be taken up from. A
+// child held with its checkpoint (kept) is taken up from that checkpoint and
+// needs no record. runDelegateState calls it before any child runs.
+func (e *StateMachineExecutor) checkWaiting(ctx context.Context, name string, pending []listEntry, waiting map[string]string, kept *keptChild) error {
+	if len(waiting) == 0 {
+		return nil
+	}
+	rec := e.orchestrator.record()
+	for _, en := range pending {
+		at, stopped := waiting[en.Item]
+		if !stopped || (kept != nil && kept.item == en.Item) {
+			continue
+		}
+		id := childID(e.workflowID, name, en.Item)
+		if place, ok := rec.PlaceOf(ctx, id); ok && (place.Ended || len(place.StatePath) > 0) {
+			continue
+		}
+		return fmt.Errorf("state %q: its child %q (run %q) stopped at %q, and %w; it is not run again from its entry; %s",
+			name, en.Item, id, at, ErrChildRecordMissing, childRecordRemedy)
+	}
+	return nil
+}
+
+// noteWaiting writes the waiting note of state name after an entry: the
+// children that stopped in it, with the step each stopped at, and the ones
+// from the note before that this entry did not run and that are still in
+// the list. A child that reached an outcome leaves the note.
+// runDelegateState calls it once runChildren returns.
+func (e *StateMachineExecutor) noteWaiting(state *machineState, name string, entries []listEntry, before, results map[string]string, stopped map[string]*loomv1.WorkflowCheckpoint) {
+	listed := make(map[string]bool, len(entries))
+	for _, en := range entries {
+		listed[en.Item] = true
+	}
+	next := map[string]string{}
+	for item, at := range before {
+		if _, ended := results[item]; !ended && listed[item] {
+			next[item] = at
+		}
+	}
+	for item, ckpt := range stopped {
+		at := ""
+		if path := ckpt.GetStatePath(); len(path) > 0 {
+			at = path[0]
+		}
+		next[item] = at
+	}
+	if len(next) == 0 {
+		return
+	}
+	body, err := json.Marshal(next)
+	if err != nil {
+		// A map of strings always marshals; the note is a guard, and the
+		// children still stand on their records.
+		e.orchestrator.logger.Error("The note of the stopped children could not be written",
+			zap.String("workflow_id", e.workflowID), zap.String("state", name), zap.Error(err))
+		return
+	}
+	state.vars[waitingKey(name)] = string(body)
+}
 
 // childOf is the workflow a delegating state runs, and the context its
 // children run under.
