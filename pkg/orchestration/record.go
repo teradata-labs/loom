@@ -154,15 +154,15 @@ func (o *Orchestrator) observers() []RunObserver {
 // and two of them can walk at the same time on one orchestrator.
 //
 // A walk's records are kept in memory while the walk is in progress. When
-// its top run reaches a terminal or parks, the walk's records are dropped
-// (endWalk). A park's checkpoint carries them (recordsVar), and Resume gives
-// them back (restore), in this process or in another one. So a long-lived
-// orchestrator (the looms serve scheduler) does not grow with its parked
-// runs. A walk stopped any other way (its context ended, or an error that
-// wrote no checkpoint) keeps its records, which are then the only note of
-// where its children stand. A fresh run of the same
-// id never drops another walk's records: they are not its to drop. A child
-// started fresh drops what its own earlier children left (forgetChildren).
+// its top run ends, the walk's records are dropped (endWalk): at a terminal,
+// at a park, and at an error that wrote no checkpoint. A park's checkpoint
+// carries them (recordsVar), and Resume gives them back (restore), in this
+// process or in another one. An error with no checkpoint leaves nothing to
+// take the walk up from. So a long-lived orchestrator (the looms serve
+// scheduler) does not grow with its parked or failed runs. A fresh run of
+// the same id never drops another walk's records: they are not its to drop.
+// A child started fresh drops what its own earlier children left
+// (forgetChildren).
 type memRecords struct {
 	mu   sync.Mutex
 	runs map[string]*Place
@@ -207,31 +207,38 @@ func recordKey(ctx context.Context, id string) string {
 }
 
 // beginWalk counts a top walk in progress; endWalk ends the count. The
-// executor calls both around a top run's walk, so a fresh start of another
-// walk with the same id does not drop this walk's records (forget).
+// executor calls both around a top run (countWalk), so a second resume of
+// the walk does not restore over a run of it in progress (restore), and the
+// records are dropped only when the last run of the walk returns.
 func (m *memRecords) beginWalk(walk string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.walking[walk]++
 }
 
-// endWalk ends the count of a top walk in progress. With drop set, and when
-// no other run of the walk is in progress (two resumes of one checkpoint can
-// run at once), it also drops every record of the walk. ended sets drop when
-// the top run reached a terminal (nobody takes it up) or parked (its
-// checkpoint carries the records, recordsVar). A walk stopped any other way
-// — its context ended, or an error that wrote no checkpoint — keeps its
-// records: they are the only note of where its children stand.
-func (m *memRecords) endWalk(walk string, drop bool) {
+// endWalk ends the count of a top walk in progress. When no other run of the
+// walk is in progress (two resumes of one checkpoint can run at once), it
+// also drops every record of the walk, however the top run ended: at a
+// terminal (nobody takes it up), at a park (its checkpoint carries the
+// records, recordsVar), or with an error that wrote no checkpoint (its
+// context ended, a refusal such as ErrChildRecordMissing or a policy
+// refusal, a checkpoint refused with ErrRecordsTooLarge). An error with no
+// checkpoint leaves nothing to take the walk up from, so its records in
+// memory have no reader. The call that countWalk returns calls it when a top
+// run returns.
+func (m *memRecords) endWalk(walk string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.walking[walk]--; m.walking[walk] > 0 {
 		return
 	}
 	delete(m.walking, walk)
-	if !drop {
-		return
-	}
+	m.dropWalk(walk)
+}
+
+// dropWalk drops every record of walk and the links between them. Callers
+// hold mu.
+func (m *memRecords) dropWalk(walk string) {
 	prefix := walk + recordSep
 	for key := range m.runs {
 		if strings.HasPrefix(key, prefix) {
@@ -349,8 +356,9 @@ var ErrRecordsTooLarge = errors.New("the run records are larger than a checkpoin
 
 // restore gives walk the records raw holds (snapshot), in place of what the
 // engine holds for it now: the checkpoint being resumed is the run's
-// record. A walk in progress is left as it is, and restore reports false.
-// Resume calls it for a top run whose checkpoint carries records.
+// record. Resume calls it for a top run whose checkpoint carries records,
+// after it counted its own run of the walk (countWalk). A walk that another
+// run also has in progress is left as it is, and restore reports false.
 func (m *memRecords) restore(walk, raw string) (bool, error) {
 	var in savedRecords
 	if err := json.Unmarshal([]byte(raw), &in); err != nil {
@@ -358,20 +366,11 @@ func (m *memRecords) restore(walk, raw string) (bool, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.walking[walk] > 0 {
+	if m.walking[walk] > 1 {
 		return false, nil
 	}
+	m.dropWalk(walk)
 	prefix := walk + recordSep
-	for key := range m.runs {
-		if strings.HasPrefix(key, prefix) {
-			delete(m.runs, key)
-		}
-	}
-	for key := range m.children {
-		if strings.HasPrefix(key, prefix) {
-			delete(m.children, key)
-		}
-	}
 	for id, p := range in.Runs {
 		m.runs[prefix+id] = &Place{StatePath: p.StatePath, Vars: p.Vars, Message: p.Message,
 			StopWord: p.StopWord, Ended: p.Ended, Terminal: p.Terminal}

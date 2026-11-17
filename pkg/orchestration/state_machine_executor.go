@@ -303,7 +303,8 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 		zap.String("entry_state", state.current),
 		zap.Int("states", len(e.pattern.GetStates())))
 
-	result, err := e.ended(ctx, startTime, state)
+	defer e.countWalk(ctx)()
+	result, err := e.walk(ctx, startTime, state)
 	recordRefusal(workflowSpan, err)
 	return result, err
 }
@@ -323,22 +324,24 @@ func recordRefusal(span *observability.Span, err error) {
 	}
 }
 
-// ended walks the machine and, when a top run reaches a terminal or parks,
-// drops the engine's own records of the walk (endWalk). A run that is over is
-// taken up by nobody, and a parked run is taken up from its checkpoint, which
-// carries the records (recordsVar); so a long-lived orchestrator does not
-// keep the records of its parked runs. A walk stopped any other way keeps
-// them. A child's records are its top run's to drop.
-func (e *StateMachineExecutor) ended(ctx context.Context, startTime time.Time, state *machineState) (result *loomv1.WorkflowResult, err error) {
-	if !isNested(ctx) {
-		walk := walkOf(ctx)
-		e.orchestrator.places.beginWalk(walk)
-		defer func() {
-			var parked *WorkflowSuspended
-			e.orchestrator.places.endWalk(walk, err == nil || errors.As(err, &parked))
-		}()
+// countWalk counts a top run's walk in progress (beginWalk) and returns the
+// call that ends the count (endWalk). Execute and Resume defer that call, so
+// the engine's own records of the walk are dropped however the top run
+// returns. A run that is over is taken up by nobody. A parked run is taken
+// up from its checkpoint, which carries the records (recordsVar). A run that
+// returned an error and no checkpoint (its context ended, a refusal such as
+// ErrChildRecordMissing, a checkpoint refused with ErrRecordsTooLarge, a
+// resume decision the checkpoint cannot take) has nothing to be taken up
+// from. So a long-lived orchestrator does not keep the records of its parked
+// or failed runs. A child's records, at every depth, are its top run's to
+// drop: for a child, countWalk counts nothing and its call does nothing.
+func (e *StateMachineExecutor) countWalk(ctx context.Context) func() {
+	if isNested(ctx) {
+		return func() {}
 	}
-	return e.walk(ctx, startTime, state)
+	walk := walkOf(ctx)
+	e.orchestrator.places.beginWalk(walk)
+	return func() { e.orchestrator.places.endWalk(walk) }
 }
 
 // joinWalk puts ctx inside the walk this run belongs to, which keys the
@@ -463,6 +466,10 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	// A resume is the same walk as the run it takes up: it finds the records
 	// that run left.
 	ctx = e.joinWalk(ctx, state)
+	// The walk is counted from here, before its records are restored: a resume
+	// refused below (a decision the checkpoint cannot take) also drops what it
+	// restored, and a second resume of the walk does not restore over this one.
+	defer e.countWalk(ctx)()
 	// A top run's checkpoint carries its walk's records when the engine keeps
 	// them: they go back to the engine, so a run resumed in another process
 	// takes its children up where they stopped. They are not a variable of
@@ -617,7 +624,7 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 		state.transitions--
 	}
 	state.carry = unfinished(state.allResults)
-	result, err := e.ended(ctx, startTime, state)
+	result, err := e.walk(ctx, startTime, state)
 	recordRefusal(workflowSpan, err)
 	return result, err
 }

@@ -1044,17 +1044,50 @@ func TestAPanicInAChildFailsTheChild(t *testing.T) {
 	assert.Contains(t, fan, "panic: the tool for a broke", "the set says why the child failed")
 }
 
+// endSpanHook is a tracer that calls at with each span as it ends, before
+// the span is exported. A test reads the engine's records from it while the
+// walk is still in progress: a top run's records leave memory when the run
+// returns (endWalk).
+type endSpanHook struct {
+	*observability.MockTracer
+	at func(*observability.Span)
+}
+
+func (h endSpanHook) EndSpan(span *observability.Span) {
+	h.at(span)
+	h.MockTracer.EndSpan(span)
+}
+
 // A child that reaches its terminal as the walk is being stopped has ended.
 // Its record says so, and its parent's record holds its outcome: a parent
-// taken up later does not run it again.
+// taken up later does not run it again. The records are read as the
+// parent's state that ran the child ends (its span ends), because the walk
+// drops them when it returns with the stop.
 func TestAChildThatEndsAsTheWalkIsStoppedIsRecordedAsEnded(t *testing.T) {
 	t.Parallel()
 
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	orch := NewOrchestrator(Config{
+	var (
+		mu                    sync.Mutex
+		read                  bool
+		place, parent         Place
+		placeFound, parentHas bool
+	)
+	var orch *Orchestrator
+	tracer := endSpanHook{MockTracer: observability.NewMockTracer(), at: func(span *observability.Span) {
+		if span == nil || span.Name != "state_machine.state.RUN" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		read = true
+		place, placeFound = orch.places.anyWalkPlaceOf(t, "e15-stop-RUN")
+		parent, parentHas = orch.places.anyWalkPlaceOf(t, "e15-stop")
+	}}
+	orch = NewOrchestrator(Config{
 		PatternPolicy: PatternPolicy{Operator: true},
-		Logger:        zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),
+		Logger:        zaptest.NewLogger(t), Tracer: tracer,
 		ToolExecutor: each{"work": "done"},
 		// The stop arrives after the child's last check of its context: as it
 		// enters its terminal state.
@@ -1083,12 +1116,13 @@ func TestAChildThatEndsAsTheWalkIsStoppedIsRecordedAsEnded(t *testing.T) {
 	_, err := orch.ExecutePattern(ctx, p)
 	require.ErrorIs(t, err, context.Canceled, "the walk was stopped")
 
-	place, ok := orch.places.anyWalkPlaceOf(t, "e15-stop-RUN")
-	require.True(t, ok, "the child has a record")
+	mu.Lock()
+	defer mu.Unlock()
+	require.True(t, read, "precondition: the records were read as the state RUN ended")
+	require.True(t, placeFound, "the child has a record")
 	assert.True(t, place.Ended, "a child that reached its terminal stands on its record as still running")
-	assert.Equal(t, "DONE", place.Terminal)
-	parent, ok := orch.places.anyWalkPlaceOf(t, "e15-stop")
-	require.True(t, ok, "the parent has a record")
+	assert.Equal(t, "DONE", place.Terminal, "the child's record names the terminal it reached")
+	require.True(t, parentHas, "the parent has a record")
 	assert.Equal(t, "=DONE", parent.Vars[outcomesKeyFor("RUN")], "the parent's record does not hold the child's outcome")
 }
 
