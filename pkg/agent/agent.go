@@ -5862,7 +5862,8 @@ func (a *Agent) switchAgentLLM(llm LLMProvider, activeName *string) {
 // switchCompressorLLM sets the dedicated compressor LLM (nil clears it, and
 // the agent's own model compresses again) and rebuilds the compressor the
 // agent built on it. Memory's window stays: it follows the agent's model.
-// SetLLMProviderForRole calls it for the compressor role.
+// SetLLMProviderForRole calls it for the compressor role. It writes one line
+// on the Memory's logger with the model and the compressor's served window.
 func (a *Agent) switchCompressorLLM(llm LLMProvider) {
 	a.modelSwitchMu.Lock()
 	defer a.modelSwitchMu.Unlock()
@@ -5883,12 +5884,29 @@ func (a *Agent) switchCompressorLLM(llm LLMProvider) {
 		u.replaces, u.compressor = a.builtCompressor, c
 		a.builtCompressor = c
 	}
+	rebuilt := u.compressor != nil
 	mem := a.memory
+	name := a.config.Name
 	a.mu.Unlock()
 
-	if mem != nil {
-		mem.applyModelUpdate(u)
+	if mem == nil {
+		return
 	}
+	mem.applyModelUpdate(u)
+	provider, model := "", ""
+	if target != nil {
+		provider, model = target.Name(), target.Model()
+	}
+	// One line for each switch, like the agent-model switch: the model the
+	// fold compressor calls now, and the window it is served with, which
+	// bounds every fold input (0 = the model's listing).
+	mem.log().Info("compressor model switched",
+		zap.String("agent", name),
+		zap.String("provider", provider),
+		zap.String("model", model),
+		zap.Bool("dedicated", llm != nil),
+		zap.Int("served_window_tokens", served),
+		zap.Bool("compressor_rebuilt", rebuilt))
 }
 
 // GetLLMForRole returns the LLM provider for a specific role.

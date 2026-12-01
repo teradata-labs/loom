@@ -213,7 +213,7 @@ func FuzzResolveCompressionProfile(f *testing.F) {
 // proto memory_compression block, the form an RPC or a stored config has. It
 // must not panic, a negative value in any integer key must fail, and a block
 // it accepts must resolve to a valid profile. The seeds run in the unit-test
-// lane; the CI fuzz job does not list this target.
+// lane, and the CI fuzz job runs the target (.github/workflows/ci.yml).
 func FuzzValidateAgentConfigMemoryCompression(f *testing.F) {
 	f.Add(int32(8), int32(4), int32(60), int32(90), int32(16), int32(1), int32(3), int32(5), int32(7))
 	f.Add(int32(0), int32(0), int32(0), int32(0), int32(0), int32(0), int32(0), int32(0), int32(0))

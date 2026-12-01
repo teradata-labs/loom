@@ -738,9 +738,9 @@ its file loads once on this version. Until then:
 
 Run the check below before the upgrade to find these files.
 
-To find the files the server will refuse, run the check with the binary you
-are about to start, in the server's environment (the loader expands
-environment variables):
+To find the agent files the server will refuse to load, run the check with
+the binary you are about to start, in the server's environment (the loader
+expands environment variables):
 
 ```bash
 looms validate dir $LOOM_DATA_DIR/agents
@@ -748,6 +748,20 @@ looms validate dir $LOOM_DATA_DIR/agents
 
 For `kind: Agent` and for the legacy `agent:` layout, `looms validate` runs the
 same loader and `ValidateAgentConfig` as the server.
+
+The check does not cover two cases:
+
+- An agent whose file loads can still be skipped at start, when its LLM
+  client cannot be built and its provider allows no fallback. The server
+  logs that skip.
+- For a `kind: Workflow` file, `looms validate` checks only the structure.
+  The server's workflow-agent loader takes the server's LLM provider and
+  resolves agent references in `$LOOM_DATA_DIR/agents`; `looms validate` has
+  neither. A workflow file under `$LOOM_DATA_DIR/workflows` that the server
+  refuses to load is in the server log at start (`Failed to load workflow
+  agents` or `Invalid workflow agent config`, with `stored_config_dropped`).
+  A workflow that references an agent file fails with that file, which the
+  check of `agents` reports.
 
 ---
 

@@ -718,7 +718,9 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 		m.mu.Unlock()
 		if store != nil {
 			if err := store.SaveSession(ctx, cached); err != nil {
-				zap.L().Warn("reload: the store has no such session, and creating its row failed",
+				// The same state as a failed first save of a new session:
+				// cached with no row. Same logger, same level.
+				m.log().Error("reload: the store has no such session, and creating its row failed; its row is created before the session's next write, or by the next save",
 					zap.String("session_id", sessionID), zap.Error(err))
 				m.markRowPending(cached)
 			}

@@ -1533,6 +1533,42 @@ func TestModelSwitch_LogsTheModelAndTheLimits(t *testing.T) {
 	}, lines[1].ContextMap(), "the line of the switch back")
 }
 
+// Each switch of the compressor role writes one line, on the Memory's logger,
+// with the agent, the model the fold compressor calls now, and the window it
+// is served with. The switch changes the largest fold input and used to log
+// nothing (pre-PR review round 2, R13).
+func TestModelSwitch_CompressorRoleLogsTheModelAndTheServedWindow(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base"}
+	dedicated := &switchClient{provider: "openai", model: "served-compressor"}
+	other := &switchClient{provider: "anthropic", model: "claude-switch-other"}
+	ag := switchTestAgent(t, base, WithName("compressor-logger"), WithCompressorLLM(dedicated), func(a *Agent) {
+		a.config.CompressorMaxModelContextTokens = 30000
+	})
+	core, logs := observer.New(zapcore.InfoLevel)
+	ag.memory.SetLogger(zap.New(core))
+
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, other)
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, dedicated)
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, nil)
+
+	lines := logs.FilterMessageSnippet("compressor model switched").All()
+	require.Len(t, lines, 3, "one line for each switch of the compressor role")
+	assert.Equal(t, map[string]interface{}{
+		"agent": "compressor-logger", "provider": "anthropic", "model": "claude-switch-other",
+		"dedicated": true, "served_window_tokens": int64(0), "compressor_rebuilt": true,
+	}, lines[0].ContextMap(), "the line of the switch to another compressor model: its listing applies")
+	assert.Equal(t, map[string]interface{}{
+		"agent": "compressor-logger", "provider": "openai", "model": "served-compressor",
+		"dedicated": true, "served_window_tokens": int64(30000), "compressor_rebuilt": true,
+	}, lines[1].ContextMap(), "the line of the switch back to the configured compressor model")
+	assert.Equal(t, map[string]interface{}{
+		"agent": "compressor-logger", "provider": "anthropic", "model": "claude-switch-base",
+		"dedicated": false, "served_window_tokens": int64(150000), "compressor_rebuilt": true,
+	}, lines[2].ContextMap(), "the line of the switch to no dedicated compressor: the agent's own model and its served window")
+	assert.Empty(t, logs.FilterMessageSnippet("agent model switched").All(), "a compressor switch is not an agent-model switch")
+}
+
 // A dedicated compressor LLM is not the agent's model: a switch of the
 // agent's model leaves the compressor and memory's reranking provider as
 // they are, and still moves the window.

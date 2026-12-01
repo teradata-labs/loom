@@ -703,6 +703,41 @@ func TestEnsurePendingSessionRow_AsksWithoutALoadAndLogsTheOutcome(t *testing.T)
 	}
 }
 
+// A stand-in whose store then answers "no such session" is the session from
+// then on, and its row is saved. When that save fails the session is cached
+// with no row, the same state as a failed first save of a new session, and
+// it is reported the same way: at error level, on the Memory's logger, with
+// the session id. The line was a warning on the global logger, which an
+// embedder that set Memory.SetLogger did not see (pre-PR review round 2,
+// R13).
+func TestReloadPendingSession_AFailedRowSaveIsLoggedOnTheMemoryLogger(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "the store must open")
+	t.Cleanup(func() { _ = sqlite.Close() })
+	probe := &rowProbeStore{SessionStore: sqlite}
+	core, logs := observer.New(zapcore.ErrorLevel)
+	m := NewMemoryWithStore(probe)
+	m.SetLogger(zap.New(core))
+
+	probe.down.Store(true)
+	require.True(t, m.isLoadPlaceholder(m.GetOrCreateSession(ctx, "s-reload")), "precondition: a stand-in")
+	probe.down.Store(false)
+	probe.failSaves.Store(1)
+
+	got := m.ReloadPendingSession(ctx, "s-reload", "")
+
+	require.False(t, m.isLoadPlaceholder(got), "the store has no such session, so the stand-in is the session")
+	lines := logs.FilterMessageSnippet("the store has no such session, and creating its row failed").All()
+	require.Len(t, lines, 1, "one line on the Memory's logger, at error level, must report the failed save")
+	assert.Equal(t, "s-reload", lines[0].ContextMap()["session_id"], "the line must name the session")
+	assert.Contains(t, lines[0].ContextMap()["error"], "database is locked", "the line must carry the save error")
+	m.mu.RLock()
+	marked := m.rowPending["s-reload"]
+	m.mu.RUnlock()
+	assert.True(t, marked, "the session must be marked as having no row")
+}
+
 // lockProbeCompressor is a compressor whose framing lookup takes the
 // Memory's read lock, as a prompt registry that reads agent state can. A
 // lookup made while the Memory's write lock is held never returns.
