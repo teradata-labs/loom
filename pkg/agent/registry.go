@@ -411,8 +411,8 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 
 	r.logger.Info("Loading agent configs", zap.String("dir", agentsDir), zap.Int("count", len(files)))
 
-	// A failed file is matched to a stored config after every file was
-	// tried, not where it fails: the match reads the source files that the
+	// A failed file is matched to a stored config after every agent and
+	// workflow file was tried, not where it fails: the match reads the source files that the
 	// good loads of this pass record, so it must not depend on the order in
 	// which the directory lists the files (an agent moved from b.yaml into a
 	// broken a.yaml, with b.yaml now declaring another agent).
@@ -491,13 +491,17 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 		// The row now holds this file's config; record the file on it.
 		r.recordSourceFile(ctx, file, []string{config.Name}, nil)
 	}
-	for _, reject := range rejected {
-		reject()
-	}
 
 	// Load workflows
 	if err := r.LoadWorkflows(ctx); err != nil {
 		r.logger.Warn("Failed to load workflows", zap.Error(err))
+	}
+
+	// After the workflows too: a workflow file's good load also moves a
+	// record (a coordinator renamed in its workflow file, with a broken
+	// agent file now declaring the old name).
+	for _, reject := range rejected {
+		reject()
 	}
 
 	return nil

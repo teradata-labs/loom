@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -1049,5 +1050,63 @@ func TestRegistry_LoadAgents_AFailedFileDoesNotClaimADropWhenAnotherFileServesTh
 			}
 			assert.Equal(t, 1, lines, "one error line names x")
 		})
+	}
+}
+
+// TestRegistry_LoadAgents_AFailedAgentFileIsMatchedAfterTheWorkflowsLoad pins
+// that a failed agent file is judged after the workflow files were tried
+// too. The coordinator review-flow was loaded from a workflow file; the
+// workflow is then renamed to review-flow2 and a broken agent file declares
+// review-flow. The record of review-flow names the workflow file until that
+// file loads again, so judged before LoadWorkflows it kept its stored config.
+func TestRegistry_LoadAgents_AFailedAgentFileIsMatchedAfterTheWorkflowsLoad(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "workflows"), 0o750))
+	wPath := filepath.Join(dir, "workflows", "w.yaml")
+	require.NoError(t, os.WriteFile(wPath, []byte(reviewWorkflow), 0o600))
+	writeAgentFile(t, dir, "other.yaml", "agent:\n  name: other\n  system_prompt: o\n  memory:\n    type: memory\n")
+	r1 := workflowRegistry(t, dir, "anthropic", zap.NewNop())
+	require.NoError(t, r1.LoadAgents(t.Context()))
+	require.Contains(t, configNames(r1), "review-flow", "the first run serves the coordinator from the workflow file")
+	require.NoError(t, r1.Close())
+
+	renamed := strings.Replace(reviewWorkflow, "name: review-flow", "name: review-flow2", 1)
+	require.NoError(t, os.WriteFile(wPath, []byte(renamed), 0o600))
+	writeAgentFile(t, dir, "rf.yaml", "agent:\n  name: review-flow\n  memory:\n    type: redis\n")
+
+	core, logs := observer.New(zapcore.ErrorLevel)
+	r2 := workflowRegistry(t, dir, "anthropic", zap.New(core))
+	defer func() { _ = r2.Close() }()
+	require.NoError(t, r2.LoadAgents(t.Context()))
+	assert.Contains(t, configNames(r2), "review-flow2", "the workflow file serves the renamed coordinator")
+	assert.NotContains(t, configNames(r2), "review-flow", "the agent file that declares review-flow fails, so its stored config must not serve")
+	assert.Equal(t, matchedByDeclaredName, droppedBy(logs, "review-flow"), "review-flow is matched by the name the failed file declares")
+}
+
+// TestRegistry_LoadWorkflows_AFailedWorkflowFileIsMatchedAfterEveryFile pins
+// the order rule for workflow files: a.yaml held the workflow and no longer
+// parses, and b.yaml, which sorts after it, declares the same agents. b.yaml
+// serves them, so nothing stored is dropped and no error line claims a drop.
+// Judged where a.yaml fails, its agents were dropped first.
+func TestRegistry_LoadWorkflows_AFailedWorkflowFileIsMatchedAfterEveryFile(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "workflows"), 0o750))
+	aPath := filepath.Join(dir, "workflows", "a.yaml")
+	require.NoError(t, os.WriteFile(aPath, []byte(reviewWorkflow), 0o600))
+	r1 := workflowRegistry(t, dir, "anthropic", zap.NewNop())
+	require.NoError(t, r1.LoadAgents(t.Context()))
+	require.NoError(t, r1.Close())
+
+	require.NoError(t, os.WriteFile(aPath, []byte(unparseableReviewWorkflow), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "workflows", "b.yaml"), []byte(reviewWorkflow), 0o600))
+
+	core, logs := observer.New(zapcore.ErrorLevel)
+	r2 := workflowRegistry(t, dir, "anthropic", zap.New(core))
+	defer func() { _ = r2.Close() }()
+	require.NoError(t, r2.LoadAgents(t.Context()))
+	assert.Contains(t, configNames(r2), "review-flow", "b.yaml serves the workflow's agents")
+	require.NotEmpty(t, logs.All(), "the failed a.yaml is reported")
+	for _, e := range logs.All() {
+		assert.Equal(t, false, e.ContextMap()["stored_config_dropped"], "b.yaml serves the agents: %s %v", e.Message, e.ContextMap()["agent"])
 	}
 }
