@@ -151,8 +151,8 @@ func TestAgentManagementTool_ARefusedCallWritesNothing(t *testing.T) {
 // stay inside $LOOM_DATA_DIR/agents, workflows and skills. Each action
 // refuses a name that is not one plain file name with INVALID_PARAMS, and no
 // file outside the folders is created, changed, read into the result or
-// deleted. A file in a folder that is a link to a file outside is refused
-// too.
+// deleted. The write actions also refuse a file in a folder that is a link
+// to a file outside, or a link that cannot be resolved.
 func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
 	root := t.TempDir()
 	data := filepath.Join(root, "data")
@@ -169,14 +169,17 @@ func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
 	for _, path := range []string{victim, filepath.Join(data, "x.yaml"), filepath.Join(root, "x.yaml")} {
 		require.NoError(t, os.WriteFile(path, []byte(original), 0o600), "write %s", path)
 	}
-	// Without the privilege to make a link (Windows), only the linked cases
-	// are skipped, as in the package's other link tests.
+	// Each folder has a link to a file outside, and a link to a file
+	// outside that is not there. Without the privilege to make a link
+	// (Windows), only the linked cases are skipped, as in the package's
+	// other link tests.
 	linksMade := true
 	for _, f := range weaverFolders {
-		if err := os.Symlink(victim, filepath.Join(config.GetLoomSubDir(f), "linked.yaml")); err != nil {
-			linksMade = false
-			t.Logf("link a %s file to a file outside: %v; the linked cases are skipped", f, err)
-			break
+		for link, target := range map[string]string{"linked.yaml": victim, "dangling.yaml": filepath.Join(outside, "absent.yaml")} {
+			if err := os.Symlink(target, filepath.Join(config.GetLoomSubDir(f), link)); err != nil {
+				linksMade = false
+				t.Logf("link %s/%s to a file outside: %v; the linked cases are skipped", f, link, err)
+			}
 		}
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(config.GetLoomSubDir("agents"), "agent-one.yaml"),
@@ -225,15 +228,24 @@ func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
 			actions[act+"/"+typ] = func(n string) map[string]interface{} { return map[string]interface{}{"type": typ, "name": n} }
 		}
 	}
-	names := []string{"../x", "../../x", "a/b", `a\b`, "..", ".", filepath.Join(outside, "victim"), "linked"}
+	names := []string{"../x", "../../x", "a/b", `a\b`, "..", ".", filepath.Join(outside, "victim")}
+	// A write through a link changes or makes the file the link leads to,
+	// so the write actions refuse a linked name. read and delete do not
+	// (TestAgentManagementTool_ALinkedAgentFileWorksWhereNothingIsWritten).
+	linkNames := []string{"linked", "dangling"}
+	isLink := func(name string) bool { return name == "linked" || name == "dangling" }
 
 	tool := NewAgentManagementTool()
 	ctx := session.WithAgentID(context.Background(), "weaver")
 	before := filesOutside(t, root, data)
 	for action, build := range actions {
-		for _, name := range names {
+		actionNames := names
+		if !strings.HasPrefix(action, "read/") && !strings.HasPrefix(action, "delete/") {
+			actionNames = append(append([]string{}, names...), linkNames...)
+		}
+		for _, name := range actionNames {
 			t.Run(action+"/"+name, func(t *testing.T) {
-				if name == "linked" && !linksMade {
+				if isLink(name) && !linksMade {
 					t.Skip("symlinks unsupported")
 				}
 				params := build(name)
@@ -249,6 +261,70 @@ func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
 				assert.Equal(t, before, filesOutside(t, root, data), "no file outside the weaver's folders is created, changed or deleted")
 			})
 		}
+	}
+}
+
+// The registry loads an agent file that is a link, so the actions that
+// write nothing through the link work on it: read, a workflow that names
+// the agent, apply_template that reuses it, and delete. delete removes the
+// link only; the file it leads to stays, byte for byte.
+func TestAgentManagementTool_ALinkedAgentFileWorksWhereNothingIsWritten(t *testing.T) {
+	const shared = "apiVersion: loom/v1\nkind: Agent\nmetadata:\n  name: shared\nspec:\n  system_prompt: x\n"
+	tests := []struct {
+		name   string
+		params map[string]interface{}
+		check  func(t *testing.T, data map[string]interface{}, link string)
+	}{
+		{"read", map[string]interface{}{"action": "read", "type": "agent", "name": "shared"},
+			func(t *testing.T, data map[string]interface{}, _ string) {
+				assert.Equal(t, shared, data["content"], "read gives the content of the linked agent")
+			}},
+		{"create_workflow that names the agent", map[string]interface{}{"action": "create_workflow",
+			"config": map[string]interface{}{"metadata": map[string]interface{}{"name": "wf"},
+				"spec": map[string]interface{}{"type": "pipeline", "initial_prompt": "x",
+					"stages": []interface{}{map[string]interface{}{"agent_id": "shared", "prompt_template": "y"}}}}},
+			func(t *testing.T, _ map[string]interface{}, _ string) {
+				_, err := os.Stat(filepath.Join(config.GetLoomSubDir("workflows"), "wf.yaml"))
+				assert.NoError(t, err, "the workflow that names the linked agent is written")
+			}},
+		{"apply_template that reuses the agent", map[string]interface{}{"action": "apply_template", "name": "research-report",
+			"workflow_name": "wf2", "agent_name_overrides": map[string]interface{}{"0": "shared"}},
+			func(t *testing.T, data map[string]interface{}, _ string) {
+				assert.Equal(t, []string{"shared"}, data["agents_reused"], "the linked agent is reused, not written")
+			}},
+		{"delete", map[string]interface{}{"action": "delete", "type": "agent", "name": "shared"},
+			func(t *testing.T, _ map[string]interface{}, link string) {
+				_, err := os.Lstat(link)
+				assert.ErrorIs(t, err, fs.ErrNotExist, "delete removes the link")
+			}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("LOOM_DATA_DIR", filepath.Join(root, "data"))
+			agents := config.GetLoomSubDir("agents")
+			repo := filepath.Join(root, "repo")
+			for _, dir := range []string{agents, repo} {
+				require.NoError(t, os.MkdirAll(dir, 0o750), "make %s", dir)
+			}
+			target := filepath.Join(repo, "shared.yaml")
+			require.NoError(t, os.WriteFile(target, []byte(shared), 0o600), "write the file the link leads to")
+			link := filepath.Join(agents, "shared.yaml")
+			if err := os.Symlink(target, link); err != nil {
+				t.Skip("symlinks unsupported")
+			}
+
+			res, err := NewAgentManagementTool().Execute(session.WithAgentID(context.Background(), "weaver"), tc.params)
+			require.NoError(t, err, "the tool answers with a result")
+			require.True(t, res.Success, "%s works on a linked agent file: %+v", tc.name, res.Error)
+			data, ok := res.Data.(map[string]interface{})
+			require.True(t, ok, "the result has data")
+			tc.check(t, data, link)
+
+			body, err := os.ReadFile(target) // #nosec G304 -- a file this test made
+			require.NoError(t, err, "the file the link leads to is still there")
+			assert.Equal(t, shared, string(body), "the file the link leads to is unchanged")
+		})
 	}
 }
 

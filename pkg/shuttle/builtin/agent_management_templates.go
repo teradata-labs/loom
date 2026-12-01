@@ -200,12 +200,17 @@ func (t *AgentManagementTool) executeApplyTemplate(params map[string]interface{}
 	}
 
 	// Check the workflow name and each agent name before the first write,
-	// so a call with a refused name writes no file.
-	if _, perr := configPath(config.GetLoomSubDir("workflows"), workflowName); perr != nil {
+	// so a call with a refused name writes no file. An agent that is
+	// there is reused, not written, so it takes the name check only.
+	if _, perr := configWritePath(config.GetLoomSubDir("workflows"), workflowName); perr != nil {
 		return invalidConfigName(perr, start), nil
 	}
 	for _, agentName := range resolvedNames {
-		if _, perr := configPath(agentsDir, agentName); perr != nil {
+		check := configWritePath
+		if existsAgentFile(agentsDir, agentName) {
+			check = configPath
+		}
+		if _, perr := check(agentsDir, agentName); perr != nil {
 			return invalidConfigName(perr, start), nil
 		}
 	}
@@ -511,7 +516,8 @@ func parseInt32(s string) (int32, error) {
 func existsAgentFile(dir, agentName string) bool {
 	for _, suffix := range []string{".yaml", ".yml"} {
 		// A name that is not one plain file name in dir is not looked up:
-		// writeAgentFile refuses it.
+		// writeAgentFile refuses it. A file that is a link counts, as it
+		// does for the registry.
 		path, err := configPath(dir, agentName+suffix)
 		if err != nil {
 			return false

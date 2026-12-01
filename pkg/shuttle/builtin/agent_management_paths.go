@@ -64,14 +64,14 @@ func checkConfigName(name string, isLocal func(string) bool) error {
 
 // configPath is the file of the config called name in dir: dir/<name>.yaml,
 // or dir/<name> when name already ends with .yaml or .yml. Every weaver file
-// action builds its path here (read, delete, and the writes of create,
-// update, apply_preset and apply_template for agents, workflows and skills),
-// so a name from a remote caller cannot reach a file outside dir.
+// action builds its path here or in configWritePath, so the file of a name
+// from a remote caller is always one file in dir.
 //
-// name must be one plain file name (checkConfigName). A file in dir that is
-// a symbolic link must lead to a file inside dir after links are resolved; a
-// link that cannot be resolved is refused, because a write through it would
-// make its target. dir itself may be a link.
+// name must be one plain file name (checkConfigName). configPath does not
+// look at the file. read, delete, checkAgentExists and existsAgentFile use
+// it: they write nothing through the file, and the registry loads an agent
+// file that is a symbolic link, so these actions agree with the registry.
+// delete removes a link, not the file the link leads to.
 func configPath(dir, name string) (string, error) {
 	if err := checkConfigName(name, filepath.IsLocal); err != nil {
 		return "", err
@@ -80,7 +80,21 @@ func configPath(dir, name string) (string, error) {
 	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
 		filename += ".yaml"
 	}
-	path := filepath.Join(dir, filename)
+	return filepath.Join(dir, filename), nil
+}
+
+// configWritePath is configPath for an action that writes the file:
+// writeAgentFile, writeWorkflowFile, writeSkillFile, and the check of
+// apply_template before its first write. A write through a symbolic link
+// changes the file the link leads to, so a file in dir that is a link must
+// lead to a file inside dir after links are resolved. A link that cannot be
+// resolved is refused, because a write through it would make its target.
+// dir itself may be a link.
+func configWritePath(dir, name string) (string, error) {
+	path, err := configPath(dir, name)
+	if err != nil {
+		return "", err
+	}
 	info, err := os.Lstat(path)
 	if err != nil || info.Mode()&os.ModeSymlink == 0 {
 		return path, nil
@@ -93,14 +107,14 @@ func configPath(dir, name string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("name %q: the folder cannot be resolved: %w", name, errConfigName)
 	}
-	if rel, err := filepath.Rel(realDir, target); err != nil || !filepath.IsLocal(rel) {
+	if !pathWithin(target, realDir) {
 		return "", fmt.Errorf("name %q is a link to a file outside its folder: %w", name, errConfigName)
 	}
 	return path, nil
 }
 
-// invalidConfigName is the INVALID_PARAMS result of a name configPath
-// refused. Nothing is read, written or deleted.
+// invalidConfigName is the INVALID_PARAMS result of a name configPath or
+// configWritePath refused. Nothing is read, written or deleted.
 func invalidConfigName(err error, start time.Time) *shuttle.Result {
 	return &shuttle.Result{
 		Success: false,

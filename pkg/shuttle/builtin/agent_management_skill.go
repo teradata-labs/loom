@@ -165,9 +165,10 @@ func (t *AgentManagementTool) writeSkillFile(name, yamlContent string, isUpdate 
 	// Determine target directory
 	dir := config.GetLoomSubDir("skills")
 
-	// Construct file path: name must be one plain file name in dir. The
-	// check is before MkdirAll, so a refused name makes no folder.
-	filePath, perr := configPath(dir, name)
+	// Construct file path: name must be one plain file name in dir, and
+	// not a link to a file outside dir. The check is before MkdirAll, so a
+	// refused name makes no folder.
+	filePath, perr := configWritePath(dir, name)
 	if perr != nil {
 		return invalidConfigName(perr, start), nil
 	}
