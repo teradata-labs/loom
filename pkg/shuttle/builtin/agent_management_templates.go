@@ -8,7 +8,6 @@ package builtin
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -499,7 +498,13 @@ func parseInt32(s string) (int32, error) {
 
 func existsAgentFile(dir, agentName string) bool {
 	for _, suffix := range []string{".yaml", ".yml"} {
-		if _, err := os.Stat(filepath.Join(dir, agentName+suffix)); err == nil {
+		// A name that is not one plain file name in dir is not looked up:
+		// writeAgentFile refuses it.
+		path, err := configPath(dir, agentName+suffix)
+		if err != nil {
+			return false
+		}
+		if _, err := os.Stat(path); err == nil {
 			return true
 		}
 	}

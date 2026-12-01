@@ -365,6 +365,9 @@ Reported `cost_usd` figures change for the models below; compare costs across th
 
 ### Security
 
+#### Weaver file actions
+- **The weaver's file actions accept only a plain file name.** `agent_management` builds each file path from a name: `$LOOM_DATA_DIR/<agents|workflows|skills>/<name>.yaml`. Every action that does so (`create_*`, `update_*`, `read`, `delete`, `apply_preset`, `apply_template`'s `workflow_name`, and the checks that an agent exists) now goes through one check and refuses, with `INVALID_PARAMS`, a name that is empty, `.` or `..`, absolute, or that contains `/`, `\` or NUL. It also refuses a file in the folder that is a symbolic link to a file outside the folder, or a link that cannot be resolved. The folder itself may be a link. On a refusal nothing is read, written or deleted.
+
 #### Spreadsheet parsing
 - **`github.com/xuri/excelize/v2` moves from v2.11.0 to v2.11.1 for 15 Dependabot advisories.** `govulncheck` reports 6 of them (four called from `parse_document`'s Excel path, `parseExcel`), so a crafted spreadsheet could exhaust memory or crash the server. `parse_document` is reachable by any agent that lists it in `tools.builtin`, that activates a skill listing it in `required_tools`, or, under `looms serve`, that has `tool_search` enabled (the default there unless `tools.minimal` or `tools.none` is set). The bump also moves `richardlehane/mscfb` to v1.0.9, `xuri/efp` to the pseudo-version excelize v2.11.1 requires, and `golang.org/x/net` to v0.62.0, which also fixes two `x/net` advisories.
 - **`golang.org/x/image` moves from v0.41.0 to v0.45.0.** The TUI's image rendering uses it. `govulncheck` lists 5 advisories against v0.41.0 (GO-2026-4961, -5061, -5062, -5066, -6222) and finds no call to any of them; v0.45.0 has none.
