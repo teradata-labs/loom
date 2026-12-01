@@ -20,6 +20,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -28,6 +29,7 @@ import (
 
 	"github.com/teradata-labs/loom/pkg/config"
 	"github.com/teradata-labs/loom/pkg/session"
+	"github.com/teradata-labs/loom/pkg/templates"
 )
 
 // weaverFolders are the folders the weaver's file actions work in.
@@ -82,8 +84,15 @@ func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
 	for _, path := range []string{victim, filepath.Join(data, "x.yaml"), filepath.Join(root, "x.yaml")} {
 		require.NoError(t, os.WriteFile(path, []byte(original), 0o600), "write %s", path)
 	}
+	// Without the privilege to make a link (Windows), only the linked cases
+	// are skipped, as in the package's other link tests.
+	linksMade := true
 	for _, f := range weaverFolders {
-		require.NoError(t, os.Symlink(victim, filepath.Join(config.GetLoomSubDir(f), "linked.yaml")), "link a %s file to a file outside", f)
+		if err := os.Symlink(victim, filepath.Join(config.GetLoomSubDir(f), "linked.yaml")); err != nil {
+			linksMade = false
+			t.Logf("link a %s file to a file outside: %v; the linked cases are skipped", f, err)
+			break
+		}
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(config.GetLoomSubDir("agents"), "agent-one.yaml"),
 		[]byte("apiVersion: loom/v1\nkind: Agent\nmetadata:\n  name: agent-one\nspec:\n  system_prompt: x\n  tools:\n    builtin: []\n"), 0o600),
@@ -139,6 +148,9 @@ func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
 	for action, build := range actions {
 		for _, name := range names {
 			t.Run(action+"/"+name, func(t *testing.T) {
+				if name == "linked" && !linksMade {
+					t.Skip("symlinks unsupported")
+				}
 				params := build(name)
 				params["action"] = strings.Split(action, "/")[0]
 				res, err := tool.Execute(ctx, params)
@@ -164,7 +176,9 @@ func TestAgentManagementTool_APlainNameWorksInALinkedFolder(t *testing.T) {
 	real := filepath.Join(root, "real-agents")
 	require.NoError(t, os.MkdirAll(real, 0o750), "make the real folder")
 	require.NoError(t, os.MkdirAll(data, 0o750), "make the data folder")
-	require.NoError(t, os.Symlink(real, config.GetLoomSubDir("agents")), "link the agents folder")
+	if err := os.Symlink(real, config.GetLoomSubDir("agents")); err != nil {
+		t.Skip("symlinks unsupported")
+	}
 
 	res, err := NewAgentManagementTool().Execute(session.WithAgentID(context.Background(), "weaver"), map[string]interface{}{
 		"action": "create_agent",
@@ -175,4 +189,140 @@ func TestAgentManagementTool_APlainNameWorksInALinkedFolder(t *testing.T) {
 	require.True(t, res.Success, "a plain name is created: %+v", res.Error)
 	_, err = os.Stat(filepath.Join(real, "plain.yaml"))
 	assert.NoError(t, err, "the file is in the folder the link leads to")
+}
+
+// windowsDevice reports whether part is a reserved device name on Windows,
+// with no extension (CON, PRN, AUX, NUL, COM1-9, LPT1-9, CONIN$, CONOUT$).
+func windowsDevice(part string) bool {
+	up := strings.ToUpper(part)
+	switch up {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	if len(up) == 4 && (strings.HasPrefix(up, "COM") || strings.HasPrefix(up, "LPT")) {
+		return up[3] >= '1' && up[3] <= '9'
+	}
+	return false
+}
+
+// windowsIsLocal stands in for filepath.IsLocal on Windows, for one path
+// element with no separator (Go 1.26 internal/filepathlite/path_windows.go):
+// not empty, not "..", no ":", and not a reserved device name. It lets a
+// Unix host run the Windows rule. On a Windows host the same table also runs
+// with the real filepath.IsLocal, which checks this stand-in.
+func windowsIsLocal(part string) bool {
+	return part != "" && part != ".." && !strings.Contains(part, ":") && !windowsDevice(part)
+}
+
+// unixIsLocal stands in for filepath.IsLocal on Unix, for one path element
+// with no "/": not empty and not "..". On a Unix host the same table also
+// runs with the real filepath.IsLocal, which checks this stand-in.
+func unixIsLocal(part string) bool {
+	return part != "" && part != ".."
+}
+
+// The name rule is the same on every OS except for the Windows device names.
+// A ":" is allowed, because every workflow-template agent is named
+// <template>:<role>; a rule that refuses ":" would refuse apply_template on
+// Windows. Each row says what Unix and Windows must do with the name. The
+// table runs with a stand-in for each OS rule, so one host pins both, and
+// with the real filepath.IsLocal for the OS of the host.
+func TestCheckConfigName_TheRuleOnEachOS(t *testing.T) {
+	type row struct {
+		name          string
+		unix, windows bool // true: the name is accepted
+	}
+	rows := []row{
+		{"plain", true, true},
+		{"plain.yaml", true, true},
+		{"plain.yml", true, true},
+		{"with space", true, true},
+		{"a..b", true, true},
+		{"research-report:researcher", true, true},
+		{"a:b:c", true, true},
+		{"a:b.yaml", true, true},
+
+		{"", false, false},
+		{".", false, false},
+		{"..", false, false},
+		{"a/b", false, false},
+		{`a\b`, false, false},
+		{"../x", false, false},
+		{`..\x`, false, false},
+		{"/abs", false, false},
+		{`C:\abs`, false, false},
+		{"a\x00b", false, false},
+		{":", false, false},
+		{"a:", false, false},
+		{":a", false, false},
+		{"a::b", false, false},
+		{".:a", false, false},
+		{"a:.", false, false},
+		{"..:a", false, false},
+		{"a:..", false, false},
+
+		{"CON", true, false},
+		{"nul", true, false},
+		{"Aux", true, false},
+		{"PRN", true, false},
+		{"COM1", true, false},
+		{"lpt9", true, false},
+		{"CONIN$", true, false},
+		{"conout$", true, false},
+		{"CON:a", true, false},
+		{"a:NUL", true, false},
+		{"a:com7:b", true, false},
+		{"COM0", true, true},
+		{"CONSOLE", true, true},
+	}
+	for _, tmpl := range templates.ListWorkflowTemplates() {
+		for _, spec := range tmpl.Agents {
+			rows = append(rows, row{spec.DefaultName, true, true})
+		}
+	}
+	require.Greater(t, len(rows), 50, "the template agent names are in the table")
+
+	hostRule, hostWant := "unix", func(r row) bool { return r.unix }
+	if runtime.GOOS == "windows" {
+		hostRule, hostWant = "windows", func(r row) bool { return r.windows }
+	}
+	rules := []struct {
+		rule    string
+		isLocal func(string) bool
+		want    func(row) bool
+	}{
+		{"unix rule (stand-in)", unixIsLocal, func(r row) bool { return r.unix }},
+		{"windows rule (stand-in)", windowsIsLocal, func(r row) bool { return r.windows }},
+		{"host rule (filepath.IsLocal, " + hostRule + ")", filepath.IsLocal, hostWant},
+	}
+	for _, rule := range rules {
+		for _, r := range rows {
+			t.Run(fmt.Sprintf("%s/%q", rule.rule, r.name), func(t *testing.T) {
+				err := checkConfigName(r.name, rule.isLocal)
+				if rule.want(r) {
+					assert.NoError(t, err, "the name %q is accepted under the %s", r.name, rule.rule)
+					return
+				}
+				require.Error(t, err, "the name %q is refused under the %s", r.name, rule.rule)
+				assert.ErrorIs(t, err, errConfigName, "the refusal of %q is the name refusal", r.name)
+			})
+		}
+	}
+}
+
+// configPath, with the rule of the host, accepts every workflow-template
+// agent name and keeps it as one file in the folder. On the Windows CI lane
+// this runs with the Windows rule.
+func TestConfigPath_AcceptsEveryTemplateAgentName(t *testing.T) {
+	dir := t.TempDir()
+	count := 0
+	for _, tmpl := range templates.ListWorkflowTemplates() {
+		for _, spec := range tmpl.Agents {
+			count++
+			path, err := configPath(dir, spec.DefaultName)
+			require.NoError(t, err, "the template agent name %q is accepted", spec.DefaultName)
+			assert.Equal(t, filepath.Join(dir, spec.DefaultName+".yaml"), path, "the file of %q is in the folder", spec.DefaultName)
+		}
+	}
+	assert.Positive(t, count, "the templates have agents")
 }
