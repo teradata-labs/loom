@@ -287,8 +287,8 @@ const defaultContextWindowTokens = 200000
 // normalizeContextLimits applies the memory's defaults to a window and a
 // reply reservation: an unset window is defaultContextWindowTokens, an unset
 // reservation is a tenth of the window, and the reservation never takes more
-// than half the window. NewSegmentedMemoryWithCompression and
-// SetContextLimits call it, so a switched session and a new one agree.
+// than half the window. NewSegmentedMemoryWithCompression and adoptModel
+// call it, so a switched session and a new one agree.
 func normalizeContextLimits(maxContextTokens, reservedOutputTokens int) (int, int) {
 	if maxContextTokens <= 0 {
 		maxContextTokens = defaultContextWindowTokens

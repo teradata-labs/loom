@@ -900,10 +900,12 @@ that holds the session lease loads it again (`Memory.ReloadPendingSession`).
 With the execution log on, the lease row references the session row, so a new
 session first seen during the outage has no row to take a lease on. Before the
 lease, the turn creates that row (`ensurePendingSessionRow`) when the store now
-answers that the session does not exist. It uses
-`SessionRowCreator.CreateSessionIfAbsent` when the store has it (SQLite and
-Postgres do), which never changes an existing row; another store is checked
-with `SessionExists` and then saved.
+answers that the session does not exist. The step asks with `SessionExists`
+and does not load the session; the lease holder loads it once, afterwards. It
+creates the row with `SessionRowCreator.CreateSessionIfAbsent` when the store
+has it (SQLite and Postgres do), which never changes an existing row; another
+store is saved with `SaveSession` after the same check. A store that cannot
+answer is left alone, and the lease attempt reports the failure.
 
 **A failed first save.** A new session is saved when it is created, and that
 save creates its row. When the save fails (a locked or unreachable database),

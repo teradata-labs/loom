@@ -148,17 +148,28 @@ type memoryModelUpdate struct {
 	limits     func(ownerWindow, ownerReserved int) (window, reserved int)
 }
 
+// memoryLimitsChange is the window and reply reservation of a Memory before
+// and after a model update, as sessions apply them (normalizeContextLimits).
+// applyModelUpdate returns it for the caller's log line.
+type memoryLimitsChange struct {
+	windowBefore, reservedBefore int
+	window, reserved             int
+}
+
 // applyModelUpdate applies u to the Memory and to every cached session.
 // Each session changes in one critical section (adoptModel), and new
 // sessions take the new values. It holds mu for the whole update, so a
 // session cannot be cached between the Memory's change and the sessions'.
-func (m *Memory) applyModelUpdate(u memoryModelUpdate) {
+// It returns the limits before and after, which are equal when u sets none.
+func (m *Memory) applyModelUpdate(u memoryModelUpdate) memoryLimitsChange {
 	var heading, caveat string
 	if u.compressor != nil {
 		heading, caveat = compressorFraming(u.compressor)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var change memoryLimitsChange
+	change.windowBefore, change.reservedBefore = normalizeContextLimits(m.maxContextTokens, m.reservedOutputTokens)
 	if u.llm != nil {
 		m.llmProvider = u.llm
 	}
@@ -184,6 +195,8 @@ func (m *Memory) applyModelUpdate(u memoryModelUpdate) {
 		}
 		segMem.adoptModel(u.llm, newCompressor, heading, caveat, setLimits, m.maxContextTokens, m.reservedOutputTokens)
 	}
+	change.window, change.reserved = normalizeContextLimits(m.maxContextTokens, m.reservedOutputTokens)
+	return change
 }
 
 // NewMemory creates a new in-memory session manager.
@@ -734,19 +747,31 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 	// Double-check: another goroutine may have created the same session
 	// while we were building SegmentedMemory.
 	m.mu.Lock()
-	if existing, ok := m.sessions[sessionID]; ok {
-		// Another goroutine beat us — use theirs, discard ours.
-		m.mu.Unlock()
-		return existing
-	}
-	if m.modelGen != gen {
+	for {
+		if existing, ok := m.sessions[sessionID]; ok {
+			// Another goroutine beat us — use theirs, discard ours.
+			m.mu.Unlock()
+			return existing
+		}
+		if m.modelGen == gen {
+			break
+		}
 		// The agent's model changed while the session was built from the
 		// snapshot: it takes the current values before anyone can see it.
-		segMem.SetLLMProvider(m.llmProvider)
-		if m.compressor != nil {
-			segMem.SetCompressor(m.compressor)
+		// The compressor's framing text is a prompt-registry lookup, so it
+		// is resolved without mu, as applyModelUpdate does; the generation
+		// is then checked again.
+		nowLLM, nowCompressor := m.llmProvider, m.compressor
+		nowWindow, nowReserved := m.maxContextTokens, m.reservedOutputTokens
+		gen = m.modelGen
+		m.mu.Unlock()
+		segMem.SetLLMProvider(nowLLM)
+		var heading, caveat string
+		if nowCompressor != nil {
+			heading, caveat = compressorFraming(nowCompressor)
 		}
-		segMem.adoptModel(nil, nil, "", "", true, m.maxContextTokens, m.reservedOutputTokens)
+		segMem.adoptModel(nil, nowCompressor, heading, caveat, true, nowWindow, nowReserved)
+		m.mu.Lock()
 	}
 	m.sessions[sessionID] = session
 	if loadFailed {
@@ -1145,8 +1170,11 @@ func (m *Memory) PersistSession(ctx context.Context, session *Session) error {
 // loadErrorMeansMissing asks the store whether a session it failed to load
 // exists at all. Only a definite "no row" makes the failure a missing session:
 // a session that exists, or a store that cannot answer, is a failed load.
-// SessionExists counts rows of any owner, so another user's session is a failed
-// load here too, and is never created over.
+// On the SQLite store SessionExists counts rows of any owner, so another
+// user's session is a failed load here too. The Postgres store answers under
+// the caller's row security, so there another user's session reads as
+// missing; it is still never created over, because the row's id is taken
+// (CreateSessionIfAbsent and SaveSession insert nothing over it).
 func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID string) bool {
 	exists, err := store.SessionExists(ctx, sessionID)
 	return err == nil && !exists
@@ -1159,76 +1187,79 @@ func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID 
 //
 // A stand-in (an earlier load failed, reloadPending): a new session first
 // seen during an outage has no row, and no turn could retry the load
-// (ReloadPendingSession). Its row is created when the store now answers that
-// the session does not exist. A store that loads the session (the row is
-// there) or still fails is left alone. The stand-in stays marked; the turn
-// that then holds the lease reloads the session and replaces the stand-in
-// with the stored one.
+// (ReloadPendingSession). The stand-in stays marked; the turn that then holds
+// the lease reloads the session and replaces the stand-in with the stored
+// one.
 //
 // A new session whose first save failed (rowPending): the session is real
-// and has no row. Its row is created, and the mark is cleared when the row
-// exists.
+// and has no row. The mark is cleared when the row exists.
 //
-// It never writes over a row: the row is created with
-// SessionRowCreator.CreateSessionIfAbsent when the store has it. No turn can
-// run on the session meanwhile: none can hold its lease while its row is
-// missing.
+// Both cases ask the store with SessionExists, the cheap check, not with a
+// full load (the lease holder loads the session once, afterwards). A row
+// that exists is left alone. A store that cannot answer is left alone for a
+// stand-in (the lease attempt reports it) and is an error for a session
+// with no row. Only "no row" creates one, with
+// SessionRowCreator.CreateSessionIfAbsent when the store has it, so nothing
+// is written over a row. On the SQLite store SessionExists counts rows of
+// any owner, so an id that another user owns is never taken as missing. The
+// Postgres store answers under the caller's row security: such an id reads
+// as missing, CreateSessionIfAbsent then inserts nothing (the id is taken),
+// and the lease table's policy refuses the lease. No turn can run on the
+// session meanwhile: none can hold its lease while its row is missing.
 func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) error {
 	m.mu.RLock()
 	pending := m.reloadPending[sessionID]
 	noRow := m.rowPending[sessionID]
-	standIn := m.sessions[sessionID]
+	cached := m.sessions[sessionID]
 	store := m.store
 	m.mu.RUnlock()
-	if (!pending && !noRow) || standIn == nil || store == nil {
+	if (!pending && !noRow) || cached == nil || store == nil {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !noRow {
-		// Probe without the lock, as ReloadPendingSession does.
-		loaded, err := store.LoadSession(ctx, sessionID)
-		if err == nil && loaded != nil {
-			return nil // The row is there; the lease can be taken.
+	// Ask without the lock, as ReloadPendingSession does.
+	exists, err := store.SessionExists(ctx, sessionID)
+	if err != nil {
+		if noRow {
+			return fmt.Errorf("checking the row of session %s: %w", sessionID, err)
 		}
-		missing := errors.Is(err, ErrSessionNotFound) || (err == nil && loaded == nil) ||
-			loadErrorMeansMissing(ctx, store, sessionID)
-		if !missing {
-			return nil // The store still cannot answer; the lease attempt reports it.
-		}
+		return nil // The store still cannot answer; the lease attempt reports it.
 	}
-	// Copy what the row needs under the lock: the stand-in is shared.
+	if exists {
+		m.clearRowPending(sessionID)
+		return nil // The row is there; the lease can be taken.
+	}
+	// Copy what the row needs under the lock: the session is shared.
 	m.mu.RLock()
 	row := &Session{
-		ID: standIn.ID, AgentID: standIn.AgentID, UserID: standIn.UserID,
-		ParentSessionID: standIn.ParentSessionID, Context: map[string]interface{}{},
-		CreatedAt: standIn.CreatedAt, UpdatedAt: standIn.UpdatedAt, Incarnation: standIn.Incarnation,
+		ID: cached.ID, AgentID: cached.AgentID, UserID: cached.UserID,
+		ParentSessionID: cached.ParentSessionID, Context: map[string]interface{}{},
+		CreatedAt: cached.CreatedAt, UpdatedAt: cached.UpdatedAt, Incarnation: cached.Incarnation,
 	}
 	m.mu.RUnlock()
+	logger := m.log()
 	if c, ok := store.(SessionRowCreator); ok {
 		created, err := c.CreateSessionIfAbsent(ctx, row)
 		if err != nil {
 			return fmt.Errorf("creating the row of session %s: %w", sessionID, err)
 		}
-		zap.L().Info("reload: the store has no row for a session first seen during an outage; created it before the session lease",
-			zap.String("session_id", sessionID), zap.Bool("created", created))
-		m.clearRowPending(sessionID)
-		return nil
-	}
-	exists, err := store.SessionExists(ctx, sessionID)
-	if err != nil {
-		return err
-	}
-	if exists {
+		if created {
+			logger.Info("the store had no row for the session; created it before the session lease",
+				zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
+		} else {
+			logger.Info("the session's row was already taken when the store was asked to create it; nothing was written before the session lease",
+				zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
+		}
 		m.clearRowPending(sessionID)
 		return nil
 	}
 	if err := store.SaveSession(ctx, row); err != nil {
 		return fmt.Errorf("creating the row of session %s: %w", sessionID, err)
 	}
-	zap.L().Info("reload: the store has no row for a session first seen during an outage; created it before the session lease",
-		zap.String("session_id", sessionID))
+	logger.Info("the store had no row for the session; created it before the session lease",
+		zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
 	m.clearRowPending(sessionID)
 	return nil
 }

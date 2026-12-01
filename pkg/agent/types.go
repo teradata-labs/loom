@@ -133,9 +133,10 @@ type Agent struct {
 	classifierLLM   LLMProvider // For intent classification / pattern selection
 	compressorLLM   LLMProvider // For memory compression / semantic search reranking
 
-	// Model switch state (model_switch.go). modelSwitchMu serializes the
-	// switches, so two of them cannot leave the client of one and the
-	// memory state of the other. builtCompressor is the compressor NewAgent
+	// Model switch state (switchAgentLLM and switchCompressorLLM in
+	// agent.go). modelSwitchMu serializes the switches, so two of them
+	// cannot leave the client of one and the memory state of the other.
+	// builtCompressor is the compressor NewAgent
 	// built (on compressorLLM, else on llm); a switch rebuilds it, and never
 	// a compressor an embedder set. baseProvider and baseModel name the
 	// client the agent was built with: Config.MaxModelContextTokens describes

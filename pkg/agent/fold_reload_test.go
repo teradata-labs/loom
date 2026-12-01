@@ -432,3 +432,125 @@ func TestReloadAfterAFold_RepeatedAndEmptyCallIDs(t *testing.T) {
 		})
 	}
 }
+
+// foldGroupFixture builds a three-turn context whose assistant rows call
+// tools with the given call id (unique ids when id is "unique"). It returns
+// the rows and, for each assistant row with calls, the index of the row and
+// of its results. The last assistant row and its results are the step in
+// flight.
+func foldGroupFixture(id string) (rows []Message, groups map[int][]int) {
+	groups = map[int][]int{}
+	seq := 0
+	add := func(m Message) int {
+		seq++
+		m.ID = fmt.Sprintf("%d", seq)
+		rows = append(rows, m)
+		return len(rows) - 1
+	}
+	step := func(turn int64, text string, calls int) {
+		var tc []ToolCall
+		ids := make([]string, calls)
+		for c := range ids {
+			ids[c] = id
+			if id == "unique" {
+				ids[c] = fmt.Sprintf("call-%d-%d", seq, c)
+			}
+			tc = append(tc, ToolCall{ID: ids[c], Name: "rows", Input: map[string]interface{}{}})
+		}
+		a := add(Message{Role: "assistant", Content: text, ToolCalls: tc, Turn: turn})
+		for c := range ids {
+			r := add(Message{Role: "tool", ToolUseID: ids[c], Content: fmt.Sprintf("result %d of row %d", c, a), Turn: turn})
+			groups[a] = append(groups[a], r)
+		}
+	}
+	add(Message{Role: "user", Content: "q1", Turn: 1})
+	step(1, "reading two tables", 2)
+	step(1, "turn one done", 0)
+	add(Message{Role: "user", Content: "q2", Turn: 2})
+	step(2, "", 2)
+	step(2, "one more table", 1)
+	step(2, "turn two done", 0)
+	add(Message{Role: "user", Content: "q3", Turn: 3})
+	step(3, "", 2)
+	step(3, "", 2) // the step in flight
+	return rows, groups
+}
+
+// Neither fold marks only part of one assistant row's results as folded
+// (pre-PR review Q5), whatever the call ids are: unique, repeated (Gemini
+// uses the function name) or empty (Ollama before v0.12.10). The cuts are by
+// position. The in-loop fold (foldSplitLocked) excises every tool row before
+// the last assistant row and keeps every row from it on. The relief fold
+// (foldLocked) cuts at a turn boundary or just before the last assistant
+// row, and adjustCompressionBoundary only moves the cut to the index of an
+// assistant row. A partial fold would leave dropFoldedCalls and the compile
+// with a call batch that is half stored.
+func TestFold_AnAssistantRowsResultsFoldTogether(t *testing.T) {
+	t.Parallel()
+	for _, id := range []string{"unique", "rows", ""} {
+		t.Run("in-loop fold, call id "+fmt.Sprintf("%q", id), func(t *testing.T) {
+			t.Parallel()
+			for _, k := range []int{1, 2, 3, 16} {
+				rows, groups := foldGroupFixture(id)
+				sm := NewSegmentedMemory("ROM", 200000, 20000)
+				sm.SetProtectedRecentTurns(k)
+				sm.mu.Lock()
+				sm.contextMessages = append([]Message(nil), rows...)
+				_, excised := sm.foldSplitLocked()
+				sm.mu.Unlock()
+
+				gone := map[string]bool{}
+				for _, m := range excised {
+					gone[m.ID] = true
+				}
+				lastAssistant := -1
+				for a := range groups {
+					lastAssistant = max(lastAssistant, a)
+				}
+				for a, results := range groups {
+					folded := 0
+					for _, r := range results {
+						if gone[rows[r].ID] {
+							folded++
+						}
+					}
+					want := len(results) // every earlier step's results fold
+					if a == lastAssistant {
+						want = 0 // the step in flight is kept whole
+					}
+					assert.Equal(t, want, folded,
+						"k=%d: the results of assistant row %d must fold together (%d of %d folded)", k, a, folded, len(results))
+				}
+			}
+		})
+
+		t.Run("relief fold, call id "+fmt.Sprintf("%q", id), func(t *testing.T) {
+			t.Parallel()
+			for b := int64(0); b <= 3; b++ {
+				rows, groups := foldGroupFixture(id)
+				sm := NewSegmentedMemory("ROM", 200000, 20000)
+				sm.mu.Lock()
+				sm.contextMessages = append([]Message(nil), rows...)
+				sm.foldLocked(context.Background(), b)
+				left := map[string]bool{}
+				for _, m := range sm.contextMessages {
+					left[m.ID] = true
+				}
+				sm.mu.Unlock()
+
+				for a, results := range groups {
+					kept := 0
+					for _, r := range results {
+						if left[rows[r].ID] {
+							kept++
+						}
+					}
+					assert.Contains(t, []int{0, len(results)}, kept,
+						"b=%d: the results of assistant row %d must fold together (%d of %d kept)", b, a, kept, len(results))
+					assert.Equal(t, left[rows[a].ID], kept == len(results),
+						"b=%d: assistant row %d and its results must be on the same side of the fold", b, a)
+				}
+			}
+		})
+	}
+}

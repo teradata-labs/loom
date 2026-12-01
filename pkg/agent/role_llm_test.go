@@ -24,6 +24,9 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // roleMockLLM is a configurable mock LLM provider for role-specific testing.
@@ -1402,6 +1405,38 @@ func TestModelSwitch_KeepsTheLimitsSetOnMemory(t *testing.T) {
 			check("a switch back", tt.wantWindow, tt.wantReserved)
 		})
 	}
+}
+
+// Each switch of the agent's model writes one line, on the Memory's logger,
+// with the agent, the model, and memory's window and reply reservation
+// before and after. A switch used to log nothing, so a changed fold point
+// could not be traced to it.
+func TestModelSwitch_LogsTheModelAndTheLimits(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}
+	small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+	listed := modelWindow(small.provider, small.model, 0)
+	require.Greater(t, listed, 0, "precondition: the small model is listed")
+	ag := switchTestAgent(t, base, WithName("switch-logger"))
+	core, logs := observer.New(zapcore.InfoLevel)
+	ag.memory.SetLogger(zap.New(core))
+
+	ag.SetLLMProvider(small)
+	ag.SetLLMProvider(base)
+
+	lines := logs.FilterMessageSnippet("agent model switched").All()
+	require.Len(t, lines, 2, "one line for each switch")
+	wantReserved := EffectiveOutputReservation(small.provider, small.model, small.sends, 0, listed)
+	assert.Equal(t, map[string]interface{}{
+		"agent": "switch-logger", "provider": "ollama", "model": "mistral:7b",
+		"window_tokens_before": int64(200000), "window_tokens": int64(listed),
+		"reserved_output_tokens_before": int64(20000), "reserved_output_tokens": int64(wantReserved),
+	}, lines[0].ContextMap(), "the line of the switch to the small model")
+	assert.Equal(t, map[string]interface{}{
+		"agent": "switch-logger", "provider": "anthropic", "model": "claude-switch-base",
+		"window_tokens_before": int64(listed), "window_tokens": int64(200000),
+		"reserved_output_tokens_before": int64(wantReserved), "reserved_output_tokens": int64(20000),
+	}, lines[1].ContextMap(), "the line of the switch back")
 }
 
 // A dedicated compressor LLM is not the agent's model: a switch of the

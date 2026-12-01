@@ -5832,11 +5832,27 @@ func (a *Agent) switchAgentLLM(llm LLMProvider, activeName *string) {
 		}
 	}
 	mem := a.memory
+	name := a.config.Name
 	a.mu.Unlock()
 
-	if mem != nil {
-		mem.applyModelUpdate(u)
+	if mem == nil {
+		return
 	}
+	change := mem.applyModelUpdate(u)
+	provider, model := "", ""
+	if llm != nil {
+		provider, model = llm.Name(), llm.Model()
+	}
+	// One line for each switch: what the agent runs on now, and what the
+	// fold and the step check budget against before and after.
+	mem.log().Info("agent model switched; memory follows the new model",
+		zap.String("agent", name),
+		zap.String("provider", provider),
+		zap.String("model", model),
+		zap.Int("window_tokens_before", change.windowBefore),
+		zap.Int("window_tokens", change.window),
+		zap.Int("reserved_output_tokens_before", change.reservedBefore),
+		zap.Int("reserved_output_tokens", change.reserved))
 }
 
 // switchCompressorLLM sets the dedicated compressor LLM (nil clears it, and

@@ -97,7 +97,7 @@ func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context
 	// failed; the row is created here, or no turn could ever take the lease.
 	if a.memory != nil {
 		if err := a.memory.ensurePendingSessionRow(ctx, sessionID); err != nil {
-			zap.L().Error("could not create the missing row of a session; the session lease will fail",
+			a.memory.log().Error("could not create the missing row of a session; the session lease will fail",
 				zap.String("session_id", sessionID), zap.Error(err))
 			return nil, nil, fmt.Errorf("taking the session lease: %w", err)
 		}
