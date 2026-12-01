@@ -932,6 +932,13 @@ func (t *AgentManagementTool) writeAgentFile(name, yamlContent string, isUpdate 
 	// Determine target directory
 	dir := config.GetLoomSubDir("agents")
 
+	// Construct file path: name must be one plain file name in dir. The
+	// check is before MkdirAll, so a refused name makes no folder.
+	filePath, perr := configPath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
+	}
+
 	// Ensure directory exists
 	// nosec G301 - Directory permissions 0750 (owner: rwx, group: r-x, other: none)
 	if err := os.MkdirAll(dir, 0750); err != nil {
@@ -943,12 +950,6 @@ func (t *AgentManagementTool) writeAgentFile(name, yamlContent string, isUpdate 
 			},
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
-	}
-
-	// Construct file path: name must be one plain file name in dir.
-	filePath, perr := configPath(dir, name)
-	if perr != nil {
-		return invalidConfigName(perr, start), nil
 	}
 
 	// Check if file exists (for create vs update)
@@ -1033,6 +1034,13 @@ func (t *AgentManagementTool) writeWorkflowFile(name, yamlContent string, isUpda
 	// Determine target directory
 	dir := config.GetLoomSubDir("workflows")
 
+	// Construct file path: name must be one plain file name in dir. The
+	// check is before MkdirAll, so a refused name makes no folder.
+	filePath, perr := configPath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
+	}
+
 	// Ensure directory exists
 	// nosec G301 - Directory permissions 0750 (owner: rwx, group: r-x, other: none)
 	if err := os.MkdirAll(dir, 0750); err != nil {
@@ -1044,12 +1052,6 @@ func (t *AgentManagementTool) writeWorkflowFile(name, yamlContent string, isUpda
 			},
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
-	}
-
-	// Construct file path: name must be one plain file name in dir.
-	filePath, perr := configPath(dir, name)
-	if perr != nil {
-		return invalidConfigName(perr, start), nil
 	}
 
 	// Check if file exists (for create vs update)

@@ -62,6 +62,91 @@ func filesOutside(t *testing.T, root, data string) map[string]string {
 	return out
 }
 
+// treeOf is every folder, file and link under root: a folder as "<dir>", a
+// link as its target, a file as its content.
+func treeOf(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			out[path] = "<dir>"
+		case d.Type()&fs.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			out[path] = "<link to " + target + ">"
+		default:
+			body, err := os.ReadFile(path) // #nosec G304 -- a file this test made
+			if err != nil {
+				return err
+			}
+			out[path] = string(body)
+		}
+		return nil
+	}), "list the tree under %s", root)
+	return out
+}
+
+// A refused call writes nothing: the name of each file the call will write
+// is checked before the first write, and before the folder is made.
+// apply_template checks workflow_name and each agent name before it writes
+// the first agent.
+func TestAgentManagementTool_ARefusedCallWritesNothing(t *testing.T) {
+	agentConfig := map[string]interface{}{"metadata": map[string]interface{}{"name": "../x", "description": "d"},
+		"spec": map[string]interface{}{"system_prompt": "p", "tools": []string{"publish"}}}
+	workflowConfig := map[string]interface{}{"metadata": map[string]interface{}{"name": "../x"},
+		"spec": map[string]interface{}{"type": "pipeline", "initial_prompt": "x",
+			"stages": []interface{}{map[string]interface{}{"agent_id": "agent-one", "prompt_template": "y"}}}}
+	skillConfig := map[string]interface{}{
+		"metadata": map[string]interface{}{"name": "../x", "description": "d", "domain": "general", "version": "1.0.0"},
+		"trigger":  map[string]interface{}{"slash_commands": []string{"/s"}, "keywords": []string{"s"}, "mode": "AUTO", "min_confidence": 0.6},
+		"prompt":   map[string]interface{}{"instructions": "body"},
+	}
+	tests := []struct {
+		name string
+		// agentOne: the agents folder holds agent-one before the call (a
+		// workflow must name an agent that exists).
+		agentOne bool
+		params   map[string]interface{}
+	}{
+		{"apply_template with a refused workflow_name", false,
+			map[string]interface{}{"action": "apply_template", "name": "research-report", "workflow_name": "../x"}},
+		{"apply_template with a refused name for the last agent", false,
+			map[string]interface{}{"action": "apply_template", "name": "research-report", "workflow_name": "wf",
+				"agent_name_overrides": map[string]interface{}{"2": "../x"}}},
+		{"create_agent", false, map[string]interface{}{"action": "create_agent", "config": agentConfig}},
+		{"create_workflow", true, map[string]interface{}{"action": "create_workflow", "config": workflowConfig}},
+		{"create_skill", false, map[string]interface{}{"action": "create_skill", "config": skillConfig}},
+		{"apply_preset", false,
+			map[string]interface{}{"action": "apply_preset", "preset": "personal_assistant", "name": "../x", "system_prompt": "p"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("LOOM_DATA_DIR", filepath.Join(root, "data"))
+			if tc.agentOne {
+				require.NoError(t, os.MkdirAll(config.GetLoomSubDir("agents"), 0o750), "make the agents folder")
+				require.NoError(t, os.WriteFile(filepath.Join(config.GetLoomSubDir("agents"), "agent-one.yaml"),
+					[]byte("apiVersion: loom/v1\nkind: Agent\nmetadata:\n  name: agent-one\nspec:\n  system_prompt: x\n"), 0o600),
+					"an agent the workflow names")
+			}
+			before := treeOf(t, root)
+
+			res, err := NewAgentManagementTool().Execute(session.WithAgentID(context.Background(), "weaver"), tc.params)
+			require.NoError(t, err, "the tool answers with a result")
+			require.False(t, res.Success, "the call must be refused")
+			require.NotNil(t, res.Error, "the refusal has an error")
+			assert.Equal(t, "INVALID_PARAMS", res.Error.Code, "the refusal is INVALID_PARAMS: %s", res.Error.Message)
+			assert.Equal(t, before, treeOf(t, root), "a refused call makes no file and no folder")
+		})
+	}
+}
+
 // Every weaver file action builds its path from a name, so the name must
 // stay inside $LOOM_DATA_DIR/agents, workflows and skills. Each action
 // refuses a name that is not one plain file name with INVALID_PARAMS, and no
