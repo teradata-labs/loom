@@ -328,6 +328,60 @@ func TestAgentManagementTool_ALinkedAgentFileWorksWhereNothingIsWritten(t *testi
 	}
 }
 
+// A workflow field that names an agent with a refused name gets the name
+// refusal, INVALID_PARAMS, from each of the reference checks. It does not
+// get "non-existent agent" with the advice to create the agent, because
+// create_agent refuses the same name. A plain name with no agent file still
+// gets that advice.
+func TestValidateAgentReferences_ARefusedNameIsInvalidParams(t *testing.T) {
+	t.Setenv("LOOM_DATA_DIR", t.TempDir())
+	fields := []struct {
+		field string
+		spec  func(agentID string) map[string]interface{}
+	}{
+		{"agent_ids", func(id string) map[string]interface{} {
+			return map[string]interface{}{"agent_ids": []interface{}{id}}
+		}},
+		{"stage", func(id string) map[string]interface{} {
+			return map[string]interface{}{"stages": []interface{}{map[string]interface{}{"agent_id": id}}}
+		}},
+		{"task", func(id string) map[string]interface{} {
+			return map[string]interface{}{"tasks": []interface{}{map[string]interface{}{"agent_id": id}}}
+		}},
+		{"moderator", func(id string) map[string]interface{} {
+			return map[string]interface{}{"moderator_agent_id": id}
+		}},
+		{"condition", func(id string) map[string]interface{} {
+			return map[string]interface{}{"condition_agent_id": id}
+		}},
+	}
+	for _, f := range fields {
+		for _, name := range []string{"../x", "a/b", ".."} {
+			t.Run(f.field+"/refused/"+name, func(t *testing.T) {
+				err := validateAgentReferences(f.spec(name))
+				require.NotNil(t, err, "the %s reference %q is refused", f.field, name)
+				assert.Equal(t, "INVALID_PARAMS", err.Code, "a refused name is INVALID_PARAMS: %s", err.Message)
+				assert.Contains(t, err.Message, errConfigName.Error(), "the message is the name refusal")
+				if f.field != "agent_ids" {
+					assert.Contains(t, err.Message, f.field, "the message names the field")
+				}
+				assert.NotContains(t, err.Message, "non-existent", "a refused name is not reported as an agent that is not there")
+				assert.NotContains(t, err.Suggestion, "Create agent", "the advice is not to create an agent with a refused name")
+			})
+		}
+		t.Run(f.field+"/absent", func(t *testing.T) {
+			err := validateAgentReferences(f.spec("no-such-agent"))
+			require.NotNil(t, err, "the %s reference to an agent with no file is an error", f.field)
+			if f.field == "agent_ids" {
+				assert.Equal(t, "AGENT_NOT_FOUND", err.Code, "agent_ids reports the agent as not found: %s", err.Message)
+				return
+			}
+			assert.Equal(t, "INVALID_AGENT_REFERENCE", err.Code, "a plain name with no file is a reference to an agent that is not there: %s", err.Message)
+			assert.Contains(t, err.Suggestion, "Create agent 'no-such-agent' first", "the advice is to create the agent")
+		})
+	}
+}
+
 // A plain name still works, and the folder itself may be a link: the check
 // is on the name and on a link inside the folder, not on the folder.
 func TestAgentManagementTool_APlainNameWorksInALinkedFolder(t *testing.T) {
