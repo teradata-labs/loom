@@ -33,12 +33,16 @@ var errConfigName = errors.New("the name must be one plain file name, with no fo
 // calls it with filepath.IsLocal; a test calls it with a stand-in for the
 // rule of another operating system.
 //
-// The name as a whole must not be empty, "." or "..", must not be absolute,
-// and must have no "/", "\" or NUL in it. Each part between ":" must be a
-// local path element by isLocal, and not "." or "..". An empty part is not
-// local, so ":a", "a:" and "a::b" are refused. On Windows isLocal also
-// refuses a reserved device name, such as CON or NUL, so such a name is
-// refused in any part.
+// The name as a whole must not be empty, "." or "..", and must have no "/",
+// "\" or NUL in it. Each part between ":" must be a local path element by
+// isLocal, and not "." or "..". An empty part is not local, so ":a", "a:"
+// and "a::b" are refused. On Windows isLocal also refuses a reserved device
+// name, such as CON or NUL, so such a name is refused in any part.
+//
+// There is no separate check for an absolute name. An absolute path has a
+// separator on Unix ("/") and on Windows ("\" or "/", at the start or after
+// the volume), so the separator check refuses it. A filepath.IsAbs case
+// after the separator case cannot fire on either OS.
 //
 // A ":" is allowed, as it was before this check. Every workflow-template
 // agent is named <template>:<role> (pkg/templates/workflows.go), and
@@ -49,10 +53,10 @@ func checkConfigName(name string, isLocal func(string) bool) error {
 	switch {
 	case name == "" || name == "." || name == "..":
 		return fmt.Errorf("name %q: %w", name, errConfigName)
-	case strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0):
+	case strings.ContainsAny(name, `/\`):
 		return fmt.Errorf("name %q has a path separator: %w", name, errConfigName)
-	case filepath.IsAbs(name):
-		return fmt.Errorf("name %q is not a local file name: %w", name, errConfigName)
+	case strings.ContainsRune(name, 0):
+		return fmt.Errorf("name %q has a NUL character: %w", name, errConfigName)
 	}
 	for part := range strings.SplitSeq(name, ":") {
 		if part == "." || part == ".." || !isLocal(part) {

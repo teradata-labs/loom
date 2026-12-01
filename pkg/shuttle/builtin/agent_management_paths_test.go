@@ -35,33 +35,6 @@ import (
 // weaverFolders are the folders the weaver's file actions work in.
 var weaverFolders = []string{"agents", "workflows", "skills"}
 
-// filesOutside is every file under root that is not in one of the weaver's
-// folders under data, with its content (a link is read as its target).
-func filesOutside(t *testing.T, root, data string) map[string]string {
-	t.Helper()
-	out := map[string]string{}
-	require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		for _, f := range weaverFolders {
-			if path == filepath.Join(data, f) {
-				return filepath.SkipDir
-			}
-		}
-		if d.IsDir() {
-			return nil
-		}
-		body, err := os.ReadFile(path) // #nosec G304 -- a file this test made
-		if err != nil {
-			body = []byte("<unreadable: " + err.Error() + ">")
-		}
-		out[path] = string(body)
-		return nil
-	}), "list the files outside the weaver's folders")
-	return out
-}
-
 // treeOf is every folder, file and link under root: a folder as "<dir>", a
 // link as its target, a file as its content.
 func treeOf(t *testing.T, root string) map[string]string {
@@ -147,45 +120,57 @@ func TestAgentManagementTool_ARefusedCallWritesNothing(t *testing.T) {
 	}
 }
 
-// Every weaver file action builds its path from a name, so the name must
-// stay inside $LOOM_DATA_DIR/agents, workflows and skills. Each action
-// refuses a name that is not one plain file name with INVALID_PARAMS, and no
-// file outside the folders is created, changed, read into the result or
-// deleted. The write actions also refuse a file in a folder that is a link
-// to a file outside, or a link that cannot be resolved.
-func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
-	root := t.TempDir()
-	data := filepath.Join(root, "data")
+// weaverRoot is one root for one case: the weaver's folders under
+// root/data, and a folder outside them with a file in it.
+type weaverRoot struct {
+	root, outside string
+	// linksMade: each weaver folder has linked.yaml, a link to the file
+	// outside, and dangling.yaml, a link to a file outside that is not
+	// there. False where os.Symlink fails (Windows without the privilege).
+	linksMade bool
+}
+
+// outsideContent is the content of each file outside the weaver's folders.
+const outsideContent = "operator original\n"
+
+// newWeaverRoot makes a root for the calling test and points
+// LOOM_DATA_DIR at root/data.
+func newWeaverRoot(t *testing.T) weaverRoot {
+	t.Helper()
+	w := weaverRoot{root: t.TempDir(), linksMade: true}
+	data := filepath.Join(w.root, "data")
 	t.Setenv("LOOM_DATA_DIR", data)
-	outside := filepath.Join(root, "outside")
-	for _, dir := range append([]string{outside}, weaverFolders...) {
-		if dir != outside {
-			dir = config.GetLoomSubDir(dir)
-		}
-		require.NoError(t, os.MkdirAll(dir, 0o750), "make %s", dir)
+	w.outside = filepath.Join(w.root, "outside")
+	require.NoError(t, os.MkdirAll(w.outside, 0o750), "make %s", w.outside)
+	victim := filepath.Join(w.outside, "victim.yaml")
+	for _, path := range []string{victim, filepath.Join(data, "x.yaml"), filepath.Join(w.root, "x.yaml")} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750), "make the folder of %s", path)
+		require.NoError(t, os.WriteFile(path, []byte(outsideContent), 0o600), "write %s", path)
 	}
-	const original = "operator original\n"
-	victim := filepath.Join(outside, "victim.yaml")
-	for _, path := range []string{victim, filepath.Join(data, "x.yaml"), filepath.Join(root, "x.yaml")} {
-		require.NoError(t, os.WriteFile(path, []byte(original), 0o600), "write %s", path)
-	}
-	// Each folder has a link to a file outside, and a link to a file
-	// outside that is not there. Without the privilege to make a link
-	// (Windows), only the linked cases are skipped, as in the package's
-	// other link tests.
-	linksMade := true
 	for _, f := range weaverFolders {
-		for link, target := range map[string]string{"linked.yaml": victim, "dangling.yaml": filepath.Join(outside, "absent.yaml")} {
-			if err := os.Symlink(target, filepath.Join(config.GetLoomSubDir(f), link)); err != nil {
-				linksMade = false
-				t.Logf("link %s/%s to a file outside: %v; the linked cases are skipped", f, link, err)
+		dir := config.GetLoomSubDir(f)
+		require.NoError(t, os.MkdirAll(dir, 0o750), "make %s", dir)
+		for link, target := range map[string]string{"linked.yaml": victim, "dangling.yaml": filepath.Join(w.outside, "absent.yaml")} {
+			if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+				w.linksMade = false
 			}
 		}
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(config.GetLoomSubDir("agents"), "agent-one.yaml"),
 		[]byte("apiVersion: loom/v1\nkind: Agent\nmetadata:\n  name: agent-one\nspec:\n  system_prompt: x\n  tools:\n    builtin: []\n"), 0o600),
 		"an agent the workflows name")
+	return w
+}
 
+// Every weaver file action builds its path from a name, so the name must
+// stay inside $LOOM_DATA_DIR/agents, workflows and skills. Each action
+// refuses a name that is not one plain file name with INVALID_PARAMS. The
+// write actions also refuse a file in a folder that is a link to a file
+// outside, or a link that cannot be resolved. On a refusal nothing under
+// the root is created, changed or deleted, and no outside file is read
+// into the result. Each case has its own root and its own snapshot, so one
+// broken guard fails only its own cases.
+func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
 	agentConfig := func(name string) map[string]interface{} {
 		return map[string]interface{}{"metadata": map[string]interface{}{"name": name, "description": "d"},
 			"spec": map[string]interface{}{"system_prompt": "p", "tools": []string{"publish"}}}
@@ -228,16 +213,17 @@ func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
 			actions[act+"/"+typ] = func(n string) map[string]interface{} { return map[string]interface{}{"type": typ, "name": n} }
 		}
 	}
-	names := []string{"../x", "../../x", "a/b", `a\b`, "..", ".", filepath.Join(outside, "victim")}
+	// absolute stands for the absolute path of the file outside, without
+	// its suffix. Each case has its own root, so the path is made there.
+	const absolute = "absolute"
+	names := []string{"../x", "../../x", "a/b", `a\b`, "..", ".", absolute}
 	// A write through a link changes or makes the file the link leads to,
 	// so the write actions refuse a linked name. read and delete do not
 	// (TestAgentManagementTool_ALinkedAgentFileWorksWhereNothingIsWritten).
 	linkNames := []string{"linked", "dangling"}
 	isLink := func(name string) bool { return name == "linked" || name == "dangling" }
 
-	tool := NewAgentManagementTool()
 	ctx := session.WithAgentID(context.Background(), "weaver")
-	before := filesOutside(t, root, data)
 	for action, build := range actions {
 		actionNames := names
 		if !strings.HasPrefix(action, "read/") && !strings.HasPrefix(action, "delete/") {
@@ -245,20 +231,24 @@ func TestAgentManagementTool_ANameThatLeavesItsFolderIsRefused(t *testing.T) {
 		}
 		for _, name := range actionNames {
 			t.Run(action+"/"+name, func(t *testing.T) {
-				if isLink(name) && !linksMade {
+				w := newWeaverRoot(t)
+				if isLink(name) && !w.linksMade {
 					t.Skip("symlinks unsupported")
 				}
+				if name == absolute {
+					name = filepath.Join(w.outside, "victim")
+				}
+				before := treeOf(t, w.root)
+
 				params := build(name)
 				params["action"] = strings.Split(action, "/")[0]
-				res, err := tool.Execute(ctx, params)
+				res, err := NewAgentManagementTool().Execute(ctx, params)
 				require.NoError(t, err, "the tool answers with a result")
 				require.False(t, res.Success, "%s with name %q must be refused", action, name)
 				require.NotNil(t, res.Error, "the refusal has an error")
-				if action != "apply_template" || !strings.Contains(res.Error.Message, "template") {
-					assert.Equal(t, "INVALID_PARAMS", res.Error.Code, "the refusal is INVALID_PARAMS: %s", res.Error.Message)
-				}
-				assert.NotContains(t, fmt.Sprintf("%v %s", res.Data, res.Error.Message), strings.TrimSpace(original), "no outside file is read into the result")
-				assert.Equal(t, before, filesOutside(t, root, data), "no file outside the weaver's folders is created, changed or deleted")
+				assert.Equal(t, "INVALID_PARAMS", res.Error.Code, "the refusal is INVALID_PARAMS: %s", res.Error.Message)
+				assert.NotContains(t, fmt.Sprintf("%v %s", res.Data, res.Error.Message), strings.TrimSpace(outsideContent), "no outside file is read into the result")
+				assert.Equal(t, before, treeOf(t, w.root), "nothing under the root is created, changed or deleted")
 			})
 		}
 	}
@@ -456,6 +446,7 @@ func TestCheckConfigName_TheRuleOnEachOS(t *testing.T) {
 		{"research-report:researcher", true, true},
 		{"a:b:c", true, true},
 		{"a:b.yaml", true, true},
+		{"C:abs", true, true},
 
 		{"", false, false},
 		{".", false, false},
@@ -523,6 +514,71 @@ func TestCheckConfigName_TheRuleOnEachOS(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The refusal says why. A NUL has its own message, not the message of a
+// path separator. An absolute name is refused as a name with a separator,
+// on Unix and on Windows; there is no other case for it.
+func TestCheckConfigName_TheRefusalSaysWhy(t *testing.T) {
+	tests := []struct {
+		name, want string
+	}{
+		{"a\x00b", "has a NUL character"},
+		{"\x00", "has a NUL character"},
+		{"a/b", "has a path separator"},
+		{`a\b`, "has a path separator"},
+		{"a/\x00", "has a path separator"},
+		{"/abs", "has a path separator"},
+		{`C:\abs`, "has a path separator"},
+		{`\\server\share\x`, "has a path separator"},
+		{"a:", "is not a local file name"},
+		{"..:a", "is not a local file name"},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("%q", tc.name), func(t *testing.T) {
+			for rule, isLocal := range map[string]func(string) bool{"unix": unixIsLocal, "windows": windowsIsLocal, "host": filepath.IsLocal} {
+				err := checkConfigName(tc.name, isLocal)
+				require.ErrorIs(t, err, errConfigName, "the name %q is refused under the %s rule", tc.name, rule)
+				assert.Contains(t, err.Error(), tc.want, "the refusal of %q under the %s rule says why", tc.name, rule)
+			}
+		})
+	}
+}
+
+// For every name configPath accepts, the file is one file in the folder:
+// the folder of the path is the folder, and the file name is the name (with
+// .yaml added when the name has no .yaml or .yml suffix) and has no
+// separator and no NUL. A refusal is the name refusal with no path. No
+// input panics.
+func FuzzConfigPath(f *testing.F) {
+	for _, seed := range []string{
+		"plain", "plain.yaml", "plain.yml", "research-report:researcher", "a:b:c", "with space", "a..b", "...",
+		"", ".", "..", "../x", "../../x", "a/b", `a\b`, `..\x`, "/abs", `C:\abs`, `\\server\share\x`, "C:", "C:abs",
+		"a\x00b", "\x00", ":", "a:", ":a", "a::b", ".:a", "..:a", "a:..",
+		"CON", "nul", "nul.yaml", "COM1", "a:NUL", "CONIN$", "\xff\xfe", "x.", "x ", ".yaml",
+	} {
+		f.Add(seed)
+	}
+	// configPath does not look at the file, so the folder need not exist.
+	dir := filepath.Join(os.TempDir(), "weaver-fuzz", "agents")
+	f.Fuzz(func(t *testing.T, name string) {
+		path, err := configPath(dir, name)
+		if err != nil {
+			require.ErrorIs(t, err, errConfigName, "a refusal of %q is the name refusal", name)
+			require.Empty(t, path, "a refusal of %q gives no path", name)
+			return
+		}
+		base := filepath.Base(path)
+		require.Equal(t, dir, filepath.Dir(path), "the file of %q is in the folder", name)
+		require.NotContains(t, base, "/", "the file name of %q has no separator", name)
+		require.NotContains(t, base, `\`, "the file name of %q has no separator", name)
+		require.NotContains(t, base, "\x00", "the file name of %q has no NUL", name)
+		want := name
+		if !strings.HasSuffix(name, ".yaml") && !strings.HasSuffix(name, ".yml") {
+			want += ".yaml"
+		}
+		require.Equal(t, want, base, "the file name of %q is the name", name)
+	})
 }
 
 // configPath, with the rule of the host, accepts every workflow-template
