@@ -7,6 +7,7 @@ package orchestration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -623,10 +624,15 @@ func (o *Orchestrator) ExecutePattern(ctx context.Context, pattern *loomv1.Workf
 		result, err = executor.Execute(ctx)
 
 	default:
-		return nil, fmt.Errorf("unknown workflow pattern type")
+		err = fmt.Errorf("unknown workflow pattern type")
+		recordPatternError(span, err)
+		return nil, err
 	}
 
 	if err != nil {
+		// The span of the whole pattern says how it ended. Without this a
+		// failed run showed as a success at the top span of its trace.
+		recordPatternError(span, err)
 		// Emit error progress
 		o.emitProgress(WorkflowProgressEvent{
 			PatternType: patternType,
@@ -647,6 +653,27 @@ func (o *Orchestrator) ExecutePattern(ctx context.Context, pattern *loomv1.Workf
 	})
 
 	return result, nil
+}
+
+// recordPatternError marks the workflow.execution span of a pattern that
+// ended on err. ExecutePattern calls it before it returns an error.
+//
+// A park (*WorkflowSuspended) is returned as an error, but it is not a
+// failure: the run stopped at a gate or a ceiling and is taken up later from
+// its checkpoint. Its span is left unset and carries workflow.suspended, so a
+// trace tells a park from a run that ended. Every other error, a person's
+// rejection at a gate (*GateRejected) among them, marks the span with the
+// error.
+func recordPatternError(span *observability.Span, err error) {
+	if span == nil || err == nil {
+		return
+	}
+	var parked *WorkflowSuspended
+	if errors.As(err, &parked) {
+		span.SetAttribute("workflow.suspended", true)
+		return
+	}
+	span.RecordError(err)
 }
 
 // GetMergeLLM returns the LLM provider to use for merge/synthesis operations.

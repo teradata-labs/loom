@@ -447,3 +447,73 @@ func TestAParkOnAStepErrorRefusedForSizeKeepsBothErrors(t *testing.T) {
 		})
 	}
 }
+
+// --- ExecutePattern marks its workflow.execution span when a pattern fails ---
+
+// A pattern that fails marks the workflow.execution span of ExecutePattern
+// with the error. Before, the span ended unset for every failure, so a trace
+// showed a failed run as a success at the top span. A park (a
+// *WorkflowSuspended) is not a failure: the run is taken up later. Its span
+// stays unset and carries workflow.suspended. A run that ends at its terminal
+// leaves the span unset with no such attribute.
+func TestExecutePatternMarksItsSpanWhenAPatternFails(t *testing.T) {
+	t.Parallel()
+	// pipeline is a three-stage pipeline whose second stage has the gate.
+	// The orchestrator has an agent for each stage name but "missing".
+	pipeline := func(second string, gate *loomv1.HITLGate) *loomv1.WorkflowPattern {
+		p := gatedPipelinePattern(gate)
+		p.GetPipeline().Stages[1].AgentId = second
+		return p
+	}
+	reject := &scriptedHITLHandler{decisions: []*loomv1.GateDecision{{Action: loomv1.GateAction_GATE_ACTION_REJECT, Feedback: "not this table"}}}
+	for _, tc := range []struct {
+		name    string
+		pattern *loomv1.WorkflowPattern
+		handler HITLHandler
+		// wantErr is a part of the error the run ends on; "" is a run that
+		// reaches its terminal.
+		wantErr string
+		parked  bool
+		marked  bool
+	}{
+		{name: "a pipeline that runs to its end", pattern: pipeline("designer", nil)},
+		{name: "a pipeline whose stage names an agent that is not registered", pattern: pipeline("missing", nil),
+			wantErr: "agent not found", marked: true},
+		{name: "a pipeline that a person rejects at a gate", pattern: pipeline("designer", &loomv1.HITLGate{}), handler: reject,
+			wantErr: "not this table", marked: true},
+		{name: "a pipeline that parks at a gate", pattern: pipeline("designer", &loomv1.HITLGate{}),
+			wantErr: "suspended", parked: true},
+		{name: "a pattern of no known type", pattern: &loomv1.WorkflowPattern{},
+			wantErr: "unknown workflow pattern type", marked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tracer := observability.NewMockTracer()
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+				Tracer: tracer, HITLHandler: tc.handler})
+			for _, id := range []string{"analyst", "designer", "executor"} {
+				orch.RegisterAgent(id, createMockAgent(t, id, newMockLLMProvider(id+" output")))
+			}
+			_, err := orch.ExecutePattern(context.Background(), tc.pattern)
+			var parked *WorkflowSuspended
+			if tc.wantErr == "" {
+				require.NoError(t, err, "precondition: the run reaches its terminal")
+			} else {
+				require.ErrorContains(t, err, tc.wantErr, "precondition: the run ends on the error of this case")
+				require.Equal(t, tc.parked, errors.As(err, &parked), "precondition: whether the error is a park")
+			}
+
+			spans := tracer.GetSpansByName(observability.SpanWorkflowExecution)
+			require.Len(t, spans, 1, "ExecutePattern opens one workflow.execution span")
+			span := spans[0]
+			if tc.marked {
+				assert.Equal(t, observability.StatusError, span.Status.Code, "the span is marked with the failure")
+				assert.Contains(t, span.Status.Message, tc.wantErr, "the span says why the pattern failed")
+			} else {
+				assert.NotEqual(t, observability.StatusError, span.Status.Code, "the span is not marked as a failure")
+			}
+			_, suspended := span.Attributes["workflow.suspended"]
+			assert.Equal(t, tc.parked, suspended, "only a park carries workflow.suspended")
+		})
+	}
+}
