@@ -20,6 +20,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/prompts"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -435,6 +436,358 @@ func TestReloadPendingSession_ANewSessionSeenInAnOutageBecomesTheSession(t *test
 	got, err := sqlite.LoadSession(ctx, "s-new")
 	require.NoError(t, err)
 	assert.Equal(t, "named later", got.Name, "a later save of the session was skipped")
+}
+
+// failingSaveStore is the SQLite store whose next failSaves SaveSession calls
+// fail, as a locked database does. Loads pass through.
+type failingSaveStore struct {
+	*SessionStore
+	failSaves atomic.Int32
+}
+
+func (s *failingSaveStore) SaveSession(ctx context.Context, sess *Session) error {
+	if s.failSaves.Add(-1) >= 0 {
+		return errors.New("database is locked")
+	}
+	return s.SessionStore.SaveSession(ctx, sess)
+}
+
+// A new session whose first save fails has no stored row. The failure is
+// logged with the session id on the Memory's logger, and the session is
+// marked (rowPending) until the row exists: Memory.ensurePendingSessionRow
+// creates it before a session lease, a PersistSession that succeeds clears
+// the mark (the path without the execution log), and DeleteSession drops it.
+// The session is not a stand-in: saves write it.
+func TestGetOrCreateSession_AFailedFirstSaveIsLoggedAndMarked(t *testing.T) {
+	rowPending := func(m *Memory, id string) bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.rowPending[id]
+	}
+
+	tests := []struct {
+		name string
+		// recover creates the row; it returns the error of the step.
+		recover func(ctx context.Context, m *Memory, sess *Session) error
+		// wantRow: the store has the session row after recover.
+		wantRow bool
+	}{
+		{
+			name: "the row is created before the session lease",
+			recover: func(ctx context.Context, m *Memory, _ *Session) error {
+				return m.ensurePendingSessionRow(ctx, "s-save")
+			},
+			wantRow: true,
+		},
+		{
+			name:    "the next PersistSession creates the row (no execution log)",
+			recover: func(ctx context.Context, m *Memory, sess *Session) error { return m.PersistSession(ctx, sess) },
+			wantRow: true,
+		},
+		{
+			name: "DeleteSession drops the mark",
+			recover: func(_ context.Context, m *Memory, _ *Session) error {
+				m.DeleteSession("s-save")
+				return nil
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+			require.NoError(t, err, "the store must open")
+			t.Cleanup(func() { _ = sqlite.Close() })
+			store := &failingSaveStore{SessionStore: sqlite}
+			store.failSaves.Store(1)
+
+			core, logs := observer.New(zapcore.ErrorLevel)
+			m := NewMemoryWithStore(store)
+			m.SetLogger(zap.New(core))
+
+			sess := m.GetOrCreateSession(ctx, "s-save")
+			require.NotNil(t, sess, "a session is always returned")
+			found := logs.FilterMessageSnippet("the first save of a new session failed").All()
+			require.Len(t, found, 1, "the failed first save must be logged once, on the Memory's logger")
+			fields := found[0].ContextMap()
+			assert.Equal(t, "s-save", fields["session_id"], "the line must name the session")
+			assert.Contains(t, fields["error"], "database is locked", "the line must carry the store's error")
+			require.True(t, rowPending(m, "s-save"), "the session must be marked as having no row")
+			assert.False(t, m.isLoadPlaceholder(sess), "a new session is not a stand-in")
+			exists, err := sqlite.SessionExists(ctx, "s-save")
+			require.NoError(t, err, "the store must answer")
+			require.False(t, exists, "precondition: the store has no row")
+
+			require.NoError(t, tt.recover(ctx, m, sess), "the recovery step must succeed")
+
+			assert.False(t, rowPending(m, "s-save"), "the mark must be cleared")
+			exists, err = sqlite.SessionExists(ctx, "s-save")
+			require.NoError(t, err, "the store must answer")
+			assert.Equal(t, tt.wantRow, exists, "the session row in the store")
+		})
+	}
+
+	t.Run("a save that still fails keeps the mark", func(t *testing.T) {
+		ctx := context.Background()
+		sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+		require.NoError(t, err, "the store must open")
+		t.Cleanup(func() { _ = sqlite.Close() })
+		store := &failingSaveStore{SessionStore: sqlite}
+		store.failSaves.Store(2)
+		m := NewMemoryWithStore(store)
+		m.SetLogger(zap.NewNop())
+
+		sess := m.GetOrCreateSession(ctx, "s-save")
+		require.Error(t, m.PersistSession(ctx, sess), "the second save fails too")
+		assert.True(t, rowPending(m, "s-save"), "the mark must stay while the store has no row")
+		require.NoError(t, m.PersistSession(ctx, sess), "the third save succeeds")
+		assert.False(t, rowPending(m, "s-save"), "the mark must be cleared by the save that succeeds")
+	})
+}
+
+// rowProbeStore is the SQLite store with a load outage, counted loads, a
+// failing first save and scripted SessionExists answers.
+type rowProbeStore struct {
+	*SessionStore
+	down      atomic.Bool  // LoadSession and SessionExists fail
+	loads     atomic.Int32 // LoadSession calls
+	failSaves atomic.Int32 // the next SaveSession calls that fail
+	saves     atomic.Int32 // SaveSession calls
+	existsErr atomic.Bool  // SessionExists fails
+	// existsNo makes SessionExists answer false whatever the table holds, as
+	// when another writer inserts the row just after the check.
+	existsNo atomic.Bool
+}
+
+func (s *rowProbeStore) LoadSession(ctx context.Context, id string) (*Session, error) {
+	s.loads.Add(1)
+	if s.down.Load() {
+		return nil, errors.New("dial tcp: connection refused")
+	}
+	return s.SessionStore.LoadSession(ctx, id)
+}
+
+func (s *rowProbeStore) SaveSession(ctx context.Context, sess *Session) error {
+	s.saves.Add(1)
+	if s.failSaves.Add(-1) >= 0 {
+		return errors.New("database is locked")
+	}
+	return s.SessionStore.SaveSession(ctx, sess)
+}
+
+func (s *rowProbeStore) SessionExists(ctx context.Context, id string) (bool, error) {
+	if s.down.Load() || s.existsErr.Load() {
+		return false, errors.New("dial tcp: connection refused")
+	}
+	if s.existsNo.Load() {
+		return false, nil
+	}
+	return s.SessionStore.SessionExists(ctx, id)
+}
+
+// noRowCreatorStore hides CreateSessionIfAbsent, as an embedder's store that
+// does not implement SessionRowCreator.
+type noRowCreatorStore struct{ SessionStorage }
+
+// ensurePendingSessionRow, the step before the session lease, asks the store
+// with SessionExists and does not load the session (the lease holder loads it
+// once, afterwards). It writes only when the store has no row, logs what it
+// did on the Memory's logger, and words the line by the outcome: "created"
+// only when a row was inserted.
+//
+// One path loads: a store without CreateSessionIfAbsent that answered "no
+// row". SaveSession would write over a row, so the step loads the session
+// first and saves nothing when it loads (pre-PR review round 2, Q7: a store
+// whose SessionExists wrongly answers false must not get an empty row saved
+// over a real one).
+func TestEnsurePendingSessionRow_AsksWithoutALoadAndLogsTheOutcome(t *testing.T) {
+	const (
+		createdLine = "the store had no row for the session; created it before the session's next write"
+		takenLine   = "the session's row was already taken when the store was asked to create it; nothing was written"
+		loadsLine   = "the store answered that the session has no row, but it loads the session; nothing was written"
+	)
+	tests := []struct {
+		name string
+		// seeded: the store has the session's row (name "stored") before
+		// the outage.
+		seeded bool
+		// firstSaveFails makes the session a new one with no row
+		// (rowPending) instead of a stand-in.
+		firstSaveFails bool
+		// seedLate stores the session's row (name "stored") after the
+		// session is cached with no row.
+		seedLate  bool
+		existsErr bool
+		existsNo  bool
+		noCreator bool
+		wantErr   string // empty: no error
+		wantRow   bool   // the store has the row afterwards
+		wantLine  string // empty: no line about the row
+		wantLoads int32  // LoadSession calls of the step
+		wantSaves int32  // SaveSession calls of the step
+	}{
+		{name: "stand-in, the store has no row: created", wantRow: true, wantLine: createdLine},
+		{name: "stand-in, the store has the row: nothing written", seeded: true, wantRow: true},
+		{name: "stand-in, the row appears after the check: nothing written, and the line says so", seeded: true, existsNo: true, wantRow: true, wantLine: takenLine},
+		{name: "stand-in, the store cannot answer: left alone", existsErr: true},
+		{name: "stand-in, a store without CreateSessionIfAbsent: loaded, then saved", noCreator: true, wantRow: true, wantLine: createdLine, wantLoads: 1, wantSaves: 1},
+		{name: "stand-in, a store without CreateSessionIfAbsent that wrongly answers no row: nothing saved", seeded: true, existsNo: true, noCreator: true, wantRow: true, wantLine: loadsLine, wantLoads: 1},
+		{name: "new session with no row, a store without CreateSessionIfAbsent that wrongly answers no row: nothing saved", firstSaveFails: true, seedLate: true, existsNo: true, noCreator: true, wantRow: true, wantLine: loadsLine, wantLoads: 1},
+		{name: "new session with no row: created", firstSaveFails: true, wantRow: true, wantLine: createdLine},
+		{name: "new session with no row, the store cannot answer: an error", firstSaveFails: true, existsErr: true, wantErr: "checking the row of session s-row"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+			require.NoError(t, err, "the store must open")
+			t.Cleanup(func() { _ = sqlite.Close() })
+			if tt.seeded {
+				require.NoError(t, sqlite.SaveSession(ctx, &Session{ID: "s-row", Name: "stored", Context: map[string]interface{}{}}), "seed the row")
+			}
+			probe := &rowProbeStore{SessionStore: sqlite}
+			var store SessionStorage = probe
+			if tt.noCreator {
+				store = noRowCreatorStore{probe}
+			}
+			core, logs := observer.New(zapcore.InfoLevel)
+			m := NewMemoryWithStore(store)
+			m.SetLogger(zap.New(core))
+
+			if tt.firstSaveFails {
+				probe.failSaves.Store(1)
+				sess := m.GetOrCreateSession(ctx, "s-row")
+				require.False(t, m.isLoadPlaceholder(sess), "precondition: a real new session")
+			} else {
+				probe.down.Store(true)
+				sess := m.GetOrCreateSession(ctx, "s-row")
+				require.True(t, m.isLoadPlaceholder(sess), "precondition: a stand-in")
+				probe.down.Store(false)
+			}
+			if tt.seedLate {
+				require.NoError(t, sqlite.SaveSession(ctx, &Session{ID: "s-row", Name: "stored", Context: map[string]interface{}{}}), "seed the row late")
+			}
+			probe.existsErr.Store(tt.existsErr)
+			probe.existsNo.Store(tt.existsNo)
+			loadsBefore := probe.loads.Load()
+			savesBefore := probe.saves.Load()
+			linesBefore := logs.FilterMessageSnippet("before the session's next write").Len()
+
+			err = m.ensurePendingSessionRow(ctx, "s-row")
+
+			if tt.wantErr == "" {
+				require.NoError(t, err, "the step must not fail")
+			} else {
+				require.Error(t, err, "a session with no row and a store that cannot answer must fail the lease")
+				assert.Contains(t, err.Error(), tt.wantErr, "the error must say what failed")
+			}
+			assert.Equal(t, tt.wantLoads, probe.loads.Load()-loadsBefore, "the loads of the step (only a store without CreateSessionIfAbsent that answered no row is loaded)")
+			assert.Equal(t, tt.wantSaves, probe.saves.Load()-savesBefore, "the saves of the step (only a store without CreateSessionIfAbsent whose session does not load is saved)")
+			exists, err := sqlite.SessionExists(ctx, "s-row")
+			require.NoError(t, err, "the store must answer")
+			assert.Equal(t, tt.wantRow, exists, "the session row in the store")
+			if tt.seeded || tt.seedLate {
+				got, err := sqlite.LoadSession(ctx, "s-row")
+				require.NoError(t, err, "the seeded session must load")
+				assert.Equal(t, "stored", got.Name, "the stored row must not be written over")
+			}
+			lines := logs.FilterMessageSnippet("before the session's next write").All()[linesBefore:]
+			if tt.wantLine == "" {
+				assert.Empty(t, lines, "nothing was written, so no line says a row was created")
+				return
+			}
+			require.Len(t, lines, 1, "one line, on the Memory's logger, says what the step did")
+			assert.Contains(t, lines[0].Message, tt.wantLine, "the line must match the outcome")
+			assert.Equal(t, "s-row", lines[0].ContextMap()["session_id"], "the line must name the session")
+		})
+	}
+}
+
+// A stand-in whose store then answers "no such session" is the session from
+// then on, and its row is saved. When that save fails the session is cached
+// with no row, the same state as a failed first save of a new session, and
+// it is reported the same way: at error level, on the Memory's logger, with
+// the session id. The line was a warning on the global logger, which an
+// embedder that set Memory.SetLogger did not see (pre-PR review round 2,
+// R13).
+func TestReloadPendingSession_AFailedRowSaveIsLoggedOnTheMemoryLogger(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "the store must open")
+	t.Cleanup(func() { _ = sqlite.Close() })
+	probe := &rowProbeStore{SessionStore: sqlite}
+	core, logs := observer.New(zapcore.ErrorLevel)
+	m := NewMemoryWithStore(probe)
+	m.SetLogger(zap.New(core))
+
+	probe.down.Store(true)
+	require.True(t, m.isLoadPlaceholder(m.GetOrCreateSession(ctx, "s-reload")), "precondition: a stand-in")
+	probe.down.Store(false)
+	probe.failSaves.Store(1)
+
+	got := m.ReloadPendingSession(ctx, "s-reload", "")
+
+	require.False(t, m.isLoadPlaceholder(got), "the store has no such session, so the stand-in is the session")
+	lines := logs.FilterMessageSnippet("the store has no such session, and creating its row failed").All()
+	require.Len(t, lines, 1, "one line on the Memory's logger, at error level, must report the failed save")
+	assert.Equal(t, "s-reload", lines[0].ContextMap()["session_id"], "the line must name the session")
+	assert.Contains(t, lines[0].ContextMap()["error"], "database is locked", "the line must carry the save error")
+	m.mu.RLock()
+	marked := m.rowPending["s-reload"]
+	m.mu.RUnlock()
+	assert.True(t, marked, "the session must be marked as having no row")
+}
+
+// lockProbeCompressor is a compressor whose framing lookup takes the
+// Memory's read lock, as a prompt registry that reads agent state can. A
+// lookup made while the Memory's write lock is held never returns.
+type lockProbeCompressor struct {
+	m       *Memory
+	lookups atomic.Int32
+}
+
+func (c *lockProbeCompressor) CompressMessages(context.Context, []Message) (string, error) {
+	return "summary", nil
+}
+func (c *lockProbeCompressor) IsEnabled() bool { return true }
+func (c *lockProbeCompressor) foldPrompt(_ context.Context, key string) string {
+	c.lookups.Add(1)
+	c.m.GetSession("another-session") // takes m.mu for reading
+	return foldPromptFallbacks[key]
+}
+
+// A session built while the agent's model changes takes the current
+// compressor before it is cached. The compressor's framing text is a
+// prompt-registry lookup; getOrCreate must make it without the Memory's
+// lock, as applyModelUpdate does, or a registry that calls back into the
+// Memory stalls every session.
+func TestGetOrCreateSession_ResolvesTheCompressorFramingWithoutTheMemoryLock(t *testing.T) {
+	m := NewMemory()
+	compressor := &lockProbeCompressor{m: m}
+	m.SetCompressor(compressor)
+	var once sync.Once
+	m.SetSystemPromptFunc(func(context.Context) string {
+		// The model changes while the session is built from its snapshot.
+		once.Do(func() { m.SetContextLimits(50000, 5000) })
+		return "ROM"
+	})
+
+	done := make(chan *Session, 1)
+	go func() { done <- m.GetOrCreateSession(context.Background(), "built-across") }()
+	select {
+	case sess := <-done:
+		sm, ok := sess.SegmentedMem.(*SegmentedMemory)
+		require.True(t, ok, "the session has segmented memory")
+		sm.mu.RLock()
+		window, reserved, got := sm.tokenBudget.MaxTokens, sm.tokenBudget.ReservedTokens, sm.compressor
+		sm.mu.RUnlock()
+		assert.Equal(t, 50000, window, "the session took the window set while it was built")
+		assert.Equal(t, 5000, reserved, "the session took the reservation set while it was built")
+		assert.Same(t, compressor, got, "the session has the Memory's compressor")
+		assert.GreaterOrEqual(t, compressor.lookups.Load(), int32(2), "the framing was resolved again for the session built across the change")
+	case <-time.After(20 * time.Second):
+		t.Fatal("GetOrCreateSession did not return: the compressor's framing was resolved while the Memory's lock was held")
+	}
 }
 
 // sliceProvider is a value-type LLMProvider with a slice field: comparing two

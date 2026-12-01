@@ -882,6 +882,55 @@ Restoring a session rebuilds two things: the messages, and the runtime state tho
 Re-firing a skill load re-activates and re-registers only. It does not re-inject the skill body: the body is already in the replayed messages, at whatever position and compaction state it had reached.
 
 
+**Calls and results after a fold.** The in-loop fold keeps a recent
+assistant row for its words and stores its results folded. On reload,
+`dropFoldedCalls` removes each call whose own result is stored folded. A result
+is paired with its call by position (`pairToolResults`): it answers the first
+unanswered call with its ID in the nearest preceding assistant row. Call IDs
+are not unique: Gemini uses the function name as the ID, and Ollama before
+v0.12.10 sends none (an empty ID pairs with an empty ID). A call with no stored
+result is kept, and the compile answers it with the synthetic "did not
+complete" result. In one call batch the compile counts results per ID, so each
+of two calls with the same ID gets a result.
+
+**A failed load.** When the store fails to load a session (an outage), the
+session is served as an empty stand-in. No turn runs on it (`Chat` returns
+`ErrSessionNotLoaded`), and no save writes it over the stored row. The turn
+that holds the session lease loads it again (`Memory.ReloadPendingSession`).
+With the execution log on, the lease row references the session row, so a new
+session first seen during the outage has no row to take a lease on. Before the
+lease, the turn creates that row (`ensurePendingSessionRow`) when the store now
+answers that the session does not exist. The step asks with `SessionExists`
+and does not load the session; the lease holder loads it once, afterwards. It
+creates the row with `SessionRowCreator.CreateSessionIfAbsent` when the store
+has it (SQLite and Postgres do), which never changes an existing row. Another
+store is saved with `SaveSession`, which does write over a row, so the step
+loads the session first on that path and saves nothing when the session
+loads: a store whose `SessionExists` wrongly answers "no row" keeps its
+stored session, and one warning line names the session. A store that cannot
+answer is left alone, and the lease attempt reports the failure. The step
+runs at every entry into the conversation loop (`holdSessionLease`), also
+without the execution log; there the turn then loads the row it created.
+
+**A failed first save.** A new session is saved when it is created, and that
+save creates its row. When the save fails (a locked or unreachable database),
+the session is cached with no row. The failure is logged at error level with
+the session ID, and the session is marked (`rowPending`). It is a real
+session, not a stand-in. The turn creates the row before it writes anything
+else, in the same step as above (`ensurePendingSessionRow`), with or without
+the execution log, and the mark is cleared when the row exists. The lease row
+and the message rows both reference the session row:
+
+- With the execution log on, the turn needs the row to take the lease. When
+  the row cannot be created, the turn is refused.
+- Without the execution log, the turn needs the row to store its messages.
+  Before the step ran on this path, every message save of that turn failed on
+  the foreign key with a warning, and the messages of the turn were never
+  stored. When the row cannot be created, the turn still runs, one error line
+  says that the messages of the turn will not be stored, and the save at the
+  end of the turn (`Memory.PersistSession`) creates the row and clears the
+  mark.
+
 ### Manual Compaction and the Request-Size Log
 
 The in-loop fold and the step check (`fitStepToWindow`) keep every send inside the provider's window during a turn. A fold reply that is not a usable summary (no JSON summary, or tool calls) is discarded and the fold is asked again once. After two such replies in a row (one failed round) the fold stays off for the rest of the turn (`memory_compression.max_failed_fold_rounds`, default 1, 0 = never; `SegmentedMemory.MaxFailedFoldRounds`, `fold.disarmed` span event); the provider-refusal path (`ReleasePressure`) still sheds the context, and the next turn arms the fold again. A turn whose in-loop fold committed reports it on the response, in `Response.Metadata["auto_compaction"]` (`foldNotice`, `pkg/agent/inloop_fold.go`): `tokens_before` is the estimate when the first fold of the turn armed, `tokens_after` the estimate after the last fold, then `tokens_saved`, `turns_folded` (always true) and `tool_results_stubbed` (always false). The `fold.armed` and `fold.applied` span events carry the same estimates (`estimate_tokens`). A turn that ends on an error reports nothing. Two mechanisms sit beside them. Both are in `pkg/agent`.

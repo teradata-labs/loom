@@ -211,15 +211,18 @@ func rebuiltToolTurn(messages []Message) bool {
 
 // dispatchChat routes one LLM call to streaming, direct, or the retry loop.
 func (a *Agent) dispatchChat(ctx Context, messages []Message, tools []shuttle.Tool) (*LLMResponse, error) {
+	// One read of the client for the whole call, retries included: a runtime
+	// model switch takes effect at the next call, never inside this one.
+	client := a.currentLLM()
 	// Check if provider supports streaming and we have a progress callback
-	supportsStreaming := llmtypes.SupportsStreaming(a.llm)
+	supportsStreaming := llmtypes.SupportsStreaming(client)
 	progressCallback := ctx.ProgressCallback()
 	useStreaming := supportsStreaming && progressCallback != nil
 
 	// Streaming skips the failure-retry loop below: chatWithStreaming returns
 	// any non-throttle error at once, and waits out throttles itself.
 	if useStreaming {
-		return a.chatWithStreaming(ctx, messages, tools, progressCallback)
+		return a.chatWithStreaming(ctx, client, messages, tools, progressCallback)
 	}
 
 	// Non-streaming path with retry logic
@@ -230,7 +233,7 @@ func (a *Agent) dispatchChat(ctx Context, messages []Message, tools []shuttle.To
 		patience := a.newThrottlePatience()
 		for {
 			patience.beginAttempt()
-			resp, err := a.llm.Chat(a.providerCtx(ctx, messages), messages, tools)
+			resp, err := client.Chat(a.providerCtx(ctx, messages), messages, tools)
 			if err == nil || !isRetryableThrottle(err) {
 				return resp, err
 			}
@@ -247,7 +250,7 @@ func (a *Agent) dispatchChat(ctx Context, messages []Message, tools []shuttle.To
 	for attempt := 0; attempt <= a.config.Retry.MaxRetries; attempt++ {
 		// Attempt LLM call
 		patience.beginAttempt()
-		response, err := a.llm.Chat(a.providerCtx(ctx, messages), messages, tools)
+		response, err := client.Chat(a.providerCtx(ctx, messages), messages, tools)
 		if err == nil {
 			// Success! Log if we had previous failures
 			if attempt > 0 {
@@ -570,11 +573,12 @@ func (p *throttlePatience) recordWait(ctx Context, wait time.Duration, waitStart
 const toolInputActivityInterval = time.Second
 
 // chatWithStreaming uses streaming API with token buffering and progress emission.
-func (a *Agent) chatWithStreaming(ctx Context, messages []Message, tools []shuttle.Tool, progressCallback ProgressCallback) (*LLMResponse, error) {
-	streamingProvider, ok := a.llm.(llmtypes.StreamingLLMProvider)
+// client is the client dispatchChat read for this call.
+func (a *Agent) chatWithStreaming(ctx Context, client LLMProvider, messages []Message, tools []shuttle.Tool, progressCallback ProgressCallback) (*LLMResponse, error) {
+	streamingProvider, ok := client.(llmtypes.StreamingLLMProvider)
 	if !ok {
 		// Fallback to non-streaming (should never happen due to check in chatWithRetry)
-		return a.llm.Chat(a.providerCtx(ctx, messages), messages, tools)
+		return client.Chat(a.providerCtx(ctx, messages), messages, tools)
 	}
 
 	// Token buffering state
@@ -772,7 +776,8 @@ func (a *Agent) chatWithStreaming(ctx Context, messages []Message, tools []shutt
 // the slot scheduler: the provider's own boundary when it exposes one,
 // otherwise name|model.
 func (a *Agent) schedulerScope() string {
-	return scheduler.ScopeFor(a.llm.Name(), a.llm.Model(), a.llm)
+	client := a.currentLLM()
+	return scheduler.ScopeFor(client.Name(), client.Model(), client)
 }
 
 // estimateReservation mirrors reservation-accounting providers, which debit

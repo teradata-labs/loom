@@ -235,9 +235,10 @@ func (c *LLMCompressor) SetLLMCaller(llmCaller LLMCaller) {
 type promptRegistryCompressor struct {
 	llm     LLMProvider
 	prompts prompts.PromptRegistry
-	// servedWindow is llm.max_model_context_tokens when the compressor is the
-	// agent's own model (a server that caps the window below the listing).
-	// A dedicated compressor model has no such setting; its listing applies.
+	// servedWindow is the window the compressor model is served with, when a
+	// server caps it below the listing: llm.max_model_context_tokens when the
+	// compressor is the agent's own model, compressor_llm's
+	// max_model_context_tokens for a dedicated one. 0 means the listing.
 	servedWindow int
 }
 

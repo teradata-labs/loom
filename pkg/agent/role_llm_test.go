@@ -24,6 +24,9 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // roleMockLLM is a configurable mock LLM provider for role-specific testing.
@@ -1150,4 +1153,599 @@ func TestSetLLMProviderForRole_ClassifierPropagatesOrchestrator(t *testing.T) {
 		assert.Equal(t, "main", ag.GetLLMForRole(loomv1.LLMRole_LLM_ROLE_CLASSIFIER).Name(),
 			"Nil classifier should fall back to main LLM")
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Runtime model switch: memory follows the agent's model (E2)
+// ---------------------------------------------------------------------------
+
+// switchClient is a client for the model-switch tests. It reports the
+// max_tokens it sends (llmtypes.MaxTokensReporter, as loom clients do) and,
+// with toolTurns > 0, asks for the "rows" tool that many times per Chat
+// sequence before it answers.
+type switchClient struct {
+	provider, model string
+	sends           int
+	toolTurns       int32
+	calls           atomic.Int32
+}
+
+func (c *switchClient) Name() string   { return c.provider }
+func (c *switchClient) Model() string  { return c.model }
+func (c *switchClient) MaxTokens() int { return c.sends }
+func (c *switchClient) Chat(_ context.Context, msgs []llmtypes.Message, _ []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	n := c.calls.Add(1)
+	if c.toolTurns > 0 && n%(c.toolTurns+1) != 0 {
+		return &llmtypes.LLMResponse{
+			ToolCalls: []llmtypes.ToolCall{{ID: "call-" + c.model + "-" + string(rune('a'+n%26)), Name: "rows", Input: map[string]interface{}{"i": n}}},
+			Usage:     llmtypes.Usage{InputTokens: 10, OutputTokens: 5},
+		}, nil
+	}
+	return &llmtypes.LLMResponse{Content: "done", StopReason: "end_turn", Usage: llmtypes.Usage{InputTokens: 10, OutputTokens: 5}}, nil
+}
+
+var _ llmtypes.MaxTokensReporter = (*switchClient)(nil)
+
+// switchTestAgent builds an agent on base with a prompt registry (so NewAgent
+// builds the LLM compressor), max_context_tokens 200000, a 150000 served
+// window for the base model, and a reply reservation of 20000.
+func switchTestAgent(t *testing.T, base LLMProvider, opts ...Option) *Agent {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	cfg.MaxContextTokens = 200000
+	cfg.MaxModelContextTokens = 150000
+	cfg.ReservedOutputTokens = 20000
+	reg := &keyedPrompts{values: map[string]string{compactionPromptKey: "Summarise."}}
+	all := append([]Option{WithConfig(cfg), WithPrompts(reg), WithMemory(NewMemory())}, opts...)
+	ag := NewAgent(&mockBackend{}, base, all...)
+	require.NotNil(t, ag.builtCompressor, "precondition: NewAgent built the LLM compressor")
+	return ag
+}
+
+// compressorModel returns the client and served window of the memory's
+// compressor (the one the agent built), or nil when it is another one.
+func compressorModel(t *testing.T, c MemoryCompressor) (LLMProvider, int) {
+	t.Helper()
+	lc, ok := c.(*LLMCompressor)
+	require.True(t, ok, "the compressor is the agent's LLMCompressor")
+	caller, ok := lc.llmCaller.(*promptRegistryCompressor)
+	require.True(t, ok, "the compressor calls through the prompt registry")
+	return caller.llm, caller.servedWindow
+}
+
+// sessionLimits returns the window and reply reservation of a session.
+func sessionLimits(t *testing.T, s *Session) (int, int) {
+	t.Helper()
+	sm, ok := s.SegmentedMem.(*SegmentedMemory)
+	require.True(t, ok, "the session has segmented memory")
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.tokenBudget.MaxTokens, sm.tokenBudget.ReservedTokens
+}
+
+// Every switch path (SetLLMProvider, SetLLMProviderForRole for the agent
+// role, SetActiveProvider) brings memory to the new model: the window is
+// max_context_tokens capped at the new model's listed window, the reservation
+// covers the new client's max_tokens, the compressor the agent built is
+// rebuilt on the new client without the base model's served window, and a
+// cached session and a new one agree. A switch back restores the configured
+// limits and the served window.
+func TestModelSwitch_MemoryFollowsTheNewModel(t *testing.T) {
+	t.Parallel()
+	switches := []struct {
+		name string
+		to   func(ag *Agent, to LLMProvider)
+	}{
+		{"SetLLMProvider", func(ag *Agent, to LLMProvider) { ag.SetLLMProvider(to) }},
+		{"SetLLMProviderForRole agent", func(ag *Agent, to LLMProvider) {
+			ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_AGENT, to)
+		}},
+		{"SetActiveProvider", func(ag *Agent, to LLMProvider) {
+			name := to.Model()
+			ag.mu.Lock()
+			if ag.providerPool == nil {
+				ag.providerPool = map[string]LLMProvider{}
+			}
+			ag.providerPool[name] = to
+			ag.mu.Unlock()
+			require.NoError(t, ag.SetActiveProvider(name), "the pool entry exists")
+		}},
+	}
+	for _, sw := range switches {
+		t.Run(sw.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			base := &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}
+			small := &switchClient{provider: "ollama", model: "llama3.1:8b", sends: 16000}
+			listed := modelWindow(small.provider, small.model, 0)
+			require.Greater(t, listed, 0, "precondition: the small model is listed")
+			require.Less(t, listed, 200000, "precondition: the small model's window is below max_context_tokens")
+
+			ag := switchTestAgent(t, base)
+			cached := ag.memory.GetOrCreateSession(ctx, "cached")
+			w, r := sessionLimits(t, cached)
+			assert.Equal(t, 200000, w, "construction window")
+			assert.Equal(t, 20000, r, "construction reservation")
+			llm, served := compressorModel(t, ag.memory.compressor)
+			assert.Same(t, base, llm, "the compressor starts on the base model")
+			assert.Equal(t, 150000, served, "the base model's served window")
+
+			sw.to(ag, small)
+			wantReserved := EffectiveOutputReservation(small.provider, small.model, small.sends, 0, listed)
+			for _, s := range []*Session{cached, ag.memory.GetOrCreateSession(ctx, "new")} {
+				w, r = sessionLimits(t, s)
+				assert.Equal(t, listed, w, "session %s: the window follows the new model", s.ID)
+				assert.Equal(t, wantReserved, r, "session %s: the reservation covers the new client's max_tokens", s.ID)
+				sm := s.SegmentedMem.(*SegmentedMemory)
+				sm.mu.RLock()
+				sessComp, sessLLM := sm.compressor, sm.llmProvider
+				sm.mu.RUnlock()
+				llm, served = compressorModel(t, sessComp)
+				assert.Same(t, small, llm, "session %s: the compressor is rebuilt on the new model", s.ID)
+				assert.Zero(t, served, "session %s: the base model's served window does not apply to another model", s.ID)
+				assert.Same(t, small, sessLLM, "session %s: reranking uses the new model", s.ID)
+			}
+
+			sw.to(ag, base)
+			w, r = sessionLimits(t, cached)
+			assert.Equal(t, 200000, w, "a switch back restores the configured window")
+			assert.Equal(t, 20000, r, "a switch back restores the configured reservation")
+			llm, served = compressorModel(t, ag.memory.compressor)
+			assert.Same(t, base, llm, "the compressor is back on the base model")
+			assert.Equal(t, 150000, served, "the served window applies to the base model again")
+		})
+	}
+}
+
+// A runtime model switch keeps the limits the Memory's owner set through
+// Memory.SetContextLimits. An embedder may set them on the Memory alone and
+// leave the agent Config at zero; the switch then wrote the Config's zeros,
+// and the sessions fell back to the 200000/20000 defaults after any
+// SetLLMProvider, even one to the same model (pre-PR review R8). A switch to
+// the configured model restores the owner's pair, a switch to another model
+// caps the owner's window at that model's listing, and a switch back
+// restores the pair again.
+func TestModelSwitch_KeepsTheLimitsSetOnMemory(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		// cfgWindow and cfgReserved are the agent Config's limits.
+		cfgWindow, cfgReserved int
+		// before, when set, is called on the Memory before NewAgent; after,
+		// when set, on the agent's Memory after NewAgent.
+		before, after func(m *Memory)
+		// wantWindow and wantReserved are the limits on the configured model.
+		wantWindow, wantReserved int
+	}{
+		{
+			name:       "limits set on the Memory only, the Config at zero",
+			before:     func(m *Memory) { m.SetContextLimits(128000, 30000) },
+			wantWindow: 128000, wantReserved: 30000,
+		},
+		{
+			name:      "limits set on the Memory after construction win over the Config",
+			cfgWindow: 200000, cfgReserved: 20000,
+			after:      func(m *Memory) { m.SetContextLimits(100000, 9000) },
+			wantWindow: 100000, wantReserved: 9000,
+		},
+		{
+			name:       "limits set on the Memory only, below the other model's listing",
+			before:     func(m *Memory) { m.SetContextLimits(64000, 6000) },
+			wantWindow: 64000, wantReserved: 6000,
+		},
+		{
+			name:      "limits from the Config only",
+			cfgWindow: 150000, cfgReserved: 12000,
+			wantWindow: 150000, wantReserved: 12000,
+		},
+		{
+			name:       "no limits anywhere: the memory defaults",
+			wantWindow: 200000, wantReserved: 20000,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			base := &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}
+			sameModel := &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}
+			small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+			listed := modelWindow(small.provider, small.model, 0)
+			require.Greater(t, listed, 0, "precondition: the small model is listed")
+			require.Less(t, listed, tt.wantWindow, "precondition: the small model's window is below the owner's window")
+			// A model whose listing is above some of the owner windows and
+			// below the 200000 default: the owner's window is the cap's input,
+			// not the Config's and not the default.
+			mid := &switchClient{provider: "ollama", model: "llama3.1:8b", sends: 4000}
+			listedMid := modelWindow(mid.provider, mid.model, 0)
+			require.Equal(t, 128000, listedMid, "precondition: the listing of the mid model")
+
+			cfg := DefaultConfig()
+			cfg.PatternConfig = DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			cfg.MaxContextTokens, cfg.ReservedOutputTokens = tt.cfgWindow, tt.cfgReserved
+			mem := NewMemory()
+			if tt.before != nil {
+				tt.before(mem)
+			}
+			ag := NewAgent(&mockBackend{}, base, WithConfig(cfg), WithMemory(mem))
+			if tt.after != nil {
+				tt.after(ag.memory)
+			}
+			cached := ag.memory.GetOrCreateSession(ctx, "cached")
+
+			check := func(step string, wantWindow, wantReserved int) {
+				t.Helper()
+				for _, s := range []*Session{cached, ag.memory.GetOrCreateSession(ctx, "new after "+step)} {
+					w, r := sessionLimits(t, s)
+					assert.Equal(t, wantWindow, w, "%s, session %s: the window", step, s.ID)
+					assert.Equal(t, wantReserved, r, "%s, session %s: the reservation", step, s.ID)
+				}
+			}
+			check("construction", tt.wantWindow, tt.wantReserved)
+
+			ag.SetLLMProvider(base)
+			check("a switch to the same client", tt.wantWindow, tt.wantReserved)
+
+			ag.SetLLMProvider(sameModel)
+			check("a switch to another client of the configured model", tt.wantWindow, tt.wantReserved)
+
+			ag.SetLLMProvider(small)
+			check("a switch to a smaller model", listed,
+				EffectiveOutputReservation(small.provider, small.model, small.sends, 0, listed))
+
+			midWindow := min(tt.wantWindow, listedMid)
+			ag.SetLLMProvider(mid)
+			check("a switch to a model listed above some owner windows", midWindow,
+				EffectiveOutputReservation(mid.provider, mid.model, mid.sends, 0, midWindow))
+
+			ag.SetLLMProvider(base)
+			check("a switch back", tt.wantWindow, tt.wantReserved)
+		})
+	}
+}
+
+// Memory.SetContextLimits after a switch to another model sets the owner's
+// pair, and the Memory derives from it what the switch would: the window
+// capped at that model's listing and that model's reservation. It used to
+// write the owner's window as it was, above the model's window, and to keep
+// the reservation of the switch when given 0 (pre-PR review round 2, Q9). A
+// switch back restores the pair that was set.
+func TestModelSwitch_LimitsSetAfterASwitchFollowTheModelSwitchedTo(t *testing.T) {
+	t.Parallel()
+	small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+	listed := modelWindow(small.provider, small.model, 0)
+	require.Greater(t, listed, 0, "precondition: the small model is listed")
+	require.Less(t, listed, 200000, "precondition: the small model's window is below the configured window")
+	below := listed - 2000
+	require.Greater(t, below, 20000, "precondition: a window below the listing still holds the configured reservation")
+
+	tests := []struct {
+		name string
+		// window and reserved are set on the Memory after the switch.
+		window, reserved int
+		// wantWindow is the window on the model switched to.
+		wantWindow int
+		// wantBackReserved is the reservation after a switch back.
+		wantBackReserved int
+	}{
+		{name: "a window above the model's listing, no reservation", window: 500000, wantWindow: listed, wantBackReserved: 20000},
+		{name: "a window above the model's listing, with a reservation", window: 500000, reserved: 50000, wantWindow: listed, wantBackReserved: 50000},
+		{name: "a window below the model's listing", window: below, wantWindow: below, wantBackReserved: 20000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			base := &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}
+			ag := switchTestAgent(t, base)
+
+			ag.SetLLMProvider(small)
+			ag.memory.SetContextLimits(tt.window, tt.reserved)
+
+			w, r := sessionLimits(t, ag.memory.GetOrCreateSession(ctx, "after the limits were set"))
+			assert.Equal(t, tt.wantWindow, w, "the window must be the owner's window capped at the listing of the model switched to")
+			assert.Equal(t, EffectiveOutputReservation(small.provider, small.model, small.sends, 0, tt.wantWindow), r,
+				"the reservation must be that of the model switched to, on the new window")
+
+			ag.SetLLMProvider(base)
+			w, r = sessionLimits(t, ag.memory.GetOrCreateSession(ctx, "after the switch back"))
+			assert.Equal(t, tt.window, w, "a switch back must restore the window that was set")
+			assert.Equal(t, tt.wantBackReserved, r, "a switch back must restore the owner's reservation")
+		})
+	}
+}
+
+// A Memory handed on to a new agent after its earlier agent switched models
+// takes the new agent's limits as they are: the new agent runs on its
+// configured client, and the rule of the earlier agent's switch no longer
+// applies.
+func TestNewAgent_AMemoryHandedOnAfterASwitchTakesTheOwnersLimits(t *testing.T) {
+	t.Parallel()
+	small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+	listed := modelWindow(small.provider, small.model, 0)
+	require.Greater(t, listed, 0, "precondition: the small model is listed")
+	require.Less(t, listed, 150000, "precondition: the small model's window is below the second agent's window")
+
+	tests := []struct {
+		name                     string
+		cfgWindow, cfgReserved   int
+		wantWindow, wantReserved int
+	}{
+		{name: "the new agent sets limits", cfgWindow: 150000, cfgReserved: 12000, wantWindow: 150000, wantReserved: 12000},
+		{name: "the new agent sets none: the pair set on the Memory", wantWindow: 200000, wantReserved: 20000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			mem := NewMemory()
+			first := switchTestAgent(t, &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}, WithMemory(mem))
+			require.Same(t, mem, first.memory, "precondition: the agent uses the given Memory")
+			first.SetLLMProvider(small)
+			w, _ := sessionLimits(t, mem.GetOrCreateSession(ctx, "on the small model"))
+			require.Equal(t, listed, w, "precondition: the Memory is on the small model")
+
+			cfg := DefaultConfig()
+			cfg.PatternConfig = DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			cfg.MaxContextTokens, cfg.ReservedOutputTokens = tt.cfgWindow, tt.cfgReserved
+			NewAgent(&mockBackend{}, &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}, WithConfig(cfg), WithMemory(mem))
+
+			w, r := sessionLimits(t, mem.GetOrCreateSession(ctx, "under the new agent"))
+			assert.Equal(t, tt.wantWindow, w, "the window must be the owner's, not the one of the earlier agent's switch")
+			assert.Equal(t, tt.wantReserved, r, "the reservation must be the owner's, not the one of the earlier agent's switch")
+		})
+	}
+}
+
+// Each switch of the agent's model writes one line, on the Memory's logger,
+// with the agent, the model, and memory's window and reply reservation
+// before and after. A switch used to log nothing, so a changed fold point
+// could not be traced to it.
+func TestModelSwitch_LogsTheModelAndTheLimits(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}
+	small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+	listed := modelWindow(small.provider, small.model, 0)
+	require.Greater(t, listed, 0, "precondition: the small model is listed")
+	ag := switchTestAgent(t, base, WithName("switch-logger"))
+	core, logs := observer.New(zapcore.InfoLevel)
+	ag.memory.SetLogger(zap.New(core))
+
+	ag.SetLLMProvider(small)
+	ag.SetLLMProvider(base)
+
+	lines := logs.FilterMessageSnippet("agent model switched").All()
+	require.Len(t, lines, 2, "one line for each switch")
+	wantReserved := EffectiveOutputReservation(small.provider, small.model, small.sends, 0, listed)
+	assert.Equal(t, map[string]interface{}{
+		"agent": "switch-logger", "provider": "ollama", "model": "mistral:7b",
+		"window_tokens_before": int64(200000), "window_tokens": int64(listed),
+		"reserved_output_tokens_before": int64(20000), "reserved_output_tokens": int64(wantReserved),
+	}, lines[0].ContextMap(), "the line of the switch to the small model")
+	assert.Equal(t, map[string]interface{}{
+		"agent": "switch-logger", "provider": "anthropic", "model": "claude-switch-base",
+		"window_tokens_before": int64(listed), "window_tokens": int64(200000),
+		"reserved_output_tokens_before": int64(wantReserved), "reserved_output_tokens": int64(20000),
+	}, lines[1].ContextMap(), "the line of the switch back")
+}
+
+// Each switch of the compressor role writes one line, on the Memory's logger,
+// with the agent, the model the fold compressor calls now, and the window it
+// is served with. The switch changes the largest fold input and used to log
+// nothing (pre-PR review round 2, R13).
+func TestModelSwitch_CompressorRoleLogsTheModelAndTheServedWindow(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base"}
+	dedicated := &switchClient{provider: "openai", model: "served-compressor"}
+	other := &switchClient{provider: "anthropic", model: "claude-switch-other"}
+	ag := switchTestAgent(t, base, WithName("compressor-logger"), WithCompressorLLM(dedicated), func(a *Agent) {
+		a.config.CompressorMaxModelContextTokens = 30000
+	})
+	core, logs := observer.New(zapcore.InfoLevel)
+	ag.memory.SetLogger(zap.New(core))
+
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, other)
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, dedicated)
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, nil)
+
+	lines := logs.FilterMessageSnippet("compressor model switched").All()
+	require.Len(t, lines, 3, "one line for each switch of the compressor role")
+	assert.Equal(t, map[string]interface{}{
+		"agent": "compressor-logger", "provider": "anthropic", "model": "claude-switch-other",
+		"dedicated": true, "served_window_tokens": int64(0), "compressor_rebuilt": true,
+	}, lines[0].ContextMap(), "the line of the switch to another compressor model: its listing applies")
+	assert.Equal(t, map[string]interface{}{
+		"agent": "compressor-logger", "provider": "openai", "model": "served-compressor",
+		"dedicated": true, "served_window_tokens": int64(30000), "compressor_rebuilt": true,
+	}, lines[1].ContextMap(), "the line of the switch back to the configured compressor model")
+	assert.Equal(t, map[string]interface{}{
+		"agent": "compressor-logger", "provider": "anthropic", "model": "claude-switch-base",
+		"dedicated": false, "served_window_tokens": int64(150000), "compressor_rebuilt": true,
+	}, lines[2].ContextMap(), "the line of the switch to no dedicated compressor: the agent's own model and its served window")
+	assert.Empty(t, logs.FilterMessageSnippet("agent model switched").All(), "a compressor switch is not an agent-model switch")
+}
+
+// A dedicated compressor LLM is not the agent's model: a switch of the
+// agent's model leaves the compressor and memory's reranking provider as
+// they are, and still moves the window.
+func TestModelSwitch_DedicatedCompressorStays(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base"}
+	dedicated := &switchClient{provider: "anthropic", model: "claude-switch-compressor"}
+	small := &switchClient{provider: "ollama", model: "llama3.1:8b", sends: 16000}
+	ag := switchTestAgent(t, base, WithCompressorLLM(dedicated))
+	before := ag.memory.compressor
+	s := ag.memory.GetOrCreateSession(context.Background(), "s")
+
+	ag.SetLLMProvider(small)
+
+	assert.Same(t, before, ag.memory.compressor, "the dedicated compressor is not rebuilt")
+	llm, _ := compressorModel(t, ag.memory.compressor)
+	assert.Same(t, dedicated, llm, "the compressor stays on its own model")
+	assert.Same(t, dedicated, ag.memory.llmProvider, "reranking stays on the compressor model")
+	w, _ := sessionLimits(t, s)
+	assert.Equal(t, modelWindow(small.provider, small.model, 0), w, "the window follows the agent's model")
+}
+
+// A compressor an embedder set on the agent's memory is never replaced by a
+// switch; only the one the agent built is.
+func TestModelSwitch_EmbedderCompressorStays(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base"}
+	ag := switchTestAgent(t, base)
+	own := NewLLMCompressor(nil)
+	ag.memory.SetCompressor(own)
+
+	ag.SetLLMProvider(&switchClient{provider: "ollama", model: "llama3.1:8b"})
+
+	assert.Same(t, own, ag.memory.compressor, "the embedder's compressor stays")
+}
+
+// A switch of the compressor role rebuilds the compressor on the new
+// compressor model; clearing the role puts it back on the agent's model.
+func TestModelSwitch_CompressorRoleRebuildsTheCompressor(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base"}
+	dedicated := &switchClient{provider: "anthropic", model: "claude-switch-compressor"}
+	ag := switchTestAgent(t, base)
+
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, dedicated)
+	llm, served := compressorModel(t, ag.memory.compressor)
+	assert.Same(t, dedicated, llm, "the compressor runs on the new compressor model")
+	assert.Zero(t, served, "a dedicated compressor has no served window")
+
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, nil)
+	llm, served = compressorModel(t, ag.memory.compressor)
+	assert.Same(t, base, llm, "clearing the role puts the compressor on the agent's model")
+	assert.Equal(t, 150000, served, "with the agent's served window")
+}
+
+// Switches while turns run and sessions are created: run with -race. Two
+// switch goroutines race each other, so the end state must be one client's
+// throughout: the agent's client, memory's compressor and reranking provider,
+// and every session's window, including sessions created during the
+// switches.
+func TestModelSwitch_WhileATurnRuns(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base", toolTurns: 2}
+	small := &switchClient{provider: "ollama", model: "llama3.1:8b", sends: 16000, toolTurns: 2}
+	ag := switchTestAgent(t, base)
+	ag.RegisterTool(&shuttle.MockTool{
+		MockName: "rows",
+		MockExecute: func(_ context.Context, _ map[string]interface{}) (*shuttle.Result, error) {
+			return &shuttle.Result{Success: true, Data: "row 1\nrow 2"}, nil
+		},
+	})
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for g := 0; g < 2; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if (i+g)%2 == 0 {
+					ag.SetLLMProvider(small)
+				} else {
+					ag.SetLLMProvider(base)
+				}
+			}
+		}(g)
+	}
+	var created sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		created.Add(1)
+		go func(i int) {
+			defer created.Done()
+			ag.memory.GetOrCreateSession(ctx, "made-"+string(rune('a'+i)))
+		}(i)
+	}
+	for i := 0; i < 3; i++ {
+		_, err := ag.Chat(ctx, "turn", "list the rows")
+		require.NoError(t, err, "a turn runs while the model switches")
+	}
+	created.Wait()
+	close(stop)
+	wg.Wait()
+
+	final := ag.currentLLM()
+	want := 200000
+	if final == LLMProvider(small) {
+		want = modelWindow(small.provider, small.model, 0)
+	}
+	llm, _ := compressorModel(t, ag.memory.compressor)
+	assert.Same(t, final, llm, "memory's compressor is on the agent's final client")
+	assert.Same(t, final, ag.memory.llmProvider, "memory's reranking is on the agent's final client")
+	ag.memory.mu.RLock()
+	sessions := make([]*Session, 0, len(ag.memory.sessions))
+	for _, s := range ag.memory.sessions {
+		sessions = append(sessions, s)
+	}
+	ag.memory.mu.RUnlock()
+	require.Len(t, sessions, 21, "the turn's session and the created ones")
+	for _, s := range sessions {
+		w, _ := sessionLimits(t, s)
+		assert.Equal(t, want, w, "session %s has the final client's window", s.ID)
+	}
+}
+
+// getOrCreate builds a new session from a snapshot, outside the lock. A
+// switch that lands during that build must still reach the session: it is
+// brought up to date before it is cached. The system prompt function runs
+// inside the build, so the switch is made from there.
+func TestModelSwitch_SessionBuiltAcrossASwitchTakesTheNewModel(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base"}
+	small := &switchClient{provider: "ollama", model: "llama3.1:8b", sends: 16000}
+	ag := switchTestAgent(t, base)
+	var once sync.Once
+	ag.memory.SetSystemPromptFunc(func(context.Context) string {
+		once.Do(func() { ag.SetLLMProvider(small) })
+		return "ROM"
+	})
+
+	s := ag.memory.GetOrCreateSession(context.Background(), "built-across")
+
+	w, _ := sessionLimits(t, s)
+	assert.Equal(t, modelWindow(small.provider, small.model, 0), w, "the session has the new model's window")
+	sm := s.SegmentedMem.(*SegmentedMemory)
+	sm.mu.RLock()
+	comp := sm.compressor
+	sm.mu.RUnlock()
+	llm, _ := compressorModel(t, comp)
+	assert.Same(t, small, llm, "the session's compressor is on the new model")
+}
+
+// compressor_llm.max_model_context_tokens describes the configured
+// compressor model only: a compressor role switch to another model drops
+// it, and a switch back applies it again.
+func TestModelSwitch_CompressorServedWindowFollowsTheConfiguredCompressor(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base"}
+	dedicated := &switchClient{provider: "openai", model: "served-compressor"}
+	other := &switchClient{provider: "anthropic", model: "claude-switch-other"}
+	ag := switchTestAgent(t, base, WithCompressorLLM(dedicated), func(a *Agent) {
+		a.config.CompressorMaxModelContextTokens = 30000
+	})
+	llm, served := compressorModel(t, ag.memory.compressor)
+	require.Same(t, dedicated, llm, "precondition: the dedicated compressor")
+	assert.Equal(t, 30000, served, "the configured compressor's served window")
+
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, other)
+	_, served = compressorModel(t, ag.memory.compressor)
+	assert.Zero(t, served, "another compressor model uses its listing")
+
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, dedicated)
+	_, served = compressorModel(t, ag.memory.compressor)
+	assert.Equal(t, 30000, served, "the configured compressor model gets its served window again")
 }

@@ -133,6 +133,24 @@ type Agent struct {
 	classifierLLM   LLMProvider // For intent classification / pattern selection
 	compressorLLM   LLMProvider // For memory compression / semantic search reranking
 
+	// Model switch state (switchAgentLLM and switchCompressorLLM in
+	// agent.go). modelSwitchMu serializes the switches, so two of them
+	// cannot leave the client of one and the memory state of the other.
+	// builtCompressor is the compressor NewAgent
+	// built (on compressorLLM, else on llm); a switch rebuilds it, and never
+	// a compressor an embedder set. baseProvider and baseModel name the
+	// client the agent was built with: Config.MaxModelContextTokens describes
+	// that client's server only. The last three are guarded by mu.
+	modelSwitchMu   sync.Mutex
+	builtCompressor MemoryCompressor
+	baseProvider    string
+	baseModel       string
+	// baseCompressorProvider and baseCompressorModel name the dedicated
+	// compressor the agent was built with (empty without one):
+	// Config.CompressorMaxModelContextTokens describes that model only.
+	baseCompressorProvider string
+	baseCompressorModel    string
+
 	// Decision layer (pkg/decision). decisionCfg and decisionShadowStore come
 	// from WithDecisionConfig; initDecisionRouter builds decisionRouter and
 	// decisionRecorder from them after options are applied. decisionWG tracks
@@ -405,6 +423,13 @@ type Config struct {
 	// num_ctx). Less the reply reservation, it is the ceiling a step in flight
 	// is fitted to before the send (0 = the model's listed window).
 	MaxModelContextTokens int
+
+	// CompressorMaxModelContextTokens is MaxModelContextTokens for the
+	// dedicated compressor model (compressor_llm.max_model_context_tokens):
+	// the window it is served with when below its listing. The compressor's
+	// largest input (CompressorWindow) is it less the client's max_tokens,
+	// so a fold chunks to it (0 = the compressor model's listed window).
+	CompressorMaxModelContextTokens int
 
 	// ReservedOutputTokens is the number of tokens reserved for model output (0 = use defaults, typically 10%)
 	ReservedOutputTokens int

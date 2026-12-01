@@ -202,6 +202,10 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 		return a.getSystemPrompt(ctx)
 	})
 
+	// This agent runs on its configured client: a Memory handed on from an
+	// agent that switched models must not keep that switch's limits.
+	a.memory.forgetModelSwitch()
+
 	// Set context limits for memory (if configured)
 	if a.config.MaxContextTokens > 0 || a.config.ReservedOutputTokens > 0 {
 		a.memory.SetContextLimits(a.config.MaxContextTokens, a.config.ReservedOutputTokens)
@@ -259,9 +263,23 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 				// is the agent's. (No == on providers: a value-type provider
 				// with a slice field panics when compared.)
 				caller.servedWindow = a.config.MaxModelContextTokens
+			} else {
+				// A dedicated compressor model: its own served window
+				// (compressor_llm.max_model_context_tokens), else its listing.
+				caller.servedWindow = a.config.CompressorMaxModelContextTokens
 			}
-			a.memory.SetCompressor(NewLLMCompressor(caller))
+			a.builtCompressor = NewLLMCompressor(caller)
+			a.memory.SetCompressor(a.builtCompressor)
 		}
+	}
+	// The client the agent is built with: llm.max_model_context_tokens
+	// describes its server, and a runtime switch back to it restores the
+	// limits set on the Memory (switchLimitsLocked).
+	if a.llm != nil {
+		a.baseProvider, a.baseModel = a.llm.Name(), a.llm.Model()
+	}
+	if a.compressorLLM != nil {
+		a.baseCompressorProvider, a.baseCompressorModel = a.compressorLLM.Name(), a.compressorLLM.Model()
 	}
 
 	// Set shared memory on executor so large tool results are stored in the same store
@@ -1557,7 +1575,7 @@ func (a *Agent) checkAndRegisterTaskBoardTool() {
 		return
 	}
 
-	tbTool := NewTaskBoardTool(a.taskManager, a.taskDecomposer, a.GetID(), a.llm, a.taskBoardConfig)
+	tbTool := NewTaskBoardTool(a.taskManager, a.taskDecomposer, a.GetID(), a.currentLLM(), a.taskBoardConfig)
 	a.tools.Register(tbTool)
 }
 
@@ -3500,7 +3518,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			llmResp = &LLMResponse{Content: scripted, StopReason: "end_turn"}
 			providerCalled = false
 		} else {
-			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.llm.Model()); intentErr != nil {
+			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.currentLLM().Model()); intentErr != nil {
 				return nil, fmt.Errorf("recording LLM call intent: %w", intentErr)
 			}
 			llmResp, err = sendChat(tools)
@@ -4711,8 +4729,8 @@ func advertisedToolsDigest(tools []shuttle.Tool) [sha256.Size]byte {
 func (a *Agent) setAdvertisedTools(segMem *SegmentedMemory, tools []shuttle.Tool) {
 	segMem.SetAdvertisedToolsBytes(advertisedToolsBytes(tools))
 	model := ""
-	if a.llm != nil {
-		model = a.llm.Model()
+	if client := a.currentLLM(); client != nil {
+		model = client.Model()
 	}
 	segMem.SetRequestIdentity(model, advertisedToolsDigest(tools))
 }
@@ -4805,10 +4823,9 @@ func (c thinkingOffContext) Value(key any) any { return c.values.Value(key) }
 // the provider then refuses, which ends the turn on a provider that does not
 // label the refusal. A client that does not report (an embedder's own
 // provider) leaves Config.MaxTokens. Returns 0 when neither states one.
-func (a *Agent) wireMaxTokens() int {
-	a.mu.RLock()
-	client := a.llm
-	a.mu.RUnlock()
+// fitStepToWindow passes the client it read, so one send's figures all
+// come from one client.
+func (a *Agent) wireMaxTokens(client LLMProvider) int {
 	if r, ok := client.(types.MaxTokensReporter); ok {
 		if n := r.MaxTokens(); n > 0 {
 			return n
@@ -4841,18 +4858,27 @@ func (a *Agent) fitStepToWindow(ctx Context, session *Session, noteKey string, e
 	// it (wireMaxTokens), else the builder's figure stands. When neither
 	// states one, it is the fold's reservation, the larger of the config's and
 	// the memory's.
-	reserved := a.wireMaxTokens()
+	// One read of the client and its served window: a runtime model switch
+	// must not give this check one model's max_tokens and another's window.
+	a.mu.RLock()
+	client := a.llm
+	servedWindow := a.servedWindowLocked(client)
+	a.mu.RUnlock()
+	reserved := a.wireMaxTokens(client)
 	if reserved <= 0 {
 		reserved = a.config.ReservedOutputTokens
 		if r := segMem.ReservedOutputTokens(); r > reserved {
 			reserved = r
 		}
 	}
-	provider, model := a.GetLLMProviderName(), a.GetLLMModel()
+	provider, model := "", ""
+	if client != nil {
+		provider, model = client.Name(), client.Model()
+	}
 	// A model nothing lists, with no window configured, has no ceiling here:
 	// the memory's default window is loom's own figure, not the provider's,
 	// and the refusal path answers as it did before this change.
-	ceiling := ProviderPromptCeiling(provider, model, reserved, a.config.MaxContextTokens, a.config.MaxModelContextTokens)
+	ceiling := ProviderPromptCeiling(provider, model, reserved, a.config.MaxContextTokens, servedWindow)
 	count := segMem.StepSendCount(extraBytes, ceiling, unsampledStepCalibration(provider, model))
 	if ceiling <= 0 || count <= ceiling {
 		return false
@@ -5538,10 +5564,7 @@ func (a *Agent) rerankMemoriesLLM(ctx context.Context, userMessage string, candi
 	sb.WriteString("comma-separated. Example: 1,3,7\n")
 	sb.WriteString("If none are relevant, return: none")
 
-	llmProvider := a.llm
-	if a.compressorLLM != nil {
-		llmProvider = a.compressorLLM
-	}
+	llmProvider := a.compressorOrAgentLLM()
 
 	resp, err := llmProvider.Chat(rerankCtx, []types.Message{
 		{Role: "user", Content: sb.String()},
@@ -5594,10 +5617,7 @@ func (a *Agent) extractSearchQuery(ctx context.Context, userMessage string) (que
 			"Message: %s\n\nSearch query:", userMessage)
 
 	// Use compressor LLM if available (cheaper/faster), otherwise main LLM.
-	llmProvider := a.llm
-	if a.compressorLLM != nil {
-		llmProvider = a.compressorLLM
-	}
+	llmProvider := a.compressorOrAgentLLM()
 
 	resp, err := llmProvider.Chat(extractCtx, []types.Message{
 		{Role: "user", Content: prompt},
@@ -6238,16 +6258,205 @@ func (a *Agent) GetLLMModel() string {
 // SetLLMProvider switches the main LLM provider for this agent.
 // This allows mid-session model switching while preserving conversation context.
 // The new provider will be used for all future LLM calls in all sessions.
-// Only updates memory's LLM provider if no dedicated compressor LLM is set.
+// Memory follows the new model (switchAgentLLM): its window and reply
+// reservation, and, when no dedicated compressor LLM is set, its reranking
+// provider and the compressor the agent built.
 func (a *Agent) SetLLMProvider(llm LLMProvider) {
+	a.switchAgentLLM(llm, nil)
+}
+
+// currentLLM returns the agent's client under the read lock. A runtime model
+// switch replaces the client while a turn runs, so the turn reads it through
+// here, once per use, and never reads a.llm without the lock.
+func (a *Agent) currentLLM() LLMProvider {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.llm
+}
+
+// compressorOrAgentLLM returns the dedicated compressor LLM, else the agent's
+// client, under the read lock. Memory reranking, query distillation and the
+// graph-memory extractors use it.
+func (a *Agent) compressorOrAgentLLM() LLMProvider {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.compressorLLM != nil {
+		return a.compressorLLM
+	}
+	return a.llm
+}
+
+// isBaseClientLocked reports whether client is the provider and model the
+// agent was built with. The caller holds a.mu.
+func (a *Agent) isBaseClientLocked(client LLMProvider) bool {
+	return client != nil && client.Name() == a.baseProvider && client.Model() == a.baseModel
+}
+
+// servedWindowLocked is llm.max_model_context_tokens for client when client
+// is the model the agent was built with, else 0: the setting describes the
+// configured server, and another model's server is not known, so its listing
+// applies. The caller holds a.mu.
+func (a *Agent) servedWindowLocked(client LLMProvider) int {
+	if a.config.MaxModelContextTokens > 0 && a.isBaseClientLocked(client) {
+		return a.config.MaxModelContextTokens
+	}
+	return 0
+}
+
+// switchLimitsLocked returns the rule that gives memory's window and reply
+// reservation for client. The rule takes the limits the Memory's owner set
+// with Memory.SetContextLimits (0 = not set): NewAgent applies the agent
+// Config's max_context_tokens and reserved_output_tokens through it, and an
+// embedder may set limits on the Memory alone and leave the Config at zero.
+// Memory.applyModelUpdate calls the rule under the Memory's lock, so the
+// rule reads no agent state and takes no lock.
+//
+// For the client the agent was built with, the rule returns the owner's pair
+// unchanged, as at construction: a switch to the configured model never
+// changes what the owner set, and a zero stays "not set" (the memory applies
+// its defaults). For another client, the window is the owner's window (or
+// the memory default) capped at the window the model is listed with
+// (modelWindow), and the reservation is the construction rule
+// (EffectiveOutputReservation) with the max_tokens the client reports
+// (types.MaxTokensReporter); the owner's reservation was sized for the
+// configured model and is not applied to another one. The caller holds a.mu.
+func (a *Agent) switchLimitsLocked(client LLMProvider) func(ownerWindow, ownerReserved int) (window, reserved int) {
+	if client == nil || a.isBaseClientLocked(client) {
+		return func(ownerWindow, ownerReserved int) (int, int) {
+			return ownerWindow, ownerReserved
+		}
+	}
+	provider, model := client.Name(), client.Model()
+	listed := modelWindow(provider, model, 0)
+	sends := 0
+	if r, ok := client.(types.MaxTokensReporter); ok {
+		sends = r.MaxTokens()
+	}
+	return func(ownerWindow, _ int) (int, int) {
+		window := ownerWindow
+		if window <= 0 {
+			window = defaultContextWindowTokens
+		}
+		if listed > 0 && listed < window {
+			window = listed
+		}
+		return window, EffectiveOutputReservation(provider, model, sends, 0, window)
+	}
+}
+
+// rebuiltCompressorLocked returns a compressor like the one NewAgent built,
+// on llm, with servedWindow, or nil when the agent built none (no prompt
+// registry, or no LLM at construction) or llm is nil. The caller holds a.mu.
+func (a *Agent) rebuiltCompressorLocked(llm LLMProvider, servedWindow int) MemoryCompressor {
+	if a.builtCompressor == nil || llm == nil || a.prompts == nil {
+		return nil
+	}
+	caller := newPromptRegistryCompressor(llm, a.prompts)
+	caller.servedWindow = servedWindow
+	return NewLLMCompressor(caller)
+}
+
+// switchAgentLLM is the one path of every runtime switch of the agent's own
+// model: SetLLMProvider, SetLLMProviderForRole for the agent role, and
+// SetActiveProvider (activeName set). It sets the client, then brings memory
+// to the new model: the window and reservation (switchLimitsLocked) and,
+// when no dedicated compressor LLM is set, the reranking provider and the
+// compressor the agent built, rebuilt on the new client. A dedicated
+// compressor stays as it is.
+//
+// modelSwitchMu serializes switches, so two cannot interleave. Memory is
+// called after a.mu is released: memory calls back into the agent (the
+// system prompt) while it holds its own lock. Memory changes each session in
+// one critical section; a turn's next LLM call uses the new client.
+func (a *Agent) switchAgentLLM(llm LLMProvider, activeName *string) {
+	a.modelSwitchMu.Lock()
+	defer a.modelSwitchMu.Unlock()
+
 	a.mu.Lock()
 	a.llm = llm
-	compressorSet := a.compressorLLM != nil
-	a.mu.Unlock()
-	// Only update memory's LLM provider if no dedicated compressor exists
-	if a.memory != nil && !compressorSet {
-		a.memory.SetLLMProvider(llm)
+	if activeName != nil {
+		a.activeProviderName = *activeName
 	}
+	u := memoryModelUpdate{limits: a.switchLimitsLocked(llm)}
+	if a.compressorLLM == nil {
+		u.llm = llm
+		if c := a.rebuiltCompressorLocked(llm, a.servedWindowLocked(llm)); c != nil {
+			u.replaces, u.compressor = a.builtCompressor, c
+			a.builtCompressor = c
+		}
+	}
+	mem := a.memory
+	name := a.config.Name
+	a.mu.Unlock()
+
+	if mem == nil {
+		return
+	}
+	change := mem.applyModelUpdate(u)
+	provider, model := "", ""
+	if llm != nil {
+		provider, model = llm.Name(), llm.Model()
+	}
+	// One line for each switch: what the agent runs on now, and what the
+	// fold and the step check budget against before and after.
+	mem.log().Info("agent model switched; memory follows the new model",
+		zap.String("agent", name),
+		zap.String("provider", provider),
+		zap.String("model", model),
+		zap.Int("window_tokens_before", change.windowBefore),
+		zap.Int("window_tokens", change.window),
+		zap.Int("reserved_output_tokens_before", change.reservedBefore),
+		zap.Int("reserved_output_tokens", change.reserved))
+}
+
+// switchCompressorLLM sets the dedicated compressor LLM (nil clears it, and
+// the agent's own model compresses again) and rebuilds the compressor the
+// agent built on it. Memory's window stays: it follows the agent's model.
+// SetLLMProviderForRole calls it for the compressor role. It writes one line
+// on the Memory's logger with the model and the compressor's served window.
+func (a *Agent) switchCompressorLLM(llm LLMProvider) {
+	a.modelSwitchMu.Lock()
+	defer a.modelSwitchMu.Unlock()
+
+	a.mu.Lock()
+	a.compressorLLM = llm
+	target, served := llm, 0
+	if llm != nil && a.config.CompressorMaxModelContextTokens > 0 &&
+		llm.Name() == a.baseCompressorProvider && llm.Model() == a.baseCompressorModel {
+		// The configured compressor model again: its served window applies.
+		served = a.config.CompressorMaxModelContextTokens
+	}
+	if target == nil {
+		target, served = a.llm, a.servedWindowLocked(a.llm)
+	}
+	u := memoryModelUpdate{llm: target}
+	if c := a.rebuiltCompressorLocked(target, served); c != nil {
+		u.replaces, u.compressor = a.builtCompressor, c
+		a.builtCompressor = c
+	}
+	rebuilt := u.compressor != nil
+	mem := a.memory
+	name := a.config.Name
+	a.mu.Unlock()
+
+	if mem == nil {
+		return
+	}
+	mem.applyModelUpdate(u)
+	provider, model := "", ""
+	if target != nil {
+		provider, model = target.Name(), target.Model()
+	}
+	// One line for each switch, like the agent-model switch: the model the
+	// fold compressor calls now, and the window it is served with, which
+	// bounds every fold input (0 = the model's listing).
+	mem.log().Info("compressor model switched",
+		zap.String("agent", name),
+		zap.String("provider", provider),
+		zap.String("model", model),
+		zap.Bool("dedicated", llm != nil),
+		zap.Int("served_window_tokens", served),
+		zap.Bool("compressor_rebuilt", rebuilt))
 }
 
 // GetLLMForRole returns the LLM provider for a specific role.
@@ -6313,9 +6522,20 @@ func (a *Agent) GetLLMForRoleStrict(role loomv1.LLMRole) (LLMProvider, bool) {
 }
 
 // SetLLMProviderForRole sets the LLM provider for a specific role.
-// For COMPRESSOR role, also updates memory's LLM provider.
-// For AGENT/UNSPECIFIED role, delegates to SetLLMProvider.
+// For COMPRESSOR role, also updates memory's LLM provider and rebuilds the
+// compressor the agent built (switchCompressorLLM).
+// For AGENT/UNSPECIFIED role, takes the SetLLMProvider path (switchAgentLLM).
 func (a *Agent) SetLLMProviderForRole(role loomv1.LLMRole, llm LLMProvider) {
+	switch role {
+	case loomv1.LLMRole_LLM_ROLE_COMPRESSOR:
+		a.switchCompressorLLM(llm)
+		return
+	case loomv1.LLMRole_LLM_ROLE_AGENT, loomv1.LLMRole_LLM_ROLE_UNSPECIFIED:
+		a.switchAgentLLM(llm, nil)
+		return
+	case loomv1.LLMRole_LLM_ROLE_JUDGE, loomv1.LLMRole_LLM_ROLE_ORCHESTRATOR, loomv1.LLMRole_LLM_ROLE_CLASSIFIER:
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -6332,17 +6552,8 @@ func (a *Agent) SetLLMProviderForRole(role loomv1.LLMRole, llm LLMProvider) {
 			llmClassifier := patterns.NewLLMIntentClassifier(llmClassifierConfig)
 			a.orchestrator.SetIntentClassifier(llmClassifier)
 		}
-	case loomv1.LLMRole_LLM_ROLE_COMPRESSOR:
-		a.compressorLLM = llm
-		if a.memory != nil {
-			a.memory.SetLLMProvider(llm)
-		}
-	case loomv1.LLMRole_LLM_ROLE_AGENT, loomv1.LLMRole_LLM_ROLE_UNSPECIFIED:
-		a.llm = llm
-		// Only update memory if no dedicated compressor
-		if a.memory != nil && a.compressorLLM == nil {
-			a.memory.SetLLMProvider(llm)
-		}
+	case loomv1.LLMRole_LLM_ROLE_COMPRESSOR, loomv1.LLMRole_LLM_ROLE_AGENT, loomv1.LLMRole_LLM_ROLE_UNSPECIFIED:
+		// Handled above, through the model-switch path.
 	}
 }
 
@@ -6524,15 +6735,26 @@ func (a *Agent) GetActiveProviderName() string {
 // SetActiveProvider switches to a named provider from the pool.
 // Returns an error if the name is not in the pool or not in the allowed list.
 func (a *Agent) SetActiveProvider(name string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.mu.RLock()
+	provider, err := a.poolProviderLocked(name)
+	a.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	a.switchAgentLLM(provider, &name)
+	return nil
+}
 
+// poolProviderLocked returns the pool entry name, or an error when there is
+// no pool, the name is not in it, or the allowed list excludes it.
+// SetActiveProvider calls it. The caller holds a.mu.
+func (a *Agent) poolProviderLocked(name string) (LLMProvider, error) {
 	if a.providerPool == nil {
-		return fmt.Errorf("provider pool not configured")
+		return nil, fmt.Errorf("provider pool not configured")
 	}
 	provider, ok := a.providerPool[name]
 	if !ok {
-		return fmt.Errorf("provider %q not found in pool", name)
+		return nil, fmt.Errorf("provider %q not found in pool", name)
 	}
 	// Check allowed list if restricted
 	if len(a.allowedProviders) > 0 {
@@ -6544,16 +6766,10 @@ func (a *Agent) SetActiveProvider(name string) error {
 			}
 		}
 		if !allowed {
-			return fmt.Errorf("provider %q not in allowed providers list", name)
+			return nil, fmt.Errorf("provider %q not in allowed providers list", name)
 		}
 	}
-	a.llm = provider
-	a.activeProviderName = name
-	// Update memory's LLM provider if no dedicated compressor
-	if a.memory != nil && a.compressorLLM == nil {
-		a.memory.SetLLMProvider(provider)
-	}
-	return nil
+	return provider, nil
 }
 
 // SetProviderPool configures the named provider pool and optional active provider.

@@ -236,18 +236,7 @@ func NewSegmentedMemory(romContent string, maxContextTokens, reservedOutputToken
 // percentages of usable context; a missing or inverted pair falls back to
 // 90/60.
 func NewSegmentedMemoryWithCompression(romContent string, maxContextTokens, reservedOutputTokens int, profile CompressionProfile) *SegmentedMemory {
-	// Use defaults if not specified (backwards compatibility)
-	if maxContextTokens == 0 {
-		maxContextTokens = 200000 // Claude Sonnet 4.5 default
-	}
-	if reservedOutputTokens == 0 {
-		reservedOutputTokens = maxContextTokens / 10 // 10% of the window, not a flat 20K
-	}
-	// Reserve must leave a positive working budget. Cap the reserve at half
-	// the window on small/misconfigured limits.
-	if reservedOutputTokens >= maxContextTokens {
-		reservedOutputTokens = maxContextTokens / 2
-	}
+	maxContextTokens, reservedOutputTokens = normalizeContextLimits(maxContextTokens, reservedOutputTokens)
 
 	// Initialize token counter and budget
 	tokenCounter := GetTokenCounter()
@@ -283,13 +272,69 @@ func NewSegmentedMemoryWithCompression(romContent string, maxContextTokens, rese
 // the lock, so the compile never reads the registry. A compressor without a
 // registry gives the shipped text.
 func (sm *SegmentedMemory) SetCompressor(compressor MemoryCompressor) {
-	heading := strings.TrimSpace(foldPromptText(context.Background(), compressor, summaryRowHeadingKey))
-	caveat := strings.TrimSpace(foldPromptText(context.Background(), compressor, summaryRowCaveatKey))
+	heading, caveat := compressorFraming(compressor)
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.compressor = compressor
 	sm.summaryHeading = heading
 	sm.summaryCaveat = caveat
+}
+
+// defaultContextWindowTokens is the window a memory budgets against when
+// none is configured (max_context_tokens unset).
+const defaultContextWindowTokens = 200000
+
+// normalizeContextLimits applies the memory's defaults to a window and a
+// reply reservation: an unset window is defaultContextWindowTokens, an unset
+// reservation is a tenth of the window, and the reservation never takes more
+// than half the window. NewSegmentedMemoryWithCompression and adoptModel
+// call it, so a switched session and a new one agree.
+func normalizeContextLimits(maxContextTokens, reservedOutputTokens int) (int, int) {
+	if maxContextTokens <= 0 {
+		maxContextTokens = defaultContextWindowTokens
+	}
+	if reservedOutputTokens <= 0 {
+		reservedOutputTokens = maxContextTokens / 10 // 10% of the window, not a flat 20K
+	}
+	// Reserve must leave a positive working budget. Cap the reserve at half
+	// the window on small/misconfigured limits.
+	if reservedOutputTokens >= maxContextTokens {
+		reservedOutputTokens = maxContextTokens / 2
+	}
+	return maxContextTokens, reservedOutputTokens
+}
+
+// adoptModel replaces, in one critical section, what the session takes from
+// the agent's model: the reranking provider (llm, nil keeps it), the fold
+// compressor with its framing text (compressor, nil keeps it) and the
+// window and reply reservation (when setLimits). Memory.applyModelUpdate
+// calls it on a runtime model switch, so a fold or a compile sees the old
+// set or the new set, never a mix. The framing text is resolved by the
+// caller, outside the lock, as SetCompressor does.
+func (sm *SegmentedMemory) adoptModel(llm LLMProvider, compressor MemoryCompressor, heading, caveat string, setLimits bool, window, reserved int) {
+	window, reserved = normalizeContextLimits(window, reserved)
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if llm != nil {
+		sm.llmProvider = llm
+	}
+	if compressor != nil {
+		sm.compressor = compressor
+		sm.summaryHeading = heading
+		sm.summaryCaveat = caveat
+	}
+	if setLimits {
+		sm.tokenBudget.SetLimits(window, reserved)
+	}
+}
+
+// compressorFraming resolves the summary row's framing text from
+// compressor's prompt registry (the shipped text without one). SetCompressor
+// and the model switch call it before they take a lock.
+func compressorFraming(compressor MemoryCompressor) (heading, caveat string) {
+	heading = strings.TrimSpace(foldPromptText(context.Background(), compressor, summaryRowHeadingKey))
+	caveat = strings.TrimSpace(foldPromptText(context.Background(), compressor, summaryRowCaveatKey))
+	return heading, caveat
 }
 
 // SetSharedMemory sets the shared memory store (backs explicit shared_memory tools).

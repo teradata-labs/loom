@@ -233,14 +233,7 @@ func EffectiveOutputReservation(provider, model string, configuredMaxTokens, con
 // only when none was resolved is one derived from the listing. Returns 0 when
 // no window is known.
 func ProviderPromptCeiling(provider, model string, reserved, configuredWindow, servedWindow int) int {
-	window := 0
-	if servedWindow > 0 {
-		window = servedWindow
-	} else if info := catalog.Lookup(provider, model); info != nil && info.ContextWindow > 0 {
-		window = int(info.ContextWindow)
-	} else if limits := GetModelContextLimits(model); limits != nil {
-		window = limits.MaxContextTokens
-	}
+	window := modelWindow(provider, model, servedWindow)
 	if window <= 0 {
 		window = configuredWindow
 	}
@@ -254,6 +247,24 @@ func ProviderPromptCeiling(provider, model string, reserved, configuredWindow, s
 		reserved = window / 2
 	}
 	return window - reserved
+}
+
+// modelWindow is the window provider+model is served with: servedWindow
+// (max_model_context_tokens) when set, else the catalog's listing, else the
+// prefix-matched table's. Returns 0 when nothing knows the model.
+// ProviderPromptCeiling and the runtime model switch (switchLimitsLocked)
+// call it, so both read one rule.
+func modelWindow(provider, model string, servedWindow int) int {
+	if servedWindow > 0 {
+		return servedWindow
+	}
+	if info := catalog.Lookup(provider, model); info != nil && info.ContextWindow > 0 {
+		return int(info.ContextWindow)
+	}
+	if limits := GetModelContextLimits(model); limits != nil {
+		return limits.MaxContextTokens
+	}
+	return 0
 }
 
 // ResolveContextLimits determines the context limits to use, with fallback precedence:
