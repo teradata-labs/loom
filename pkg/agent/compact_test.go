@@ -401,3 +401,80 @@ func TestCompact_APanicLeavesNoRuleForALaterFold(t *testing.T) {
 	assert.Empty(t, sm.compactFocus)
 	assert.False(t, sm.reliefInFlight)
 }
+
+// sizeRecordingLLM is a compressor model that records the size, as
+// tokenFigure counts it, of each conversation text it is asked to summarise.
+type sizeRecordingLLM struct {
+	fixedLLM
+	mu     sync.Mutex
+	inputs []int
+}
+
+func (l *sizeRecordingLLM) Chat(_ context.Context, msgs []Message, _ []shuttle.Tool) (*LLMResponse, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, m := range msgs {
+		if m.Role == "user" {
+			n += len(m.Content)
+		}
+	}
+	l.inputs = append(l.inputs, tokenFigure(n))
+	return &LLMResponse{Content: fmt.Sprintf("SUMMARY %d: kept the settled SQL", len(l.inputs))}, nil
+}
+
+// A dedicated compressor served below its listing (vLLM --max-model-len)
+// states its window in compressor_llm.max_model_context_tokens. The agent
+// file's value reaches the compressor (RegistryAgentConfig, NewAgent), and a
+// CompactSession chunks to it, less the compressor client's max_tokens. With
+// no setting the listing (200K for this model) applies and one call is made.
+func TestCompactSession_ChunksToTheCompressorServedWindow(t *testing.T) {
+	const model = "claude-haiku-4-5-20251001"
+	require.NotNil(t, catalog.Lookup("anthropic", model), "the catalog lists the model the test uses")
+	for _, tc := range []struct {
+		name      string
+		line      string
+		served    int32
+		wantLimit int
+		chunked   bool
+	}{
+		{"served window set", "    max_model_context_tokens: 6000\n", 6000, 6000 - 1000, true},
+		{"served window unset", "", 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pb, err := LoadConfigFromString(`
+agent:
+  name: compressor-window
+  compressor_llm:
+    provider: anthropic
+    model: ` + model + "\n" + tc.line)
+			require.NoError(t, err, "the agent file loads")
+			require.Equal(t, tc.served, pb.GetCompressorLlm().GetMaxModelContextTokens(), "the YAML key reaches the proto")
+			cfg := RegistryAgentConfig(pb, nil)
+			cfg.PatternConfig = DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+
+			comp := &sizeRecordingLLM{fixedLLM: fixedLLM{"anthropic", model, 1000}}
+			reg := &keyedPrompts{values: map[string]string{compactionPromptKey: "Summarise."}}
+			sm := toolTurnMemory(t, 200000, 20000, 12)
+			ag := NewAgent(&mockBackend{}, &capturingLLM{}, WithConfig(cfg), WithPrompts(reg), WithCompressorLLM(comp))
+			session := ag.memory.GetOrCreateSession(context.Background(), "s")
+			session.SegmentedMem = sm
+			sm.SetCompressor(ag.memory.compressor)
+
+			res, err := ag.CompactSession(context.Background(), "s", CompactOptions{KeepTurns: 2})
+			require.NoError(t, err, "the compaction runs")
+			assert.True(t, res.Compacted, "the older turns are folded")
+			comp.mu.Lock()
+			defer comp.mu.Unlock()
+			if !tc.chunked {
+				assert.Len(t, comp.inputs, 1, "with the listing, the region fits in one call")
+				return
+			}
+			require.Greater(t, len(comp.inputs), 1, "the region is folded in chunks")
+			for i, n := range comp.inputs {
+				assert.LessOrEqual(t, n, tc.wantLimit, "compressor input %d is larger than the served window less max_tokens", i)
+			}
+		})
+	}
+}

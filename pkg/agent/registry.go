@@ -730,6 +730,9 @@ func RegistryAgentConfig(config *loomv1.AgentConfig, skillsConfig *skills.Skills
 		agentConfig.MaxModelContextTokens = int(config.Llm.MaxModelContextTokens)
 		agentConfig.MaxTokens = int(config.Llm.MaxTokens)
 	}
+	if c := config.GetCompressorLlm(); c.GetProvider() != "" {
+		agentConfig.CompressorMaxModelContextTokens = int(c.GetMaxModelContextTokens())
+	}
 	agentConfig.EnableSelfHealing = config.Metadata["_enable_self_healing"] != "false"
 	agentConfig.ToolChangeNote = config.Metadata["_tool_change_note"] == "true"
 	ApplyMetadataBehavior(agentConfig, config.Metadata)

@@ -254,6 +254,25 @@ Fallback chain: role-specific LLM -> agent default LLM -> server default LLM.
 
 Each accepts the same `LLMConfigYAML` schema as the main `llm` field.
 
+**Compressor served window.** `compressor_llm.max_model_context_tokens` is the
+window the compressor model is served with when its server caps it below the
+listing (vLLM `--max-model-len`). A fold sends the compressor no more than this
+window less the compressor's `max_tokens`; a larger region is folded in chunks.
+Unset, the compressor model's listed window applies. The YAML loader, the agent
+registry and `looms serve` (start and hot reload) read it. It applies to the
+configured compressor model only: after a runtime switch of the `compressor`
+role to another model, that model's listing applies, and a switch back applies
+the setting again.
+
+```yaml
+spec:
+  compressor_llm:
+    provider: openai
+    model: qwen2.5-7b-instruct
+    max_tokens: 1024
+    max_model_context_tokens: 32768   # vLLM --max-model-len
+```
+
 ```yaml
 spec:
   llm:

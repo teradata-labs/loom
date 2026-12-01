@@ -247,6 +247,10 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 				// is the agent's. (No == on providers: a value-type provider
 				// with a slice field panics when compared.)
 				caller.servedWindow = a.config.MaxModelContextTokens
+			} else {
+				// A dedicated compressor model: its own served window
+				// (compressor_llm.max_model_context_tokens), else its listing.
+				caller.servedWindow = a.config.CompressorMaxModelContextTokens
 			}
 			a.builtCompressor = NewLLMCompressor(caller)
 			a.memory.SetCompressor(a.builtCompressor)
@@ -257,6 +261,9 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	// configured limits (switchLimitsLocked).
 	if a.llm != nil {
 		a.baseProvider, a.baseModel = a.llm.Name(), a.llm.Model()
+	}
+	if a.compressorLLM != nil {
+		a.baseCompressorProvider, a.baseCompressorModel = a.compressorLLM.Name(), a.compressorLLM.Model()
 	}
 
 	// Set shared memory on executor so large tool results are stored in the same store
@@ -5829,6 +5836,11 @@ func (a *Agent) switchCompressorLLM(llm LLMProvider) {
 	a.mu.Lock()
 	a.compressorLLM = llm
 	target, served := llm, 0
+	if llm != nil && a.config.CompressorMaxModelContextTokens > 0 &&
+		llm.Name() == a.baseCompressorProvider && llm.Model() == a.baseCompressorModel {
+		// The configured compressor model again: its served window applies.
+		served = a.config.CompressorMaxModelContextTokens
+	}
 	if target == nil {
 		target, served = a.llm, a.servedWindowLocked(a.llm)
 	}

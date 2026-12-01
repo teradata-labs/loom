@@ -144,6 +144,11 @@ type Agent struct {
 	builtCompressor MemoryCompressor
 	baseProvider    string
 	baseModel       string
+	// baseCompressorProvider and baseCompressorModel name the dedicated
+	// compressor the agent was built with (empty without one):
+	// Config.CompressorMaxModelContextTokens describes that model only.
+	baseCompressorProvider string
+	baseCompressorModel    string
 
 	// Decision layer (pkg/decision). decisionCfg and decisionShadowStore come
 	// from WithDecisionConfig; initDecisionRouter builds decisionRouter and
@@ -413,6 +418,13 @@ type Config struct {
 	// num_ctx). Less the reply reservation, it is the ceiling a step in flight
 	// is fitted to before the send (0 = the model's listed window).
 	MaxModelContextTokens int
+
+	// CompressorMaxModelContextTokens is MaxModelContextTokens for the
+	// dedicated compressor model (compressor_llm.max_model_context_tokens):
+	// the window it is served with when below its listing. The compressor's
+	// largest input (CompressorWindow) is it less the client's max_tokens,
+	// so a fold chunks to it (0 = the compressor model's listed window).
+	CompressorMaxModelContextTokens int
 
 	// ReservedOutputTokens is the number of tokens reserved for model output (0 = use defaults, typically 10%)
 	ReservedOutputTokens int

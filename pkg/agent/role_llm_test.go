@@ -1452,3 +1452,27 @@ func TestModelSwitch_SessionBuiltAcrossASwitchTakesTheNewModel(t *testing.T) {
 	llm, _ := compressorModel(t, comp)
 	assert.Same(t, small, llm, "the session's compressor is on the new model")
 }
+
+// compressor_llm.max_model_context_tokens describes the configured
+// compressor model only: a compressor role switch to another model drops
+// it, and a switch back applies it again.
+func TestModelSwitch_CompressorServedWindowFollowsTheConfiguredCompressor(t *testing.T) {
+	t.Parallel()
+	base := &switchClient{provider: "anthropic", model: "claude-switch-base"}
+	dedicated := &switchClient{provider: "openai", model: "served-compressor"}
+	other := &switchClient{provider: "anthropic", model: "claude-switch-other"}
+	ag := switchTestAgent(t, base, WithCompressorLLM(dedicated), func(a *Agent) {
+		a.config.CompressorMaxModelContextTokens = 30000
+	})
+	llm, served := compressorModel(t, ag.memory.compressor)
+	require.Same(t, dedicated, llm, "precondition: the dedicated compressor")
+	assert.Equal(t, 30000, served, "the configured compressor's served window")
+
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, other)
+	_, served = compressorModel(t, ag.memory.compressor)
+	assert.Zero(t, served, "another compressor model uses its listing")
+
+	ag.SetLLMProviderForRole(loomv1.LLMRole_LLM_ROLE_COMPRESSOR, dedicated)
+	_, served = compressorModel(t, ag.memory.compressor)
+	assert.Equal(t, 30000, served, "the configured compressor model gets its served window again")
+}
