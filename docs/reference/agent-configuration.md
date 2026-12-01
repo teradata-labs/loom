@@ -233,6 +233,12 @@ agent's client. Memory follows the new model in the same call:
 - a switch back to the configured `provider` and `model` restores the
   configured limits and `max_model_context_tokens`.
 
+The configured model is recognised by its `provider` and `model` names. Two
+endpoints with the same names (for example two vLLM servers with different
+`--max-model-len` values) are the same model to the agent: after a switch from
+one to the other, `max_model_context_tokens` and the configured limits still
+apply.
+
 For an embedder: the limits are the ones set on the agent's `Memory` with
 `Memory.SetContextLimits`. `NewAgent` applies `max_context_tokens` and
 `reserved_output_tokens` from the agent `Config` through that call, and an
@@ -635,6 +641,22 @@ These values fail:
 - values that do not form a valid profile, for example
   `critical_threshold_percent` not above `warning_threshold_percent`, or
   `min_l1_messages` above 20.
+
+Before this change only a value of the wrong type failed the load. The others
+did not fail the config:
+
+- an integer outside the int32 range made the loader drop the whole block. The
+  agent ran on the `balanced` defaults, and nothing was logged;
+- values that do not form a valid profile, and a negative
+  `max_failed_fold_rounds`, loaded. The registry and `looms serve` then logged
+  a warning and used the `balanced` defaults for the whole block;
+- a negative value in another integer key was accepted. That key took the
+  profile default, and the rest of the block applied;
+- an unknown `workload_profile` was accepted. It was read as `balanced`, and
+  the rest of the block applied.
+
+The last two were accepted with no log line and are now errors. A file that
+loaded before can fail after the upgrade.
 
 The YAML loader refuses all of these. `ValidateAgentConfig` refuses the same
 values in a config that did not come from a file (the `CreateAgentFromConfig` and
