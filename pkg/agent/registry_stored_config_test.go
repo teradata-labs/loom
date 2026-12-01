@@ -880,3 +880,110 @@ func TestRegistry_sourceFileKey(t *testing.T) {
 		})
 	}
 }
+
+// TestRegistry_LoadAgents_DropsAStoredConfigOnlyAtStartUp covers R11 of the
+// second pre-PR review. LoadAgents runs again at runtime (the .reload trigger
+// of WatchConfigs). By then looms serve has built its agents from the
+// registered configs with agent.NewAgent, which the registry does not see, so
+// a file that fails at runtime must not remove the config of a served agent.
+// The drop applies to the first LoadAgents only; a restart applies it again.
+func TestRegistry_LoadAgents_DropsAStoredConfigOnlyAtStartUp(t *testing.T) {
+	reviewAgents := []string{"review-flow", "review-flow:checker", "review-flow:drafter"}
+
+	tests := []struct {
+		name string
+		// store prepares run 1.
+		store func(t *testing.T, dir string, r *Registry)
+		// breakFile makes a file fail after the start-up load of run 2.
+		breakFile func(t *testing.T, dir string)
+		// served are the agents whose config must stay.
+		served []string
+	}{
+		{
+			name: "an agent with no file, then a failing file that names it",
+			store: func(t *testing.T, _ string, r *Registry) {
+				r.RegisterConfig(createTestAgentConfig("file-less"))
+				_, err := r.CreateAgent(t.Context(), "file-less")
+				require.NoError(t, err, "run 1 must store the file-less agent")
+			},
+			breakFile: func(t *testing.T, dir string) {
+				writeAgentFile(t, dir, "file-less.yaml", fmt.Sprintf(invalidAgent, "file-less"))
+			},
+			served: []string{"file-less"},
+		},
+		{
+			name: "an agent whose file no longer exists, then a failing file that names it",
+			store: func(t *testing.T, dir string, r *Registry) {
+				path := writeAgentFile(t, dir, "first.yaml", fmt.Sprintf(goodAgent, "moved"))
+				require.NoError(t, r.LoadAgents(t.Context()), "run 1 must load")
+				require.NoError(t, os.Remove(path), "the file must be removed before run 2")
+			},
+			breakFile: func(t *testing.T, dir string) {
+				writeAgentFile(t, dir, "second.yaml", fmt.Sprintf(invalidAgent, "moved"))
+			},
+			served: []string{"moved"},
+		},
+		{
+			name: "an agent with no file, then a file with its name that does not parse",
+			store: func(t *testing.T, _ string, r *Registry) {
+				r.RegisterConfig(createTestAgentConfig("file-less"))
+				_, err := r.CreateAgent(t.Context(), "file-less")
+				require.NoError(t, err, "run 1 must store the file-less agent")
+			},
+			breakFile: func(t *testing.T, dir string) {
+				writeAgentFile(t, dir, "file-less.yaml", fmt.Sprintf(unparseableAgent, "file-less"))
+			},
+			served: []string{"file-less"},
+		},
+		{
+			name: "workflow agents whose file no longer exists, then the file again and broken",
+			store: func(t *testing.T, dir string, r *Registry) {
+				path := filepath.Join(dir, "workflows", "review-flow.yaml")
+				require.NoError(t, os.WriteFile(path, []byte(reviewWorkflow), 0o600), "the workflow file must be written")
+				require.NoError(t, r.LoadAgents(t.Context()), "run 1 must load")
+				require.NoError(t, os.Remove(path), "the workflow file must be removed before run 2")
+			},
+			breakFile: func(t *testing.T, dir string) {
+				path := filepath.Join(dir, "workflows", "review-flow.yaml")
+				require.NoError(t, os.WriteFile(path, []byte(unparseableReviewWorkflow), 0o600), "the broken workflow file must be written")
+			},
+			served: reviewAgents,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			r1 := workflowRegistry(t, dir, "anthropic", zap.NewNop())
+			tc.store(t, dir, r1)
+			require.NoError(t, r1.Close(), "run 1 must close")
+
+			core, logs := observer.New(zapcore.ErrorLevel)
+			r2 := workflowRegistry(t, dir, "anthropic", zap.New(core))
+			require.NoError(t, r2.LoadAgents(t.Context()), "the start-up load must succeed")
+			for _, n := range tc.served {
+				require.NotNil(t, r2.GetConfig(n), "precondition: %s is served from its stored config after the start-up load", n)
+			}
+
+			tc.breakFile(t, dir)
+			require.NoError(t, r2.LoadAgents(t.Context()), "the runtime load (the .reload trigger) must succeed")
+
+			for _, n := range tc.served {
+				assert.NotNil(t, r2.GetConfig(n), "the config of %s, which the server may be running, must stay after a runtime load", n)
+			}
+			assert.Zero(t, logs.FilterField(zap.Bool("stored_config_dropped", true)).Len(), "no error line may say a stored config was dropped at runtime")
+			assert.Equal(t, 1, logs.FilterField(zap.Bool("stored_config_dropped", false)).Len(), "one error line must report the failed file")
+			require.NoError(t, r2.Close(), "run 2 must close")
+
+			// A restart is a start-up again: the failed file drops the config.
+			core3, logs3 := observer.New(zapcore.ErrorLevel)
+			r3 := workflowRegistry(t, dir, "anthropic", zap.New(core3))
+			t.Cleanup(func() { _ = r3.Close() })
+			require.NoError(t, r3.LoadAgents(t.Context()), "run 3 must load")
+			for _, n := range tc.served {
+				assert.Nil(t, r3.GetConfig(n), "the next start must not serve the stored config of %s", n)
+			}
+			assert.Equal(t, len(tc.served), logs3.FilterField(zap.Bool("stored_config_dropped", true)).Len(), "the next start must report each dropped config")
+		})
+	}
+}

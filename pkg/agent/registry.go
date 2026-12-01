@@ -90,7 +90,8 @@ type Registry struct {
 	// storedConfigs holds the configs loadAgentsFromDB read from agents.db in
 	// this process, by agent name. dropStoredConfigLocked compares it with
 	// configs by identity, so only a config an earlier run stored is dropped
-	// when the agent's file fails to load.
+	// when the agent's file fails to load. It is nil after the first
+	// LoadAgents returned (endStartupLoad): the drop is a start-up rule.
 	storedConfigs map[string]*loomv1.AgentConfig
 
 	// storedSources holds, by agent name, the source file that agents.db
@@ -99,7 +100,8 @@ type Registry struct {
 	// load of a file updates it together with the column. rejectAgentFile and
 	// rejectWorkflowFile match a failed file to its stored config by it. An
 	// agent with no file, and a row written before the column existed, have
-	// no entry.
+	// no entry. It is nil after the first LoadAgents returned, like
+	// storedConfigs; the column is still written.
 	storedSources map[string]string
 
 	// Agent dependencies (injected by server)
@@ -378,8 +380,17 @@ func (r *Registry) SetSuppressedBuiltinTools(names []string) {
 		zap.Strings("tools", r.suppressedBuiltinTools))
 }
 
-// LoadAgents loads all agent configurations from the agents directory and workflows
+// LoadAgents loads all agent configurations from the agents directory and workflows.
+//
+// The first call is the start-up load: a file that fails to load or validate
+// drops the config that an earlier run stored for its agent (rejectAgentFile).
+// A later call is a runtime reload (the .reload trigger of WatchConfigs) and
+// drops nothing: by then the server has built and serves its agents from the
+// registered configs, also with agent.NewAgent, which the registry does not
+// see, so a failed file must leave the config of a running agent in place.
 func (r *Registry) LoadAgents(ctx context.Context) error {
+	defer r.endStartupLoad()
+
 	// Load regular agents (recursively scan subdirectories)
 	agentsDir := filepath.Join(r.configDir, "agents")
 
@@ -570,8 +581,21 @@ func (r *Registry) declaredMatch(key, declared string) (failedFileMatch, bool) {
 	return failedFileMatch{name: declared, by: matchedByDeclaredName}, true
 }
 
-// rejectAgentFile records that the agent file failed to load or validate at
-// start-up. LoadAgents calls it. The file is the operator's declared config,
+// endStartupLoad ends the start-up phase: it releases the configs and source
+// files read from agents.db, which only the start-up drop compares against.
+// LoadAgents defers it, so it runs when the first LoadAgents returns, with
+// its LoadWorkflows done. After it, rejectAgentFile, rejectWorkflowFile and
+// rejectWorkflowAgent find no stored config and only log the failure.
+func (r *Registry) endStartupLoad() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.storedConfigs = nil
+	r.storedSources = nil
+}
+
+// rejectAgentFile records that the agent file failed to load or validate.
+// LoadAgents calls it. It drops a stored config at start-up only (see
+// LoadAgents). The file is the operator's declared config,
 // so a config that an earlier run stored in agents.db must not serve in its
 // place: before, the registry logged one error line and the agent ran on the
 // stored config (the previous prompt, or the defaults for a block the file
@@ -679,6 +703,7 @@ func (r *Registry) dropMatched(ctx context.Context, msg, file, key string, match
 	r.mu.Lock()
 	for i, m := range matches {
 		dropped[i] = r.dropStoredConfigLocked(m.name)
+		// A drop means the start-up maps are still there.
 		if dropped[i] && m.by != matchedByFile {
 			r.storedSources[m.name] = key
 		}
@@ -755,13 +780,16 @@ func (r *Registry) recordSourceFile(ctx context.Context, file string, loaded, al
 	}
 
 	r.mu.Lock()
-	for name, recorded := range r.storedSources {
-		if recorded == key && !keep[name] {
-			delete(r.storedSources, name)
+	// nil after start-up: only the column is written then.
+	if r.storedSources != nil {
+		for name, recorded := range r.storedSources {
+			if recorded == key && !keep[name] {
+				delete(r.storedSources, name)
+			}
 		}
-	}
-	for _, name := range loaded {
-		r.storedSources[name] = key
+		for _, name := range loaded {
+			r.storedSources[name] = key
+		}
 	}
 	r.mu.Unlock()
 
@@ -817,7 +845,9 @@ func (r *Registry) WorkflowsDir() string {
 	return filepath.Join(r.configDir, "workflows")
 }
 
-// LoadWorkflows loads workflow files and registers their coordinator agents
+// LoadWorkflows loads workflow files and registers their coordinator agents.
+// LoadAgents calls it. The stored-config drop for a failed workflow file
+// applies until the first LoadAgents returned, as for agent files.
 func (r *Registry) LoadWorkflows(ctx context.Context) error {
 	workflowsDir := filepath.Join(r.configDir, "workflows")
 

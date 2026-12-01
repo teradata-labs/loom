@@ -686,6 +686,12 @@ ID; when the file is fixed, a hot reload or a restart serves it again under
 the same ID. The same rule applies to the agents of a workflow file under
 `$LOOM_DATA_DIR/workflows`.
 
+The rule applies at start only. A file named `.reload` written to
+`$LOOM_DATA_DIR/agents` makes a running server read every file again. A file
+that fails then is logged (`stored_config_dropped: false`), and the
+registered config and the running agent stay as they are. The next start
+applies the rule.
+
 **Which agent a failed file belongs to.** Every good load of a file (at
 start, on a hot reload, and through `ForceReload`) records the file on the
 agent's row in `agents.db`, in the `source_file` column. The path is relative
