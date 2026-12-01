@@ -156,13 +156,18 @@ func (o *Orchestrator) observers() []RunObserver {
 // A walk's records are kept in memory while the walk is in progress. When
 // its top run ends, the walk's records are dropped (endWalk): at a terminal,
 // at a park, and at an error that wrote no checkpoint. A park's checkpoint
-// carries them (recordsVar), and Resume gives them back (restore), in this
+// carries them (recordsVar), and Resume gives them back (resumeWalk), in this
 // process or in another one. An error with no checkpoint leaves nothing to
 // take the walk up from. So a long-lived orchestrator (the looms serve
 // scheduler) does not grow with its parked or failed runs. A fresh run of
 // the same id never drops another walk's records: they are not its to drop.
 // A child started fresh drops what its own earlier children left
 // (forgetChildren).
+//
+// Two resumes of one checkpoint at the same time are two runs of one walk,
+// and share its records: the first restores them and the second uses them as
+// they stand (resumeWalk). A stopped child that the other run has ended by
+// then is not run again: its record's end is its outcome (runChildren).
 type memRecords struct {
 	mu   sync.Mutex
 	runs map[string]*Place
@@ -207,9 +212,9 @@ func recordKey(ctx context.Context, id string) string {
 }
 
 // beginWalk counts a top walk in progress; endWalk ends the count. The
-// executor calls both around a top run (countWalk), so a second resume of
-// the walk does not restore over a run of it in progress (restore), and the
-// records are dropped only when the last run of the walk returns.
+// executor calls both around a fresh top run (countWalk), so the records are
+// dropped only when the last run of the walk returns. A resume counts its run
+// of the walk in resumeWalk, in one step with giving the records back.
 func (m *memRecords) beginWalk(walk string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -272,8 +277,8 @@ func (m *memRecords) forget(ctx context.Context, id string) {
 
 // recordsVar is the checkpoint variable that carries a top run's walk's
 // records (savedRecords, as JSON), when the engine keeps them. buildCheckpoint
-// writes it; Resume reads it, gives the records back to memRecords (restore)
-// and removes it from the run's variables.
+// writes it; Resume reads it, gives the records back to memRecords
+// (resumeWalk) and removes it from the run's variables.
 const recordsVar = ownPrefix + "records"
 
 // savedRecords is the form recordsVar holds: every record of one walk but
@@ -354,19 +359,32 @@ const MaxRecordsBytes = 1 << 20
 // once, or children that keep less in their variables.
 var ErrRecordsTooLarge = errors.New("the run records are larger than a checkpoint may carry")
 
-// restore gives walk the records raw holds (snapshot), in place of what the
-// engine holds for it now: the checkpoint being resumed is the run's
-// record. Resume calls it for a top run whose checkpoint carries records,
-// after it counted its own run of the walk (countWalk). A walk that another
-// run also has in progress is left as it is, and restore reports false.
-func (m *memRecords) restore(walk, raw string) (bool, error) {
+// resumeWalk counts a resume's run of walk in progress and, when no other
+// run of the walk is in progress, gives the walk the records raw holds
+// (snapshot) in place of what the engine holds for it: the checkpoint being
+// resumed is the run's record. The count and the restore are one step under
+// mu. Two resumes of one checkpoint that start at the same time are counted
+// one after the other: the first restores the records, and the second finds
+// the walk in progress and shares the first one's records (restored is
+// false). Counted and restored in two steps, both resumes counted first and
+// neither restored, so both refused with ErrChildRecordMissing.
+//
+// raw is "" for a checkpoint that carries no records: the run is counted and
+// nothing is restored. When raw cannot be read, nothing is counted and
+// nothing is changed. After any other return the caller owes one endWalk,
+// which also drops what was restored here when the resume ends on an error
+// with no checkpoint. Resume calls it for a top run (countResume).
+func (m *memRecords) resumeWalk(walk, raw string) (restored bool, err error) {
 	var in savedRecords
-	if err := json.Unmarshal([]byte(raw), &in); err != nil {
-		return false, err
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &in); err != nil {
+			return false, err
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.walking[walk] > 1 {
+	m.walking[walk]++
+	if raw == "" || m.walking[walk] > 1 {
 		return false, nil
 	}
 	m.dropWalk(walk)

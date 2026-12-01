@@ -374,6 +374,13 @@ spec:
 5. The checkpoint records a SHA-256 fingerprint of the workflow definition;
    resuming with a modified definition is refused (`fingerprint … changed
    since suspension`) so edits can never bypass a pending review.
+6. Resume a checkpoint with one call at a time. The engine does not claim a
+   checkpoint: two `ResumeWorkflow` calls for one checkpoint are two runs, and
+   each runs the remaining work. For a state machine, two such calls at the
+   same time on one orchestrator share the engine's records of the child
+   runs. Neither is refused, and a child that stopped is taken up where it
+   stopped. If one call has ended that child, the other takes that end as the
+   child's outcome and does not run the child again.
 
 ### CLI
 

@@ -194,7 +194,7 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 			return "", "", fmt.Errorf("state %q: the route that entered it sends a child back in at %q, which is not a step of its loop that runs children", name, enterAt)
 		}
 	}
-	results, stopped, ended, failed, blocked := e.runChildren(ctx, state, d, template, name, pending, budget, kept, opening, enterAt)
+	results, stopped, ended, failed, blocked := e.runChildren(ctx, state, d, template, name, pending, budget, kept, waiting, opening, enterAt)
 	if ctx.Err() != nil {
 		// The walk is being stopped: nothing of this entry is an outcome, and
 		// every child stands where it stood on its own record.
@@ -647,7 +647,11 @@ const DefaultMaxParallelChildren = 8
 // it stopped. A child that cannot be run at all — a kept one that cannot be
 // taken up, one whose machine cannot be walked — is returned as what blocks
 // the state, and is nobody's outcome.
-func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineState, d *loomv1.DelegateState, template *loomv1.WorkflowPattern, name string, pending []listEntry, budget float64, kept *keptChild, opening, enterAt string) (map[string]string, map[string]*loomv1.WorkflowCheckpoint, map[string]*loomv1.WorkflowResult, map[string]string, *blockedChild) {
+//
+// waiting is the state's note of its children that stopped before this entry
+// (waitingKey). A child in it whose record says it has ended is not run: the
+// end on its record is its outcome (see the case below).
+func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineState, d *loomv1.DelegateState, template *loomv1.WorkflowPattern, name string, pending []listEntry, budget float64, kept *keptChild, waiting map[string]string, opening, enterAt string) (map[string]string, map[string]*loomv1.WorkflowCheckpoint, map[string]*loomv1.WorkflowResult, map[string]string, *blockedChild) {
 	var (
 		mu      sync.Mutex
 		results = map[string]string{}
@@ -741,11 +745,29 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 				}
 				childCtx = handMessage(ctx, own)
 			} else if place, ok := rec.PlaceOf(ctx, id); ok {
+				_, stoppedBefore := waiting[item]
 				switch {
 				case !place.Ended && len(place.StatePath) > 0:
 					// It stopped, or its walk died: it is taken up where its
 					// own record says it stands.
 					takeUp = &place
+				case place.Ended && stoppedBefore:
+					// This state noted the child as stopped, and its record
+					// says it has ended since: another run took it up from
+					// that record and ended it (a second resume of one
+					// checkpoint while the first is in progress shares the
+					// first one's records). The end on its record is its
+					// outcome here. Started again, it would run from its
+					// entry and repeat what it did before it stopped. The
+					// run that ended it told the observers.
+					e.orchestrator.logger.Info("A stopped child has ended on its record; its end is taken as its outcome and it is not run again",
+						zap.String("workflow_id", e.workflowID), zap.String("state", name),
+						zap.String("item", item), zap.String("child_run_id", id), zap.String("terminal", place.Terminal))
+					mu.Lock()
+					defer mu.Unlock()
+					results[item] = place.Terminal
+					e.recordChildOutcome(state, d, name, item, place.Terminal)
+					return
 				case i == 0 && enterAt != "" && place.Ended && strings.EqualFold(place.Terminal, DoneTerminal):
 					// Sent back in after it ran to done: taken up at the step
 					// the route names, which runs its last child again.

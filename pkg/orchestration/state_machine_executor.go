@@ -344,6 +344,34 @@ func (e *StateMachineExecutor) countWalk(ctx context.Context) func() {
 	return func() { e.orchestrator.places.endWalk(walk) }
 }
 
+// countResume counts a resumed top run's walk in progress and gives the
+// engine the records its checkpoint carries (saved, the checkpoint's
+// recordsVar), in one step (memRecords.resumeWalk). It returns the call that
+// ends the count (endWalk), which Resume defers. When another run of the walk
+// is in progress on this orchestrator (a second resume of one checkpoint at
+// the same time), the records in memory are that run's, they are kept, and
+// this run shares them. For a child, and for a host that keeps the records
+// itself, nothing is restored; a child counts nothing, as in countWalk. When
+// saved cannot be read, nothing is counted and Resume refuses.
+func (e *StateMachineExecutor) countResume(ctx context.Context, saved string) (func(), error) {
+	if isNested(ctx) {
+		return func() {}, nil
+	}
+	if !e.orchestrator.keepsRecords() {
+		saved = ""
+	}
+	walk := walkOf(ctx)
+	restored, err := e.orchestrator.places.resumeWalk(walk, saved)
+	if err != nil {
+		return nil, err
+	}
+	if saved != "" && !restored {
+		e.orchestrator.logger.Info("Another run of the walk is in progress; this resume shares its records in memory, not the checkpoint's",
+			zap.String("workflow_id", e.workflowID))
+	}
+	return func() { e.orchestrator.places.endWalk(walk) }, nil
+}
+
 // joinWalk puts ctx inside the walk this run belongs to, which keys the
 // engine's records (memRecords). A top run keeps its walk among its own
 // variables (walkVar), so a resume from its checkpoint is the same walk; a
@@ -466,26 +494,20 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	// A resume is the same walk as the run it takes up: it finds the records
 	// that run left.
 	ctx = e.joinWalk(ctx, state)
-	// The walk is counted from here, before its records are restored: a resume
-	// refused below (a decision the checkpoint cannot take) also drops what it
-	// restored, and a second resume of the walk does not restore over this one.
-	defer e.countWalk(ctx)()
 	// A top run's checkpoint carries its walk's records when the engine keeps
 	// them: they go back to the engine, so a run resumed in another process
 	// takes its children up where they stopped. They are not a variable of
-	// the run.
+	// the run. The run is counted and the records are given back in one step
+	// (countResume), and the count ends when the resume returns: a resume
+	// refused below (a decision the checkpoint cannot take) also drops what
+	// it restored.
 	saved := state.vars[recordsVar]
 	delete(state.vars, recordsVar)
-	if saved != "" && !isNested(ctx) && e.orchestrator.keepsRecords() {
-		restored, err := e.orchestrator.places.restore(walkOf(ctx), saved)
-		if err != nil {
-			return nil, fmt.Errorf("resume: the run records the checkpoint carries cannot be read: %w", err)
-		}
-		if !restored {
-			e.orchestrator.logger.Info("The walk is in progress; its records in memory are kept, not the checkpoint's",
-				zap.String("workflow_id", e.workflowID))
-		}
+	endWalk, err := e.countResume(ctx, saved)
+	if err != nil {
+		return nil, fmt.Errorf("resume: the run records the checkpoint carries cannot be read: %w", err)
 	}
+	defer endWalk()
 	// What this walk held when it was sent back in is for this walk only.
 	ctx = withWorked(ctx, nil)
 	// A child stands where it stopped on its own record. A child a state held
