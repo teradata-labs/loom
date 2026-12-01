@@ -501,7 +501,10 @@ trusted, and their tool states may call only the tools in
   name that is not one plain file name), and a remote caller of
   `looms serve` can reach them. The command resolves symlinks before it compares the
   file's folder with that folder, and prints a `Trust: remote` line for such
-  a file.
+  a file. This covers the weaver's file actions only. By default every agent
+  has `shell_execute`, and a remote caller can make an agent's shell write a
+  file outside that folder. The command trusts such a file as yours. See
+  [Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows).
 - a saved workflow that a delegate state names, and every child beneath it.
   `--trust` does not change this.
 

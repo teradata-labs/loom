@@ -216,13 +216,13 @@ remote caller, so the operator lists what a workflow may use, in the
 `looms serve` treats every workflow it runs as a remote caller's: an inline
 `ExecuteWorkflow` or `StreamWorkflow` pattern, a saved workflow (by
 `workflow_ref`, or named by a delegate state; the weaver's `create_workflow`
-and `update_workflow` write these files), and a scheduled workflow. A remote
-caller writes workflow files only inside `$LOOM_DATA_DIR/workflows` (and
-agent and skill files only inside `agents` and `skills`): every weaver file
-action refuses, with `INVALID_PARAMS`, a name that is not one plain file name
-(empty, `.`, `..`, absolute, or with `/` or `\`), and a file in the folder
-that is a symbolic link to a file outside it (`configPath`,
-`pkg/shuttle/builtin/agent_management_paths.go`). `looms
+and `update_workflow` write these files), and a scheduled workflow. The
+weaver's file actions write workflow files only inside
+`$LOOM_DATA_DIR/workflows` (and agent and skill files only inside `agents`
+and `skills`): every weaver file action refuses, with `INVALID_PARAMS`, a
+name that is not one plain file name (empty, `.`, `..`, absolute, or with `/`
+or `\`), and a file in the folder that is a symbolic link to a file outside
+it (`configPath`, `pkg/shuttle/builtin/agent_management_paths.go`). `looms
 workflow run` trusts only the file named on its command line: its tool
 states, and those of a child written inline into it, use the agents' tools as
 configured. That file is not trusted when it is in the saved-workflows folder
@@ -230,6 +230,35 @@ configured. That file is not trusted when it is in the saved-workflows folder
 the command is given `--trust`. A saved workflow that a delegate state names
 is always remote, under `looms workflow run` too, and so is every child
 beneath it. All of them are held to `workflows.dir_roots`.
+
+**A remote caller's shell is not held to that folder.** The limit above
+covers the weaver's file actions only. By default every agent, the weaver
+included, has `shell_execute`: it is registered for every agent unless
+`--minimal-tools` is set. By default no tool call is refused or waits for an
+approval: `tools.permissions.yolo` is `true` and
+`tools.permissions.require_approval` is `false`. In the default `bash` mode,
+`shell_execute` checks only the folder that a command starts in, which must
+be inside `LOOM_DATA_DIR` or another folder that the tool allows. It does not
+check the paths that the command itself names. So a remote caller can make an
+agent's shell write a workflow YAML to any place that the server's user can
+write, outside `$LOOM_DATA_DIR/workflows`. `looms workflow run` treats a file
+there as an operator's file and trusts it. Do not run `looms workflow run`
+on a file from a host that also runs `looms serve`, unless you know who wrote
+the file. Two settings limit the shell. With `tools.permissions.yolo: false`,
+a tool in `tools.permissions.disabled_tools` is refused. With
+`tools.shell_execute.mode: jailed`, every program that a command starts and
+every file that the shell opens is checked against a command policy (see
+[shell-command-policy.md](shell-command-policy.md)). `--minimal-tools` alone
+does not limit it: an agent whose file lists `shell_execute` still has it,
+and a remote caller can write agent files (next paragraph).
+
+**Agent configs are remote-writable.** The agent files under
+`$LOOM_DATA_DIR/agents` are in a remote caller's reach too. The weaver's
+`update_agent` writes them and can change an agent's configuration, its tool
+list included. It cannot change the `tools.permissions` settings (YOLO mode,
+`require_approval`, the allowed and the disabled tools): they are server-wide
+settings in `looms.yaml`, not part of an agent's file. On a server whose
+operator turned YOLO mode off, `update_agent` cannot turn it on.
 
 **Embedders.** The zero value of `orchestration.PatternPolicy` is the
 remote case: tool states, edge hooks and computed destinations may call no
