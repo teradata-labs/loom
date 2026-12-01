@@ -625,15 +625,28 @@ func (s *MultiAgentServer) processSpawnedAgentMessages(ctx context.Context, spaw
 		zap.Int("message_count", len(messages)))
 
 	// Process each message
-	for _, busMsg := range messages {
+	for i, busMsg := range messages {
 		// A stopping agent must not start another turn (#540).
 		if ctx.Err() != nil {
+			logSpawnedBatchDropped(logger, spawned, messages[i:])
 			return
 		}
 		msg := busMsg.msg
 
 		// Skip messages from self
 		if msg.FromAgent == spawned.subAgentID {
+			continue
+		}
+
+		// An error reply is not a prompt. Running it would make every other
+		// spawned agent on the topic answer it, and when the LLM is down
+		// those turns fail too and publish error replies of their own, so a
+		// single failure would loop between the agents.
+		if msg.GetMetadata()[spawnedErrorMetadataKey] != "" {
+			logger.Debug("Spawned agent skipped an error reply",
+				zap.String("agent", spawned.subAgentID),
+				zap.String("from", msg.FromAgent),
+				zap.String("message_id", msg.Id))
 			continue
 		}
 
@@ -667,6 +680,7 @@ func (s *MultiAgentServer) processSpawnedAgentMessages(ctx context.Context, spaw
 			if ctx.Err() != nil {
 				// The spawned agent is stopping; the rest of the batch would
 				// only fail the same way (#540).
+				logSpawnedBatchDropped(logger, spawned, messages[i+1:])
 				return
 			}
 			continue
@@ -718,8 +732,15 @@ func (s *MultiAgentServer) processSpawnedAgentMessages(ctx context.Context, spaw
 	}
 }
 
-// spawnedChatTimeout bounds one spawned-agent turn for a bus message.
+// spawnedChatTimeout bounds one spawned-agent turn for a bus message. It
+// starts once the session and an LLM slot are held, so time spent waiting for
+// them does not count against the turn.
 const spawnedChatTimeout = 2 * time.Minute
+
+// spawnedErrorMetadataKey marks an error reply. Its value is the outcome
+// (failed or not_delivered). Spawned agents do not run such messages as
+// prompts.
+const spawnedErrorMetadataKey = "error"
 
 // Outcomes of one bus message handed to a spawned agent, recorded on the
 // spawned_agent.message span and in the logs.
@@ -743,8 +764,8 @@ const (
 // Bus messages are not persisted, so a message that still fails is answered
 // with an error reply to the sender (in_reply_to the message, metadata
 // "error") instead of being dropped silently (#532). A turn parked for a human
-// decision is not a failure: it finishes through ResumeChat, so no reply is
-// sent now.
+// decision is not a failure and gets no error reply; nothing publishes its
+// result to the bus if it is resumed later.
 func (s *MultiAgentServer) chatSpawnedAgent(
 	ctx context.Context,
 	spawned *spawnedAgentContext,
@@ -766,9 +787,7 @@ func (s *MultiAgentServer) chatSpawnedAgent(
 		defer tracer.EndSpan(span)
 	}
 
-	chatCtx, chatCancel := context.WithTimeout(ctx, spawnedChatTimeout)
-	resp, err := s.chatInjectedResponse(ctx, chatCtx, spawned.agent, spawned.subSessionID, content, 0)
-	chatCancel()
+	resp, err := s.chatInjectedTimed(ctx, ctx, spawnedChatTimeout, spawned.agent, spawned.subSessionID, content, 0)
 
 	outcome := spawnedChatOutcome(ctx, err)
 	if span != nil {
@@ -789,12 +808,12 @@ func (s *MultiAgentServer) chatSpawnedAgent(
 	case spawnedOutcomeReplied:
 		return resp, nil
 	case spawnedOutcomeParked:
-		logger.Info("Spawned agent turn parked for a human decision; it replies when resumed", fields...)
+		logger.Info("Spawned agent turn parked for a human decision; no reply is sent", fields...)
 	case spawnedOutcomeCancelled:
 		logger.Info("Spawned agent stopped before finishing the message", fields...)
 	default:
 		logger.Error("Spawned agent could not process message; sending an error reply", fields...)
-		s.publishSpawnedErrorReply(ctx, spawned, msg, outcome, err, logger)
+		s.publishSpawnedErrorReply(ctx, spawned, msg, outcome, logger)
 	}
 	return nil, err
 }
@@ -802,6 +821,7 @@ func (s *MultiAgentServer) chatSpawnedAgent(
 // spawnedChatOutcome classifies the result of a spawned-agent turn.
 func spawnedChatOutcome(ctx context.Context, err error) string {
 	var turnParked *agent.TurnParkedError
+	var sessionParked *agent.SessionParkedError
 	switch {
 	case err == nil:
 		return spawnedOutcomeReplied
@@ -809,7 +829,9 @@ func spawnedChatOutcome(ctx context.Context, err error) string {
 		return spawnedOutcomeParked
 	case ctx.Err() != nil:
 		return spawnedOutcomeCancelled
-	case injectNotDelivered(err):
+	case injectNotDelivered(err), errors.As(err, &sessionParked):
+		// A parked session refuses the prompt before it reaches the
+		// conversation, like a session that stayed busy.
 		return spawnedOutcomeNotDelivered
 	default:
 		return spawnedOutcomeFailed
@@ -817,28 +839,60 @@ func spawnedChatOutcome(ctx context.Context, err error) string {
 }
 
 // publishSpawnedErrorReply tells the sender its message was not processed.
-func (s *MultiAgentServer) publishSpawnedErrorReply(ctx context.Context, spawned *spawnedAgentContext, msg *loomv1.BusMessage, outcome string, chatErr error, logger *zap.Logger) {
+// The payload names the outcome but not the error text, which can carry
+// provider details and goes to every subscriber of the topic; the error is in
+// the server log under the message ID.
+func (s *MultiAgentServer) publishSpawnedErrorReply(ctx context.Context, spawned *spawnedAgentContext, msg *loomv1.BusMessage, outcome string, logger *zap.Logger) {
+	content := fmt.Sprintf("[ERROR] %s could not process message %s (%s)", spawned.subAgentID, msg.Id, outcome)
 	reply := &loomv1.BusMessage{
 		Id:        fmt.Sprintf("%s-error-%d", msg.Id, time.Now().UnixNano()),
 		Topic:     msg.Topic,
 		FromAgent: spawned.subAgentID,
 		Payload: &loomv1.MessagePayload{
 			Data: &loomv1.MessagePayload_Value{
-				Value: []byte(fmt.Sprintf("[ERROR] %s could not process message %s: %v", spawned.subAgentID, msg.Id, chatErr)),
+				Value: []byte(content),
 			},
 		},
 		Metadata: map[string]string{
-			"in_reply_to": msg.Id,
-			"error":       outcome,
+			"in_reply_to":           msg.Id,
+			spawnedErrorMetadataKey: outcome,
 		},
 		Timestamp: time.Now().UnixMilli(),
 	}
-	if _, _, err := s.messageBus.Publish(ctx, msg.Topic, reply); err != nil {
+	delivered, _, err := s.messageBus.Publish(ctx, msg.Topic, reply)
+	if err != nil {
 		logger.Error("Spawned agent failed to publish error reply; message is lost",
 			zap.String("agent", spawned.subAgentID),
 			zap.String("message_id", msg.Id),
 			zap.Error(err))
+		return
 	}
+	// Same visibility in the parent session as a successful reply.
+	s.emitPubSubEvent(spawned.parentSessionID, &PubSubEvent{
+		Type:      "agent_message",
+		Topic:     msg.Topic,
+		FromAgent: spawned.subAgentID,
+		ToAgents:  delivered,
+		Content:   content,
+		Timestamp: time.Now(),
+	})
+}
+
+// logSpawnedBatchDropped records the messages a stopping spawned agent leaves
+// unprocessed. Bus messages are not persisted, so they are gone after this.
+func logSpawnedBatchDropped(logger *zap.Logger, spawned *spawnedAgentContext, rest []*BusMessage) {
+	ids := make([]string, 0, len(rest))
+	for _, m := range rest {
+		if m.msg.FromAgent != spawned.subAgentID {
+			ids = append(ids, m.msg.Id)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	logger.Info("Spawned agent stopped; unprocessed messages dropped",
+		zap.String("agent", spawned.subAgentID),
+		zap.Strings("message_ids", ids))
 }
 
 // BusMessage wraps a bus message with its topic for processing
