@@ -144,7 +144,7 @@ func (t *AgentManagementTool) InputSchema() *shuttle.JSONSchema {
 				nil,
 			),
 			"name": shuttle.NewStringSchema(
-				"Resource name (for read, list, validate, delete, update_*, apply_preset, apply_template).",
+				"Resource name (for read, list, validate, delete, update_*, apply_preset, apply_template). One plain file name: no '/' or '\\', not '.' or '..'; ':' is allowed.",
 			),
 			"type": shuttle.NewStringSchema(
 				"Resource kind for read/list/validate/delete: 'agent', 'workflow', or 'skill'.",
