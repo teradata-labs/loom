@@ -1802,7 +1802,16 @@ func (e *StateMachineExecutor) suspend(ctx context.Context, state *machineState,
 // the state with what the walk would have entered it with. The edge's hook
 // and dismissals have run by then; a dismissed conversation is still in
 // storage, where a resumed run finds it.
+//
+// The checkpoint is built only for a host that keeps it (CheckpointObserver).
+// The engine keeps no checkpoint itself, so without such a host there is
+// nothing to build: a build that can fail (ErrRecordsTooLarge) must not fail
+// the run for a checkpoint that would be thrown away.
 func (e *StateMachineExecutor) edgeCheckpoint(ctx context.Context, state *machineState, next string) error {
+	keeper, ok := e.orchestrator.observer.(CheckpointObserver)
+	if !ok {
+		return nil
+	}
 	// The record is of this walk standing where it will be taken up: a copy
 	// that differs only in that. buildCheckpoint copies what it reads.
 	at := *state
@@ -1811,9 +1820,7 @@ func (e *StateMachineExecutor) edgeCheckpoint(ctx context.Context, state *machin
 	if err != nil {
 		return fmt.Errorf("transition checkpoint failed: %w", err)
 	}
-	if keeper, ok := e.orchestrator.observer.(CheckpointObserver); ok {
-		keeper.Checkpointed(ctx, ckpt)
-	}
+	keeper.Checkpointed(ctx, ckpt)
 	return nil
 }
 

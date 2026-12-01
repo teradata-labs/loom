@@ -304,3 +304,74 @@ func TestACheckpointRefusedForSizeMarksTheSpanAndIsLogged(t *testing.T) {
 		})
 	}
 }
+
+// --- F54: an edge checkpoint that nothing keeps does not fail the run --------
+
+// edgeAfterChild is a top machine whose GO state runs one child (PREP, which
+// bigVarTools gives a variable) and leaves on an edge to END. marked says
+// whether that edge is marked checkpoint.
+func edgeAfterChild(marked bool) *loomv1.WorkflowPattern {
+	child := wrap(&loomv1.StateMachinePattern{EntryState: "PREP", States: map[string]*loomv1.WorkflowState{
+		"PREP": {Body: actionState("prep"), Vocab: []string{"ok"}, Route: map[string]*loomv1.Transition{"ok": to("DONE")}},
+		"DONE": {Terminal: true}}})
+	edge := to("END")
+	edge.Checkpoint = marked
+	p := wrap(&loomv1.StateMachinePattern{EntryState: "GO", States: map[string]*loomv1.WorkflowState{
+		"GO":  {Body: delegateTo(child), Vocab: []string{"done"}, Route: map[string]*loomv1.Transition{"done": edge}},
+		"END": {Terminal: true}}})
+	p.WorkflowId = "edge"
+	return p
+}
+
+// An edge marked checkpoint builds a checkpoint only when a host keeps it
+// (CheckpointObserver). Before, the checkpoint was built first and thrown
+// away when no host kept it, so a run whose child records passed the bound
+// failed with ErrRecordsTooLarge for a checkpoint that nothing wrote; the
+// same workflow with a plain edge passed. No shipped host keeps edge
+// checkpoints. A host that keeps them still gets the refusal over the bound,
+// and the checkpoint with the records under it.
+func TestAnEdgeCheckpointIsBuiltOnlyForAHostThatKeepsIt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		marked bool
+		keeper bool
+		size   int
+		want   error
+	}{
+		{name: "a plain edge, records over the bound", size: MaxRecordsBytes + 1},
+		{name: "a marked edge that no host keeps, records over the bound", marked: true, size: MaxRecordsBytes + 1},
+		{name: "a marked edge that a host keeps, records over the bound", marked: true, keeper: true, size: MaxRecordsBytes + 1, want: ErrRecordsTooLarge},
+		{name: "a marked edge that a host keeps, records under the bound", marked: true, keeper: true, size: 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tools := &bigVarTools{recordTools: recordTools{calls: map[string]int{}}, size: tc.size}
+			cfg := Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+				Tracer: observability.NewNoOpTracer(), ToolExecutor: tools}
+			host := &keepsCheckpoints{}
+			if tc.keeper {
+				cfg.RunObserver = host
+			}
+			result, err := NewOrchestrator(cfg).ExecutePattern(context.Background(), edgeAfterChild(tc.marked))
+			host.mu.Lock()
+			saved := host.saved
+			host.mu.Unlock()
+			if tc.want != nil {
+				require.ErrorIs(t, err, tc.want, "a host that keeps the edge checkpoint is refused one without the records")
+				var parked *WorkflowSuspended
+				assert.False(t, errors.As(err, &parked), "no checkpoint is handed back")
+				assert.Empty(t, saved, "the host is handed no checkpoint")
+				return
+			}
+			require.NoError(t, err, "the run reaches its terminal")
+			require.NotNil(t, result, "the run has a result")
+			if !tc.keeper {
+				return
+			}
+			require.Len(t, saved, 1, "the host is handed the edge's checkpoint")
+			assert.Equal(t, []string{"END"}, saved[0].GetStatePath(), "the checkpoint stands at the state the edge enters")
+			assert.NotEmpty(t, saved[0].GetVars()[recordsVar], "the checkpoint carries the child's record")
+		})
+	}
+}
