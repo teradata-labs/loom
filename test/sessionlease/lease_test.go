@@ -150,12 +150,18 @@ func TestARegistryAgentWithItsOwnMemoryRunsWithoutTheLease(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0o750))
+	// The registry does not close an agent's own store, and Windows cannot
+	// delete an open file, so this directory is removed without failing the
+	// test.
+	ownDir, err := os.MkdirTemp("", "sessionlease-own-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(ownDir) })
 	configs := map[string]*loomv1.MemoryConfig{
 		// No path of its own: the registry's store, as the example agents
 		// are configured.
 		"shared":   {Type: "sqlite"},
 		"inmemory": {Type: "memory"},
-		"ownfile":  {Type: "sqlite", Path: filepath.Join(dir, "own.db")},
+		"ownfile":  {Type: "sqlite", Path: filepath.Join(ownDir, "own.db")},
 	}
 	for name, memory := range configs {
 		require.NoError(t, agent.SaveAgentConfig(&loomv1.AgentConfig{
