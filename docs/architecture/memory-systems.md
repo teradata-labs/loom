@@ -882,6 +882,17 @@ Restoring a session rebuilds two things: the messages, and the runtime state tho
 Re-firing a skill load re-activates and re-registers only. It does not re-inject the skill body: the body is already in the replayed messages, at whatever position and compaction state it had reached.
 
 
+**Calls and results after a fold.** The in-loop fold keeps a recent
+assistant row for its words and stores its results folded. On reload,
+`dropFoldedCalls` removes each call whose own result is stored folded. A result
+is paired with its call by position (`pairToolResults`): it answers the first
+unanswered call with its ID in the nearest preceding assistant row. Call IDs
+are not unique: Gemini uses the function name as the ID, and Ollama before
+v0.12.10 sends none (an empty ID pairs with an empty ID). A call with no stored
+result is kept, and the compile answers it with the synthetic "did not
+complete" result. In one call batch the compile counts results per ID, so each
+of two calls with the same ID gets a result.
+
 **A failed load.** When the store fails to load a session (an outage), the
 session is served as an empty stand-in. No turn runs on it (`Chat` returns
 `ErrSessionNotLoaded`), and no save writes it over the stored row. The turn

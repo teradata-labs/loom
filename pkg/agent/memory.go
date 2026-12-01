@@ -711,36 +711,18 @@ func (m *Memory) reFireOnRestore(sessionID string, messages []Message,
 ) {
 	// The durable re-fire key (HLD §8, blueprint A8): an assistant row's
 	// tool_calls entry with name=manage_skills, input.action=load, paired by
-	// tool_use_id with a tool row whose content starts with "Skill loaded: " —
-	// the confirmation manage_skills already emits. This key survives cloud
-	// persistence, which never stores ToolResult metadata.
-	loadCalls := make(map[string]string) // tool_use_id → skill name
-	for i := range messages {
-		for _, c := range messages[i].ToolCalls {
-			if c.Name != "manage_skills" || c.ID == "" {
-				continue
-			}
-			if action, _ := c.Input["action"].(string); action != "load" {
-				continue
-			}
-			if name, _ := c.Input["name"].(string); name != "" {
-				loadCalls[c.ID] = name
-			}
-		}
-	}
-
+	// position (pairToolResults: tool-call IDs repeat on Gemini) with a tool
+	// row whose content starts with "Skill loaded: " — the confirmation
+	// manage_skills already emits. This key survives cloud persistence, which
+	// never stores ToolResult metadata.
 	loadsReactivated := 0
 	refired := make(map[string]bool)
-	for i := range messages {
-		msg := messages[i]
-		if msg.Role != "tool" || msg.ToolUseID == "" || activateSkill == nil {
-			continue
-		}
-		name := loadCalls[msg.ToolUseID]
-		if name == "" || refired[name] {
-			continue
-		}
-		if strings.HasPrefix(msg.Content, "Skill loaded: ") {
+	if activateSkill != nil {
+		for _, p := range pairToolResults(messages) {
+			name := skillLoadName(messages[p.row].ToolCalls[p.call])
+			if name == "" || refired[name] || !strings.HasPrefix(messages[p.result].Content, "Skill loaded: ") {
+				continue
+			}
 			refired[name] = true
 			activateSkill(sessionID, name)
 			loadsReactivated++
@@ -791,22 +773,24 @@ func (m *Memory) addRowUsage(ctx context.Context, sessionID string, seq int64, u
 // result, and starts at the first such row. A read that fails leaves the rows
 // as they are and logs; the synthetic results then stand.
 func dropFoldedCalls(ctx context.Context, store SessionStorage, sessionID string, msgs []Message) []Message {
-	answered := make(map[string]bool)
-	for i := range msgs {
-		if msgs[i].Role == "tool" && msgs[i].ToolUseID != "" {
-			answered[msgs[i].ToolUseID] = true
-		}
+	// Calls with no loaded result, paired by position (pairToolResults):
+	// tool-call IDs repeat (Gemini) or are empty (older Ollama), so a result
+	// answers one call, not every call that shares its ID.
+	answered := make(map[[2]int]bool)
+	for _, p := range pairToolResults(msgs) {
+		answered[[2]int{p.row, p.call}] = true
 	}
 	var lo int64 = math.MaxInt64
 	for i := range msgs {
 		if msgs[i].Role != "assistant" {
 			continue
 		}
-		for _, c := range msgs[i].ToolCalls {
-			if c.ID != "" && !answered[c.ID] {
-				if seq, err := strconv.ParseInt(msgs[i].ID, 10, 64); err == nil && seq < lo {
-					lo = seq
-				}
+		for j := range msgs[i].ToolCalls {
+			if answered[[2]int{i, j}] {
+				continue
+			}
+			if seq, err := strconv.ParseInt(msgs[i].ID, 10, 64); err == nil && seq < lo {
+				lo = seq
 			}
 		}
 	}
@@ -819,10 +803,17 @@ func dropFoldedCalls(ctx context.Context, store SessionStorage, sessionID string
 			zap.String("session_id", sessionID), zap.Error(err))
 		return msgs
 	}
-	folded := make(map[string]bool)
-	for i := range rows {
-		if rows[i].Folded && rows[i].Role == "tool" && rows[i].ToolUseID != "" {
-			folded[rows[i].ToolUseID] = true
+	// The stored rows, folded ones included, paired the same way: a call is
+	// dropped when its own result is stored folded. Keyed by the assistant
+	// row's seq and the call's index, which are the same in msgs and rows.
+	type callKey struct {
+		seq  string
+		call int
+	}
+	folded := make(map[callKey]bool)
+	for _, p := range pairToolResults(rows) {
+		if rows[p.result].Folded {
+			folded[callKey{rows[p.row].ID, p.call}] = true
 		}
 	}
 	if len(folded) == 0 {
@@ -836,8 +827,8 @@ func dropFoldedCalls(ctx context.Context, store SessionStorage, sessionID string
 		}
 		var calls []ToolCall
 		changed := false
-		for _, c := range out[i].ToolCalls {
-			if folded[c.ID] && !answered[c.ID] {
+		for j, c := range out[i].ToolCalls {
+			if folded[callKey{out[i].ID, j}] && !answered[[2]int{i, j}] {
 				changed = true
 				continue
 			}

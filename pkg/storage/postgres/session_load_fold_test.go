@@ -110,3 +110,59 @@ func TestLoadSession_DropsCallsWhoseResultsAreFolded_Postgres(t *testing.T) {
 	assert.NotContains(t, joined, "|"+folded.ID+"|", "the folded call is not sent after a restore")
 	assert.Contains(t, joined, "|"+open.ID+"|", "the unanswered call is still answered for the model")
 }
+
+// E8 on Postgres, under row security: with Gemini-style repeated tool-call
+// IDs and Ollama-style empty IDs, the agent's reload (Memory, which pairs
+// results with calls by position) drops only the call whose own result is
+// folded, and keeps the later calls with the same ID.
+func TestReloadAfterAFold_RepeatedAndEmptyCallIDs_Postgres(t *testing.T) {
+	admin := migratedAdminPool(t)
+	store := NewSessionStore(rlsSubjectPool(t, admin), observability.NewNoOpTracer(), zap.NewNop())
+	for _, id := range []string{"rows", ""} {
+		t.Run("id="+id, func(t *testing.T) {
+			userID := hrUniqueID("e8-user")
+			sessionID := hrUniqueID("e8-sess")
+			t.Cleanup(func() {
+				bg := context.Background()
+				_, _ = admin.Exec(bg, "DELETE FROM memory_snapshots WHERE session_id = $1", sessionID)
+				_, _ = admin.Exec(bg, "DELETE FROM messages WHERE session_id = $1", sessionID)
+				_, _ = admin.Exec(bg, "DELETE FROM sessions WHERE id = $1", sessionID)
+			})
+			ctx := ContextWithUserID(context.Background(), userID)
+			require.NoError(t, store.SaveSession(ctx, &agent.Session{ID: sessionID, AgentID: "agent-1", UserID: userID}))
+			call := []llmtypes.ToolCall{{ID: id, Name: "rows", Input: map[string]interface{}{}}}
+			for _, m := range []*agent.Message{
+				{Role: "user", Content: "q1", Turn: 1},
+				{Role: "assistant", Content: "first", ToolCalls: call, Turn: 1},
+				{Role: "tool", ToolUseID: id, Content: "folded rows", Turn: 1},
+				{Role: "user", Content: "q2", Turn: 2},
+				{Role: "assistant", Content: "second", ToolCalls: call, Turn: 2},
+				{Role: "tool", ToolUseID: id, Content: "kept rows", Turn: 2},
+				{Role: "assistant", Content: "third", ToolCalls: call, Turn: 2},
+			} {
+				require.NoError(t, store.SaveMessage(ctx, sessionID, m, m.Role == "user"))
+			}
+			rows, err := store.LoadMessages(ctx, sessionID)
+			require.NoError(t, err)
+			var foldSeq int64
+			for _, r := range rows {
+				if r.Content == "folded rows" {
+					foldSeq, err = strconv.ParseInt(r.ID, 10, 64)
+					require.NoError(t, err)
+				}
+			}
+			require.NotZero(t, foldSeq, "the first result was stored")
+			require.NoError(t, store.FoldMessages(ctx, sessionID, []int64{foldSeq}, 1, "summary"))
+
+			sess := agent.NewMemoryWithStore(store).GetOrCreateSession(ctx, sessionID)
+			kept := map[string]int{}
+			for _, m := range sess.Messages {
+				if m.Role == "assistant" {
+					kept[m.Content] = len(m.ToolCalls)
+				}
+			}
+			assert.Equal(t, map[string]int{"first": 0, "second": 1, "third": 1}, kept,
+				"only the call whose own result is folded is dropped")
+		})
+	}
+}

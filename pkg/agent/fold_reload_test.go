@@ -221,3 +221,214 @@ func callsWithNoLoadedResult(msgs []Message) []string {
 	}
 	return ids
 }
+
+// seqRowStore answers ListMessagesBySeqRange from a fixed list of stored rows
+// (folded rows included, as the stores return them). dropFoldedCalls needs
+// nothing else.
+type seqRowStore struct {
+	SessionStorage
+	rows []Message
+}
+
+func (s seqRowStore) ListMessagesBySeqRange(_ context.Context, _ string, lo, hi int64) ([]Message, error) {
+	var out []Message
+	for _, m := range s.rows {
+		var seq int64
+		_, _ = fmt.Sscan(m.ID, &seq)
+		if seq >= lo && seq <= hi {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// callsOf lists the call IDs of each assistant row, by row ID, with "-" for
+// an empty ID.
+func callsOf(msgs []Message) map[string][]string {
+	out := map[string][]string{}
+	for _, m := range msgs {
+		if m.Role != "assistant" {
+			continue
+		}
+		calls := []string{}
+		for _, c := range m.ToolCalls {
+			id := c.ID
+			if id == "" {
+				id = "-"
+			}
+			calls = append(calls, id)
+		}
+		out[m.ID] = calls
+	}
+	return out
+}
+
+// Fold identity must not depend on unique tool-call IDs (E8). Gemini uses the
+// function name as the ID, so IDs repeat in a session; Ollama before v0.12.10
+// sends no ID. A result answers the nearest preceding call with its ID that
+// is still unanswered, in row order, and a call is dropped on reload only
+// when its own result is stored folded.
+func TestDropFoldedCalls_PairsResultsByPosition(t *testing.T) {
+	t.Parallel()
+	asst := func(seq string, ids ...string) Message {
+		m := Message{ID: seq, Role: "assistant", Content: "step " + seq}
+		for _, id := range ids {
+			m.ToolCalls = append(m.ToolCalls, ToolCall{ID: id, Name: "rows"})
+		}
+		return m
+	}
+	result := func(seq, id string, folded bool) Message {
+		return Message{ID: seq, Role: "tool", ToolUseID: id, Content: "rows " + seq, Folded: folded}
+	}
+	user := Message{ID: "1", Role: "user", Content: "question"}
+	for _, tc := range []struct {
+		name string
+		rows []Message
+		want map[string][]string
+	}{
+		{
+			name: "a later completed call with the same ID does not keep an earlier folded call",
+			rows: []Message{user, asst("2", "rows"), result("3", "rows", true), asst("4", "rows"), result("5", "rows", false)},
+			want: map[string][]string{"2": {}, "4": {"rows"}},
+		},
+		{
+			name: "a folded result does not remove a later unfinished call with the same ID",
+			rows: []Message{user, asst("2", "rows"), result("3", "rows", true), asst("4", "rows")},
+			want: map[string][]string{"2": {}, "4": {"rows"}},
+		},
+		{
+			name: "a folded call with no ID is dropped",
+			rows: []Message{user, asst("2", ""), result("3", "", true), asst("4", "")},
+			want: map[string][]string{"2": {}, "4": {"-"}},
+		},
+		{
+			name: "unique IDs: the folded call is dropped and the unfinished one kept",
+			rows: []Message{user, asst("2", "c1"), result("3", "c1", true), asst("4", "c2")},
+			want: map[string][]string{"2": {}, "4": {"c2"}},
+		},
+		{
+			name: "unique IDs: a call with a loaded result is kept",
+			rows: []Message{user, asst("2", "c1"), result("3", "c1", false)},
+			want: map[string][]string{"2": {"c1"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var loaded []Message
+			for _, m := range tc.rows {
+				if !m.Folded {
+					loaded = append(loaded, m)
+				}
+			}
+			got := dropFoldedCalls(context.Background(), seqRowStore{rows: tc.rows}, "s", loaded)
+			assert.Equal(t, tc.want, callsOf(got), "the calls kept on reload")
+			assert.Len(t, got, len(loaded), "no row is removed, only calls")
+		})
+	}
+}
+
+// The compile answers every call of a batch that has no result with the
+// synthetic failed result, also when two calls of the batch share an ID
+// (Gemini's parallel calls of one function): one result answers one call.
+func TestCompile_RepeatedCallIDsInABatchEachGetAResult(t *testing.T) {
+	t.Parallel()
+	sm := NewSegmentedMemory("ROM", 200000, 20000)
+	ctx := context.Background()
+	sm.AddMessage(ctx, Message{Role: "user", Content: "q", Turn: 1})
+	sm.AddMessage(ctx, Message{Role: "assistant", Turn: 1, ToolCalls: []ToolCall{
+		{ID: "rows", Name: "rows"}, {ID: "rows", Name: "rows"}}})
+	sm.AddMessage(ctx, Message{Role: "tool", ToolUseID: "rows", Content: "first result", Turn: 1})
+
+	var results []string
+	for _, m := range sm.GetMessagesForLLM() {
+		if m.Role == "tool" {
+			results = append(results, m.Content)
+		}
+	}
+	require.Len(t, results, 2, "each of the two calls has a result")
+	assert.Equal(t, "first result", results[0], "the first call keeps its result")
+	assert.Equal(t, syntheticFailedResult, results[1], "the second call gets the synthetic result")
+}
+
+// A skill load pair is found by position too: two manage_skills loads whose
+// calls share an ID (Gemini) are two loads, each with its own confirmation.
+func TestFoldedSkillLoads_RepeatedCallIDs(t *testing.T) {
+	t.Parallel()
+	load := func(name string) ToolCall {
+		return ToolCall{ID: "manage_skills", Name: "manage_skills", Input: map[string]interface{}{"action": "load", "name": name}}
+	}
+	region := []Message{
+		{Role: "assistant", Turn: 1, ToolCalls: []ToolCall{load("alpha")}},
+		{Role: "tool", ToolUseID: "manage_skills", Content: "Skill loaded: alpha", Turn: 1},
+		{Role: "assistant", Turn: 1, ToolCalls: []ToolCall{load("beta")}},
+		{Role: "tool", ToolUseID: "manage_skills", Content: "Skill loaded: beta", Turn: 1},
+	}
+	assert.Equal(t, []string{"alpha", "beta"}, foldedSkillLoads(region, 2), "both loads are found")
+}
+
+// The restore re-fire pairs a load call with its confirmation by position as
+// well: two loads whose calls share an ID re-activate both skills.
+func TestReFireOnRestore_RepeatedCallIDs(t *testing.T) {
+	t.Parallel()
+	load := func(name string) ToolCall {
+		return ToolCall{ID: "manage_skills", Name: "manage_skills", Input: map[string]interface{}{"action": "load", "name": name}}
+	}
+	msgs := []Message{
+		{Role: "assistant", ToolCalls: []ToolCall{load("alpha")}},
+		{Role: "tool", ToolUseID: "manage_skills", Content: "Skill loaded: alpha"},
+		{Role: "assistant", ToolCalls: []ToolCall{load("beta")}},
+		{Role: "tool", ToolUseID: "manage_skills", Content: "Skill loaded: beta"},
+	}
+	var got []string
+	NewMemory().reFireOnRestore("s", msgs, func(_, name string) { got = append(got, name) }, nil)
+	assert.Equal(t, []string{"alpha", "beta"}, got, "both loads are re-fired")
+}
+
+// The same pairing end to end on the SQLite store: Gemini-style repeated IDs
+// and Ollama-style empty IDs, one result folded. The reload drops the call
+// whose own result is folded and keeps the later calls with the same ID.
+func TestReloadAfterAFold_RepeatedAndEmptyCallIDs(t *testing.T) {
+	t.Parallel()
+	for _, id := range []string{"rows", ""} {
+		t.Run("id="+id, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			require.NoError(t, store.SaveSession(ctx, &Session{ID: "s", AgentID: "a", Context: map[string]interface{}{}}))
+			call := []ToolCall{{ID: id, Name: "rows", Input: map[string]interface{}{}}}
+			for _, m := range []*Message{
+				{Role: "user", Content: "q1", Turn: 1},
+				{Role: "assistant", Content: "first", ToolCalls: call, Turn: 1},
+				{Role: "tool", ToolUseID: id, Content: "folded rows", Turn: 1},
+				{Role: "user", Content: "q2", Turn: 2},
+				{Role: "assistant", Content: "second", ToolCalls: call, Turn: 2},
+				{Role: "tool", ToolUseID: id, Content: "kept rows", Turn: 2},
+				{Role: "assistant", Content: "third", ToolCalls: call, Turn: 2},
+			} {
+				require.NoError(t, store.SaveMessage(ctx, "s", m, m.Role == "user"))
+			}
+			rows, err := store.ListMessagesBySeqRange(ctx, "s", 1, 1<<62)
+			require.NoError(t, err)
+			var foldSeq int64
+			for _, r := range rows {
+				if r.Content == "folded rows" {
+					_, _ = fmt.Sscan(r.ID, &foldSeq)
+				}
+			}
+			require.NotZero(t, foldSeq, "the first result was stored")
+			require.NoError(t, store.FoldMessages(ctx, "s", []int64{foldSeq}, 1, "summary"))
+
+			sess := NewMemoryWithStore(store).GetOrCreateSession(ctx, "s")
+			kept := map[string]int{}
+			for _, m := range sess.Messages {
+				if m.Role == "assistant" {
+					kept[m.Content] = len(m.ToolCalls)
+				}
+			}
+			assert.Equal(t, map[string]int{"first": 0, "second": 1, "third": 1}, kept,
+				"only the call whose own result is folded is dropped")
+		})
+	}
+}
