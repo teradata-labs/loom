@@ -311,15 +311,17 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 
 // recordRefusal marks the run's span with a refusal that ended the walk
 // after it started: a child the host's policy refused when its state started
-// it, or a stopped child whose record is missing (ErrChildRecordMissing). A
-// refusal before the walk starts is marked where validate fails. Execute and
-// Resume call it with the walk's error; any other error leaves the span as it
-// is.
+// it, a stopped child whose record is missing (ErrChildRecordMissing), or a
+// checkpoint that was not written because the run records are too large
+// (ErrRecordsTooLarge): the run failed where it would have parked, and a
+// span left unset would show it as a success. A refusal before the walk
+// starts is marked where validate fails. Execute and Resume call it with the
+// walk's error; any other error leaves the span as it is.
 func recordRefusal(span *observability.Span, err error) {
 	if span == nil || err == nil {
 		return
 	}
-	if isPolicyRefusal(err) || errors.Is(err, ErrChildRecordMissing) {
+	if isPolicyRefusal(err) || errors.Is(err, ErrChildRecordMissing) || errors.Is(err, ErrRecordsTooLarge) {
 		span.RecordError(err)
 	}
 }
@@ -1837,6 +1839,20 @@ func (e *StateMachineExecutor) buildCheckpoint(ctx context.Context, state *machi
 	if !isNested(ctx) && e.orchestrator.keepsRecords() {
 		saved, err := e.orchestrator.places.snapshot(walkOf(ctx), e.workflowID)
 		if err != nil {
+			var big *recordsTooLarge
+			if errors.As(err, &big) {
+				// The run fails where it would have parked, or at the edge
+				// whose checkpoint a host keeps. Without this line the
+				// failure is only in the error the caller gets.
+				e.orchestrator.logger.Error("The checkpoint was not written: the run records are larger than a checkpoint may carry",
+					zap.String("workflow_id", e.workflowID),
+					zap.String("state", state.current),
+					zap.String("reason", reason.String()),
+					zap.Int("child_runs", big.runs),
+					zap.Int("records_bytes", big.bytes),
+					zap.Int("max_records_bytes", MaxRecordsBytes),
+					zap.Error(err))
+			}
 			return nil, fmt.Errorf("the run records could not be written into the checkpoint: %w", err)
 		}
 		if saved != "" {

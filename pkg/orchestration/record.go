@@ -338,10 +338,33 @@ func (m *memRecords) snapshot(walk, top string) (string, error) {
 		return "", err
 	}
 	if len(body) > MaxRecordsBytes {
-		return "", fmt.Errorf("the records of the walk's %d child runs are %d bytes: %w (%d bytes)", len(out.Runs), len(body), ErrRecordsTooLarge, MaxRecordsBytes)
+		return "", &recordsTooLarge{runs: len(out.Runs), bytes: len(body)}
 	}
 	return string(body), nil
 }
+
+// recordsTooLarge is the ErrRecordsTooLarge refusal of one checkpoint, with
+// what was measured: the child runs whose records the walk holds, and the
+// size of those records as JSON. snapshot returns it; buildCheckpoint reads
+// the numbers for its log line. errors.Is(err, ErrRecordsTooLarge) holds.
+type recordsTooLarge struct {
+	runs  int
+	bytes int
+}
+
+// Error names the size, the bound and what to do.
+func (r *recordsTooLarge) Error() string {
+	return fmt.Sprintf("the records of the walk's %d child runs are %d bytes: %s (%d bytes); %s",
+		r.runs, r.bytes, ErrRecordsTooLarge.Error(), MaxRecordsBytes, recordsTooLargeRemedy)
+}
+
+// Unwrap keeps the sentinel reachable through every wrap.
+func (r *recordsTooLarge) Unwrap() error { return ErrRecordsTooLarge }
+
+// recordsTooLargeRemedy ends an ErrRecordsTooLarge refusal. The records of
+// children that have finished are counted too (snapshot).
+const recordsTooLargeRemedy = "give the walk fewer children, or keep less in the children's variables " +
+	"(the records of children that have finished are counted); no checkpoint was written"
 
 // MaxRecordsBytes bounds the run records a top run's checkpoint carries
 // (recordsVar), as JSON: 1 MiB. A checkpoint goes to a file, to a storage
@@ -355,8 +378,11 @@ const MaxRecordsBytes = 1 << 20
 // ErrRecordsTooLarge is the refusal to write a checkpoint whose run records
 // are larger than MaxRecordsBytes. The park or the edge checkpoint fails with
 // it, and nothing is written: the run is not left with a checkpoint that
-// lacks the records of its children. The fix is a walk with fewer children at
-// once, or children that keep less in their variables.
+// lacks the records of its children. The fix is a walk with fewer children,
+// or children that keep less in their variables: the record of every child of
+// the walk is counted, finished or not. The refusal is logged at Error level
+// with the run id, the size and the bound (buildCheckpoint), and marks the
+// top run's span (recordRefusal).
 var ErrRecordsTooLarge = errors.New("the run records are larger than a checkpoint may carry")
 
 // resumeWalk counts a resume's run of walk in progress and, when no other

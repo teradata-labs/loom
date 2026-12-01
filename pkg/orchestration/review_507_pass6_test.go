@@ -15,6 +15,9 @@ package orchestration
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -27,6 +30,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
 // --- F52 / F54: two resumes of one checkpoint at the same time ----------------
@@ -197,4 +201,106 @@ func TestAResumeWhoseRecordsCannotBeReadCountsNoWalk(t *testing.T) {
 	_, err = orch.ResumeWorkflow(context.Background(), parkPeerPattern(), ckpt, approve())
 	require.NoError(t, err, "the good checkpoint of the same walk is resumed on the same orchestrator")
 	assert.Equal(t, 1, tools.count("prep"), "its child is taken up at REVIEW, not run again from PREP")
+}
+
+// --- F53 / F55: a checkpoint refused for size leaves a trace -----------------
+
+// growTools stops the child at REVIEW twice. The second time, the child
+// also keeps a variable of size bytes, so a park that fitted the bound the
+// first time does not fit it the second time.
+type growTools struct {
+	recordTools
+	size int
+}
+
+func (g *growTools) Execute(ctx context.Context, name string, params map[string]interface{}) (*shuttle.Result, error) {
+	if name == "review" {
+		g.mu.Lock()
+		g.calls[name]++
+		n := g.calls[name]
+		g.mu.Unlock()
+		if n == 2 {
+			body, err := json.Marshal(map[string]any{"signal": "hitl", "vars": map[string]string{"blob": strings.Repeat("x", g.size)}})
+			if err != nil {
+				return nil, err
+			}
+			return &shuttle.Result{Success: true, Data: string(body)}, nil
+		}
+		return &shuttle.Result{Success: true, Data: "needs a look\nhitl"}, nil
+	}
+	return g.recordTools.Execute(ctx, name, params)
+}
+
+// A run whose child records pass MaxRecordsBytes fails where it would have
+// parked. Before, every span ended unset and the engine logged nothing at
+// Warn or above, so a trace showed a success. The refusal now marks the top
+// run's span, is logged once at Error level with the run id, the size and the
+// bound, and its text says what to do.
+func TestACheckpointRefusedForSizeMarksTheSpanAndIsLogged(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// run ends a top run of parkPeerPattern on ErrRecordsTooLarge with
+		// this tracer and logger.
+		run  func(t *testing.T, tracer observability.Tracer, logger *zap.Logger) error
+		span string
+	}{
+		{
+			name: "a fresh run that would park",
+			run: func(t *testing.T, tracer observability.Tracer, logger *zap.Logger) error {
+				tools := &bigVarTools{recordTools: recordTools{calls: map[string]int{}}, size: MaxRecordsBytes + 1}
+				_, err := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger,
+					Tracer: tracer, ToolExecutor: tools}).ExecutePattern(context.Background(), parkPeerPattern())
+				return err
+			},
+			span: "workflow.state_machine",
+		},
+		{
+			name: "a resumed run that would park again",
+			run: func(t *testing.T, tracer observability.Tracer, logger *zap.Logger) error {
+				tools := &growTools{recordTools: recordTools{calls: map[string]int{}}, size: MaxRecordsBytes + 1}
+				ckpt := parkAlpha(t, recordOrchestrator(t, tools))
+				_, err := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger,
+					Tracer: tracer, ToolExecutor: tools}).ResumeWorkflow(context.Background(), parkPeerPattern(), ckpt, approve())
+				return err
+			},
+			span: "workflow.state_machine.resume",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tracer := observability.NewMockTracer()
+			core, logs := observer.New(zap.DebugLevel)
+			err := tc.run(t, tracer, zap.New(core))
+			require.ErrorIs(t, err, ErrRecordsTooLarge, "precondition: the run fails where it would have parked")
+			var parked *WorkflowSuspended
+			require.False(t, errors.As(err, &parked), "precondition: no checkpoint is handed back")
+			assert.Contains(t, err.Error(), "give the walk fewer children, or keep less in the children's variables", "the error says what to do")
+			assert.Contains(t, err.Error(), "no checkpoint was written", "the error says that nothing was written")
+
+			var marked []*observability.Span
+			for _, s := range tracer.GetSpansByName(tc.span) {
+				if s.Attributes["workflow.id"] == "fan" && s.Status.Code == observability.StatusError {
+					marked = append(marked, s)
+				}
+			}
+			require.Len(t, marked, 1, "the top run's span %q is marked with the error", tc.span)
+			assert.Contains(t, marked[0].Status.Message, ErrRecordsTooLarge.Error(), "the span says why")
+
+			lines := logs.FilterLevelExact(zap.ErrorLevel).FilterMessageSnippet("The checkpoint was not written").All()
+			require.Len(t, lines, 1, "the refusal is logged once at Error level")
+			fields := lines[0].ContextMap()
+			assert.Equal(t, "fan", fields["workflow_id"], "the line names the run")
+			assert.Equal(t, "FAN", fields["state"], "the line names the state the run stood at")
+			assert.EqualValues(t, 1, fields["child_runs"], "the line counts the child runs")
+			assert.Greater(t, fields["records_bytes"], int64(MaxRecordsBytes), "the line gives the size of the records")
+			assert.EqualValues(t, MaxRecordsBytes, fields["max_records_bytes"], "the line gives the bound")
+			assert.Contains(t, fields["error"], ErrRecordsTooLarge.Error(), "the line carries the error")
+			for k, v := range fields {
+				if text, ok := v.(string); ok {
+					assert.Less(t, len(text), 1024, "the field %q does not carry the child's variables", k)
+				}
+			}
+		})
+	}
 }

@@ -481,8 +481,10 @@ children: a resume of it runs such a child again from its entry, as before.
 The records in a checkpoint are at most 1 MiB of JSON
 (`orchestration.MaxRecordsBytes`). A run whose records are larger is not
 checkpointed: it fails when it would park, with an error
-(`orchestration.ErrRecordsTooLarge`) that names the size and the bound. Run
-fewer children at once, or keep less in their variables.
+(`orchestration.ErrRecordsTooLarge`) that names the size and the bound. Give
+the run fewer children, or keep less in their variables: the record of every
+child run is counted, finished or not. The failure marks the run's span, and
+the engine logs it at Error level with the run id, the size and the bound.
 
 **Trust.** `looms workflow run` and `looms workflow resume` trust only the
 workflow file named on the command line. Its tool states, edge hooks and
