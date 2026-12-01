@@ -30,12 +30,14 @@ import (
 )
 
 // The agent restores a session through LoadSession
-// (Memory.GetOrCreateSessionWithAgent), not LoadMessages. After an in-loop
-// fold folds a tool result and keeps the assistant row for its words, both
-// reads must drop the call; otherwise the restored model is told a call that
-// completed "did not complete" and may run it again. The store runs as a role
-// subject to row-level security, as the server does.
-func TestLoadSession_DropsCallsWhoseResultsAreFolded_Postgres(t *testing.T) {
+// (Memory.GetOrCreateSessionWithAgent). After an in-loop fold folds a tool
+// result and keeps the assistant row for its words, the store returns the row
+// with its calls as stored (the SessionStorage rule), and the agent removes
+// the call whose result is folded (dropFoldedCalls); otherwise the restored
+// model is told a call that completed "did not complete" and may run it
+// again. The store runs as a role subject to row-level security, as the
+// server does.
+func TestRestore_DropsCallsWhoseResultsAreFolded_Postgres(t *testing.T) {
 	admin := migratedAdminPool(t)
 	ctx := context.Background()
 	store := NewSessionStore(rlsSubjectPool(t, admin), observability.NewNoOpTracer(), zap.NewNop())
@@ -89,11 +91,11 @@ func TestLoadSession_DropsCallsWhoseResultsAreFolded_Postgres(t *testing.T) {
 
 	viaMessages, err := store.LoadMessages(userCtx, sessionID)
 	require.NoError(t, err)
-	assert.Equal(t, []string{open.ID}, callIDs(viaMessages), "LoadMessages drops only the folded call")
+	assert.Equal(t, []string{folded.ID, open.ID}, callIDs(viaMessages), "LoadMessages returns the calls as stored")
 
 	sess, err := store.LoadSession(userCtx, sessionID)
 	require.NoError(t, err)
-	assert.Equal(t, []string{open.ID}, callIDs(sess.Messages), "LoadSession drops only the folded call")
+	assert.Equal(t, []string{folded.ID, open.ID}, callIDs(sess.Messages), "LoadSession returns the calls as stored")
 	for _, m := range sess.Messages {
 		assert.Equal(t, userID, m.UserID, "LoadSession sets the owner on each message")
 	}
