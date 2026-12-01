@@ -627,10 +627,20 @@ These values fail:
   `critical_threshold_percent` not above `warning_threshold_percent`, or
   `min_l1_messages` above 20.
 
-The YAML loader, `ValidateAgentConfig` (stored and RPC configs), the registry
-build and `looms serve` (start and hot reload) apply the same check. At start,
-`looms serve` skips the agent and logs the error; a hot reload is refused and
-the running agent keeps its old config.
+The YAML loader refuses all of these. `ValidateAgentConfig` refuses the same
+values in a config that did not come from a file (the `CreateAgentFromConfig` and
+`ReloadAgent` RPCs, and every file after it loads): a negative integer in any
+key, an unknown profile, and values that do not form a valid profile. The
+error names the key. The registry build and `looms serve` (start and hot
+reload) resolve the profile again, which refuses an unknown profile and values
+that do not form a valid profile. At start, `looms serve` skips the agent and
+logs the error; a hot reload is refused and the running agent keeps its old
+config.
+
+One case is not refused. A config that an earlier version stored in
+`agents.db` for an agent with no file reaches the registry build without the
+loader and without `ValidateAgentConfig`. A negative value in it is read as
+unset, and the profile default applies, as before.
 
 **An agent file that fails at start.** This applies to every load or
 validation failure of a file under `$LOOM_DATA_DIR/agents`, not only to

@@ -339,6 +339,57 @@ func TestValidateAgentConfig_RejectsUnresolvableCompression(t *testing.T) {
 	assert.NoError(t, ValidateAgentConfig(cfg), "a resolvable block passes")
 }
 
+// TestValidateAgentConfig_RejectsNegativeCompressionValues pins that a proto
+// config (an RPC config, a stored config) cannot carry a negative
+// memory_compression value that the YAML loader refuses. Before, only
+// ResolveCompressionProfile ran, which reads a value that is not above zero
+// as "unset": the config passed and the agent ran on the profile default.
+// The error names the key, as the loader's does. Zero stays valid in every
+// key.
+func TestValidateAgentConfig_RejectsNegativeCompressionValues(t *testing.T) {
+	t.Parallel()
+	neg := int32(-1)
+	zero := int32(0)
+	tests := []struct {
+		name    string
+		mc      *loomv1.MemoryCompressionConfig
+		wantKey string // empty: the block is valid
+	}{
+		{"max_l1_messages", &loomv1.MemoryCompressionConfig{MaxL1Messages: -5}, "memory_compression.max_l1_messages"},
+		{"min_l1_messages", &loomv1.MemoryCompressionConfig{MinL1Messages: -5}, "memory_compression.min_l1_messages"},
+		{"warning_threshold_percent", &loomv1.MemoryCompressionConfig{WarningThresholdPercent: -5}, "memory_compression.warning_threshold_percent"},
+		{"critical_threshold_percent", &loomv1.MemoryCompressionConfig{CriticalThresholdPercent: -5}, "memory_compression.critical_threshold_percent"},
+		{"protected_recent_turns", &loomv1.MemoryCompressionConfig{ProtectedRecentTurns: -5}, "memory_compression.protected_recent_turns"},
+		{"max_failed_fold_rounds", &loomv1.MemoryCompressionConfig{MaxFailedFoldRounds: &neg}, "memory_compression.max_failed_fold_rounds"},
+		{"batch_sizes.normal", &loomv1.MemoryCompressionConfig{BatchSizes: &loomv1.MemoryCompressionBatchSizes{Normal: -5}}, "memory_compression.batch_sizes.normal"},
+		{"batch_sizes.warning", &loomv1.MemoryCompressionConfig{BatchSizes: &loomv1.MemoryCompressionBatchSizes{Warning: -5}}, "memory_compression.batch_sizes.warning"},
+		{"batch_sizes.critical", &loomv1.MemoryCompressionConfig{BatchSizes: &loomv1.MemoryCompressionBatchSizes{Critical: -5}}, "memory_compression.batch_sizes.critical"},
+		{"a valid block", &loomv1.MemoryCompressionConfig{
+			WorkloadProfile: loomv1.WorkloadProfile_WORKLOAD_PROFILE_DATA_INTENSIVE,
+			MaxL1Messages:   12, MinL1Messages: 4, WarningThresholdPercent: 50, CriticalThresholdPercent: 80,
+			ProtectedRecentTurns: 8, MaxFailedFoldRounds: &zero,
+			BatchSizes: &loomv1.MemoryCompressionBatchSizes{Normal: 2, Warning: 4, Critical: 6},
+		}, ""},
+		{"every key zero (the profile defaults)", &loomv1.MemoryCompressionConfig{
+			MaxFailedFoldRounds: &zero, BatchSizes: &loomv1.MemoryCompressionBatchSizes{},
+		}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &loomv1.AgentConfig{Name: "test-agent", Memory: &loomv1.MemoryConfig{MemoryCompression: tt.mc}}
+			err := ValidateAgentConfig(cfg)
+			if tt.wantKey == "" {
+				assert.NoError(t, err, "a block with no negative value must pass")
+				return
+			}
+			require.Error(t, err, "a negative value must fail validation")
+			assert.Contains(t, err.Error(), tt.wantKey, "the error must name the key")
+			assert.Contains(t, err.Error(), "must not be negative", "the error must say what is wrong")
+		})
+	}
+}
+
 // TestRegistryBuildAgent_RefusesUnresolvableCompression pins that the
 // registry fails the build of a stored config whose memory_compression block
 // does not resolve, instead of building the agent on the balanced defaults.

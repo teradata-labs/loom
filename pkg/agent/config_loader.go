@@ -1380,6 +1380,37 @@ func parseMemoryCompressionConfig(yaml *MemoryCompressionConfigYAML) (*loomv1.Me
 	return config, nil
 }
 
+// validateMemoryCompressionValues rejects a negative value in each integer
+// key of a proto memory_compression block, with the error the YAML loader
+// gives (memoryCompressionInt), which names the key and the value.
+// ValidateAgentConfig calls it for a config that did not come through the
+// loader (an RPC config, a stored config). ResolveCompressionProfile alone
+// does not catch these: it reads a value that is not above zero as "unset"
+// and uses the profile default. Zero keeps its meaning in every key (the
+// profile default; for max_failed_fold_rounds, never stop).
+func validateMemoryCompressionValues(mc *loomv1.MemoryCompressionConfig) error {
+	fields := []struct {
+		key string
+		val int32
+	}{
+		{"max_l1_messages", mc.GetMaxL1Messages()},
+		{"min_l1_messages", mc.GetMinL1Messages()},
+		{"warning_threshold_percent", mc.GetWarningThresholdPercent()},
+		{"critical_threshold_percent", mc.GetCriticalThresholdPercent()},
+		{"protected_recent_turns", mc.GetProtectedRecentTurns()},
+		{"max_failed_fold_rounds", mc.GetMaxFailedFoldRounds()},
+		{"batch_sizes.normal", mc.GetBatchSizes().GetNormal()},
+		{"batch_sizes.warning", mc.GetBatchSizes().GetWarning()},
+		{"batch_sizes.critical", mc.GetBatchSizes().GetCritical()},
+	}
+	for _, f := range fields {
+		if _, err := memoryCompressionInt(int(f.val), f.key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // DefaultGraphMemoryConfig returns a GraphMemoryConfig with sane defaults.
 // Used when graph memory is enabled but no explicit config is provided (e.g., pre-existing agents).
 func DefaultGraphMemoryConfig() *loomv1.GraphMemoryConfig {
@@ -1725,9 +1756,13 @@ func ValidateAgentConfig(config *loomv1.AgentConfig) error {
 	}
 
 	// A stored or RPC-supplied config reaches here without the YAML loader,
-	// so the memory_compression block is checked again: a block that does
-	// not resolve fails the config instead of falling back to the defaults.
+	// so the memory_compression block is checked again: a negative value or
+	// a block that does not resolve fails the config instead of falling
+	// back to the defaults.
 	if mc := config.GetMemory().GetMemoryCompression(); mc != nil {
+		if err := validateMemoryCompressionValues(mc); err != nil {
+			return err
+		}
 		if _, err := ResolveCompressionProfile(mc); err != nil {
 			return fmt.Errorf("memory_compression: %w", err)
 		}
