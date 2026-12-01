@@ -102,6 +102,65 @@ type Memory struct {
 
 	// protectedRecentTurns is K (HLD §5.1), forwarded to each SegmentedMemory.
 	protectedRecentTurns int
+
+	// modelGen counts the changes to what a session takes from the agent's
+	// model (llmProvider, compressor, maxContextTokens,
+	// reservedOutputTokens). getOrCreate builds a session from a snapshot
+	// outside the lock; a session built across a change is brought up to
+	// date before it is cached. Guarded by mu.
+	modelGen uint64
+}
+
+// memoryModelUpdate is what a runtime model switch changes in a Memory.
+// Agent.switchAgentLLM and the compressor role switch build it. A nil llm
+// or compressor keeps the current one; compressor replaces the current one
+// only where the current one is replaces (the compressor the agent built),
+// so a compressor an embedder set is never replaced.
+type memoryModelUpdate struct {
+	llm        LLMProvider
+	compressor MemoryCompressor
+	replaces   MemoryCompressor
+	setLimits  bool
+	window     int
+	reserved   int
+}
+
+// applyModelUpdate applies u to the Memory and to every cached session.
+// Each session changes in one critical section (adoptModel), and new
+// sessions take the new values. It holds mu for the whole update, so a
+// session cannot be cached between the Memory's change and the sessions'.
+func (m *Memory) applyModelUpdate(u memoryModelUpdate) {
+	var heading, caveat string
+	if u.compressor != nil {
+		heading, caveat = compressorFraming(u.compressor)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if u.llm != nil {
+		m.llmProvider = u.llm
+	}
+	newCompressor := u.compressor
+	if newCompressor != nil {
+		// Interface ==: the types differ (no panic) unless the current one is
+		// also the agent's own *LLMCompressor.
+		if m.compressor == u.replaces {
+			m.compressor = newCompressor
+		} else {
+			newCompressor = nil
+		}
+	}
+	if u.setLimits {
+		m.maxContextTokens = u.window
+		m.reservedOutputTokens = u.reserved
+	}
+	m.modelGen++
+	for _, session := range m.sessions {
+		segMem, ok := session.SegmentedMem.(*SegmentedMemory)
+		if !ok || segMem == nil {
+			continue
+		}
+		segMem.adoptModel(u.llm, newCompressor, heading, caveat, u.setLimits, m.maxContextTokens, m.reservedOutputTokens)
+	}
 }
 
 // NewMemory creates a new in-memory session manager.
@@ -153,6 +212,7 @@ func (m *Memory) SetSystemPromptFunc(fn SystemPromptFunc) {
 func (m *Memory) SetContextLimits(maxContextTokens, reservedOutputTokens int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.modelGen++
 	m.maxContextTokens = maxContextTokens
 	// 0 means "unset" — it must not erase a reservation an earlier caller
 	// computed. Agent construction re-applies these limits from its config, and
@@ -416,10 +476,17 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 	ctxDebug := m.ctxDebug
 	skillDeactivation := m.skillDeactivation
 	protectedTurns := m.protectedRecentTurns
+	gen := m.modelGen
 	m.mu.RUnlock()
 
 	// Check write-lock path: existing session that needs metadata update
 	m.mu.Lock()
+	// What the sessions take from the agent's model may have changed since
+	// the snapshot (a runtime model switch): the paths below that build a
+	// session under this lock read the current values.
+	llmProv, compressor = m.llmProvider, m.compressor
+	maxCtx, reservedOut = m.maxContextTokens, m.reservedOutputTokens
+	gen = m.modelGen
 
 	// Double-check: another goroutine may have created it while we waited for the write lock.
 	// Defensive: also ensure SegmentedMem/FailureTracker are present — in the common
@@ -600,6 +667,15 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 		// Another goroutine beat us — use theirs, discard ours.
 		m.mu.Unlock()
 		return existing
+	}
+	if m.modelGen != gen {
+		// The agent's model changed while the session was built from the
+		// snapshot: it takes the current values before anyone can see it.
+		segMem.SetLLMProvider(m.llmProvider)
+		if m.compressor != nil {
+			segMem.SetCompressor(m.compressor)
+		}
+		segMem.adoptModel(nil, nil, "", "", true, m.maxContextTokens, m.reservedOutputTokens)
 	}
 	m.sessions[sessionID] = session
 	if loadFailed {
@@ -1153,6 +1229,7 @@ func (m *Memory) SetCompressor(compressor MemoryCompressor) {
 	defer m.mu.Unlock()
 
 	m.compressor = compressor
+	m.modelGen++
 
 	// Inject into all existing sessions
 	for _, session := range m.sessions {
@@ -1171,6 +1248,7 @@ func (m *Memory) SetLLMProvider(llm LLMProvider) {
 	defer m.mu.Unlock()
 
 	m.llmProvider = llm
+	m.modelGen++
 
 	// Inject into all existing sessions
 	for _, session := range m.sessions {

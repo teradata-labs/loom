@@ -216,7 +216,27 @@ All fields are optional. If `spec.llm` is omitted entirely, the agent inherits t
 | `top_k` | `int` | `0` | Top-k sampling |
 | `max_context_tokens` | `int` | the model's window | The window loom budgets against: the fold keeps the settled conversation under the profile's threshold of it. May sit below the model's window to bound cost |
 | `reserved_output_tokens` | `int` | 10% of context | Tokens reserved for model output |
-| `max_model_context_tokens` | `int` | the model's listed window | The window the model is served with, when below its listed one (vLLM `--max-model-len`, TGI `--max-total-tokens`, Ollama `num_ctx`). A step in flight is fitted to it before the send |
+| `max_model_context_tokens` | `int` | the model's listed window | The window the model is served with, when below its listed one (vLLM `--max-model-len`, TGI `--max-total-tokens`, Ollama `num_ctx`). A step in flight is fitted to it before the send. It describes this `provider` and `model` only: after a runtime model switch to another model it does not apply |
+
+**Runtime model switch.** `SwitchModel` (and a provider pool switch) changes the
+agent's client. Memory follows the new model in the same call:
+
+- the window is `max_context_tokens` (or the memory default, 200,000) capped at
+  the new model's listed window;
+- the reply reservation is 10% of that window, or the `max_tokens` the new
+  client sends when that is larger, or the model's catalog output limit when
+  the client does not report one (`reserved_output_tokens` is not applied to
+  another model);
+- the compressor the agent built on its own model is rebuilt on the new client.
+  A dedicated `compressor_llm` stays as it is, and so does a compressor an
+  embedder set on the memory;
+- a switch back to the configured `provider` and `model` restores the
+  configured limits and `max_model_context_tokens`.
+
+Cached sessions and new sessions take the new values. Each session changes in
+one step, so a fold sees the old values or the new ones, never a mix. A turn in
+flight uses the new client from its next LLM call. A switch of the
+`compressor` role rebuilds the compressor on the new compressor model.
 
 ---
 
