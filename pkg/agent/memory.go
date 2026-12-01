@@ -124,6 +124,15 @@ type Memory struct {
 	ownerMaxContextTokens     int
 	ownerReservedOutputTokens int
 
+	// limitsRule is the rule of the last runtime model switch
+	// (memoryModelUpdate.limits): it gives the window and reply reservation
+	// of the model the Memory is on now from the owner's pair.
+	// SetContextLimits applies it to a new pair, so limits set after a
+	// switch follow the model switched to. nil until a switch, and after
+	// forgetModelSwitch: the owner's pair then applies as it is. Guarded by
+	// mu, and called under it, so it takes no lock.
+	limitsRule func(ownerWindow, ownerReserved int) (window, reserved int)
+
 	// modelGen counts the changes to what a session takes from the agent's
 	// model (llmProvider, compressor, maxContextTokens,
 	// reservedOutputTokens). getOrCreate builds a session from a snapshot
@@ -186,6 +195,7 @@ func (m *Memory) applyModelUpdate(u memoryModelUpdate) memoryLimitsChange {
 	}
 	setLimits := u.limits != nil
 	if setLimits {
+		m.limitsRule = u.limits
 		m.maxContextTokens, m.reservedOutputTokens = u.limits(m.ownerMaxContextTokens, m.ownerReservedOutputTokens)
 	}
 	m.modelGen++
@@ -291,20 +301,52 @@ func (m *Memory) SetSystemPromptFunc(fn SystemPromptFunc) {
 // The Memory remembers these as its owner's limits. A runtime model switch
 // of the agent computes the new model's limits from them and a switch back
 // to the configured model restores them (Agent.switchLimitsLocked).
+//
+// The pair is always the owner's setting for the configured model. When the
+// agent is on another model after a runtime switch, new sessions do not get
+// the pair as it is: they get what that switch derives from it (the window
+// capped at the model's listed window, and that model's reservation), and
+// the next switch derives from the pair again.
 func (m *Memory) SetContextLimits(maxContextTokens, reservedOutputTokens int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.modelGen++
-	m.maxContextTokens = maxContextTokens
 	m.ownerMaxContextTokens = maxContextTokens
 	// 0 means "unset" — it must not erase a reservation an earlier caller
 	// computed. Agent construction re-applies these limits from its config, and
 	// a zero there would silently drop the reserve back to window/10, putting
 	// the relief marks above the provider's refusal line (HLD §5.1 "usable").
 	if reservedOutputTokens > 0 {
-		m.reservedOutputTokens = reservedOutputTokens
 		m.ownerReservedOutputTokens = reservedOutputTokens
 	}
+	if m.limitsRule != nil {
+		// The Memory is on the model of a runtime switch. The owner's window
+		// as it is can be above that model's window, and the reservation in
+		// use is that model's, not the owner's.
+		m.maxContextTokens, m.reservedOutputTokens = m.limitsRule(m.ownerMaxContextTokens, m.ownerReservedOutputTokens)
+		return
+	}
+	m.maxContextTokens = maxContextTokens
+	if reservedOutputTokens > 0 {
+		m.reservedOutputTokens = reservedOutputTokens
+	}
+}
+
+// forgetModelSwitch drops the limits rule of a runtime model switch and
+// gives new sessions the owner's limits again. NewAgent calls it: a new
+// agent runs on its configured client, so a Memory handed on from an agent
+// that switched models must not keep that switch's limits, and limits the
+// new agent sets must not pass through that switch's rule. It does nothing
+// on a Memory that no switch changed.
+func (m *Memory) forgetModelSwitch() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.limitsRule == nil {
+		return
+	}
+	m.limitsRule = nil
+	m.maxContextTokens, m.reservedOutputTokens = m.ownerMaxContextTokens, m.ownerReservedOutputTokens
+	m.modelGen++
 }
 
 // SetCompressionProfile sets the compression profile for new sessions.

@@ -1407,6 +1407,100 @@ func TestModelSwitch_KeepsTheLimitsSetOnMemory(t *testing.T) {
 	}
 }
 
+// Memory.SetContextLimits after a switch to another model sets the owner's
+// pair, and the Memory derives from it what the switch would: the window
+// capped at that model's listing and that model's reservation. It used to
+// write the owner's window as it was, above the model's window, and to keep
+// the reservation of the switch when given 0 (pre-PR review round 2, Q9). A
+// switch back restores the pair that was set.
+func TestModelSwitch_LimitsSetAfterASwitchFollowTheModelSwitchedTo(t *testing.T) {
+	t.Parallel()
+	small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+	listed := modelWindow(small.provider, small.model, 0)
+	require.Greater(t, listed, 0, "precondition: the small model is listed")
+	require.Less(t, listed, 200000, "precondition: the small model's window is below the configured window")
+	below := listed - 2000
+	require.Greater(t, below, 20000, "precondition: a window below the listing still holds the configured reservation")
+
+	tests := []struct {
+		name string
+		// window and reserved are set on the Memory after the switch.
+		window, reserved int
+		// wantWindow is the window on the model switched to.
+		wantWindow int
+		// wantBackReserved is the reservation after a switch back.
+		wantBackReserved int
+	}{
+		{name: "a window above the model's listing, no reservation", window: 500000, wantWindow: listed, wantBackReserved: 20000},
+		{name: "a window above the model's listing, with a reservation", window: 500000, reserved: 50000, wantWindow: listed, wantBackReserved: 50000},
+		{name: "a window below the model's listing", window: below, wantWindow: below, wantBackReserved: 20000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			base := &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}
+			ag := switchTestAgent(t, base)
+
+			ag.SetLLMProvider(small)
+			ag.memory.SetContextLimits(tt.window, tt.reserved)
+
+			w, r := sessionLimits(t, ag.memory.GetOrCreateSession(ctx, "after the limits were set"))
+			assert.Equal(t, tt.wantWindow, w, "the window must be the owner's window capped at the listing of the model switched to")
+			assert.Equal(t, EffectiveOutputReservation(small.provider, small.model, small.sends, 0, tt.wantWindow), r,
+				"the reservation must be that of the model switched to, on the new window")
+
+			ag.SetLLMProvider(base)
+			w, r = sessionLimits(t, ag.memory.GetOrCreateSession(ctx, "after the switch back"))
+			assert.Equal(t, tt.window, w, "a switch back must restore the window that was set")
+			assert.Equal(t, tt.wantBackReserved, r, "a switch back must restore the owner's reservation")
+		})
+	}
+}
+
+// A Memory handed on to a new agent after its earlier agent switched models
+// takes the new agent's limits as they are: the new agent runs on its
+// configured client, and the rule of the earlier agent's switch no longer
+// applies.
+func TestNewAgent_AMemoryHandedOnAfterASwitchTakesTheOwnersLimits(t *testing.T) {
+	t.Parallel()
+	small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+	listed := modelWindow(small.provider, small.model, 0)
+	require.Greater(t, listed, 0, "precondition: the small model is listed")
+	require.Less(t, listed, 150000, "precondition: the small model's window is below the second agent's window")
+
+	tests := []struct {
+		name                     string
+		cfgWindow, cfgReserved   int
+		wantWindow, wantReserved int
+	}{
+		{name: "the new agent sets limits", cfgWindow: 150000, cfgReserved: 12000, wantWindow: 150000, wantReserved: 12000},
+		{name: "the new agent sets none: the pair set on the Memory", wantWindow: 200000, wantReserved: 20000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			mem := NewMemory()
+			first := switchTestAgent(t, &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}, WithMemory(mem))
+			require.Same(t, mem, first.memory, "precondition: the agent uses the given Memory")
+			first.SetLLMProvider(small)
+			w, _ := sessionLimits(t, mem.GetOrCreateSession(ctx, "on the small model"))
+			require.Equal(t, listed, w, "precondition: the Memory is on the small model")
+
+			cfg := DefaultConfig()
+			cfg.PatternConfig = DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			cfg.MaxContextTokens, cfg.ReservedOutputTokens = tt.cfgWindow, tt.cfgReserved
+			NewAgent(&mockBackend{}, &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}, WithConfig(cfg), WithMemory(mem))
+
+			w, r := sessionLimits(t, mem.GetOrCreateSession(ctx, "under the new agent"))
+			assert.Equal(t, tt.wantWindow, w, "the window must be the owner's, not the one of the earlier agent's switch")
+			assert.Equal(t, tt.wantReserved, r, "the reservation must be the owner's, not the one of the earlier agent's switch")
+		})
+	}
+}
+
 // Each switch of the agent's model writes one line, on the Memory's logger,
 // with the agent, the model, and memory's window and reply reservation
 // before and after. A switch used to log nothing, so a changed fold point

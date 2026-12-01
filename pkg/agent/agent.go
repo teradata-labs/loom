@@ -190,6 +190,10 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 		return a.getSystemPrompt(ctx)
 	})
 
+	// This agent runs on its configured client: a Memory handed on from an
+	// agent that switched models must not keep that switch's limits.
+	a.memory.forgetModelSwitch()
+
 	// Set context limits for memory (if configured)
 	if a.config.MaxContextTokens > 0 || a.config.ReservedOutputTokens > 0 {
 		a.memory.SetContextLimits(a.config.MaxContextTokens, a.config.ReservedOutputTokens)

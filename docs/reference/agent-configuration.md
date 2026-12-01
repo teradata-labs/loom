@@ -248,6 +248,13 @@ that pair, also when the switch is to the same model. For another model, the
 window is that window capped at the model's listed window, and the
 reservation follows the rule above.
 
+The pair is always the setting for the configured model. `SetContextLimits`
+called while the agent is on another model stores the pair, and new sessions
+get what the switch derives from it (the capped window and that model's
+reservation), not the pair as it is. The next switch derives from the pair
+again. A `Memory` given to a new agent (`WithMemory`) after its earlier agent
+switched models starts on the pair: `NewAgent` drops the earlier switch.
+
 Cached sessions and new sessions take the new values. Each session changes in
 one step, so a fold sees the old values or the new ones, never a mix. A turn in
 flight uses the new client from its next LLM call. A switch of the
