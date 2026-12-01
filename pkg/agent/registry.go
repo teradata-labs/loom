@@ -1029,17 +1029,17 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		if config.Memory != nil && config.Memory.MemoryCompression != nil {
 			profile, err := ResolveCompressionProfile(config.Memory.MemoryCompression)
 			if err != nil {
-				r.logger.Warn("Failed to resolve compression profile, using defaults",
+				r.logger.Error("Invalid memory_compression block; agent not built",
 					zap.String("agent", config.Name),
 					zap.Error(err))
-			} else {
-				memory.SetCompressionProfile(&profile)
-				r.logger.Info("Compression profile configured",
-					zap.String("agent", config.Name),
-					zap.String("profile", profile.Name),
-					zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-					zap.Int("warning_threshold", profile.WarningThresholdPercent))
+				return nil, fmt.Errorf("agent %s: memory_compression: %w", config.Name, err)
 			}
+			memory.SetCompressionProfile(&profile)
+			r.logger.Info("Compression profile configured",
+				zap.String("agent", config.Name),
+				zap.String("profile", profile.Name),
+				zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+				zap.Int("warning_threshold", profile.WarningThresholdPercent))
 		}
 
 		// Set context limits on memory if specified. The reservation is

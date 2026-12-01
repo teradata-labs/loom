@@ -2334,15 +2334,18 @@ func runServe(cmd *cobra.Command, args []string) {
 				if cfg.Memory != nil && cfg.Memory.MemoryCompression != nil {
 					profile, err := agent.ResolveCompressionProfile(cfg.Memory.MemoryCompression)
 					if err != nil {
-						logger.Warn("    Failed to resolve compression profile, using defaults",
+						// A block that does not resolve skips the agent; it
+						// must not run on defaults the operator did not set.
+						logger.Error("    Invalid memory_compression block; skipping agent",
+							zap.String("agent", cfg.Name),
 							zap.Error(err))
-					} else {
-						memory.SetCompressionProfile(&profile)
-						logger.Info("    Compression profile configured",
-							zap.String("profile", profile.Name),
-							zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-							zap.Int("warning_threshold", profile.WarningThresholdPercent))
+						continue
 					}
+					memory.SetCompressionProfile(&profile)
+					logger.Info("    Compression profile configured",
+						zap.String("profile", profile.Name),
+						zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+						zap.Int("warning_threshold", profile.WarningThresholdPercent))
 				}
 
 				// Set context limits on memory if specified. The reservation
@@ -3628,15 +3631,18 @@ func runServe(cmd *cobra.Command, args []string) {
 			if agentConfig.Memory != nil && agentConfig.Memory.MemoryCompression != nil {
 				profile, err := agent.ResolveCompressionProfile(agentConfig.Memory.MemoryCompression)
 				if err != nil {
-					logger.Warn("  Failed to resolve compression profile, using defaults",
+					// Fail the reload: the running agent keeps its old
+					// config rather than switching to the defaults.
+					logger.Error("  Invalid memory_compression block; reload refused",
+						zap.String("agent", name),
 						zap.Error(err))
-				} else {
-					memory.SetCompressionProfile(&profile)
-					logger.Info("  Compression profile configured",
-						zap.String("profile", profile.Name),
-						zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-						zap.Int("warning_threshold", profile.WarningThresholdPercent))
+					return fmt.Errorf("agent %s: memory_compression: %w", name, err)
 				}
+				memory.SetCompressionProfile(&profile)
+				logger.Info("  Compression profile configured",
+					zap.String("profile", profile.Name),
+					zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+					zap.Int("warning_threshold", profile.WarningThresholdPercent))
 			}
 
 			// Set context limits on memory if specified. The reservation

@@ -575,6 +575,24 @@ while `conversational` starts late and sheds shallow to keep recency.
 
 The L1 token target is a reporting figure only.
 
+**Load errors.** A bad value in this block fails the agent config; it does not
+fall back to the `balanced` defaults. The error names the key and the value.
+These values fail:
+
+- an integer outside the int32 range (for example `max_l1_messages: 9999999999`);
+- a negative integer in any key (`0` means "the profile default" everywhere,
+  and for `max_failed_fold_rounds` it means "never stop");
+- a value of the wrong type (`max_l1_messages: lots`);
+- a `workload_profile` other than `balanced`, `data_intensive` or `conversational`;
+- values that do not form a valid profile, for example
+  `critical_threshold_percent` not above `warning_threshold_percent`, or
+  `min_l1_messages` above 20.
+
+The YAML loader, `ValidateAgentConfig` (stored and RPC configs), the registry
+build and `looms serve` (start and hot reload) apply the same check. At start,
+`looms serve` skips the agent and logs the error; a hot reload is refused and
+the running agent keeps its old config.
+
 ---
 
 ### Behavior Configuration
