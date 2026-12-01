@@ -1296,6 +1296,114 @@ func TestModelSwitch_MemoryFollowsTheNewModel(t *testing.T) {
 	}
 }
 
+// A runtime model switch keeps the limits the Memory's owner set through
+// Memory.SetContextLimits. An embedder may set them on the Memory alone and
+// leave the agent Config at zero; the switch then wrote the Config's zeros,
+// and the sessions fell back to the 200000/20000 defaults after any
+// SetLLMProvider, even one to the same model (pre-PR review R8). A switch to
+// the configured model restores the owner's pair, a switch to another model
+// caps the owner's window at that model's listing, and a switch back
+// restores the pair again.
+func TestModelSwitch_KeepsTheLimitsSetOnMemory(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		// cfgWindow and cfgReserved are the agent Config's limits.
+		cfgWindow, cfgReserved int
+		// before, when set, is called on the Memory before NewAgent; after,
+		// when set, on the agent's Memory after NewAgent.
+		before, after func(m *Memory)
+		// wantWindow and wantReserved are the limits on the configured model.
+		wantWindow, wantReserved int
+	}{
+		{
+			name:       "limits set on the Memory only, the Config at zero",
+			before:     func(m *Memory) { m.SetContextLimits(128000, 30000) },
+			wantWindow: 128000, wantReserved: 30000,
+		},
+		{
+			name:      "limits set on the Memory after construction win over the Config",
+			cfgWindow: 200000, cfgReserved: 20000,
+			after:      func(m *Memory) { m.SetContextLimits(100000, 9000) },
+			wantWindow: 100000, wantReserved: 9000,
+		},
+		{
+			name:       "limits set on the Memory only, below the other model's listing",
+			before:     func(m *Memory) { m.SetContextLimits(64000, 6000) },
+			wantWindow: 64000, wantReserved: 6000,
+		},
+		{
+			name:      "limits from the Config only",
+			cfgWindow: 150000, cfgReserved: 12000,
+			wantWindow: 150000, wantReserved: 12000,
+		},
+		{
+			name:       "no limits anywhere: the memory defaults",
+			wantWindow: 200000, wantReserved: 20000,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			base := &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}
+			sameModel := &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000}
+			small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+			listed := modelWindow(small.provider, small.model, 0)
+			require.Greater(t, listed, 0, "precondition: the small model is listed")
+			require.Less(t, listed, tt.wantWindow, "precondition: the small model's window is below the owner's window")
+			// A model whose listing is above some of the owner windows and
+			// below the 200000 default: the owner's window is the cap's input,
+			// not the Config's and not the default.
+			mid := &switchClient{provider: "ollama", model: "llama3.1:8b", sends: 4000}
+			listedMid := modelWindow(mid.provider, mid.model, 0)
+			require.Equal(t, 128000, listedMid, "precondition: the listing of the mid model")
+
+			cfg := DefaultConfig()
+			cfg.PatternConfig = DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			cfg.MaxContextTokens, cfg.ReservedOutputTokens = tt.cfgWindow, tt.cfgReserved
+			mem := NewMemory()
+			if tt.before != nil {
+				tt.before(mem)
+			}
+			ag := NewAgent(&mockBackend{}, base, WithConfig(cfg), WithMemory(mem))
+			if tt.after != nil {
+				tt.after(ag.memory)
+			}
+			cached := ag.memory.GetOrCreateSession(ctx, "cached")
+
+			check := func(step string, wantWindow, wantReserved int) {
+				t.Helper()
+				for _, s := range []*Session{cached, ag.memory.GetOrCreateSession(ctx, "new after "+step)} {
+					w, r := sessionLimits(t, s)
+					assert.Equal(t, wantWindow, w, "%s, session %s: the window", step, s.ID)
+					assert.Equal(t, wantReserved, r, "%s, session %s: the reservation", step, s.ID)
+				}
+			}
+			check("construction", tt.wantWindow, tt.wantReserved)
+
+			ag.SetLLMProvider(base)
+			check("a switch to the same client", tt.wantWindow, tt.wantReserved)
+
+			ag.SetLLMProvider(sameModel)
+			check("a switch to another client of the configured model", tt.wantWindow, tt.wantReserved)
+
+			ag.SetLLMProvider(small)
+			check("a switch to a smaller model", listed,
+				EffectiveOutputReservation(small.provider, small.model, small.sends, 0, listed))
+
+			midWindow := min(tt.wantWindow, listedMid)
+			ag.SetLLMProvider(mid)
+			check("a switch to a model listed above some owner windows", midWindow,
+				EffectiveOutputReservation(mid.provider, mid.model, mid.sends, 0, midWindow))
+
+			ag.SetLLMProvider(base)
+			check("a switch back", tt.wantWindow, tt.wantReserved)
+		})
+	}
+}
+
 // A dedicated compressor LLM is not the agent's model: a switch of the
 // agent's model leaves the compressor and memory's reranking provider as
 // they are, and still moves the window.

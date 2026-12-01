@@ -233,6 +233,15 @@ agent's client. Memory follows the new model in the same call:
 - a switch back to the configured `provider` and `model` restores the
   configured limits and `max_model_context_tokens`.
 
+For an embedder: the limits are the ones set on the agent's `Memory` with
+`Memory.SetContextLimits`. `NewAgent` applies `max_context_tokens` and
+`reserved_output_tokens` from the agent `Config` through that call, and an
+embedder can also set them on the `Memory` alone and leave the `Config` at
+zero. A switch never erases them. A switch to the configured model restores
+that pair, also when the switch is to the same model. For another model, the
+window is that window capped at the model's listed window, and the
+reservation follows the rule above.
+
 Cached sessions and new sessions take the new values. Each session changes in
 one step, so a fold sees the old values or the new ones, never a mix. A turn in
 flight uses the new client from its next LLM call. A switch of the

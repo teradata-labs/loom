@@ -112,6 +112,17 @@ type Memory struct {
 	// protectedRecentTurns is K (HLD §5.1), forwarded to each SegmentedMemory.
 	protectedRecentTurns int
 
+	// ownerMaxContextTokens and ownerReservedOutputTokens are the limits the
+	// Memory's owner set through SetContextLimits (NewAgent applies the agent
+	// Config's limits through it too). maxContextTokens and
+	// reservedOutputTokens are what sessions use: the owner's values, until a
+	// runtime model switch writes the values of another model
+	// (applyModelUpdate). The switch computes its values from these, so a
+	// switch never erases what the owner set, and a switch back restores it.
+	// Guarded by mu.
+	ownerMaxContextTokens     int
+	ownerReservedOutputTokens int
+
 	// modelGen counts the changes to what a session takes from the agent's
 	// model (llmProvider, compressor, maxContextTokens,
 	// reservedOutputTokens). getOrCreate builds a session from a snapshot
@@ -125,13 +136,16 @@ type Memory struct {
 // or compressor keeps the current one; compressor replaces the current one
 // only where the current one is replaces (the compressor the agent built),
 // so a compressor an embedder set is never replaced.
+//
+// limits, when set, gives the window and reply reservation of the new model
+// from the limits the Memory's owner set (0 = not set). applyModelUpdate
+// calls it under the Memory's lock, so it must not take a lock; nil keeps
+// the limits.
 type memoryModelUpdate struct {
 	llm        LLMProvider
 	compressor MemoryCompressor
 	replaces   MemoryCompressor
-	setLimits  bool
-	window     int
-	reserved   int
+	limits     func(ownerWindow, ownerReserved int) (window, reserved int)
 }
 
 // applyModelUpdate applies u to the Memory and to every cached session.
@@ -158,9 +172,9 @@ func (m *Memory) applyModelUpdate(u memoryModelUpdate) {
 			newCompressor = nil
 		}
 	}
-	if u.setLimits {
-		m.maxContextTokens = u.window
-		m.reservedOutputTokens = u.reserved
+	setLimits := u.limits != nil
+	if setLimits {
+		m.maxContextTokens, m.reservedOutputTokens = u.limits(m.ownerMaxContextTokens, m.ownerReservedOutputTokens)
 	}
 	m.modelGen++
 	for _, session := range m.sessions {
@@ -168,7 +182,7 @@ func (m *Memory) applyModelUpdate(u memoryModelUpdate) {
 		if !ok || segMem == nil {
 			continue
 		}
-		segMem.adoptModel(u.llm, newCompressor, heading, caveat, u.setLimits, m.maxContextTokens, m.reservedOutputTokens)
+		segMem.adoptModel(u.llm, newCompressor, heading, caveat, setLimits, m.maxContextTokens, m.reservedOutputTokens)
 	}
 }
 
@@ -259,17 +273,23 @@ func (m *Memory) SetSystemPromptFunc(fn SystemPromptFunc) {
 // SetContextLimits sets the context window size and output reservation for new sessions.
 // If maxContextTokens is 0, defaults will be used (200K for backwards compatibility).
 // If reservedOutputTokens is 0, it will be calculated as 10% of maxContextTokens.
+//
+// The Memory remembers these as its owner's limits. A runtime model switch
+// of the agent computes the new model's limits from them and a switch back
+// to the configured model restores them (Agent.switchLimitsLocked).
 func (m *Memory) SetContextLimits(maxContextTokens, reservedOutputTokens int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.modelGen++
 	m.maxContextTokens = maxContextTokens
+	m.ownerMaxContextTokens = maxContextTokens
 	// 0 means "unset" — it must not erase a reservation an earlier caller
 	// computed. Agent construction re-applies these limits from its config, and
 	// a zero there would silently drop the reserve back to window/10, putting
 	// the relief marks above the provider's refusal line (HLD §5.1 "usable").
 	if reservedOutputTokens > 0 {
 		m.reservedOutputTokens = reservedOutputTokens
+		m.ownerReservedOutputTokens = reservedOutputTokens
 	}
 }
 

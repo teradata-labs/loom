@@ -258,7 +258,7 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	}
 	// The client the agent is built with: llm.max_model_context_tokens
 	// describes its server, and a runtime switch back to it restores the
-	// configured limits (switchLimitsLocked).
+	// limits set on the Memory (switchLimitsLocked).
 	if a.llm != nil {
 		a.baseProvider, a.baseModel = a.llm.Name(), a.llm.Model()
 	}
@@ -5749,30 +5749,45 @@ func (a *Agent) servedWindowLocked(client LLMProvider) int {
 	return 0
 }
 
-// switchLimitsLocked is memory's window and reply reservation for client.
-// For the client the agent was built with, it is the configured pair, as at
-// construction. For another client, the window is the configured
-// max_context_tokens (or the memory default) capped at the window the model
-// is listed with (modelWindow), and the reservation is the construction rule
+// switchLimitsLocked returns the rule that gives memory's window and reply
+// reservation for client. The rule takes the limits the Memory's owner set
+// with Memory.SetContextLimits (0 = not set): NewAgent applies the agent
+// Config's max_context_tokens and reserved_output_tokens through it, and an
+// embedder may set limits on the Memory alone and leave the Config at zero.
+// Memory.applyModelUpdate calls the rule under the Memory's lock, so the
+// rule reads no agent state and takes no lock.
+//
+// For the client the agent was built with, the rule returns the owner's pair
+// unchanged, as at construction: a switch to the configured model never
+// changes what the owner set, and a zero stays "not set" (the memory applies
+// its defaults). For another client, the window is the owner's window (or
+// the memory default) capped at the window the model is listed with
+// (modelWindow), and the reservation is the construction rule
 // (EffectiveOutputReservation) with the max_tokens the client reports
-// (types.MaxTokensReporter). The caller holds a.mu.
-func (a *Agent) switchLimitsLocked(client LLMProvider) (window, reserved int) {
+// (types.MaxTokensReporter); the owner's reservation was sized for the
+// configured model and is not applied to another one. The caller holds a.mu.
+func (a *Agent) switchLimitsLocked(client LLMProvider) func(ownerWindow, ownerReserved int) (window, reserved int) {
 	if client == nil || a.isBaseClientLocked(client) {
-		return a.config.MaxContextTokens, a.config.ReservedOutputTokens
+		return func(ownerWindow, ownerReserved int) (int, int) {
+			return ownerWindow, ownerReserved
+		}
 	}
 	provider, model := client.Name(), client.Model()
-	window = a.config.MaxContextTokens
-	if window <= 0 {
-		window = defaultContextWindowTokens
-	}
-	if listed := modelWindow(provider, model, 0); listed > 0 && listed < window {
-		window = listed
-	}
+	listed := modelWindow(provider, model, 0)
 	sends := 0
 	if r, ok := client.(types.MaxTokensReporter); ok {
 		sends = r.MaxTokens()
 	}
-	return window, EffectiveOutputReservation(provider, model, sends, 0, window)
+	return func(ownerWindow, _ int) (int, int) {
+		window := ownerWindow
+		if window <= 0 {
+			window = defaultContextWindowTokens
+		}
+		if listed > 0 && listed < window {
+			window = listed
+		}
+		return window, EffectiveOutputReservation(provider, model, sends, 0, window)
+	}
 }
 
 // rebuiltCompressorLocked returns a compressor like the one NewAgent built,
@@ -5808,8 +5823,7 @@ func (a *Agent) switchAgentLLM(llm LLMProvider, activeName *string) {
 	if activeName != nil {
 		a.activeProviderName = *activeName
 	}
-	window, reserved := a.switchLimitsLocked(llm)
-	u := memoryModelUpdate{setLimits: true, window: window, reserved: reserved}
+	u := memoryModelUpdate{limits: a.switchLimitsLocked(llm)}
 	if a.compressorLLM == nil {
 		u.llm = llm
 		if c := a.rebuiltCompressorLocked(llm, a.servedWindowLocked(llm)); c != nil {
