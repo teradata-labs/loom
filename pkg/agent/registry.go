@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -91,6 +92,15 @@ type Registry struct {
 	// configs by identity, so only a config an earlier run stored is dropped
 	// when the agent's file fails to load.
 	storedConfigs map[string]*loomv1.AgentConfig
+
+	// storedSources holds, by agent name, the source file that agents.db
+	// records for the agent's stored config (the source_file column), in the
+	// form sourceFileKey returns. loadAgentsFromDB fills it, and every good
+	// load of a file updates it together with the column. rejectAgentFile and
+	// rejectWorkflowFile match a failed file to its stored config by it. An
+	// agent with no file, and a row written before the column existed, have
+	// no entry.
+	storedSources map[string]string
 
 	// Agent dependencies (injected by server)
 	permissionChecker *shuttle.PermissionChecker   // For permission validation
@@ -262,6 +272,7 @@ func NewRegistry(config RegistryConfig) (*Registry, error) {
 		configs:           make(map[string]*loomv1.AgentConfig),
 		configPaths:       make(map[string]string),
 		storedConfigs:     make(map[string]*loomv1.AgentConfig),
+		storedSources:     make(map[string]string),
 		agentInfo:         make(map[string]*AgentInstanceInfo),
 		agentsByName:      make(map[string]string),
 		logger:            config.Logger,
@@ -392,12 +403,14 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 	for _, file := range files {
 		config, err := LoadAgentConfig(file)
 		if err != nil {
-			r.rejectAgentFile("Failed to load agent config", declaredAgentName(file), file, err)
+			// The name is empty when the file cannot say it.
+			declared, _ := declaredAgentName(file)
+			r.rejectAgentFile(ctx, "Failed to load agent config", file, declared, err)
 			continue
 		}
 
 		if err := ValidateAgentConfig(config); err != nil {
-			r.rejectAgentFile("Invalid agent config", config.Name, file, err)
+			r.rejectAgentFile(ctx, "Invalid agent config", file, config.Name, err)
 			continue
 		}
 
@@ -453,6 +466,9 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 			}
 		}
 		// Note: Lock released above in both branches
+
+		// The row now holds this file's config; record the file on it.
+		r.recordSourceFile(ctx, file, []string{config.Name}, nil)
 	}
 
 	// Load workflows
@@ -463,27 +479,232 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 	return nil
 }
 
-// rejectAgentFile records that file, which declares agent name, failed to load
-// or validate at start-up. LoadAgents and LoadWorkflows call it. The file is
-// the operator's declared config, so a config that an earlier run stored in
-// agents.db must not serve in its place: before, the registry logged one error
-// line and the agent ran on the stored config (the previous prompt, or the
-// defaults for a block the file now gets wrong). The error line names the
-// agent, the file and the load error, and says whether a stored config was
-// dropped.
-func (r *Registry) rejectAgentFile(msg, name, file string, loadErr error) {
+// How a failed file was matched to a stored config (the matched_by log field).
+const (
+	// matchedByFile: agents.db records the file as the source of the config.
+	matchedByFile = "file"
+	// matchedByDeclaredName: the file names the agent.
+	matchedByDeclaredName = "declared_name"
+	// matchedByFileName: the file does not parse, no row records it, and the
+	// file name without the extension is an agent with no recorded file.
+	matchedByFileName = "file_name"
+	// matchedByWorkflowFile: a row with no recorded file whose stored config
+	// names the workflow file in Metadata["workflow_file"].
+	matchedByWorkflowFile = "workflow_file"
+)
+
+// failedFileMatch is one stored agent that a failed file is matched to, and
+// how (a matchedBy* value).
+type failedFileMatch struct {
+	name string
+	by   string
+}
+
+// sourceFileKey returns the form in which the registry records and compares
+// the source file of a stored config: the path relative to the config
+// directory, with forward slashes, when the file is inside it, and the
+// absolute path otherwise. A relative record still matches when the data
+// directory moves, and when the directory is given once as a relative path
+// and once as an absolute path.
+func (r *Registry) sourceFileKey(file string) string {
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		abs = filepath.Clean(file)
+	}
+	dir, err := filepath.Abs(r.configDir)
+	if err != nil {
+		dir = filepath.Clean(r.configDir)
+	}
+	if rel, err := filepath.Rel(dir, abs); err == nil && filepath.IsLocal(rel) {
+		return filepath.ToSlash(rel)
+	}
+	return abs
+}
+
+// sourceFileExists reports whether the file that key records (a
+// sourceFileKey value) is present for this registry. An empty key is no file.
+// A file whose state cannot be read counts as present, so a guess does not
+// drop the agent it belongs to.
+func (r *Registry) sourceFileExists(key string) bool {
+	if key == "" {
+		return false
+	}
+	path := key
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(r.configDir, filepath.FromSlash(key))
+	}
+	_, err := os.Stat(path)
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// storedAgentsOfFileLocked returns the stored agents whose recorded source
+// file is key, sorted by name. Must be called with r.mu held.
+func (r *Registry) storedAgentsOfFileLocked(key string) []failedFileMatch {
+	var matches []failedFileMatch
+	for name, recorded := range r.storedSources {
+		if recorded == key {
+			matches = append(matches, failedFileMatch{name: name, by: matchedByFile})
+		}
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].name < matches[j].name })
+	return matches
+}
+
+// declaredMatch returns the match for the agent that the failed file with
+// key names, and whether there is one to add to the matches by file. There is
+// none when the agent has no stored config, when its row already records
+// this file (the match by file has it), and when its row records another
+// file that exists: that file is the agent's source, and a name is not
+// enough to take its config away.
+func (r *Registry) declaredMatch(key, declared string) (failedFileMatch, bool) {
+	if declared == "" {
+		return failedFileMatch{}, false
+	}
+	r.mu.RLock()
+	_, stored := r.storedConfigs[declared]
+	recorded := r.storedSources[declared]
+	r.mu.RUnlock()
+	if !stored || recorded == key || r.sourceFileExists(recorded) {
+		return failedFileMatch{}, false
+	}
+	return failedFileMatch{name: declared, by: matchedByDeclaredName}, true
+}
+
+// rejectAgentFile records that the agent file failed to load or validate at
+// start-up. LoadAgents calls it. The file is the operator's declared config,
+// so a config that an earlier run stored in agents.db must not serve in its
+// place: before, the registry logged one error line and the agent ran on the
+// stored config (the previous prompt, or the defaults for a block the file
+// now gets wrong).
+//
+// declared is the agent name the file states, or empty when it cannot be
+// read. The file is matched to: every stored agent whose row records this
+// file as its source (matchedByFile), and the agent it names
+// (matchedByDeclaredName, see declaredMatch). Only when neither gives an
+// agent and the name cannot be read, the file name without the extension is
+// tried, and only for an agent whose row records no file (matchedByFileName):
+// that is a row from a version that did not record the file. One error line
+// for each match names the agent, the file, the load error, how the file was
+// matched, and whether a stored config was dropped.
+func (r *Registry) rejectAgentFile(ctx context.Context, msg, file, declared string, loadErr error) {
+	key := r.sourceFileKey(file)
+	stem := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+
+	r.mu.RLock()
+	matches := r.storedAgentsOfFileLocked(key)
+	_, stemStored := r.storedConfigs[stem]
+	stemRecorded := r.storedSources[stem]
+	r.mu.RUnlock()
+
+	fallback := declared
+	if m, ok := r.declaredMatch(key, declared); ok {
+		matches = append(matches, m)
+	} else if declared == "" {
+		fallback = stem
+		if len(matches) == 0 && stemStored && stemRecorded == "" {
+			matches = append(matches, failedFileMatch{name: stem, by: matchedByFileName})
+		}
+	}
+	r.dropMatched(ctx, msg, file, key, matches, fallback, loadErr)
+}
+
+// rejectWorkflowFile records that the workflow file failed to load at
+// start-up. LoadWorkflows calls it. A file that does not load cannot say
+// which agents it declares, so it is matched to the stored agents whose row
+// records it (matchedByFile) and, for a row that records no file (written by
+// a version without the record), to the stored configs that name it in
+// Metadata["workflow_file"] (matchedByWorkflowFile). Both sides of that
+// comparison go through sourceFileKey.
+func (r *Registry) rejectWorkflowFile(ctx context.Context, file string, loadErr error) {
+	key := r.sourceFileKey(file)
+
+	r.mu.RLock()
+	matches := r.storedAgentsOfFileLocked(key)
+	var unrecorded []failedFileMatch
+	for name, stored := range r.storedConfigs {
+		if r.storedSources[name] != "" {
+			continue
+		}
+		if from := stored.GetMetadata()["workflow_file"]; from != "" && r.sourceFileKey(from) == key {
+			unrecorded = append(unrecorded, failedFileMatch{name: name, by: matchedByWorkflowFile})
+		}
+	}
+	r.mu.RUnlock()
+	sort.Slice(unrecorded, func(i, j int) bool { return unrecorded[i].name < unrecorded[j].name })
+
+	r.dropMatched(ctx, "Failed to load workflow agents", file, key, append(matches, unrecorded...), "", loadErr)
+}
+
+// rejectWorkflowAgent records that agent name, which the loaded workflow file
+// declares, failed validation at start-up. LoadWorkflows calls it. Only that
+// agent is matched: the other agents of the file are judged one by one.
+func (r *Registry) rejectWorkflowAgent(ctx context.Context, file, name string, loadErr error) {
+	key := r.sourceFileKey(file)
+
+	r.mu.RLock()
+	recorded := r.storedSources[name]
+	r.mu.RUnlock()
+
+	var matches []failedFileMatch
+	if recorded == key {
+		matches = append(matches, failedFileMatch{name: name, by: matchedByFile})
+	} else if m, ok := r.declaredMatch(key, name); ok {
+		matches = append(matches, m)
+	}
+	r.dropMatched(ctx, "Invalid workflow agent config", file, key, matches, name, loadErr)
+}
+
+// dropMatched drops the stored config of each match of the failed file and
+// writes the error lines. A row that was matched by a name, not by its
+// recorded file, and whose config was dropped gets the file recorded
+// (key), so the next start matches it by file; without that, a row that never
+// loaded on this version would look like an agent with no file. With no
+// match, one line names fallback (the agent the file states, or its file
+// name; empty for a workflow file) and says that nothing was dropped.
+func (r *Registry) dropMatched(ctx context.Context, msg, file, key string, matches []failedFileMatch, fallback string, loadErr error) {
+	if len(matches) == 0 {
+		fields := []zap.Field{
+			zap.String("file", file),
+			zap.Bool("stored_config_dropped", false),
+			zap.Error(loadErr),
+		}
+		if fallback != "" {
+			fields = append(fields, zap.String("agent", fallback))
+		}
+		r.logger.Error(msg, fields...)
+		return
+	}
+
+	dropped := make([]bool, len(matches))
 	r.mu.Lock()
-	dropped := r.dropStoredConfigLocked(name)
+	for i, m := range matches {
+		dropped[i] = r.dropStoredConfigLocked(m.name)
+		if dropped[i] && m.by != matchedByFile {
+			r.storedSources[m.name] = key
+		}
+	}
 	r.mu.Unlock()
 
-	if dropped {
-		msg += "; the config stored by an earlier run is not used"
+	for i, m := range matches {
+		line := msg
+		if dropped[i] {
+			line += "; the config stored by an earlier run is not used"
+			if m.by != matchedByFile {
+				if err := r.writeSourceFile(ctx, key, []string{m.name}, nil); err != nil {
+					r.logger.Warn("Failed to record the source file of a stored agent config",
+						zap.String("agent", m.name),
+						zap.String("file", file),
+						zap.Error(err))
+				}
+			}
+		}
+		r.logger.Error(line,
+			zap.String("agent", m.name),
+			zap.String("file", file),
+			zap.String("matched_by", m.by),
+			zap.Bool("stored_config_dropped", dropped[i]),
+			zap.Error(loadErr))
 	}
-	r.logger.Error(msg,
-		zap.String("agent", name),
-		zap.String("file", file),
-		zap.Bool("stored_config_dropped", dropped),
-		zap.Error(loadErr))
 }
 
 // dropStoredConfigLocked removes the config of agent name when it is the one
@@ -491,8 +712,9 @@ func (r *Registry) rejectAgentFile(msg, name, file string, loadErr error) {
 // did. It keeps a config that another file loaded (configPaths), one that
 // RegisterConfig or a reload put there in this process (not the stored
 // object), and one a built agent runs on, so config and agent stay matched.
-// agentInfo, agentsByName and the database row stay: the agent keeps its GUID
-// for when the file is fixed. Must be called with r.mu held for writing.
+// agentInfo, agentsByName, the database row and the recorded source file
+// stay: the agent keeps its GUID for when the file is fixed. Must be called
+// with r.mu held for writing.
 func (r *Registry) dropStoredConfigLocked(name string) bool {
 	stored, ok := r.storedConfigs[name]
 	if !ok || r.configs[name] != stored {
@@ -509,22 +731,83 @@ func (r *Registry) dropStoredConfigLocked(name string) bool {
 	return true
 }
 
-// storedWorkflowAgentNames returns the agents whose stored config says it came
-// from workflow file path (Metadata["workflow_file"], which every workflow
-// loader sets). LoadWorkflows calls it when the file fails to load, because a
-// file that does not parse cannot say which agents it declares.
-func (r *Registry) storedWorkflowAgentNames(path string) []string {
-	cleaned := filepath.Clean(path)
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var names []string
-	for name, stored := range r.storedConfigs {
-		if from := stored.GetMetadata()["workflow_file"]; from != "" && filepath.Clean(from) == cleaned {
-			names = append(names, name)
+// recordSourceFile records file as the source of the stored configs of the
+// agents in loaded, in agents.db (the source_file column) and in
+// storedSources. Every path that registers a config from a file calls it:
+// LoadAgents, LoadWorkflows, the file reload and ForceReload, and CreateAgent
+// for a config bound to a file. A start-up that finds the file broken then
+// knows which stored config must not serve, whatever the file is named and
+// whether or not it parses.
+//
+// It also clears the record from every other row that names the file, except
+// the rows of alsoDeclared (agents the file declares that did not register,
+// for example a workflow agent that failed validation). Such a row is an
+// agent the file declared on an earlier load and does not now, so a later
+// failure of the file is not about it.
+func (r *Registry) recordSourceFile(ctx context.Context, file string, loaded, alsoDeclared []string) {
+	key := r.sourceFileKey(file)
+	keep := make(map[string]bool, len(loaded)+len(alsoDeclared))
+	for _, name := range loaded {
+		keep[name] = true
+	}
+	for _, name := range alsoDeclared {
+		keep[name] = true
+	}
+
+	r.mu.Lock()
+	for name, recorded := range r.storedSources {
+		if recorded == key && !keep[name] {
+			delete(r.storedSources, name)
 		}
 	}
-	sort.Strings(names)
-	return names
+	for _, name := range loaded {
+		r.storedSources[name] = key
+	}
+	r.mu.Unlock()
+
+	if err := r.writeSourceFile(ctx, key, loaded, keep); err != nil {
+		r.logger.Warn("Failed to record the source file of a stored agent config",
+			zap.Strings("agents", loaded),
+			zap.String("file", file),
+			zap.Error(err))
+	}
+}
+
+// writeSourceFile sets source_file to key on the agents.db rows of the agents
+// in set, in one transaction. With a non-nil keep it first clears the column
+// on every other row that holds key and is not in keep. A name with no row
+// changes nothing. Every statement is a write, so the transaction takes the
+// write lock at its first statement and waits for another writer (the DSN
+// sets busy_timeout) instead of failing on a lock upgrade.
+func (r *Registry) writeSourceFile(ctx context.Context, key string, set []string, keep map[string]bool) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin the source file update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if keep != nil {
+		clearStale := `UPDATE agents SET source_file = '' WHERE source_file = ?`
+		args := []any{key}
+		if len(keep) > 0 {
+			clearStale += ` AND name NOT IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)` // #nosec G202 -- the added text is literal "?" placeholders; the names are parameters
+			for name := range keep {
+				args = append(args, name)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, clearStale, args...); err != nil {
+			return fmt.Errorf("failed to clear the source file %s from the rows it no longer declares: %w", key, err)
+		}
+	}
+	for _, name := range set {
+		if _, err := tx.ExecContext(ctx, `UPDATE agents SET source_file = ? WHERE name = ?`, key, name); err != nil {
+			return fmt.Errorf("failed to set the source file of agent %s: %w", name, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit the source file update: %w", err)
+	}
+	return nil
 }
 
 // WorkflowsDir returns the directory holding saved workflow YAML definitions
@@ -563,26 +846,19 @@ func (r *Registry) LoadWorkflows(ctx context.Context) error {
 	for _, file := range files {
 		configs, err := LoadWorkflowAgents(file, r.llmProvider)
 		if err != nil {
-			// The file cannot say which agents it declares; the configs an
-			// earlier run stored from it can.
-			names := r.storedWorkflowAgentNames(file)
-			if len(names) == 0 {
-				r.logger.Error("Failed to load workflow agents",
-					zap.String("file", file),
-					zap.Error(err))
-			}
-			for _, name := range names {
-				r.rejectAgentFile("Failed to load workflow agents", name, file, err)
-			}
+			r.rejectWorkflowFile(ctx, file, err)
 			continue
 		}
 
 		// Register all agents from this workflow
+		var loaded, refused []string
 		for _, config := range configs {
 			if err := ValidateAgentConfig(config); err != nil {
-				r.rejectAgentFile("Invalid workflow agent config", config.Name, file, err)
+				refused = append(refused, config.Name)
+				r.rejectWorkflowAgent(ctx, file, config.Name, err)
 				continue
 			}
+			loaded = append(loaded, config.Name)
 
 			// Check if agent already loaded from database (via loadAgentsFromDB)
 			r.mu.RLock()
@@ -633,6 +909,9 @@ func (r *Registry) LoadWorkflows(ctx context.Context) error {
 				zap.String("workflow", config.Metadata["workflow"]),
 				zap.String("workflow_file", file))
 		}
+
+		// The rows now hold this file's configs; record the file on them.
+		r.recordSourceFile(ctx, file, loaded, refused)
 	}
 
 	return nil
@@ -713,7 +992,14 @@ func (r *Registry) CreateAgent(ctx context.Context, name string) (*Agent, error)
 	r.agents[name] = agent
 	r.agentInfo[agentID] = info
 	r.agentsByName[name] = agentID
+	boundFile := r.configPaths[name]
 	r.mu.Unlock()
+
+	// A config that a file reload registered before the agent had a row is
+	// stored here for the first time; record its file with it.
+	if boundFile != "" {
+		r.recordSourceFile(ctx, boundFile, []string{name}, nil)
+	}
 
 	r.logger.Info("Agent created successfully",
 		zap.String("name", name),
@@ -2097,6 +2383,8 @@ func (r *Registry) DeleteAgent(ctx context.Context, nameOrID string, force bool)
 	delete(r.agentsByName, info.Name)
 	delete(r.configs, info.Name)
 	delete(r.configPaths, info.Name)
+	delete(r.storedConfigs, info.Name)
+	delete(r.storedSources, info.Name)
 
 	// Delete from database
 	_, err := r.db.Exec("DELETE FROM agents WHERE id = ?", info.ID)
@@ -2308,6 +2596,7 @@ func (r *Registry) ForceReload(ctx context.Context, name string) error {
 		r.mu.Lock()
 		r.configPaths[name] = configPath
 		r.mu.Unlock()
+		r.recordSourceFile(ctx, configPath, []string{name}, nil)
 		return nil
 	}
 
@@ -2330,6 +2619,7 @@ func (r *Registry) ForceReload(ctx context.Context, name string) error {
 	r.configs[name] = config
 	r.configPaths[name] = configPath
 	r.mu.Unlock()
+	r.recordSourceFile(ctx, configPath, []string{name}, nil)
 	r.logger.Info("Agent force-reloaded successfully", zap.String("agent", name))
 	return nil
 }
@@ -2582,6 +2872,7 @@ func (r *Registry) reloadAgentFile(ctx context.Context, path, name string) {
 
 	if callback == nil {
 		if _, err := r.GetAgentInfo(name); err != nil {
+			// No row yet: CreateAgent records the file when it stores one.
 			r.mu.Lock()
 			r.configs[name] = config
 			r.configPaths[name] = path
@@ -2597,6 +2888,7 @@ func (r *Registry) reloadAgentFile(ctx context.Context, path, name string) {
 		r.mu.Lock()
 		r.configPaths[name] = path
 		r.mu.Unlock()
+		r.recordSourceFile(ctx, path, []string{name}, nil)
 		return
 	}
 
@@ -2658,6 +2950,7 @@ func (r *Registry) reloadAgentFile(ctx context.Context, path, name string) {
 	r.configs[name] = config
 	r.configPaths[name] = path
 	r.mu.Unlock()
+	r.recordSourceFile(ctx, path, []string{name}, nil)
 	r.logger.Info("Agent reloaded successfully",
 		zap.String("agent", name),
 		zap.String("guid", agentGUID))
@@ -2700,7 +2993,7 @@ func (r *Registry) persistAgentInfo(info *AgentInstanceInfo, config *loomv1.Agen
 // This is called during registry initialization to restore agent GUIDs.
 func (r *Registry) loadAgentsFromDB() error {
 	rows, err := r.db.Query(`
-		SELECT id, name, config_json, status, created_at, updated_at, active_sessions, total_messages
+		SELECT id, name, config_json, status, created_at, updated_at, active_sessions, total_messages, source_file
 		FROM agents
 	`)
 	if err != nil {
@@ -2710,7 +3003,7 @@ func (r *Registry) loadAgentsFromDB() error {
 
 	for rows.Next() {
 		var info AgentInstanceInfo
-		var configJSON string
+		var configJSON, sourceFile string
 		var createdAt, updatedAt int64
 
 		err := rows.Scan(
@@ -2722,6 +3015,7 @@ func (r *Registry) loadAgentsFromDB() error {
 			&updatedAt,
 			&info.ActiveSessions,
 			&info.TotalMessages,
+			&sourceFile,
 		)
 		if err != nil {
 			r.logger.Warn("Failed to scan agent row", zap.Error(err))
@@ -2745,6 +3039,9 @@ func (r *Registry) loadAgentsFromDB() error {
 		r.agentsByName[info.Name] = info.ID
 		r.configs[info.Name] = &config
 		r.storedConfigs[info.Name] = &config
+		if sourceFile != "" {
+			r.storedSources[info.Name] = sourceFile
+		}
 
 		r.logger.Debug("Loaded agent from database",
 			zap.String("name", info.Name),
@@ -3245,14 +3542,44 @@ func initRegistryDB(db *sql.DB) error {
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL,
 		active_sessions INTEGER DEFAULT 0,
-		total_messages INTEGER DEFAULT 0
+		total_messages INTEGER DEFAULT 0,
+		source_file TEXT NOT NULL DEFAULT ''
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(status);
 	`
 
-	_, err := db.Exec(schema)
-	return err
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	return ensureAgentsSourceFileColumn(db)
+}
+
+// ensureAgentsSourceFileColumn adds the source_file column to an agents table
+// that a version without it created. initRegistryDB calls it. source_file is
+// the file the row's config was last loaded from, as sourceFileKey writes it;
+// it is empty for an agent with no file and for every row of such a table
+// until the file loads again.
+func ensureAgentsSourceFileColumn(db *sql.DB) error {
+	const hasColumn = `SELECT COUNT(*) FROM pragma_table_info('agents') WHERE name = 'source_file'`
+
+	var count int
+	if err := db.QueryRow(hasColumn).Scan(&count); err != nil {
+		return fmt.Errorf("failed to read the agents table columns: %w", err)
+	}
+	if count > 0 {
+		return nil
+	}
+	_, alterErr := db.Exec(`ALTER TABLE agents ADD COLUMN source_file TEXT NOT NULL DEFAULT ''`)
+	if alterErr == nil {
+		return nil
+	}
+	// Another process that opened the same database may have added the
+	// column between the check and the ALTER.
+	if err := db.QueryRow(hasColumn).Scan(&count); err == nil && count > 0 {
+		return nil
+	}
+	return fmt.Errorf("failed to add the source_file column to the agents table: %w", alterErr)
 }
 
 // Helper functions

@@ -686,11 +686,44 @@ ID; when the file is fixed, a hot reload or a restart serves it again under
 the same ID. The same rule applies to the agents of a workflow file under
 `$LOOM_DATA_DIR/workflows`.
 
-The agent is identified by the `name` in the file (`metadata.name`, or
-`agent.name` in the legacy layout). A file that does not parse is matched by
-its file name without the extension. These configs are kept: an agent that has
-no file (created over RPC), a config that another file loaded, and an agent
-that is already built.
+**Which agent a failed file belongs to.** Every good load of a file (at
+start, on a hot reload, and through `ForceReload`) records the file on the
+agent's row in `agents.db`, in the `source_file` column. The path is relative
+to `$LOOM_DATA_DIR`, so a data directory that moved still matches. A failed
+file is matched to:
+
+1. the agent whose row records that file, and
+2. the agent the file names (`metadata.name`, or `agent.name` in the legacy
+   layout), when the name can be read. A name does not match an agent whose
+   row records another file that exists.
+
+When neither gives an agent (the file does not parse and no row records it),
+the file name without the extension is tried, and only for an agent whose row
+records no file. An agent that is matched by a name or by a file name gets
+the file recorded on its row at that start. The error line says how the file
+was matched in `matched_by`: `file`, `declared_name`, `file_name`, or
+`workflow_file` (below).
+
+These configs are kept: an agent that has no file (created over RPC), a
+config that another file loaded, and an agent that is already built. One case
+drops an agent with no file: a file that does not parse, was never loaded,
+and has that agent's name as its file name.
+
+**First start on a database from an older version.** The registry adds the
+`source_file` column when it opens the database. No row records a file until
+its file loads once on this version. Until then:
+
+- A file that parses is matched by the name it declares.
+- A file that does not parse is matched by its file name only. When the file
+  name is not the agent name (`sql_expert.yaml` declares `sql-expert`),
+  nothing is matched: the error line has `stored_config_dropped: false`, and
+  the agent runs on its stored config.
+- A workflow file that does not parse is matched by the `workflow_file` path
+  that its stored agents carry (`matched_by: workflow_file`). That path names
+  the data directory of the earlier run. When the data directory moved before
+  this start, nothing is matched.
+
+Run the check below before the upgrade to find these files.
 
 To find the files the server will refuse, run the check with the binary you
 are about to start, in the server's environment (the loader expands

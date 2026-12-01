@@ -657,20 +657,21 @@ func LoadAgentConfig(path string) (*loomv1.AgentConfig, error) {
 }
 
 // declaredAgentName returns the agent name that the config file at path
-// declares, for a file that LoadAgentConfig refused. It reads only the name,
-// from the place LoadConfigFromString reads it (metadata.name in a k8s-style
-// file, agent.name otherwise), so a bad value elsewhere in the file does not
-// hide it. When the file cannot be read or parsed, or declares no name, it
-// returns the file stem, which the hot-reload path also treats as the agent's
-// identity. Registry.LoadAgents calls it to find the stored config that a
-// failed file must not leave serving.
-func declaredAgentName(path string) string {
+// declares, for a file that LoadAgentConfig refused, and whether it could be
+// read. It reads only the name, from the place LoadConfigFromString reads it
+// (metadata.name in a k8s-style file, agent.name otherwise), so a bad value
+// elsewhere in the file does not hide it. It reports false when the file
+// cannot be read or parsed, or declares no name. It does not guess from the
+// file name, which is often not the agent name
+// (examples/reference/agents/sql_expert.yaml declares sql-expert).
+// Registry.rejectAgentFile calls it to find the stored config that a failed
+// file must not leave serving.
+func declaredAgentName(path string) (string, bool) {
 	path = filepath.Clean(path)
-	stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return stem
+		return "", false
 	}
 	yamlOnly := strings.SplitN(expandEnvVars(string(data)), "\n...\n", 2)[0]
 
@@ -684,16 +685,13 @@ func declaredAgentName(path string) string {
 		} `yaml:"agent"`
 	}
 	if err := yaml.Unmarshal([]byte(yamlOnly), &declared); err != nil {
-		return stem
+		return "", false
 	}
 	name := declared.Agent.Name
 	if declared.APIVersion != "" {
 		name = declared.Metadata.Name
 	}
-	if name == "" {
-		return stem
-	}
-	return name
+	return name, name != ""
 }
 
 // LoadConfigFromString loads agent configuration from a YAML string and converts it to proto.
