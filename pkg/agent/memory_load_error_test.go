@@ -437,6 +437,113 @@ func TestReloadPendingSession_ANewSessionSeenInAnOutageBecomesTheSession(t *test
 	assert.Equal(t, "named later", got.Name, "a later save of the session was skipped")
 }
 
+// failingSaveStore is the SQLite store whose next failSaves SaveSession calls
+// fail, as a locked database does. Loads pass through.
+type failingSaveStore struct {
+	*SessionStore
+	failSaves atomic.Int32
+}
+
+func (s *failingSaveStore) SaveSession(ctx context.Context, sess *Session) error {
+	if s.failSaves.Add(-1) >= 0 {
+		return errors.New("database is locked")
+	}
+	return s.SessionStore.SaveSession(ctx, sess)
+}
+
+// A new session whose first save fails has no stored row. The failure is
+// logged with the session id on the Memory's logger, and the session is
+// marked (rowPending) until the row exists: Memory.ensurePendingSessionRow
+// creates it before a session lease, a PersistSession that succeeds clears
+// the mark (the path without the execution log), and DeleteSession drops it.
+// The session is not a stand-in: saves write it.
+func TestGetOrCreateSession_AFailedFirstSaveIsLoggedAndMarked(t *testing.T) {
+	rowPending := func(m *Memory, id string) bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.rowPending[id]
+	}
+
+	tests := []struct {
+		name string
+		// recover creates the row; it returns the error of the step.
+		recover func(ctx context.Context, m *Memory, sess *Session) error
+		// wantRow: the store has the session row after recover.
+		wantRow bool
+	}{
+		{
+			name: "the row is created before the session lease",
+			recover: func(ctx context.Context, m *Memory, _ *Session) error {
+				return m.ensurePendingSessionRow(ctx, "s-save")
+			},
+			wantRow: true,
+		},
+		{
+			name:    "the next PersistSession creates the row (no execution log)",
+			recover: func(ctx context.Context, m *Memory, sess *Session) error { return m.PersistSession(ctx, sess) },
+			wantRow: true,
+		},
+		{
+			name: "DeleteSession drops the mark",
+			recover: func(_ context.Context, m *Memory, _ *Session) error {
+				m.DeleteSession("s-save")
+				return nil
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+			require.NoError(t, err, "the store must open")
+			t.Cleanup(func() { _ = sqlite.Close() })
+			store := &failingSaveStore{SessionStore: sqlite}
+			store.failSaves.Store(1)
+
+			core, logs := observer.New(zapcore.ErrorLevel)
+			m := NewMemoryWithStore(store)
+			m.SetLogger(zap.New(core))
+
+			sess := m.GetOrCreateSession(ctx, "s-save")
+			require.NotNil(t, sess, "a session is always returned")
+			found := logs.FilterMessageSnippet("the first save of a new session failed").All()
+			require.Len(t, found, 1, "the failed first save must be logged once, on the Memory's logger")
+			fields := found[0].ContextMap()
+			assert.Equal(t, "s-save", fields["session_id"], "the line must name the session")
+			assert.Contains(t, fields["error"], "database is locked", "the line must carry the store's error")
+			require.True(t, rowPending(m, "s-save"), "the session must be marked as having no row")
+			assert.False(t, m.isLoadPlaceholder(sess), "a new session is not a stand-in")
+			exists, err := sqlite.SessionExists(ctx, "s-save")
+			require.NoError(t, err, "the store must answer")
+			require.False(t, exists, "precondition: the store has no row")
+
+			require.NoError(t, tt.recover(ctx, m, sess), "the recovery step must succeed")
+
+			assert.False(t, rowPending(m, "s-save"), "the mark must be cleared")
+			exists, err = sqlite.SessionExists(ctx, "s-save")
+			require.NoError(t, err, "the store must answer")
+			assert.Equal(t, tt.wantRow, exists, "the session row in the store")
+		})
+	}
+
+	t.Run("a save that still fails keeps the mark", func(t *testing.T) {
+		ctx := context.Background()
+		sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+		require.NoError(t, err, "the store must open")
+		t.Cleanup(func() { _ = sqlite.Close() })
+		store := &failingSaveStore{SessionStore: sqlite}
+		store.failSaves.Store(2)
+		m := NewMemoryWithStore(store)
+		m.SetLogger(zap.NewNop())
+
+		sess := m.GetOrCreateSession(ctx, "s-save")
+		require.Error(t, m.PersistSession(ctx, sess), "the second save fails too")
+		assert.True(t, rowPending(m, "s-save"), "the mark must stay while the store has no row")
+		require.NoError(t, m.PersistSession(ctx, sess), "the third save succeeds")
+		assert.False(t, rowPending(m, "s-save"), "the mark must be cleared by the save that succeeds")
+	})
+}
+
 // sliceProvider is a value-type LLMProvider with a slice field: comparing two
 // of them with == panics ("comparing uncomparable type").
 type sliceProvider struct{ tags []string }

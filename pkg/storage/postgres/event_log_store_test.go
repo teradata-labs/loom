@@ -354,6 +354,95 @@ func TestChat_ExecutionLogSessionFirstSeenInAnOutageRecovers_Postgres(t *testing
 	}
 }
 
+// pgSaveBlipSessions is the Postgres session store whose next failSaves
+// SaveSession calls fail, and whose CreateSessionIfAbsent fails while
+// createDown is set, as a database that refuses writes for a while does.
+// Reads pass through, so the load of a new session answers "not found".
+type pgSaveBlipSessions struct {
+	*SessionStore
+	failSaves  atomic.Int32
+	createDown atomic.Bool
+}
+
+func (s *pgSaveBlipSessions) SaveSession(ctx context.Context, session *agent.Session) error {
+	if s.failSaves.Add(-1) >= 0 {
+		return errPGDown
+	}
+	return s.SessionStore.SaveSession(ctx, session)
+}
+
+func (s *pgSaveBlipSessions) CreateSessionIfAbsent(ctx context.Context, session *agent.Session) (bool, error) {
+	if s.createDown.Load() {
+		return false, errPGDown
+	}
+	return s.SessionStore.CreateSessionIfAbsent(ctx, session)
+}
+
+// Pre-PR review R2 on Postgres, under the caller's row-security context: the
+// first save of a new session failed, so the session was cached with no row,
+// and with the execution log on every later turn failed on the session lease
+// (its row references the session row). The session is now marked, and the
+// turn creates the row before it takes the lease.
+func TestChat_ExecutionLogNewSessionRecoversFromAFailedFirstSave_Postgres(t *testing.T) {
+	f := newEventLogFixture(t)
+	for _, tc := range []struct {
+		name       string
+		createDown bool // CreateSessionIfAbsent also fails during turn 1
+		turn1Fails bool
+	}{
+		{name: "one failed save"},
+		{name: "every write fails during turn 1", createDown: true, turn1Fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userID := "r2-user-" + uuid.NewString()
+			sessionID := "r2-sess-" + uuid.NewString()
+			ctx := ContextWithUserID(context.Background(), userID)
+			t.Cleanup(func() {
+				_, _ = f.admin.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", sessionID)
+			})
+			sessions := NewSessionStore(f.app, nil, zap.NewNop())
+			blip := &pgSaveBlipSessions{SessionStore: sessions}
+			blip.failSaves.Store(1)
+			blip.createDown.Store(tc.createDown)
+			cfg := agent.DefaultConfig()
+			cfg.PatternConfig = agent.DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			ag := agent.NewAgent(nil, replyLLM{}, agent.WithConfig(cfg), agent.WithName("r2-agent"),
+				agent.WithMemory(agent.NewMemoryWithStore(blip)), agent.WithEventLog(f.store))
+
+			_, err := ag.Chat(ctx, sessionID, "first")
+			if tc.turn1Fails {
+				require.Error(t, err, "turn 1 has no session row and is refused")
+			} else {
+				require.NoError(t, err, "turn 1 runs: the row is created before the lease")
+			}
+
+			// The store accepts writes again.
+			blip.createDown.Store(false)
+			blip.failSaves.Store(0)
+			resp, err := ag.Chat(ctx, sessionID, "second")
+			require.NoError(t, err, "the turn after the failed save runs")
+			require.Equal(t, "answered", resp.Content, "the turn reached the model")
+			_, err = ag.Chat(ctx, sessionID, "third")
+			require.NoError(t, err, "a later turn runs too")
+
+			got, err := sessions.LoadSession(ctx, sessionID)
+			require.NoError(t, err, "the session row is readable by its owner")
+			require.NotNil(t, got, "the session row exists")
+			var contents []string
+			for _, m := range got.Messages {
+				contents = append(contents, m.Content)
+			}
+			require.Contains(t, contents, "second", "the message of the turn after the failed save is stored")
+			require.Contains(t, contents, "third", "the message of the later turn is stored")
+			var owner string
+			require.NoError(t, f.admin.QueryRow(context.Background(),
+				"SELECT user_id FROM sessions WHERE id = $1", sessionID).Scan(&owner), "the row is in the table")
+			require.Equal(t, userID, owner, "the row belongs to the caller")
+		})
+	}
+}
+
 // CreateSessionIfAbsent inserts a missing row for the caller and leaves an
 // existing row unchanged, under row security.
 func TestSessionStore_CreateSessionIfAbsent_Postgres(t *testing.T) {

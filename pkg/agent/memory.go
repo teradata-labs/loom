@@ -67,7 +67,15 @@ type Memory struct {
 	// stand-in after another caller replaced it in the cache (no session lease
 	// without an execution log), and a save of it must still be skipped.
 	// Weak keys: a stand-in nothing references is pruned. Guarded by mu.
-	standIns             map[weak.Pointer[Session]]struct{}
+	standIns map[weak.Pointer[Session]]struct{}
+	// rowPending holds the ids of cached sessions that are new (the store
+	// answered that there is no such session) and whose first save failed,
+	// so the store has no row for them. They are real sessions, not
+	// stand-ins: turns run on them and saves write them. The session lease
+	// row references the session row, so ensurePendingSessionRow creates
+	// the row before the lease is taken; a PersistSession save that succeeds
+	// also clears the mark. Guarded by mu; nil until first used.
+	rowPending           map[string]bool
 	store                SessionStorage             // Optional persistent storage (SQLite, PostgreSQL, etc.)
 	sharedMemory         *storage.SharedMemoryStore // Optional shared memory for large data
 	systemPromptFunc     SystemPromptFunc           // Optional function to generate system prompts
@@ -197,6 +205,47 @@ func (m *Memory) SetLogger(logger *zap.Logger) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.logger = logger
+}
+
+// log returns the logger set with SetLogger, or the global logger when none
+// is set. The session-row and lease paths log through it, so an embedder that
+// gave the Memory a logger sees those lines in it.
+func (m *Memory) log() *zap.Logger {
+	m.mu.RLock()
+	logger := m.logger
+	m.mu.RUnlock()
+	if logger == nil {
+		return zap.L()
+	}
+	return logger
+}
+
+// markRowPending records that session, a new session, has no stored row
+// because its save failed. getOrCreate calls it. The mark is set only while
+// session is the cached one for its id.
+func (m *Memory) markRowPending(session *Session) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions[session.ID] != session {
+		return
+	}
+	if m.rowPending == nil {
+		m.rowPending = make(map[string]bool)
+	}
+	m.rowPending[session.ID] = true
+}
+
+// clearRowPending removes the mark of markRowPending: the store has the row.
+func (m *Memory) clearRowPending(sessionID string) {
+	m.mu.RLock()
+	marked := m.rowPending[sessionID]
+	m.mu.RUnlock()
+	if !marked {
+		return
+	}
+	m.mu.Lock()
+	delete(m.rowPending, sessionID)
+	m.mu.Unlock()
 }
 
 // SetSystemPromptFunc sets a function to generate system prompts for new sessions.
@@ -595,6 +644,7 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 			if err := store.SaveSession(ctx, cached); err != nil {
 				zap.L().Warn("reload: the store has no such session, and creating its row failed",
 					zap.String("session_id", sessionID), zap.Error(err))
+				m.markRowPending(cached)
 			}
 		}
 		return cached
@@ -692,7 +742,14 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 	// load: the session most likely exists in the store, and an empty
 	// placeholder must not overwrite its row.
 	if store != nil && !loadFailed {
-		_ = store.SaveSession(ctx, session)
+		if err := store.SaveSession(ctx, session); err != nil {
+			// The session is cached with no stored row. Say so and mark it:
+			// with the execution log on, the session lease needs the row, and
+			// without the mark every later turn failed on the lease.
+			m.log().Error("the first save of a new session failed; its row is created before the next session lease, or by the next save",
+				zap.String("session_id", sessionID), zap.Error(err))
+			m.markRowPending(session)
+		}
 	}
 
 	return session
@@ -1002,6 +1059,7 @@ func (m *Memory) DeleteSession(sessionID string) {
 	delete(m.sessions, sessionID)
 	delete(m.turnPayloads, sessionID)
 	delete(m.reloadPending, sessionID)
+	delete(m.rowPending, sessionID)
 }
 
 // ListSessions returns all active sessions.
@@ -1056,7 +1114,12 @@ func (m *Memory) PersistSession(ctx context.Context, session *Session) error {
 			zap.String("session_id", session.ID))
 		return nil
 	}
-	return m.store.SaveSession(ctx, session)
+	if err := m.store.SaveSession(ctx, session); err != nil {
+		return err
+	}
+	// A new session whose first save failed has its row now.
+	m.clearRowPending(session.ID)
+	return nil
 }
 
 // loadErrorMeansMissing asks the store whether a session it failed to load
@@ -1069,41 +1132,51 @@ func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID 
 	return err == nil && !exists
 }
 
-// ensurePendingSessionRow creates the stored row of a session that is cached
-// as a stand-in (an earlier load failed) when the store now answers that the
-// session does not exist. Agent.holdSessionLease calls it before it takes
-// the session lease, because the lease row references the session row: a
-// new session first seen during an outage has no row, and without one no
-// turn could take the lease, so no turn could retry the load
-// (ReloadPendingSession) and the session stayed wedged.
+// ensurePendingSessionRow creates the stored row of a cached session that has
+// none, in two cases. Agent.holdSessionLease calls it before it takes the
+// session lease, because the lease row references the session row: without
+// the row no turn could take the lease, and the session stayed wedged.
 //
-// It never writes over a row: a store that loads the session (the row is
-// there) or still fails is left alone, and the row is created with
-// SessionRowCreator.CreateSessionIfAbsent when the store has it. The stand-in
-// stays marked; the turn that then holds the lease reloads the session and
-// replaces the stand-in with the stored one. No turn can run on the session
-// meanwhile: none can hold its lease while its row is missing.
+// A stand-in (an earlier load failed, reloadPending): a new session first
+// seen during an outage has no row, and no turn could retry the load
+// (ReloadPendingSession). Its row is created when the store now answers that
+// the session does not exist. A store that loads the session (the row is
+// there) or still fails is left alone. The stand-in stays marked; the turn
+// that then holds the lease reloads the session and replaces the stand-in
+// with the stored one.
+//
+// A new session whose first save failed (rowPending): the session is real
+// and has no row. Its row is created, and the mark is cleared when the row
+// exists.
+//
+// It never writes over a row: the row is created with
+// SessionRowCreator.CreateSessionIfAbsent when the store has it. No turn can
+// run on the session meanwhile: none can hold its lease while its row is
+// missing.
 func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) error {
 	m.mu.RLock()
 	pending := m.reloadPending[sessionID]
+	noRow := m.rowPending[sessionID]
 	standIn := m.sessions[sessionID]
 	store := m.store
 	m.mu.RUnlock()
-	if !pending || standIn == nil || store == nil {
+	if (!pending && !noRow) || standIn == nil || store == nil {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Probe without the lock, as ReloadPendingSession does.
-	loaded, err := store.LoadSession(ctx, sessionID)
-	if err == nil && loaded != nil {
-		return nil // The row is there; the lease can be taken.
-	}
-	missing := errors.Is(err, ErrSessionNotFound) || (err == nil && loaded == nil) ||
-		loadErrorMeansMissing(ctx, store, sessionID)
-	if !missing {
-		return nil // The store still cannot answer; the lease attempt reports it.
+	if !noRow {
+		// Probe without the lock, as ReloadPendingSession does.
+		loaded, err := store.LoadSession(ctx, sessionID)
+		if err == nil && loaded != nil {
+			return nil // The row is there; the lease can be taken.
+		}
+		missing := errors.Is(err, ErrSessionNotFound) || (err == nil && loaded == nil) ||
+			loadErrorMeansMissing(ctx, store, sessionID)
+		if !missing {
+			return nil // The store still cannot answer; the lease attempt reports it.
+		}
 	}
 	// Copy what the row needs under the lock: the stand-in is shared.
 	m.mu.RLock()
@@ -1120,16 +1193,23 @@ func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) 
 		}
 		zap.L().Info("reload: the store has no row for a session first seen during an outage; created it before the session lease",
 			zap.String("session_id", sessionID), zap.Bool("created", created))
+		m.clearRowPending(sessionID)
 		return nil
 	}
-	if exists, err := store.SessionExists(ctx, sessionID); err != nil || exists {
+	exists, err := store.SessionExists(ctx, sessionID)
+	if err != nil {
 		return err
+	}
+	if exists {
+		m.clearRowPending(sessionID)
+		return nil
 	}
 	if err := store.SaveSession(ctx, row); err != nil {
 		return fmt.Errorf("creating the row of session %s: %w", sessionID, err)
 	}
 	zap.L().Info("reload: the store has no row for a session first seen during an outage; created it before the session lease",
 		zap.String("session_id", sessionID))
+	m.clearRowPending(sessionID)
 	return nil
 }
 

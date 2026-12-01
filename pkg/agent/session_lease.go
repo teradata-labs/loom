@@ -93,11 +93,11 @@ func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context
 		return ctx, func() {}, nil
 	}
 	// The lease row references the session row. A session first seen during
-	// an outage has none; once the store answers that it is missing, its row
-	// is created here, or no turn could ever take the lease.
+	// an outage has none, and neither has a new session whose first save
+	// failed; the row is created here, or no turn could ever take the lease.
 	if a.memory != nil {
 		if err := a.memory.ensurePendingSessionRow(ctx, sessionID); err != nil {
-			zap.L().Error("could not create the row of a session first seen during an outage; the session lease will fail",
+			zap.L().Error("could not create the missing row of a session; the session lease will fail",
 				zap.String("session_id", sessionID), zap.Error(err))
 			return nil, nil, fmt.Errorf("taking the session lease: %w", err)
 		}
