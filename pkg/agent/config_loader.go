@@ -656,6 +656,46 @@ func LoadAgentConfig(path string) (*loomv1.AgentConfig, error) {
 	return LoadConfigFromString(string(data))
 }
 
+// declaredAgentName returns the agent name that the config file at path
+// declares, for a file that LoadAgentConfig refused. It reads only the name,
+// from the place LoadConfigFromString reads it (metadata.name in a k8s-style
+// file, agent.name otherwise), so a bad value elsewhere in the file does not
+// hide it. When the file cannot be read or parsed, or declares no name, it
+// returns the file stem, which the hot-reload path also treats as the agent's
+// identity. Registry.LoadAgents calls it to find the stored config that a
+// failed file must not leave serving.
+func declaredAgentName(path string) string {
+	path = filepath.Clean(path)
+	stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return stem
+	}
+	yamlOnly := strings.SplitN(expandEnvVars(string(data)), "\n...\n", 2)[0]
+
+	var declared struct {
+		APIVersion string `yaml:"apiVersion"`
+		Metadata   struct {
+			Name string `yaml:"name"`
+		} `yaml:"metadata"`
+		Agent struct {
+			Name string `yaml:"name"`
+		} `yaml:"agent"`
+	}
+	if err := yaml.Unmarshal([]byte(yamlOnly), &declared); err != nil {
+		return stem
+	}
+	name := declared.Agent.Name
+	if declared.APIVersion != "" {
+		name = declared.Metadata.Name
+	}
+	if name == "" {
+		return stem
+	}
+	return name
+}
+
 // LoadConfigFromString loads agent configuration from a YAML string and converts it to proto.
 // This is used by the meta-agent factory to spawn agents from generated YAML configs.
 // Supports both legacy format (agent:) and k8s-style format (apiVersion/kind/metadata/spec).

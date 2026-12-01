@@ -632,6 +632,36 @@ build and `looms serve` (start and hot reload) apply the same check. At start,
 `looms serve` skips the agent and logs the error; a hot reload is refused and
 the running agent keeps its old config.
 
+**An agent file that fails at start.** This applies to every load or
+validation failure of a file under `$LOOM_DATA_DIR/agents`, not only to
+`memory_compression`. The registry keeps the last loaded config of each agent
+in `agents.db`. When the agent's file fails, that stored config is not used:
+the agent is not built, it is not in the server's `ListAgents` answer, and one
+error line names the agent, the file and the error
+(`stored_config_dropped: true`).
+Before this change the stored config kept serving, with one error line, so an
+agent could run on the previous prompt or on the defaults. The agent keeps its
+ID; when the file is fixed, a hot reload or a restart serves it again under
+the same ID. The same rule applies to the agents of a workflow file under
+`$LOOM_DATA_DIR/workflows`.
+
+The agent is identified by the `name` in the file (`metadata.name`, or
+`agent.name` in the legacy layout). A file that does not parse is matched by
+its file name without the extension. These configs are kept: an agent that has
+no file (created over RPC), a config that another file loaded, and an agent
+that is already built.
+
+To find the files the server will refuse, run the check with the binary you
+are about to start, in the server's environment (the loader expands
+environment variables):
+
+```bash
+looms validate dir $LOOM_DATA_DIR/agents
+```
+
+For `kind: Agent` and for the legacy `agent:` layout, `looms validate` runs the
+same loader and `ValidateAgentConfig` as the server.
+
 ---
 
 ### Behavior Configuration

@@ -14,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +85,12 @@ type Registry struct {
 	toolRegistry *toolregistry.Registry // Tool search registry for dynamic tool discovery
 	sharedMemory interface{}            // SharedMemoryStore for large tool result storage
 	onReload     ReloadCallback         // Callback when config changes
+
+	// storedConfigs holds the configs loadAgentsFromDB read from agents.db in
+	// this process, by agent name. dropStoredConfigLocked compares it with
+	// configs by identity, so only a config an earlier run stored is dropped
+	// when the agent's file fails to load.
+	storedConfigs map[string]*loomv1.AgentConfig
 
 	// Agent dependencies (injected by server)
 	permissionChecker *shuttle.PermissionChecker   // For permission validation
@@ -254,6 +261,7 @@ func NewRegistry(config RegistryConfig) (*Registry, error) {
 		agents:            make(map[string]*Agent),
 		configs:           make(map[string]*loomv1.AgentConfig),
 		configPaths:       make(map[string]string),
+		storedConfigs:     make(map[string]*loomv1.AgentConfig),
 		agentInfo:         make(map[string]*AgentInstanceInfo),
 		agentsByName:      make(map[string]string),
 		logger:            config.Logger,
@@ -384,17 +392,12 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 	for _, file := range files {
 		config, err := LoadAgentConfig(file)
 		if err != nil {
-			r.logger.Error("Failed to load agent config",
-				zap.String("file", file),
-				zap.Error(err))
+			r.rejectAgentFile("Failed to load agent config", declaredAgentName(file), file, err)
 			continue
 		}
 
 		if err := ValidateAgentConfig(config); err != nil {
-			r.logger.Error("Invalid agent config",
-				zap.String("file", file),
-				zap.String("agent", config.Name),
-				zap.Error(err))
+			r.rejectAgentFile("Invalid agent config", config.Name, file, err)
 			continue
 		}
 
@@ -460,6 +463,70 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 	return nil
 }
 
+// rejectAgentFile records that file, which declares agent name, failed to load
+// or validate at start-up. LoadAgents and LoadWorkflows call it. The file is
+// the operator's declared config, so a config that an earlier run stored in
+// agents.db must not serve in its place: before, the registry logged one error
+// line and the agent ran on the stored config (the previous prompt, or the
+// defaults for a block the file now gets wrong). The error line names the
+// agent, the file and the load error, and says whether a stored config was
+// dropped.
+func (r *Registry) rejectAgentFile(msg, name, file string, loadErr error) {
+	r.mu.Lock()
+	dropped := r.dropStoredConfigLocked(name)
+	r.mu.Unlock()
+
+	if dropped {
+		msg += "; the config stored by an earlier run is not used"
+	}
+	r.logger.Error(msg,
+		zap.String("agent", name),
+		zap.String("file", file),
+		zap.Bool("stored_config_dropped", dropped),
+		zap.Error(loadErr))
+}
+
+// dropStoredConfigLocked removes the config of agent name when it is the one
+// loadAgentsFromDB read from agents.db in this process, and reports whether it
+// did. It keeps a config that another file loaded (configPaths), one that
+// RegisterConfig or a reload put there in this process (not the stored
+// object), and one a built agent runs on, so config and agent stay matched.
+// agentInfo, agentsByName and the database row stay: the agent keeps its GUID
+// for when the file is fixed. Must be called with r.mu held for writing.
+func (r *Registry) dropStoredConfigLocked(name string) bool {
+	stored, ok := r.storedConfigs[name]
+	if !ok || r.configs[name] != stored {
+		return false
+	}
+	if r.configPaths[name] != "" {
+		return false
+	}
+	if _, built := r.agents[name]; built {
+		return false
+	}
+	delete(r.configs, name)
+	delete(r.storedConfigs, name)
+	return true
+}
+
+// storedWorkflowAgentNames returns the agents whose stored config says it came
+// from workflow file path (Metadata["workflow_file"], which every workflow
+// loader sets). LoadWorkflows calls it when the file fails to load, because a
+// file that does not parse cannot say which agents it declares.
+func (r *Registry) storedWorkflowAgentNames(path string) []string {
+	cleaned := filepath.Clean(path)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var names []string
+	for name, stored := range r.storedConfigs {
+		if from := stored.GetMetadata()["workflow_file"]; from != "" && filepath.Clean(from) == cleaned {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
 // WorkflowsDir returns the directory holding saved workflow YAML definitions
 // ($LOOM_DATA_DIR/workflows). Used by the server to resolve workflow_ref (run a
 // saved workflow by name) and to list runnable workflows.
@@ -496,19 +563,24 @@ func (r *Registry) LoadWorkflows(ctx context.Context) error {
 	for _, file := range files {
 		configs, err := LoadWorkflowAgents(file, r.llmProvider)
 		if err != nil {
-			r.logger.Error("Failed to load workflow agents",
-				zap.String("file", file),
-				zap.Error(err))
+			// The file cannot say which agents it declares; the configs an
+			// earlier run stored from it can.
+			names := r.storedWorkflowAgentNames(file)
+			if len(names) == 0 {
+				r.logger.Error("Failed to load workflow agents",
+					zap.String("file", file),
+					zap.Error(err))
+			}
+			for _, name := range names {
+				r.rejectAgentFile("Failed to load workflow agents", name, file, err)
+			}
 			continue
 		}
 
 		// Register all agents from this workflow
 		for _, config := range configs {
 			if err := ValidateAgentConfig(config); err != nil {
-				r.logger.Error("Invalid workflow agent config",
-					zap.String("file", file),
-					zap.String("agent", config.Name),
-					zap.Error(err))
+				r.rejectAgentFile("Invalid workflow agent config", config.Name, file, err)
 				continue
 			}
 
@@ -2672,6 +2744,7 @@ func (r *Registry) loadAgentsFromDB() error {
 		r.agentInfo[info.ID] = &info
 		r.agentsByName[info.Name] = info.ID
 		r.configs[info.Name] = &config
+		r.storedConfigs[info.Name] = &config
 
 		r.logger.Debug("Loaded agent from database",
 			zap.String("name", info.Name),

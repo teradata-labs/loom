@@ -782,7 +782,7 @@ looms validate <subcommand> [flags]
 | `dir <path>` | Validate all YAML files in a directory recursively |
 
 The `file` subcommand automatically detects file type by reading the `kind` field in the YAML:
-- `Agent` -- Agent configuration
+- `Agent` -- Agent configuration. After the structure check, the file is loaded and validated the way `looms serve` loads it at start (the YAML loader, then `ValidateAgentConfig`), so a file the server refuses fails here. A file in the legacy layout (`agent:` at the top, no `kind`) gets the same two checks. The loader expands environment variables; run the command in the server's environment.
 - `AgentTemplate` -- Agent template configuration
 - `Workflow` -- Workflow configuration
 - `Skill` -- Skill configuration
