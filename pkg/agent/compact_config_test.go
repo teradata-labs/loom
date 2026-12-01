@@ -17,6 +17,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -79,7 +81,7 @@ agent:
 			_, err := LoadAgentConfig(path)
 			require.NoError(t, err, "the file loads")
 			for _, key := range tt.keys {
-				assert.Equal(t, 1, logs.FilterMessage("behavior."+key+" is no longer read; the setting has no effect").Len(),
+				assert.Equal(t, 1, logs.FilterMessageSnippet("behavior."+key+" is no longer read").Len(),
 					"the retired key %s must be reported once", key)
 			}
 			assert.Equal(t, len(tt.keys), logs.Len(), "no other warning is logged")
@@ -102,6 +104,45 @@ func TestFoldPromptsShippedYAMLMatchesFallback(t *testing.T) {
 	}
 }
 
+// The summary row the compile sends after a fold takes its heading and its
+// caveat from the prompt registry. The estimate still recognises the row by
+// the heading this memory sends, so the fold trigger leaves the summary out
+// of its count, and the request log counts the row as the summary.
+func TestSummaryRow_ComesFromTheRegistry(t *testing.T) {
+	t.Parallel()
+	reg := &keyedPrompts{values: map[string]string{
+		summaryRowHeadingKey: "REGISTRY HEADING:",
+		summaryRowCaveatKey:  "REGISTRY CAVEAT.",
+	}}
+	sm := toolTurnMemory(t, 200000, 20000, 6)
+	sm.SetCompressor(NewLLMCompressor(newPromptRegistryCompressor(&capturingLLM{response: "S"}, reg)))
+	sm.mu.Lock()
+	sm.summary = summaryState{n: 1, text: strings.Repeat("the settled SQL. ", 200)}
+	sm.l1Dirty = true
+	sm.mu.Unlock()
+
+	msgs := sm.GetMessagesForLLM()
+	var row string
+	for _, m := range msgs {
+		if m.Role == "user" && strings.Contains(m.Content, "the settled SQL.") {
+			row = m.Content
+		}
+	}
+	require.NotEmpty(t, row, "the compile sent no summary row")
+	assert.True(t, strings.HasPrefix(row, "<system-reminder>\nREGISTRY HEADING:\n\n"), "the row does not open with the registry heading")
+	assert.Contains(t, row, "\n\nREGISTRY CAVEAT.\n</system-reminder>", "the row does not end with the registry caveat")
+	assert.NotContains(t, row, foldPromptFallbacks[summaryRowHeadingKey], "the shipped heading was sent")
+	assert.NotContains(t, row, foldPromptFallbacks[summaryRowCaveatKey], "the shipped caveat was sent")
+
+	sm.mu.Lock()
+	withSummary, withoutSummary := sm.estimateOptLocked(false), sm.estimateOptLocked(true)
+	sm.mu.Unlock()
+	assert.Less(t, withoutSummary, withSummary, "the fold trigger did not recognise the summary row")
+
+	b := measureRequest(msgs, nil, sm.SummaryRowPrefix())
+	assert.Positive(t, b.SummaryTokens, "the request log did not count the row as the summary")
+}
+
 // A registry entry replaces the built-in framing text the compressor sees.
 func TestFoldPrompts_ComeFromTheRegistry(t *testing.T) {
 	llm := &capturingLLM{response: "covers msg:1-2\nSUMMARY"}
@@ -121,4 +162,41 @@ func TestFoldPrompts_ComeFromTheRegistry(t *testing.T) {
 	}
 	assert.Contains(t, sent, "REGISTRY FOCUS: the settled SQL")
 	assert.NotContains(t, sent, foldPromptFallbacks[foldPromptFocusPreface])
+}
+
+// An AgentConfig stored by an earlier loom can carry _preflight_fit and
+// _auto_compact_percent in its metadata. The agent built from it gets one
+// warning per key in the process, through the registry too, and the key
+// changes nothing.
+func TestCompactionBehaviorKeys_RetiredMetadataKeysWarnOnce(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	restore := zap.ReplaceGlobals(zap.New(core))
+	defer restore()
+	retiredMetadataWarned = sync.Map{}
+	t.Cleanup(func() { retiredMetadataWarned = sync.Map{} })
+
+	registry, _ := createTestRegistry(t)
+	build := func(md map[string]string) *Config {
+		t.Helper()
+		cfg := createTestAgentConfig("stored")
+		cfg.Metadata = md
+		ag, err := registry.buildAgent(context.Background(), cfg)
+		require.NoError(t, err, "a retired metadata key must not stop the agent from building")
+		return ag.GetConfig()
+	}
+	baseline := build(nil)
+	require.Zero(t, logs.Len(), "an agent with no retired key logs no warning")
+
+	stored := map[string]string{"_preflight_fit": "true", "_auto_compact_percent": "65"}
+	got := build(stored)
+	_ = build(stored)
+	ApplyMetadataBehavior(&Config{Name: "direct"}, stored)
+
+	for _, key := range []string{"_preflight_fit", "_auto_compact_percent"} {
+		assert.Equal(t, 1, logs.FilterField(zap.String("metadata_key", key)).Len(), "the retired metadata key %s must be reported once", key)
+	}
+	assert.Equal(t, 2, logs.Len(), "no other warning is logged")
+	assert.Equal(t, 1, logs.FilterMessageSnippet("llm.max_model_context_tokens").Len(), "the preflight_fit warning names the setting that does its job")
+	assert.Equal(t, baseline.ParallelReadTools, got.ParallelReadTools, "the retired keys change no behavior flag")
+	assert.Equal(t, baseline.MaxTurns, got.MaxTurns, "the retired keys change no setting")
 }

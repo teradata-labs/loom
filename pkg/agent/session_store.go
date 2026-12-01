@@ -727,7 +727,7 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Sess
 
 	if err == sql.ErrNoRows {
 		span.SetAttribute("found", "false")
-		return nil, fmt.Errorf("session not found: %s", sessionID)
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	}
 	if err != nil {
 		span.RecordError(err)
@@ -1355,7 +1355,7 @@ func (s *SessionStore) LoadMessagesForAgent(ctx context.Context, agentID string)
 			)
 			AND m.session_context IN ('coordinator', 'shared')
 		))
-		ORDER BY m.timestamp ASC
+		ORDER BY m.timestamp ASC, m.id ASC
 	`
 
 	uid := storeUserID(ctx)
@@ -1511,7 +1511,7 @@ func (s *SessionStore) LoadMessagesFromParentSession(ctx context.Context, sessio
 		WHERE session_id = ? AND folded = 0
 		AND session_context IN ('coordinator', 'shared')
 		AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id AND user_id = ?)
-		ORDER BY timestamp ASC
+		ORDER BY timestamp ASC, id ASC
 	`
 
 	rows, err := s.db.QueryContext(ctx, query, parentSessionID.String, storeUserID(ctx))
@@ -1991,9 +1991,13 @@ func (s *SessionStore) RewriteToolResults(ctx context.Context, sessionID string,
 	defer s.mu.Unlock()
 	query, args := seqUpdateQuery("UPDATE messages SET content = ?, tool_result_json = NULL WHERE role = 'tool' AND session_id = ? AND id IN", sessionID, seqs)
 	args = append([]interface{}{content}, args...)
-	if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
 		span.RecordError(err)
 		return fmt.Errorf("failed to rewrite tool results: %w", err)
+	}
+	if n, raErr := res.RowsAffected(); raErr == nil && n == 0 {
+		return fmt.Errorf("%w: session %s, %d rows named", ErrNoToolResultsRewritten, sessionID, len(seqs))
 	}
 	return nil
 }

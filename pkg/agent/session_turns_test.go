@@ -351,3 +351,36 @@ func TestSessionHasUserTurnWithPrefix_ReadsTheLiveHistory(t *testing.T) {
 	require.NoError(t, err, "the in-memory read")
 	assert.True(t, has, "without storage the in-memory session answers")
 }
+
+// A turn that Chat refuses because the store cannot load the session changed
+// nothing, so it counts no turn (as a refused resume and a compaction that
+// folds nothing count none): another agent object need not drop its copy.
+// The turn after the store answers counts one.
+func TestChat_ATurnRefusedOnAStandInCountsNoTurn(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlite.Close() })
+	require.NoError(t, sqlite.SaveSession(ctx, &Session{ID: "s-count", AgentID: "a", Context: map[string]interface{}{}}))
+	require.NoError(t, sqlite.SaveMessage(ctx, "s-count", &Message{Role: "user", Content: "earlier"}, true))
+
+	store := &flakyLoadStore{SessionStore: sqlite}
+	store.down.Store(true)
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	ag := NewAgent(&mockBackend{}, &simpleLLM{response: "hi"}, WithConfig(cfg), WithMemory(NewMemoryWithStore(store)))
+
+	_, err = ag.Chat(ctx, "s-count", "question")
+	require.ErrorIs(t, err, ErrSessionNotLoaded)
+	turns, err := sqlite.TurnCount(ctx, "s-count")
+	require.NoError(t, err)
+	assert.Zero(t, turns, "a refused turn was counted")
+
+	store.down.Store(false)
+	_, err = ag.Chat(ctx, "s-count", "question")
+	require.NoError(t, err)
+	turns, err = sqlite.TurnCount(ctx, "s-count")
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, turns, "the turn that ran was not counted once")
+}

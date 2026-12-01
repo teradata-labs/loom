@@ -130,7 +130,15 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// of a still-warm session injects a second context block into the prompt.
 	ctx = contextWithResumedTurn(ctx)
 
-	sess := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	sess := a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
+	if a.memory.isLoadPlaceholder(sess) {
+		// The store could not load the session: resuming the empty stand-in
+		// would find no batch and could record a second turn over the real one.
+		err := fmt.Errorf("resume session %s: %w", sessionID, ErrSessionNotLoaded)
+		span.RecordError(err)
+		span.AddEvent("resume.refused", map[string]interface{}{"reason": "session_not_loaded"})
+		return nil, err
+	}
 
 	// A session that is HITL-parked (waiting on a human, not crashed) must not
 	// be crash-resumed: parking happens before dispatch, so every call in its
@@ -735,7 +743,13 @@ func (a *Agent) ResolveExecutionGap(ctx context.Context, sessionID string, outco
 	defer a.tracer.EndSpan(span)
 	span.SetAttribute(observability.AttrSessionID, sessionID)
 
-	sess := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	sess := a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
+	if a.memory.isLoadPlaceholder(sess) {
+		err := fmt.Errorf("resolve execution gap in session %s: %w", sessionID, ErrSessionNotLoaded)
+		span.RecordError(err)
+		span.AddEvent("resume.refused", map[string]interface{}{"reason": "session_not_loaded"})
+		return nil, err
+	}
 	events, err := a.eventLog.LoadEvents(ctx, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("loading execution events: %w", err)

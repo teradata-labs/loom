@@ -72,7 +72,6 @@ func TestCompactSessionRPC_FoldsOlderTurnsAndKeepsTheNewest(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, resp.GetCompacted())
 	assert.True(t, resp.GetTurnsFolded())
-	assert.False(t, resp.GetToolResultsStubbed(), "a compaction folds only; the deprecated field stays false")
 	assert.EqualValues(t, agent.DefaultCompactKeepTurns, resp.GetTurnsKept())
 	assert.EqualValues(t, 1, resp.GetSummaryVersion())
 	assert.Positive(t, resp.GetTokensBefore())
@@ -109,6 +108,7 @@ func TestCompactSessionStatus(t *testing.T) {
 		&agent.SessionParkedError{SessionID: "s"}: codes.FailedPrecondition,
 		agent.ErrSummaryUnavailable:               codes.Unavailable,
 		fmt.Errorf("%w: %w", agent.ErrCompactionNotSaved, errors.New("db")): codes.Unavailable,
+		fmt.Errorf("session s: %w", agent.ErrSessionNotLoaded):              codes.Unavailable,
 		context.Canceled:   codes.Canceled,
 		errors.New("boom"): codes.Internal,
 	} {

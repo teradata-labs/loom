@@ -701,7 +701,7 @@ func (s *SessionStore) LoadMessagesForAgent(ctx context.Context, agentID string)
 		JOIN sessions s ON m.session_id = s.id
 		WHERE s.agent_id = $1 AND s.user_id = $2 AND s.deleted_at IS NULL AND m.deleted_at IS NULL
 		  AND m.folded = FALSE
-		ORDER BY m.timestamp ASC`,
+		ORDER BY m.timestamp ASC, m.id ASC`,
 			agentID, userID,
 		)
 		if err != nil {
@@ -752,7 +752,7 @@ func (s *SessionStore) LoadMessagesFromParentSession(ctx context.Context, sessio
 		FROM messages
 		WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL
 		  AND folded = FALSE
-		ORDER BY timestamp ASC`,
+		ORDER BY timestamp ASC, id ASC`,
 			*parentID, userID,
 		)
 		if err != nil {
@@ -1059,16 +1059,21 @@ func (s *SessionStore) RewriteToolResults(ctx context.Context, sessionID string,
 	if len(seqs) == 0 {
 		return nil
 	}
+	var affected int64
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
+		tag, err := tx.Exec(ctx,
 			`UPDATE messages SET content = $1, tool_result_json = NULL
 			 WHERE role = 'tool' AND session_id = $2 AND user_id = $3 AND id = ANY($4)`,
 			content, sessionID, UserIDFromContext(ctx), seqs)
+		affected = tag.RowsAffected()
 		return err
 	})
 	if err != nil {
 		span.RecordError(err)
 		return fmt.Errorf("failed to rewrite tool results: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: session %s, %d rows named", agent.ErrNoToolResultsRewritten, sessionID, len(seqs))
 	}
 	return nil
 }

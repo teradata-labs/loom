@@ -248,14 +248,18 @@ type Usage struct {
 	CacheCreationInputTokens int
 	// CacheCreation1hInputTokens and CacheCreation5mInputTokens split the cache
 	// write by how long the entry lives, as the provider reports it; both 0
-	// when it does not.
+	// when it does not. The Anthropic client, the Bedrock SDK client and the
+	// Bedrock InvokeModel non-streaming path fill them; Bedrock Converse, the
+	// InvokeModel streaming path and the OpenAI-shaped and Gemini clients do
+	// not (no split is reported, or the API has no cache-write lifetime).
 	CacheCreation1hInputTokens int
 	CacheCreation5mInputTokens int
 	// ThinkingTokens is the part of OutputTokens the model spent thinking, as
-	// the provider reports it; 0 when it does not.
+	// the provider reports it; 0 when it does not. Only the Bedrock SDK
+	// client fills it.
 	ThinkingTokens int
 	// Effort is the effort the call was made at; empty when the provider has
-	// no such setting.
+	// no such setting. Only the Bedrock SDK client fills it.
 	Effort string
 	// RateLimitTokens is the figure capacity accounting charges for this call
 	// when it differs from TotalTokens. The OpenAI-compatible and Gemini clients
@@ -267,6 +271,12 @@ type Usage struct {
 	// Zero means TotalTokens is the charged figure. Read it through
 	// ThroughputTokens.
 	RateLimitTokens int
+	// CostEstimated is true when CostUSD includes an estimate rather than a
+	// reported or published price: a call whose model had neither was priced
+	// at the median rate of the same creator's catalog models
+	// (catalog.CreatorMedianPricing). Summing usage keeps it set if any call
+	// set it. Shown to users as an asterisk on the cost.
+	CostEstimated bool
 }
 
 // ThroughputTokens returns the tokens the provider metered against its
@@ -311,9 +321,17 @@ type LLMResponse struct {
 // carried opaquely: Signature is provider-signed and never interpreted;
 // redacted blocks keep their encrypted payload in Thinking.
 type ThinkingBlock struct {
-	Type      string // "thinking" | "redacted_thinking"
+	// Type is "thinking" | "redacted_thinking" (Anthropic), or a
+	// "reasoning.*" detail type ("reasoning.text", "reasoning.summary",
+	// "reasoning.encrypted") from an OpenAI-compatible gateway's
+	// reasoning_details.
+	Type      string
 	Thinking  string
 	Signature string
+	// Format is the gateway's opaque format tag for a reasoning detail
+	// (for example "anthropic-claude-v1"), replayed unchanged. Empty for
+	// Anthropic-native blocks.
+	Format string
 }
 
 // LLMProvider defines the interface for LLM providers.

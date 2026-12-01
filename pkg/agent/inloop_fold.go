@@ -48,6 +48,33 @@ import (
 // change it without a rebuild.
 const foldPromptKey = "memory.fold"
 
+// defaultMaxFailedFoldRounds is how many fold rounds may fail in one turn before
+// the in-loop fold stops arming for the rest of it, when the compression
+// profile does not set max_failed_fold_rounds (SegmentedMemory.MaxFailedFoldRounds). A round fails when two replies
+// in a row are not a usable summary. Each failed round costs two full-context
+// calls and two loop passes, and before the cap the fold armed again at the
+// next seam, so a model that never answers the ask spent about two of every
+// three passes on it. One failed round is the evidence: the turn goes on
+// unfolded, and a send the provider refuses as too long is still answered by
+// ReleasePressure. A new turn arms again.
+const defaultMaxFailedFoldRounds = 1
+
+// MaxFailedFoldRounds is the turn's cap on failed fold rounds: the compression
+// profile's max_failed_fold_rounds, else defaultMaxFailedFoldRounds. 0 means
+// the fold never stops arming.
+func (sm *SegmentedMemory) MaxFailedFoldRounds() int {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if r := sm.compressionProfile.MaxFailedFoldRounds; r != nil {
+		return *r
+	}
+	return defaultMaxFailedFoldRounds
+}
+
+// foldRoundsExhausted reports whether failed rounds reached the cap (never,
+// when the cap is 0).
+func foldRoundsExhausted(failed, limit int) bool { return limit > 0 && failed >= limit }
+
 // foldInstruction is the fold ask as shipped: the transient message appended
 // to the fold call, used when no registry is wired. It is never stored; the
 // model's reply to it is consumed by the harness.
@@ -113,6 +140,64 @@ func (sm *SegmentedMemory) NeedsFold() bool {
 	// again at the next seam.
 	_, excised := sm.foldSplitLocked()
 	return len(excised) > 0
+}
+
+// estimate is the context estimate the pressure path compares with the
+// window: the compiled context, summary included, without the step in flight.
+// The conversation loop reads it when a fold arms (foldNotice), so the figure
+// before a fold and the one ApplyFoldReply returns after it are the same
+// measure.
+func (sm *SegmentedMemory) estimate() int {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.estimateLocked()
+}
+
+// foldNotice is what the in-loop folds of one turn did, for the host:
+// runConversationLoop fills it and reports it on the response
+// (Response.Metadata["auto_compaction"]). The keys are the ones the
+// end-of-turn auto-compaction of the nightly-20261117 build set, so a host
+// that read them reads the in-loop fold the same way.
+type foldNotice struct {
+	pendingBefore int  // the estimate when the latest fold armed
+	before, after int  // first fold's armed estimate; last fold's estimate after it
+	count         int  // folds committed this turn
+	hasBefore     bool // before is set (the first committed fold)
+}
+
+// armed records the estimate as a fold arms. Only a fold that commits uses
+// it: a reply that cannot be used arms again with a new estimate.
+func (n *foldNotice) armed(estimate int) { n.pendingBefore = estimate }
+
+// applied records a committed fold and the estimate after it. With several
+// folds in a turn, before stays the first fold's and after becomes the last
+// fold's.
+func (n *foldNotice) applied(estimate int) {
+	if !n.hasBefore {
+		n.before, n.hasBefore = n.pendingBefore, true
+	}
+	n.after = estimate
+	n.count++
+}
+
+// record puts the folds on resp: tokens_before (the estimate when the first
+// fold armed), tokens_after (the estimate after the last fold), tokens_saved,
+// turns_folded (true) and tool_results_stubbed (false: a fold stubs no tool
+// result). A turn with no committed fold adds nothing.
+func (n *foldNotice) record(resp *Response) {
+	if n.count == 0 || resp == nil {
+		return
+	}
+	if resp.Metadata == nil {
+		resp.Metadata = map[string]interface{}{}
+	}
+	resp.Metadata["auto_compaction"] = map[string]interface{}{
+		"tokens_before":        n.before,
+		"tokens_after":         n.after,
+		"tokens_saved":         max(n.before-n.after, 0),
+		"turns_folded":         true,
+		"tool_results_stubbed": false,
+	}
 }
 
 // parseFoldReply extracts the summary from the model's fold reply. Lenient:
@@ -422,7 +507,7 @@ func (sm *SegmentedMemory) ReplaceInFlightResults(ctx context.Context, note stri
 		if rw, ok := sm.sessionStore.(ResultRewriter); ok {
 			if err := rw.RewriteToolResults(ctx, sm.sessionID, seqs, note); err != nil {
 				zap.L().Warn("step results replaced in memory; the store could not rewrite them",
-					zap.String("session_id", sm.sessionID), zap.Error(err))
+					zap.String("session_id", sm.sessionID), zap.Int("rows", len(seqs)), zap.Error(err))
 			}
 		} else {
 			warnOnce("ResultRewriter", "the store cannot rewrite tool rows; a step replaced for being too large reloads as it was stored")

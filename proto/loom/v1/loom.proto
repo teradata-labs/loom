@@ -124,7 +124,8 @@ service LoomService {
   // the turn ran). Calls recorded as complete are backfilled from the log,
   // calls never started are dispatched, and the turn's reply is produced. A
   // call whose outcome is unknown is reported as an execution gap, to be
-  // settled with ResolveExecutionGap before resuming again.
+  // settled with ResolveExecutionGap before resuming again. UNAVAILABLE when
+  // the store cannot load the session yet (retry once it answers).
   rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse) {
     option (google.api.http) = {
       post: "/v1/sessions/{session_id}:resume"
@@ -134,7 +135,7 @@ service LoomService {
 
   // ResolveExecutionGap records an operator's finding for the tool call that
   // ResumeSession reported as an execution gap, so ResumeSession can continue
-  // the turn.
+  // the turn. UNAVAILABLE when the store cannot load the session yet.
   //
   // The recorded result is the caller's assertion, not tool output, but the
   // agent treats it as real tool output. It is stored marked as manually
@@ -167,8 +168,8 @@ service LoomService {
   // tool result is stubbed. Folding makes an LLM call, and it never drops a
   // turn without a summary. Refused while a turn runs on the session (ABORTED)
   // or while it waits for a human decision (FAILED_PRECONDITION); UNAVAILABLE
-  // when no summary could be produced or the result could not be saved, in
-  // which case history is unchanged.
+  // when no summary could be produced, the result could not be saved, or the
+  // store cannot load the session yet; in each case history is unchanged.
   rpc CompactSession(CompactSessionRequest) returns (CompactSessionResponse) {
     option (google.api.http) = {
       post: "/v1/sessions/{session_id}:compact"
@@ -1194,6 +1195,12 @@ message LLMCost {
 
   // Tokens written to prompt cache (billed at 1.25x input price for Anthropic).
   int32 cache_creation_input_tokens = 8;
+
+  // True when cost_usd includes an estimate: at least one call in this usage
+  // had no gateway-reported cost and no published rate for its model, and was
+  // priced at the median rate of the same creator's models in the gateway
+  // catalog (vercel-ai-gateway). Clients show such a cost with an asterisk.
+  bool cost_estimated = 9;
 }
 
 // ContextState reports the agent's memory and context window state after a response.
@@ -1761,15 +1768,17 @@ message CompactSessionResponse {
   // False when nothing older than keep_turns was left to compact.
   bool compacted = 1;
 
-  // Deprecated: always false. A compaction folds only and replaces no tool
-  // result with a stub. Read turns_folded. The field stays for wire
-  // compatibility.
-  bool tool_results_stubbed = 2;
+  // Always false: a tool result is bounded as it arrives and is never
+  // replaced by a stub later.
+  bool tool_results_stubbed = 2 [deprecated = true];
 
   // Older turns were folded into the running summary.
   bool turns_folded = 3;
 
-  // Newest turns left verbatim.
+  // Newest turns left verbatim. A long region is folded in chunks; when a
+  // later chunk cannot be summarized or saved, the earlier chunks stay folded
+  // and this counts every turn still verbatim, which can be more than
+  // keep_turns. The call still succeeds.
   int32 turns_kept = 4;
 
   // Estimated context size before the compaction.
@@ -2636,6 +2645,14 @@ message ModelInfo {
 
   // Whether this model should appear in UI dropdowns (false = API-only or deprecated)
   bool show_in_dropdown = 11;
+
+  // Cost per 1M prompt-cache read tokens (USD). 0 = not published; clients
+  // then derive it from the input rate with the vendor's multiplier.
+  double cost_per_1m_cache_read_usd = 12;
+
+  // Cost per 1M prompt-cache write tokens (USD). 0 = not published; clients
+  // then derive it from the input rate with the vendor's multiplier.
+  double cost_per_1m_cache_write_usd = 13;
 }
 
 // Tool Permission Messages

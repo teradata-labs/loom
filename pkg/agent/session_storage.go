@@ -27,6 +27,11 @@ import (
 type SessionStorage interface {
 	// Sessions
 	SaveSession(ctx context.Context, session *Session) error
+	// LoadSession returns the caller's session. A session that is not there,
+	// or not the caller's, is (nil, nil) or an error that wraps
+	// ErrSessionNotFound; the agent's reload (Memory.GetOrCreateSession)
+	// then starts the session empty. Any other error is logged at error
+	// level, and the session also starts empty in memory.
 	LoadSession(ctx context.Context, sessionID string) (*Session, error)
 	ListSessions(ctx context.Context) ([]string, error)
 	DeleteSession(ctx context.Context, sessionID string) error
@@ -47,6 +52,15 @@ type SessionStorage interface {
 	// uses the same subquery without the +1. The store stamps the derived seq
 	// and turn back onto msg.
 	SaveMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool) error
+
+	// LoadMessages and LoadSession return the session's unfolded rows, seq
+	// ascending, each assistant row with every call its tool_calls_json
+	// holds. A store does not repair the rows after a fold: when a fold
+	// keeps an assistant row for its words, the row's stored calls stay and
+	// only their results are folded. The agent's reload
+	// (Memory.GetOrCreateSession, dropFoldedCalls) reads the folded results
+	// through ListMessagesBySeqRange and removes those calls itself, so every
+	// SessionStorage gets the same context back.
 	LoadMessages(ctx context.Context, sessionID string) ([]Message, error)
 
 	// ListMessagesBySeqRange is the by-seq span read backing recall (HLD §6):
@@ -169,10 +183,33 @@ type CostStorage interface {
 // together are too large for the context is answered by replacing them with a
 // note the model can act on, and the stored rows must say what the model was
 // sent. loom's SQLite and Postgres stores implement it; a row the caller does
-// not own is left unchanged.
+// not own is left unchanged. A call that names rows but changes none returns
+// an error wrapping ErrNoToolResultsRewritten, so the caller
+// (SegmentedMemory.ReplaceInFlightResults) warns that memory and store now
+// differ instead of taking the rewrite as done.
 type ResultRewriter interface {
 	RewriteToolResults(ctx context.Context, sessionID string, seqs []int64, content string) error
 }
+
+// ErrSessionNotFound is the error a SessionStorage wraps when LoadSession
+// finds no session with the id for the caller. Memory.GetOrCreateSession
+// takes it as a new session and logs nothing. Any other load error is checked
+// with SessionExists: no row is a new session too; a row, or no answer, is a
+// failed load, logged and retried by the next turn.
+var ErrSessionNotFound = errors.New("session not found")
+
+// ErrSessionNotLoaded is returned by an operation that needs a session's
+// stored history (Chat, CompactSession, ResumeSession, ResolveExecutionGap,
+// ResumeChat) when the store failed to load the session
+// and it is still served as an empty stand-in. Retry once the store answers.
+var ErrSessionNotLoaded = errors.New("the session could not be loaded from the store")
+
+// ErrNoToolResultsRewritten is the error a ResultRewriter wraps when it was
+// given rows to rewrite and changed none of them: the caller does not own
+// the session (for example a context without the owner's user id), or no
+// given row is a tool result of the session. A reload then sends the stored
+// results, not the note the model was sent.
+var ErrNoToolResultsRewritten = errors.New("no tool result row was rewritten")
 
 // RowUsageAdder is the optional operation a store offers to add what LLM
 // calls cost to a row it already holds. It exists for one case: a turn that

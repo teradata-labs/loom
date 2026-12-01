@@ -254,6 +254,12 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 		}
 		if compressorLLM != nil && a.prompts != nil {
 			caller := newPromptRegistryCompressor(compressorLLM, a.prompts)
+			if a.compressorLLM == nil {
+				// The compressor is the agent's own model: its served window
+				// is the agent's. (No == on providers: a value-type provider
+				// with a slice field panics when compared.)
+				caller.servedWindow = a.config.MaxModelContextTokens
+			}
 			a.memory.SetCompressor(NewLLMCompressor(caller))
 		}
 	}
@@ -563,16 +569,6 @@ func WithPrompts(registry prompts.PromptRegistry) Option {
 	return func(a *Agent) {
 		a.prompts = registry
 	}
-}
-
-// WithAutoCompactLedger does nothing. It is kept so that an embedder that
-// shared one ledger across the agents it builds per turn still compiles.
-//
-// Deprecated: end-of-turn auto-compaction (behavior.auto_compact_percent) is
-// retired. The in-loop fold and the step check (fitStepToWindow) keep the
-// context inside the window, so there is no attempt record to share.
-func WithAutoCompactLedger(ledger *AutoCompactLedger) Option {
-	return func(*Agent) {}
 }
 
 // WithConfig replaces the entire agent configuration. Apply it before options
@@ -2188,11 +2184,26 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 
 	// Another agent object may have taken a turn in the session, or rewound
 	// it, since this object loaded its copy: the copy is then dropped and
-	// loaded again here, under the lease (session_turns.go). The turn is
-	// counted on every way out, before the lease is released.
+	// loaded again here, under the lease (session_turns.go).
 	if a.freshCopy(ctx, sessionID) {
 		session = a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
 	}
+
+	// The turn holder retries a session whose earlier load failed; any other
+	// caller is served the cached stand-in, so it is never swapped mid-turn.
+	session = a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
+	if a.memory.isLoadPlaceholder(session) {
+		// The conversation is in the store, which cannot be read yet: a turn
+		// run now would answer with no history and write into the stored
+		// session. Nothing has been appended, so no turn is counted; the
+		// caller retries.
+		err := fmt.Errorf("session %s: %w", sessionID, ErrSessionNotLoaded)
+		span.RecordError(err)
+		span.AddEvent("conversation.refused", map[string]interface{}{"reason": "session_not_loaded"})
+		return nil, err
+	}
+	// The turn is counted on every way out from here, before the lease is
+	// released.
 	defer a.countTurn(ctx, sessionID)
 
 	// A session holding backend leases from a previous turn starts this turn
@@ -2664,6 +2675,10 @@ func (a *Agent) persistAfterFailure(ctx context.Context, session *Session, span 
 	if err := a.memory.PersistSession(pctx, session); err != nil {
 		zap.L().Warn("the turn ended on an error, and the session could not be persisted",
 			zap.String("session_id", session.ID), zap.Error(err))
+		if span != nil {
+			span.RecordError(err)
+			span.SetAttribute("session.persist_failed", true)
+		}
 	}
 }
 
@@ -2703,6 +2718,7 @@ func addUsage(dst *Usage, u Usage) {
 	dst.CacheCreation5mInputTokens += u.CacheCreation5mInputTokens
 	dst.ThinkingTokens += u.ThinkingTokens
 	dst.CostUSD += u.CostUSD
+	dst.CostEstimated = dst.CostEstimated || u.CostEstimated
 }
 
 // observePromptUsage feeds a successful call's provider-reported prompt size
@@ -3136,12 +3152,21 @@ func extractHITLInfo(input map[string]interface{}) *HITLRequestInfo {
 // runConversationLoop executes the LLM-driven conversation loop.
 // This implements the core agent behavior: LLM generates tool calls,
 // we execute them, feed results back to LLM, repeat until completion.
-func (a *Agent) runConversationLoop(ctx Context) (_ *Response, retErr error) {
+func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr error) {
 	// Start trace span — always created; NoOpTracer handles disabled case
 	_, span := ctx.Tracer().StartSpan(ctx, "agent.conversation_loop")
 	defer ctx.Tracer().EndSpan(span)
 
 	session := ctx.Session()
+
+	// folds records the in-loop folds this turn committed; a turn that ends
+	// with a response reports them in Response.Metadata["auto_compaction"].
+	var folds foldNotice
+	defer func() {
+		if retErr == nil {
+			folds.record(retResp)
+		}
+	}()
 
 	// unbilled is what the provider billed for calls that have no row yet: fold
 	// calls, which write none, and a reply the loop asks again for. The next
@@ -3167,6 +3192,7 @@ func (a *Agent) runConversationLoop(ctx Context) (_ *Response, retErr error) {
 	emptyRetried := false                       // one-shot flag: retry empty LLM response at most once per conversation
 	foldPending := false                        // in-loop fold: this call carries the fold instruction; its reply is the summary
 	foldRetries := 0                            // unusable fold replies asked again once; then the step goes on unfolded
+	foldRoundsFailed := 0                       // fold rounds that ended with two unusable replies; at the cap (SegmentedMemory.MaxFailedFoldRounds) the fold stays off for the turn
 	hygieneRetries := 0                         // capped count of REQUIRE_FIX retries the end-of-turn auditor has triggered
 	var hygieneLast *hygiene.EnforcementOutcome // last outcome, surfaced into Response.Metadata
 	var prevToolNames []string                  // names advertised on this turn's previous provider call; nil before the first
@@ -3357,12 +3383,15 @@ func (a *Agent) runConversationLoop(ctx Context) (_ *Response, retErr error) {
 		// A prompt the provider still refuses as too long is answered where the
 		// refusal happens: one relief pass and one resend, then the step's
 		// results replaced and one more.
-		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldPending && foldRetries < 2 && !scriptedTurn(ctx) && segMem.NeedsFold() {
+		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldPending && foldRetries < 2 && !foldRoundsExhausted(foldRoundsFailed, segMem.MaxFailedFoldRounds()) && !scriptedTurn(ctx) && segMem.NeedsFold() {
 			foldPending = true
+			armedAt := segMem.estimate()
+			folds.armed(armedAt)
 			zap.L().Info("inloopFold: armed",
 				zap.String("session_id", session.ID),
-				zap.Int("attempt", foldRetries+1))
-			span.AddEvent("fold.armed", map[string]interface{}{"turn": turnCount, "attempt": foldRetries + 1})
+				zap.Int("attempt", foldRetries+1),
+				zap.Int("estimate_tokens", armedAt))
+			span.AddEvent("fold.armed", map[string]interface{}{"turn": turnCount, "attempt": foldRetries + 1, "estimate_tokens": armedAt})
 		}
 
 		// withReminder adds the reminder notes — the graph memory recall note,
@@ -3440,14 +3469,9 @@ func (a *Agent) runConversationLoop(ctx Context) (_ *Response, retErr error) {
 		// The step in flight must fit the provider's window (fitStepToWindow).
 		// A fold call does not carry it.
 		if !foldPending && !scriptedTurn(ctx) {
-			note := ""
-			if a.config.ToolChangeNote && prevToolNames != nil {
-				names := make([]string, 0, len(tools))
-				for _, t := range tools {
-					names = append(names, t.Name())
-				}
-				note = toolDeltaNote(prevToolNames, names)
-			}
+			// The same note the send carries (sendChat), so the count and the
+			// send cannot drift.
+			note, _ := a.toolChangeNote(prevToolNames, tools)
 			// The turn's other reminders are the pending tail the count already
 			// holds (SetTransientTail); the tool-change note is not among them.
 			if a.fitStepToWindow(ctx, session, "step_results_too_large", len(note), span, turnCount) {
@@ -3738,6 +3762,7 @@ func (a *Agent) runConversationLoop(ctx Context) (_ *Response, retErr error) {
 					if summary, okParse := parseFoldReply(llmResp.Content); okParse {
 						if applied, estimate := segMem.ApplyFoldReply(ctx, summary); applied {
 							foldRetries = 0
+							folds.applied(estimate)
 							zap.L().Info("inloopFold: applied",
 								zap.String("session_id", session.ID),
 								zap.Int("estimate_tokens", estimate))
@@ -3756,6 +3781,19 @@ func (a *Agent) runConversationLoop(ctx Context) (_ *Response, retErr error) {
 					zap.Int("fold_retries", foldRetries),
 					zap.Bool("tool_calls", len(llmResp.ToolCalls) > 0))
 				span.AddEvent("fold.unusable", map[string]interface{}{"turn": turnCount, "fold_retries": foldRetries})
+				if foldRetries >= 2 {
+					foldRoundsFailed++
+					if foldRoundsExhausted(foldRoundsFailed, segMem.MaxFailedFoldRounds()) {
+						// A model that cannot answer the fold ask would
+						// otherwise spend two of every three loop passes on
+						// it. The refusal path (ReleasePressure) still sheds
+						// the context if the provider refuses a send.
+						zap.L().Warn("inloopFold: disarmed for the rest of the turn; the model did not return a usable summary",
+							zap.String("session_id", session.ID),
+							zap.Int("failed_rounds", foldRoundsFailed))
+						span.AddEvent("fold.disarmed", map[string]interface{}{"turn": turnCount, "failed_rounds": foldRoundsFailed})
+					}
+				}
 				continue
 			}
 		} else {
@@ -6108,10 +6146,9 @@ func (a *Agent) CreateSession(ctx context.Context, sessionID, name string) *Sess
 	session := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
 	if name != "" && session.Name == "" {
 		session.Name = name
-		// Persist updated name to store
-		if a.memory.store != nil {
-			_ = a.memory.store.SaveSession(ctx, session)
-		}
+		// Persist updated name to store (PersistSession leaves the stored
+		// row alone while the session is a failed-load placeholder).
+		_ = a.memory.PersistSession(ctx, session)
 	}
 	return session
 }

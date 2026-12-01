@@ -247,3 +247,14 @@ func TestTurnFailed_CarriesTheSpendAndTheCallCount(t *testing.T) {
 	assert.Equal(t, 110, failed.Spent.TotalTokens, "the spend of the call that succeeded")
 	assert.Equal(t, 1, failed.Calls, "one call succeeded before the failure")
 }
+
+// An estimated call makes the turn's summed cost estimated.
+func TestAddUsage_CostEstimatedIsSticky(t *testing.T) {
+	var turn Usage
+	addUsage(&turn, Usage{CostUSD: 0.1})
+	assert.False(t, turn.CostEstimated)
+	addUsage(&turn, Usage{CostUSD: 0.2, CostEstimated: true})
+	addUsage(&turn, Usage{CostUSD: 0.3})
+	assert.True(t, turn.CostEstimated)
+	assert.InDelta(t, 0.6, turn.CostUSD, 1e-12)
+}
