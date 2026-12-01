@@ -375,3 +375,75 @@ func TestAnEdgeCheckpointIsBuiltOnlyForAHostThatKeepsIt(t *testing.T) {
 		})
 	}
 }
+
+// --- A park on a step error that is refused for size keeps both errors -------
+
+// errStepBroke is the error of the tool that breakTools breaks.
+var errStepBroke = errors.New("the build service cannot be reached")
+
+// breakTools is bigVarTools whose "break" tool cannot run.
+type breakTools struct {
+	bigVarTools
+}
+
+func (b *breakTools) Execute(ctx context.Context, name string, params map[string]interface{}) (*shuttle.Result, error) {
+	if name == "break" {
+		return nil, errStepBroke
+	}
+	return b.bigVarTools.Execute(ctx, name, params)
+}
+
+// A step that cannot run, in a machine with no manager, parks the run on the
+// error (suspendOnError). When the records are over the bound, that park's
+// checkpoint is refused, and the run ends on an error that keeps both: the
+// step's error and ErrRecordsTooLarge. Before, the checkpoint failure was
+// wrapped with %v, so errors.Is(err, ErrRecordsTooLarge) was false, against
+// the CHANGELOG, and the run's span was not marked.
+func TestAParkOnAStepErrorRefusedForSizeKeepsBothErrors(t *testing.T) {
+	t.Parallel()
+	// GO runs one child, which keeps a variable of the case's size, and
+	// BREAK is a tool state whose tool returns an error.
+	pattern := func() *loomv1.WorkflowPattern {
+		p := edgeAfterChild(false)
+		sm := p.GetStateMachine()
+		sm.States["GO"].Route = map[string]*loomv1.Transition{"done": to("BREAK")}
+		sm.States["BREAK"] = &loomv1.WorkflowState{Body: actionState("break"), Vocab: []string{"ok"},
+			Route: map[string]*loomv1.Transition{"ok": to("END")}}
+		return p
+	}
+	for _, tc := range []struct {
+		name string
+		size int
+		fits bool
+	}{
+		{name: "records under the bound: the run parks on the step error", size: 64, fits: true},
+		{name: "records over the bound: the run ends on both errors", size: MaxRecordsBytes + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tools := &breakTools{bigVarTools{recordTools: recordTools{calls: map[string]int{}}, size: tc.size}}
+			tracer := observability.NewMockTracer()
+			_, err := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+				Tracer: tracer, ToolExecutor: tools}).ExecutePattern(context.Background(), pattern())
+			var parked *WorkflowSuspended
+			if tc.fits {
+				require.ErrorAs(t, err, &parked, "precondition: a step that cannot run parks the run")
+				assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_ERROR, parked.Checkpoint.GetSuspendReason(), "the park is the park on a step error")
+				assert.Contains(t, parked.Checkpoint.GetError(), errStepBroke.Error(), "the checkpoint keeps the step's error")
+				return
+			}
+			require.Error(t, err, "the run ends on an error")
+			require.False(t, errors.As(err, &parked), "no checkpoint is handed back")
+			assert.ErrorIs(t, err, ErrRecordsTooLarge, "the refusal of the checkpoint keeps its sentinel")
+			assert.ErrorIs(t, err, errStepBroke, "the step's error is still reachable")
+
+			marked := false
+			for _, s := range tracer.GetSpansByName("workflow.state_machine") {
+				if s.Attributes["workflow.id"] == "edge" && s.Status.Code == observability.StatusError {
+					marked = true
+				}
+			}
+			assert.True(t, marked, "the top run's span is marked, because the sentinel is reachable")
+		})
+	}
+}

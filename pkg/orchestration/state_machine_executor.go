@@ -1717,6 +1717,9 @@ func (e *StateMachineExecutor) suspendNested(ctx context.Context, state *machine
 //
 // A walk that was stopped on purpose is not an error to recover from; its
 // context is done, and that is reported as it is.
+//
+// When the park's checkpoint cannot be built (ErrRecordsTooLarge), the run
+// ends on an error that wraps both the step's error and that refusal.
 func (e *StateMachineExecutor) suspendOnError(ctx context.Context, state *machineState, cause error) error {
 	if ctx.Err() != nil {
 		return cause
@@ -1724,7 +1727,9 @@ func (e *StateMachineExecutor) suspendOnError(ctx context.Context, state *machin
 	e.reportStop(ctx, state)
 	ckpt, err := e.buildCheckpoint(ctx, state, loomv1.SuspendReason_SUSPEND_REASON_ERROR, nil)
 	if err != nil {
-		return fmt.Errorf("%w (and the state could not be checkpointed: %v)", cause, err)
+		// Both errors stay reachable (errors.Is): the step's error, and why
+		// the park was not written (ErrRecordsTooLarge keeps its sentinel).
+		return fmt.Errorf("%w (and the state could not be checkpointed: %w)", cause, err)
 	}
 	ckpt.Error = cause.Error()
 	e.orchestrator.logger.Warn("State machine stopped at a state that could not run",
