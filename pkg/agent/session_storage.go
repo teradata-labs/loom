@@ -125,6 +125,19 @@ type ResultRewriter interface {
 	RewriteToolResults(ctx context.Context, sessionID string, seqs []int64, content string) error
 }
 
+// SessionRowCreator is the optional operation a store offers to create a
+// session's row only when none exists. CreateSessionIfAbsent inserts the row
+// for session and leaves an existing row unchanged; it reports whether it
+// inserted. Memory.ensurePendingSessionRow uses it before the session lease
+// is taken (the lease row references the session row), so a stand-in is
+// never saved over a row that another process created in the meantime. A
+// store without it is checked with SessionExists and then saved with
+// SaveSession, which leaves a short window for that race. loom's SQLite and
+// Postgres stores implement it; use a type assertion.
+type SessionRowCreator interface {
+	CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error)
+}
+
 // ErrSessionNotFound is the error a SessionStorage wraps when LoadSession
 // finds no session with the id for the caller. Memory.GetOrCreateSession
 // takes it as a new session and logs nothing. Any other load error is checked

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,8 +16,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/eventlog"
+	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
+	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
 // eventLogFixture is an event log store connected as an RLS-subject role (see
@@ -249,4 +254,129 @@ func TestEventLogStore_TenantIsolation(t *testing.T) {
 		return tx.QueryRow(ctx, "SELECT count(*) FROM execution_events WHERE session_id = $1", sessionID).Scan(&visible)
 	}))
 	require.Zero(t, visible, "row-level security let user B see user A's events")
+}
+
+// pgOutageSessions is the Postgres session store with LoadSession,
+// SessionExists and CreateSessionIfAbsent failing while down, as an
+// unreachable database does.
+type pgOutageSessions struct {
+	*SessionStore
+	down atomic.Bool
+}
+
+var errPGDown = errors.New("dial tcp: connection refused")
+
+func (s *pgOutageSessions) LoadSession(ctx context.Context, id string) (*agent.Session, error) {
+	if s.down.Load() {
+		return nil, errPGDown
+	}
+	return s.SessionStore.LoadSession(ctx, id)
+}
+
+func (s *pgOutageSessions) SessionExists(ctx context.Context, id string) (bool, error) {
+	if s.down.Load() {
+		return false, errPGDown
+	}
+	return s.SessionStore.SessionExists(ctx, id)
+}
+
+func (s *pgOutageSessions) CreateSessionIfAbsent(ctx context.Context, session *agent.Session) (bool, error) {
+	if s.down.Load() {
+		return false, errPGDown
+	}
+	return s.SessionStore.CreateSessionIfAbsent(ctx, session)
+}
+
+// replyLLM answers every call with the same text.
+type replyLLM struct{}
+
+func (replyLLM) Chat(context.Context, []llmtypes.Message, []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	return &llmtypes.LLMResponse{Content: "answered", Usage: llmtypes.Usage{InputTokens: 5, OutputTokens: 2}}, nil
+}
+func (replyLLM) Name() string  { return "pg-test" }
+func (replyLLM) Model() string { return "pg-test-v1" }
+
+// E7 on Postgres, under the caller's row-security context: a new session
+// first seen during an outage has no row, and the lease row references it.
+// Once the store answers, the next turn creates the row before the lease and
+// runs. A session that has a row keeps its stored row unchanged.
+func TestChat_ExecutionLogSessionFirstSeenInAnOutageRecovers_Postgres(t *testing.T) {
+	f := newEventLogFixture(t)
+	for _, tc := range []struct {
+		name   string
+		stored bool
+	}{
+		{"new session", false},
+		{"stored session", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userID := "e7-user-" + uuid.NewString()
+			sessionID := "e7-sess-" + uuid.NewString()
+			ctx := ContextWithUserID(context.Background(), userID)
+			t.Cleanup(func() {
+				_, _ = f.admin.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", sessionID)
+			})
+			sessions := NewSessionStore(f.app, nil, zap.NewNop())
+			if tc.stored {
+				require.NoError(t, sessions.SaveSession(ctx, &agent.Session{
+					ID: sessionID, AgentID: "e7-agent", Name: "stored name",
+					Context: map[string]interface{}{"kept": "yes"}, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+				}), "seed the stored row")
+			}
+			outage := &pgOutageSessions{SessionStore: sessions}
+			outage.down.Store(true)
+			cfg := agent.DefaultConfig()
+			cfg.PatternConfig = agent.DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			ag := agent.NewAgent(nil, replyLLM{}, agent.WithConfig(cfg), agent.WithName("e7-agent"),
+				agent.WithMemory(agent.NewMemoryWithStore(outage)), agent.WithEventLog(f.store))
+
+			_, err := ag.Chat(ctx, sessionID, "first")
+			require.Error(t, err, "a turn during the outage fails")
+
+			outage.down.Store(false)
+			resp, err := ag.Chat(ctx, sessionID, "after recovery")
+			require.NoError(t, err, "the first turn after the store recovers runs")
+			require.Equal(t, "answered", resp.Content, "the turn reached the model")
+
+			got, err := sessions.LoadSession(ctx, sessionID)
+			require.NoError(t, err, "the session row is readable by its owner")
+			require.NotNil(t, got, "the session row exists")
+			found := false
+			for _, m := range got.Messages {
+				found = found || m.Content == "after recovery"
+			}
+			require.True(t, found, "the turn's message is stored")
+			if tc.stored {
+				require.Equal(t, "yes", got.Context["kept"], "the stored row was not overwritten by the stand-in")
+			}
+		})
+	}
+}
+
+// CreateSessionIfAbsent inserts a missing row for the caller and leaves an
+// existing row unchanged, under row security.
+func TestSessionStore_CreateSessionIfAbsent_Postgres(t *testing.T) {
+	f := newEventLogFixture(t)
+	sessions := NewSessionStore(f.app, nil, zap.NewNop())
+	ctx, sessionID := f.session(t) // seeded row, owned by ctx's user
+	_, err := f.admin.Exec(context.Background(), "UPDATE sessions SET name = 'kept' WHERE id = $1", sessionID)
+	require.NoError(t, err)
+
+	created, err := sessions.CreateSessionIfAbsent(ctx, &agent.Session{ID: sessionID, AgentID: "other", Context: map[string]interface{}{}, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+	require.NoError(t, err, "an existing row is not an error")
+	require.False(t, created, "nothing was inserted over the existing row")
+	got, err := sessions.LoadSession(ctx, sessionID)
+	require.NoError(t, err)
+	require.Equal(t, "kept", got.Name, "the existing row is unchanged")
+	require.Equal(t, "agent-1", got.AgentID, "the existing row's agent is unchanged")
+
+	newID := "e7-new-" + uuid.NewString()
+	t.Cleanup(func() { _, _ = f.admin.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", newID) })
+	created, err = sessions.CreateSessionIfAbsent(ctx, &agent.Session{ID: newID, AgentID: "a", Context: map[string]interface{}{}, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+	require.NoError(t, err, "a missing row is created")
+	require.True(t, created, "the row was inserted")
+	exists, err := sessions.SessionExists(ctx, newID)
+	require.NoError(t, err)
+	require.True(t, exists, "the caller sees the new row")
 }

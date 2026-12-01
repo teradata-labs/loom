@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -1075,6 +1076,70 @@ func (m *Memory) PersistSession(ctx context.Context, session *Session) error {
 func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID string) bool {
 	exists, err := store.SessionExists(ctx, sessionID)
 	return err == nil && !exists
+}
+
+// ensurePendingSessionRow creates the stored row of a session that is cached
+// as a stand-in (an earlier load failed) when the store now answers that the
+// session does not exist. Agent.holdSessionLease calls it before it takes
+// the session lease, because the lease row references the session row: a
+// new session first seen during an outage has no row, and without one no
+// turn could take the lease, so no turn could retry the load
+// (ReloadPendingSession) and the session stayed wedged.
+//
+// It never writes over a row: a store that loads the session (the row is
+// there) or still fails is left alone, and the row is created with
+// SessionRowCreator.CreateSessionIfAbsent when the store has it. The stand-in
+// stays marked; the turn that then holds the lease reloads the session and
+// replaces the stand-in with the stored one. No turn can run on the session
+// meanwhile: none can hold its lease while its row is missing.
+func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) error {
+	m.mu.RLock()
+	pending := m.reloadPending[sessionID]
+	standIn := m.sessions[sessionID]
+	store := m.store
+	m.mu.RUnlock()
+	if !pending || standIn == nil || store == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Probe without the lock, as ReloadPendingSession does.
+	loaded, err := store.LoadSession(ctx, sessionID)
+	if err == nil && loaded != nil {
+		return nil // The row is there; the lease can be taken.
+	}
+	missing := errors.Is(err, ErrSessionNotFound) || (err == nil && loaded == nil) ||
+		loadErrorMeansMissing(ctx, store, sessionID)
+	if !missing {
+		return nil // The store still cannot answer; the lease attempt reports it.
+	}
+	// Copy what the row needs under the lock: the stand-in is shared.
+	m.mu.RLock()
+	row := &Session{
+		ID: standIn.ID, AgentID: standIn.AgentID, UserID: standIn.UserID,
+		ParentSessionID: standIn.ParentSessionID, Context: map[string]interface{}{},
+		CreatedAt: standIn.CreatedAt, UpdatedAt: standIn.UpdatedAt, Incarnation: standIn.Incarnation,
+	}
+	m.mu.RUnlock()
+	if c, ok := store.(SessionRowCreator); ok {
+		created, err := c.CreateSessionIfAbsent(ctx, row)
+		if err != nil {
+			return fmt.Errorf("creating the row of session %s: %w", sessionID, err)
+		}
+		zap.L().Info("reload: the store has no row for a session first seen during an outage; created it before the session lease",
+			zap.String("session_id", sessionID), zap.Bool("created", created))
+		return nil
+	}
+	if exists, err := store.SessionExists(ctx, sessionID); err != nil || exists {
+		return err
+	}
+	if err := store.SaveSession(ctx, row); err != nil {
+		return fmt.Errorf("creating the row of session %s: %w", sessionID, err)
+	}
+	zap.L().Info("reload: the store has no row for a session first seen during an outage; created it before the session lease",
+		zap.String("session_id", sessionID))
+	return nil
 }
 
 // isLoadPlaceholder reports whether session is an empty stand-in created after

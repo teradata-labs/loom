@@ -882,6 +882,18 @@ Restoring a session rebuilds two things: the messages, and the runtime state tho
 Re-firing a skill load re-activates and re-registers only. It does not re-inject the skill body: the body is already in the replayed messages, at whatever position and compaction state it had reached.
 
 
+**A failed load.** When the store fails to load a session (an outage), the
+session is served as an empty stand-in. No turn runs on it (`Chat` returns
+`ErrSessionNotLoaded`), and no save writes it over the stored row. The turn
+that holds the session lease loads it again (`Memory.ReloadPendingSession`).
+With the execution log on, the lease row references the session row, so a new
+session first seen during the outage has no row to take a lease on. Before the
+lease, the turn creates that row (`ensurePendingSessionRow`) when the store now
+answers that the session does not exist. It uses
+`SessionRowCreator.CreateSessionIfAbsent` when the store has it (SQLite and
+Postgres do), which never changes an existing row; another store is checked
+with `SessionExists` and then saved.
+
 ### Manual Compaction and the Request-Size Log
 
 The in-loop fold and the step check (`fitStepToWindow`) keep every send inside the provider's window during a turn. A fold reply that is not a usable summary (no JSON summary, or tool calls) is discarded and the fold is asked again once. After two such replies in a row (one failed round) the fold stays off for the rest of the turn (`memory_compression.max_failed_fold_rounds`, default 1, 0 = never; `SegmentedMemory.MaxFailedFoldRounds`, `fold.disarmed` span event); the provider-refusal path (`ReleasePressure`) still sheds the context, and the next turn arms the fold again. A turn whose in-loop fold committed reports it on the response, in `Response.Metadata["auto_compaction"]` (`foldNotice`, `pkg/agent/inloop_fold.go`): `tokens_before` is the estimate when the first fold of the turn armed, `tokens_after` the estimate after the last fold, then `tokens_saved`, `turns_folded` (always true) and `tool_results_stubbed` (always false). The `fold.armed` and `fold.applied` span events carry the same estimates (`estimate_tokens`). A turn that ends on an error reports nothing. Two mechanisms sit beside them. Both are in `pkg/agent`.
