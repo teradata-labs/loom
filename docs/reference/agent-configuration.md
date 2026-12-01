@@ -699,9 +699,10 @@ that fails then is logged (`stored_config_dropped: false`), and the
 registered config and the running agent stay as they are. The next start
 applies the rule.
 
-**Which agent a failed file belongs to.** Every good load of a file (at
-start, on a hot reload, and through `ForceReload`) records the file on the
-agent's row in `agents.db`, in the `source_file` column. The path is relative
+**Which agent a failed file belongs to.** Every good load of a file at start, every
+hot reload of an agent file, and `ForceReload` record the file on the
+agent's row in `agents.db`, in the `source_file` column. The hot reload of a
+workflow file does not; its agents keep the record of the last start. The path is relative
 to `$LOOM_DATA_DIR`, so a data directory that moved still matches. A failed
 file is matched to:
 

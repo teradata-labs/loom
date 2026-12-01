@@ -411,17 +411,27 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 
 	r.logger.Info("Loading agent configs", zap.String("dir", agentsDir), zap.Int("count", len(files)))
 
+	// A failed file is matched to a stored config after every file was
+	// tried, not where it fails: the match reads the source files that the
+	// good loads of this pass record, so it must not depend on the order in
+	// which the directory lists the files (an agent moved from b.yaml into a
+	// broken a.yaml, with b.yaml now declaring another agent).
+	var rejected []func()
 	for _, file := range files {
 		config, err := LoadAgentConfig(file)
 		if err != nil {
 			// The name is empty when the file cannot say it.
 			declared, _ := declaredAgentName(file)
-			r.rejectAgentFile(ctx, "Failed to load agent config", file, declared, err)
+			rejected = append(rejected, func() {
+				r.rejectAgentFile(ctx, "Failed to load agent config", file, declared, err)
+			})
 			continue
 		}
 
 		if err := ValidateAgentConfig(config); err != nil {
-			r.rejectAgentFile(ctx, "Invalid agent config", file, config.Name, err)
+			rejected = append(rejected, func() {
+				r.rejectAgentFile(ctx, "Invalid agent config", file, config.Name, err)
+			})
 			continue
 		}
 
@@ -480,6 +490,9 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 
 		// The row now holds this file's config; record the file on it.
 		r.recordSourceFile(ctx, file, []string{config.Name}, nil)
+	}
+	for _, reject := range rejected {
+		reject()
 	}
 
 	// Load workflows
@@ -758,9 +771,10 @@ func (r *Registry) dropStoredConfigLocked(name string) bool {
 
 // recordSourceFile records file as the source of the stored configs of the
 // agents in loaded, in agents.db (the source_file column) and in
-// storedSources. Every path that registers a config from a file calls it:
-// LoadAgents, LoadWorkflows, the file reload and ForceReload, and CreateAgent
-// for a config bound to a file. A start-up that finds the file broken then
+// storedSources. These paths call it: LoadAgents, LoadWorkflows, the reload
+// of an agent file and ForceReload, and CreateAgent for a config bound to a
+// file. The hot reload of a workflow file does not (it does not write the
+// row either); its agents keep the record of the last start. A start-up that finds the file broken then
 // knows which stored config must not serve, whatever the file is named and
 // whether or not it parses.
 //
@@ -873,10 +887,13 @@ func (r *Registry) LoadWorkflows(ctx context.Context) error {
 
 	r.logger.Info("Loading workflow configs", zap.String("dir", workflowsDir), zap.Int("count", len(files)))
 
+	// As in LoadAgents, a failed file or agent is matched after every
+	// workflow file was tried, so the match does not depend on file order.
+	var rejected []func()
 	for _, file := range files {
 		configs, err := LoadWorkflowAgents(file, r.llmProvider)
 		if err != nil {
-			r.rejectWorkflowFile(ctx, file, err)
+			rejected = append(rejected, func() { r.rejectWorkflowFile(ctx, file, err) })
 			continue
 		}
 
@@ -885,7 +902,7 @@ func (r *Registry) LoadWorkflows(ctx context.Context) error {
 		for _, config := range configs {
 			if err := ValidateAgentConfig(config); err != nil {
 				refused = append(refused, config.Name)
-				r.rejectWorkflowAgent(ctx, file, config.Name, err)
+				rejected = append(rejected, func() { r.rejectWorkflowAgent(ctx, file, config.Name, err) })
 				continue
 			}
 			loaded = append(loaded, config.Name)
@@ -942,6 +959,9 @@ func (r *Registry) LoadWorkflows(ctx context.Context) error {
 
 		// The rows now hold this file's configs; record the file on them.
 		r.recordSourceFile(ctx, file, loaded, refused)
+	}
+	for _, reject := range rejected {
+		reject()
 	}
 
 	return nil

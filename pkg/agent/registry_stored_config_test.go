@@ -987,3 +987,67 @@ func TestRegistry_LoadAgents_DropsAStoredConfigOnlyAtStartUp(t *testing.T) {
 		})
 	}
 }
+
+// TestRegistry_LoadAgents_FailedFileMatchDoesNotDependOnFileOrder pins that a
+// failed file is matched after every file was tried. Agent x was loaded from
+// b.yaml; it then moves into a file that fails, and b.yaml declares agent y.
+// The record of x still names b.yaml until b.yaml loads again, so a match
+// made where the file fails kept x's stored config when the failed file
+// sorted before b.yaml, and dropped it when it sorted after.
+func TestRegistry_LoadAgents_FailedFileMatchDoesNotDependOnFileOrder(t *testing.T) {
+	for _, failed := range []string{"a.yaml", "c.yaml"} {
+		t.Run("failed file "+failed, func(t *testing.T) {
+			dir := t.TempDir()
+			bPath := writeAgentFile(t, dir, "b.yaml", "agent:\n  name: x\n  system_prompt: old prompt\n  memory:\n    type: memory\n")
+			r1 := storedConfigRegistry(t, dir, zap.NewNop())
+			require.NoError(t, r1.LoadAgents(t.Context()))
+			require.Contains(t, configNames(r1), "x", "the first run serves x from b.yaml")
+			require.NoError(t, r1.Close())
+
+			require.NoError(t, os.WriteFile(bPath, []byte("agent:\n  name: y\n  system_prompt: y\n  memory:\n    type: memory\n"), 0o600))
+			writeAgentFile(t, dir, failed, "agent:\n  name: x\n  memory:\n    type: redis\n")
+
+			r2, logs := errorLogRegistry(t, dir)
+			require.NoError(t, r2.LoadAgents(t.Context()))
+			assert.NotContains(t, configNames(r2), "x", "x's file fails, so its stored config must not serve")
+			assert.Contains(t, configNames(r2), "y", "b.yaml now serves y")
+			assert.Equal(t, matchedByDeclaredName, droppedBy(logs, "x"), "x is matched by the name its failed file declares")
+		})
+	}
+}
+
+// TestRegistry_LoadAgents_AFailedFileDoesNotClaimADropWhenAnotherFileServesTheAgent
+// pins the error line of a failed file whose agent another file of the same
+// start loads: nothing stored is dropped, whichever file comes first, and
+// the line says so.
+func TestRegistry_LoadAgents_AFailedFileDoesNotClaimADropWhenAnotherFileServesTheAgent(t *testing.T) {
+	for _, good := range []string{"0.yaml", "z.yaml"} {
+		t.Run("good file "+good, func(t *testing.T) {
+			dir := t.TempDir()
+			mPath := writeAgentFile(t, dir, "m.yaml", "agent:\n  name: x\n  system_prompt: old prompt\n  memory:\n    type: memory\n")
+			r1 := storedConfigRegistry(t, dir, zap.NewNop())
+			require.NoError(t, r1.LoadAgents(t.Context()))
+			require.NoError(t, r1.Close())
+
+			require.NoError(t, os.WriteFile(mPath, []byte("agent:\n  name: x\n  memory:\n    type: redis\n"), 0o600))
+			writeAgentFile(t, dir, good, "agent:\n  name: x\n  system_prompt: new prompt\n  memory:\n    type: memory\n")
+
+			r2, logs := errorLogRegistry(t, dir)
+			require.NoError(t, r2.LoadAgents(t.Context()))
+			require.Contains(t, configNames(r2), "x", "the good file serves x")
+			assert.Equal(t, "new prompt", r2.GetConfig("x").GetSystemPrompt(), "x runs on the good file's config")
+
+			var lines int
+			for _, e := range logs.All() {
+				fields := e.ContextMap()
+				if fields["agent"] != "x" {
+					continue
+				}
+				lines++
+				assert.Equal(t, false, fields["stored_config_dropped"], "no stored config was dropped: %s", e.Message)
+				assert.NotContains(t, e.Message, "is not used", "the line must not claim a drop")
+			}
+			assert.Equal(t, 1, lines, "one error line names x")
+		})
+	}
+}
