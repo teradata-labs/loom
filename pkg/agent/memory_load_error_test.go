@@ -552,6 +552,7 @@ type rowProbeStore struct {
 	down      atomic.Bool  // LoadSession and SessionExists fail
 	loads     atomic.Int32 // LoadSession calls
 	failSaves atomic.Int32 // the next SaveSession calls that fail
+	saves     atomic.Int32 // SaveSession calls
 	existsErr atomic.Bool  // SessionExists fails
 	// existsNo makes SessionExists answer false whatever the table holds, as
 	// when another writer inserts the row just after the check.
@@ -567,6 +568,7 @@ func (s *rowProbeStore) LoadSession(ctx context.Context, id string) (*Session, e
 }
 
 func (s *rowProbeStore) SaveSession(ctx context.Context, sess *Session) error {
+	s.saves.Add(1)
 	if s.failSaves.Add(-1) >= 0 {
 		return errors.New("database is locked")
 	}
@@ -588,14 +590,21 @@ func (s *rowProbeStore) SessionExists(ctx context.Context, id string) (bool, err
 type noRowCreatorStore struct{ SessionStorage }
 
 // ensurePendingSessionRow, the step before the session lease, asks the store
-// with SessionExists and never loads the session (the lease holder loads it
+// with SessionExists and does not load the session (the lease holder loads it
 // once, afterwards). It writes only when the store has no row, logs what it
 // did on the Memory's logger, and words the line by the outcome: "created"
 // only when a row was inserted.
+//
+// One path loads: a store without CreateSessionIfAbsent that answered "no
+// row". SaveSession would write over a row, so the step loads the session
+// first and saves nothing when it loads (pre-PR review round 2, Q7: a store
+// whose SessionExists wrongly answers false must not get an empty row saved
+// over a real one).
 func TestEnsurePendingSessionRow_AsksWithoutALoadAndLogsTheOutcome(t *testing.T) {
 	const (
 		createdLine = "the store had no row for the session; created it before the session's next write"
 		takenLine   = "the session's row was already taken when the store was asked to create it; nothing was written"
+		loadsLine   = "the store answered that the session has no row, but it loads the session; nothing was written"
 	)
 	tests := []struct {
 		name string
@@ -605,18 +614,25 @@ func TestEnsurePendingSessionRow_AsksWithoutALoadAndLogsTheOutcome(t *testing.T)
 		// firstSaveFails makes the session a new one with no row
 		// (rowPending) instead of a stand-in.
 		firstSaveFails bool
-		existsErr      bool
-		existsNo       bool
-		noCreator      bool
-		wantErr        string // empty: no error
-		wantRow        bool   // the store has the row afterwards
-		wantLine       string // empty: no line about the row
+		// seedLate stores the session's row (name "stored") after the
+		// session is cached with no row.
+		seedLate  bool
+		existsErr bool
+		existsNo  bool
+		noCreator bool
+		wantErr   string // empty: no error
+		wantRow   bool   // the store has the row afterwards
+		wantLine  string // empty: no line about the row
+		wantLoads int32  // LoadSession calls of the step
+		wantSaves int32  // SaveSession calls of the step
 	}{
 		{name: "stand-in, the store has no row: created", wantRow: true, wantLine: createdLine},
 		{name: "stand-in, the store has the row: nothing written", seeded: true, wantRow: true},
 		{name: "stand-in, the row appears after the check: nothing written, and the line says so", seeded: true, existsNo: true, wantRow: true, wantLine: takenLine},
 		{name: "stand-in, the store cannot answer: left alone", existsErr: true},
-		{name: "stand-in, a store without CreateSessionIfAbsent: saved", noCreator: true, wantRow: true, wantLine: createdLine},
+		{name: "stand-in, a store without CreateSessionIfAbsent: loaded, then saved", noCreator: true, wantRow: true, wantLine: createdLine, wantLoads: 1, wantSaves: 1},
+		{name: "stand-in, a store without CreateSessionIfAbsent that wrongly answers no row: nothing saved", seeded: true, existsNo: true, noCreator: true, wantRow: true, wantLine: loadsLine, wantLoads: 1},
+		{name: "new session with no row, a store without CreateSessionIfAbsent that wrongly answers no row: nothing saved", firstSaveFails: true, seedLate: true, existsNo: true, noCreator: true, wantRow: true, wantLine: loadsLine, wantLoads: 1},
 		{name: "new session with no row: created", firstSaveFails: true, wantRow: true, wantLine: createdLine},
 		{name: "new session with no row, the store cannot answer: an error", firstSaveFails: true, existsErr: true, wantErr: "checking the row of session s-row"},
 	}
@@ -648,9 +664,13 @@ func TestEnsurePendingSessionRow_AsksWithoutALoadAndLogsTheOutcome(t *testing.T)
 				require.True(t, m.isLoadPlaceholder(sess), "precondition: a stand-in")
 				probe.down.Store(false)
 			}
+			if tt.seedLate {
+				require.NoError(t, sqlite.SaveSession(ctx, &Session{ID: "s-row", Name: "stored", Context: map[string]interface{}{}}), "seed the row late")
+			}
 			probe.existsErr.Store(tt.existsErr)
 			probe.existsNo.Store(tt.existsNo)
 			loadsBefore := probe.loads.Load()
+			savesBefore := probe.saves.Load()
 			linesBefore := logs.FilterMessageSnippet("before the session's next write").Len()
 
 			err = m.ensurePendingSessionRow(ctx, "s-row")
@@ -661,11 +681,12 @@ func TestEnsurePendingSessionRow_AsksWithoutALoadAndLogsTheOutcome(t *testing.T)
 				require.Error(t, err, "a session with no row and a store that cannot answer must fail the lease")
 				assert.Contains(t, err.Error(), tt.wantErr, "the error must say what failed")
 			}
-			assert.Equal(t, loadsBefore, probe.loads.Load(), "the step must not load the session")
+			assert.Equal(t, tt.wantLoads, probe.loads.Load()-loadsBefore, "the loads of the step (only a store without CreateSessionIfAbsent that answered no row is loaded)")
+			assert.Equal(t, tt.wantSaves, probe.saves.Load()-savesBefore, "the saves of the step (only a store without CreateSessionIfAbsent whose session does not load is saved)")
 			exists, err := sqlite.SessionExists(ctx, "s-row")
 			require.NoError(t, err, "the store must answer")
 			assert.Equal(t, tt.wantRow, exists, "the session row in the store")
-			if tt.seeded {
+			if tt.seeded || tt.seedLate {
 				got, err := sqlite.LoadSession(ctx, "s-row")
 				require.NoError(t, err, "the seeded session must load")
 				assert.Equal(t, "stored", got.Name, "the stored row must not be written over")

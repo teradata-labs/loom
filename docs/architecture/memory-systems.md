@@ -903,8 +903,11 @@ lease, the turn creates that row (`ensurePendingSessionRow`) when the store now
 answers that the session does not exist. The step asks with `SessionExists`
 and does not load the session; the lease holder loads it once, afterwards. It
 creates the row with `SessionRowCreator.CreateSessionIfAbsent` when the store
-has it (SQLite and Postgres do), which never changes an existing row; another
-store is saved with `SaveSession` after the same check. A store that cannot
+has it (SQLite and Postgres do), which never changes an existing row. Another
+store is saved with `SaveSession`, which does write over a row, so the step
+loads the session first on that path and saves nothing when the session
+loads: a store whose `SessionExists` wrongly answers "no row" keeps its
+stored session, and one warning line names the session. A store that cannot
 answer is left alone, and the lease attempt reports the failure. The step
 runs at every entry into the conversation loop (`holdSessionLease`), also
 without the execution log; there the turn then loads the row it created.

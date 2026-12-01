@@ -1206,13 +1206,18 @@ func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID 
 // stand-in (the lease attempt reports it) and is an error for a session
 // with no row. Only "no row" creates one, with
 // SessionRowCreator.CreateSessionIfAbsent when the store has it, so nothing
-// is written over a row. On the SQLite store SessionExists counts rows of
-// any owner, so an id that another user owns is never taken as missing. The
-// Postgres store answers under the caller's row security: such an id reads
-// as missing, CreateSessionIfAbsent then inserts nothing (the id is taken),
-// and the lease table's policy refuses the lease. With the execution log, no
-// turn can run on the session meanwhile: none can hold its lease while its
-// row is missing.
+// is written over a row. A store without it is saved with SaveSession, which
+// does write over a row; on that path only, the session is loaded first and
+// nothing is saved when it loads, so a SessionExists that wrongly answered
+// "no row" costs a load and not the stored session.
+//
+// On the SQLite store SessionExists counts rows of any owner, so an id that
+// another user owns is never taken as missing. The Postgres store answers
+// under the caller's row security: such an id reads as missing,
+// CreateSessionIfAbsent then inserts nothing (the id is taken), and the
+// lease table's policy refuses the lease. With the execution log, no turn
+// can run on the session meanwhile: none can hold its lease while its row is
+// missing.
 func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) error {
 	m.mu.RLock()
 	pending := m.reloadPending[sessionID]
@@ -1259,6 +1264,17 @@ func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) 
 			logger.Info("the session's row was already taken when the store was asked to create it; nothing was written before the session's next write",
 				zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
 		}
+		m.clearRowPending(sessionID)
+		return nil
+	}
+	// A store without CreateSessionIfAbsent: SaveSession writes over a row,
+	// and only SessionExists said there is none. An answer that is wrong (an
+	// embedder's store), or a row inserted since, would get this empty row
+	// saved over the stored session. So on this path the session is loaded
+	// first: a session that loads has a row, and nothing is saved.
+	if loaded, err := store.LoadSession(ctx, sessionID); err == nil && loaded != nil {
+		logger.Warn("the store answered that the session has no row, but it loads the session; nothing was written before the session's next write",
+			zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
 		m.clearRowPending(sessionID)
 		return nil
 	}

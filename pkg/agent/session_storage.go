@@ -132,9 +132,10 @@ type ResultRewriter interface {
 // conversation loop, before the session lease is taken and before the first
 // message save (the lease row and the message rows reference the session
 // row), so a stand-in is never saved over a row that another process created
-// in the meantime. A store without it is checked with SessionExists and then
-// saved with SaveSession, which leaves a short window for that race. loom's
-// SQLite and Postgres stores implement it; use a type assertion.
+// in the meantime. A store without it is checked with SessionExists, then
+// loaded, and saved with SaveSession only when the session does not load;
+// that leaves a short window for the race, between the load and the save.
+// loom's SQLite and Postgres stores implement it; use a type assertion.
 type SessionRowCreator interface {
 	CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error)
 }
