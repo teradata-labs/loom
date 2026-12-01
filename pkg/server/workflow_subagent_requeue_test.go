@@ -73,6 +73,8 @@ func TestRunWorkflowSubAgent_RequeuesMessagesOnChatError(t *testing.T) {
 	srv := setupBroadcastTestServer(t, map[string]*agent.Agent{}, nil)
 	queue := srv.messageQueue
 	require.NotNil(t, queue)
+	// Keep the retry backoff short so the redelivery fits the test window.
+	srv.subAgentBackoff = subAgentBackoffPolicy{initial: 20 * time.Millisecond, max: 40 * time.Millisecond}
 
 	const agentID = "wf:worker"
 	ctx, cancel := context.WithCancel(context.Background())
@@ -152,6 +154,7 @@ func TestRunWorkflowSubAgent_DropsMessageAfterMaxRetries(t *testing.T) {
 	srv := setupBroadcastTestServer(t, map[string]*agent.Agent{}, nil)
 	core, logs := observer.New(zap.ErrorLevel)
 	srv.logger = zap.New(core)
+	srv.subAgentBackoff = subAgentBackoffPolicy{initial: 20 * time.Millisecond, max: 40 * time.Millisecond}
 	queue := srv.messageQueue
 
 	const agentID = "wf:worker"
@@ -171,8 +174,8 @@ func TestRunWorkflowSubAgent_DropsMessageAfterMaxRetries(t *testing.T) {
 		&loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("always fails")}}, nil)
 	require.NoError(t, err)
 
-	// Keep offering the message (the worker backs off 1s, then 2s, between
-	// failed attempts) until it is marked failed.
+	// Keep offering the message (the worker backs off between failed
+	// attempts, shortened here) until it is marked failed.
 	require.Eventually(t, func() bool {
 		select {
 		case notifyChan <- struct{}{}:
@@ -251,6 +254,17 @@ func TestSettleSubAgentBatch(t *testing.T) {
 		assertStatus(t, srv, id, communication.QueueMessageStatusPending, 0)
 	})
 
+	// A worker that stops during the slot or busy-session wait returns the
+	// batch without spending a retry (#533 review F8).
+	t.Run("cancelled during the wait releases without spending a retry", func(t *testing.T) {
+		srv, _, id := settleFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := fmt.Errorf("%w: %w", errInjectNotDelivered, context.Canceled)
+		srv.settleSubAgentBatch(ctx, "wf:worker", []string{id}, err)
+		assertStatus(t, srv, id, communication.QueueMessageStatusPending, 0)
+	})
+
 	// Requeued once, with no false requeue-failure log (#533 review F4).
 	t.Run("not delivered requeues once", func(t *testing.T) {
 		srv, logs, id := settleFixture(t)
@@ -267,4 +281,23 @@ func TestSettleSubAgentBatch(t *testing.T) {
 		assertStatus(t, srv, id, communication.QueueMessageStatusPending, 1)
 		assert.Empty(t, logs.FilterLevelExact(zap.ErrorLevel).All())
 	})
+}
+
+// The wait after a failed batch doubles from the initial value up to the cap,
+// and a parked session waits at least the parked minimum (#533 review F6, F7).
+func TestSubAgentBackoffPolicy(t *testing.T) {
+	llmErr := errors.New("LLM unavailable")
+	parked := fmt.Errorf("chat: %w", &agent.SessionParkedError{RequestID: "hr-1"})
+
+	var defaults subAgentBackoffPolicy
+	assert.Equal(t, 5*time.Second, defaults.after(1, llmErr))
+	assert.Equal(t, 10*time.Second, defaults.after(2, llmErr))
+	assert.Equal(t, 20*time.Second, defaults.after(3, llmErr))
+	assert.Equal(t, time.Minute, defaults.after(10, llmErr), "capped")
+	assert.Equal(t, 30*time.Second, defaults.after(1, parked), "a parked session is not retried every few seconds")
+	assert.Equal(t, 40*time.Second, defaults.after(4, parked), "the doubling still applies above the parked minimum")
+
+	custom := subAgentBackoffPolicy{initial: time.Millisecond, max: 4 * time.Millisecond, parked: time.Second}
+	assert.Equal(t, 4*time.Millisecond, custom.after(5, llmErr))
+	assert.Equal(t, time.Second, custom.after(1, parked))
 }

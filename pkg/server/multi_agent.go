@@ -153,10 +153,11 @@ type MultiAgentServer struct {
 	spawnedAgentsMu sync.RWMutex
 
 	// LLM concurrency control to prevent rate limiting
-	llmSemaphore        chan struct{}    // Semaphore to limit concurrent LLM calls
-	injectBusy          injectBusyPolicy // How long injected messages wait for a busy session (zero fields: defaults)
-	weaveDedupe         *weaveDeduper    // Idempotency-key dedupe for Weave/StreamWeave (MCP 2026-07-28, D1)
-	llmConcurrencyLimit int              // Max concurrent LLM calls (configurable)
+	llmSemaphore        chan struct{}         // Semaphore to limit concurrent LLM calls
+	injectBusy          injectBusyPolicy      // How long injected messages wait for a busy session (zero fields: defaults)
+	subAgentBackoff     subAgentBackoffPolicy // How long a workflow sub-agent waits after a failed batch (zero fields: defaults)
+	weaveDedupe         *weaveDeduper         // Idempotency-key dedupe for Weave/StreamWeave (MCP 2026-07-28, D1)
+	llmConcurrencyLimit int                   // Max concurrent LLM calls (configurable)
 
 	// Agent lifecycle state tracking (created_at, status, config, etc.)
 	agentStates map[string]*agentState
@@ -2718,6 +2719,10 @@ func (s *MultiAgentServer) autoSpawnWorkflowSubAgent(ctx context.Context, agentI
 }
 
 // subAgentRedeliveryKey identifies one dequeued batch across redeliveries.
+// The key is built from the queue's message IDs, which are unique and never
+// reused for other content, so a matching key always means the same batch
+// text. agent.WithRedeliveryKey does not compare content and must not be
+// given a key that a different prompt could reuse.
 func subAgentRedeliveryKey(messageIDs []string) string {
 	return "queue:" + strings.Join(messageIDs, ",")
 }
@@ -2729,10 +2734,9 @@ func subAgentRedeliveryKey(messageIDs []string) string {
 //   - Success, or a turn parked for a human decision: the turn consumed the
 //     messages, so they are acknowledged. A parked turn finishes through
 //     ResumeChat; redelivering would inject the batch a second time.
-//   - Not delivered (session busy, or the worker stopped before Chat ran):
-//     requeued, as before.
+//   - Not delivered because the session stayed busy: requeued, as before.
 //   - Refused because a parked turn owns the session, or the worker stopped
-//     in the middle of the turn (shutdown or reconfiguration): released
+//     (shutdown or reconfiguration) during the wait or the turn: released
 //     without spending an attempt, since the messages were not at fault.
 //   - Any other Chat error: requeued. Requeue enforces MaxRetries; a message
 //     that hits the cap is dropped for good and logged at ERROR.
@@ -2759,15 +2763,8 @@ func (s *MultiAgentServer) settleSubAgentBatch(ctx context.Context, agentID stri
 			zap.Int("count", len(messageIDs)),
 			zap.Bool("turn_parked", turnParked != nil))
 
-	case injectNotDelivered(chatErr):
-		// The prompt never reached the session. Put the messages back for the
-		// queue monitor to offer again.
-		s.requeueSubAgentBatch(settleCtx, agentID, messageIDs)
-		s.logger.Warn("Sub-agent session unavailable; left messages for redelivery",
-			zap.String("agent", agentID),
-			zap.Int("count", len(messageIDs)),
-			zap.Error(chatErr))
-
+	// Checked before the not-delivered case: a worker that stops during the
+	// slot or busy-session wait returns its messages without spending a retry.
 	case errors.As(chatErr, &sessionParked) || ctx.Err() != nil:
 		for _, msgID := range messageIDs {
 			if relErr := s.messageQueue.Release(settleCtx, msgID); relErr != nil {
@@ -2782,18 +2779,31 @@ func (s *MultiAgentServer) settleSubAgentBatch(ctx context.Context, agentID stri
 			zap.Int("count", len(messageIDs)),
 			zap.Error(chatErr))
 
+	case injectNotDelivered(chatErr):
+		// The prompt never reached the session. Put the messages back for the
+		// queue monitor to offer again.
+		requeued := s.requeueSubAgentBatch(settleCtx, agentID, messageIDs)
+		s.logger.Warn("Sub-agent session unavailable; left messages for redelivery",
+			zap.String("agent", agentID),
+			zap.Int("count", requeued),
+			zap.Int("lost", len(messageIDs)-requeued),
+			zap.Error(chatErr))
+
 	default:
 		s.requeueSubAgentBatch(settleCtx, agentID, messageIDs)
 	}
 }
 
 // requeueSubAgentBatch requeues each message, logging any message that is
-// lost: dropped after MaxRetries, or not requeued for another reason.
-func (s *MultiAgentServer) requeueSubAgentBatch(ctx context.Context, agentID string, messageIDs []string) {
+// lost: dropped after MaxRetries, or not requeued for another reason. It
+// returns how many messages were requeued.
+func (s *MultiAgentServer) requeueSubAgentBatch(ctx context.Context, agentID string, messageIDs []string) int {
+	requeued := 0
 	for _, msgID := range messageIDs {
 		reqErr := s.messageQueue.Requeue(ctx, msgID)
 		switch {
 		case reqErr == nil:
+			requeued++
 		case errors.Is(reqErr, communication.ErrMaxRetriesExceeded):
 			s.logger.Error("Message dropped after reaching max retries",
 				zap.String("agent", agentID),
@@ -2805,6 +2815,7 @@ func (s *MultiAgentServer) requeueSubAgentBatch(ctx context.Context, agentID str
 				zap.Error(reqErr))
 		}
 	}
+	return requeued
 }
 
 // runWorkflowSubAgent runs a workflow sub-agent that processes messages from the coordinator.
@@ -2833,6 +2844,9 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 			zap.String("key", subAgentKey),
 			zap.String("workflow", workflowName))
 	}()
+
+	// Failed batches in a row, for the backoff between attempts.
+	consecutiveFailures := 0
 
 	// Wait for message notifications (event-driven, no polling!)
 	// No initialization prompt needed - sub-agent has instructions in its system prompt
@@ -2916,37 +2930,39 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 					zap.String("agent", agentID),
 					zap.Error(err))
 
-				// Increment failure counter and apply exponential backoff
+				// Back off before the next batch. Requeued messages are offered
+				// again as soon as the worker looks, and each attempt spends one
+				// of the message's MaxRetries, so without this wait a short
+				// outage would use up the whole budget. The counter is local so
+				// the backoff does not depend on the registry entry.
+				consecutiveFailures++
+				backoffDuration := s.subAgentBackoff.after(consecutiveFailures, err)
+
 				s.workflowSubAgentsMu.Lock()
 				if subAgentCtx, exists := s.workflowSubAgents[subAgentKey]; exists {
-					subAgentCtx.consecutiveFailures++
-					failures := subAgentCtx.consecutiveFailures
-
-					// Exponential backoff: 1s, 2s, 4s, 8s, 16s, 32s (capped at 32s)
-					backoffSeconds := min(1<<(failures-1), 32)
-					backoffDuration := time.Duration(backoffSeconds) * time.Second
-
-					s.logger.Info("Applying exponential backoff after failure",
-						zap.String("agent", agentID),
-						zap.Int("consecutive_failures", failures),
-						zap.Duration("backoff", backoffDuration))
-
+					subAgentCtx.consecutiveFailures = consecutiveFailures
 					subAgentCtx.lastChecked = time.Now()
-					s.workflowSubAgentsMu.Unlock()
+				}
+				s.workflowSubAgentsMu.Unlock()
 
-					// Sleep with context cancellation support
-					select {
-					case <-time.After(backoffDuration):
-						// Backoff completed
-					case <-ctx.Done():
-						// Context cancelled during backoff
-						return
-					}
-				} else {
-					s.workflowSubAgentsMu.Unlock()
+				s.logger.Info("Applying exponential backoff after failure",
+					zap.String("agent", agentID),
+					zap.Int("consecutive_failures", consecutiveFailures),
+					zap.Duration("backoff", backoffDuration))
+
+				// Sleep with context cancellation support
+				timer := time.NewTimer(backoffDuration)
+				select {
+				case <-timer.C:
+					// Backoff completed
+				case <-ctx.Done():
+					// Context cancelled during backoff
+					timer.Stop()
+					return
 				}
 			} else {
 				// Success - reset failure counter
+				consecutiveFailures = 0
 				s.workflowSubAgentsMu.Lock()
 				if subAgentCtx, exists := s.workflowSubAgents[subAgentKey]; exists {
 					if subAgentCtx.consecutiveFailures > 0 {
