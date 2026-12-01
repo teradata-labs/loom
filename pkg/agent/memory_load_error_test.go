@@ -594,7 +594,7 @@ type noRowCreatorStore struct{ SessionStorage }
 // only when a row was inserted.
 func TestEnsurePendingSessionRow_AsksWithoutALoadAndLogsTheOutcome(t *testing.T) {
 	const (
-		createdLine = "the store had no row for the session; created it before the session lease"
+		createdLine = "the store had no row for the session; created it before the session's next write"
 		takenLine   = "the session's row was already taken when the store was asked to create it; nothing was written"
 	)
 	tests := []struct {
@@ -651,7 +651,7 @@ func TestEnsurePendingSessionRow_AsksWithoutALoadAndLogsTheOutcome(t *testing.T)
 			probe.existsErr.Store(tt.existsErr)
 			probe.existsNo.Store(tt.existsNo)
 			loadsBefore := probe.loads.Load()
-			linesBefore := logs.FilterMessageSnippet("before the session lease").Len()
+			linesBefore := logs.FilterMessageSnippet("before the session's next write").Len()
 
 			err = m.ensurePendingSessionRow(ctx, "s-row")
 
@@ -670,7 +670,7 @@ func TestEnsurePendingSessionRow_AsksWithoutALoadAndLogsTheOutcome(t *testing.T)
 				require.NoError(t, err, "the seeded session must load")
 				assert.Equal(t, "stored", got.Name, "the stored row must not be written over")
 			}
-			lines := logs.FilterMessageSnippet("before the session lease").All()[linesBefore:]
+			lines := logs.FilterMessageSnippet("before the session's next write").All()[linesBefore:]
 			if tt.wantLine == "" {
 				assert.Empty(t, lines, "nothing was written, so no line says a row was created")
 				return

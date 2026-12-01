@@ -119,8 +119,9 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *agent.Session) 
 // CreateSessionIfAbsent inserts session's row when no row has its id and
 // leaves an existing row unchanged (agent.SessionRowCreator). It reports
 // whether it inserted. Memory.ensurePendingSessionRow calls it before the
-// session lease, whose row references this one. It runs under the caller's
-// row-security context; the owner is the authenticated caller.
+// session lease and the turn's first message save, whose rows reference this
+// one. It runs under the caller's row-security context; the owner is the
+// authenticated caller.
 func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *agent.Session) (bool, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.create_session_if_absent")
 	defer s.tracer.EndSpan(span)

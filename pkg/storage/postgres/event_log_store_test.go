@@ -443,6 +443,48 @@ func TestChat_ExecutionLogNewSessionRecoversFromAFailedFirstSave_Postgres(t *tes
 	}
 }
 
+// Pre-PR review round 2, R12 on Postgres, under the caller's row-security
+// context and with no execution log: the first save of a new session failed,
+// so the session had no row for the whole turn. Each message save of that
+// turn failed the foreign key, and the turn's messages were never stored.
+// The turn now creates the row before its first message save.
+func TestChat_NoExecutionLogKeepsTheMessagesOfATurnWhoseFirstSaveFailed_Postgres(t *testing.T) {
+	f := newEventLogFixture(t)
+	userID := "r12-user-" + uuid.NewString()
+	sessionID := "r12-sess-" + uuid.NewString()
+	ctx := ContextWithUserID(context.Background(), userID)
+	t.Cleanup(func() {
+		_, _ = f.admin.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", sessionID)
+	})
+	sessions := NewSessionStore(f.app, nil, zap.NewNop())
+	blip := &pgSaveBlipSessions{SessionStore: sessions}
+	blip.failSaves.Store(1)
+	cfg := agent.DefaultConfig()
+	cfg.PatternConfig = agent.DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	ag := agent.NewAgent(nil, replyLLM{}, agent.WithConfig(cfg), agent.WithName("r12-agent"),
+		agent.WithMemory(agent.NewMemoryWithStore(blip)))
+
+	_, err := ag.Chat(ctx, sessionID, "first")
+	require.NoError(t, err, "turn 1 runs")
+	_, err = ag.Chat(ctx, sessionID, "second")
+	require.NoError(t, err, "turn 2 runs")
+
+	got, err := sessions.LoadSession(ctx, sessionID)
+	require.NoError(t, err, "the session row is readable by its owner")
+	require.NotNil(t, got, "the session row exists")
+	var stored []string
+	for _, m := range got.Messages {
+		stored = append(stored, m.Role+":"+m.Content)
+	}
+	require.Equal(t, []string{"user:first", "assistant:answered", "user:second", "assistant:answered"}, stored,
+		"the stored messages must be those of both turns")
+	var owner string
+	require.NoError(t, f.admin.QueryRow(context.Background(),
+		"SELECT user_id FROM sessions WHERE id = $1", sessionID).Scan(&owner), "the row is in the table")
+	require.Equal(t, userID, owner, "the row belongs to the caller")
+}
+
 // CreateSessionIfAbsent inserts a missing row for the caller and leaves an
 // existing row unchanged, under row security.
 func TestSessionStore_CreateSessionIfAbsent_Postgres(t *testing.T) {

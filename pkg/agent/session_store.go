@@ -635,7 +635,8 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 
 // CreateSessionIfAbsent inserts session's row when no row has its id and
 // leaves an existing row unchanged (SessionRowCreator). It reports whether it
-// inserted. Memory.ensurePendingSessionRow calls it before the session lease.
+// inserted. Memory.ensurePendingSessionRow calls it before the session lease
+// and the turn's first message save.
 // The owner is the authenticated caller, as in SaveSession.
 func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "session_store.create_session_if_absent")

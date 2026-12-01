@@ -72,9 +72,10 @@ type Memory struct {
 	// answered that there is no such session) and whose first save failed,
 	// so the store has no row for them. They are real sessions, not
 	// stand-ins: turns run on them and saves write them. The session lease
-	// row references the session row, so ensurePendingSessionRow creates
-	// the row before the lease is taken; a PersistSession save that succeeds
-	// also clears the mark. Guarded by mu; nil until first used.
+	// row and the message rows reference the session row, so
+	// ensurePendingSessionRow creates the row before the lease is taken and
+	// before the turn's first message save; a PersistSession save that
+	// succeeds also clears the mark. Guarded by mu; nil until first used.
 	rowPending           map[string]bool
 	store                SessionStorage             // Optional persistent storage (SQLite, PostgreSQL, etc.)
 	sharedMemory         *storage.SharedMemoryStore // Optional shared memory for large data
@@ -789,9 +790,11 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 	if store != nil && !loadFailed {
 		if err := store.SaveSession(ctx, session); err != nil {
 			// The session is cached with no stored row. Say so and mark it:
-			// with the execution log on, the session lease needs the row, and
-			// without the mark every later turn failed on the lease.
-			m.log().Error("the first save of a new session failed; its row is created before the next session lease, or by the next save",
+			// the session lease (with the execution log on) and the message
+			// rows need the row. Without the mark every later turn failed on
+			// the lease, and without the lease this turn's messages were not
+			// stored.
+			m.log().Error("the first save of a new session failed; its row is created before the session's next write, or by the next save",
 				zap.String("session_id", sessionID), zap.Error(err))
 			m.markRowPending(session)
 		}
@@ -1181,9 +1184,12 @@ func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID 
 }
 
 // ensurePendingSessionRow creates the stored row of a cached session that has
-// none, in two cases. Agent.holdSessionLease calls it before it takes the
-// session lease, because the lease row references the session row: without
-// the row no turn could take the lease, and the session stayed wedged.
+// none, in two cases. Agent.holdSessionLease calls it at every entry into the
+// conversation loop, with or without the execution log. With the log, the
+// lease row references the session row: without the row no turn could take
+// the lease, and the session stayed wedged. Without the log, the message rows
+// reference it: every message save of the turn failed on the foreign key, and
+// the turn's messages were never stored.
 //
 // A stand-in (an earlier load failed, reloadPending): a new session first
 // seen during an outage has no row, and no turn could retry the load
@@ -1204,8 +1210,9 @@ func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID 
 // any owner, so an id that another user owns is never taken as missing. The
 // Postgres store answers under the caller's row security: such an id reads
 // as missing, CreateSessionIfAbsent then inserts nothing (the id is taken),
-// and the lease table's policy refuses the lease. No turn can run on the
-// session meanwhile: none can hold its lease while its row is missing.
+// and the lease table's policy refuses the lease. With the execution log, no
+// turn can run on the session meanwhile: none can hold its lease while its
+// row is missing.
 func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) error {
 	m.mu.RLock()
 	pending := m.reloadPending[sessionID]
@@ -1246,10 +1253,10 @@ func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) 
 			return fmt.Errorf("creating the row of session %s: %w", sessionID, err)
 		}
 		if created {
-			logger.Info("the store had no row for the session; created it before the session lease",
+			logger.Info("the store had no row for the session; created it before the session's next write",
 				zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
 		} else {
-			logger.Info("the session's row was already taken when the store was asked to create it; nothing was written before the session lease",
+			logger.Info("the session's row was already taken when the store was asked to create it; nothing was written before the session's next write",
 				zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
 		}
 		m.clearRowPending(sessionID)
@@ -1258,7 +1265,7 @@ func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) 
 	if err := store.SaveSession(ctx, row); err != nil {
 		return fmt.Errorf("creating the row of session %s: %w", sessionID, err)
 	}
-	logger.Info("the store had no row for the session; created it before the session lease",
+	logger.Info("the store had no row for the session; created it before the session's next write",
 		zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
 	m.clearRowPending(sessionID)
 	return nil

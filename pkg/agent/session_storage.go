@@ -128,12 +128,13 @@ type ResultRewriter interface {
 // SessionRowCreator is the optional operation a store offers to create a
 // session's row only when none exists. CreateSessionIfAbsent inserts the row
 // for session and leaves an existing row unchanged; it reports whether it
-// inserted. Memory.ensurePendingSessionRow uses it before the session lease
-// is taken (the lease row references the session row), so a stand-in is
-// never saved over a row that another process created in the meantime. A
-// store without it is checked with SessionExists and then saved with
-// SaveSession, which leaves a short window for that race. loom's SQLite and
-// Postgres stores implement it; use a type assertion.
+// inserted. Memory.ensurePendingSessionRow uses it at each entry into the
+// conversation loop, before the session lease is taken and before the first
+// message save (the lease row and the message rows reference the session
+// row), so a stand-in is never saved over a row that another process created
+// in the meantime. A store without it is checked with SessionExists and then
+// saved with SaveSession, which leaves a short window for that race. loom's
+// SQLite and Postgres stores implement it; use a type assertion.
 type SessionRowCreator interface {
 	CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error)
 }

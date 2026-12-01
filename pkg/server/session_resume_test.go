@@ -27,7 +27,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -586,6 +589,72 @@ func TestChat_ExecutionLogNewSessionRecoversFromAFailedFirstSave(t *testing.T) {
 				assert.Contains(t, contents, "first", "turn 1's message is stored")
 			}
 			assert.Equal(t, "resume-agent", got.AgentID, "the row belongs to the agent")
+		})
+	}
+}
+
+// Without the execution log no lease needs the session row, but the message
+// rows reference it. A new session whose first save failed had no row for the
+// whole turn: each message save of that turn failed the foreign key with only
+// a warning, the save at the end of the turn created the row, and the turn's
+// messages were never stored (pre-PR review round 2, R12). The turn now
+// creates the row before its first message save, in the step that the
+// execution-log path runs before the lease.
+func TestChat_NoExecutionLogKeepsTheMessagesOfATurnWhoseFirstSaveFailed(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// creator: the store offers CreateSessionIfAbsent.
+		creator bool
+		// createDown: CreateSessionIfAbsent also fails during turn 1, so the
+		// row cannot be created before the turn's messages.
+		createDown bool
+	}{
+		{name: "store creates if absent", creator: true},
+		{name: "store without the operation"},
+		{name: "the row cannot be created during turn 1: the turn runs and says so", creator: true, createDown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := newResumeStores(t)
+			blip := &saveBlipSessions{SessionStorage: stores.sessions}
+			blip.failSaves.Store(1)
+			blip.createDown.Store(tc.createDown)
+			var sessions agent.SessionStorage = blip
+			if tc.creator {
+				sessions = saveBlipCreatorSessions{blip}
+			}
+			core, logs := observer.New(zapcore.ErrorLevel)
+			mem := agent.NewMemoryWithStore(sessions)
+			mem.SetLogger(zap.New(core))
+			cfg := agent.DefaultConfig()
+			cfg.PatternConfig = agent.DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			llm := &resumeLLM{script: []*llmtypes.LLMResponse{{Content: "answer one"}, {Content: "answer two"}}}
+			ag := agent.NewAgent(nil, llm, agent.WithConfig(cfg), agent.WithName("resume-agent"), agent.WithMemory(mem))
+
+			_, err := ag.Chat(ctx, "s-noexec", "first")
+			require.NoError(t, err, "turn 1 runs: without the execution log a missing row does not refuse the turn")
+			blip.createDown.Store(false)
+			_, err = ag.Chat(ctx, "s-noexec", "second")
+			require.NoError(t, err, "turn 2 runs")
+
+			got, err := stores.sessions.LoadSession(ctx, "s-noexec")
+			require.NoError(t, err, "the session row exists")
+			require.NotNil(t, got, "the session row exists")
+			var stored []string
+			for _, m := range got.Messages {
+				stored = append(stored, m.Role+":"+m.Content)
+			}
+			notStored := logs.FilterMessageSnippet("the messages of this turn will not be stored")
+			if tc.createDown {
+				assert.Equal(t, []string{"user:second", "assistant:answer two"}, stored, "turn 1 had no row, so only turn 2 is stored")
+				require.Equal(t, 1, notStored.Len(), "one error line must say that turn 1's messages are not stored")
+				assert.Equal(t, "s-noexec", notStored.All()[0].ContextMap()["session_id"], "the line must name the session")
+				return
+			}
+			assert.Equal(t, []string{"user:first", "assistant:answer one", "user:second", "assistant:answer two"}, stored,
+				"the stored messages must be those of both turns")
+			assert.Zero(t, notStored.Len(), "no line may say the messages are not stored")
 		})
 	}
 }

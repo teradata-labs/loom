@@ -905,17 +905,28 @@ and does not load the session; the lease holder loads it once, afterwards. It
 creates the row with `SessionRowCreator.CreateSessionIfAbsent` when the store
 has it (SQLite and Postgres do), which never changes an existing row; another
 store is saved with `SaveSession` after the same check. A store that cannot
-answer is left alone, and the lease attempt reports the failure.
+answer is left alone, and the lease attempt reports the failure. The step
+runs at every entry into the conversation loop (`holdSessionLease`), also
+without the execution log; there the turn then loads the row it created.
 
 **A failed first save.** A new session is saved when it is created, and that
 save creates its row. When the save fails (a locked or unreachable database),
 the session is cached with no row. The failure is logged at error level with
 the session ID, and the session is marked (`rowPending`). It is a real
-session, not a stand-in. With the execution log on, the turn creates the row
-before it takes the lease, in the same step as above
-(`ensurePendingSessionRow`), and the mark is cleared when the row exists.
-Without the execution log, the save at the end of the turn
-(`Memory.PersistSession`) creates the row and clears the mark.
+session, not a stand-in. The turn creates the row before it writes anything
+else, in the same step as above (`ensurePendingSessionRow`), with or without
+the execution log, and the mark is cleared when the row exists. The lease row
+and the message rows both reference the session row:
+
+- With the execution log on, the turn needs the row to take the lease. When
+  the row cannot be created, the turn is refused.
+- Without the execution log, the turn needs the row to store its messages.
+  Before the step ran on this path, every message save of that turn failed on
+  the foreign key with a warning, and the messages of the turn were never
+  stored. When the row cannot be created, the turn still runs, one error line
+  says that the messages of the turn will not be stored, and the save at the
+  end of the turn (`Memory.PersistSession`) creates the row and clears the
+  mark.
 
 ### Manual Compaction and the Request-Size Log
 
