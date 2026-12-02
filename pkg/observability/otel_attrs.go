@@ -14,8 +14,10 @@
 package observability
 
 import (
+	"encoding"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -151,11 +153,44 @@ func toOTelAttr(key string, v interface{}) (attribute.KeyValue, error) {
 	case []string:
 		return attribute.StringSlice(key, val), nil
 	default:
+		if s, ok, err := attributeStringForm(val); ok {
+			if err != nil {
+				return attribute.KeyValue{}, err
+			}
+			return attribute.String(key, s), nil
+		}
 		encoded, err := marshalAttributeJSON(val)
 		if err != nil {
 			return attribute.KeyValue{}, err
 		}
 		return attribute.String(key, string(encoded)), nil
+	}
+}
+
+// attributeStringForm returns the text of an error or fmt.Stringer value, the
+// same text %v prints for it. These values are exported as that text and not
+// as their JSON encoding: an error marshals as "{}" and a time.Duration as a
+// nanosecond count. A type that defines its own JSON or text encoding, such as
+// time.Time, keeps that encoding. ok is false for any value that does not use
+// its string form. A method that panics, for example on a nil pointer
+// receiver, returns an error so the caller omits the attribute.
+func attributeStringForm(v interface{}) (s string, ok bool, err error) {
+	switch v.(type) {
+	case json.Marshaler, encoding.TextMarshaler:
+		return "", false, nil
+	}
+	defer func() {
+		if recover() != nil {
+			s, ok, err = "", true, errors.New("attribute string method panicked")
+		}
+	}()
+	switch val := v.(type) {
+	case error:
+		return val.Error(), true, nil
+	case fmt.Stringer:
+		return val.String(), true, nil
+	default:
+		return "", false, nil
 	}
 }
 
