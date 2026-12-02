@@ -126,7 +126,33 @@ func TestExecuteToolRefusesACallThatNeedsAnApprovalAtOnce(t *testing.T) {
 			assert.Equal(t, tc.wantCode, res.Error.Code, "the code of the refusal")
 			assert.Contains(t, res.Error.Message, tc.wantText, "the message of the refusal")
 			assert.Empty(t, tool.seen(), "the tool body must not run")
+			if tc.wantCode == ToolApprovalRequiredCode {
+				assertApprovalRemedy(t, res.Error.Suggestion)
+			}
 		})
+	}
+}
+
+// assertApprovalRemedy pins what the refusal of a call that needs an approval
+// tells the operator to do. The narrow route is an agent state. Loom has no
+// setting that allows a tool for one agent: on looms serve the hook bindings
+// and tools.permissions.allowed_tools are server-wide, so the text must not
+// tell the operator to allow the tool "for this agent", and must say that a
+// change to the rule changes it for every agent.
+func assertApprovalRemedy(t *testing.T, suggestion string) {
+	t.Helper()
+	for _, part := range []string{
+		"make the step an agent state",
+		"asks for the approval in a session",
+		"no setting that allows a tool for one agent",
+		"server-wide",
+		"removes the approval for every agent",
+		"tools.permissions.allowed_tools is server-wide too and does not answer a hook that asks",
+	} {
+		assert.Contains(t, suggestion, part, "the remedy of an approval refusal")
+	}
+	for _, part := range []string{"for this agent", "for that agent", "allow the tool"} {
+		assert.NotContains(t, suggestion, part, "the remedy must not name a per-agent setting: loom has none")
 	}
 }
 
@@ -168,6 +194,7 @@ func TestExecuteToolRefusesAnApprovalAskedOnlyAtTheCall(t *testing.T) {
 	require.NotNil(t, res.Error, "a refusal says why")
 	assert.Equal(t, ToolApprovalRequiredCode, res.Error.Code, "the code of the refusal")
 	assert.Contains(t, res.Error.Message, "export_csv", "the refusal names the tool")
+	assertApprovalRemedy(t, res.Error.Suggestion)
 	assert.Empty(t, tool.seen(), "the tool body must not run")
 	held, listErr := store.ListBySession(context.Background(), "")
 	require.NoError(t, listErr, "list the requests of the call's (empty) session")

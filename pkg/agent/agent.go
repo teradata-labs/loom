@@ -6490,6 +6490,20 @@ const ToolApprovalRequiredCode = "approval_required"
 // at the call, after Preflight said the call needs none.
 const executeToolLateAskReason = "this call needs a person's approval, and a call made outside a conversation turn cannot ask for one"
 
+// toolApprovalRemedy is the Suggestion of the refusal ExecuteTool gives for a
+// call that needs a person's approval. It names the narrow route first: an
+// agent state, whose tool call the model makes in a session. It does not say
+// to allow the tool for one agent, because loom has no such setting. On looms
+// serve one admission chain serves every agent: a tools.hooks binding has a
+// tool scope and a parameter matcher and no agent, so a change to it changes
+// the approval for every agent. tools.permissions.allowed_tools is
+// server-wide too, and it does not answer a hook that asks (the chain
+// combines Deny over Ask over Allow).
+const toolApprovalRemedy = "make the step an agent state: the model's call then asks for the approval in a session, where a person can answer it. " +
+	"Loom has no setting that allows a tool for one agent. " +
+	"On looms serve the rule that asks is server-wide (a tools.hooks binding has a tool scope and a parameter matcher, and no agent): to remove or narrow it removes the approval for every agent. " +
+	"tools.permissions.allowed_tools is server-wide too and does not answer a hook that asks"
+
 // ExecuteTool runs one registered tool outside a conversation turn, through
 // the agent's own executor. A state machine's tool states, edge hooks and
 // computed destinations call it (orchestration.AgentTools). The call goes
@@ -6572,7 +6586,7 @@ func (a *Agent) approvalRequired(name, why string) *shuttle.Result {
 		Error: &shuttle.Error{
 			Code:       ToolApprovalRequiredCode,
 			Message:    msg,
-			Suggestion: "allow the tool for this agent (tools.permissions.allowed_tools, or the approval binding that matches it), or run the step as an agent state, where a person can approve the call",
+			Suggestion: toolApprovalRemedy,
 			Retryable:  false,
 		},
 	}

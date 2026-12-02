@@ -298,9 +298,10 @@ does not let such a call past `disabled_tools` or `require_approval`
 run commands as the server's user. A tool that makes a check of its own in
 YOLO mode reads it for the call (`PermissionChecker.YOLOFor`), so
 `manage_skills` asks for approval of a high-risk skill in such a call.
-Loom has no way yet to ask a person for an approval: with
+`tools.permissions` has no way yet to ask a person for an approval: with
 `require_approval: true`, a listed tool that is not in `allowed_tools` is
-refused.
+refused. A hook of the admission chain (a `tools.hooks` binding) is what asks
+a person, for a call that a model makes.
 
 **A tool state does not wait for an approval.** This holds for every
 workflow, the operator's own included. A tool-state call (a tool state, an
@@ -314,9 +315,15 @@ because it has no session in which a person could answer. An approval that
 was given for another call does not cover it. The engine treats the refusal
 as a tool that failed: the step escalates to its manager, or, with no
 manager, the run parks at that state (`SUSPEND_REASON_ERROR`) with the
-refusal as its error. A resume enters the state again, so allow the tool for
-that agent first, or make the step an agent state, where a person can
-approve the call.
+refusal as its error. A resume enters the state again, so make the step an
+agent state first: the model's call then asks for the approval in a session,
+where a person can answer it. Loom has no setting that allows a tool for one
+agent. On `looms serve` one admission chain serves every agent, and a
+`tools.hooks` binding has a tool scope and a parameter matcher, and no agent.
+To remove or narrow the binding removes the approval for every agent and for
+every call a model makes. `tools.permissions.allowed_tools` is server-wide
+too, and it does not answer a binding that asks: the chain combines the
+verdicts as deny over ask over allow.
 
 **When the check runs.** A machine is checked when it is started or
 resumed, before any of its states runs. Its `dir` is checked then. Its tool

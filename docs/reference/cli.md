@@ -594,8 +594,17 @@ For a state machine, `looms workflow run` does these things:
   `approval_required`: such a call has no session, so it does not wait for a
   person. A refused or denied tool is a tool that failed: the step escalates
   to its manager, or, with no manager, the run parks at that state with the
-  refusal as its error. To let the step run, allow the tool for that agent and
-  resume the run, or make the step an agent state. The file named
+  refusal as its error. To let the step run, make the step an agent state:
+  the model's call then asks for the approval in a session, where a person
+  can answer it. Loom has no setting that allows a tool for one agent. The
+  rule that asks is a `tools.hooks` binding of `looms serve`, and it is
+  server-wide (a binding has a tool scope and a parameter matcher, and no
+  agent): to remove or narrow it removes the approval for every agent.
+  `tools.permissions.allowed_tools` is server-wide too and does not answer a
+  binding that asks. `looms workflow run` itself gives its agents no
+  admission chain and no permission checker (it reads neither `tools.hooks`
+  nor `tools.permissions`), so this refusal comes on `looms serve` and in a
+  host that sets a chain, not under this command. The file named
   on the command line is the operator's own run
   (`orchestration.PatternPolicy.Operator`), so these calls are not held to
   `workflows.remote_tool_state_tools`, unless the file is in the
