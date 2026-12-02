@@ -31,7 +31,10 @@ looms workflow run workflows/note-and-check.yaml
   machine, `looms workflow run` turns the log on with no setting. The log is in the storage backend of `looms.yaml`, and
   the sessions of the run are in the same backend. On Postgres, give `--user`.
 - **The agents' tools.** A tool state, an edge hook and a computed
-  destination call a tool of one of the workflow's own agents. The call goes
+  destination call a tool of one of the workflow's own agents.
+  `looms workflow run` gives its agents no admission chain and no permission
+  checker (it reads neither `tools.hooks` nor `tools.permissions`), so no
+  rule of those settings checks the call here. On `looms serve` the call goes
   through that agent's admission chain and permission checker. Here, `CHECK`
   uses the `shell_execute` tool of `note-writer`. A machine that names a tool
   that none of its agents has is refused before any state runs.

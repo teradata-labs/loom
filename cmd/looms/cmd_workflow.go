@@ -1337,7 +1337,10 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		PatternPolicy: runPolicy(config.Workflows, viper.ConfigFileUsed(), trusted),
 	})
 	// Tool states, edge hooks and computed destinations run with the tools of
-	// the workflow's own agents, under each agent's admission chain.
+	// the workflow's own agents, under each agent's admission chain. This
+	// command sets no chain and no permission checker on its agents: the
+	// registry config above has neither, and tools.hooks and
+	// tools.permissions are not read here.
 	orchestrator.SetToolExecutor(orchestration.AgentTools(orchestrator))
 
 	// Load all agent configs from the directory first
