@@ -1031,6 +1031,7 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 	if a.hitlPark == nil {
 		return nil, ErrParkDisabled
 	}
+
 	ctx = session.WithSessionID(ctx, sessionID)
 
 	// One resume at a time per session, PER AGENT INSTANCE. The tail walk
@@ -1049,8 +1050,27 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 	unlock := a.lockSession(sessionID)
 	defer unlock()
 
-	// Across processes and agents, the session lease (event log only) is what
-	// keeps a live turn or a crash resume from running alongside this one.
+	// A session with no row has nothing parked in it, and must get no row
+	// from this: the lease row would reference a session that does not
+	// exist. The refusal is read-only, as every refusal here is: it proves
+	// nothing about the parked request's own row, which is left as it is.
+	// A store that cannot answer cannot load the session either: that is
+	// the refusal of a session that is not loaded (ErrSessionNotLoaded,
+	// below), which the caller retries, and the approval stays pending.
+	if store := a.memory.GetStore(); store != nil {
+		exists, err := store.SessionExists(ctx, sessionID)
+		if err != nil {
+			zap.L().Error("resume: the store could not say whether the session exists; the parked turn is not resumed",
+				zap.String("session_id", sessionID), zap.Error(err))
+			return nil, fmt.Errorf("resume parked turn in session %s: %w: %w", sessionID, ErrSessionNotLoaded, err)
+		}
+		if !exists {
+			return nil, ErrNothingParked
+		}
+	}
+
+	// Across processes and agents, the session lease is what keeps a live
+	// turn, a rewind or a crash resume from running alongside this one.
 	ctx, releaseLease, err := a.holdSessionLease(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -1305,7 +1325,23 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 		a.completeParkedBatch(agentCtx, sess, batch, rowless, positions, effective, itemIDs, parkedItemKinds(hr), projection, hasProjection)
 	}
 
-	response, err := a.runConversationLoop(agentCtx)
+	// A call of the resumed batch that ended the turn (EndsTurnKey) ends it
+	// here, whether it ran now or before the park: the model is not asked for
+	// anything more, and the turn's words are the ones said with the batch,
+	// already stored on its row.
+	var response *Response
+	if ended := batchEndedBy(sess); ended != "" {
+		response = &Response{
+			Content: batch.Content,
+			Metadata: map[string]interface{}{
+				"turns":           0,
+				"tool_executions": len(rowless),
+				"ended_by":        ended,
+			},
+		}
+	} else {
+		response, err = a.runConversationLoop(agentCtx)
+	}
 
 	// The mirror of chat()'s deferred close, which a park skips: this is where
 	// the turn finally ends, so this is where its recorded task closes and its
@@ -1354,26 +1390,32 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 		return nil, fmt.Errorf("conversation loop failed: %w", err)
 	}
 
-	row := response.rowUsage() // the final call's usage, with what the turn left unbilled
-	_, replyPersisted := a.appendMessage(ctx, sess, Message{
-		Role:              "assistant",
-		Content:           response.Content,
-		AgentID:           a.GetID(),
-		Timestamp:         time.Now(),
-		TokenCount:        row.TotalTokens,
-		CostUSD:           row.CostUSD,
-		InputTokens:       row.InputTokens,
-		OutputTokens:      row.OutputTokens,
-		CacheReadTokens:   row.CacheReadInputTokens,
-		CacheCreateTokens: row.CacheCreationInputTokens,
+	// A turn a tool ended has no final call: its words were stored with the
+	// call that ended it, and that step was pruned when its rows proved
+	// durable, so the finished-turn prune waits for a turn with a reply row.
+	replyPersisted := false
+	if _, ended := response.Metadata["ended_by"]; !ended {
+		row := response.rowUsage() // the final call's usage, with what the turn left unbilled
+		_, replyPersisted = a.appendMessage(ctx, sess, Message{
+			Role:              "assistant",
+			Content:           response.Content,
+			AgentID:           a.GetID(),
+			Timestamp:         time.Now(),
+			TokenCount:        row.TotalTokens,
+			CostUSD:           row.CostUSD,
+			InputTokens:       row.InputTokens,
+			OutputTokens:      row.OutputTokens,
+			CacheReadTokens:   row.CacheReadInputTokens,
+			CacheCreateTokens: row.CacheCreationInputTokens,
 
-		CacheCreate1hTokens: row.CacheCreation1hInputTokens,
-		CacheCreate5mTokens: row.CacheCreation5mInputTokens,
-		ThinkingTokens:      row.ThinkingTokens,
-		Effort:              row.Effort,
-	}, false)
-	if !replyPersisted {
-		a.moveRefusedRowCost(ctx, sess, row, span)
+			CacheCreate1hTokens: row.CacheCreation1hInputTokens,
+			CacheCreate5mTokens: row.CacheCreation5mInputTokens,
+			ThinkingTokens:      row.ThinkingTokens,
+			Effort:              row.Effort,
+		}, false)
+		if !replyPersisted {
+			a.moveRefusedRowCost(ctx, sess, row, span)
+		}
 	}
 	a.pruneFinishedTurn(ctx, sess.ID, replyPersisted)
 
@@ -1457,6 +1499,42 @@ func parkedTurnIdentity(sess *Session) (turnIndex int64, userMessage string) {
 		}
 	}
 	return turnIndex, ""
+}
+
+// batchEndedBy names the call of the parked batch whose stored result ended
+// the turn (EndsTurnKey), or "" when none did. Only the rows after the batch
+// are read, so a row of an earlier turn that reused a call id (some providers
+// reuse them) is never taken for this batch's. A call that ran before the park
+// counts as one that runs on resume.
+func batchEndedBy(sess *Session) string {
+	msgs := rawSessionMessages(sess)
+	k := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" && len(msgs[i].ToolCalls) > 0 {
+			k = i
+			break
+		}
+	}
+	if k < 0 {
+		return ""
+	}
+	names := make(map[string]string, len(msgs[k].ToolCalls))
+	for _, c := range msgs[k].ToolCalls {
+		names[c.ID] = c.Name
+	}
+	for _, m := range msgs[k+1:] {
+		if m.Role != "tool" || m.ToolResult == nil || m.ToolResult.Metadata == nil {
+			continue
+		}
+		name, ok := names[m.ToolUseID]
+		if !ok {
+			continue
+		}
+		if ends, _ := m.ToolResult.Metadata[EndsTurnKey].(bool); ends {
+			return name
+		}
+	}
+	return ""
 }
 
 // locateParkedBatch finds the tail tool batch and validates the decision

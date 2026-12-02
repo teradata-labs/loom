@@ -196,18 +196,18 @@ func (a *Agent) CompactSession(ctx context.Context, sessionID string, opts Compa
 			span.SetAttribute("compaction.tokens_after", res.TokensAfter)
 		}()
 	}
-	sess := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
-
 	ctx, release, err := a.holdSessionLease(ctx, sessionID)
 	if err != nil {
 		return CompactResult{}, err
 	}
 	defer release()
-
-	// The turn holder retries a session whose earlier load failed. If it still
-	// cannot be loaded, the cached session is an empty stand-in: compacting it
-	// would fold and snapshot a partial memory over the stored session.
-	sess = a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
+	// Taking the lease drops this object's copy of the session when another
+	// turn has made it stale, so the session is read here, under the lease, as
+	// a turn reads it. The same read retries a session whose earlier load
+	// failed, as the turn holder does. If it still cannot be loaded, the
+	// cached session is an empty stand-in: compacting it would fold and
+	// snapshot a partial memory over the stored session.
+	sess := a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
 	if a.memory.isLoadPlaceholder(sess) {
 		return CompactResult{}, fmt.Errorf("session %s: %w", sessionID, ErrSessionNotLoaded)
 	}
