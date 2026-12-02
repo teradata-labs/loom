@@ -233,6 +233,26 @@ func BenchmarkRedactPreview_1MBJSON(b *testing.B) {
 	}
 }
 
+// BenchmarkRedactSpan_FullValue measures export-time redaction of a whole
+// string attribute, which is not windowed: a tool result of about 1, 4 or
+// 8 MB set as one span attribute and redacted by RedactSpan with both privacy
+// flags on, as OTelTracer.EndSpan does.
+func BenchmarkRedactSpan_FullValue(b *testing.B) {
+	cfg := PrivacyConfig{RedactCredentials: true, RedactPII: true}
+	for _, rows := range []int{12_000, 48_000, 96_000} {
+		in := largeJSONResult(rows)
+		b.Run(fmt.Sprintf("%dMB", (len(in)+500_000)/1_000_000), func(b *testing.B) {
+			span := &Span{Attributes: map[string]interface{}{"tool.result": in}}
+			b.SetBytes(int64(len(in)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_ = RedactSpan(span, cfg)
+			}
+		})
+	}
+}
+
 func BenchmarkRedactPreview_WindowBound(b *testing.B) {
 	window := strings.Repeat("x", RedactionWindowRunes)
 	for _, size := range []int{1_000_000, 10_000_000} {
