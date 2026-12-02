@@ -275,7 +275,8 @@ const (
 	SuspendReason_SUSPEND_REASON_UNROUTABLE SuspendReason = 2
 	// Cumulative cost passed max_cost_usd.
 	SuspendReason_SUSPEND_REASON_COST_CAP SuspendReason = 3
-	// Transition count passed max_transitions.
+	// One loopback state's count of entries reached max_transitions, or the
+	// walk made ten times max_transitions moves since it started or resumed.
 	SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS SuspendReason = 4
 	// A nested pattern suspended; see nested_checkpoint.
 	SuspendReason_SUSPEND_REASON_NESTED SuspendReason = 5
@@ -283,9 +284,12 @@ const (
 	// It parks unconditionally and rises to the scope that started the run.
 	SuspendReason_SUSPEND_REASON_BUBBLED SuspendReason = 6
 	// A state's body could not run to a signal: the model could not be reached,
-	// a tool failed, a credential expired. The walk stops AT that state with
-	// everything before it kept, and `error` says what happened. Approving
-	// re-enters the state; nothing earlier is paid for again.
+	// a tool failed, a credential expired. In a machine with a manager
+	// (logic_seat) here or above, the failure is the step's escalation and is
+	// routed; the run parks with this reason when there is no manager, and for
+	// the manager's own step. The walk stops AT that state with everything
+	// before it kept, and `error` says what happened. Approving re-enters the
+	// state; nothing earlier is paid for again.
 	SuspendReason_SUSPEND_REASON_ERROR SuspendReason = 7
 )
 
@@ -1043,9 +1047,12 @@ type HITLGateRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Workflow ID of the suspended run (session determinism on resume).
 	WorkflowId string `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
-	// Agent ID of the gated stage.
+	// Agent ID of the gated stage. For a state machine: the agent of the gated
+	// state, or the state's name when its body is not an agent.
 	StageAgentId string `protobuf:"bytes,2,opt,name=stage_agent_id,json=stageAgentId,proto3" json:"stage_agent_id,omitempty"`
-	// 1-based stage number of the gated stage.
+	// 1-based stage number of the gated stage. For a state machine: the number
+	// of moves the walk had made when the gate fired, which names no place in
+	// the machine; state_path names the state.
 	StageNumber int32 `protobuf:"varint,3,opt,name=stage_number,json=stageNumber,proto3" json:"stage_number,omitempty"`
 	// Rendered question for the human (prompt_template with {{output}} applied).
 	Question string `protobuf:"bytes,4,opt,name=question,proto3" json:"question,omitempty"`
@@ -1057,8 +1064,10 @@ type HITLGateRequest struct {
 	TimeoutSeconds int32 `protobuf:"varint,7,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
 	// Suggested decision options for the UI (e.g. approve, revise, reject).
 	Options []string `protobuf:"bytes,8,rep,name=options,proto3" json:"options,omitempty"`
-	// Dotted state path for state-machine gates ("DEV.P_REVIEW"). Empty for
-	// pipeline/iterative, where stage_agent_id and stage_number locate the gate.
+	// The name of the gated state, for a state machine's gate ("P_REVIEW"): one
+	// state name of the run the gate fired in, not a path through its parents.
+	// Empty for pipeline/iterative, where stage_agent_id and stage_number locate
+	// the gate.
 	StatePath     string `protobuf:"bytes,9,opt,name=state_path,json=statePath,proto3" json:"state_path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1250,7 +1259,8 @@ type WorkflowCheckpoint struct {
 	// Resolved workflow ID of the original run (keeps stage session IDs
 	// deterministic across suspend/resume).
 	WorkflowId string `protobuf:"bytes,3,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
-	// Pattern type at suspension: "pipeline" or "iterative_pipeline".
+	// Pattern type at suspension: "pipeline", "iterative_pipeline" or
+	// "state_machine".
 	PatternType string `protobuf:"bytes,4,opt,name=pattern_type,json=patternType,proto3" json:"pattern_type,omitempty"`
 	// 0-based index of the stage to execute on APPROVE (gated stage + 1).
 	NextStageIndex int32 `protobuf:"varint,5,opt,name=next_stage_index,json=nextStageIndex,proto3" json:"next_stage_index,omitempty"`
@@ -1268,7 +1278,8 @@ type WorkflowCheckpoint struct {
 	ValidationWarnings []string `protobuf:"bytes,9,rep,name=validation_warnings,json=validationWarnings,proto3" json:"validation_warnings,omitempty"`
 	// Iterative-pattern iteration counter at suspension (0 for plain pipeline).
 	Iteration int32 `protobuf:"varint,10,opt,name=iteration,proto3" json:"iteration,omitempty"`
-	// REVISE round-trips consumed per gate (keyed by gated stage agent_id).
+	// REVISE round-trips consumed per gate (keyed by gated stage agent_id; for
+	// a state machine, by the name of the gated state).
 	GateRevisionCounts map[string]int32 `protobuf:"bytes,11,rep,name=gate_revision_counts,json=gateRevisionCounts,proto3" json:"gate_revision_counts,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	// The gate request awaiting a decision.
 	PendingGate *HITLGateRequest `protobuf:"bytes,12,opt,name=pending_gate,json=pendingGate,proto3" json:"pending_gate,omitempty"`
@@ -1291,12 +1302,14 @@ type WorkflowCheckpoint struct {
 	// nothing. A server must never take the tenant from this field: it has to use
 	// the tenant of the authenticated caller.
 	TenantUserId string `protobuf:"bytes,15,opt,name=tenant_user_id,json=tenantUserId,proto3" json:"tenant_user_id,omitempty"`
-	// Position as a path, outermost state first. A single element for a flat
-	// machine; deeper when a nested body suspended. Empty for pipeline and
-	// iterative, whose position is next_stage_index.
+	// The state this run stands at, for a state machine: the engine writes one
+	// element. When a child run parked (suspend_reason NESTED), the child's
+	// state is in nested_checkpoint.state_path, not here. Empty for pipeline
+	// and iterative, whose position is next_stage_index.
 	StatePath []string `protobuf:"bytes,16,rep,name=state_path,json=statePath,proto3" json:"state_path,omitempty"`
 	// Why the run suspended. UNSPECIFIED on pipeline/iterative checkpoints,
-	// which suspend only at gates.
+	// which suspend only at gates, and on a state machine's checkpoint that was
+	// written on an edge marked `checkpoint`, where the run did not park.
 	SuspendReason SuspendReason `protobuf:"varint,17,opt,name=suspend_reason,json=suspendReason,proto3,enum=loom.v1.SuspendReason" json:"suspend_reason,omitempty"`
 	// Checkpoint of the nested pattern when suspend_reason is NESTED.
 	NestedCheckpoint *WorkflowCheckpoint `protobuf:"bytes,18,opt,name=nested_checkpoint,json=nestedCheckpoint,proto3" json:"nested_checkpoint,omitempty"`
@@ -3822,7 +3835,8 @@ func (x *ScheduleStats) GetLastError() string {
 }
 
 // StateMachinePattern is the graph of a state machine. Every agent its states
-// name must have an event log (looms: execution_log.enabled; an embedder:
+// name must have an event log (looms serve: execution_log.enabled; looms
+// workflow run gives one to every agent of a state machine; an embedder:
 // agent.WithEventLog). A seat's step and a person's conversation with that
 // seat can share a session, and only the session lease, which needs an event
 // log, keeps two turns in one session apart. A machine with an agent that has
@@ -3834,8 +3848,9 @@ type StateMachinePattern struct {
 	// The graph. Keys are state names; they are the routing vocabulary's targets.
 	States map[string]*WorkflowState `protobuf:"bytes,2,rep,name=states,proto3" json:"states,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Safety bound on how many times a loopback state may be re-entered
-	// (default: 100). Exceeding it suspends with MAX_TRANSITIONS so a graph that
-	// is turning without converging parks for a human rather than running forever.
+	// (default: 100). When the count of one state reaches it, the run suspends
+	// with MAX_TRANSITIONS before it enters that state, so a graph that is
+	// turning without converging parks for a human rather than running forever.
 	// Every walk is also bounded absolutely at ten times this many transitions
 	// since it last started or resumed, which stops a cycle through states not
 	// listed in loopback_states.
@@ -3852,7 +3867,10 @@ type StateMachinePattern struct {
 	// run itself must not, and no inline handler is consulted.
 	BubbleSignals []string `protobuf:"bytes,5,rep,name=bubble_signals,json=bubbleSignals,proto3" json:"bubble_signals,omitempty"`
 	// The working directory this run acts on. The world a process operates on is
-	// a directory: tool states run in it, and a child run gets one beneath it.
+	// a directory: every tool call is given it as loom_dir, agent_dir is placed
+	// beneath it, and a child run gets one beneath it. The engine does not make
+	// a tool run in it and does not create it; the host holds it to the folders
+	// it allows.
 	Dir string `protobuf:"bytes,7,opt,name=dir,proto3" json:"dir,omitempty"`
 	// The directory this machine's agent states work in: where an agent's
 	// commands start and its relative paths resolve, and what each of its steps
@@ -3862,9 +3880,12 @@ type StateMachinePattern struct {
 	AgentDir string `protobuf:"bytes,9,opt,name=agent_dir,json=agentDir,proto3" json:"agent_dir,omitempty"`
 	// The state that is this machine's manager: where a step that cannot go on
 	// is sent, and from where the machine is sent back to a step by its name.
-	// An agent step's escalation and a single child machine's every end but done
-	// go to it unless the step routes them itself; its own escalation is the
-	// only way anything leaves the machine. Empty for a machine with none.
+	// It names a state, and that state must be an agent state. The escalation
+	// of an agent or tool step ("escalate") and of a delegate step
+	// ("escalated") goes to it unless the step routes that word itself. Only a
+	// delegate step with one child (no items_key) also sends each of the
+	// child's ends but done to it. Its own escalation is not routed: it parks
+	// the run. Empty for a machine with none.
 	// "Done" is a child that ended in the terminal state named DONE (compared
 	// without case; orchestration.DoneTerminal). Every other terminal of a
 	// child is an end its manager hears, by the terminal's name in lower case.
@@ -3872,7 +3893,7 @@ type StateMachinePattern struct {
 	// signal -> the payload fields that signal must carry. A signal arriving
 	// without them is an answer the machine cannot use: it goes back to the
 	// agent once, naming what is missing, and still without them it is the
-	// step's escalation.
+	// step's escalation. Read for the answer of an agent state only.
 	SignalFields  map[string]*SignalFields `protobuf:"bytes,6,rep,name=signal_fields,json=signalFields,proto3" json:"signal_fields,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4041,13 +4062,19 @@ type WorkflowState struct {
 	HitlGate *HITLGate `protobuf:"bytes,5,opt,name=hitl_gate,json=hitlGate,proto3" json:"hitl_gate,omitempty"`
 	// Terminal states end the run and return their output. route is ignored.
 	Terminal bool `protobuf:"varint,6,opt,name=terminal,proto3" json:"terminal,omitempty"`
-	// Signals this state may legitimately emit. Empty = the route keys.
+	// Signals an agent state may legitimately emit. Empty = the route keys. An
+	// agent state may always emit "escalate" as well. The engine reads vocab
+	// for agent states only: on a tool or delegate state it is not read.
 	//
-	// The distinction from route matters. A signal OUTSIDE this set is a
-	// malfunction — the worker ended without a usable signal — and earns one
-	// retry naming the legal ones. A signal INSIDE it but absent from route is
+	// The distinction from route matters. For an agent state, a signal OUTSIDE
+	// this set that the route does not name is a malfunction — the worker ended
+	// without a usable signal — and is sent back to the agent once, with the
+	// line it gave and what is wrong with it; still unusable, it becomes the
+	// state's "escalate". A signal INSIDE it but absent from route is
 	// deliberate egress: the state judged its own situation and chose to
-	// escalate, and retrying that would only loop the judgement.
+	// escalate, and retrying that would only loop the judgement. The signal of
+	// a tool or delegate state is never sent back: one the route does not name
+	// is unroutable.
 	Vocab         []string `protobuf:"bytes,7,rep,name=vocab,proto3" json:"vocab,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4176,9 +4203,11 @@ func (*WorkflowState_Delegate) isWorkflowState_Body() {}
 type AgentState struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	AgentId string                 `protobuf:"bytes,1,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
-	// What the seat is to do in this state. Sent the first time the seat enters
-	// the state in its conversation; a return to the state carries only what came
-	// back, because the conversation already holds these instructions.
+	// What the seat is to do in this state. Sent on every turn of the state,
+	// after the line "Step <STATE>": a return to the state carries the
+	// instructions again, and then what came back. Interpolated with
+	// {loom_dir}, {loom_state}, {loom_message}, {loom_run} and the run's
+	// variables.
 	Instructions string `protobuf:"bytes,2,opt,name=instructions,proto3" json:"instructions,omitempty"`
 	// Optional session discriminator template, e.g. "{suite}". One role fanned
 	// across surfaces is several conversations, not one.
@@ -4252,10 +4281,12 @@ func (x *AgentState) GetForkOf() string {
 
 // A tool invocation: work that needs no judgement.
 //
-// It goes through the same executor an agent's tool calls go through — same
-// registry, same admission chain, same sandbox, same audit. A model is upstream
-// of that door, not part of it, so a walker can go through it without asking
-// anyone. A second execution path would be a second idea of what is permitted.
+// It goes through the host's ToolExecutor. The executor the hosts in this
+// repository give (orchestration.AgentTools) takes the tool, by its exact
+// registered name, from an agent the machine names, and runs it under that
+// agent's admission chain and permission checker. It is not the path of a
+// tool call a model makes: a call that needs a person's approval is refused
+// at once and does not wait for one.
 type ToolState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Tool name in the registry.
@@ -4319,9 +4350,10 @@ func (x *ToolState) GetParams() map[string]string {
 // all finished as — and every one of those is the parent's own state, not
 // something a tool could answer.
 //
-// Delegation is re-enterable. A child already at its terminal is not run again,
-// so a second round costs only what actually moved, and a parent resumed after
-// a park does not redo its finished children.
+// Delegation is re-enterable. A child of a list that is already at its
+// terminal is not run again, so a second round costs only what actually moved,
+// and a parent resumed after a park does not redo its finished children. A
+// single child (no items_key) that a route enters is run again each time.
 type DelegateState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The workflow each child runs, written into the state. A state gives this
@@ -4331,11 +4363,13 @@ type DelegateState struct {
 	// workflow of that name each time the state is entered, so the child that
 	// runs is the one defined then.
 	WorkflowName string `protobuf:"bytes,9,opt,name=workflow_name,json=workflowName,proto3" json:"workflow_name,omitempty"`
-	// The field on the signal line of the seat before this state that names
-	// what to delegate over: a comma-separated list of items, or a JSON array of
-	// {"item": …, "dir": …} entries when each child works somewhere of its own.
-	// A list arriving with a transition into this state is a fresh walk; a
-	// re-entry without one continues the walk in progress. Empty delegates once.
+	// The field of a state's JSON signal object that names what to delegate
+	// over: a list of items separated by commas or new lines, or a JSON array of
+	// item names and {"item": …, "dir": …} entries when each child works
+	// somewhere of its own. The list is kept for every delegate state that
+	// gives this field name, whichever agent or tool state wrote it. A new list
+	// is a fresh walk; a re-entry without one continues the walk in progress.
+	// Empty delegates once.
 	ItemsKey string `protobuf:"bytes,2,opt,name=items_key,json=itemsKey,proto3" json:"items_key,omitempty"`
 	// Each child's directory, relative to the parent's. "{item}" interpolates.
 	// Empty runs the child in the parent's own directory.
@@ -4354,9 +4388,11 @@ type DelegateState struct {
 	// receives its own item as `item`.
 	Vars map[string]string `protobuf:"bytes,7,rep,name=vars,proto3" json:"vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Walk the list one entry at a time and end after each: the signal is
-	// "stepped" with that entry's outcome as the message, and re-entering the
-	// state runs the next entry. When nothing is left the state ends "fanned".
-	// A serial list whose every entry is judged by the state after it.
+	// "stepped" when the entry ended done, with that entry's outcome as the
+	// message, and re-entering the state runs the next entry. An entry that
+	// ended any other way gives that terminal as the signal, or "escalated"
+	// when the state does not route it. When nothing is left the state ends
+	// "fanned". A serial list whose every entry is judged by the state after it.
 	Step bool `protobuf:"varint,8,opt,name=step,proto3" json:"step,omitempty"`
 	// Names of the parent's variables that every child of this state is handed
 	// as the parent holds them when the child starts: where the work lives,
@@ -4472,16 +4508,27 @@ type Transition struct {
 	//	*Transition_NextState
 	//	*Transition_NextTool
 	Target isTransition_Target `protobuf_oneof:"target"`
-	// Agent sessions to end on this edge, resetting their context. "*" ends all
-	// of them; "{suite}" is interpolated from run variables. Dismissal is what
-	// bounds session growth across an unbounded walk.
+	// Conversations to drop from memory on this edge. Each name is one
+	// conversation of this run, "<run>-<name>", matched whole: an agent id, or
+	// an agent id and its session_key_suffix ("tester-{suite}" is interpolated
+	// with {loom_dir} and the run's variables). "*" drops every conversation
+	// this run opened for its own seats. A name no seat holds is ignored.
+	//
+	// Dismissal does not reset a conversation's context. The conversation
+	// leaves memory; its history stays in storage, and the seat's next turn
+	// loads it and continues it. Dismissal therefore does not bound how much a
+	// conversation holds. What bounds the context an agent sends is the agent's
+	// own in-loop fold of its context (memory_compression), which runs inside
+	// the agent's turn whatever the workflow does.
 	Dismiss []string `protobuf:"bytes,3,rep,name=dismiss,proto3" json:"dismiss,omitempty"`
 	// Side effect fired before the move, as a tool call.
 	Hook *ToolState `protobuf:"bytes,4,opt,name=hook,proto3" json:"hook,omitempty"`
-	// Write a checkpoint on this edge. The engine's own, not a tool. It is
-	// written once the edge is walked, after its dismissals and its hook, and
-	// before the state it enters runs. It stands at that state and holds the
-	// words and the list the state is entered with. A session the edge
+	// Write a checkpoint on this edge. The engine's own, not a tool. The engine
+	// hands it to a host that keeps edge checkpoints
+	// (orchestration.CheckpointObserver); with no such host nothing is kept.
+	// It is written once the edge is walked, after its dismissals and its hook,
+	// and before the state it enters runs. It stands at that state and holds
+	// the words and the list the state is entered with. A session the edge
 	// dismissed is still in storage, where a resumed run finds it.
 	Checkpoint bool `protobuf:"varint,5,opt,name=checkpoint,proto3" json:"checkpoint,omitempty"`
 	// Where the child loop of the state this edge enters takes up, when that

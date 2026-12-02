@@ -4469,7 +4469,7 @@
         },
         "instructions": {
           "type": "string",
-          "description": "What the seat is to do in this state. Sent the first time the seat enters\nthe state in its conversation; a return to the state carries only what came\nback, because the conversation already holds these instructions."
+          "description": "What the seat is to do in this state. Sent on every turn of the state,\nafter the line \"Step \u003cSTATE\u003e\": a return to the state carries the\ninstructions again, and then what came back. Interpolated with\n{loom_dir}, {loom_state}, {loom_message}, {loom_run} and the run's\nvariables."
         },
         "sessionKeySuffix": {
           "type": "string",
@@ -5555,7 +5555,7 @@
         },
         "itemsKey": {
           "type": "string",
-          "description": "The field on the signal line of the seat before this state that names\nwhat to delegate over: a comma-separated list of items, or a JSON array of\n{\"item\": …, \"dir\": …} entries when each child works somewhere of its own.\nA list arriving with a transition into this state is a fresh walk; a\nre-entry without one continues the walk in progress. Empty delegates once."
+          "description": "The field of a state's JSON signal object that names what to delegate\nover: a list of items separated by commas or new lines, or a JSON array of\nitem names and {\"item\": …, \"dir\": …} entries when each child works\nsomewhere of its own. The list is kept for every delegate state that\ngives this field name, whichever agent or tool state wrote it. A new list\nis a fresh walk; a re-entry without one continues the walk in progress.\nEmpty delegates once."
         },
         "dirTemplate": {
           "type": "string",
@@ -5580,7 +5580,7 @@
         },
         "step": {
           "type": "boolean",
-          "description": "Walk the list one entry at a time and end after each: the signal is\n\"stepped\" with that entry's outcome as the message, and re-entering the\nstate runs the next entry. When nothing is left the state ends \"fanned\".\nA serial list whose every entry is judged by the state after it."
+          "description": "Walk the list one entry at a time and end after each: the signal is\n\"stepped\" when the entry ended done, with that entry's outcome as the\nmessage, and re-entering the state runs the next entry. An entry that\nended any other way gives that terminal as the signal, or \"escalated\"\nwhen the state does not route it. When nothing is left the state ends\n\"fanned\". A serial list whose every entry is judged by the state after it."
         },
         "inherit": {
           "type": "array",
@@ -5590,7 +5590,7 @@
           "description": "Names of the parent's variables that every child of this state is handed\nas the parent holds them when the child starts: where the work lives,\nwhich unit it is. A child always receives what its parent's own run was\nstarted with; a name listed here is also taken from what the parent's\nstates have set since, and that value wins. A name the parent does not\nhold is skipped. The engine's own notes (names that begin \"__\") are never\nhanded down. Empty hands down nothing the parent set."
         }
       },
-      "description": "Delegate to another workflow.\n\nOne child or a hundred is the same step: a single child is a set of one.\nBuilding the single case on its own is what hides the questions a set asks —\nwhich items are in play, where each runs, what each may spend, and what they\nall finished as — and every one of those is the parent's own state, not\nsomething a tool could answer.\n\nDelegation is re-enterable. A child already at its terminal is not run again,\nso a second round costs only what actually moved, and a parent resumed after\na park does not redo its finished children."
+      "description": "Delegate to another workflow.\n\nOne child or a hundred is the same step: a single child is a set of one.\nBuilding the single case on its own is what hides the questions a set asks —\nwhich items are in play, where each runs, what each may spend, and what they\nall finished as — and every one of those is the parent's own state, not\nsomething a tool could answer.\n\nDelegation is re-enterable. A child of a list that is already at its\nterminal is not run again, so a second round costs only what actually moved,\nand a parent resumed after a park does not redo its finished children. A\nsingle child (no items_key) that a route enters is run again each time."
     },
     "v1DeleteAgentResponse": {
       "type": "object",
@@ -9778,7 +9778,7 @@
         "maxTransitions": {
           "type": "integer",
           "format": "int32",
-          "description": "Safety bound on how many times a loopback state may be re-entered\n(default: 100). Exceeding it suspends with MAX_TRANSITIONS so a graph that\nis turning without converging parks for a human rather than running forever.\nEvery walk is also bounded absolutely at ten times this many transitions\nsince it last started or resumed, which stops a cycle through states not\nlisted in loopback_states."
+          "description": "Safety bound on how many times a loopback state may be re-entered\n(default: 100). When the count of one state reaches it, the run suspends\nwith MAX_TRANSITIONS before it enters that state, so a graph that is\nturning without converging parks for a human rather than running forever.\nEvery walk is also bounded absolutely at ten times this many transitions\nsince it last started or resumed, which stops a cycle through states not\nlisted in loopback_states."
         },
         "loopbackStates": {
           "type": "array",
@@ -9801,7 +9801,7 @@
         },
         "dir": {
           "type": "string",
-          "description": "The working directory this run acts on. The world a process operates on is\na directory: tool states run in it, and a child run gets one beneath it."
+          "description": "The working directory this run acts on. The world a process operates on is\na directory: every tool call is given it as loom_dir, agent_dir is placed\nbeneath it, and a child run gets one beneath it. The engine does not make\na tool run in it and does not create it; the host holds it to the folders\nit allows."
         },
         "agentDir": {
           "type": "string",
@@ -9809,17 +9809,17 @@
         },
         "logicSeat": {
           "type": "string",
-          "description": "The state that is this machine's manager: where a step that cannot go on\nis sent, and from where the machine is sent back to a step by its name.\nAn agent step's escalation and a single child machine's every end but done\ngo to it unless the step routes them itself; its own escalation is the\nonly way anything leaves the machine. Empty for a machine with none.\n\"Done\" is a child that ended in the terminal state named DONE (compared\nwithout case; orchestration.DoneTerminal). Every other terminal of a\nchild is an end its manager hears, by the terminal's name in lower case."
+          "description": "The state that is this machine's manager: where a step that cannot go on\nis sent, and from where the machine is sent back to a step by its name.\nIt names a state, and that state must be an agent state. The escalation\nof an agent or tool step (\"escalate\") and of a delegate step\n(\"escalated\") goes to it unless the step routes that word itself. Only a\ndelegate step with one child (no items_key) also sends each of the\nchild's ends but done to it. Its own escalation is not routed: it parks\nthe run. Empty for a machine with none.\n\"Done\" is a child that ended in the terminal state named DONE (compared\nwithout case; orchestration.DoneTerminal). Every other terminal of a\nchild is an end its manager hears, by the terminal's name in lower case."
         },
         "signalFields": {
           "type": "object",
           "additionalProperties": {
             "$ref": "#/definitions/v1SignalFields"
           },
-          "description": "signal -\u003e the payload fields that signal must carry. A signal arriving\nwithout them is an answer the machine cannot use: it goes back to the\nagent once, naming what is missing, and still without them it is the\nstep's escalation."
+          "description": "signal -\u003e the payload fields that signal must carry. A signal arriving\nwithout them is an answer the machine cannot use: it goes back to the\nagent once, naming what is missing, and still without them it is the\nstep's escalation. Read for the answer of an agent state only."
         }
       },
-      "description": "StateMachinePattern is the graph of a state machine. Every agent its states\nname must have an event log (looms: execution_log.enabled; an embedder:\nagent.WithEventLog). A seat's step and a person's conversation with that\nseat can share a session, and only the session lease, which needs an event\nlog, keeps two turns in one session apart. A machine with an agent that has\nnone is refused before any state runs (ErrNoEventLog in pkg/orchestration)."
+      "description": "StateMachinePattern is the graph of a state machine. Every agent its states\nname must have an event log (looms serve: execution_log.enabled; looms\nworkflow run gives one to every agent of a state machine; an embedder:\nagent.WithEventLog). A seat's step and a person's conversation with that\nseat can share a session, and only the session lease, which needs an event\nlog, keeps two turns in one session apart. A machine with an agent that has\nnone is refused before any state runs (ErrNoEventLog in pkg/orchestration)."
     },
     "v1StepResult": {
       "type": "object",
@@ -10777,7 +10777,7 @@
           "description": "Arguments. Values interpolate against the run's own state, so a parameter\ncan name whichever surface or task is active now."
         }
       },
-      "description": "A tool invocation: work that needs no judgement.\n\nIt goes through the same executor an agent's tool calls go through — same\nregistry, same admission chain, same sandbox, same audit. A model is upstream\nof that door, not part of it, so a walker can go through it without asking\nanyone. A second execution path would be a second idea of what is permitted."
+      "description": "A tool invocation: work that needs no judgement.\n\nIt goes through the host's ToolExecutor. The executor the hosts in this\nrepository give (orchestration.AgentTools) takes the tool, by its exact\nregistered name, from an agent the machine names, and runs it under that\nagent's admission chain and permission checker. It is not the path of a\ntool call a model makes: a call that needs a person's approval is refused\nat once and does not wait for one."
     },
     "v1ToolUseCase": {
       "type": "object",
@@ -10921,7 +10921,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Agent sessions to end on this edge, resetting their context. \"*\" ends all\nof them; \"{suite}\" is interpolated from run variables. Dismissal is what\nbounds session growth across an unbounded walk."
+          "description": "Conversations to drop from memory on this edge. Each name is one\nconversation of this run, \"\u003crun\u003e-\u003cname\u003e\", matched whole: an agent id, or\nan agent id and its session_key_suffix (\"tester-{suite}\" is interpolated\nwith {loom_dir} and the run's variables). \"*\" drops every conversation\nthis run opened for its own seats. A name no seat holds is ignored.\n\nDismissal does not reset a conversation's context. The conversation\nleaves memory; its history stays in storage, and the seat's next turn\nloads it and continues it. Dismissal therefore does not bound how much a\nconversation holds. What bounds the context an agent sends is the agent's\nown in-loop fold of its context (memory_compression), which runs inside\nthe agent's turn whatever the workflow does."
         },
         "hook": {
           "$ref": "#/definitions/v1ToolState",
@@ -10929,7 +10929,7 @@
         },
         "checkpoint": {
           "type": "boolean",
-          "description": "Write a checkpoint on this edge. The engine's own, not a tool. It is\nwritten once the edge is walked, after its dismissals and its hook, and\nbefore the state it enters runs. It stands at that state and holds the\nwords and the list the state is entered with. A session the edge\ndismissed is still in storage, where a resumed run finds it."
+          "description": "Write a checkpoint on this edge. The engine's own, not a tool. The engine\nhands it to a host that keeps edge checkpoints\n(orchestration.CheckpointObserver); with no such host nothing is kept.\nIt is written once the edge is walked, after its dismissals and its hook,\nand before the state it enters runs. It stands at that state and holds\nthe words and the list the state is entered with. A session the edge\ndismissed is still in storage, where a resumed run finds it."
         },
         "enter": {
           "type": "string",
@@ -11621,7 +11621,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Signals this state may legitimately emit. Empty = the route keys.\n\nThe distinction from route matters. A signal OUTSIDE this set is a\nmalfunction — the worker ended without a usable signal — and earns one\nretry naming the legal ones. A signal INSIDE it but absent from route is\ndeliberate egress: the state judged its own situation and chose to\nescalate, and retrying that would only loop the judgement."
+          "description": "Signals an agent state may legitimately emit. Empty = the route keys. An\nagent state may always emit \"escalate\" as well. The engine reads vocab\nfor agent states only: on a tool or delegate state it is not read.\n\nThe distinction from route matters. For an agent state, a signal OUTSIDE\nthis set that the route does not name is a malfunction — the worker ended\nwithout a usable signal — and is sent back to the agent once, with the\nline it gave and what is wrong with it; still unusable, it becomes the\nstate's \"escalate\". A signal INSIDE it but absent from route is\ndeliberate egress: the state judged its own situation and chose to\nescalate, and retrying that would only loop the judgement. The signal of\na tool or delegate state is never sent back: one the route does not name\nis unroutable."
         }
       }
     },
