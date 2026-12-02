@@ -17,6 +17,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -257,4 +258,21 @@ func TestAddUsage_CostEstimatedIsSticky(t *testing.T) {
 	addUsage(&turn, Usage{CostUSD: 0.3})
 	assert.True(t, turn.CostEstimated)
 	assert.InDelta(t, 0.6, turn.CostUSD, 1e-12)
+}
+
+// A turn that lost its session lease keeps how many LLM calls it made, with
+// what it spent: leaseLostError rebuilds the TurnFailed under the lease-lost
+// cause, and a state machine reports TurnFailed.Calls as the step's llm_calls.
+func TestALostLeaseKeepsTheCallCountOfAFailedTurn(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrSessionLeaseLost)
+	spent := Usage{CostUSD: 0.5, TotalTokens: 900}
+	err := leaseLostError(ctx, fmt.Errorf("conversation loop: %w",
+		&TurnFailed{Err: errors.New("provider: connection reset"), Spent: spent, Calls: 3}))
+
+	require.ErrorIs(t, err, ErrSessionLeaseLost, "the lease-lost cause leads the chain")
+	var failed *TurnFailed
+	require.ErrorAs(t, err, &failed, "the TurnFailed survives the wrap")
+	assert.Equal(t, spent, failed.Spent, "what the turn spent")
+	assert.Equal(t, 3, failed.Calls, "how many calls the turn made")
 }

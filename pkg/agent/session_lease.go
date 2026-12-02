@@ -79,11 +79,12 @@ func leaseLostError(ctx context.Context, err error) error {
 	}
 	if cause := sessionLeaseLost(ctx); cause != nil {
 		flat := fmt.Errorf("%w: %s", cause, err.Error())
-		// What the turn spent before the lease was lost is kept: the same
-		// flat chain under the cause, inside the TurnFailed that carried it.
+		// What the turn spent before the lease was lost, and how many calls
+		// that was, is kept: the same flat chain under the cause, inside the
+		// TurnFailed that carried it.
 		var failed *TurnFailed
 		if errors.As(err, &failed) {
-			return &TurnFailed{Err: flat, Spent: failed.Spent}
+			return &TurnFailed{Err: flat, Spent: failed.Spent, Calls: failed.Calls}
 		}
 		return flat
 	}
