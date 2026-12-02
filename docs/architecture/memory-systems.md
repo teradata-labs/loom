@@ -981,6 +981,25 @@ Limits:
   `SaveMessage` and `FoldMessages` are part of the transaction. The SQLite
   store holds its lock for the transaction, so another store call inside it
   waits for that lock and does not return.
+- On SQLite every session read and write on the store waits until a fork
+  ends, because the fork holds the store lock for the whole copy. Measured on
+  2026-12-02 (a SQLite file, no race detector, rows of about 0.6 KiB, an
+  Apple M4 Pro laptop that ran other work at the time):
+
+  | Parent | Store lock held by one fork |
+  |--------|-----------------------------|
+  | 500 rows, with or without a fold | about 0.3 s (0.25 s to 0.41 s) |
+  | 5,000 rows, no fold | about 3 s (2.9 s to 3.3 s) |
+  | 5,000 rows, 936 of them folded, a database with only the parent | 4.3 s to 6.2 s |
+  | 5,000 rows, 936 of them folded, a database with 35,000 other rows | 12.5 s to 13.2 s |
+
+  A reader of another session waited as long as the lock was held. The copy
+  of rows is linear, about 0.6 ms for each row. A fold is not: each folded
+  row is an update of `messages`, and the update trigger of the search index
+  (`messages_fts5_update`) scans `messages_fts5` for each one, so the cost
+  grows with the folded rows times the size of the database. Every fold on
+  the SQLite store goes through the same trigger, not only a fork's. On Postgres a fork takes
+  no store lock; its transaction holds one connection of the pool.
 - The transaction belongs to the session store that opened it, and only that
   store joins it. On Postgres the join is by store, not by connection pool:
   another store on the same pool (HITL, the event log, tasks, a second
@@ -988,9 +1007,11 @@ Limits:
   transaction of its own. That write commits by itself, does not see the
   fork's rows before the commit, and stays when the fork rolls back.
 - The session's save is the last write of the fork. With the session
-  metadata file enabled (`artifacts.session_metadata_enabled`), a commit that
-  fails after that save leaves the file of a session that does not exist;
-  the same fork made again writes it anew.
+  metadata file enabled (`artifacts.session_metadata_enabled`, off by
+  default), that save writes the file before the commit, while the
+  transaction is open (on SQLite, also while the store lock is held). A
+  commit that fails after that save leaves the file of a session that does
+  not exist; the same fork made again writes it anew.
 
 ### Manual Compaction and the Request-Size Log
 

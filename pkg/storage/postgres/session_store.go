@@ -110,10 +110,18 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *agent.Session) 
 	if err != nil {
 		return err
 	}
-	// Avoid disk I/O while holding a DB transaction/connection.
+	// The session's artifact metadata file (off unless
+	// artifacts.session_metadata_enabled is set) is written after the row.
+	// Outside WriteAtomically the row's transaction is committed by now, so
+	// no transaction and no connection is held during the disk write.
+	// Inside WriteAtomically (a fork) the transaction is still open: the
+	// file is written before the commit, while the transaction and its
+	// connection are held. A fork saves the session as its last write, so
+	// that is one small file write per fork; a commit that fails after it
+	// leaves the file of a session that does not exist (Agent.ForkSession).
 	if syncErr := artifacts.SyncSessionArtifactMetadata(ctx, session); syncErr != nil {
 		span.RecordError(syncErr)
-		s.logger.Warn("session artifact metadata sync failed after DB commit",
+		s.logger.Warn("session artifact metadata sync failed after the session row was written",
 			zap.String("session_id", session.ID),
 			zap.Error(syncErr),
 		)

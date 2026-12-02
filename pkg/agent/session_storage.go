@@ -168,6 +168,20 @@ type SessionRowCreator interface {
 // and the rollback of this transaction does not undo it. So write must not
 // pass the ctx to another store and expect one unit.
 //
+// On loom's SQLite store the lock is held for all of write, so every session
+// read and write on that store waits until a fork ends. Measured on
+// 2026-12-02 (a SQLite file, no race detector, rows of about 0.6 KiB, an
+// Apple M4 Pro laptop that ran other work at the time): a fork of a 500-row
+// parent held the lock for about 0.3 s (0.25 s to 0.41 s), and a fork of a
+// 5,000-row parent with no fold for about 3 s (2.9 s to 3.3 s). A reader of
+// another session waited that long. A parent with a fold costs more: the
+// fork folds the same rows, each folded row is an update of messages, and
+// the update trigger of the search index (messages_fts5_update) scans that
+// index for each one. A 5,000-row parent with 936 folded rows held the lock
+// for 4.3 s to 6.2 s in a database with only the parent in it, and for
+// 12.5 s to 13.2 s in a database with 35,000 other rows. loom's Postgres
+// store takes no store lock; its transaction holds one connection.
+//
 // loom's SQLite and Postgres stores implement it; use a type assertion.
 type AtomicSessionWriter interface {
 	WriteAtomically(ctx context.Context, write func(ctx context.Context) error) error

@@ -765,7 +765,10 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 
 	if err := artifacts.SyncSessionArtifactMetadata(ctx, session); err != nil {
 		span.RecordError(err)
-		// Best-effort filesystem metadata; SQLite persistence already succeeded.
+		// Best-effort filesystem metadata. Outside WriteAtomically the row
+		// is stored by now. Inside it (a fork) the transaction is not
+		// committed yet, and the file is written while the transaction and
+		// the store lock are held.
 	}
 
 	span.SetAttribute("cost_usd", fmt.Sprintf("%.4f", session.TotalCostUSD))
