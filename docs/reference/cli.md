@@ -654,11 +654,14 @@ run ends:
 |---------------|---------------------------------------------|--------|
 | The run parked | `FailedPrecondition`, message `workflow parked: ...` with the place and the reason | status `failed`; the error is the same text |
 | A stopped child's record is missing (`orchestration.ErrChildRecordMissing`) | `FailedPrecondition` | status `failed` |
-| The run records are too large for a checkpoint (`orchestration.ErrRecordsTooLarge`) | `ResourceExhausted` | status `failed` |
+| The run records are too large for a checkpoint (`orchestration.ErrRecordsTooLarge`) | `FailedPrecondition`, message `workflow execution failed: ...` with the size and the bound | status `failed` |
 
-The text says that this host does not keep the checkpoint and that the run
-cannot be resumed here. Do not send the same run again: it starts from its
-first state and parks at the same place. The server logs the park at Warn
+The text of a park says that this host does not keep the checkpoint and that
+the run cannot be resumed here. Do not send the same run again, in any of the
+three cases: it starts from its first state and stops at the same place. No
+case is `ResourceExhausted` or `Unavailable`, the codes this server uses for
+"retry later". For records that are too large, give the run fewer children,
+or keep less in their variables. The server logs the park at Warn
 with the execution id and the run id (`workflow_id`); a scheduled run's
 history has status `failed` with the same text, and its log line also has
 the schedule id. A pipeline that parks at a stage gate is reported the same

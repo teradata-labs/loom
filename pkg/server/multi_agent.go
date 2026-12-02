@@ -4188,8 +4188,13 @@ func (s *MultiAgentServer) resolveWorkflowPattern(req *loomv1.ExecuteWorkflowReq
 // A stopped child whose record is missing (orchestration.ErrChildRecordMissing)
 // is FailedPrecondition: the run cannot go on until the record is there.
 // Run records too large for a checkpoint (orchestration.ErrRecordsTooLarge)
-// are ResourceExhausted: a size bound was passed, and the run failed where
-// it would have parked.
+// are FailedPrecondition too: the run failed where it would have parked, and
+// the workflow must change (fewer children, or less in their variables)
+// before it can get past that place. It is not ResourceExhausted. This
+// server uses that code for "retry later" (wrapAgentError,
+// isTransientOutcome), and this failure is deterministic: the same run sent
+// again runs from its first state, costs the same again, and fails at the
+// same bound.
 //
 // Any other workflow the engine refused before any state ran
 // (orchestration.NotWalkable: for example a state machine whose agent has no
@@ -4216,7 +4221,7 @@ func (s *MultiAgentServer) workflowFailure(executionID string, err error) error 
 		return status.Errorf(codes.PermissionDenied, "workflow refused: %v", err)
 	}
 	if errors.Is(err, orchestration.ErrRecordsTooLarge) {
-		return status.Errorf(codes.ResourceExhausted, "workflow execution failed: %v", err)
+		return status.Errorf(codes.FailedPrecondition, "workflow execution failed: %v", err)
 	}
 	if errors.Is(err, orchestration.ErrChildRecordMissing) {
 		return status.Errorf(codes.FailedPrecondition, "workflow cannot go on: %v", err)

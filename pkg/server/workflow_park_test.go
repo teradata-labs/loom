@@ -48,9 +48,13 @@ func parkedAt(state string, reason loomv1.SuspendReason, stepError string) error
 // FailedPrecondition, and the status says that the run parked, where, that
 // it cannot be resumed on this host, and how to run it so that it can. The
 // park is logged at Warn with the execution id and the run id, and not as an
-// error. The two refusals that end a walk where it would have parked have
-// their own codes: a child's missing record is FailedPrecondition, and run
-// records too large for a checkpoint are ResourceExhausted.
+// error. The two refusals that end a walk where it would have parked are
+// FailedPrecondition too: a child's missing record, and run records too
+// large for a checkpoint. None of them is a status that this server
+// documents as "retry later" (isTransientOutcome: ResourceExhausted,
+// Unavailable, Aborted, Canceled, DeadlineExceeded). Each is deterministic: a
+// client that sends the run again runs it from its first state, pays again,
+// and stops at the same place.
 func TestWorkflowFailure_AParkAndTheRefusalsBesideItAreNotInternal(t *testing.T) {
 	tests := []struct {
 		name string
@@ -98,14 +102,14 @@ func TestWorkflowFailure_AParkAndTheRefusalsBesideItAreNotInternal(t *testing.T)
 		{
 			name: "run records too large for a checkpoint",
 			err:  fmt.Errorf("orchestrator execution failed: %w", orchestration.ErrRecordsTooLarge),
-			want: codes.ResourceExhausted,
+			want: codes.FailedPrecondition,
 			text: []string{orchestration.ErrRecordsTooLarge.Error()},
 		},
 		{
 			name: "a step error whose park could not be written",
 			err: fmt.Errorf("orchestrator execution failed: %w (and the state could not be checkpointed: %w)",
 				fmt.Errorf("state %q agent chat failed", "PLAN"), orchestration.ErrRecordsTooLarge),
-			want: codes.ResourceExhausted,
+			want: codes.FailedPrecondition,
 			text: []string{"agent chat failed", orchestration.ErrRecordsTooLarge.Error()},
 		},
 	}
@@ -117,6 +121,7 @@ func TestWorkflowFailure_AParkAndTheRefusalsBesideItAreNotInternal(t *testing.T)
 			got := s.workflowFailure("exec-1", tt.err)
 
 			assert.Equal(t, tt.want, status.Code(got), "the status code")
+			assert.False(t, isTransientOutcome(got), "the status must not be one the server documents as retry later: the same run fails again at the same place")
 			for _, part := range tt.text {
 				assert.Contains(t, status.Convert(got).Message(), part, "the status message")
 			}
