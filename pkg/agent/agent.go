@@ -6487,7 +6487,8 @@ const ToolApprovalRequiredCode = "approval_required"
 
 // executeToolLateAskReason is the deny reason of the grant ExecuteTool runs
 // the tool under. The chain gives it to a hook that asks for an approval only
-// at the call, after Preflight said the call needs none.
+// at the call, after Preflight said the call needs none. ExecuteTool does not
+// look for this text in a result: it asks the grant (shuttle.AskGrant.Used).
 const executeToolLateAskReason = "this call needs a person's approval, and a call made outside a conversation turn cannot ask for one"
 
 // toolApprovalRemedy is the Suggestion of the refusal ExecuteTool gives for a
@@ -6559,14 +6560,18 @@ func (a *Agent) ExecuteTool(ctx context.Context, name string, params map[string]
 	// Execute under a deny grant: if a hook answers Ask now (state changed
 	// since Preflight), the chain resolves it from the grant at once instead
 	// of calling the blocking resolver.
-	execCtx := shuttle.ContextWithAskGrant(callCtx, &shuttle.AskGrant{Approved: false, Reason: executeToolLateAskReason})
-	res, err := a.executor.ExecuteWithTool(execCtx, tool, params)
+	grant := &shuttle.AskGrant{Approved: false, Reason: executeToolLateAskReason}
+	res, err := a.executor.ExecuteWithTool(shuttle.ContextWithAskGrant(callCtx, grant), tool, params)
 	if err != nil {
 		span.RecordError(err)
 		return res, err
 	}
-	if res != nil && !res.Success && res.Error != nil &&
-		res.Error.Code == "permission_denied" && strings.Contains(res.Error.Message, executeToolLateAskReason) {
+	// The grant says whether the chain answered an Ask from it. That is the
+	// late request for an approval, and nothing else is: a Deny of a hook
+	// and a refusal the tool itself returns keep their own result, whatever
+	// their text. The tool body never sees the grant (the executor hides it),
+	// so a call the tool makes cannot use it.
+	if grant.Used() {
 		span.SetAttribute("admission.decision", ToolApprovalRequiredCode)
 		return a.approvalRequired(name, ""), nil
 	}

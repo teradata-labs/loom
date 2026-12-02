@@ -201,6 +201,85 @@ func TestExecuteToolRefusesAnApprovalAskedOnlyAtTheCall(t *testing.T) {
 	assert.Empty(t, held, "no approval request may be stored for a call that has no session")
 }
 
+// reasonDenyHook denies every call to its tool with the reason it is given.
+type reasonDenyHook struct{ tool, reason string }
+
+func (h reasonDenyHook) Matches(r shuttle.AdmissionRequest) bool { return r.ToolName == h.tool }
+func (h reasonDenyHook) Evaluate(shuttle.AdmissionRequest) shuttle.Decision {
+	return shuttle.Decision{Kind: shuttle.Deny, Reason: h.reason}
+}
+
+// refusingTool is a tool whose own result is a refusal with a code and a
+// message of the test's choice.
+type refusingTool struct {
+	name, code, message string
+	runs                atomic.Int32
+}
+
+func (t *refusingTool) Name() string        { return t.name }
+func (t *refusingTool) Description() string { return "refuses every call with its own result" }
+func (t *refusingTool) InputSchema() *shuttle.JSONSchema {
+	return &shuttle.JSONSchema{Type: "object", Properties: map[string]*shuttle.JSONSchema{"v": {Type: "string"}}}
+}
+func (t *refusingTool) Backend() string { return "" }
+func (t *refusingTool) Execute(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+	t.runs.Add(1)
+	return &shuttle.Result{Success: false, Error: &shuttle.Error{Code: t.code, Message: t.message}}, nil
+}
+
+// ExecuteTool reports approval_required only when the chain answered a
+// request for an approval from the call's own grant (shuttle.AskGrant.Used).
+// It does not read the text of a refusal. A hook's Deny and a tool's own
+// permission_denied result keep their code and their message, also when the
+// message is the text of the grant's deny reason. Before, ExecuteTool looked
+// for that text in the message, so both were reported as approval_required:
+// a denied call looked like one a person could approve, and a tool could
+// make the engine report a request for an approval that no hook made.
+func TestExecuteToolTellsALateApprovalRequestByTheGrantNotByTheText(t *testing.T) {
+	quoted := "export refused: " + executeToolLateAskReason
+	tests := []struct {
+		name string
+		// hooks are the admission hooks on the tool "export_csv".
+		hooks []shuttle.Hook
+		// tool is the registered tool "export_csv".
+		tool *refusingTool
+		// wantRuns is how many times the tool body runs.
+		wantRuns int32
+	}{
+		{
+			name:  "a hook's deny that carries the text of the grant's reason",
+			hooks: []shuttle.Hook{reasonDenyHook{tool: "export_csv", reason: quoted}},
+			tool:  &refusingTool{name: "export_csv", code: "unused", message: "unused"},
+		},
+		{
+			name:     "a tool's own permission_denied result that carries the text",
+			tool:     &refusingTool{name: "export_csv", code: "permission_denied", message: quoted},
+			wantRuns: 1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ag, store := executeToolAgent(t, tc.hooks...)
+			ag.RegisterTool(tc.tool)
+
+			res, err := ag.ExecuteTool(context.Background(), "export_csv", map[string]interface{}{"v": "w"})
+
+			require.NoError(t, err, "a refusal is a result, not an error")
+			require.NotNil(t, res, "the call has a result")
+			assert.False(t, res.Success, "the call is refused")
+			require.NotNil(t, res.Error, "a refusal says why")
+			assert.Equal(t, "permission_denied", res.Error.Code, "a refusal that no late approval request made keeps its code")
+			assert.Equal(t, quoted, res.Error.Message, "and its message")
+			assert.Empty(t, res.Error.Suggestion, "it does not get the remedy of an approval refusal")
+			assert.Equal(t, tc.wantRuns, tc.tool.runs.Load(), "runs of the tool body")
+			held, listErr := store.ListBySession(context.Background(), "")
+			require.NoError(t, listErr, "list the requests of the call's (empty) session")
+			assert.Empty(t, held, "no approval request is stored")
+		})
+	}
+}
+
 // ExecuteTool takes the tool by its exact registered name. A name that only
 // resembles a registered tool (the part after the server prefix, or the
 // sanitized form) is an error, and the call registers no alias for it:

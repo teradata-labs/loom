@@ -121,6 +121,7 @@ Implemented, unit-tested, and live-tested on 2026-11-16 (Claude Haiku 4.5 on the
 - **`Gate`, `DeriveCapacity`, `Policy`.** A fail-fast concurrency gate; capacity derived from the cgroup memory limit, counting each run at 3× its budget (measured peaks up to 2.7× for small strings and closures); tool visibility by trust tier with a hard deny list and host-reserved names. Default per-run memory budget 128 MiB.
 - **Outcomes say whose fault an ending was**: `host_error` only for a failing `Host`; `engine_error` for a Go panic inside the interpreter or the engine. `RunResult.Error` is capped at 2 KiB with heap addresses removed.
 - **`shuttle.ContextWithoutAskGrant`** hides an approval grant from the calls a granted call makes on its own.
+- **`shuttle.AskGrant.Used`** reports whether the admission chain answered an `Ask` from the grant (`Chain.Admit` or `Chain.Preflight`). `agent.Agent.ExecuteTool` and the Lua host run a call under a deny grant of their own and report `approval_required` when the grant was used. They do not look for the grant's reason in the refusal's message, so a hook's `Deny` and a tool's own `permission_denied` result keep their code and message whatever their text. `AskGrant` now holds an atomic flag: use it through a pointer and do not copy it.
 - Docs: `docs/architecture/lua-script-engine.md`, `docs/reference/lua-script-api.md`. `FuzzRun` runs in the CI fuzz job.
 
 #### Opt-in parallel dispatch of read-only tool calls

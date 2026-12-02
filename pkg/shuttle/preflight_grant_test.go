@@ -95,6 +95,67 @@ func TestAskGrantLiftsOnlyAsk(t *testing.T) {
 	}
 }
 
+// AskGrant.Used reports that the chain answered an Ask from the grant, and
+// nothing else. A caller that runs one call under its own grant
+// (agent.ExecuteTool, the agent's Lua host) reads it to tell a late request
+// for an approval from a Deny, with no look at the text of the reason.
+func TestAskGrantUsed(t *testing.T) {
+	ask := verdictHook{Decision{Kind: Ask, Reason: "needs a person"}}
+	allow := verdictHook{Decision{Kind: Allow}}
+	deny := verdictHook{Decision{Kind: Deny, Reason: "hard no"}}
+	tests := []struct {
+		name string
+		// hooks are the hooks of the chain.
+		hooks []Hook
+		// approved is the grant's answer.
+		approved bool
+		// preflight judges the call with Chain.Preflight; otherwise Chain.Admit.
+		preflight bool
+		// wantKind is the verdict of the call.
+		wantKind DecisionKind
+		// wantUsed says whether the grant answered an Ask.
+		wantUsed bool
+	}{
+		{name: "an Ask that a deny grant answers", hooks: []Hook{ask}, wantKind: Deny, wantUsed: true},
+		{name: "an Ask that an approval answers", hooks: []Hook{ask}, approved: true, wantKind: Allow, wantUsed: true},
+		{name: "an Ask that a grant answers in a preflight", hooks: []Hook{ask}, preflight: true, wantKind: Deny, wantUsed: true},
+		{name: "an Ask beside an Allow", hooks: []Hook{allow, ask}, wantKind: Deny, wantUsed: true},
+		{name: "no hook asks", hooks: []Hook{allow}, wantKind: Allow, wantUsed: false},
+		{name: "no hook matches", hooks: nil, wantKind: NoDecision, wantUsed: false},
+		{name: "a Deny dominates the Ask", hooks: []Hook{ask, deny}, wantKind: Deny, wantUsed: false},
+		{name: "a Deny that carries the grant's own reason", hooks: []Hook{verdictHook{Decision{Kind: Deny, Reason: "the grant says no"}}}, wantKind: Deny, wantUsed: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			grant := &AskGrant{Approved: tc.approved, Reason: "the grant says no"}
+			if grant.Used() {
+				t.Fatal("a new grant is not used")
+			}
+			chain := NewChain(tc.hooks, nil, nil)
+			r := req(ContextWithAskGrant(context.Background(), grant))
+			var got Decision
+			if tc.preflight {
+				got = chain.Preflight(r)
+			} else {
+				got = chain.Admit(r).Decision
+			}
+			if got.Kind != tc.wantKind {
+				t.Fatalf("verdict = %v, want %v", got.Kind, tc.wantKind)
+			}
+			if grant.Used() != tc.wantUsed {
+				t.Fatalf("Used() = %v, want %v", grant.Used(), tc.wantUsed)
+			}
+		})
+	}
+
+	t.Run("a nil grant is not used", func(t *testing.T) {
+		var grant *AskGrant
+		if grant.Used() {
+			t.Fatal("a nil grant reports that it was used")
+		}
+	})
+}
+
 func TestExecutorPreflight(t *testing.T) {
 	ctx := context.Background()
 

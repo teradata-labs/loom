@@ -195,11 +195,14 @@ func (c *Chain) combine(req AdmissionRequest) (Decision, []Hook, []any) {
 
 // applyAskGrant resolves an Ask from a context AskGrant when one is installed.
 // The grant lifts only the Ask — combine has already let any Deny dominate.
+// It marks the grant as used (AskGrant.Used), so the caller that installed
+// the grant can tell that the verdict came from it.
 func applyAskGrant(req AdmissionRequest, d Decision) (Decision, bool) {
 	if d.Kind != Ask || req.Ctx == nil {
 		return d, false
 	}
 	if g := AskGrantFromContext(req.Ctx); g != nil {
+		g.used.Store(true)
 		return g.Decide(), true
 	}
 	return d, false
