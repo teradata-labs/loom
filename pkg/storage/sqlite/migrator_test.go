@@ -425,3 +425,28 @@ func TestMigrations_LeaveTheMessageSearchIndexToTheSessionStore(t *testing.T) {
 			"migration %d (%s) down must not touch the message search index", m.Version, m.Description)
 	}
 }
+
+// TestMigrateUp_NewerSchemaIsLeftAlone records what MigrateUp does on a
+// database that a newer build migrated (a version above every embedded
+// migration is applied): it does not refuse the database. It applies nothing,
+// returns nil and leaves the version as it is. cmd/loom/decision.go relies on
+// this description.
+func TestMigrateUp_NewerSchemaIsLeftAlone(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	migrator, err := NewMigrator(db, observability.NewNoOpTracer())
+	require.NoError(t, err)
+	require.NoError(t, migrator.MigrateUp(ctx))
+
+	newer := latestMigrationVersion(t) + 1
+	seedAppliedVersions(t, db, newer)
+
+	require.NoError(t, migrator.MigrateUp(ctx), "MigrateUp must not refuse a database with a newer schema")
+	version, err := migrator.CurrentVersion(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, newer, version, "MigrateUp must leave the newer version as it is")
+	pending, err := migrator.PendingMigrations(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, pending, "nothing may be pending on a database with a newer schema")
+}
