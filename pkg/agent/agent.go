@@ -5954,6 +5954,16 @@ func (a *Agent) SessionHasUserTurnWithPrefix(ctx context.Context, sessionID, pre
 // fork's. Unfolding them would hand the fork everything the parent had already
 // put behind it, and its first call would be a fold.
 //
+// The fork records that summary as the parent did: after the rows of the turn
+// the parent's fold was made in, and with the folded rows it copied. A rewind
+// of the fork (RewindSession) then treats the copied summary as a rewind of
+// the parent treats the original. It keeps the summary while the turn it was
+// written in stays, and otherwise removes it and makes the rows it folded,
+// which the rewind keeps, live again. A fold of the parent that records no
+// turn is recorded after the last copied row, so a rewind of the fork into
+// the copied turns removes it. A summary recorded with no turn and no rows
+// would outlast a rewind that removed the rows it stands for.
+//
 // It is an error to fork onto an id that already has history; a fork happens
 // once, on the turn that would otherwise mint.
 //
@@ -6021,15 +6031,31 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error
 			err = fmt.Errorf("%w (the partial fork %q could not be removed: %v)", err, toID, delErr)
 		}
 	}()
-	// The summary goes first, so no folded row ever stands without it.
-	if n, text, err := newestFold(ctx, store, fromID); err != nil {
+	fold, hasFold, err := newestFoldRecord(ctx, store, fromID)
+	if err != nil {
 		return fmt.Errorf("read fork parent %q summary: %w", fromID, err)
-	} else if n > 0 {
-		if err := store.FoldMessages(ctx, toID, nil, n, text); err != nil {
+	}
+	// The store stamps a fold with the session's latest turn when the fold is
+	// written, so the summary is written when the copy has reached the turn
+	// the parent's fold was made in: after the last row of that turn, and not
+	// before the last folded row. Until then the fork's folded rows have no
+	// summary. Nothing reads the fork before ForkSession returns, and a copy
+	// that fails is removed whole.
+	foldAfter := forkFoldIndex(history, fold, hasFold)
+	writeFold := func(seqs []int64) error {
+		if err := store.FoldMessages(ctx, toID, seqs, fold.N, fold.Text); err != nil {
 			return fmt.Errorf("copy summary of %q into fork: %w", fromID, err)
+		}
+		return nil
+	}
+	if hasFold && foldAfter < 0 {
+		// No copied row belongs under the summary: it stands alone.
+		if err := writeFold(nil); err != nil {
+			return err
 		}
 	}
 	var turn int64
+	var foldedSeqs []int64
 	for i := range history {
 		msg := history[i]
 		turnStart := msg.Turn > turn
@@ -6042,8 +6068,57 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error
 		if err := store.SaveMessage(ctx, toID, &msg, turnStart); err != nil {
 			return fmt.Errorf("copy message %d of %q into fork: %w", i+1, fromID, err)
 		}
+		if msg.Folded {
+			// The store stamped the copy's row id on msg. The fold names its
+			// rows by id, so a copy with no usable id cannot be recorded.
+			seq, perr := strconv.ParseInt(msg.ID, 10, 64)
+			if perr != nil {
+				return fmt.Errorf("copy message %d of %q into fork: the store returned no row id for a folded row (%q)", i+1, fromID, msg.ID)
+			}
+			foldedSeqs = append(foldedSeqs, seq)
+		}
+		if hasFold && i == foldAfter {
+			if err := writeFold(foldedSeqs); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+// newestFoldRecord is a session's newest stored fold: the summary a load of
+// the session restores (newestFold), with the turn it was made in. found is
+// false for a session that has no fold. ForkSession calls it on the parent.
+func newestFoldRecord(ctx context.Context, store SessionStorage, sessionID string) (newest FoldRecord, found bool, err error) {
+	snapshots, err := store.LoadMemorySnapshots(ctx, sessionID, "fold", 0)
+	if err != nil {
+		return FoldRecord{}, false, err
+	}
+	for _, snap := range snapshots {
+		r, ok := DecodeFoldRecord(snap.Content)
+		if ok && r.N > newest.N {
+			newest, found = r, true
+		}
+	}
+	return newest, found, nil
+}
+
+// forkFoldIndex is the index in history of the row after which ForkSession
+// writes the parent's fold into the fork, or -1 when there is no such row
+// (no fold, or no row under it). It is the last row that is folded or that
+// belongs to a turn up to the one the parent's fold was made in. A fold that
+// records no turn goes after the last row.
+func forkFoldIndex(history []Message, fold FoldRecord, hasFold bool) int {
+	at := -1
+	if !hasFold {
+		return at
+	}
+	for i, m := range history {
+		if m.Folded || fold.Turn == nil || m.Turn <= *fold.Turn {
+			at = i
+		}
+	}
+	return at
 }
 
 // forkCleanupTimeout bounds the removal of a fork whose copy failed.
