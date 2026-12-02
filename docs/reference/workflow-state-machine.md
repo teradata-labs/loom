@@ -257,13 +257,15 @@ With no inline handler (`HITLHandler`), the gate parks the run (`SUSPEND_REASON_
 | `suspend_reason` | APPROVE | REVISE |
 |------------------|---------|--------|
 | `GATE` | Goes on from the answer the gate showed; the body does not run again | Enters `revise_target_stage_id` or the state, with the feedback |
-| `COST_CAP` | Raises the ceiling to what was spent plus one `max_cost_usd`; goes on from the state's answer | Runs the state again with the feedback, under the old ceiling (see [Limitations](#limitations)) |
+| `COST_CAP` | Raises the ceiling to what was spent plus one `max_cost_usd`; goes on from the state's answer | Raises the ceiling in the same way, then runs the state again with the feedback. The run parks on the ceiling again only when that turn itself spends more than one `max_cost_usd` |
 | `MAX_TRANSITIONS` | Enters the state; the counts start again from zero, so one more bound | Enters the state with the feedback |
 | `UNROUTABLE`, `BUBBLED`, `ERROR` | Runs the state again | Runs the state again with the feedback |
 | `NESTED` | Runs the delegate state again; the parked child is resumed with the decision | The decision goes to the parked child |
 | `UNSPECIFIED` (an edge checkpoint) | Enters the state | Enters it with the feedback |
 
-For a delegate state, a REVISE for any reason but `GATE` makes the feedback the message the state is entered with: the answer to its child.
+For a delegate state, a REVISE for any reason but `GATE` makes the feedback the message the state is entered with: the answer to its child. On a cost-cap park the ceiling is raised first, so the child's share of the budget is taken from the raised ceiling.
+
+A decision on a `COST_CAP` park that is not REJECT means that the run goes on, so APPROVE and REVISE grant the same. `granted_cost_usd` in every later checkpoint is the raised ceiling, whichever of the two raised it. For a run that parked around a child's cost-cap park (`NESTED`), the decision goes to the child, and the grant is one further `max_cost_usd` of the child (its own ceiling, or its share of the parent's when that is less).
 
 **The checkpoint.** `WorkflowCheckpoint` with `pattern_type: state_machine`, `state_path` (the state the run stands at), `suspend_reason`, `error`, `nested_checkpoint`, `pending_gate`, `all_results`, `stage_snapshots`, `models_used`, `gate_revision_counts`, `granted_cost_usd`, `granted_transitions` (a record, not a grant), `vars` and `shared_memory`. `config_fingerprint` is empty: no copy and no fingerprint of the machine is kept, so a changed route, prompt, tool, gate or ceiling takes effect on the resumed run. A host that must not resume on an edited machine has to compare its own fingerprint. When the host keeps no run records (true of every host in this repository), a top run's checkpoint carries the records of its children in `vars["__records"]`, as JSON, so a resume in another process takes a stopped child up where it stopped. Above 1 MiB (`MaxRecordsBytes`) the checkpoint is not written and the run fails with `ErrRecordsTooLarge`. A stopped child whose record is missing refuses the run with `ErrChildRecordMissing`; it is not run again from its entry.
 
@@ -318,7 +320,7 @@ The repository's hosts give the executor `AgentTools`: a tool of the first agent
 | Can resume | `looms workflow resume` | No | No |
 | Trust | The operator's own, unless the file is in the saved-workflows folder and `--trust` is not given | Remote | Remote |
 
-**What `looms workflow run` prints for a park.** That the run parked; the state path (`DEV › BUILD` when the run stopped at `BUILD` in the child that `DEV` runs); the reason in words; the checkpoint's `error` when there is one; for a gate only, the question and the output under review; the checkpoint file; and the `looms workflow resume` commands, each with what it does for that reason (the [Resume](#bounds-and-parks) table). For a run that parked in a child, the reason, the error and the question are the child's, because the decision goes to the child. For a cost-cap park the command offers `--approve` and `--reject` only. `looms workflow resume` prints the same text when the resumed run parks again, and names the state path and the reason before it applies a decision.
+**What `looms workflow run` prints for a park.** That the run parked; the state path (`DEV › BUILD` when the run stopped at `BUILD` in the child that `DEV` runs); the reason in words; the checkpoint's `error` when there is one; for a gate only, the question and the output under review; the checkpoint file; and the `looms workflow resume` commands, each with what it does for that reason (the [Resume](#bounds-and-parks) table). For a run that parked in a child, the reason, the error and the question are the child's, because the decision goes to the child. `looms workflow resume` prints the same text when the resumed run parks again, and names the state path and the reason before it applies a decision.
 
 The detail is in [cli.md, "Running a state machine"](cli.md) and [Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows).
 
@@ -394,7 +396,6 @@ spec:
 - ⚠️ **The step an edge's `enter` names is checked only when the state runs.** An `enter` that names a step the child's machine does not have, or one that runs no children, stops the delegate state then (an escalation, or a park with an error).
 - ⚠️ **`vocab` applies to agent states only.** On a tool or delegate state it is loaded and not read; the loader does not refuse it. The test machines in `pkg/orchestration/testdata/machines/` write it on tool states.
 - ⚠️ **Only the state-machine loader is strict.** The loaders of the other workflow patterns ignore a key they do not know.
-- ⚠️ **REVISE on a cost-cap park does not raise the ceiling.** The state runs again, is paid for, and parks on the cost cap again.
 - ⚠️ **No host in this repository sets starting variables, an opening message, `fork:` or `session:`.** These are for embedders (`WithRunVars`, `WithInitialMessage`); on the repository's hosts a run's variables come from its states' `vars` and from `ExecuteWorkflow` `variables`.
 - ⚠️ **The engine does not create the top run's `dir`.** It creates children's folders only.
 - ⚠️ **Gate `timeout_seconds` is not enforced on a parked gate** by any host in this repository.

@@ -496,8 +496,9 @@ Take the run up with one of:
 ```
 
 The `Error:` line is printed only when the checkpoint has an error. The gate's
-question and the output under review are printed only for a gate. A cost-cap
-park offers `--approve` and `--reject` only. The decisions for each reason are
+question and the output under review are printed only for a gate. On a
+cost-cap park, `--approve` and `--revise` both raise the ceiling by one
+`max_cost_usd`. The decisions for each reason are
 in [State Machine Workflow Reference, "Bounds and Parks"](workflow-state-machine.md#bounds-and-parks).
 A pipeline's or an iterative workflow's stage gate prints as before
 (`WORKFLOW SUSPENDED — HUMAN REVIEW REQUIRED`, the stage and its question).

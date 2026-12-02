@@ -164,7 +164,8 @@ func (p parkedAt) isGate() bool {
 // parkText is what the command says about one reason a run parked: a title
 // for the banner, a short name for one-line messages, the reason in words,
 // and what each decision does. A decision with an empty text is not offered:
-// it does not make sense for that reason.
+// the engine refuses it for that park (a NESTED checkpoint with no child
+// checkpoint cannot be resumed).
 type parkText struct {
 	title   string
 	short   string
@@ -222,6 +223,7 @@ func (p parkedAt) text() parkText {
 			short:   "the cost ceiling",
 			reason:  reason,
 			approve: "Raise the ceiling to what was spent plus one max_cost_usd, and go on from the state's answer. The state does not run again.",
+			revise:  "Raise the ceiling in the same way, and run the state again with your feedback.",
 			reject:  rejectEndsTheRun,
 		}
 	case loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS:

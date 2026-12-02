@@ -168,7 +168,7 @@ func TestRenderPark_SaysWhyAStateMachineParked(t *testing.T) {
 			absent: []string{"asks:", "Output under review", "Error:"},
 		},
 		{
-			name: "COST_CAP says what was spent and the ceiling, and offers no revise",
+			name: "COST_CAP says what was spent and the ceiling, and that both decisions raise it",
 			ckpt: costCap,
 			want: []string{
 				"⏸  WORKFLOW PARKED — COST CEILING REACHED",
@@ -176,10 +176,12 @@ func TestRenderPark_SaysWhyAStateMachineParked(t *testing.T) {
 				"Reason: The run spent $1.2500, which is more than its cost ceiling of $1.0000 (max_cost_usd).",
 				approve,
 				"      Raise the ceiling to what was spent plus one max_cost_usd, and go on from the state's answer. The state does not run again.",
+				revise,
+				"      Raise the ceiling in the same way, and run the state again with your feedback.",
 				reject,
 				byID,
 			},
-			absent: []string{"asks:", "Output under review", "--revise"},
+			absent: []string{"asks:", "Output under review"},
 		},
 		{
 			name: "MAX_TRANSITIONS names the bound",

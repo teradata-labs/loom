@@ -400,7 +400,9 @@ func (e *StateMachineExecutor) joinWalk(ctx context.Context, state *machineState
 // run — and paid for — a second time. REVISE
 // re-enters the state the run stopped in, with the decision's feedback in the
 // prompt — including for an unroutable signal, where steering the worker until
-// it emits something the table accepts is the whole recovery.
+// it emits something the table accepts is the whole recovery. On a cost-cap
+// park REVISE first grants the same further ceiling as APPROVE (grantCost),
+// so the state it runs again is not stopped by the ceiling it already passed.
 //
 // A run that stopped inside a child is resumed by entering the state that
 // delegated: it keeps the child as it stopped and takes it up with the
@@ -554,7 +556,7 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 			state.ran = approvedAt(ckpt, current)
 
 		case loomv1.SuspendReason_SUSPEND_REASON_COST_CAP:
-			state.costCeiling = e.spend(state) + e.pattern.GetMaxCostUsd()
+			e.grantCost(state)
 			// The state that reached the ceiling ran, and its answer stands:
 			// the walk goes on from it. Entering the state again would spend
 			// the grant on work already done, and a state that costs more
@@ -599,6 +601,22 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	case loomv1.GateAction_GATE_ACTION_REVISE:
 		if strings.TrimSpace(decision.Feedback) == "" {
 			return nil, fmt.Errorf("resume: REVISE decision requires feedback")
+		}
+		if ckpt.SuspendReason == loomv1.SuspendReason_SUSPEND_REASON_COST_CAP {
+			// A person who answers a cost-cap park with anything but REJECT
+			// has decided that the run goes on: REVISE grants what APPROVE
+			// grants, and then the state runs again with the feedback. Under
+			// the old ceiling the state would be paid for again and the run
+			// would park on the ceiling again; a delegate state would have no
+			// budget left to give its child. A turn that itself spends more
+			// than the grant parks on the new ceiling. A run parked around a
+			// child's cost-cap park (NESTED) gives the decision to the child,
+			// whose own resume comes here.
+			e.grantCost(state)
+			e.orchestrator.logger.Info("Revising past cost cap",
+				zap.String("workflow_id", ckpt.WorkflowId),
+				zap.String("state", current),
+				zap.Float64("granted_usd", state.costCeiling))
 		}
 		if ckpt.SuspendReason == loomv1.SuspendReason_SUSPEND_REASON_NESTED {
 			if err := e.answerNested(state, st, current, decision, ckpt.NestedCheckpoint); err != nil {
@@ -2109,6 +2127,14 @@ func (e *StateMachineExecutor) spend(state *machineState) float64 {
 		}
 	}
 	return total
+}
+
+// grantCost raises the walk's cost ceiling to what the run has spent plus one
+// further max_cost_usd. Resume calls it for an APPROVE and for a REVISE of a
+// cost-cap park. The ceiling is written into every later checkpoint as
+// granted_cost_usd (buildCheckpoint), so both decisions record the same grant.
+func (e *StateMachineExecutor) grantCost(state *machineState) {
+	state.costCeiling = e.spend(state) + e.pattern.GetMaxCostUsd()
 }
 
 func (e *StateMachineExecutor) lastOutput(state *machineState) string {

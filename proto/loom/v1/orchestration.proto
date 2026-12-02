@@ -347,10 +347,12 @@ message WorkflowCheckpoint {
   // Checkpoint of the nested pattern when suspend_reason is NESTED.
   WorkflowCheckpoint nested_checkpoint = 18;
 
-  // Cumulative USD this run is permitted to spend, raised by one further
-  // max_cost_usd each time a COST_CAP suspension is approved. 0 = the
-  // pattern's max_cost_usd applies unmodified. Checkpoint state, not pattern
-  // state, so granting more budget never changes config_fingerprint.
+  // Cumulative USD this run is permitted to spend, raised to what the run has
+  // spent plus one further max_cost_usd each time a COST_CAP suspension is
+  // approved or revised: a decision other than REJECT means that the run goes
+  // on, so both grant the same. 0 = the pattern's max_cost_usd applies
+  // unmodified. Checkpoint state, not pattern state, so granting more budget
+  // never changes config_fingerprint.
   double granted_cost_usd = 19;
 
   // The bound on re-entries of one loopback state that was in force when the

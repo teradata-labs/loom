@@ -1300,10 +1300,12 @@ type WorkflowCheckpoint struct {
 	SuspendReason SuspendReason `protobuf:"varint,17,opt,name=suspend_reason,json=suspendReason,proto3,enum=loom.v1.SuspendReason" json:"suspend_reason,omitempty"`
 	// Checkpoint of the nested pattern when suspend_reason is NESTED.
 	NestedCheckpoint *WorkflowCheckpoint `protobuf:"bytes,18,opt,name=nested_checkpoint,json=nestedCheckpoint,proto3" json:"nested_checkpoint,omitempty"`
-	// Cumulative USD this run is permitted to spend, raised by one further
-	// max_cost_usd each time a COST_CAP suspension is approved. 0 = the
-	// pattern's max_cost_usd applies unmodified. Checkpoint state, not pattern
-	// state, so granting more budget never changes config_fingerprint.
+	// Cumulative USD this run is permitted to spend, raised to what the run has
+	// spent plus one further max_cost_usd each time a COST_CAP suspension is
+	// approved or revised: a decision other than REJECT means that the run goes
+	// on, so both grant the same. 0 = the pattern's max_cost_usd applies
+	// unmodified. Checkpoint state, not pattern state, so granting more budget
+	// never changes config_fingerprint.
 	GrantedCostUsd float64 `protobuf:"fixed64,19,opt,name=granted_cost_usd,json=grantedCostUsd,proto3" json:"granted_cost_usd,omitempty"`
 	// The bound on re-entries of one loopback state that was in force when the
 	// checkpoint was written: the pattern's max_transitions. It is a record, not
