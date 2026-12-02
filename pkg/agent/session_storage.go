@@ -157,8 +157,18 @@ type SessionRowCreator interface {
 // other operation is part of the contract, and write must not call one: the
 // SQLite store holds its lock for the transaction, so an operation that
 // takes the lock would wait for itself. The ctx is not for use after write
-// returns or on another goroutine. loom's SQLite and Postgres stores
-// implement it; use a type assertion.
+// returns or on another goroutine.
+//
+// The transaction belongs to the store that opened it, and only that store
+// joins it. Another store that write hands the ctx to is not part of it,
+// also when it is on the same database. loom's Postgres store joins by
+// store and not by connection pool, and its SQLite store by store too: a
+// HITL, event-log or task write made with the ctx is a transaction of its
+// own. It commits by itself, it does not see the rows write has written,
+// and the rollback of this transaction does not undo it. So write must not
+// pass the ctx to another store and expect one unit.
+//
+// loom's SQLite and Postgres stores implement it; use a type assertion.
 type AtomicSessionWriter interface {
 	WriteAtomically(ctx context.Context, write func(ctx context.Context) error) error
 }

@@ -981,6 +981,12 @@ Limits:
   `SaveMessage` and `FoldMessages` are part of the transaction. The SQLite
   store holds its lock for the transaction, so another store call inside it
   waits for that lock and does not return.
+- The transaction belongs to the session store that opened it, and only that
+  store joins it. On Postgres the join is by store, not by connection pool:
+  another store on the same pool (HITL, the event log, tasks, a second
+  session store) that is called with the transaction's context writes in a
+  transaction of its own. That write commits by itself, does not see the
+  fork's rows before the commit, and stays when the fork rolls back.
 - The session's save is the last write of the fork. With the session
   metadata file enabled (`artifacts.session_metadata_enabled`), a commit that
   fails after that save leaves the file of a session that does not exist;

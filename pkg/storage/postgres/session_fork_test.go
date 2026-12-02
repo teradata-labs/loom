@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
@@ -581,4 +582,116 @@ func TestATransactionIsNotJoinedWithAnotherUsersContext_Postgres(t *testing.T) {
 	assert.ErrorIs(t, asBobNew, errCarriedTxUser, "a session of another user must not be created inside the transaction")
 	assert.Equal(t, []string{"1 user:from the owner"}, forkTurnsOf(t, store, alice, session), "only the owner's row is in the session")
 	assert.Equal(t, forkNothingStored, forkStoredRowsOf(t, admin, other), "the other user's session was not created")
+}
+
+// errForkTestRollback is what a write function of these tests returns to
+// roll its transaction back.
+var errForkTestRollback = errors.New("roll the transaction back")
+
+// The transaction that WriteAtomically opens belongs to the session store
+// that opened it. Before, the join was by pool: every store on the same pool
+// that was handed the context ran in the fork's transaction, so a HITL
+// request written with that context vanished when the fork rolled back, and
+// committed only when the fork did.
+//
+// Now only the store that opened the transaction joins it. Another store on
+// the same pool writes in a transaction of its own. Its write is committed
+// when it returns, a rollback of the session store's transaction does not
+// undo it, and it does not see the rows that transaction has not committed.
+// The store that opened the transaction still joins it: its write is rolled
+// back with the rest.
+func TestAnotherStoreOnThePoolDoesNotJoinAWriteAtomicallyTransaction_Postgres(t *testing.T) {
+	pool := migratedAdminPool(t)
+	sessions := NewSessionStore(pool, observability.NewNoOpTracer(), zap.NewNop())
+	userID := hrUniqueID("join-user")
+	ctx := ContextWithUserID(context.Background(), userID)
+	committed := hrUniqueID("join-committed")
+	ids := []string{committed}
+	forkTestCleanup(t, pool, func() []string { return ids })
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM human_requests WHERE user_id = $1", userID)
+	})
+	require.NoError(t, sessions.SaveSession(ctx, &agent.Session{ID: committed, AgentID: "creator", UserID: userID}),
+		"a session that is committed before the transaction")
+
+	hitl := NewHumanRequestStore(pool, observability.NewNoOpTracer())
+	second := NewSessionStore(pool, observability.NewNoOpTracer(), zap.NewNop())
+
+	tests := []struct {
+		name string
+		// write is the write made inside the transaction, with its context.
+		// claimed is the id of the row the transaction itself wrote first.
+		write func(t *testing.T, txCtx context.Context, claimed, id string)
+		// stored reports whether the write is in the database.
+		stored func(t *testing.T, id string) bool
+		// wantStored is whether the write outlives the rollback.
+		wantStored bool
+	}{
+		{
+			name: "the HITL store on the same pool",
+			write: func(t *testing.T, txCtx context.Context, _, id string) {
+				require.NoError(t, hitl.Store(txCtx, pendingRequest(id, committed, time.Now().Add(time.Hour))),
+					"store a request with the transaction's context")
+			},
+			stored: func(t *testing.T, id string) bool {
+				got, err := hitl.Get(ctx, id)
+				return err == nil && got != nil
+			},
+			wantStored: true,
+		},
+		{
+			name: "a second session store on the same pool",
+			write: func(t *testing.T, txCtx context.Context, claimed, id string) {
+				seen, err := second.SessionExists(txCtx, claimed)
+				require.NoError(t, err, "look for the transaction's row from the second store")
+				assert.False(t, seen, "the second store must not see a row that the transaction has not committed")
+				require.NoError(t, second.SaveSession(txCtx, &agent.Session{ID: id, AgentID: "creator", UserID: userID}),
+					"save a session with the transaction's context")
+			},
+			stored: func(t *testing.T, id string) bool {
+				exists, err := sessions.SessionExists(ctx, id)
+				require.NoError(t, err, "look for the session")
+				return exists
+			},
+			wantStored: true,
+		},
+		{
+			name: "the store that opened the transaction",
+			write: func(t *testing.T, txCtx context.Context, claimed, id string) {
+				seen, err := sessions.SessionExists(txCtx, claimed)
+				require.NoError(t, err, "look for the transaction's row from its own store")
+				assert.True(t, seen, "the store that opened the transaction sees its own row")
+				require.NoError(t, sessions.SaveSession(txCtx, &agent.Session{ID: id, AgentID: "creator", UserID: userID}),
+					"save a session with the transaction's context")
+			},
+			stored: func(t *testing.T, id string) bool {
+				exists, err := sessions.SessionExists(ctx, id)
+				require.NoError(t, err, "look for the session")
+				return exists
+			},
+			wantStored: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			claimed, written := hrUniqueID("join-claimed"), hrUniqueID("join-written")
+			ids = append(ids, claimed, written)
+
+			err := sessions.WriteAtomically(ctx, func(txCtx context.Context) error {
+				made, err := sessions.CreateSessionIfAbsent(txCtx, &agent.Session{ID: claimed, AgentID: "creator", UserID: userID})
+				if err != nil {
+					return err
+				}
+				require.True(t, made, "the transaction claims its row")
+				tc.write(t, txCtx, claimed, written)
+				return errForkTestRollback
+			})
+
+			require.ErrorIs(t, err, errForkTestRollback, "the transaction is rolled back")
+			exists, err := sessions.SessionExists(ctx, claimed)
+			require.NoError(t, err, "look for the row of the transaction")
+			assert.False(t, exists, "the rollback removes the row the transaction wrote")
+			assert.Equal(t, tc.wantStored, tc.stored(t, written), "whether the write outlives the rollback")
+		})
+	}
 }
