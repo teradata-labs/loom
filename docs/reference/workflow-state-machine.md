@@ -14,6 +14,7 @@ The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`Work
 
 - [Quick Reference](#quick-reference)
 - [Machine Keys](#machine-keys)
+  - [What the Loader Refuses](#what-the-loader-refuses)
 - [States and Signals](#states-and-signals)
 - [Agent States](#agent-states)
 - [Tool States](#tool-states)
@@ -46,7 +47,7 @@ The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`Work
 
 ## Machine Keys
 
-Keys under `spec:`. Numbers must be YAML numbers: a quoted number such as `"5"` reads as 0, the default.
+Keys under `spec:`. The loader reads each key with its type and refuses what it does not read; see [What the Loader Refuses](#what-the-loader-refuses). Numbers must be YAML numbers: a quoted number such as `"5"` is refused.
 
 | Key | Type | Default | What the engine does |
 |-----|------|---------|----------------------|
@@ -58,7 +59,7 @@ Keys under `spec:`. Numbers must be YAML numbers: a quoted number such as `"5"` 
 | `dir` | string | empty | The run's folder: `{loom_dir}`, the base of `agent_dir` and of each child's folder. Held to the host's allowed folders. A relative value is placed under the first allowed folder. The engine does not create it. |
 | `agent_dir` | string | empty | Where agent states work. Interpolated with `{loom_dir}`, `{loom_run}` and run variables; see [Agent States](#agent-states). |
 | `logic_seat` | string | empty | The manager state; see [The Manager Seat](#the-manager-seat). |
-| `signal_fields` | map of signal → list of field names | empty | Fields an agent state's JSON signal object must carry for that signal. |
+| `signal_fields` | map of signal → list of field names | empty | Fields an agent state's JSON signal object must carry for that signal. An entry for a signal that no agent state can end with is refused at load. |
 | `bubble_signals` | list of signals | empty | Signals that, unrouted in a nested run, park and rise to the run that started it (`SUSPEND_REASON_BUBBLED`). Ignored at the top. |
 
 Keys of a state:
@@ -71,7 +72,22 @@ Keys of a state:
 | `vocab` | list of signals | For an agent state: the signals it may end with. Empty means the route keys. Read only for agent states. |
 | `hitl_gate` | object | A person's gate after the body, before routing; see [Bounds and Parks](#bounds-and-parks). |
 
-The loader refuses what only the YAML can show: a state with two bodies, a tool without `name`, a delegate that names no workflow, and an edge with both `next_state` and `next_tool`. Every other defect that the definition alone shows is refused by one function, `orchestration.ValidateStateMachine`, which the loader and the engine both call; see [Checks Before Any State Runs](#checks-before-any-state-runs).
+### What the Loader Refuses
+
+The YAML loader of a state machine refuses what it does not read. Each refusal names the path of the key in the file:
+
+| Refused | Example of the refusal |
+|---------|------------------------|
+| A key it does not know, at every level: the spec, a state, an agent, tool or delegate body, an edge, a hook, a `next_tool`, a gate | `spec.states.CHECK.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab` |
+| A value of another type than the key has | `spec.max_cost_usd: must be a number, got the string "5"`; `spec.loopback_states: must be a list, got the string "DO"` |
+| A `signal_fields` entry for a signal that no agent state can end with | `spec.signal_fields.checked: no agent state can end with the signal "checked", ...` |
+| A state with two bodies, a tool without `name`, a delegate that names no workflow, an edge with both `next_state` and `next_tool` | `spec.states.CHECK.route.again: names both a destination (next_state) and a tool to compute one (next_tool)` |
+
+The types are those of the tables on this page. An integer key (`max_transitions`, `max_parallel`, a gate's `timeout_seconds` and `max_revisions`) takes a YAML integer, not a fraction. A list of words (`loopback_states`, `bubble_signals`, `vocab`, `dismiss`, `inherit`, a signal's fields) takes strings; a number or a boolean in it is taken as its text. A tool's `params` and a delegate's `vars` take a string, a number or a boolean for each value, which becomes a string; a list or a mapping is refused. A key written with no value is a key that is not there. An agent state can end with a signal that its `route` names or that is in its `vocab`, and with `escalate`; an agent state with no `route` and no `vocab` can end with any signal; the manager can also end with the name of each step in lower case.
+
+A child machine written into a delegate state is read by the same loader, with its path (`spec.states.DEV.delegate.workflow.states.A.rout`). A child of another pattern type is read by that pattern's loader. The loaders of the other patterns are not strict in this way: they ignore a key they do not know, and most of their numbers keep the default when the value is quoted.
+
+Every other defect that the definition alone shows is refused by one function, `orchestration.ValidateStateMachine`, which the loader and the engine both call; see [Checks Before Any State Runs](#checks-before-any-state-runs).
 
 ## States and Signals
 
@@ -121,7 +137,7 @@ The engine reads `signal` to route and `vars` to set [run variables](#run-variab
 | Key | Type | Default | What the engine does |
 |-----|------|---------|----------------------|
 | `name` | string | required | A tool, by its registered name, run through the host's `ToolExecutor`. |
-| `params` | map of string → value | empty | Arguments. Values become strings and are interpolated with the reserved names and run variables. |
+| `params` | map of string → string, number or boolean | empty | Arguments. Values become strings and are interpolated with the reserved names and run variables. |
 
 Every call also receives `loom_dir`, `loom_state`, `loom_signal` (empty for a tool state body), `loom_message` (the message the state was entered with) and `loom_run` as parameters. Interpolation reads the text once: a value put in is not read again. Values are put in as plain text, with no quoting: see [Limitations](#limitations).
 
@@ -139,7 +155,7 @@ A delegate state runs another workflow as a child, once or once per item. Each c
 | `max_parallel` | int | 0 = 8 (`DefaultMaxParallelChildren`) | Children running at once. The rest wait, in list order. |
 | `min_budget_usd` | number | 0 | With `max_cost_usd` set: the least share a child may get. Below it the step stops. |
 | `dir_template` | string | empty = the parent's folder | The child's folder below the parent's `dir`; `{item}` is the item. |
-| `vars` | map | empty | Constants every child gets; values are interpolated with `{loom_run}` and the parent's variables. A list entry's field of the same name overrides it. |
+| `vars` | map of name → string, number or boolean | empty | Constants every child gets; values become strings and are interpolated with `{loom_run}` and the parent's variables. A list entry's field of the same name overrides it. |
 | `inherit` | list of names | empty | The parent's variables handed to every child, as the parent holds them when the child starts. Names that begin with `__` are never handed down. |
 
 **The list.** A list is a field of the JSON signal object of an agent or tool state, under the name some delegate state gives as `items_key`. It is stored for every delegate state with that `items_key`. It is a string of items separated by commas or new lines, or a JSON array of strings and `{"item": …, "dir": …, <field>: …}` objects. An array that cannot be read, an entry with no `item`, an `item` or `dir` that is an object, array or boolean, or a `dir` that is a number stops the step before any child runs. A new list starts a new walk over it; re-entering without one continues. An empty list ends the state with `fanned`.
@@ -376,8 +392,8 @@ spec:
 - ⚠️ **`looms workflow validate` does not check what needs the host.** It checks the definition as the engine does, and the named workflows that are in the saved-workflows folder. It does not check that the agents exist and have an event log, that the tools exist and are allowed, or `dir` against `workflows.dir_roots`; `looms workflow run` checks these before any state runs. Its output names them in one line.
 - ⚠️ **`looms validate file` and the weaver's `create_workflow` and `update_workflow` do not make these checks.** They use `pkg/validation`, which checks only that a state machine has `entry_state` and a non-empty `states`. A machine they accept can be refused when it is loaded.
 - ⚠️ **The step an edge's `enter` names is checked only when the state runs.** An `enter` that names a step the child's machine does not have, or one that runs no children, stops the delegate state then (an escalation, or a park with an error).
-- ⚠️ **The loader ignores keys it does not know** (a misspelled `rout:` is no route), and reads a quoted number as 0.
-- ⚠️ **`vocab` and `signal_fields` apply to agent states only.** On a tool or delegate state they are loaded and not read.
+- ⚠️ **`vocab` applies to agent states only.** On a tool or delegate state it is loaded and not read; the loader does not refuse it. The test machines in `pkg/orchestration/testdata/machines/` write it on tool states.
+- ⚠️ **Only the state-machine loader is strict.** The loaders of the other workflow patterns ignore a key they do not know.
 - ⚠️ **REVISE on a cost-cap park does not raise the ceiling.** The state runs again, is paid for, and parks on the cost cap again.
 - ⚠️ **No host in this repository sets starting variables, an opening message, `fork:` or `session:`.** These are for embedders (`WithRunVars`, `WithInitialMessage`); on the repository's hosts a run's variables come from its states' `vars` and from `ExecuteWorkflow` `variables`.
 - ⚠️ **The engine does not create the top run's `dir`.** It creates children's folders only.
