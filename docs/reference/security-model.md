@@ -220,9 +220,14 @@ and `update_workflow` write these files), and a scheduled workflow. The
 weaver's file actions write workflow files only inside
 `$LOOM_DATA_DIR/workflows` (and agent and skill files only inside `agents`
 and `skills`): every weaver file action refuses, with `INVALID_PARAMS`, a
-name that is not one plain file name (empty, `.`, `..`, absolute, or with `/`
-or `\`), and a file in the folder that is a symbolic link to a file outside
-it (`configPath`, `pkg/shuttle/builtin/agent_management_paths.go`). `looms
+name that is not one plain file name (empty, `.`, `..`, or with `/`, `\` or
+NUL in it; a `:` between parts that are not empty is allowed, as in
+`research-report:researcher`). The write actions (`create_*`, `update_*`,
+`apply_preset`, `apply_template`) also refuse a file in the folder that is a
+symbolic link to a file outside it, or a link that cannot be resolved; `read`
+and `delete` work on a linked file, and `delete` removes the link, not its
+target (`configPath` and `configWritePath`,
+`pkg/shuttle/builtin/agent_management_paths.go`). `looms
 workflow run` trusts only the file named on its command line: its tool
 states, and those of a child written inline into it, use the agents' tools as
 configured. That file is not trusted when it is in the saved-workflows folder
