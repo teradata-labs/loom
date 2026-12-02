@@ -459,9 +459,9 @@ looms workflow <subcommand> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--approve` | bool | `false` | Approve the pending gate and continue |
-| `--revise` | string | `""` | Request a revision with this feedback |
-| `--reject` | bool | `false` | Reject the pending gate and end the workflow |
+| `--approve` | bool | `false` | Approve the pending gate and continue; for a state machine that parked, take the run up |
+| `--revise` | string | `""` | Request a revision with this feedback; for a state machine that parked, run the state again with it |
+| `--reject` | bool | `false` | Reject the pending gate, or the parked run, and end the workflow |
 | `--workflow-id` | string | `""` | Read the checkpoint stored under this ID in the storage backend, instead of a checkpoint file |
 | `--timeout` | int | `3600` | Execution timeout in seconds |
 | `--suspend-to` | string | `""` | Write the next checkpoint to this file if the run suspends again |
@@ -469,6 +469,38 @@ looms workflow <subcommand> [flags]
 | `--trust` | bool | `false` | As for `run`: resume the file as your own although it is in the saved-workflows folder |
 
 Give exactly one of `--approve`, `--revise` and `--reject`.
+
+When a state machine parks, `looms workflow run` (and `looms workflow resume`,
+when the resumed run parks again) prints why, and what each decision does for
+that reason:
+
+```text
+================================================================================
+⏸  WORKFLOW PARKED — A STEP COULD NOT RUN
+================================================================================
+
+State:  DEV › PROVE
+        The last state is in a child run. Your decision goes to that child.
+Reason: The state could not run. Everything before it is kept.
+Error:  model unreachable
+
+💾 Checkpoint written: dev.checkpoint.pb
+
+Take the run up with one of:
+  looms workflow resume dev.yaml dev.checkpoint.pb --approve
+      Run the state again. Do this when you have dealt with the error.
+  looms workflow resume dev.yaml dev.checkpoint.pb --revise "<feedback>"
+      Run the state again with your feedback.
+  looms workflow resume dev.yaml dev.checkpoint.pb --reject
+      End the run. Nothing more runs.
+```
+
+The `Error:` line is printed only when the checkpoint has an error. The gate's
+question and the output under review are printed only for a gate. A cost-cap
+park offers `--approve` and `--reject` only. The decisions for each reason are
+in [State Machine Workflow Reference, "Bounds and Parks"](workflow-state-machine.md#bounds-and-parks).
+A pipeline's or an iterative workflow's stage gate prints as before
+(`WORKFLOW SUSPENDED — HUMAN REVIEW REQUIRED`, the stage and its question).
 
 The checkpoint of a state machine also carries the engine's record of each
 child run (variable `__records`), so a child that stopped is taken up where

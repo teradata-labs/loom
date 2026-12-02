@@ -153,11 +153,13 @@ Examples:
 	Run:  runWorkflow,
 }
 
-// resumeCmd resumes a workflow suspended at a HITL gate
+// resumeCmd resumes a workflow that stopped with a checkpoint: at a HITL
+// gate, or, for a state machine, at any park.
 var resumeCmd = &cobra.Command{
 	Use:   "resume <workflow-file> [checkpoint-file]",
-	Short: "Resume a workflow suspended at a HITL gate",
-	Long: `Resume a workflow that suspended at a human-in-the-loop gate.
+	Short: "Resume a workflow that suspended at a HITL gate, or a state machine that parked",
+	Long: `Resume a workflow that suspended at a human-in-the-loop gate, or a
+state machine that parked.
 
 When a stage declares a hitl_gate and no interactive prompt is available,
 'looms workflow run' writes a durable checkpoint file and exits. Review the
@@ -166,6 +168,12 @@ gated output, then resume with exactly one decision flag:
   --approve            continue to the next stage
   --revise "feedback"  restart the gate's revise target stage with feedback
   --reject             end the workflow without executing later stages
+
+A state machine also parks on a cost ceiling, a transition bound, a signal
+that nothing routes, a step that could not run, and a child run that parked.
+'looms workflow run' prints the state, the reason and the commands that take
+the run up, each with what it does for that reason. The decisions for each
+reason are in docs/reference/workflow-state-machine.md ("Resume").
 
 For a pipeline or an iterative workflow, the workflow file must be IDENTICAL
 to the one the run started with: the checkpoint records a fingerprint of the
@@ -243,9 +251,9 @@ func init() {
 	runCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
 
 	// Flags for resume command
-	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue")
-	resumeCmd.Flags().BoolVar(&resumeReject, "reject", false, "Reject the pending gate and end the workflow")
-	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback")
+	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue; for a state machine that parked, take the run up")
+	resumeCmd.Flags().BoolVar(&resumeReject, "reject", false, "Reject the pending gate, or the parked run, and end the workflow")
+	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback; for a state machine that parked, run the state again with it")
 	resumeCmd.Flags().StringVar(&resumeWorkflowID, "workflow-id", "", "Resume the checkpoint stored under this workflow ID in the storage backend, instead of a checkpoint file")
 	resumeCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds")
 	resumeCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the next HITL gate checkpoint to this file if the run suspends again")
@@ -383,7 +391,8 @@ func runWorkflow(cmd *cobra.Command, args []string) {
 	handleWorkflowOutcome(rt, filePath, result, err, time.Since(startTime))
 }
 
-// runResume resumes a workflow suspended at a HITL gate.
+// runResume resumes a workflow suspended at a HITL gate, or a state machine
+// that parked for any reason.
 func runResume(cmd *cobra.Command, args []string) {
 	workflowPath := args[0]
 	var checkpointFile string
@@ -437,13 +446,11 @@ func runResume(cmd *cobra.Command, args []string) {
 
 	fmt.Printf("📄 Resuming workflow: %s\n", workflowPath)
 	printPatternSummary(pattern)
-	gate := ckpt.GetPendingGate()
-	fmt.Printf("   Pending gate: stage %d (%s), decision: %s\n",
-		gate.GetStageNumber(), gate.GetStageAgentId(), decision.Action.String())
+	fmt.Println(resumeNotice(ckpt, decision.Action))
 
 	if decision.Action == loomv1.GateAction_GATE_ACTION_REJECT {
 		consumeStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
-		fmt.Printf("\n🛑 Workflow rejected at gate on stage %s. No further stages executed.\n", gate.GetStageAgentId())
+		fmt.Println(rejectedNotice(ckpt))
 		return
 	}
 
@@ -791,8 +798,10 @@ func resumeFinished(err error) bool {
 	return errors.As(err, &rejected)
 }
 
-// writeCheckpointAndPrintGate persists a suspension checkpoint and prints the
-// pending gate with resume instructions.
+// writeCheckpointAndPrintGate persists a suspension checkpoint and prints why
+// the run stopped, with the commands that take it up (renderSuspension): a
+// stage gate for a pipeline or an iterative workflow, any park for a state
+// machine.
 func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt *loomv1.WorkflowCheckpoint) {
 	path := workflowSuspendTo
 	if path == "" {
@@ -805,34 +814,14 @@ func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt 
 		os.Exit(1)
 	}
 
-	gate := ckpt.GetPendingGate()
-	fmt.Println("\n" + strings.Repeat("=", 80))
-	fmt.Println("⏸  WORKFLOW SUSPENDED — HUMAN REVIEW REQUIRED")
-	fmt.Println(strings.Repeat("=", 80))
-	fmt.Printf("\nStage %d (%s) asks:\n\n%s\n", gate.GetStageNumber(), gate.GetStageAgentId(), gate.GetQuestion())
-	output := gate.GetStageOutput()
-	if len(output) > 4000 {
-		output = output[:4000] + "\n... (truncated — full output is in the checkpoint)"
-	}
-	fmt.Println("\n--- Output under review " + strings.Repeat("-", 55))
-	fmt.Println(output)
-	fmt.Println(strings.Repeat("-", 80))
-	fmt.Printf("\n💾 Checkpoint written: %s\n", path)
-	fmt.Println("\nResume with one of:")
 	// --user is part of every command when the run had one: a resume that
 	// leaves it out would look for the stored copy under another tenant.
-	userArg := ""
-	if workflowUser != "" {
-		userArg = " --user " + workflowUser
-	}
-	fmt.Printf("  looms workflow resume %s %s%s --approve\n", workflowPath, path, userArg)
-	fmt.Printf("  looms workflow resume %s %s%s --revise \"<feedback>\"\n", workflowPath, path, userArg)
-	fmt.Printf("  looms workflow resume %s %s%s --reject\n", workflowPath, path, userArg)
-	if storedInBackend {
-		byID := "--workflow-id " + ckpt.GetWorkflowId() + userArg
-		fmt.Printf("\nIf %s is lost, the checkpoint is also stored under workflow ID %s:\n", path, ckpt.GetWorkflowId())
-		fmt.Printf("  looms workflow resume %s %s --approve\n", workflowPath, byID)
-	}
+	fmt.Print(renderSuspension(ckpt, resumeTarget{
+		workflowPath:   workflowPath,
+		checkpointPath: path,
+		user:           workflowUser,
+		stored:         storedInBackend,
+	}))
 }
 
 // printWorkflowResult prints a completed workflow's results (shared by run

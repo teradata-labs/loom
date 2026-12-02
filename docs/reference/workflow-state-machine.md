@@ -271,6 +271,8 @@ The repository's hosts give the executor `AgentTools`: a tool of the first agent
 | Can resume | `looms workflow resume` | No | No |
 | Trust | The operator's own, unless the file is in the saved-workflows folder and `--trust` is not given | Remote | Remote |
 
+**What `looms workflow run` prints for a park.** That the run parked; the state path (`DEV › BUILD` when the run stopped at `BUILD` in the child that `DEV` runs); the reason in words; the checkpoint's `error` when there is one; for a gate only, the question and the output under review; the checkpoint file; and the `looms workflow resume` commands, each with what it does for that reason (the [Resume](#bounds-and-parks) table). For a run that parked in a child, the reason, the error and the question are the child's, because the decision goes to the child. For a cost-cap park the command offers `--approve` and `--reject` only. `looms workflow resume` prints the same text when the resumed run parks again, and names the state path and the reason before it applies a decision.
+
 The detail is in [cli.md, "Running a state machine"](cli.md) and [Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows).
 
 ## Cost and Trace
@@ -345,7 +347,6 @@ spec:
 - ⚠️ **`vocab` and `signal_fields` apply to agent states only.** On a tool or delegate state they are loaded and not read.
 - ⚠️ **REVISE on a cost-cap park does not raise the ceiling.** The state runs again, is paid for, and parks on the cost cap again.
 - ⚠️ **No host in this repository sets starting variables, an opening message, `fork:` or `session:`.** These are for embedders (`WithRunVars`, `WithInitialMessage`); on the repository's hosts a run's variables come from its states' `vars` and from `ExecuteWorkflow` `variables`.
-- ⚠️ **`looms workflow run` prints every park as a gate.** For a park that is not a gate (a cost cap, a bound, an unrouted signal, an error) it prints "Stage 0 () asks:" with an empty question, and prints neither `suspend_reason` nor `error`; the checkpoint holds both.
 - ⚠️ **The engine does not create the top run's `dir`.** It creates children's folders only.
 - ⚠️ **Gate `timeout_seconds` is not enforced on a parked gate** by any host in this repository.
 - ⚠️ **Windows.** The unit tests run on the Windows CI job without `-race`. The live shell test (`TestLiveRun_PublishDeliverValidate`) is skipped there, because `shell_execute` on Windows runs PowerShell.
