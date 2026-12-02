@@ -485,6 +485,11 @@ func TestExecutePatternMarksItsSpanWhenAPatternFails(t *testing.T) {
 			wantErr: "suspended", parked: true},
 		{name: "a pattern of no known type", pattern: &loomv1.WorkflowPattern{},
 			wantErr: "unknown workflow pattern type", marked: true},
+		// A debate goes to the collaboration engine, whose span is the only
+		// workflow.execution span of the run.
+		{name: "a debate with one agent", pattern: &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Debate{
+			Debate: &loomv1.DebatePattern{Topic: "indexes or partitions", AgentIds: []string{"analyst"}, Rounds: 1}}},
+			wantErr: "debate requires at least 2 agents", marked: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
