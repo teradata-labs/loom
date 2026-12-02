@@ -30,8 +30,10 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/catalog"
 	"github.com/teradata-labs/loom/pkg/llm/vercelgateway"
+	"github.com/teradata-labs/loom/pkg/observability"
 )
 
 // memoryDefaultWindow is the window agent memory uses when none is resolved
@@ -204,11 +206,44 @@ func TestServeGatewayAgent_BudgetsAgainstOwnEndpointWindow(t *testing.T) {
 		require.NoError(t, err)
 		mem := agent.NewMemory()
 		agentCfg := serveAgentConfig(&loomv1.AgentConfig{Name: "gw-two-endpoints", Llm: llmCfg}, false)
-		_ = agent.NewAgent(&mockBackend{}, client, agent.WithMemory(mem), agent.WithConfig(agentCfg))
+		// Serve hands every primary to the agent wrapped (agentLLMSet.instrumented).
+		wrapped := llm.NewInstrumentedProvider(client, observability.NewNoOpTracer())
+		_ = agent.NewAgent(&mockBackend{}, wrapped, agent.WithMemory(mem), agent.WithConfig(agentCfg))
 		return sessionBudget(t, mem)
 	}
 	// 128K registers first, then 64K; each agent still sees its own window.
 	assert.Equal(t, 128_000, build(big.URL), "agent on the 128K endpoint")
 	assert.Equal(t, 64_000, build(small.URL), "agent on the 64K endpoint")
 	assert.Equal(t, 128_000, build(big.URL), "agent on the 128K endpoint, built after the 64K one")
+}
+
+// An endpoint with no catalog of its own gets the default window through the
+// serve wrapper, never the window another endpoint lists for the same model
+// (review on #690).
+func TestServeGatewayAgent_OwnEndpointWithoutCatalogKeepsDefaultWindow(t *testing.T) {
+	const model = "acme/two-endpoint-budget"
+	listed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"`+model+`","type":"language","context_window":64000,"max_tokens":8000}]}`)
+	}))
+	defer listed.Close()
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer broken.Close()
+	t.Cleanup(func() { catalog.Register(nil) })
+	isolateGatewayEnv(t)
+
+	build := func(endpoint string) int {
+		server := &Config{LLM: LLMConfig{VercelGatewayEndpoint: endpoint, VercelGatewayAPIKey: testGatewayKey}}
+		llmCfg := &loomv1.LLMConfig{Provider: vercelgateway.ProviderName, Model: model}
+		client, err := createLLMProviderFromProtoConfig(llmCfg, server, zap.L())
+		require.NoError(t, err)
+		mem := agent.NewMemory()
+		agentCfg := serveAgentConfig(&loomv1.AgentConfig{Name: "gw-no-catalog", Llm: llmCfg}, false)
+		wrapped := llm.NewInstrumentedProvider(client, observability.NewNoOpTracer())
+		_ = agent.NewAgent(&mockBackend{}, wrapped, agent.WithMemory(mem), agent.WithConfig(agentCfg))
+		return sessionBudget(t, mem)
+	}
+	require.Equal(t, 64_000, build(listed.URL), "the listing endpoint registers its catalog first")
+	assert.Equal(t, memoryDefaultWindow, build(broken.URL), "an endpoint with no catalog keeps the default window")
 }

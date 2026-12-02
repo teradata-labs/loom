@@ -557,6 +557,14 @@ func (p *InstrumentedProvider) SchedulerScope() string {
 	return ""
 }
 
+// UnwrapProvider returns the provider this wrapper instruments. Callers that
+// need a capability of the concrete client (an endpoint's own model catalog,
+// for one) walk to it through this, because the wrapper only forwards the
+// methods it knows.
+func (p *InstrumentedProvider) UnwrapProvider() llmtypes.LLMProvider {
+	return p.provider
+}
+
 // gatewayAttributePrefix marks LLMResponse metadata a gateway provider
 // reports for the span (llm.ResponseFacts attributes): which upstream served
 // the call, the generation id, whether a fallback was used.

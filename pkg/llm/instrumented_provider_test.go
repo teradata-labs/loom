@@ -516,3 +516,9 @@ func TestInstrumentedProvider_ConcurrentCalls(t *testing.T) {
 	// Verify spans (should have one per call)
 	assert.Equal(t, concurrency, len(tracer.spans))
 }
+
+func TestInstrumentedProvider_UnwrapProvider(t *testing.T) {
+	inner := &mockLLMProvider{name: "inner", model: "m"}
+	p := NewInstrumentedProvider(inner, observability.NewNoOpTracer())
+	assert.Same(t, inner, p.UnwrapProvider().(*mockLLMProvider))
+}

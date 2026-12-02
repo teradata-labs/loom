@@ -4586,8 +4586,11 @@ func (a *Agent) applyGatewayBudgetWindow() {
 	if a.config.MaxContextTokens > 0 || a.llm == nil {
 		return
 	}
-	// A memory manager handed in with its own window (WithMemory) keeps it: it
-	// was set on purpose, and a catalog window must not replace it.
+	// A memory manager handed in with its own window (WithMemory) is not given
+	// a catalog window: it was set on purpose. (A config that sets only
+	// reserved_output_tokens still reaches SetContextLimits(0, reserved) in
+	// NewAgent, which resets the window to the default; that is unchanged from
+	// before the gateway budget.)
 	if a.memory != nil && a.memory.contextWindow() > 0 {
 		return
 	}

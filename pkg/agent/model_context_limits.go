@@ -345,8 +345,18 @@ type endpointCatalogProvider interface {
 // package-level catalog.Lookup answers from whichever registered first. Only an
 // LLM with no endpoint of its own falls back to the package-level lookup.
 func gatewayCatalogEntry(llmProvider LLMProvider, provider, model string) *loomv1.ModelInfo {
-	if ec, ok := llmProvider.(endpointCatalogProvider); ok {
-		return ec.CatalogModel()
+	// Served and registry agents hold the client inside llm.InstrumentedProvider
+	// (and anything else that wraps it), so walk to the client before deciding
+	// it has no endpoint of its own.
+	for p := llmProvider; p != nil; {
+		if ec, ok := p.(endpointCatalogProvider); ok {
+			return ec.CatalogModel()
+		}
+		u, ok := p.(interface{ UnwrapProvider() LLMProvider })
+		if !ok {
+			break
+		}
+		p = u.UnwrapProvider()
 	}
 	return catalog.Lookup(llm.NormalizeProviderName(provider), model)
 }
