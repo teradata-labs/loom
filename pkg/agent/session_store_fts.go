@@ -51,7 +51,7 @@ import (
 // (TestMessagesFTS_StoreAndMigratorOrders in pkg/storage/backend).
 
 // messagesFTSTableDDL creates the index table. initSchema runs it for a new
-// database, and upgradeMessagesFTS runs it again after it drops the table.
+// database, and ensureMessagesFTS runs it again after it drops the table.
 const messagesFTSTableDDL = `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts5 USING fts5(
 		message_id UNINDEXED,
 		session_id UNINDEXED,
