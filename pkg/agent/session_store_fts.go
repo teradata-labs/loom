@@ -72,6 +72,11 @@ type messagesFTSTrigger struct {
 // trigger names the columns the index row holds, so an update of any other
 // column (folded, task_id, cost_usd, ...) does not touch the index.
 //
+// The update trigger has no guard for a stale row at NEW.id, and must not
+// get one "for symmetry" with the insert trigger: it deletes the row at
+// OLD.id, and no statement in Loom changes the id of a message, so NEW.id is
+// OLD.id and the row it writes replaces the one it deleted.
+//
 // The insert trigger first removes any index row at rowid = NEW.id. No row
 // is there when the index is in step. If one is (an index row written out of
 // band, without the triggers), the INSERT would fail with a constraint error
@@ -109,7 +114,11 @@ var messagesFTSTriggers = []messagesFTSTrigger{
 }
 
 // messagesFTSFillSQL writes one index row for each message, keyed by the
-// message id.
+// message id. It is the one statement that fills the index: the rebuild in
+// ensureMessagesFTS and backfillFTS5 both run it. It has no filter on the
+// content, because the sync triggers write a row for a message with no
+// content also (an assistant message that only calls a tool): the index
+// must hold the same rows whichever way it was filled.
 const messagesFTSFillSQL = `
 	INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
 	SELECT id, id, session_id, role, content, timestamp

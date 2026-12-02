@@ -658,8 +658,8 @@ func TestMessagesFTS_FailedUpgradeKeepsOldIndex(t *testing.T) {
 }
 
 // TestMessagesFTS_BackfillKeysByMessageID checks the fill of an empty index
-// on a keyed database: the rows it writes must sit at rowid = id, or the
-// insert trigger would collide with them later.
+// on a keyed database: it must leave the index as the triggers and the
+// rebuild leave it, one row for each message at rowid = id.
 func TestMessagesFTS_BackfillKeysByMessageID(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -678,16 +678,15 @@ func TestMessagesFTS_BackfillKeysByMessageID(t *testing.T) {
 	again := openFTSStore(t, path)
 	assert.Equal(t, []int64{fx.assistantID, fx.otherID}, ftsSearchIDs(t, again.db, "quartz"),
 		"the backfill must index the messages that are left")
-	// The backfill skips a message with no content, as it always did, so the
-	// index holds the three messages that have words.
-	assert.Equal(t, 3, ftsCount(t, again.db, "SELECT COUNT(*) FROM messages_fts5"),
-		"the backfill must write one row for each message with content")
-	assert.Zero(t, ftsCount(t, again.db, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid != message_id"),
-		"every row the backfill writes must have rowid = message id")
+	// The backfill writes what the sync triggers write and what the rebuild
+	// writes: one row for each message, the one with no content included.
+	assert.Equal(t, 1, ftsCount(t, again.db, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid = ?", fx.callID),
+		"the backfill must write a row for the message with no content")
+	assertFTSKeyed(t, again.db)
 
-	// The sync triggers then work on those rows, and on the skipped message.
+	// The sync triggers then work on those rows.
 	_, err = again.db.ExecContext(ctx, "UPDATE messages SET content = 'zircon late' WHERE id = ?", fx.callID)
-	require.NoError(t, err, "an update of the message the backfill skipped must not fail")
+	require.NoError(t, err)
 	assert.Equal(t, []int64{fx.callID}, ftsSearchIDs(t, again.db, "zircon"), "the updated message must be found")
 	assertFTSKeyed(t, again.db)
 }

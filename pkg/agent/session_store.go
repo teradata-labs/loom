@@ -1968,9 +1968,15 @@ type Stats struct {
 	TotalTokens        int
 }
 
-// backfillFTS5 populates the FTS5 index with existing messages.
-// This is a one-time migration operation for databases created before FTS5 was added.
+// backfillFTS5 fills an empty FTS5 index from the messages table.
 // Safe to run multiple times - only inserts if FTS5 is empty.
+//
+// installMessagesFTS, which runs before it, already fills the index of a
+// database that had no keyed triggers. This fill is for the cases it leaves:
+// keyed triggers and an index that was emptied out of band, and the earlier
+// triggers of a database whose upgrade failed. It runs the same statement as
+// the rebuild (messagesFTSFillSQL): one row for each message at rowid = id,
+// a message with no content included, which is what the sync triggers write.
 func (s *SessionStore) backfillFTS5(ctx context.Context) error {
 	// Check if FTS5 already has data
 	var count int
@@ -1983,16 +1989,7 @@ func (s *SessionStore) backfillFTS5(ctx context.Context) error {
 		return nil
 	}
 
-	// Backfill from messages table. Each index row is keyed by its message
-	// id (rowid = id), as the sync triggers require: see session_store_fts.go.
-	query := `
-		INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
-		SELECT id, id, session_id, role, content, timestamp
-		FROM messages
-		WHERE content IS NOT NULL AND content != ''
-	`
-
-	_, err := s.db.ExecContext(ctx, query)
+	_, err := s.db.ExecContext(ctx, messagesFTSFillSQL)
 	if err != nil {
 		return fmt.Errorf("failed to backfill FTS5: %w", err)
 	}
