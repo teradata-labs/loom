@@ -138,12 +138,17 @@ func TestExecuteToolRefusesACallThatNeedsAnApprovalAtOnce(t *testing.T) {
 // setting that allows a tool for one agent: on looms serve the hook bindings
 // and tools.permissions.allowed_tools are server-wide, so the text must not
 // tell the operator to allow the tool "for this agent", and must say that a
-// change to the rule changes it for every agent.
+// change to the rule changes it for every agent. The text must also say what
+// the agent state costs: on looms serve its call holds the run until a person
+// answers or the approval timeout ends, because looms serve gives the chain
+// the blocking resolver (shuttle.NewHITLAskResolver) and no host in this
+// repository parks the turn (WithHITLPark).
 func assertApprovalRemedy(t *testing.T, suggestion string) {
 	t.Helper()
 	for _, part := range []string{
 		"make the step an agent state",
 		"asks for the approval in a session",
+		"On looms serve that call holds the run until a person answers (looms hitl respond) or tools.permissions.timeout_seconds ends (300 s when unset)",
 		"no setting that allows a tool for one agent",
 		"server-wide",
 		"removes the approval for every agent",

@@ -6493,7 +6493,11 @@ const executeToolLateAskReason = "this call needs a person's approval, and a cal
 
 // toolApprovalRemedy is the Suggestion of the refusal ExecuteTool gives for a
 // call that needs a person's approval. It names the narrow route first: an
-// agent state, whose tool call the model makes in a session. It does not say
+// agent state, whose tool call the model makes in a session. It says what
+// that route costs: looms serve gives the chain the blocking resolver
+// (shuttle.NewHITLAskResolver) and does not park the turn (no host in this
+// repository calls WithHITLPark), so the agent state's call holds the run
+// until a person answers or the approval timeout ends. It does not say
 // to allow the tool for one agent, because loom has no such setting. On looms
 // serve one admission chain serves every agent: a tools.hooks binding has a
 // tool scope and a parameter matcher and no agent, so a change to it changes
@@ -6501,6 +6505,7 @@ const executeToolLateAskReason = "this call needs a person's approval, and a cal
 // server-wide too, and it does not answer a hook that asks (the chain
 // combines Deny over Ask over Allow).
 const toolApprovalRemedy = "make the step an agent state: the model's call then asks for the approval in a session, where a person can answer it. " +
+	"On looms serve that call holds the run until a person answers (looms hitl respond) or tools.permissions.timeout_seconds ends (300 s when unset). " +
 	"Loom has no setting that allows a tool for one agent. " +
 	"On looms serve the rule that asks is server-wide (a tools.hooks binding has a tool scope and a parameter matcher, and no agent): to remove or narrow it removes the approval for every agent. " +
 	"tools.permissions.allowed_tools is server-wide too and does not answer a hook that asks"

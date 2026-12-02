@@ -597,7 +597,9 @@ For a state machine, `looms workflow run` does these things:
   to its manager, or, with no manager, the run parks at that state with the
   refusal as its error. To let the step run, make the step an agent state:
   the model's call then asks for the approval in a session, where a person
-  can answer it. Loom has no setting that allows a tool for one agent. The
+  can answer it. On `looms serve` that call holds the run until a person
+  answers (`looms hitl respond`) or `tools.permissions.timeout_seconds` ends
+  (300 s when unset). Loom has no setting that allows a tool for one agent. The
   rule that asks is a `tools.hooks` binding of `looms serve`, and it is
   server-wide (a binding has a tool scope and a parameter matcher, and no
   agent): to remove or narrow it removes the approval for every agent.

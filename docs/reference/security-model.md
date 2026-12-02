@@ -321,10 +321,18 @@ could answer it. An approval that was given for another call does not cover
 it. The engine treats the refusal
 as a tool that failed: the step escalates to its manager, or, with no
 manager, the run parks at that state (`SUSPEND_REASON_ERROR`) with the
-refusal as its error. A resume enters the state again, so make the step an
-agent state first: the model's call then asks for the approval in a session,
-where a person can answer it. Loom has no setting that allows a tool for one
-agent. On `looms serve` one admission chain serves every agent, and a
+refusal as its error. The refusal comes on `looms serve` and in a host that
+sets an admission chain; `looms workflow run` sets none. `looms serve` keeps
+no checkpoint and has no resume call, so there the run must be started again.
+A resume exists only under `looms workflow run` and `looms workflow resume`,
+and in a host that keeps the checkpoint; there a resume enters the state
+again. In each case, make the step an agent state first: the model's call
+then asks for the approval in a session, where a person can answer it. On
+`looms serve` that call goes to the blocking approval resolver (no host in
+this repository parks the turn with `agent.WithHITLPark`), so it holds the
+run until a person answers (`looms hitl respond`) or
+`tools.permissions.timeout_seconds` ends (300 s when unset). Loom has no
+setting that allows a tool for one agent. On `looms serve` one admission chain serves every agent, and a
 `tools.hooks` binding has a tool scope and a parameter matcher, and no agent.
 To remove or narrow the binding removes the approval for every agent and for
 every call a model makes. `tools.permissions.allowed_tools` is server-wide
