@@ -68,11 +68,44 @@ func (a *Agent) beginTurnCount(ctx context.Context, sessionID string) int64 {
 	return turns
 }
 
-// endTurnCount counts the turn and records that this object's copy of the
-// session is current as of the new count.
-func (a *Agent) endTurnCount(ctx context.Context, sessionID string, began int64) {
-	if a.countTurn(ctx, sessionID) {
+// endTurnCount counts the turn as it ends and records the count this object's
+// copy of the session is current as of. holdSessionLease's release calls it.
+// began is the count the session had before this write: the count
+// beginTurnCount read, plus one when the turn was also counted at the lease
+// take. ownTake says that the take's count landed.
+//
+// The end count landed: the copy is current as of began+1.
+//
+// The end count did not land (a store outage that began during the turn) and
+// the take's count did: the store holds began, which this object's own take
+// produced, and the object's memory still says the count from before the
+// take. The copy is recorded as current as of began. Otherwise the object's
+// next turn would read its own take as another holder's turn, drop the copy
+// and load the session from the store, without the rows of this turn that
+// the store refused and that only the copy holds. A turn another holder
+// runs before then moves the stored count past began, so the copy is still
+// dropped when it is stale.
+//
+// Neither count landed, or there is no lease store and the end count is the
+// only one: nothing is recorded, and the stored count did not move. A copy
+// the object held before the turn keeps the count it had, so it is kept. A
+// copy that beginTurnCount dropped as stale and the turn loaded again has no
+// recorded count: the object's next turn loads the session again, without
+// the rows of this turn that the store refused.
+//
+// CountTurn answers nil when no row matched (a session with no row), so
+// ownTake can be true although the store counted nothing, and began is then
+// a count the store does not hold. That holds for the count recorded when
+// the end count lands, too.
+func (a *Agent) endTurnCount(ctx context.Context, sessionID string, began int64, ownTake bool) {
+	switch {
+	case a.countTurn(ctx, sessionID):
 		a.memory.sawTurns(sessionID, began+1)
+	case ownTake && a.memory != nil:
+		// countTurn logged the failure; this line says what was done about it.
+		zap.L().Info("the turn's end count did not land; this copy of the session is kept as of the count taken with the lease",
+			zap.String("session_id", sessionID), zap.Int64("turns", began))
+		a.memory.sawTurns(sessionID, began)
 	}
 }
 

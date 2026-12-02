@@ -110,7 +110,10 @@ func leaseLostError(ctx context.Context, err error) error {
 // whoever runs the session next, and as it ends, so the rows of a holder
 // that outlived its lease are loaded too. The count moves whatever the entry
 // then does: an entry that is refused after the lease (a session that could
-// not be loaded, ErrSessionNotLoaded) is counted too.
+// not be loaded, ErrSessionNotLoaded) is counted too. A release count that
+// does not land after the take's count did (a store outage that begins
+// during the turn) leaves this object's own copy in place: it is recorded
+// as current as of the take's count (endTurnCount).
 func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context.Context, func(), error) {
 	leases := a.leaseStore()
 	// A session first seen during an outage has no stored row, and neither
@@ -141,7 +144,7 @@ func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context
 		// of the session is dropped when another object or process has taken
 		// a turn in it since.
 		turns := a.beginTurnCount(ctx, sessionID)
-		return ctx, func() { a.endTurnCount(context.WithoutCancel(ctx), sessionID, turns) }, nil
+		return ctx, func() { a.endTurnCount(context.WithoutCancel(ctx), sessionID, turns, false) }, nil
 	}
 	ttl := a.sessionLeaseTTL()
 	holder := uuid.NewString()
@@ -224,11 +227,13 @@ func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context
 		releaseCtx, cancelRelease := context.WithTimeout(storeCtx, ttl/3)
 		defer cancelRelease()
 		// The count moves again while the lease is still held, so the count
-		// and the history it stands for change under one lock.
+		// and the history it stands for change under one lock. When this
+		// write does not land and the take's did, the object keeps its copy
+		// as of the take's count (endTurnCount).
 		if counted {
 			turns++
 		}
-		a.endTurnCount(releaseCtx, sessionID, turns)
+		a.endTurnCount(releaseCtx, sessionID, turns, counted)
 		if err := leases.ReleaseSessionLease(releaseCtx, sessionID, holder); err != nil {
 			zap.L().Warn("failed to release session lease; it expires on its own",
 				zap.String("session_id", sessionID), zap.Duration("ttl", ttl), zap.Error(err))

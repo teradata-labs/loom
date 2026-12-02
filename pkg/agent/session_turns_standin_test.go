@@ -221,42 +221,59 @@ func TestTurnCount_LeavesAStandInToTheTurnHolder(t *testing.T) {
 
 // A store outage begins in the middle of a turn: the reply row is refused, the
 // session save fails and the turn's end count does not land. The reply is
-// then in this object's memory only; the store never has it.
+// then in this object's memory only; the store never has it, and nothing
+// stores it later.
 //
 // Without a session lease store the turn is counted at its end only, so the
 // count the store holds is the count this object saw: its copy is kept, and
 // the next turn still shows the model the reply.
 //
 // With a session lease store the count also moved when the lease was taken,
-// and that write landed before the outage. The store's count is then ahead of
-// what this object saw, so its own copy reads as stale: the next turn drops
-// it and loads the session from the store, without the reply the store never
-// had. That is the rule of the turn count (a copy from another count is
-// dropped), applied to the object's own unfinished turn.
+// and that write landed before the outage. The object then records the count
+// its own take produced (endTurnCount), so the store's count is again the
+// count it saw: its copy is kept, with the reply. When another object runs a
+// turn in the session before this object's next turn, the count has moved
+// past that one: the copy is dropped and the session loaded from the store,
+// with the other object's turn and without the reply the store never had.
 func TestTurnCount_AFailedEndCountAndTheObjectsOwnCopy(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		leased bool
+		// otherTurn: another agent object runs a turn in the session after
+		// the outage and before this object's next turn.
+		otherTurn bool
 		// keepsCopy: the object's copy survives into the next turn, with the
 		// reply the store refused.
 		keepsCopy bool
 		// turnsAfterOutage is the stored count after the turn that the outage
 		// cut: one turn counted in full, and the lease take of the second.
 		turnsAfterOutage int64
+		// turnsAtEnd is the stored count after every turn of the case: the
+		// turn after the outage is counted in full, and so is the other
+		// object's.
+		turnsAtEnd int64
 	}{
-		{name: "no session lease store", leased: false, keepsCopy: true, turnsAfterOutage: 1},
-		{name: "session lease store attached", leased: true, keepsCopy: false, turnsAfterOutage: 3},
+		{name: "no session lease store", leased: false, keepsCopy: true, turnsAfterOutage: 1, turnsAtEnd: 2},
+		{name: "session lease store attached", leased: true, keepsCopy: true, turnsAfterOutage: 3, turnsAtEnd: 5},
+		{name: "session lease store attached, another object ran a turn in between", leased: true, otherTurn: true,
+			keepsCopy: false, turnsAfterOutage: 3, turnsAtEnd: 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := turnStore(t)
 			fault := &faultStore{SessionStore: store}
-			llm := &gatedLLM{}
+			llm, llmOther := &gatedLLM{}, &gatedLLM{}
 			opts := []Option{WithName("solo"), WithMemory(NewMemoryWithStore(fault))}
+			// The other object reaches the store itself: the outage is over
+			// when it runs.
+			optsOther := []Option{WithName("solo"), WithMemory(NewMemoryWithStore(store))}
 			if tc.leased {
-				opts = append(opts, WithSessionLeases(&recordingEventLog{}))
+				leases := &recordingEventLog{}
+				opts = append(opts, WithSessionLeases(leases))
+				optsOther = append(optsOther, WithSessionLeases(leases))
 			}
 			a := NewAgent(nil, llm, opts...)
+			other := NewAgent(nil, llmOther, optsOther...)
 
 			_, err := a.Chat(ctx, "s1", "one")
 			require.NoError(t, err, "the first turn runs")
@@ -273,13 +290,19 @@ func TestTurnCount_AFailedEndCountAndTheObjectsOwnCopy(t *testing.T) {
 			release()
 			require.NoError(t, <-done, "the turn answers: a save that fails is logged, not returned")
 
-			assert.Equal(t, []string{"one", "reply to one", "two"}, storedMessageContents(t, store, "s1"),
+			stored := []string{"one", "reply to one", "two"}
+			assert.Equal(t, stored, storedMessageContents(t, store, "s1"),
 				"the store must hold the rows saved before the outage and not the refused reply")
 			assert.Equal(t, tc.turnsAfterOutage, sessionTurnCount(t, store, "s1"), "the end count of the cut turn must not have landed")
 
 			// The store accepts writes again.
 			fault.writeDown.Store(false)
 			fault.countDown.Store(false)
+			if tc.otherTurn {
+				_, err = other.Chat(ctx, "s1", "between")
+				require.NoError(t, err, "the other object's turn runs")
+				stored = append(stored, "between", "reply to between")
+			}
 			_, err = a.Chat(ctx, "s1", "three")
 			require.NoError(t, err, "the turn after the outage runs")
 			seen := llm.lastCall()
@@ -291,10 +314,82 @@ func TestTurnCount_AFailedEndCountAndTheObjectsOwnCopy(t *testing.T) {
 			} else {
 				assert.NotSame(t, before, after, "a copy from another count is dropped and the session loaded from the store")
 				assert.NotContains(t, seen, "reply to two", "the reloaded session holds only what the store has")
+				assert.Contains(t, seen, "reply to between", "the reloaded session must hold the other object's turn")
 			}
 			assert.Contains(t, seen, "reply to one", "the stored history must be shown either way")
-			assert.Equal(t, []string{"one", "reply to one", "two", "three", "reply to three"}, storedMessageContents(t, store, "s1"),
+			assert.Equal(t, append(stored, "three", "reply to three"), storedMessageContents(t, store, "s1"),
 				"the store never gets the refused reply")
+			assert.Equal(t, tc.turnsAtEnd, sessionTurnCount(t, store, "s1"),
+				"every turn after the outage must be counted as usual: at the take and at the release with a lease store, at the end without one")
+		})
+	}
+}
+
+// The count write fails when the lease is taken, so the count does not move
+// at the take. Whether the end count then lands or fails too, the object's
+// copy is kept: no other turn ran in the session.
+//
+// The end count lands: the count the store holds is the one the object
+// records. The end count fails too (the store refuses writes for the whole
+// turn, and the reply row with them): the store's count has not moved, and
+// neither has the count the object saw, so the next turn still shows the
+// model the reply the store refused.
+func TestTurnCount_AFailedBeginCountAndTheObjectsOwnCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// endLands: the store counts again before the turn ends.
+		endLands bool
+		// turnsAfterCut is the stored count after the turn whose take was
+		// not counted: one turn counted in full, and the end of the second
+		// when it landed.
+		turnsAfterCut int64
+	}{
+		{name: "the end count lands", endLands: true, turnsAfterCut: 3},
+		{name: "the end count fails too", endLands: false, turnsAfterCut: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := turnStore(t)
+			fault := &faultStore{SessionStore: store}
+			llm := &gatedLLM{}
+			a := NewAgent(nil, llm, WithName("solo"), WithMemory(NewMemoryWithStore(fault)),
+				WithSessionLeases(&recordingEventLog{}))
+
+			_, err := a.Chat(ctx, "s1", "one")
+			require.NoError(t, err, "the first turn runs")
+			before, ok := a.memory.GetSession("s1")
+			require.True(t, ok, "the session must be cached")
+
+			// The count is down when turn two takes the lease.
+			fault.countDown.Store(true)
+			entered, release := llm.holdNext()
+			done := make(chan error, 1)
+			go func() { _, err := a.Chat(ctx, "s1", "two"); done <- err }()
+			began(t, entered, done)
+			require.Equal(t, int64(2), sessionTurnCount(t, store, "s1"), "the take of turn two must not have been counted")
+			stored := []string{"one", "reply to one", "two"}
+			if tc.endLands {
+				fault.countDown.Store(false)
+				stored = append(stored, "reply to two")
+			} else {
+				fault.writeDown.Store(true)
+			}
+			release()
+			require.NoError(t, <-done, "the turn answers: a count or a save that fails is logged, not returned")
+			assert.Equal(t, stored, storedMessageContents(t, store, "s1"), "the store must hold the rows it accepted")
+			assert.Equal(t, tc.turnsAfterCut, sessionTurnCount(t, store, "s1"), "only a count that landed moves the stored count")
+
+			fault.writeDown.Store(false)
+			fault.countDown.Store(false)
+			_, err = a.Chat(ctx, "s1", "three")
+			require.NoError(t, err, "the next turn runs")
+			after, ok := a.memory.GetSession("s1")
+			require.True(t, ok, "the session must be cached")
+			assert.Same(t, before, after, "the object's own copy must be kept: no other turn ran in the session")
+			assert.Contains(t, llm.lastCall(), "reply to two", "the next turn must show the reply, stored or held in memory")
+			assert.Equal(t, append(stored, "three", "reply to three"), storedMessageContents(t, store, "s1"),
+				"the store holds the next turn's rows after the rows it accepted")
+			assert.Equal(t, tc.turnsAfterCut+2, sessionTurnCount(t, store, "s1"), "the next turn must be counted at its take and at its release")
 		})
 	}
 }

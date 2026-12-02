@@ -921,11 +921,21 @@ session, so the count never drops it: the turn holder replaces it
 (`Memory.ReloadPendingSession`). The count moves for every entry that takes
 the session, also one that is then refused with `ErrSessionNotLoaded`. With a
 lease store the count moves when the lease is taken and again when it is
-released. If the release count does not land (a store outage that begins
-during the turn), the object's own copy is from another count, and its next
-turn loads the session from the store. Rows of that turn that the store
-refused are then no longer in memory. Without a lease store the turn is
-counted at its end only, and the object keeps its copy.
+released. If the release count does not land after the take's count did (a
+store outage that begins during the turn), the object records its copy as
+current as of the count its own take produced (`endTurnCount`). Its next turn
+then keeps the copy, with the rows of the cut turn that the store refused,
+unless another holder ran a turn in the session in between: that turn moves
+the count, so the copy is dropped and the session is loaded from the store.
+The refused rows are in memory only: the model is shown them on later turns
+of that object, and nothing stores them afterwards. If the take's count does
+not land either, nothing is recorded. A copy the object already held is kept.
+A copy that the take dropped as stale and the turn loaded again has no
+recorded count, so the next turn loads the session again, without the refused
+rows. Without a lease store the turn is counted at its end only: a copy the
+object already held is kept, and the same limit holds for a copy the turn
+loaded again. `CountTurn` returns no error for a session with no row, so in
+that case the recorded count is one the store does not hold.
 
 **A failed first save.** A new session is saved when it is created, and that
 save creates its row. When the save fails (a locked or unreachable database),
