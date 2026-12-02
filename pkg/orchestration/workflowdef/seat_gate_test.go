@@ -249,6 +249,18 @@ func TestParseHITLGate(t *testing.T) {
 			stage: gateOf(map[string]interface{}{"timeout_seconds": int64(90), "max_revisions": int32(1), "on_timeout": "fail"}),
 			want:  &loomv1.HITLGate{TimeoutSeconds: 90, MaxRevisions: 1, OnTimeout: loomv1.GateTimeoutAction_GATE_TIMEOUT_ACTION_FAIL},
 		},
+		{
+			// A definition that came through JSON holds its numbers as floats,
+			// and YAML writes a float of a million or more as 2.592e+06.
+			name:  "whole numbers held as floats",
+			stage: gateOf(map[string]interface{}{"timeout_seconds": float64(2592000), "max_revisions": float64(2)}),
+			want:  &loomv1.HITLGate{TimeoutSeconds: 2592000, MaxRevisions: 2},
+		},
+		{
+			name:  "keys written with no value are keys that are not there",
+			stage: gateOf(map[string]interface{}{"timeout_seconds": nil, "max_revisions": nil, "on_timeout": nil}),
+			want:  &loomv1.HITLGate{},
+		},
 		{name: "a gate that is not a mapping", stage: gateOf("yes"), wantErr: "hitl_gate must be an object"},
 		{name: "a quoted timeout", stage: gateOf(map[string]interface{}{"timeout_seconds": "60"}), wantErr: "hitl_gate.timeout_seconds must be an integer, got string"},
 		{name: "a fraction for max_revisions", stage: gateOf(map[string]interface{}{"max_revisions": 1.5}), wantErr: "hitl_gate.max_revisions must be an integer, got float64"},

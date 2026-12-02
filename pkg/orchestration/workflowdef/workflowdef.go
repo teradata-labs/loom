@@ -33,7 +33,10 @@
 // the loaders of the other patterns, are in pkg/orchestration.
 package workflowdef
 
-import "errors"
+import (
+	"errors"
+	"math"
+)
 
 // ErrInvalidWorkflow marks a workflow definition that a loader refuses. Every
 // refusal of LoadStateMachine is one. pkg/orchestration exports it as
@@ -54,4 +57,27 @@ func int32Of(n int64) int32 {
 		return minInt32
 	}
 	return int32(n)
+}
+
+// wholeNumber reads a YAML or JSON value as an integer. A float with no
+// fraction is one: a definition that reached the loader through JSON holds
+// every number as a float64, and YAML writes a float64 of a million or more
+// with an exponent (1e+06), which reads back as a float. A fraction, and a
+// float too large to be exact, are not integers.
+func wholeNumber(v interface{}) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case int64:
+		return n, true
+	case float64:
+		const exact = 1 << 53 // every whole float64 below 2^53 is exact
+		if n != math.Trunc(n) || n < -exact || n > exact {
+			return 0, false
+		}
+		return int64(n), true
+	}
+	return 0, false
 }

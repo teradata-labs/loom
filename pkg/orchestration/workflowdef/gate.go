@@ -53,31 +53,21 @@ func ParseHITLGate(stageMap map[string]interface{}) (*loomv1.HITLGate, error) {
 	gate.RequestType, _ = gateMap["request_type"].(string)
 	gate.ReviseTargetStageId, _ = gateMap["revise_target_stage_id"].(string)
 
-	if raw, ok := gateMap["timeout_seconds"]; ok {
-		switch v := raw.(type) {
-		case int:
-			gate.TimeoutSeconds = int32Of(int64(v))
-		case int32:
-			gate.TimeoutSeconds = v
-		case int64:
-			gate.TimeoutSeconds = int32Of(v)
-		default:
-			return nil, fmt.Errorf("hitl_gate.timeout_seconds must be an integer, got %T", v)
+	if raw, ok := gateMap["timeout_seconds"]; ok && raw != nil {
+		n, whole := wholeNumber(raw)
+		if !whole {
+			return nil, fmt.Errorf("hitl_gate.timeout_seconds must be an integer, got %T", raw)
 		}
+		gate.TimeoutSeconds = int32Of(n)
 	}
-	if raw, ok := gateMap["max_revisions"]; ok {
-		switch v := raw.(type) {
-		case int:
-			gate.MaxRevisions = int32Of(int64(v))
-		case int32:
-			gate.MaxRevisions = v
-		case int64:
-			gate.MaxRevisions = int32Of(v)
-		default:
-			return nil, fmt.Errorf("hitl_gate.max_revisions must be an integer, got %T", v)
+	if raw, ok := gateMap["max_revisions"]; ok && raw != nil {
+		n, whole := wholeNumber(raw)
+		if !whole {
+			return nil, fmt.Errorf("hitl_gate.max_revisions must be an integer, got %T", raw)
 		}
+		gate.MaxRevisions = int32Of(n)
 	}
-	if raw, ok := gateMap["on_timeout"]; ok {
+	if raw, ok := gateMap["on_timeout"]; ok && raw != nil {
 		s, ok := raw.(string)
 		if !ok {
 			return nil, fmt.Errorf("hitl_gate.on_timeout must be a string")

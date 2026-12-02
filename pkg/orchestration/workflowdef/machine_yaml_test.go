@@ -416,6 +416,68 @@ func TestCheckAndLoadAcceptAGoodMachine(t *testing.T) {
 // ChildLoader, keeps what that returns and gives its refusal with the state;
 // with no ChildLoader it refuses the child; CheckStateMachineSpec does not
 // read the child.
+// TestAWholeFloatIsAnInteger: an integer key takes a float that has no
+// fraction. The weaver's create_workflow gets its config as JSON, where every
+// number is a float64, and writes it as YAML, where a float64 of a million or
+// more is written with an exponent (1e+06) and reads back as a float. Before,
+// the strict loader refused such a file ("must be an integer, got the number
+// 1e+06"), which the loader before it had read.
+func TestAWholeFloatIsAnInteger(t *testing.T) {
+	t.Parallel()
+	const spec = `type: state-machine
+entry_state: RUN
+max_transitions: 1e+06
+states:
+  RUN:
+    delegate: {workflow: child, max_parallel: 3.0}
+    hitl_gate: {timeout_seconds: 2.592e+06, max_revisions: 2.0}
+    route: {done: FIN}
+  FIN: {terminal: true}
+`
+	require.NoError(t, CheckStateMachineSpec(specOf(t, spec)), "the check must accept whole numbers written as floats")
+	pattern, err := LoadStateMachine(specOf(t, spec), refuseOther)
+	require.NoError(t, err, "the loader must accept whole numbers written as floats")
+	sm := pattern.GetStateMachine()
+	assert.Equal(t, int32(1000000), sm.GetMaxTransitions(), "max_transitions")
+	run := sm.GetStates()["RUN"]
+	assert.Equal(t, int32(3), run.GetDelegate().GetMaxParallel(), "max_parallel")
+	assert.Equal(t, int32(2592000), run.GetHitlGate().GetTimeoutSeconds(), "timeout_seconds")
+	assert.Equal(t, int32(2), run.GetHitlGate().GetMaxRevisions(), "max_revisions")
+}
+
+// TestWholeNumber: which values an integer key takes.
+func TestWholeNumber(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		value  interface{}
+		want   int64
+		wantOK bool
+	}{
+		{name: "an int", value: 40, want: 40, wantOK: true},
+		{name: "an int32", value: int32(-3), want: -3, wantOK: true},
+		{name: "an int64", value: int64(1) << 40, want: 1 << 40, wantOK: true},
+		{name: "a float with no fraction", value: 40.0, want: 40, wantOK: true},
+		{name: "a million as a float", value: 1e6, want: 1000000, wantOK: true},
+		{name: "a negative whole float", value: -2.0, want: -2, wantOK: true},
+		{name: "a fraction", value: 2.5},
+		{name: "a float too large to be exact", value: 1e300},
+		{name: "not a number", value: math.NaN()},
+		{name: "infinity", value: math.Inf(1)},
+		{name: "a quoted number", value: "40"},
+		{name: "a boolean", value: true},
+		{name: "no value", value: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := wholeNumber(tt.value)
+			assert.Equal(t, tt.wantOK, ok, "whether the value is an integer")
+			assert.Equal(t, tt.want, got, "the integer read")
+		})
+	}
+}
+
 func TestAChildOfAnotherTypeGoesToItsLoader(t *testing.T) {
 	t.Parallel()
 	const withPipeline = "type: state-machine\nentry_state: RUN\nstates:\n  RUN:\n    delegate:\n      workflow: {type: pipeline, no_such_key: 1}\n    route: {done: FIN}\n  FIN: {terminal: true}\n"

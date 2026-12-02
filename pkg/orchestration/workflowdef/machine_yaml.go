@@ -114,16 +114,13 @@ func (s specMap) boolean(key string) (bool, error) {
 
 // integer reads a YAML integer; 0 when the key is not there. A quoted number
 // is a string and is refused: read as 0 it would be the default, with nothing
-// to say so.
+// to say so. A float with no fraction is an integer (wholeNumber).
 func (s specMap) integer(key string) (int32, error) {
 	v, ok := s.value(key)
 	if !ok {
 		return 0, nil
 	}
-	switch n := v.(type) {
-	case int:
-		return int32Of(int64(n)), nil
-	case int64:
+	if n, ok := wholeNumber(v); ok {
 		return int32Of(n), nil
 	}
 	return 0, specError(s.at(key), "must be an integer, got %s", describeYAML(v))

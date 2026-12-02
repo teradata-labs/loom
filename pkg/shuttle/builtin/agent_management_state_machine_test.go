@@ -7,6 +7,7 @@ package builtin
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/teradata-labs/loom/pkg/config"
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"github.com/teradata-labs/loom/pkg/session"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/validation"
@@ -141,4 +143,46 @@ func TestAgentManagementTool_StateMachineIsCheckedByItsLoader(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, string(after), "max_cost_usd: 7", "the update must be written")
 	})
+}
+
+// TestAgentManagementTool_AStateMachineWithALargeIntegerIsCreated: the weaver
+// gets a workflow's config as JSON, so every number in it is a float64, and
+// writes it as YAML, which writes a float64 of a million or more with an
+// exponent (1e+06). The strict state-machine loader refused such a file
+// ("must be an integer, got the number 1e+06"); the loader before it read it.
+func TestAgentManagementTool_AStateMachineWithALargeIntegerIsCreated(t *testing.T) {
+	const body = `{
+		"metadata": {"name": "long"},
+		"spec": {
+			"type": "state-machine",
+			"entry_state": "DO",
+			"max_transitions": 1000000,
+			"states": {
+				"DO": {
+					"agent": {"agent_id": "worker", "instructions": "do it"},
+					"hitl_gate": {"timeout_seconds": 2592000, "max_revisions": 2},
+					"route": {"done": "FIN"}
+				},
+				"FIN": {"terminal": true}
+			}
+		}
+	}`
+	var parsed map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(body), &parsed), "the test's config must parse")
+
+	tool := NewAgentManagementTool()
+	ctx := session.WithAgentID(context.Background(), "weaver")
+	t.Setenv("LOOM_DATA_DIR", t.TempDir())
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "create_workflow", "name": "long", "config": parsed})
+	require.NoError(t, err)
+	require.True(t, result.Success, "a machine whose integers arrived as JSON numbers must be created: %+v", result.Error)
+
+	written, err := os.ReadFile(filepath.Join(config.GetLoomSubDir("workflows"), "long.yaml"))
+	require.NoError(t, err, "create_workflow must write the machine")
+	var file map[string]interface{}
+	require.NoError(t, yaml.Unmarshal(written, &file), "the written file must parse")
+	spec, ok := file["spec"].(map[string]interface{})
+	require.True(t, ok, "the written file must hold a spec")
+	require.NoError(t, workflowdef.CheckStateMachineSpec(spec), "the file the weaver wrote must pass the loader's check")
 }
