@@ -5969,13 +5969,21 @@ func (a *Agent) SessionHasUserTurnWithPrefix(ctx context.Context, sessionID, pre
 // would outlast a rewind that removed the rows it stands for.
 //
 // It is an error to fork onto an id that already has history; a fork happens
-// once, on the turn that would otherwise mint.
+// once, on the turn that would otherwise mint. The target id is claimed in
+// one statement (SessionRowCreator.CreateSessionIfAbsent, on loom's SQLite
+// and Postgres stores), so of several forks onto one id at the same time
+// exactly one copies the parent. The others get the same error as a fork
+// onto an id that exists, and write nothing. A store without that operation
+// is checked and then saved, which leaves a short window for two forks.
 //
-// A fork is whole or it is not there. A copy that fails removes the fork's
-// row and whatever was copied, so the same fork can be made again. And the
-// fork's history is one a provider accepts: a tool call the parent has not
-// answered yet (the parent's turn is running, or parked) is not copied
-// without its result; see forkableHistory.
+// A fork is whole or it is not there. A copy that fails removes the fork
+// (SessionStorage.DeleteSession). On the SQLite store that deletes the row
+// and whatever was copied, so the same fork can be made again. On the
+// Postgres store DeleteSession is a soft delete: the fork no longer loads,
+// but its id stays taken until the row is purged, and a second fork onto it
+// is refused. And the fork's history is one a provider accepts: a tool call
+// the parent has not answered yet (the parent's turn is running, or parked)
+// is not copied without its result; see forkableHistory.
 //
 // Embedder API: in this repository only the state-machine engine calls it,
 // for a seat a host gave a `fork:<agent>` run variable; a host may also call
@@ -6013,28 +6021,40 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error
 		UpdatedAt: now,
 	}
 	history = forkableHistory(history)
-	if err := store.SaveSession(ctx, fork); err != nil {
+	// Claim the target in one statement. The check above and a save are two
+	// steps: two forks onto one id could both pass the check and both copy
+	// the parent. CreateSessionIfAbsent inserts the row or does nothing, so
+	// exactly one caller gets the id. The others are refused as a fork onto
+	// an id that exists is, and they write nothing. A store without it (an
+	// embedder's) keeps the check and the save, and the window between them.
+	creator, claims := store.(SessionRowCreator)
+	if claims {
+		created, err := creator.CreateSessionIfAbsent(ctx, fork)
+		if err != nil {
+			return fmt.Errorf("create fork %q: %w", toID, err)
+		}
+		if !created {
+			return fmt.Errorf("session %q already has history; a fork happens once", toID)
+		}
+	} else if err := store.SaveSession(ctx, fork); err != nil {
 		return fmt.Errorf("create fork %q: %w", toID, err)
 	}
-	// From here the fork has a row. A copy that fails must not leave a part
-	// of a conversation behind under the fork's id: the next attempt would
-	// be refused ("already has history") and a turn in it would run on half
-	// a history. The removal runs also when ctx is the reason the copy
-	// failed, so it has its own bounded context.
+	// From here the fork has a row, and the row is this call's own. A copy
+	// that fails must not leave a part of a conversation behind under the
+	// fork's id: the next attempt would be refused ("already has history")
+	// and a turn in it would run on half a history.
 	defer func() {
-		if err == nil {
-			return
-		}
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
-		defer cancel()
-		if delErr := store.DeleteSession(cleanupCtx, toID); delErr != nil {
-			zap.L().Error("fork: a failed fork could not be removed",
-				zap.String("session_id", toID),
-				zap.String("parent_session_id", fromID),
-				zap.Error(delErr))
-			err = fmt.Errorf("%w (the partial fork %q could not be removed: %v)", err, toID, delErr)
+		if err != nil {
+			err = a.removeFailedFork(ctx, store, fromID, toID, err)
 		}
 	}()
+	if claims {
+		// The save a new session gets: it writes the claimed row again, with
+		// what the store keeps beside the row.
+		if err := store.SaveSession(ctx, fork); err != nil {
+			return fmt.Errorf("create fork %q: %w", toID, err)
+		}
+	}
 	fold, hasFold, err := newestFoldRecord(ctx, store, fromID)
 	if err != nil {
 		return fmt.Errorf("read fork parent %q summary: %w", fromID, err)
@@ -6088,6 +6108,24 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error
 		}
 	}
 	return nil
+}
+
+// removeFailedFork removes the row and the rows of a fork whose copy failed
+// with cause, and returns cause. ForkSession calls it only for a fork whose
+// row this call made. The removal runs also when ctx is the reason the copy
+// failed, so it has its own bounded context. When the removal fails too, the
+// error it returns says so and still wraps cause.
+func (a *Agent) removeFailedFork(ctx context.Context, store SessionStorage, fromID, toID string, cause error) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
+	defer cancel()
+	if delErr := store.DeleteSession(cleanupCtx, toID); delErr != nil {
+		zap.L().Error("fork: a failed fork could not be removed",
+			zap.String("session_id", toID),
+			zap.String("parent_session_id", fromID),
+			zap.Error(delErr))
+		return fmt.Errorf("%w (the partial fork %q could not be removed: %v)", cause, toID, delErr)
+	}
+	return cause
 }
 
 // newestFoldRecord is a session's newest stored fold: the summary a load of

@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -166,6 +167,72 @@ func TestAForkThatFailsLeavesNothingBehind(t *testing.T) {
 	rows, err = store.ListMessagesBySeqRange(ctx, "fork", 0, 1<<62)
 	require.NoError(t, err, "read the fork")
 	assert.Len(t, rows, 8, "the second fork must hold the whole history")
+}
+
+// A fork happens once. When several agent objects fork one parent onto one
+// target id at the same time, exactly one of them copies the parent. The
+// others are refused as a fork onto an id that already has history is, and
+// write nothing: the target holds the parent's rows once. Before the target
+// was claimed in one statement, both callers passed the "is it empty" check
+// and both copied, and the fork had every row twice.
+func TestForksOntoOneTargetAtTheSameTimeCopyTheParentOnce(t *testing.T) {
+	const (
+		rounds  = 25
+		callers = 4
+		turns   = 10
+	)
+	ctx := context.Background()
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "open the store")
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, store.SaveSession(ctx, &Session{ID: "parent", AgentID: "creator", Context: map[string]interface{}{}}),
+		"save the parent session")
+	for turn := 1; turn <= turns; turn++ {
+		k := strconv.Itoa(turn)
+		require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "user", Content: "step " + k}, true), "user row")
+		require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "assistant", Content: "done " + k}, false), "reply row")
+	}
+
+	for round := 0; round < rounds; round++ {
+		target := "fork-" + strconv.Itoa(round)
+		agents := make([]*Agent, callers)
+		for i := range agents {
+			agents[i] = NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection())
+		}
+		errs := make([]error, callers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range agents {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				errs[i] = agents[i].ForkSession(ctx, "parent", target)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		forked := 0
+		for i, e := range errs {
+			if e == nil {
+				forked++
+				continue
+			}
+			assert.ErrorContains(t, e, "already has history", "round %d: caller %d must be refused as a fork onto an id that exists", round, i)
+		}
+		assert.Equal(t, 1, forked, "round %d: exactly one fork may copy the parent", round)
+		rows, err := store.ListMessagesBySeqRange(ctx, target, 0, 1<<62)
+		require.NoError(t, err, "round %d: read the fork", round)
+		require.Equal(t, 2*turns, len(rows), "round %d: the fork holds the parent's rows once", round)
+		for i, m := range rows {
+			want := "step " + strconv.Itoa(i/2+1)
+			if i%2 == 1 {
+				want = "done " + strconv.Itoa(i/2+1)
+			}
+			require.Equal(t, want, m.Content, "round %d: row %d of the fork is in the parent's order", round, i)
+		}
+	}
 }
 
 // A fork taken while the parent's turn is in the middle of a tool call does
