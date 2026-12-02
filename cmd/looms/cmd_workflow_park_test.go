@@ -407,7 +407,7 @@ func TestResumeNotices(t *testing.T) {
 			ckpt:         machineCheckpoint("WRITE", loomv1.SuspendReason_SUSPEND_REASON_GATE),
 			action:       loomv1.GateAction_GATE_ACTION_APPROVE,
 			wantNotice:   "   Parked at: WRITE (a gate), decision: GATE_ACTION_APPROVE",
-			wantRejected: "\n🛑 Workflow rejected at state WRITE, where it parked on a gate. No further states run.",
+			wantRejected: "\n🛑 Workflow rejected at gate on state WRITE. No further states run.",
 		},
 	}
 	for _, tt := range tests {
