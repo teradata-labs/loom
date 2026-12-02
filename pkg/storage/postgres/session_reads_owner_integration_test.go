@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/teradata-labs/loom/pkg/agent"
 )
@@ -52,4 +53,44 @@ func TestSessionReads_AnotherUsersSessionReadsAsMissing(t *testing.T) {
 	turns, err = store.MaxTurn(other, id)
 	require.NoError(t, err)
 	require.Zero(t, turns, "another user read the owner's turn count")
+}
+
+// Run attribution is the owner's. A session is stamped with its run once: a
+// later stamp does not rebind it, and a save that names no run keeps it. The
+// run lists the session for its owner only, and another user's stamp changes
+// nothing. The column is sessions.run_id (migration 000033_session_run_id).
+func TestRunAttribution_ASessionIsStampedOnceForItsOwner(t *testing.T) {
+	pool := migratedAdminPool(t)
+	store := newPGTestSessionStore(pool)
+	owner := ContextWithUserID(context.Background(), testUID("owner"))
+	other := ContextWithUserID(context.Background(), testUID("other"))
+	id, run, later := testUID("run-session"), testUID("run"), testUID("later-run")
+
+	sess := &agent.Session{ID: id, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	require.NoError(t, store.SaveSession(owner, sess), "save the session")
+	t.Cleanup(func() { _ = store.DeleteSession(owner, id) })
+
+	inRun, err := store.SessionsInRun(owner, run)
+	require.NoError(t, err, "list a run nothing was stamped with")
+	require.Empty(t, inRun, "a run with no session lists none")
+
+	require.NoError(t, store.StampRunID(other, id, later), "another user's stamp is not an error")
+	require.NoError(t, store.StampRunID(owner, id, run), "the owner's stamp")
+	require.NoError(t, store.StampRunID(owner, id, later), "a second stamp is not an error")
+	require.NoError(t, store.SaveSession(owner, sess), "a save that names no run")
+
+	inRun, err = store.SessionsInRun(owner, run)
+	require.NoError(t, err, "list the run's sessions")
+	assert.Equal(t, []string{id}, inRun, "the run lists the session it stamped")
+	inRun, err = store.SessionsInRun(owner, later)
+	require.NoError(t, err, "list the later run's sessions")
+	assert.Empty(t, inRun, "a later stamp rebound the session, or another user's stamp landed")
+	inRun, err = store.SessionsInRun(other, run)
+	require.NoError(t, err, "another user lists the run")
+	assert.Empty(t, inRun, "another user read the owner's run")
+
+	loaded, err := store.LoadSession(owner, id)
+	require.NoError(t, err, "load the session")
+	require.NotNil(t, loaded, "the session must load")
+	assert.Equal(t, run, loaded.RunID, "the loaded session names its run")
 }
