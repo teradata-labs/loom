@@ -4165,16 +4165,48 @@ func (s *MultiAgentServer) resolveWorkflowPattern(req *loomv1.ExecuteWorkflowReq
 	return pattern, nil
 }
 
-// workflowFailure maps a failed workflow run to its gRPC status. A state
-// machine whose dir is not in a folder the server allows
+// workflowFailure maps a workflow run that returned an error to its gRPC
+// status. ExecuteWorkflow and StreamWorkflow call it with the run's error.
+//
+// A state machine whose dir is not in a folder the server allows
 // (orchestration.ErrDirNotAllowed), or whose tool state names a tool the
 // server does not let a remote workflow run
 // (orchestration.ErrRemoteToolNotAllowed), is PermissionDenied: the caller may
-// not do that here. Any other workflow the engine refused before any state
-// ran (orchestration.NotWalkable: for example a state machine whose agent has
-// no event log) is FailedPrecondition, because the operator must change the
+// not do that here.
+//
+// A run that parked (orchestration.WorkflowSuspended: a gate, a cost
+// ceiling, a transition bound, a word nothing routes, a step that could not
+// run with no manager) is FailedPrecondition, as a parked session is
+// (resumeStatus). It is not a failure of the server: the run stopped where a
+// person must decide. This server keeps no checkpoint and has no resume
+// path, so the status says where the run parked, that it cannot be resumed
+// here, and how to run it so that it can (orchestration.ParkedRun). The
+// caller must not send the run again as it is: it would run from its first
+// state and park at the same place. The park is logged at Warn, with the
+// execution id and the run id, and not as an error.
+//
+// A stopped child whose record is missing (orchestration.ErrChildRecordMissing)
+// is FailedPrecondition: the run cannot go on until the record is there.
+// Run records too large for a checkpoint (orchestration.ErrRecordsTooLarge)
+// are ResourceExhausted: a size bound was passed, and the run failed where
+// it would have parked.
+//
+// Any other workflow the engine refused before any state ran
+// (orchestration.NotWalkable: for example a state machine whose agent has no
+// event log) is FailedPrecondition, because the operator must change the
 // server's configuration or the workflow; anything else is Internal.
 func (s *MultiAgentServer) workflowFailure(executionID string, err error) error {
+	if parked, ok := orchestration.ParkedRunOf(err); ok {
+		if s.logger != nil {
+			s.logger.Warn("Workflow parked; its checkpoint is not kept by this host, so the run cannot be resumed here",
+				zap.String("execution_id", executionID),
+				zap.String("workflow_id", parked.WorkflowID),
+				zap.Strings("state_path", parked.StatePath),
+				zap.String("reason", parked.Reason.String()),
+				zap.String("park", parked.Where))
+		}
+		return status.Error(codes.FailedPrecondition, parked.NotKeptText())
+	}
 	if s.logger != nil {
 		s.logger.Error("Workflow execution failed",
 			zap.String("execution_id", executionID),
@@ -4183,11 +4215,30 @@ func (s *MultiAgentServer) workflowFailure(executionID string, err error) error 
 	if errors.Is(err, orchestration.ErrDirNotAllowed) || errors.Is(err, orchestration.ErrRemoteToolNotAllowed) {
 		return status.Errorf(codes.PermissionDenied, "workflow refused: %v", err)
 	}
+	if errors.Is(err, orchestration.ErrRecordsTooLarge) {
+		return status.Errorf(codes.ResourceExhausted, "workflow execution failed: %v", err)
+	}
+	if errors.Is(err, orchestration.ErrChildRecordMissing) {
+		return status.Errorf(codes.FailedPrecondition, "workflow cannot go on: %v", err)
+	}
 	var notWalkable *orchestration.NotWalkable
 	if errors.As(err, &notWalkable) {
 		return status.Errorf(codes.FailedPrecondition, "workflow cannot run: %v", err)
 	}
 	return status.Errorf(codes.Internal, "workflow execution failed: %v", err)
+}
+
+// workflowStoredError is the error text the workflow store keeps for a run
+// that returned err. For a run that parked it says that the run parked,
+// where, and that this host cannot resume it (orchestration.ParkedRun); for
+// any other error it is the error's own text. The execution is stored as
+// failed in both cases: the store has no state for a park, and no resume
+// path would read one.
+func workflowStoredError(err error) string {
+	if parked, ok := orchestration.ParkedRunOf(err); ok {
+		return parked.NotKeptText()
+	}
+	return err.Error()
 }
 
 // SetWorkflowEventLogRemedy sets the text that ends a state machine's
@@ -4304,7 +4355,7 @@ func (s *MultiAgentServer) ExecuteWorkflow(ctx context.Context, req *loomv1.Exec
 	result, err := s.executeWorkflowInternalWithProgress(execCtx, executionID, pattern, registry, nil)
 	if err != nil {
 		// Update store with error
-		if updateErr := s.workflowStore.UpdateStatus(executionID, WorkflowStatusFailed, err.Error()); updateErr != nil && s.logger != nil {
+		if updateErr := s.workflowStore.UpdateStatus(executionID, WorkflowStatusFailed, workflowStoredError(err)); updateErr != nil && s.logger != nil {
 			s.logger.Warn("Failed to update workflow status", zap.String("execution_id", executionID), zap.Error(updateErr))
 		}
 		return nil, s.workflowFailure(executionID, err)
@@ -4510,16 +4561,21 @@ func (s *MultiAgentServer) StreamWorkflow(req *loomv1.ExecuteWorkflowRequest, st
 			// Workflow completed
 			if result.err != nil {
 				// Update store with error
-				if updateErr := s.workflowStore.UpdateStatus(executionID, WorkflowStatusFailed, result.err.Error()); updateErr != nil && s.logger != nil {
+				if updateErr := s.workflowStore.UpdateStatus(executionID, WorkflowStatusFailed, workflowStoredError(result.err)); updateErr != nil && s.logger != nil {
 					s.logger.Warn("Failed to update workflow status", zap.String("execution_id", executionID), zap.Error(updateErr))
 				}
 
-				// Send error progress
+				// Send error progress. A run that parked did not fail: the
+				// message says that it parked and where.
+				message := fmt.Sprintf("Workflow failed: %v", result.err)
+				if parked, ok := orchestration.ParkedRunOf(result.err); ok {
+					message = parked.NotKeptText()
+				}
 				if err := stream.Send(&loomv1.WorkflowProgress{
 					ExecutionId: executionID,
 					PatternType: patternType,
 					Progress:    0,
-					Message:     fmt.Sprintf("Workflow failed: %v", result.err),
+					Message:     sanitizeUTF8(message),
 					Timestamp:   time.Now().Unix(),
 				}); err != nil {
 					return err

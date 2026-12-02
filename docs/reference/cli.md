@@ -632,6 +632,28 @@ workflow that names another tool, or whose `dir` is outside
 `workflows.dir_roots`, is refused with `PermissionDenied`. See
 [Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows).
 
+**A parked run can be resumed only on the CLI.** `looms workflow run` keeps
+the checkpoint of a run that parks (a gate, a cost ceiling, a transition
+bound, a word that nothing routes, a step that could not run and has no
+manager), and `looms workflow resume` takes the run up from it. `looms serve`
+and its scheduler keep no checkpoint and have no resume call. When a workflow
+that `ExecuteWorkflow`, `StreamWorkflow` or a schedule runs parks there, the
+run ends:
+
+| What happened | `ExecuteWorkflow` / `StreamWorkflow` status | Stored |
+|---------------|---------------------------------------------|--------|
+| The run parked | `FailedPrecondition`, message `workflow parked: ...` with the place and the reason | status `failed`; the error is the same text |
+| A stopped child's record is missing (`orchestration.ErrChildRecordMissing`) | `FailedPrecondition` | status `failed` |
+| The run records are too large for a checkpoint (`orchestration.ErrRecordsTooLarge`) | `ResourceExhausted` | status `failed` |
+
+The text says that this host does not keep the checkpoint and that the run
+cannot be resumed here. Do not send the same run again: it starts from its
+first state and parks at the same place. The server logs the park at Warn
+with the execution id and the run id (`workflow_id`); a scheduled run's
+history has status `failed` with the same text, and its log line also has
+the schedule id. A pipeline that parks at a stage gate is reported the same
+way. To run a workflow that can park, use `looms workflow run`.
+
 
 ### looms learning
 

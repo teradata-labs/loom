@@ -400,6 +400,23 @@ looms workflow run create-table.yaml
 `--reject` ends the workflow without creating an LLM provider or any agent,
 so it works on a machine with no LLM credentials configured.
 
+### On `looms serve` and the scheduler
+
+⚠️ **Partial** - a gate ends the run there; tests in
+`pkg/server/workflow_park_test.go` and `pkg/scheduler/park_test.go`
+
+Only the CLI keeps a checkpoint and resumes from it. `looms serve`
+(`ExecuteWorkflow`, `StreamWorkflow`) and its scheduler set no inline
+handler, keep no checkpoint and have no resume call. A workflow that reaches
+a gate there, or a state machine that parks for another reason (a cost
+ceiling, a transition bound, a step that could not run and has no manager),
+ends: the caller gets `FailedPrecondition` with a message that begins
+`workflow parked:` and names the place, the stored execution and the
+schedule's history have status `failed` with the same text, and the server
+logs the park at Warn. The stages before the gate have run and are not run
+again by a resume, because there is none: sending the workflow again runs it
+from its start. Run a workflow that has a gate with `looms workflow run`.
+
 ### Resuming when the checkpoint file is lost
 
 ✅ **Available** - tests in `cmd/looms/cmd_workflow_storage_test.go`,
