@@ -1972,7 +1972,16 @@ func (o *Orchestrator) CanWalk(ctx context.Context, pattern *loomv1.WorkflowPatt
 }
 
 // validate rejects a machine that cannot be walked, before anything runs.
+//
+// The checks that need only the definition come first, and are
+// ValidateStateMachine: the YAML loader makes the same ones, so a machine
+// refused here for its definition is refused at load with the same error.
+// The checks after it need the host: what its policy allows, a ToolExecutor
+// and its tools, and each agent and its event log.
 func (e *StateMachineExecutor) validate(ctx context.Context) error {
+	if err := ValidateStateMachine(e.spec); err != nil {
+		return err
+	}
 	// The manager is seated here, when the machine is taken up — started or
 	// resumed — and so for every machine at every depth: a child is taken up
 	// the same way. The children it names are not read for it: how a named
@@ -1983,9 +1992,6 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 		return err
 	}
 	e.pattern = seated
-	if len(e.pattern.GetStates()) == 0 {
-		return fmt.Errorf("state machine has no states")
-	}
 	// What the host allows, checked before any state runs, at every depth: a
 	// child's folder is under its parent's, but a link made inside the
 	// parent's folder can lead out of it. A machine's dir is held to the
@@ -2009,91 +2015,34 @@ func (e *StateMachineExecutor) validate(ctx context.Context) error {
 	if err := e.checkChildTools(ctx, e.pattern, policy, foundByName(ctx), chain); err != nil {
 		return err
 	}
-	entry := e.pattern.GetEntryState()
-	if entry == "" {
-		return fmt.Errorf("state machine has no entry_state")
-	}
-	if _, ok := e.pattern.GetStates()[entry]; !ok {
-		return fmt.Errorf("entry_state %q is not a state in this machine", entry)
-	}
 	if err := validateToolCoverage(e.pattern, e.tools(ctx)); err != nil {
 		return err
 	}
 
-	terminals := 0
-	for name, st := range e.pattern.GetStates() {
-		if st.GetTerminal() {
-			terminals++
-		} else if st.GetBody() == nil {
-			return fmt.Errorf("state %q has no body and is not terminal", name)
-		}
-		if b := st.GetAgent(); b != nil {
-			if b.GetAgentId() == "" {
-				return fmt.Errorf("state %q has an agent body with no agent_id", name)
-			}
-			ag, err := e.orchestrator.GetAgent(ctx, b.GetAgentId())
-			if err != nil {
-				return fmt.Errorf("state %q: %w", name, err)
-			}
-			if !ag.HasEventLog() {
-				return fmt.Errorf("state %q: agent %q: %w; %s", name, b.GetAgentId(), ErrNoEventLog, e.orchestrator.noEventLogRemedy())
-			}
-		}
-		for signal, tr := range st.GetRoute() {
-			if next := tr.GetNextState(); next != "" {
-				if _, ok := e.pattern.GetStates()[next]; !ok {
-					return fmt.Errorf("state %q signal %q routes to unknown state %q", name, signal, next)
-				}
-				if tr.GetEnter() != "" && e.pattern.GetStates()[next].GetDelegate() == nil {
-					return fmt.Errorf("state %q signal %q says where a child takes up, and %q runs no child", name, signal, next)
-				}
-			} else if tr.GetNextTool() == nil {
-				return fmt.Errorf("state %q signal %q has neither a destination nor a tool to compute one", name, signal)
-			}
-		}
-		if gate := st.GetHitlGate(); gate != nil {
-			if target := gate.GetReviseTargetStageId(); target != "" {
-				if _, ok := e.pattern.GetStates()[target]; !ok {
-					return fmt.Errorf("state %q gate names unknown revise target %q", name, target)
-				}
-			}
-		}
+	// Each agent the machine names must exist and have an event log. The
+	// states are read in name order, so the same machine is refused for the
+	// same agent each time.
+	names := make([]string, 0, len(e.pattern.GetStates()))
+	for name := range e.pattern.GetStates() {
+		names = append(names, name)
 	}
-	if terminals == 0 {
-		return fmt.Errorf("state machine has no terminal state — a walk could never end")
+	sort.Strings(names)
+	for _, name := range names {
+		b := e.pattern.GetStates()[name].GetAgent()
+		if b == nil {
+			continue
+		}
+		ag, err := e.orchestrator.GetAgent(ctx, b.GetAgentId())
+		if err != nil {
+			return fmt.Errorf("state %q: %w", name, err)
+		}
+		if !ag.HasEventLog() {
+			return fmt.Errorf("state %q: agent %q: %w; %s", name, b.GetAgentId(), ErrNoEventLog, e.orchestrator.noEventLogRemedy())
+		}
 	}
 	// The agents the machine names are loaded by now, so an executor that
 	// lends their tools (AgentTools) can say which tools it has.
-	if err := validateToolsKnown(e.pattern, e.tools(ctx)); err != nil {
-		return err
-	}
-	return distinctChildIDs(e.pattern)
-}
-
-// distinctChildIDs refuses a machine in which two states that run children
-// could give two different children the same id. A child's id is its parent's
-// id, the state that runs it and its item, joined by "-" (childID), so a state
-// named "RUN-a" and a state "RUN" running an item "a" name the same child. The
-// two would share one record, one set of conversations and one folder. A
-// state that runs children may therefore not be named as another such state
-// followed by "-".
-func distinctChildIDs(sm *loomv1.StateMachinePattern) error {
-	var delegating []string
-	for name, st := range sm.GetStates() {
-		if st.GetDelegate() != nil {
-			delegating = append(delegating, name)
-		}
-	}
-	sort.Strings(delegating)
-	for _, short := range delegating {
-		for _, long := range delegating {
-			if strings.HasPrefix(long, short+"-") {
-				return fmt.Errorf("states %q and %q both run children, and %q is %q followed by \"-\": a child of one could have the id of a child of the other",
-					short, long, long, short)
-			}
-		}
-	}
-	return nil
+	return validateToolsKnown(e.pattern, e.tools(ctx))
 }
 
 // isLoopback reports whether re-entering this state counts toward the stall

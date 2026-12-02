@@ -777,16 +777,16 @@ func convertSwarmPattern(spec map[string]interface{}, logger *zap.Logger) (*loom
 //
 // The graph is checked here rather than at the first bad transition: a route
 // naming a state that does not exist, or a machine with no way to finish, is
-// an authoring mistake and should cost nothing to find.
+// an authoring mistake and should cost nothing to find. The loader refuses
+// what only the YAML can show (a state with two bodies, an edge with both a
+// destination and a tool, a delegate that names no workflow). Everything else
+// the definition shows is ValidateStateMachine's, which the engine also
+// calls.
 func convertStateMachinePattern(spec map[string]interface{}, logger *zap.Logger) (*loomv1.WorkflowPattern, error) {
-	entry, ok := spec["entry_state"].(string)
-	if !ok || entry == "" {
-		return nil, fmt.Errorf("%w: state-machine pattern requires 'entry_state'", ErrInvalidWorkflow)
-	}
-	statesRaw, ok := spec["states"].(map[string]interface{})
-	if !ok || len(statesRaw) == 0 {
-		return nil, fmt.Errorf("%w: state-machine pattern requires a non-empty 'states' map", ErrInvalidWorkflow)
-	}
+	// A missing entry_state or states map is refused below, by
+	// ValidateStateMachine, with the text the engine gives.
+	entry, _ := spec["entry_state"].(string)
+	statesRaw, _ := spec["states"].(map[string]interface{})
 
 	machine := &loomv1.StateMachinePattern{
 		EntryState: entry,
@@ -828,7 +828,6 @@ func convertStateMachinePattern(spec map[string]interface{}, logger *zap.Logger)
 		}
 	}
 
-	terminals := 0
 	for name, raw := range statesRaw {
 		stateMap, ok := raw.(map[string]interface{})
 		if !ok {
@@ -836,17 +835,12 @@ func convertStateMachinePattern(spec map[string]interface{}, logger *zap.Logger)
 		}
 		st := &loomv1.WorkflowState{}
 		st.Terminal, _ = stateMap["terminal"].(bool)
-		if st.Terminal {
-			terminals++
-		}
 
 		bodies := 0
 		if raw, ok := stateMap["agent"].(map[string]interface{}); ok {
 			bodies++
+			// An agent body with no agent_id is refused by ValidateStateMachine.
 			id, _ := raw["agent_id"].(string)
-			if id == "" {
-				return nil, fmt.Errorf("%w: state %q agent body requires 'agent_id'", ErrInvalidWorkflow, name)
-			}
 			// A state's instructions are one text, sent on the seat's first entry.
 			// A spec still written with the two-prompt keys is refused by name, so
 			// a stale file fails here rather than walking with its text missing.
@@ -918,11 +912,11 @@ func convertStateMachinePattern(spec map[string]interface{}, logger *zap.Logger)
 			}
 			st.Body = &loomv1.WorkflowState_Delegate{Delegate: body}
 		}
+		// The message cannot hold two bodies, so the loader refuses them. A
+		// state with no body that is not terminal is refused by
+		// ValidateStateMachine.
 		if bodies > 1 {
 			return nil, fmt.Errorf("%w: state %q declares more than one body", ErrInvalidWorkflow, name)
-		}
-		if bodies == 0 && !st.Terminal {
-			return nil, fmt.Errorf("%w: state %q has no body and is not terminal", ErrInvalidWorkflow, name)
 		}
 
 		if raw, ok := stateMap["vocab"].([]interface{}); ok {
@@ -950,20 +944,12 @@ func convertStateMachinePattern(spec map[string]interface{}, logger *zap.Logger)
 		machine.States[name] = st
 	}
 
-	if _, ok := machine.States[entry]; !ok {
-		return nil, fmt.Errorf("%w: entry_state %q is not a declared state", ErrInvalidWorkflow, entry)
-	}
-	if terminals == 0 {
-		return nil, fmt.Errorf("%w: state machine has no terminal state - a walk could never end", ErrInvalidWorkflow)
-	}
-	for name, st := range machine.States {
-		for signal, tr := range st.Route {
-			if next := tr.GetNextState(); next != "" {
-				if _, ok := machine.States[next]; !ok {
-					return nil, fmt.Errorf("%w: state %q signal %q routes to unknown state %q", ErrInvalidWorkflow, name, signal, next)
-				}
-			}
-		}
+	// Everything the definition alone shows is checked by the function the
+	// engine calls before any state runs, so `looms workflow validate`, a
+	// dry run, a saved workflow that looms serve loads and a run all refuse
+	// the same machine with the same error.
+	if err := ValidateStateMachine(machine); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidWorkflow, err)
 	}
 
 	return &loomv1.WorkflowPattern{
@@ -996,7 +982,8 @@ func parseTransition(raw interface{}) (*loomv1.Transition, error) {
 		}
 		tr.Target = &loomv1.Transition_NextTool{NextTool: tool}
 	default:
-		return nil, fmt.Errorf("transition needs next_state or next_tool")
+		// An edge with neither is refused by ValidateStateMachine, which
+		// names the state and the signal.
 	}
 	tr.Checkpoint, _ = m["checkpoint"].(bool)
 	tr.Enter, _ = m["enter"].(string)

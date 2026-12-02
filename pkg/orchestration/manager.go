@@ -15,7 +15,6 @@
 package orchestration
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -68,14 +67,11 @@ func seated(spec *loomv1.StateMachinePattern, find func(name string) (*loomv1.Wo
 	if seat == "" {
 		return spec, nil
 	}
+	if err := checkLogicSeat(spec); err != nil {
+		return nil, err
+	}
 	sm, _ := proto.Clone(spec).(*loomv1.StateMachinePattern)
-	manager, ok := sm.GetStates()[seat]
-	if !ok {
-		return nil, fmt.Errorf("logic_seat %q is not a state of this loop", seat)
-	}
-	if manager.GetAgent() == nil {
-		return nil, fmt.Errorf("logic_seat %q is not an agent state", seat)
-	}
+	manager := sm.GetStates()[seat]
 	if manager.Route == nil {
 		manager.Route = map[string]*loomv1.Transition{}
 	}

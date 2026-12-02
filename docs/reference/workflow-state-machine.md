@@ -23,6 +23,7 @@ The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`Work
 - [Run Variables](#run-variables)
 - [Bounds and Parks](#bounds-and-parks)
 - [What the Host Provides](#what-the-host-provides)
+  - [Checks Before Any State Runs](#checks-before-any-state-runs)
 - [Cost and Trace](#cost-and-trace)
 - [Example](#example)
 - [Limitations](#limitations)
@@ -70,7 +71,7 @@ Keys of a state:
 | `vocab` | list of signals | For an agent state: the signals it may end with. Empty means the route keys. Read only for agent states. |
 | `hitl_gate` | object | A person's gate after the body, before routing; see [Bounds and Parks](#bounds-and-parks). |
 
-The loader refuses: a missing `entry_state` or `states`, an `entry_state` or route target that is not a state, no terminal state, a state with two bodies, a non-terminal state with none, an agent body without `agent_id`, a tool without `name`, a delegate that names no workflow, an edge with both or neither of `next_state` and `next_tool`, and a gate whose `revise_target_stage_id` is not a state.
+The loader refuses what only the YAML can show: a state with two bodies, a tool without `name`, a delegate that names no workflow, and an edge with both `next_state` and `next_tool`. Every other defect that the definition alone shows is refused by one function, `orchestration.ValidateStateMachine`, which the loader and the engine both call; see [Checks Before Any State Runs](#checks-before-any-state-runs).
 
 ## States and Signals
 
@@ -155,7 +156,7 @@ A delegate state runs another workflow as a child, once or once per item. Each c
 | A child stopped on an unrouted signal | `escalated` | Where it stopped, what that step can end with, and what it said |
 | A child parked for any other reason | The run parks with `SUSPEND_REASON_NESTED` | — |
 
-A child that fails outright, or panics, has the outcome `FAILED`, with the reason appended to the output. A child that already ended is not run again when the state is entered again without a new list, or after a resume. A single child entered by a route is run again each time. Two delegate states whose names could give two children one id (`RUN` and `RUN-a`) are refused before any state runs; a list whose items could do the same stops the step.
+A child that fails outright, or panics, has the outcome `FAILED`, with the reason appended to the output. A child that already ended is not run again when the state is entered again without a new list, or after a resume. A single child entered by a route is run again each time. Two delegate states whose names could give two children one id (`RUN` and `RUN-a`) are refused at load and before any state runs; a list whose items could do the same stops the step.
 
 ## The Manager Seat
 
@@ -170,7 +171,7 @@ What reaches the manager is a message that names the step that escalated (the pa
 
 The manager's own `escalate` is not routed: it parks the run (`SUSPEND_REASON_UNROUTABLE`). A step of the manager that could not run parks with `SUSPEND_REASON_ERROR`. With no manager in the machine, the nearest manager of a machine above hears a child's escalation; with none anywhere, a step that could not run parks the run.
 
-A `logic_seat` that is not a state, or not an agent state, refuses the machine before any state runs. `looms workflow validate` does not check it.
+A `logic_seat` that is not a state, or not an agent state, refuses the machine at load and before any state runs.
 
 ## Edges
 
@@ -183,7 +184,7 @@ An edge is a state name, or an object:
 | `dismiss` | list of names | Conversations to drop from memory: `<run>-<name>`, matched whole, interpolated with `{loom_dir}` and run variables. `"*"` drops every conversation this run opened for its own seats. A name no seat holds is ignored. The history stays in storage, and the next turn of that seat continues it. |
 | `hook` | `{name, params}` | A tool called on the way out. |
 | `checkpoint` | bool | Hands a checkpoint to a host that is a `CheckpointObserver`. No host in this repository is one. |
-| `enter` | string | The destination must be a delegate state. When its (first) child ran to `DONE` before, and this step of the child's machine ran a list whose last child finished, the child is taken up at this step with that last child to run again; otherwise it starts at its entry. A step that is not a delegate state of the child's machine stops the state. |
+| `enter` | string | The destination must be a delegate state: an edge that does not go to one is refused at load and before any state runs. When its (first) child ran to `DONE` before, and this step of the child's machine ran a list whose last child finished, the child is taken up at this step with that last child to run again; otherwise it starts at its entry. A step that is not a delegate state of the child's machine stops the state when it runs; it is not checked earlier. |
 
 The order in which the engine settles a state that has run:
 
@@ -259,6 +260,36 @@ For a delegate state, a REVISE for any reason but `GATE` makes the feedback the 
 | A `WorkflowResolver` | Delegate states that name a workflow | The delegate step cannot run ("this engine was given no way to find a workflow by name"): it escalates or parks with an error |
 | A `HITLHandler` (optional) | Inline gate decisions | Gates park |
 | A `CheckpointObserver` (optional) | Edge checkpoints | `checkpoint: true` does nothing |
+
+### Checks Before Any State Runs
+
+The engine refuses a machine before any state runs (`NotWalkable`), at `Execute`, `Resume` and `CanWalk`. The checks are of two kinds.
+
+**Checks of the definition** need no host. They are `orchestration.ValidateStateMachine(sm)`, and every refusal is an `orchestration.ErrInvalidMachine` with the same text wherever it is made: in the YAML loader (so `looms workflow validate`, `looms workflow run --dry-run`, `looms workflow run`, a saved workflow that `looms serve` or its scheduler loads, and a `workflow_yaml` sent to the MCP bridge), where the error is also an `ErrInvalidWorkflow`; and in the engine (so an inline pattern sent to `ExecuteWorkflow`). A host that builds the proto message itself can call the function.
+
+| Check | Refusal |
+|-------|---------|
+| `logic_seat` names a state, and it is an agent state | `logic_seat "X" is not a state of this loop`, `logic_seat "X" is not an agent state` |
+| The machine has states and an `entry_state` that is one of them | `state machine has no states`, `state machine has no entry_state`, `entry_state "X" is not a state in this machine` |
+| A state that is not terminal has a body | `state "X" has no body and is not terminal` |
+| An agent body has an `agent_id` | `state "X" has an agent body with no agent_id` |
+| An edge has a destination that is a state, or a `next_tool` | `... routes to unknown state "Y"`, `... has neither a destination nor a tool to compute one` |
+| An edge with `enter` goes to a delegate state | `... says where a child takes up, and "Y" runs no child` |
+| A gate's `revise_target_stage_id` is a state | `state "X" gate names unknown revise target "Y"` |
+| The machine has a terminal state | `state machine has no terminal state — a walk could never end` |
+| No two delegate states could give two children one id | `states "RUN" and "RUN-a" both run children, ...` |
+| A child machine written into a delegate state passes all of the above | `state "X" delegated workflow: ...` |
+
+**Checks that need the host** are made by the engine only:
+
+| Check | Needs |
+|-------|-------|
+| `dir` is in the allowed folders; a remote machine's tool states, and those of its children, name only allowed tools | `PatternPolicy` (`workflows.dir_roots`, `workflows.remote_tool_state_tools`) and, for named children, the `WorkflowResolver` |
+| A machine with a tool state, hook or `next_tool` has a `ToolExecutor`, and (with `AgentTools`) one of its agents has each tool | The `ToolExecutor` and the agents |
+| Every agent an agent state names exists and has an event log | The agents |
+| The run was not started with a variable that begins with `__` | The run's starting variables |
+
+A workflow that a delegate state names is not read before the run: it is looked up when the state is entered, and a name that reaches itself is refused then. `looms workflow validate` and `looms workflow run --dry-run` read the named workflows earlier, from the saved-workflows folder (`orchestration.CheckNamedWorkflows`): a name that reaches itself, or a saved workflow that the loader refuses, fails the command. They print one line that names what they did not check: the agents and their event logs, the tools, `dir` against `workflows.dir_roots`, and each named workflow that is not in the folder.
 
 The repository's hosts give the executor `AgentTools`: a tool of the first agent, by agent id, that the machine (or a machine above it) names and that has the tool, run through that agent's admission chain. A call that needs a person's approval is refused at once. Named workflows are found as `<name>.yaml` in the saved-workflows folder (`WorkflowsIn`).
 
@@ -342,7 +373,9 @@ spec:
 - ⚠️ **No resume on `looms serve` or its scheduler.** They keep no checkpoint; a park ends the run (`FailedPrecondition` on `ExecuteWorkflow`). Use `looms workflow run`.
 - ⚠️ **Edge checkpoints are not kept by any host in this repository.** `checkpoint: true` does nothing on `looms workflow run` or `looms serve`.
 - ⚠️ **Model-written variables reach tool parameters unquoted.** A `shell_execute` `command` that names a variable an agent writes runs what the model wrote. Do not put such a variable, or `{loom_message}`, in a shell command.
-- ⚠️ **`looms workflow validate` runs the loader only.** It does not check `logic_seat`, event logs, agents, tools, `enter` destinations, or child ids; `looms workflow run` checks these before any state runs.
+- ⚠️ **`looms workflow validate` does not check what needs the host.** It checks the definition as the engine does, and the named workflows that are in the saved-workflows folder. It does not check that the agents exist and have an event log, that the tools exist and are allowed, or `dir` against `workflows.dir_roots`; `looms workflow run` checks these before any state runs. Its output names them in one line.
+- ⚠️ **`looms validate file` and the weaver's `create_workflow` and `update_workflow` do not make these checks.** They use `pkg/validation`, which checks only that a state machine has `entry_state` and a non-empty `states`. A machine they accept can be refused when it is loaded.
+- ⚠️ **The step an edge's `enter` names is checked only when the state runs.** An `enter` that names a step the child's machine does not have, or one that runs no children, stops the delegate state then (an escalation, or a park with an error).
 - ⚠️ **The loader ignores keys it does not know** (a misspelled `rout:` is no route), and reads a quoted number as 0.
 - ⚠️ **`vocab` and `signal_fields` apply to agent states only.** On a tool or delegate state they are loaded and not read.
 - ⚠️ **REVISE on a cost-cap park does not raise the ceiling.** The state runs again, is paid for, and parks on the cost cap again.

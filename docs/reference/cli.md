@@ -612,6 +612,23 @@ looms workflow validate examples/reference/workflows/state-machine/workflows/not
 looms workflow run examples/reference/workflows/state-machine/workflows/note-and-check.yaml
 ```
 
+`looms workflow validate` and `looms workflow run --dry-run` make, for a state
+machine, every check of the definition that the engine makes before any state
+runs (`orchestration.ValidateStateMachine`; the list is in
+[Checks Before Any State Runs](workflow-state-machine.md#checks-before-any-state-runs)).
+They also read the workflows that its delegate states name from
+`$LOOM_DATA_DIR/workflows`: a name that reaches itself through the workflows
+it delegates to, or a saved workflow that the loader refuses, fails the
+command. They start no agent and no tool. For a state machine the output ends
+with one line that names what was not checked, because it needs the host:
+
+```text
+   Not checked, because it needs the host (`looms workflow run` checks it before any state runs): that each agent exists and has an event log, that each tool exists and is allowed, and `dir` against workflows.dir_roots. The machine names no child workflow.
+```
+
+The line names each child workflow that was read and checked, and each one
+that is not in the folder and so was not checked.
+
 For a state machine, `looms workflow run` does these things:
 
 - It gives every agent an execution log, with no setting. A state machine

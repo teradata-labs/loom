@@ -110,6 +110,15 @@ Checks:
 - Required fields (apiVersion, kind, metadata.name, spec.type)
 - Pattern-specific fields
 - Nested workflow patterns (for conditional branches)
+- For a state machine: every check the engine makes before any state runs
+  that needs only the definition (the manager seat, the entry state, the
+  routes, the gates, the terminal state, the ids of children), and the
+  workflows its delegate states name, as far as they are in the
+  saved-workflows folder ($LOOM_DATA_DIR/workflows)
+
+For a state machine the output names, in one line, what was not checked
+because it needs the host: agents, event logs, tools and folders.
+'looms workflow run' checks those before any state runs.
 
 Exit codes:
   0 - Workflow is valid
@@ -275,12 +284,66 @@ func runValidate(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
+	// The loader has made every check of a state machine that needs only its
+	// definition. The workflows it names are read from the saved-workflows
+	// folder here; what needs a host is named in one line.
+	notChecked, err := checkWithoutHost(context.Background(), pattern, savedWorkflowsDir())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ Validation failed: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Print success
 	fmt.Printf("✅ Workflow is valid: %s\n", filePath)
 	fmt.Printf("   Pattern type: %T\n", pattern.Pattern)
 
 	// Show pattern details
 	printPatternSummary(pattern)
+	if notChecked != "" {
+		fmt.Println(notChecked)
+	}
+}
+
+// namedWorkflowCheckTimeout bounds the read of the saved workflows that a
+// state machine names, in `looms workflow validate` and a dry run.
+const namedWorkflowCheckTimeout = 30 * time.Second
+
+// checkWithoutHost makes the checks of a state machine that `looms workflow
+// validate` and `looms workflow run --dry-run` can make with no agents, no
+// tools and no storage, beyond the loader's own: it reads the workflows the
+// machine's delegate states name from savedDir, the folder a run finds them
+// in, and refuses a name that reaches itself and a named workflow the loader
+// refuses (orchestration.CheckNamedWorkflows). The read parses YAML files in
+// that folder by bare name and runs nothing. It returns one line that says
+// what was not checked, because it needs the host; the line is empty for a
+// pattern that is not a state machine.
+func checkWithoutHost(ctx context.Context, pattern *loomv1.WorkflowPattern, savedDir string) (string, error) {
+	sm := pattern.GetStateMachine()
+	if sm == nil {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, namedWorkflowCheckTimeout)
+	defer cancel()
+	named, err := orchestration.CheckNamedWorkflows(ctx, sm, orchestration.WorkflowsIn(savedDir), func(err error) bool {
+		return errors.Is(err, orchestration.ErrWorkflowNotFound)
+	})
+	if err != nil {
+		return "", err
+	}
+	line := "   Not checked, because it needs the host (`looms workflow run` checks it before any state runs): " +
+		"that each agent exists and has an event log, that each tool exists and is allowed, and `dir` against workflows.dir_roots."
+	switch {
+	case len(named.Found) == 0 && len(named.NotFound) == 0:
+		line += " The machine names no child workflow."
+	case len(named.NotFound) == 0:
+		line += fmt.Sprintf(" Named child workflows read from %s and checked: %s.", savedDir, strings.Join(named.Found, ", "))
+	case len(named.Found) == 0:
+		line += fmt.Sprintf(" Named child workflows not found in %s, so not checked: %s.", savedDir, strings.Join(named.NotFound, ", "))
+	default:
+		line += fmt.Sprintf(" Named child workflows read from %s and checked: %s; not found there, so not checked: %s.",
+			savedDir, strings.Join(named.Found, ", "), strings.Join(named.NotFound, ", "))
+	}
+	return line, nil
 }
 
 // savedWorkflowsDir is the folder of saved workflows: where a delegate
@@ -362,7 +425,15 @@ func runWorkflow(cmd *cobra.Command, args []string) {
 
 	// Dry-run mode
 	if workflowDryRun {
+		notChecked, err := checkWithoutHost(context.Background(), pattern, savedWorkflowsDir())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "❌ Dry-run failed: %v\n", err)
+			os.Exit(1)
+		}
 		fmt.Println("\n✅ Dry-run successful (workflow not executed)")
+		if notChecked != "" {
+			fmt.Println(notChecked)
+		}
 		return
 	}
 	trusted := workflowTrust(filePath)
