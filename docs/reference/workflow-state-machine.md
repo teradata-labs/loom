@@ -1,0 +1,361 @@
+# Workflow State Machine Reference
+
+**Version**: v1.4.0 (the pattern is listed under "Unreleased" in `CHANGELOG.md`)
+
+**Status**: ⚠️ Partial. The engine walks, parks and resumes a machine, with tests, in `pkg/orchestration`. A parked run can be resumed only by `looms workflow resume`; `looms serve` and its scheduler keep no checkpoint. See [Limitations](#limitations).
+
+**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration` passes with no race reported; the package's statement coverage is 85.9% (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
+
+A `state-machine` workflow is a graph of named states. A run walks it: it runs a state, reads the signal the state ends with, looks the signal up in the state's `route` table, and goes to the state the route names. The same state may be visited any number of times. A move is a map lookup: it makes no LLM call. Models run only inside agent states.
+
+The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`WorkflowPattern.state_machine`, field 11). The YAML loader is `convertStateMachinePattern` in `pkg/orchestration/workflow_config.go`; the engine is `StateMachineExecutor` in `pkg/orchestration/state_machine_executor.go`, `delegate.go`, `manager.go` and `tool_state.go`.
+
+## Table of Contents
+
+- [Quick Reference](#quick-reference)
+- [Machine Keys](#machine-keys)
+- [States and Signals](#states-and-signals)
+- [Agent States](#agent-states)
+- [Tool States](#tool-states)
+- [Delegate States](#delegate-states)
+- [The Manager Seat](#the-manager-seat)
+- [Edges](#edges)
+- [Run Variables](#run-variables)
+- [Bounds and Parks](#bounds-and-parks)
+- [What the Host Provides](#what-the-host-provides)
+- [Cost and Trace](#cost-and-trace)
+- [Example](#example)
+- [Limitations](#limitations)
+- [See Also](#see-also)
+
+## Quick Reference
+
+| Aspect | Behavior |
+|--------|----------|
+| Pattern type | `spec.type: state-machine` |
+| Required | `entry_state`, a non-empty `states` map, at least one `terminal: true` state |
+| State kinds | agent, tool, delegate (exactly one body), or terminal (a body is optional) |
+| Signal | The last line of a state's output that is not blank and not a code fence, or the `signal` field of a JSON object that ends the output. Compared in lower case, with surrounding spaces and trailing `.` or `!` removed |
+| Unrouted signal | The run parks (`SUSPEND_REASON_UNROUTABLE`), or bubbles in a nested run (`bubble_signals`) |
+| Done convention | A child machine that ends in the terminal state `DONE` (any case) is done (`DoneTerminal`); its parent hears the signal `done` (`DoneSignal`) |
+| Manager | `logic_seat` names an agent state that hears every escalation a step does not route itself, and can send the walk back to any step by name |
+| Bounds | `max_transitions` (default 100), `max_cost_usd` (0 = no cap), a gate per state |
+| Parks | gate, unroutable, cost cap, transition bound, nested, bubbled, error |
+| Resume | On the machine as defined at resume time; the checkpoint holds no copy or fingerprint of it |
+
+## Machine Keys
+
+Keys under `spec:`. Numbers must be YAML numbers: a quoted number such as `"5"` reads as 0, the default.
+
+| Key | Type | Default | What the engine does |
+|-----|------|---------|----------------------|
+| `entry_state` | string | required | The state the walk starts in. Must be a key of `states`. |
+| `states` | map of name → state | required | The graph. State names are case-sensitive. |
+| `max_transitions` | int | 100 when unset or ≤ 0 | Bound on entries into one loopback state; see [Bounds and Parks](#bounds-and-parks). |
+| `loopback_states` | list of state names | empty = every state | The states whose entries count toward `max_transitions`. |
+| `max_cost_usd` | number | 0 = no cap | Cost ceiling for the whole run, children included. |
+| `dir` | string | empty | The run's folder: `{loom_dir}`, the base of `agent_dir` and of each child's folder. Held to the host's allowed folders. A relative value is placed under the first allowed folder. The engine does not create it. |
+| `agent_dir` | string | empty | Where agent states work. Interpolated with `{loom_dir}`, `{loom_run}` and run variables; see [Agent States](#agent-states). |
+| `logic_seat` | string | empty | The manager state; see [The Manager Seat](#the-manager-seat). |
+| `signal_fields` | map of signal → list of field names | empty | Fields an agent state's JSON signal object must carry for that signal. |
+| `bubble_signals` | list of signals | empty | Signals that, unrouted in a nested run, park and rise to the run that started it (`SUSPEND_REASON_BUBBLED`). Ignored at the top. |
+
+Keys of a state:
+
+| Key | Type | What the engine does |
+|-----|------|----------------------|
+| `agent` / `tool` / `delegate` | object | The body. A non-terminal state needs exactly one. |
+| `terminal` | bool | Ends the run in this state. `route` is ignored. A terminal state with a body runs the body first. |
+| `route` | map of signal → edge | The legal routes. Keys are lower-cased at load. An edge is a state name, or an object ([Edges](#edges)). |
+| `vocab` | list of signals | For an agent state: the signals it may end with. Empty means the route keys. Read only for agent states. |
+| `hitl_gate` | object | A person's gate after the body, before routing; see [Bounds and Parks](#bounds-and-parks). |
+
+The loader refuses: a missing `entry_state` or `states`, an `entry_state` or route target that is not a state, no terminal state, a state with two bodies, a non-terminal state with none, an agent body without `agent_id`, a tool without `name`, a delegate that names no workflow, an edge with both or neither of `next_state` and `next_tool`, and a gate whose `revise_target_stage_id` is not a state.
+
+## States and Signals
+
+| Kind | Produces its signal from | Cost |
+|------|--------------------------|------|
+| agent | The model's reply | The turn's tokens and calls |
+| tool | The tool's output text (the `stdout`, `output`, `content`, `text` or `result` field of a map result; else the whole result) | None |
+| delegate | How its children ended ([Delegate States](#delegate-states)) | What the children spent |
+| terminal | No signal: the run ends | None |
+
+A signal is a bare word on the last line, or a JSON object that ends the output (it may span up to 200 lines):
+
+```text
+The draft covers the three cases.
+{"signal": "drafted", "summary": "three cases", "vars": {"draft": "v2"}}
+```
+
+The engine reads `signal` to route and `vars` to set [run variables](#run-variables). Everything above the signal, plus the object's other fields (here `summary`, as indented JSON), is the message handed to the next state (`{loom_message}`, and the "message in flight" of the next agent turn). For a tool state, `vars` may set any name that does not begin with `__`.
+
+**Unusable answers (agent states only).** The engine sends an answer back to the agent once, with the line it read and what is wrong, when the signal is outside the state's vocabulary and not routed, or when a signal in `signal_fields` lacks a field. Still unusable, the answer becomes the state's `escalate`. A signal inside the vocabulary that the route does not name is the step's own choice: it is not sent back.
+
+**Unrouted signals.** A signal the route does not name parks the run with `SUSPEND_REASON_UNROUTABLE`. In a nested run, a signal listed in `bubble_signals` parks with `SUSPEND_REASON_BUBBLED` instead. In a managed machine, `escalate` is routed to the manager ([The Manager Seat](#the-manager-seat)).
+
+**The way out.** Every agent state may end with `escalate`. The engine adds it to the state's legal signals, ends every agent turn that has legal signals with their list (and the `signal_fields` each needs), and appends an instruction on how to escalate to the instructions of every agent state that has a route or a vocabulary, except the manager.
+
+**A step that could not run.** For example a failed model call, a failed tool (an error, or a result with `Success: false`), a list or budget a delegate cannot use, or an `agent_dir` it cannot place: in a machine with a manager here or above, the engine records the failure as the step's `escalate` (`escalated` for a delegate state) and routes it. Otherwise, and for the manager's own step, the run parks with `SUSPEND_REASON_ERROR` and the checkpoint's `error`.
+
+## Agent States
+
+| Key | Type | Default | What the engine does |
+|-----|------|---------|----------------------|
+| `agent_id` | string | required | The agent. It must have an event log. |
+| `instructions` | string | empty | Sent on every turn of this state, after the line `Step <STATE>`. Interpolated with `{loom_dir}`, `{loom_state}`, `{loom_message}`, `{loom_run}` and run variables. |
+| `session_key_suffix` | string | empty | Appended to the conversation id: `<run>-<agent_id>-<suffix>`. Interpolated with `{loom_dir}` and run variables, so `"{suite}"` gives one conversation per suite. |
+| `fork_of` | string | empty | An agent id of this run. On this seat's first turn, the engine copies the conversation `<run>-<fork_of>` and continues it. A parent that does not exist is a cold start, not an error. |
+
+`mint_prompt` and `resume_prompt` are refused at load; the key is `instructions`.
+
+**Conversations.** A seat's conversation is `<run>-<agent_id>`, plus `-<suffix>`. It has no state in its id, so one agent used by several states keeps one conversation across them and across visits. Two states share a conversation by naming the same agent and suffix. A run variable `session:<agent_id>` puts the agent in that existing conversation instead; `fork:<agent_id>` names the conversation to copy and wins over `fork_of`. If another turn holds the conversation, the step tries again every 2 seconds until the run is stopped.
+
+**What a turn carries.** `Step <STATE>`, the instructions, the way out, the message in flight, a person's revision feedback, the working folder (`agent_dir`), and the legal signals. An answer that is sent back replaces the whole prompt with the send-back text. The texts come from the prompt registry (`prompts/orchestration/state_machine.yaml`), with Go defaults.
+
+**`agent_dir`.** A relative value is placed under `dir`, and stops the step when the run has no `dir`. An absolute value must be `dir`, a folder the run was started with, or below one of those. Both are held to the host's allowed folders after symlinks are resolved. A placeholder the run cannot fill stops the step. The turn's tools start in that folder.
+
+## Tool States
+
+| Key | Type | Default | What the engine does |
+|-----|------|---------|----------------------|
+| `name` | string | required | A tool, by its registered name, run through the host's `ToolExecutor`. |
+| `params` | map of string → value | empty | Arguments. Values become strings and are interpolated with the reserved names and run variables. |
+
+Every call also receives `loom_dir`, `loom_state`, `loom_signal` (empty for a tool state body), `loom_message` (the message the state was entered with) and `loom_run` as parameters. Interpolation reads the text once: a value put in is not read again. Values are put in as plain text, with no quoting: see [Limitations](#limitations).
+
+A machine with a tool state, hook or `next_tool` and no `ToolExecutor` is refused before any state runs. With the hosts' executor (`AgentTools`), a tool that none of the machine's agents has is refused before any state runs too.
+
+## Delegate States
+
+A delegate state runs another workflow as a child, once or once per item. Each child has its own run id, `<parent-run>-<STATE>[-<item>]`, its own conversations, folder and budget.
+
+| Key | Type | Default | What the engine does |
+|-----|------|---------|----------------------|
+| `workflow` | object or string | required | An object is the child's spec, written in place (with its own `type:`). A string is a saved workflow's name, looked up through the host each time the state is entered. A name that reaches itself through its children is refused with the chain. |
+| `items_key` | string | empty = one child | The field of a signal object that carries the list. |
+| `step` | bool | false | Run one entry per entry into the state. |
+| `max_parallel` | int | 0 = 8 (`DefaultMaxParallelChildren`) | Children running at once. The rest wait, in list order. |
+| `min_budget_usd` | number | 0 | With `max_cost_usd` set: the least share a child may get. Below it the step stops. |
+| `dir_template` | string | empty = the parent's folder | The child's folder below the parent's `dir`; `{item}` is the item. |
+| `vars` | map | empty | Constants every child gets; values are interpolated with `{loom_run}` and the parent's variables. A list entry's field of the same name overrides it. |
+| `inherit` | list of names | empty | The parent's variables handed to every child, as the parent holds them when the child starts. Names that begin with `__` are never handed down. |
+
+**The list.** A list is a field of the JSON signal object of an agent or tool state, under the name some delegate state gives as `items_key`. It is stored for every delegate state with that `items_key`. It is a string of items separated by commas or new lines, or a JSON array of strings and `{"item": …, "dir": …, <field>: …}` objects. An array that cannot be read, an entry with no `item`, an `item` or `dir` that is an object, array or boolean, or a `dir` that is a number stops the step before any child runs. A new list starts a new walk over it; re-entering without one continues. An empty list ends the state with `fanned`.
+
+**What each child gets.** The variables its parent's run was started with, the `inherit` names, the `vars` constants, and `item`. These are the child's starting variables: its models cannot overwrite them. The first child opens with the message the parent state was entered with; with `max_parallel: 1`, each later child opens with what the one before it said. A child's folder is created (`0750`). A child gets `min(its own max_cost_usd, (parent's ceiling − spent) / children still to run)`, settled once for the list.
+
+**The signal it ends with.**
+
+| Case | Signal | Output (the next state's message) |
+|------|--------|-----------------------------------|
+| One child (no `items_key`) | The child's terminal name, lower-cased (`done` for `DONE`). A terminal other than `DONE` that the state does not route becomes `escalated`. | The terminal, plus what the child's last step said when it was not done |
+| A list | `fanned`; or the shared terminal when every child ended the same way and the state routes it | One `<item>=<terminal>` per line |
+| `step: true` | `stepped` when the entry ended `DONE`; else its terminal, or `escalated`. With no entry left, as for a list | `<item>=<terminal>` |
+| A child stopped on an unrouted signal | `escalated` | Where it stopped, what that step can end with, and what it said |
+| A child parked for any other reason | The run parks with `SUSPEND_REASON_NESTED` | — |
+
+A child that fails outright, or panics, has the outcome `FAILED`, with the reason appended to the output. A child that already ended is not run again when the state is entered again without a new list, or after a resume. A single child entered by a route is run again each time. Two delegate states whose names could give two children one id (`RUN` and `RUN-a`) are refused before any state runs; a list whose items could do the same stops the step.
+
+## The Manager Seat
+
+`logic_seat` names an agent state. When the machine is taken up (started or resumed, at any depth), the engine adds to a copy of the spec:
+
+- For every agent and tool state: a route `escalate` → the manager, unless the state routes `escalate` itself. For every delegate state: `escalated` → the manager.
+- For a delegate state with one child: a route to the manager for each terminal of the child other than `DONE`.
+- For the manager: one route per agent, tool and delegate state, keyed by the state's name in lower case. The manager ends with `{"signal": "build"}` to send the walk to `BUILD`.
+- In the manager's instructions: a map of the steps in walk order, with the word for each and the first line of each agent step's instructions.
+
+What reaches the manager is a message that names the step that escalated (the path, for a step deep in children), the words that step can end with, the word that sends the walk back to it, and what it said. A child that stopped is kept where it stopped; sent back to its delegate state, it is taken up at the step that stopped.
+
+The manager's own `escalate` is not routed: it parks the run (`SUSPEND_REASON_UNROUTABLE`). A step of the manager that could not run parks with `SUSPEND_REASON_ERROR`. With no manager in the machine, the nearest manager of a machine above hears a child's escalation; with none anywhere, a step that could not run parks the run.
+
+A `logic_seat` that is not a state, or not an agent state, refuses the machine before any state runs. `looms workflow validate` does not check it.
+
+## Edges
+
+An edge is a state name, or an object:
+
+| Key | Type | What the engine does |
+|-----|------|----------------------|
+| `next_state` | string | The destination. |
+| `next_tool` | `{name, params}` | A tool whose signal is the destination's exact name. A name that is not a state is an error. |
+| `dismiss` | list of names | Conversations to drop from memory: `<run>-<name>`, matched whole, interpolated with `{loom_dir}` and run variables. `"*"` drops every conversation this run opened for its own seats. A name no seat holds is ignored. The history stays in storage, and the next turn of that seat continues it. |
+| `hook` | `{name, params}` | A tool called on the way out. |
+| `checkpoint` | bool | Hands a checkpoint to a host that is a `CheckpointObserver`. No host in this repository is one. |
+| `enter` | string | The destination must be a delegate state. When its (first) child ran to `DONE` before, and this step of the child's machine ran a list whose last child finished, the child is taken up at this step with that last child to run again; otherwise it starts at its entry. A step that is not a delegate state of the child's machine stops the state. |
+
+The order in which the engine settles a state that has run:
+
+1. A terminal state ends the run.
+2. `vars` from the signal object are applied.
+3. An unrouted signal in a nested run that is in `bubble_signals` parks the run (bubbled).
+4. The route is looked up; an unrouted signal parks the run (unroutable).
+5. `dismiss`, then `hook` (with `loom_signal` and `loom_message` set to the signal and the state's whole output), then `next_tool`. A failed hook or `next_tool` is the step's escalation, or parks the run with an error.
+6. A list in the output is stored; the message for the next state is set.
+7. `checkpoint`, when a host keeps it.
+8. The host's observers hear the move; the bounds are counted.
+
+The gate runs before this list, after the body.
+
+## Run Variables
+
+| Name | Set by | Where it is read |
+|------|--------|------------------|
+| `{loom_dir}` | The engine: the run's `dir` | Instructions, tool params, `session_key_suffix`, `dismiss`, `agent_dir` |
+| `{loom_state}` | The engine: the state running | Instructions, tool params |
+| `{loom_message}` | The engine: the message in flight | Instructions, tool params |
+| `{loom_signal}` | The engine: the edge's signal | Hook and `next_tool` params only (empty in a tool state body) |
+| `{loom_run}` | The engine: the run id | Instructions, tool params, `agent_dir`, delegate `vars` |
+| `{name}` | A state's `vars`; the run's starting variables (`WithRunVars`) | Everywhere above |
+| `{{name}}` | `ExecuteWorkflow` and `StreamWorkflow` request `variables`, replaced once before the run | Agent `instructions` and `session_key_suffix`, tool-state `params` (not hook or `next_tool` params), gate `prompt_template`, `dismiss`, `dir_template`, inline children |
+| `fork:<agent>` | A tool state's `vars`, or the starting variables | The conversation that agent's first turn copies |
+| `session:<agent>` | A tool state's `vars`, or the starting variables | The conversation that agent takes its turns in |
+
+A placeholder the run cannot fill stays as written, except in `agent_dir`. An agent state's `vars` cannot write a name that begins with `__`, `session:` or `fork:`, a reserved name, or a name the run was started with; such names are skipped. A tool state's `vars` cannot write a `__` name: it is dropped and logged at Warn. A delegate state's output sets no variables.
+
+**The `__` rule.** Names that begin with `__` are the engine's notes (`__walk`, `__seat:<id>`, `__list:<state>`, `__outcomes:<state>`, `__budget:<state>`, `__records`, `__message`, and others). A run started with one is refused (`ErrEngineVariable`). On resume they come from the checkpoint only. Observers other than a record keeper get the variables without them. The result's `vars` metadata includes them.
+
+## Bounds and Parks
+
+**`max_transitions`.** Each move into a loopback state adds one to that state's count; when a count reaches `max_transitions`, the run parks with `SUSPEND_REASON_MAX_TRANSITIONS` before entering it. The entry state's first visit is not a move, and neither is a gate's REVISE or an answer sent back. Every walk also parks after `10 × max_transitions` moves since it started or resumed, whatever `loopback_states` says.
+
+**`max_cost_usd`.** After each body runs, when the run's spending (children included) is above the ceiling, the run parks with `SUSPEND_REASON_COST_CAP`.
+
+**`hitl_gate`.** Evaluated after the body and the send-back check, before routing, and not for a failed step.
+
+| Key | Type | Default | What the engine does |
+|-----|------|---------|----------------------|
+| `prompt_template` | string | a default text | What the person is asked; `{{output}}` is the state's output. |
+| `request_type` | string | `approval` | Passed to the host. |
+| `timeout_seconds` | int | 0 | Bounds an inline handler. No host in this repository enforces it on a parked gate. |
+| `on_timeout` | `fail`, `reject`, `approve` | `fail` | What an inline handler's timeout means. `fail` ends the run with an error. |
+| `max_revisions` | int | 3 | REVISE decisions per state; one more ends the run with an error. |
+| `revise_target_stage_id` | state name | the gated state | Where REVISE sends the walk. |
+
+With no inline handler (`HITLHandler`), the gate parks the run (`SUSPEND_REASON_GATE`). REJECT ends the run with `GateRejected`.
+
+**Resume.** `Orchestrator.ResumeWorkflow(ctx, pattern, checkpoint, decision)` takes the run up on the machine `pattern` as it is now. The only change it refuses is a run that stands in a state the machine no longer has. REJECT ends the run; nothing runs. REVISE needs feedback, which reaches the next agent turn.
+
+| `suspend_reason` | APPROVE | REVISE |
+|------------------|---------|--------|
+| `GATE` | Goes on from the answer the gate showed; the body does not run again | Enters `revise_target_stage_id` or the state, with the feedback |
+| `COST_CAP` | Raises the ceiling to what was spent plus one `max_cost_usd`; goes on from the state's answer | Runs the state again with the feedback, under the old ceiling (see [Limitations](#limitations)) |
+| `MAX_TRANSITIONS` | Enters the state; the counts start again from zero, so one more bound | Enters the state with the feedback |
+| `UNROUTABLE`, `BUBBLED`, `ERROR` | Runs the state again | Runs the state again with the feedback |
+| `NESTED` | Runs the delegate state again; the parked child is resumed with the decision | The decision goes to the parked child |
+| `UNSPECIFIED` (an edge checkpoint) | Enters the state | Enters it with the feedback |
+
+For a delegate state, a REVISE for any reason but `GATE` makes the feedback the message the state is entered with: the answer to its child.
+
+**The checkpoint.** `WorkflowCheckpoint` with `pattern_type: state_machine`, `state_path` (the state the run stands at), `suspend_reason`, `error`, `nested_checkpoint`, `pending_gate`, `all_results`, `stage_snapshots`, `models_used`, `gate_revision_counts`, `granted_cost_usd`, `granted_transitions` (a record, not a grant), `vars` and `shared_memory`. `config_fingerprint` is empty: no copy and no fingerprint of the machine is kept, so a changed route, prompt, tool, gate or ceiling takes effect on the resumed run. A host that must not resume on an edited machine has to compare its own fingerprint. When the host keeps no run records (true of every host in this repository), a top run's checkpoint carries the records of its children in `vars["__records"]`, as JSON, so a resume in another process takes a stopped child up where it stopped. Above 1 MiB (`MaxRecordsBytes`) the checkpoint is not written and the run fails with `ErrRecordsTooLarge`. A stopped child whose record is missing refuses the run with `ErrChildRecordMissing`; it is not run again from its entry.
+
+## What the Host Provides
+
+| The machine needs | Why | Without it |
+|-------------------|-----|------------|
+| An event log on every agent an agent state names | One turn at a time per conversation (the session lease) | Refused before any state runs (`ErrNoEventLog`, inside `NotWalkable`) |
+| A `ToolExecutor` | Tool states, hooks, `next_tool` | Refused before any state runs |
+| A `WorkflowResolver` | Delegate states that name a workflow | The delegate step cannot run ("this engine was given no way to find a workflow by name"): it escalates or parks with an error |
+| A `HITLHandler` (optional) | Inline gate decisions | Gates park |
+| A `CheckpointObserver` (optional) | Edge checkpoints | `checkpoint: true` does nothing |
+
+The repository's hosts give the executor `AgentTools`: a tool of the first agent, by agent id, that the machine (or a machine above it) names and that has the tool, run through that agent's admission chain. A call that needs a person's approval is refused at once. Named workflows are found as `<name>.yaml` in the saved-workflows folder (`WorkflowsIn`).
+
+| | `looms workflow run` | `looms serve` (`ExecuteWorkflow`, `StreamWorkflow`) | `looms serve` scheduler |
+|--|--|--|--|
+| Runs a machine | Yes | Yes | Yes |
+| Event log | Turned on for a state machine | Needs `execution_log.enabled: true` | Needs `execution_log.enabled: true` |
+| Gates | Asked on the terminal when stdin is a TTY and `--suspend-to` is not set; otherwise they park | Park | Park |
+| Keeps a checkpoint | Yes: a file, and the storage backend | No: a park is `FailedPrecondition` | No: the run is stored as failed |
+| Can resume | `looms workflow resume` | No | No |
+| Trust | The operator's own, unless the file is in the saved-workflows folder and `--trust` is not given | Remote | Remote |
+
+The detail is in [cli.md, "Running a state machine"](cli.md) and [Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows).
+
+## Cost and Trace
+
+`WorkflowResult.cost` sums the run's results. `total_cost_usd` and `total_tokens` add every result; `agent_costs_usd` is keyed by agent id (by state name for tool and delegate states and for the engine's escalation records, `<STATE>:<item>` for a child, `<STATE>:` for a single child). `llm_calls` counts: for an agent state, every call of its turn (`Response.TurnLLMCalls`); for a failed turn, the calls it made before it failed; for a child, its whole run; for a tool state, none. A result with tokens and no call count counts as one call. `WorkflowResult.metadata` has `terminal_state`, `last_state`, `transitions` and `vars` (JSON).
+
+| Span | When | Attributes |
+|------|------|------------|
+| `workflow.execution` | `ExecutePattern` (not on resume) | `pattern_type`; `workflow.suspended` on a park |
+| `workflow.state_machine` | A run starts | `workflow.type`, `workflow.id`, `machine.entry_state`, `machine.state_count` |
+| `workflow.state_machine.resume` | A run is resumed | `workflow.id`, `resume.state`, `resume.reason`, `resume.decision` |
+| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind` |
+| `state_machine.tool`, `state_machine.hook`, `state_machine.next_tool` | Each tool call | `workflow.id`, `state.name`, `tool.name`, `edge.signal` on an edge |
+
+A refusal before any state runs, a refused child, `ErrChildRecordMissing` and `ErrRecordsTooLarge` mark the run's span with the error.
+
+## Example
+
+The sample agent `note-writer` is in `examples/reference/workflows/state-machine/agents/`. This machine passes `looms workflow validate`:
+
+```yaml
+apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: note-review
+  description: An agent writes a note, a person approves it, a shell command checks the run.
+spec:
+  type: state-machine
+  entry_state: WRITE
+  max_cost_usd: 1.0
+  max_transitions: 3
+  loopback_states: [WRITE]
+  signal_fields:
+    written: [summary]
+  states:
+    WRITE:
+      agent:
+        agent_id: note-writer
+        instructions: |
+          Write one sentence that says what a state-machine workflow is.
+          End with {"signal": "written", "summary": "<five words>"}.
+      vocab: [written]
+      hitl_gate:
+        prompt_template: "Approve this note? {{output}}"
+        max_revisions: 2
+      route:
+        written: CHECK
+
+    CHECK:
+      tool:
+        name: shell_execute
+        params:
+          command: echo checked
+      route:
+        checked:
+          next_state: DONE
+          dismiss: ["*"]
+
+    DONE:
+      terminal: true
+```
+
+`WRITE` ends with a JSON signal that must carry `summary`. The gate parks the run on `looms workflow run --suspend-to note.ckpt`; `looms workflow resume <file> note.ckpt --approve` goes on from the approved answer to `CHECK`, whose last output line `checked` routes to `DONE`. `--revise "<feedback>"` runs `WRITE` again with the feedback, up to two times. A REVISE goes back to `WRITE` without a move, so it does not count toward `max_transitions`.
+
+## Limitations
+
+- ⚠️ **No resume on `looms serve` or its scheduler.** They keep no checkpoint; a park ends the run (`FailedPrecondition` on `ExecuteWorkflow`). Use `looms workflow run`.
+- ⚠️ **Edge checkpoints are not kept by any host in this repository.** `checkpoint: true` does nothing on `looms workflow run` or `looms serve`.
+- ⚠️ **Model-written variables reach tool parameters unquoted.** A `shell_execute` `command` that names a variable an agent writes runs what the model wrote. Do not put such a variable, or `{loom_message}`, in a shell command.
+- ⚠️ **`looms workflow validate` runs the loader only.** It does not check `logic_seat`, event logs, agents, tools, `enter` destinations, or child ids; `looms workflow run` checks these before any state runs.
+- ⚠️ **The loader ignores keys it does not know** (a misspelled `rout:` is no route), and reads a quoted number as 0.
+- ⚠️ **`vocab` and `signal_fields` apply to agent states only.** On a tool or delegate state they are loaded and not read.
+- ⚠️ **REVISE on a cost-cap park does not raise the ceiling.** The state runs again, is paid for, and parks on the cost cap again.
+- ⚠️ **No host in this repository sets starting variables, an opening message, `fork:` or `session:`.** These are for embedders (`WithRunVars`, `WithInitialMessage`); on the repository's hosts a run's variables come from its states' `vars` and from `ExecuteWorkflow` `variables`.
+- ⚠️ **`looms workflow run` prints every park as a gate.** For a park that is not a gate (a cost cap, a bound, an unrouted signal, an error) it prints "Stage 0 () asks:" with an empty question, and prints neither `suspend_reason` nor `error`; the checkpoint holds both.
+- ⚠️ **The engine does not create the top run's `dir`.** It creates children's folders only.
+- ⚠️ **Gate `timeout_seconds` is not enforced on a parked gate** by any host in this repository.
+- ⚠️ **Windows.** The unit tests run on the Windows CI job without `-race`. The live shell test (`TestLiveRun_PublishDeliverValidate`) is skipped there, because `shell_execute` on Windows runs PowerShell.
+- ⚠️ **The weaver's ROM (`pkg/agent/roms/WEAVER.rom`) does not describe this pattern.** It describes the other seven workflow types.
+
+## See Also
+
+- [CLI: Running a state machine](cli.md) - `looms workflow run`, `resume`, and `looms serve`
+- [Security Model: Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows) - allowed folders and remote tool lists
+- [Iterative Workflow Reference](workflow-iterative.md) - the iterative pipeline pattern
+- [Multi-Agent Architecture](../architecture/multi-agent.md) - the other workflow patterns
+- Sample: `examples/reference/workflows/state-machine/`
+- Test machines: `pkg/orchestration/testdata/machines/`

@@ -569,7 +569,9 @@ looms workflow list examples/workflows
 **Running a state machine:**
 
 A `state-machine` workflow runs with `looms workflow run` like any other
-pattern. The sample is in `examples/reference/workflows/state-machine/`:
+pattern. Its keys and behavior are in
+[State Machine Workflow Reference](workflow-state-machine.md). The sample is in
+`examples/reference/workflows/state-machine/`:
 
 ```bash
 mkdir -p "$LOOM_DATA_DIR/agents"

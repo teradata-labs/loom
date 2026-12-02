@@ -12,6 +12,9 @@ that `looms workflow run` can run:
 The route table moves the walk: `written` goes to `CHECK`, and `checked`
 goes to `DONE`. A move is a map lookup. It costs no LLM call.
 
+Every key of the pattern is in the
+[State Machine Workflow Reference](../../../../docs/reference/workflow-state-machine.md).
+
 ## Run it
 
 ```bash

@@ -1,7 +1,7 @@
 
 # Multi-Agent Orchestration Architecture
 
-Architecture of Loom's multi-agent orchestration system with 9 workflow patterns, fluent API, Kubernetes-style YAML configuration, and tri-modal communication for coordinating multiple agents.
+Architecture of Loom's multi-agent orchestration system with 10 workflow patterns, fluent API, Kubernetes-style YAML configuration, and tri-modal communication for coordinating multiple agents.
 
 **Target Audience**: Architects, academics, and advanced developers
 
@@ -45,7 +45,7 @@ Architecture of Loom's multi-agent orchestration system with 9 workflow patterns
 
 The Multi-Agent Orchestration System coordinates **multiple agents using workflow patterns** that enable complex multi-agent behaviors: debate, pipeline execution, parallel processing, fork-join synchronization, conditional routing, and iterative refinement with autonomous restart.
 
-**9 Workflow Patterns**:
+**10 Workflow Patterns**:
 1. **Pipeline**: Sequential agent chaining (A -> B -> C)
 2. **Fork-Join**: Parallel execution with merge (A, B, C -> merge)
 3. **Parallel**: Independent parallel tasks (no merge required)
@@ -55,6 +55,7 @@ The Multi-Agent Orchestration System coordinates **multiple agents using workflo
 7. **Pair Programming**: Driver/navigator role-based code generation and review
 8. **Teacher-Student**: Knowledge transfer from expert to learner
 9. **Iterative Pipeline**: Self-correcting pipeline with restart coordination
+10. **State Machine**: A graph of agent, tool and delegate states walked by routing on each state's signal (see [State Machine Workflow Reference](../reference/workflow-state-machine.md))
 
 The system provides **both programmatic (fluent API) and declarative (Kubernetes-style YAML)** workflow definition, with full observability (Hawk tracing), tri-modal communication (broadcast, queue, shared memory), and cost tracking per agent.
 
@@ -1893,7 +1894,7 @@ spec:
 
 ### WorkflowPattern Proto
 
-**Definition** (`proto/loom/v1/orchestration.proto:17`):
+**Definition** (`proto/loom/v1/orchestration.proto:18`):
 ```protobuf
 message WorkflowPattern {
   oneof pattern {
@@ -1906,6 +1907,7 @@ message WorkflowPattern {
     PairProgrammingPattern pair_programming = 7;
     TeacherStudentPattern teacher_student = 8;
     IterativeWorkflowPattern iterative = 9;
+    StateMachinePattern state_machine = 11;
   }
 
   // Stable workflow ID for session determinism across scheduled executions.
