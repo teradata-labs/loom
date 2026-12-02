@@ -63,7 +63,10 @@ func int32Of(n int64) int32 {
 // fraction is one: a definition that reached the loader through JSON holds
 // every number as a float64, and YAML writes a float64 of a million or more
 // with an exponent (1e+06), which reads back as a float. A fraction, and a
-// float too large to be exact, are not integers.
+// float too large to be exact, are not integers. pkg/agent has a helper of
+// the same name for a Lua tool's JSON arguments (lua_tool.go), which takes a
+// whole float up to the int64 range; this package is a leaf and cannot share
+// it. A change to what counts as an integer belongs in both.
 func wholeNumber(v interface{}) (int64, bool) {
 	switch n := v.(type) {
 	case int:

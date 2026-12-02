@@ -374,6 +374,13 @@ func TestResumeNotices(t *testing.T) {
 	nested := machineCheckpoint("DEV", loomv1.SuspendReason_SUSPEND_REASON_NESTED)
 	nested.NestedCheckpoint = machineCheckpoint("BUILD", loomv1.SuspendReason_SUSPEND_REASON_COST_CAP)
 
+	// A child pipeline's checkpoint has no suspend reason: it parks only at a
+	// stage gate. Park.Reason says "a gate" for it; the checkpoint's own
+	// reason is UNSPECIFIED, which names an edge checkpoint.
+	pipelineChild := machineCheckpoint("DESIGN", loomv1.SuspendReason_SUSPEND_REASON_NESTED)
+	pipelineChild.NestedCheckpoint = &loomv1.WorkflowCheckpoint{PatternType: "pipeline",
+		PendingGate: &loomv1.HITLGateRequest{StageAgentId: "designer", StageNumber: 2, Question: "Good?"}}
+
 	tests := []struct {
 		name         string
 		ckpt         *loomv1.WorkflowCheckpoint
@@ -381,6 +388,13 @@ func TestResumeNotices(t *testing.T) {
 		wantNotice   string
 		wantRejected string
 	}{
+		{
+			name:         "a state machine's child pipeline at a stage gate",
+			ckpt:         pipelineChild,
+			action:       loomv1.GateAction_GATE_ACTION_REJECT,
+			wantNotice:   "   Parked at: DESIGN › stage 2 (designer) (a gate), decision: GATE_ACTION_REJECT",
+			wantRejected: "\n🛑 Workflow rejected at gate on state DESIGN › stage 2 (designer). No further states run.",
+		},
 		{
 			name:         "a pipeline's gate prints as before",
 			ckpt:         gatedCheckpoint("pipeline-1"),

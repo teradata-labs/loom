@@ -411,11 +411,6 @@ func TestCheckAndLoadAcceptAGoodMachine(t *testing.T) {
 		"the loader must not write the manager's routes into the spec: the engine seats a machine when it takes it up")
 }
 
-// TestAChildOfAnotherTypeGoesToItsLoader: a pipeline written into a delegate
-// state is not this package's to read. LoadStateMachine gives it to the
-// ChildLoader, keeps what that returns and gives its refusal with the state;
-// with no ChildLoader it refuses the child; CheckStateMachineSpec does not
-// read the child.
 // TestAWholeFloatIsAnInteger: an integer key takes a float that has no
 // fraction. The weaver's create_workflow gets its config as JSON, where every
 // number is a float64, and writes it as YAML, where a float64 of a million or
@@ -478,6 +473,11 @@ func TestWholeNumber(t *testing.T) {
 	}
 }
 
+// TestAChildOfAnotherTypeGoesToItsLoader: a pipeline written into a delegate
+// state is not this package's to read. LoadStateMachine gives it to the
+// ChildLoader, keeps what that returns and gives its refusal with the state;
+// with no ChildLoader it refuses the child; CheckStateMachineSpec does not
+// read the child.
 func TestAChildOfAnotherTypeGoesToItsLoader(t *testing.T) {
 	t.Parallel()
 	const withPipeline = "type: state-machine\nentry_state: RUN\nstates:\n  RUN:\n    delegate:\n      workflow: {type: pipeline, no_such_key: 1}\n    route: {done: FIN}\n  FIN: {terminal: true}\n"

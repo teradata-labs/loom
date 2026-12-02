@@ -318,6 +318,6 @@ func rejectedNotice(ckpt *loomv1.WorkflowCheckpoint) string {
 	// The place is worded by the engine's GateRejected, so this line and the
 	// error a host gets from ResumeWorkflow name a rejected park the same way.
 	park := orchestration.ParkOf(ckpt)
-	rejected := &orchestration.GateRejected{StatePath: park.Path, Reason: park.At.GetSuspendReason()}
+	rejected := &orchestration.GateRejected{StatePath: park.Path, Reason: park.Reason()}
 	return fmt.Sprintf("\n🛑 Workflow rejected at %s. No further states run.", rejected.Where())
 }
