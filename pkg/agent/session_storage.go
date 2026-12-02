@@ -140,6 +140,29 @@ type SessionRowCreator interface {
 	CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error)
 }
 
+// AtomicSessionWriter is the optional operation a store offers to make
+// several session writes one transaction. WriteAtomically calls write once,
+// on the calling goroutine. It commits what write wrote when write returns
+// nil. It rolls all of it back when write returns an error, which it then
+// returns, when write panics, and when the store is lost before the commit.
+// Nothing that write wrote is visible to another caller before the commit.
+//
+// Agent.ForkSession uses it to claim the fork's id and copy the parent's
+// rows and folds as one unit, so a fork that fails part way leaves no row
+// and its id free. A store without it keeps the separate writes and removes
+// a failed fork with DeleteSession.
+//
+// Inside write, and with the ctx write is given, CreateSessionIfAbsent,
+// SaveSession, SaveMessage and FoldMessages belong to the transaction. No
+// other operation is part of the contract, and write must not call one: the
+// SQLite store holds its lock for the transaction, so an operation that
+// takes the lock would wait for itself. The ctx is not for use after write
+// returns or on another goroutine. loom's SQLite and Postgres stores
+// implement it; use a type assertion.
+type AtomicSessionWriter interface {
+	WriteAtomically(ctx context.Context, write func(ctx context.Context) error) error
+}
+
 // ErrSessionNotFound is the error a SessionStorage wraps when LoadSession
 // finds no session with the id for the caller. Memory.GetOrCreateSession
 // takes it as a new session and logs nothing. Any other load error is checked

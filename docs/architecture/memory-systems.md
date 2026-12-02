@@ -957,6 +957,35 @@ and the message rows both reference the session row:
   end of the turn (`Memory.PersistSession`) creates the row and clears the
   mark.
 
+**A fork.** `Agent.ForkSession` copies a session's rows and summaries under a
+new id. On the SQLite and Postgres stores the fork is one transaction
+(`AtomicSessionWriter.WriteAtomically`): the claim of the id
+(`CreateSessionIfAbsent`), the copied rows, the copied summaries and the
+session's save are committed together. A copy that fails part way, a caller
+that is cancelled and a database that goes away roll the transaction back.
+No row is left, the id is free, and the same fork can be made again. No other
+caller sees the fork before the commit. Of several forks onto one id at the
+same time, one commits and the others are refused; when the first rolls back,
+one of the others makes the fork. On Postgres the transaction runs under the
+caller's row-level security context, and a store call inside it with another
+user's context is refused. `DeleteSession` is not part of a fork on these
+stores, and on Postgres it stays a soft delete.
+
+Limits:
+
+- A store without `WriteAtomically` (an embedder's) gets the writes one by
+  one. A fork whose copy fails is removed with `DeleteSession`. A store whose
+  `DeleteSession` keeps the row keeps the id taken, and when the removal
+  fails too, a part of the fork stays; the error says so.
+- Inside `WriteAtomically`, only `CreateSessionIfAbsent`, `SaveSession`,
+  `SaveMessage` and `FoldMessages` are part of the transaction. The SQLite
+  store holds its lock for the transaction, so another store call inside it
+  waits for that lock and does not return.
+- The session's save is the last write of the fork. With the session
+  metadata file enabled (`artifacts.session_metadata_enabled`), a commit that
+  fails after that save leaves the file of a session that does not exist;
+  the same fork made again writes it anew.
+
 ### Manual Compaction and the Request-Size Log
 
 The in-loop fold and the step check (`fitStepToWindow`) keep every send inside the provider's window during a turn. A fold reply that is not a usable summary (no JSON summary, or tool calls) is discarded and the fold is asked again once. After two such replies in a row (one failed round) the fold stays off for the rest of the turn (`memory_compression.max_failed_fold_rounds`, default 1, 0 = never; `SegmentedMemory.MaxFailedFoldRounds`, `fold.disarmed` span event); the provider-refusal path (`ReleasePressure`) still sheds the context, and the next turn arms the fold again. A turn whose in-loop fold committed reports it on the response, in `Response.Metadata["auto_compaction"]` (`foldNotice`, `pkg/agent/inloop_fold.go`): `tokens_before` is the estimate when the first fold of the turn armed, `tokens_after` the estimate after the last fold, then `tokens_saved`, `turns_folded` (always true) and `tool_results_stubbed` (always false). The `fold.armed` and `fold.applied` span events carry the same estimates (`estimate_tokens`). A turn that ends on an error reports nothing. Two mechanisms sit beside them. Both are in `pkg/agent`.

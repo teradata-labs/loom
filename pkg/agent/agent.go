@@ -5984,19 +5984,30 @@ func (a *Agent) SessionHasUserTurnWithPrefix(ctx context.Context, sessionID, pre
 // onto an id that exists, and write nothing. A store without that operation
 // is checked and then saved, which leaves a short window for two forks.
 //
-// A fork is whole or it is not there. A copy that fails removes the fork
-// (SessionStorage.DeleteSession). On the SQLite store that deletes the row
-// and whatever was copied, so the same fork can be made again. On the
-// Postgres store DeleteSession is a soft delete: the fork no longer loads,
-// but its id stays taken until the row is purged, and a second fork onto it
-// is refused. And the fork's history is one a provider accepts: a tool call
-// the parent has not answered yet (the parent's turn is running, or parked)
-// is not copied without its result; see forkableHistory.
+// A fork is whole or it is not there. On a store that offers
+// AtomicSessionWriter (loom's SQLite and Postgres stores) the claim, the
+// copied rows, the copied folds and the session's save are one transaction
+// (writeFork). A copy that fails part way, a caller that gives up and a
+// store that goes away all roll it back: no row is left, the id is free, and
+// the same fork can be made again. Nothing has to be removed, so nothing is
+// left when a removal would fail. Until the commit no other caller sees the
+// fork, and a second fork onto the id waits for the first and is then
+// refused or, when the first rolled back, makes the fork.
+//
+// A store without that operation gets the same writes one by one, and a
+// copy that fails is removed with SessionStorage.DeleteSession
+// (removeFailedFork). What that leaves is the store's matter: a store whose
+// DeleteSession keeps the row keeps the id taken, and when the removal fails
+// too the error says that a part of the fork may be left.
+//
+// And the fork's history is one a provider accepts: a tool call the parent
+// has not answered yet (the parent's turn is running, or parked) is not
+// copied without its result; see forkableHistory.
 //
 // Embedder API: in this repository only the state-machine engine calls it,
 // for a seat a host gave a `fork:<agent>` run variable; a host may also call
 // it directly. The tests in fork_session_test.go pin the contract.
-func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error) {
+func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) error {
 	store := a.memory.GetStore()
 	if store == nil {
 		return fmt.Errorf("session storage is not configured")
@@ -6029,46 +6040,59 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error
 		UpdatedAt: now,
 	}
 	history = forkableHistory(history)
-	// Claim the target in one statement. The check above and a save are two
-	// steps: two forks onto one id could both pass the check and both copy
-	// the parent. CreateSessionIfAbsent inserts the row or does nothing, so
+
+	if atomic, ok := store.(AtomicSessionWriter); ok {
+		// One transaction: a failure at any write rolls back the claim and
+		// every copied row, so there is nothing to remove afterwards.
+		return atomic.WriteAtomically(ctx, func(ctx context.Context) error {
+			_, err := writeFork(ctx, store, fork, fromID, history, folds)
+			return err
+		})
+	}
+	// The store cannot make the writes one unit. A copy that fails must not
+	// leave a part of a conversation behind under the fork's id: a turn in
+	// it would run on half a history. Only a row this call made is removed.
+	claimed, err := writeFork(ctx, store, fork, fromID, history, folds)
+	if err != nil && claimed {
+		return a.removeFailedFork(ctx, store, fromID, toID, err)
+	}
+	return err
+}
+
+// writeFork makes the writes of a fork: it claims fork's id, copies history
+// and folds (the parent's rows and fold records, from forkSource and
+// forkableHistory) under it, and saves the session. ForkSession calls it
+// inside AtomicSessionWriter.WriteAtomically when the store offers that, and
+// directly otherwise. The first result reports whether this call made the
+// fork's row: a caller outside a transaction removes the fork only then.
+func writeFork(ctx context.Context, store SessionStorage, fork *Session, fromID string, history []Message, folds []FoldRecord) (bool, error) {
+	toID := fork.ID
+	// Claim the target in one statement. A check and a save are two steps:
+	// two forks onto one id could both pass the check and both copy the
+	// parent. CreateSessionIfAbsent inserts the row or does nothing, so
 	// exactly one caller gets the id. The others are refused as a fork onto
 	// an id that exists is, and they write nothing. A store without it (an
-	// embedder's) keeps the check and the save, and the window between them.
-	creator, claims := store.(SessionRowCreator)
-	if claims {
+	// embedder's) keeps ForkSession's check and a save, and the window
+	// between them.
+	if creator, ok := store.(SessionRowCreator); ok {
 		created, err := creator.CreateSessionIfAbsent(ctx, fork)
 		if err != nil {
-			return fmt.Errorf("create fork %q: %w", toID, err)
+			return false, fmt.Errorf("create fork %q: %w", toID, err)
 		}
 		if !created {
-			return fmt.Errorf("session %q already has history; a fork happens once", toID)
+			return false, fmt.Errorf("session %q already has history; a fork happens once", toID)
 		}
 	} else if err := store.SaveSession(ctx, fork); err != nil {
-		return fmt.Errorf("create fork %q: %w", toID, err)
+		return false, fmt.Errorf("create fork %q: %w", toID, err)
 	}
-	// From here the fork has a row, and the row is this call's own. A copy
-	// that fails must not leave a part of a conversation behind under the
-	// fork's id: the next attempt would be refused ("already has history")
-	// and a turn in it would run on half a history.
-	defer func() {
-		if err != nil {
-			err = a.removeFailedFork(ctx, store, fromID, toID, err)
-		}
-	}()
-	if claims {
-		// The save a new session gets: it writes the claimed row again, with
-		// what the store keeps beside the row.
-		if err := store.SaveSession(ctx, fork); err != nil {
-			return fmt.Errorf("create fork %q: %w", toID, err)
-		}
-	}
+	// From here the fork has a row, and the row is this call's own.
+
 	// The store stamps a fold with the session's latest turn when the fold is
 	// written, so each fold is written when the copy has reached the turn
 	// the parent's fold was made in: after the last row of that turn, and not
 	// before the last row it folds (planForkFolds). Until then the fork's
 	// folded rows have no summary. Nothing reads the fork before ForkSession
-	// returns, and a copy that fails is removed whole.
+	// returns, and a copy that fails is rolled back or removed whole.
 	plan := planForkFolds(history, folds)
 	forkIDs := make([]string, len(history))
 	writeFolds := func(after int) error {
@@ -6091,7 +6115,7 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error
 	}
 	// A fold that no copied row belongs under stands alone, before the rows.
 	if err := writeFolds(-1); err != nil {
-		return err
+		return true, err
 	}
 	var turn int64
 	for i := range history {
@@ -6104,14 +6128,28 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error
 		msg.CacheReadTokens, msg.CacheCreateTokens = 0, 0
 		msg.CacheCreate1hTokens, msg.CacheCreate5mTokens, msg.ThinkingTokens = 0, 0, 0
 		if err := store.SaveMessage(ctx, toID, &msg, turnStart); err != nil {
-			return fmt.Errorf("copy message %d of %q into fork: %w", i+1, fromID, err)
+			return true, fmt.Errorf("copy message %d of %q into fork: %w", i+1, fromID, err)
 		}
 		forkIDs[i] = msg.ID
 		if err := writeFolds(i); err != nil {
-			return err
+			return true, err
 		}
 	}
-	return nil
+	// The save a new session gets: it writes the claimed row again, with
+	// what the store keeps beside the row (loom's stores: the session's
+	// artifact metadata file, when the host enabled it). It is the last
+	// write, so a copy that fails has put nothing beside the row; only a
+	// commit that fails after it can leave that file without a session, and
+	// the same fork made again writes it anew. On a store with a session row
+	// creator the claim made the row; a store without one saved the session
+	// to claim it and is not saved twice.
+	if _, ok := store.(SessionRowCreator); ok {
+		fork.UpdatedAt = time.Now()
+		if err := store.SaveSession(ctx, fork); err != nil {
+			return true, fmt.Errorf("save fork %q: %w", toID, err)
+		}
+	}
+	return true, nil
 }
 
 // ErrForkParentChanged is the refusal of a fork whose parent was folded or
@@ -6301,10 +6339,11 @@ func planForkFolds(history []Message, folds []FoldRecord) map[int][]forkFold {
 }
 
 // removeFailedFork removes the row and the rows of a fork whose copy failed
-// with cause, and returns cause. ForkSession calls it only for a fork whose
-// row this call made. The removal runs also when ctx is the reason the copy
-// failed, so it has its own bounded context. When the removal fails too, the
-// error it returns says so and still wraps cause.
+// with cause, and returns cause. ForkSession calls it only on a store
+// without AtomicSessionWriter, where the copy is not one transaction, and
+// only for a fork whose row this call made. The removal runs also when ctx
+// is the reason the copy failed, so it has its own bounded context. When the
+// removal fails too, the error it returns says so and still wraps cause.
 func (a *Agent) removeFailedFork(ctx context.Context, store SessionStorage, fromID, toID string, cause error) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
 	defer cancel()

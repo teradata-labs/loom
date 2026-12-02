@@ -50,6 +50,98 @@ func storeUserID(ctx context.Context) string {
 	return types.UserIDOrDefault(ctx)
 }
 
+// sessionTxKey is the context key under which WriteAtomically carries its
+// transaction to the writes made inside it.
+type sessionTxKey struct{}
+
+// sessionTx is a transaction WriteAtomically opened, with the store it
+// belongs to: a context that carries another store's transaction is not
+// joined.
+type sessionTx struct {
+	store *SessionStore
+	tx    *sql.Tx
+}
+
+// sqlRunner is what one statement of a write runs on: the database, or the
+// transaction the context carries.
+type sqlRunner interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// carriedTx returns the transaction WriteAtomically opened on this store and
+// put in ctx, or nil when ctx is not inside one.
+func (s *SessionStore) carriedTx(ctx context.Context) *sql.Tx {
+	if c, ok := ctx.Value(sessionTxKey{}).(*sessionTx); ok && c.store == s {
+		return c.tx
+	}
+	return nil
+}
+
+// runner returns what a statement of a write runs on: the transaction ctx
+// carries, else the database. The writes that WriteAtomically joins
+// (CreateSessionIfAbsent, SaveSession, SaveMessage, FoldMessages and their
+// ownership check) call it. A statement that ran on the database inside a
+// transaction would use another connection, which does not see what the
+// transaction wrote and waits for its write lock.
+func (s *SessionStore) runner(ctx context.Context) sqlRunner {
+	if tx := s.carriedTx(ctx); tx != nil {
+		return tx
+	}
+	return s.db
+}
+
+// lockWrite takes the store lock for one write and returns its release.
+// Inside WriteAtomically the transaction holds the lock for all of its
+// writes, so nothing is taken and the release does nothing.
+func (s *SessionStore) lockWrite(ctx context.Context) (release func()) {
+	if s.carriedTx(ctx) != nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	return s.mu.Unlock
+}
+
+// WriteAtomically runs write in one transaction (AtomicSessionWriter):
+// CreateSessionIfAbsent, SaveSession, SaveMessage and FoldMessages called
+// inside write, with the ctx write is given, are committed together when
+// write returns nil and rolled back together when it returns an error or
+// panics. Agent.ForkSession calls it so that a fork is whole or not there.
+//
+// The store lock is held until write returns, so write must not call a store
+// operation other than those four: it would wait for the lock. A call made
+// inside another WriteAtomically joins that transaction. A ctx that is
+// cancelled rolls the transaction back.
+func (s *SessionStore) WriteAtomically(ctx context.Context, write func(ctx context.Context) error) error {
+	if s.carriedTx(ctx) != nil {
+		return write(ctx)
+	}
+	ctx, span := s.tracer.StartSpan(ctx, "session_store.write_atomically")
+	defer s.tracer.EndSpan(span)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		span.RecordError(err)
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	// A rollback after the commit does nothing. It also runs when write
+	// panics, before the lock is released.
+	defer func() { _ = tx.Rollback() }()
+	if err := write(context.WithValue(ctx, sessionTxKey{}, &sessionTx{store: s, tx: tx})); err != nil {
+		span.RecordError(err)
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	return nil
+}
+
+var _ AtomicSessionWriter = (*SessionStore)(nil)
+
 // SessionExists reports whether any session row has this id, regardless of
 // owner (see SessionStorage: an authorization primitive for resume gates,
 // not a data read — no session data is returned).
@@ -74,7 +166,7 @@ func (s *SessionStore) SessionExists(ctx context.Context, sessionID string) (boo
 // a missing one by design.
 func (s *SessionStore) ownsSession(ctx context.Context, sessionID string) (bool, error) {
 	var one int
-	err := s.db.QueryRowContext(ctx,
+	err := s.runner(ctx).QueryRowContext(ctx,
 		"SELECT 1 FROM sessions WHERE id = ? AND user_id = ?", sessionID, storeUserID(ctx)).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -586,12 +678,12 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("session_id", session.ID)
 
-	s.mu.Lock()
+	unlock := s.lockWrite(ctx)
 	// Serialize context
 	// StoredContext is Context plus the session's task list, if it has one.
 	contextJSON, err := json.Marshal(session.StoredContext())
 	if err != nil {
-		s.mu.Unlock()
+		unlock()
 		span.RecordError(err)
 		return fmt.Errorf("failed to marshal context: %w", err)
 	}
@@ -640,7 +732,7 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 		owner = types.DefaultUserID
 	}
 
-	_, err = s.db.ExecContext(ctx, query,
+	_, err = s.runner(ctx).ExecContext(ctx, query,
 		session.ID,
 		sessionName,
 		agentID,
@@ -654,7 +746,7 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 		session.RunID,
 		session.Incarnation,
 	)
-	s.mu.Unlock()
+	unlock()
 
 	if err != nil {
 		span.RecordError(err)
@@ -701,14 +793,14 @@ func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *Sessi
 		owner = types.DefaultUserID
 	}
 
-	s.mu.Lock()
-	res, err := s.db.ExecContext(ctx, `
+	unlock := s.lockWrite(ctx)
+	res, err := s.runner(ctx).ExecContext(ctx, `
 		INSERT INTO sessions (id, agent_id, parent_session_id, context_json, created_at, updated_at, user_id, incarnation)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO NOTHING`,
 		session.ID, agentID, parentSessionID, string(contextJSON),
 		session.CreatedAt.Unix(), session.UpdatedAt.Unix(), owner, session.Incarnation)
-	s.mu.Unlock()
+	unlock()
 	if err != nil {
 		span.RecordError(err)
 		return false, fmt.Errorf("failed to create session: %w", err)
@@ -889,8 +981,8 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 		return err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockWrite(ctx)()
+	db := s.runner(ctx)
 
 	// Serialize tool calls if present
 	var toolCallsJSON *string
@@ -978,7 +1070,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 			(SELECT COALESCE(MAX(turn), 0) + ? FROM messages WHERE session_id = ?))
 	`
 
-	res, err := s.db.ExecContext(ctx, query,
+	res, err := db.ExecContext(ctx, query,
 		sessionID,
 		msg.Role,
 		msg.Content,
@@ -1020,8 +1112,9 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 	// messages persist sequentially (the bundled SQLite, 3.33, predates
 	// RETURNING, so the insert and the read-back are two statements).
 	//
-	// The row is committed from here on, so an error from here would tell the
-	// caller "not written" for a written row: the agent would then move the
+	// The row is written from here on (committed, or inside the transaction
+	// ctx carries), so an error from here would tell the caller "not
+	// written" for a written row: the agent would then move the
 	// row's cost to another row (moveRefusedRowCost) and the stored rows would
 	// hold it twice. So the read-back does not take the caller's cancellation,
 	// and a read-back that still fails keeps the turn the caller stamped
@@ -1041,7 +1134,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 	msg.ID = fmt.Sprintf("%d", seq)
 	var turn int64
 	var kind string
-	if err := s.db.QueryRowContext(context.WithoutCancel(ctx), "SELECT turn, session_context FROM messages WHERE id = ?", seq).Scan(&turn, &kind); err != nil {
+	if err := db.QueryRowContext(context.WithoutCancel(ctx), "SELECT turn, session_context FROM messages WHERE id = ?", seq).Scan(&turn, &kind); err != nil {
 		span.RecordError(err)
 		zap.L().Warn("message saved; its turn could not be read back, the caller's turn stands",
 			zap.String("session_id", sessionID), zap.Int64("seq", seq), zap.Error(err))
@@ -1861,15 +1954,22 @@ func (s *SessionStore) FoldMessages(ctx context.Context, sessionID string, seqs 
 		return err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Inside WriteAtomically the fold is part of that transaction, which
+	// holds the store lock and commits or rolls back for it.
+	tx := s.carriedTx(ctx)
+	joined := tx != nil
+	if !joined {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		span.RecordError(err)
-		return fmt.Errorf("failed to begin fold transaction: %w", err)
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			span.RecordError(err)
+			return fmt.Errorf("failed to begin fold transaction: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
 	}
-	defer func() { _ = tx.Rollback() }()
 
 	// The fold records the turn it is made in and the rows it folds, so a
 	// rewind of that turn can remove it and restore what it folded.
@@ -1902,9 +2002,11 @@ func (s *SessionStore) FoldMessages(ctx context.Context, sessionID string, seqs 
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		span.RecordError(err)
-		return fmt.Errorf("failed to commit fold transaction: %w", err)
+	if !joined {
+		if err := tx.Commit(); err != nil {
+			span.RecordError(err)
+			return fmt.Errorf("failed to commit fold transaction: %w", err)
+		}
 	}
 	span.SetAttribute("rows", fmt.Sprintf("%d", len(seqs)))
 	return nil

@@ -16,6 +16,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
@@ -31,7 +32,7 @@ import (
 
 // forkTestAgent is an agent whose sessions are in store. It makes no LLM
 // call in these tests.
-func forkTestAgent(store *SessionStore) *agent.Agent {
+func forkTestAgent(store agent.SessionStorage) *agent.Agent {
 	cfg := agent.DefaultConfig()
 	cfg.PatternConfig = agent.DefaultPatternConfig()
 	cfg.PatternConfig.UseLLMClassifier = false
@@ -156,6 +157,34 @@ func forkShapeOf(t *testing.T, store *SessionStore, ctx context.Context, session
 	return shape
 }
 
+// forkTestTwiceFoldedParent writes a parent session of five turns of two rows
+// each that folded twice: turn one during turn three (v1), and turns two and
+// three during turn four (v2).
+func forkTestTwiceFoldedParent(t *testing.T, store *SessionStore, ctx context.Context, userID, parent string) {
+	t.Helper()
+	require.NoError(t, store.SaveSession(ctx, &agent.Session{ID: parent, AgentID: "creator", UserID: userID}), "save the parent session")
+	seqs := map[int][]int64{}
+	turn := func(k int) {
+		for _, m := range []*agent.Message{
+			{Role: "user", Content: "step " + strconv.Itoa(k)},
+			{Role: "assistant", Content: "done " + strconv.Itoa(k)},
+		} {
+			require.NoError(t, store.SaveMessage(ctx, parent, m, m.Role == "user"), "a row of turn %d", k)
+			seq, perr := strconv.ParseInt(m.ID, 10, 64)
+			require.NoError(t, perr, "the row id of turn %d", k)
+			seqs[k] = append(seqs[k], seq)
+		}
+	}
+	turn(1)
+	turn(2)
+	turn(3)
+	require.NoError(t, store.FoldMessages(ctx, parent, seqs[1], 1, "summary v1: step one"), "fold during turn three")
+	turn(4)
+	require.NoError(t, store.FoldMessages(ctx, parent, append(append([]int64{}, seqs[2]...), seqs[3]...), 2, "summary v2: steps one to three"),
+		"fold during turn four")
+	turn(5)
+}
+
 // A fork of a parent that folded twice holds both summaries on Postgres, each
 // with the rows its parent's summary stands for, and a rewind of the fork
 // leaves what the same rewind of the parent leaves. The parent folds turn one
@@ -203,27 +232,7 @@ func TestARewindOfAForkOfATwiceFoldedParentLeavesWhatItsParentKeeps_Postgres(t *
 			forkTestCleanup(t, admin, func() []string { return []string{parent, fork} })
 			ctx := ContextWithUserID(context.Background(), userID)
 
-			require.NoError(t, store.SaveSession(ctx, &agent.Session{ID: parent, AgentID: "creator", UserID: userID}), "save the parent session")
-			seqs := map[int][]int64{}
-			turn := func(k int) {
-				for _, m := range []*agent.Message{
-					{Role: "user", Content: "step " + strconv.Itoa(k)},
-					{Role: "assistant", Content: "done " + strconv.Itoa(k)},
-				} {
-					require.NoError(t, store.SaveMessage(ctx, parent, m, m.Role == "user"), "a row of turn %d", k)
-					seq, perr := strconv.ParseInt(m.ID, 10, 64)
-					require.NoError(t, perr, "the row id of turn %d", k)
-					seqs[k] = append(seqs[k], seq)
-				}
-			}
-			turn(1)
-			turn(2)
-			turn(3)
-			require.NoError(t, store.FoldMessages(ctx, parent, seqs[1], 1, "summary v1: step one"), "fold during turn three")
-			turn(4)
-			require.NoError(t, store.FoldMessages(ctx, parent, append(append([]int64{}, seqs[2]...), seqs[3]...), 2, "summary v2: steps one to three"),
-				"fold during turn four")
-			turn(5)
+			forkTestTwiceFoldedParent(t, store, ctx, userID, parent)
 
 			ag := forkTestAgent(store)
 			require.NoError(t, ag.ForkSession(ctx, parent, fork), "fork the parent")
@@ -238,4 +247,338 @@ func TestARewindOfAForkOfATwiceFoldedParentLeavesWhatItsParentKeeps_Postgres(t *
 			assert.Equal(t, tc.want, forkShapeOf(t, store, ctx, fork), "the fork after the same rewind")
 		})
 	}
+}
+
+// forkOutageStore is a session store that goes away part way through a fork.
+// After `allow` writes to one session (message rows, summaries and the
+// session's save), every write to that session fails, and so does its
+// removal: the store is still away when the fork cleans up. With dropConn,
+// the first refused write also closes the connection of the transaction the
+// fork runs in, as a database that goes away does, so the rollback fails
+// too. cancel, when set, is called at the first refused write, as a caller
+// that gives up does. The store answers again after up.
+type forkOutageStore struct {
+	*SessionStore
+	session  string
+	allow    int
+	dropConn bool
+	cancel   context.CancelFunc
+
+	mu      sync.Mutex
+	written int
+	isUp    bool
+}
+
+// up ends the outage.
+func (o *forkOutageStore) up() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.isUp = true
+}
+
+// refuse reports whether the store is away for a write to sessionID, and
+// counts the write when it is not.
+func (o *forkOutageStore) refuse(ctx context.Context, sessionID string) error {
+	if sessionID != o.session {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.isUp {
+		return nil
+	}
+	if o.written < o.allow {
+		o.written++
+		return nil
+	}
+	if carried, ok := ctx.Value(carriedTxKey{}).(*carriedTx); ok && o.dropConn {
+		_ = carried.tx.Conn().Close(context.Background())
+	}
+	if o.cancel != nil {
+		o.cancel()
+	}
+	return errors.New("the database went away")
+}
+
+func (o *forkOutageStore) SaveSession(ctx context.Context, session *agent.Session) error {
+	if err := o.refuse(ctx, session.ID); err != nil {
+		return err
+	}
+	return o.SessionStore.SaveSession(ctx, session)
+}
+
+func (o *forkOutageStore) SaveMessage(ctx context.Context, sessionID string, msg *agent.Message, turnStart bool) error {
+	if err := o.refuse(ctx, sessionID); err != nil {
+		return err
+	}
+	return o.SessionStore.SaveMessage(ctx, sessionID, msg, turnStart)
+}
+
+func (o *forkOutageStore) FoldMessages(ctx context.Context, sessionID string, seqs []int64, n int, text string) error {
+	if err := o.refuse(ctx, sessionID); err != nil {
+		return err
+	}
+	return o.SessionStore.FoldMessages(ctx, sessionID, seqs, n, text)
+}
+
+func (o *forkOutageStore) DeleteSession(ctx context.Context, sessionID string) error {
+	o.mu.Lock()
+	away := sessionID == o.session && !o.isUp
+	o.mu.Unlock()
+	if away {
+		return errors.New("the database is still away")
+	}
+	return o.SessionStore.DeleteSession(ctx, sessionID)
+}
+
+// forkStoredRowsOf counts what the database holds under a session id,
+// whoever owns it and also in the trash: the session row, and the message,
+// snapshot and tool rows that name it. It reads as the admin role, which
+// row security does not filter.
+func forkStoredRowsOf(t *testing.T, admin *pgxpool.Pool, sessionID string) map[string]int {
+	t.Helper()
+	out := map[string]int{}
+	for table, query := range map[string]string{
+		"sessions":         "SELECT COUNT(*) FROM sessions WHERE id = $1",
+		"messages":         "SELECT COUNT(*) FROM messages WHERE session_id = $1",
+		"memory_snapshots": "SELECT COUNT(*) FROM memory_snapshots WHERE session_id = $1",
+		"tool_executions":  "SELECT COUNT(*) FROM tool_executions WHERE session_id = $1",
+	} {
+		var n int
+		require.NoError(t, admin.QueryRow(context.Background(), query, sessionID).Scan(&n), "count the %s of %s", table, sessionID)
+		out[table] = n
+	}
+	return out
+}
+
+// forkNothingStored is what forkStoredRowsOf returns for an id that is free.
+var forkNothingStored = map[string]int{"sessions": 0, "messages": 0, "memory_snapshots": 0, "tool_executions": 0}
+
+// forkTurnsOf is a session's rows in order, each with the turn the store
+// gave it.
+func forkTurnsOf(t *testing.T, store *SessionStore, ctx context.Context, sessionID string) []string {
+	t.Helper()
+	rows, err := store.ListMessagesBySeqRange(ctx, sessionID, 0, 1<<62)
+	require.NoError(t, err, "read the rows of %s", sessionID)
+	out := make([]string, 0, len(rows))
+	for _, m := range rows {
+		out = append(out, strconv.FormatInt(m.Turn, 10)+" "+m.Role+":"+m.Content)
+	}
+	return out
+}
+
+// A fork that the database cuts off part way leaves nothing under its id on
+// Postgres, under the caller's row-security context: no session row (live
+// or in the trash), no copied row and no summary. That holds when the
+// removal of the fork would fail too, and when the connection itself is
+// lost so that not even a rollback reaches the database. The same fork is
+// then made once the database answers, and it is what a fork that never
+// failed is. Before the fork was one transaction, a failed fork was
+// soft-deleted: its id stayed taken, its rows stayed, and a second fork onto
+// the id was refused ("already has history") for ever.
+func TestAForkCutOffByAStoreOutageLeavesNothingAndCanBeMadeAgain_Postgres(t *testing.T) {
+	// The parent is five turns of two rows with two summaries, so a whole
+	// fork is ten rows, two summaries and the session's save: 13 writes.
+	tests := []struct {
+		name string
+		// allow is how many writes to the fork the store takes before it
+		// goes away.
+		allow int
+		// dropConn is whether the connection of the fork is closed at the
+		// first refused write.
+		dropConn bool
+		// cancelled is whether the caller's context is cancelled at the
+		// first refused write.
+		cancelled bool
+	}{
+		{name: "a write fails before the first row", allow: 0},
+		{name: "a write fails after nine writes", allow: 9},
+		{name: "the last write fails", allow: 12},
+		{name: "the connection is lost part way", allow: 5, dropConn: true},
+		{name: "the caller gives up part way", allow: 4, cancelled: true},
+	}
+	admin := migratedAdminPool(t)
+	store := NewSessionStore(rlsSubjectPool(t, admin), observability.NewNoOpTracer(), zap.NewNop())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			userID := hrUniqueID("fork-outage-user")
+			parent, fork, clean := hrUniqueID("fork-outage-parent"), hrUniqueID("fork-outage-target"), hrUniqueID("fork-outage-clean")
+			forkTestCleanup(t, admin, func() []string { return []string{parent, fork, clean} })
+			ctx := ContextWithUserID(context.Background(), userID)
+			forkTestTwiceFoldedParent(t, store, ctx, userID, parent)
+
+			outage := &forkOutageStore{SessionStore: store, session: fork, allow: tt.allow, dropConn: tt.dropConn}
+			forkCtx := ctx
+			if tt.cancelled {
+				var cancel context.CancelFunc
+				forkCtx, cancel = context.WithCancel(ctx)
+				t.Cleanup(cancel)
+				outage.cancel = cancel
+			}
+			ag := forkTestAgent(outage)
+
+			err := ag.ForkSession(forkCtx, parent, fork)
+			require.Error(t, err, "a fork the database cut off must fail")
+			assert.ErrorContains(t, err, "the database went away", "the error must carry what the store answered")
+			assert.Equal(t, forkNothingStored, forkStoredRowsOf(t, admin, fork), "a fork that was cut off left rows under its id")
+			exists, err := ag.SessionExists(ctx, fork)
+			require.NoError(t, err, "ask whether the cut-off fork exists")
+			assert.False(t, exists, "a fork that was cut off must not read as a session")
+
+			outage.up()
+			require.NoError(t, ag.ForkSession(ctx, parent, fork), "the same fork must succeed once the database answers")
+			require.NoError(t, ag.ForkSession(ctx, parent, clean), "a fork that never failed")
+			assert.Equal(t, forkShapeOf(t, store, ctx, clean), forkShapeOf(t, store, ctx, fork), "the rows and summaries of the fork made again")
+			assert.Equal(t, forkTurnsOf(t, store, ctx, clean), forkTurnsOf(t, store, ctx, fork), "the turns of the fork made again")
+			assert.Equal(t, forkShapeOf(t, store, ctx, parent), forkShapeOf(t, store, ctx, fork), "the fork made again is what its parent is")
+			var live int
+			require.NoError(t, admin.QueryRow(context.Background(),
+				"SELECT COUNT(*) FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL", fork, userID).Scan(&live),
+				"count the live session rows of the fork made again")
+			assert.Equal(t, 1, live, "the fork made again has one live session row, owned by the caller")
+			forked, err := store.LoadSession(ctx, fork)
+			require.NoError(t, err, "load the fork made again")
+			require.NotNil(t, forked, "the fork made again loads")
+			assert.Equal(t, parent, forked.Context["forked_from"], "the fork made again names its parent")
+		})
+	}
+}
+
+// After a fork that the database cut off, several forks onto the same id at
+// the same time still copy the parent once on Postgres: exactly one
+// succeeds, and the others wait for it and are refused as a fork onto an id
+// that exists is. One more caller is cut off again at the same time; it
+// fails, and it takes nothing from the fork that succeeds.
+func TestForksAfterACutOffForkCopyTheParentOnce_Postgres(t *testing.T) {
+	const (
+		rounds  = 5
+		callers = 4
+	)
+	admin := migratedAdminPool(t)
+	store := NewSessionStore(rlsSubjectPool(t, admin), observability.NewNoOpTracer(), zap.NewNop())
+	userID := hrUniqueID("fork-retry-user")
+	parent := hrUniqueID("fork-retry-parent")
+	ids := []string{parent}
+	forkTestCleanup(t, admin, func() []string { return ids })
+	ctx := ContextWithUserID(context.Background(), userID)
+	forkTestTwiceFoldedParent(t, store, ctx, userID, parent)
+	want := forkShapeOf(t, store, ctx, parent)
+
+	for round := 0; round < rounds; round++ {
+		target := hrUniqueID("fork-retry-target-" + strconv.Itoa(round))
+		ids = append(ids, target)
+		outage := &forkOutageStore{SessionStore: store, session: target, allow: 2 + 2*round, dropConn: round%2 == 1}
+		require.Error(t, forkTestAgent(outage).ForkSession(ctx, parent, target), "round %d: the first fork must be cut off", round)
+		outage.up()
+		// The caller that is cut off again has a store of its own that
+		// stays away.
+		again := &forkOutageStore{SessionStore: store, session: target, allow: 1 + 2*round, dropConn: round%2 == 0}
+		cutOff := forkTestAgent(again)
+
+		errs := make([]error, callers)
+		var cutOffErr error
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < callers; i++ {
+			ag := forkTestAgent(outage)
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				errs[i] = ag.ForkSession(ctx, parent, target)
+			}(i)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			cutOffErr = cutOff.ForkSession(ctx, parent, target)
+		}()
+		close(start)
+		wg.Wait()
+
+		require.Error(t, cutOffErr, "round %d: the caller whose store is away must fail", round)
+		forked := 0
+		for i, e := range errs {
+			if e == nil {
+				forked++
+				continue
+			}
+			assert.ErrorContains(t, e, "already has history", "round %d: caller %d must be refused as a fork onto an id that exists", round, i)
+		}
+		assert.Equal(t, 1, forked, "round %d: exactly one fork may copy the parent", round)
+		assert.Equal(t, want, forkShapeOf(t, store, ctx, target), "round %d: the fork holds the parent's rows and summaries once", round)
+	}
+}
+
+// A fork cannot take or change a session of another user on Postgres, under
+// row security. A fork onto an id that another user holds is refused and
+// that session keeps its rows and its owner. A fork of a parent that another
+// user owns is refused and leaves nothing under the target id.
+func TestAForkCannotTakeOrChangeAnotherUsersSession_Postgres(t *testing.T) {
+	admin := migratedAdminPool(t)
+	store := NewSessionStore(rlsSubjectPool(t, admin), observability.NewNoOpTracer(), zap.NewNop())
+	aliceID, bobID := hrUniqueID("fork-alice"), hrUniqueID("fork-bob")
+	alice := ContextWithUserID(context.Background(), aliceID)
+	bob := ContextWithUserID(context.Background(), bobID)
+	aliceParent, aliceSession := hrUniqueID("fork-alice-parent"), hrUniqueID("fork-alice-session")
+	bobParent, bobFork := hrUniqueID("fork-bob-parent"), hrUniqueID("fork-bob-target")
+	forkTestCleanup(t, admin, func() []string { return []string{aliceParent, aliceSession, bobParent, bobFork} })
+	for _, s := range []struct {
+		ctx    context.Context
+		userID string
+		id     string
+	}{{alice, aliceID, aliceParent}, {alice, aliceID, aliceSession}, {bob, bobID, bobParent}} {
+		require.NoError(t, store.SaveSession(s.ctx, &agent.Session{ID: s.id, AgentID: "creator", UserID: s.userID}), "save %s", s.id)
+		require.NoError(t, store.SaveMessage(s.ctx, s.id, &agent.Message{Role: "user", Content: "step of " + s.id}, true), "user row of %s", s.id)
+		require.NoError(t, store.SaveMessage(s.ctx, s.id, &agent.Message{Role: "assistant", Content: "done in " + s.id}, false), "reply row of %s", s.id)
+	}
+	ag := forkTestAgent(store)
+	ownerOf := func(id string) string {
+		var owner string
+		require.NoError(t, admin.QueryRow(context.Background(), "SELECT user_id FROM sessions WHERE id = $1", id).Scan(&owner), "read the owner of %s", id)
+		return owner
+	}
+
+	before := forkTurnsOf(t, store, alice, aliceSession)
+	err := ag.ForkSession(bob, bobParent, aliceSession)
+	require.Error(t, err, "a fork onto another user's session must be refused")
+	assert.ErrorContains(t, err, "already has history", "the refusal is the one of a fork onto an id that exists")
+	assert.Equal(t, before, forkTurnsOf(t, store, alice, aliceSession), "the other user's session keeps its rows")
+	assert.Equal(t, aliceID, ownerOf(aliceSession), "the other user's session keeps its owner")
+	assert.Equal(t, 2, forkStoredRowsOf(t, admin, aliceSession)["messages"], "nothing was copied into the other user's session")
+
+	err = ag.ForkSession(bob, aliceParent, bobFork)
+	require.Error(t, err, "a fork of another user's session must be refused")
+	assert.Equal(t, forkNothingStored, forkStoredRowsOf(t, admin, bobFork), "a refused fork left rows under its id")
+}
+
+// A transaction that WriteAtomically opened has the row-security context of
+// the user who opened it. A store call inside it with the context of
+// another user is refused before it reaches the database, and writes
+// nothing; the transaction's own user still writes, and all of it commits.
+func TestATransactionIsNotJoinedWithAnotherUsersContext_Postgres(t *testing.T) {
+	admin := migratedAdminPool(t)
+	store := NewSessionStore(rlsSubjectPool(t, admin), observability.NewNoOpTracer(), zap.NewNop())
+	aliceID, bobID := hrUniqueID("tx-alice"), hrUniqueID("tx-bob")
+	alice := ContextWithUserID(context.Background(), aliceID)
+	session, other := hrUniqueID("tx-alice-session"), hrUniqueID("tx-bob-session")
+	forkTestCleanup(t, admin, func() []string { return []string{session, other} })
+	require.NoError(t, store.SaveSession(alice, &agent.Session{ID: session, AgentID: "creator", UserID: aliceID}), "save the session")
+
+	var asBob, asBobNew error
+	err := store.WriteAtomically(alice, func(ctx context.Context) error {
+		if err := store.SaveMessage(ctx, session, &agent.Message{Role: "user", Content: "from the owner"}, true); err != nil {
+			return err
+		}
+		bob := ContextWithUserID(ctx, bobID)
+		asBob = store.SaveMessage(bob, session, &agent.Message{Role: "user", Content: "from another user"}, false)
+		_, asBobNew = store.CreateSessionIfAbsent(bob, &agent.Session{ID: other, AgentID: "creator", UserID: bobID})
+		return nil
+	})
+	require.NoError(t, err, "the owner's transaction commits")
+	assert.ErrorIs(t, asBob, errCarriedTxUser, "a write with another user's context inside the transaction must be refused")
+	assert.ErrorIs(t, asBobNew, errCarriedTxUser, "a session of another user must not be created inside the transaction")
+	assert.Equal(t, []string{"1 user:from the owner"}, forkTurnsOf(t, store, alice, session), "only the owner's row is in the session")
+	assert.Equal(t, forkNothingStored, forkStoredRowsOf(t, admin, other), "the other user's session was not created")
 }

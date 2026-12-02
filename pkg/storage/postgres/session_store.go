@@ -165,6 +165,30 @@ func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *agent
 
 var _ agent.SessionRowCreator = (*SessionStore)(nil)
 
+// WriteAtomically runs write in one transaction (agent.AtomicSessionWriter),
+// under the caller's row-security context. Every operation of this store
+// that write calls with the ctx it is given runs in that transaction: all of
+// it is committed when write returns nil, and rolled back when write returns
+// an error or panics, or when the connection is lost. Agent.ForkSession
+// calls it so that a fork is whole or not there, and its id stays free when
+// the copy fails. A store call inside write with the context of another
+// user is refused. The ctx is for the calling goroutine only: a pgx
+// transaction is not safe for concurrent use.
+func (s *SessionStore) WriteAtomically(ctx context.Context, write func(ctx context.Context) error) error {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.write_atomically")
+	defer s.tracer.EndSpan(span)
+
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		return write(withCarriedTx(ctx, s.pool, tx))
+	})
+	if err != nil {
+		span.RecordError(err)
+	}
+	return err
+}
+
+var _ agent.AtomicSessionWriter = (*SessionStore)(nil)
+
 // LoadSession retrieves a session and its messages from PostgreSQL.
 // Returns (nil, nil) if the session does not exist or has been soft-deleted.
 func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agent.Session, error) {
