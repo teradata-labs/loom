@@ -982,7 +982,24 @@ Limits:
   store holds its lock for the transaction, so another store call inside it
   waits for that lock and does not return.
 - On SQLite every session read and write on the store waits until a fork
-  ends, because the fork holds the store lock for the whole copy. Measured on
+  ends, because the fork holds the store lock for the whole copy. The fork's
+  transaction also holds the write lock of the database file, from its first
+  write (the claim of the id) to its end. The SQLite backend
+  (`pkg/storage/backend/sqlite_backend.go`) opens the event log, which holds
+  the session lease, and the task, checkpoint and graph memory stores on the
+  same file. Each has a connection of its own with a busy timeout of 5 s. A
+  write of any of them waits for the fork. When the fork holds the lock for
+  more than 5 s, that write fails with `database is locked`. So while such a
+  fork runs, a new turn of another session that the agent holds in memory
+  fails when it takes its lease (`taking the session lease: acquire session
+  lease: database is locked`). A turn that reads its session from the store
+  first waits for the fork in that read. A read on the other connections does
+  not wait, because the file is in WAL mode. In this repository only the
+  state machine engine forks: on the first turn of an agent state in a run,
+  when the state's spec names a parent (`fork_of`) or a run variable
+  `fork:<agent>` names one, and that conversation exists. No host in this
+  repository sets the variable, and no example workflow sets `fork_of`.
+  Measured on
   2026-12-02 (a SQLite file, no race detector, rows of about 0.6 KiB, an
   Apple M4 Pro laptop that ran other work at the time):
 

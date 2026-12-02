@@ -169,7 +169,27 @@ type SessionRowCreator interface {
 // pass the ctx to another store and expect one unit.
 //
 // On loom's SQLite store the lock is held for all of write, so every session
-// read and write on that store waits until a fork ends. Measured on
+// read and write on that store waits until a fork ends. The transaction
+// also holds the write lock of the database file, from its first write (a
+// fork's first statement, the claim of the id) until it ends. loom's SQLite
+// backend (pkg/storage/backend) opens the event log, which holds the
+// session lease, and the task, checkpoint and graph memory stores on the
+// same file, each on a connection of its own with a busy timeout of 5 s. A
+// write of any of them waits for the fork, and fails with "database is
+// locked" when the fork holds the lock for more than 5 s. So while such a
+// fork runs, a new turn of another session that the agent holds in memory
+// fails when it takes its lease ("taking the session lease: acquire session
+// lease: database is locked"). A turn that reads its session from the store
+// first waits for the fork in that read. A read on the other connections
+// does not wait: the file is in WAL mode.
+//
+// In this repository only the state machine engine forks
+// (orchestration.StateMachineExecutor): on the first turn of an agent state
+// in a run, when the state's spec names a parent (fork_of) or a run variable
+// fork:<agent> names one, and that conversation exists. No host in this
+// repository sets the variable, and no example workflow sets fork_of.
+//
+// Measured on
 // 2026-12-02 (a SQLite file, no race detector, rows of about 0.6 KiB, an
 // Apple M4 Pro laptop that ran other work at the time): a fork of a 500-row
 // parent held the lock for about 0.3 s (0.25 s to 0.41 s), and a fork of a
