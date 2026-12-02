@@ -29,6 +29,7 @@ import (
 
 	"github.com/teradata-labs/loom/internal/sqlitedriver"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/storage/sqlite"
 )
 
 // legacyMessagesFTSSchema puts a database back in the shape every build before
@@ -523,25 +524,67 @@ func TestMessagesFTS_SecondOpenDoesNotRebuild(t *testing.T) {
 	}
 }
 
-// TestMessagesFTS_FailedUpgradeKeepsOldIndex makes the rebuild fail in the
-// middle of its transaction (the database may not grow, and the new index
-// does not fit) and checks that the old triggers and index rows are still
-// there, and what initSchema's wrapper then decides.
-func TestMessagesFTS_FailedUpgradeKeepsOldIndex(t *testing.T) {
-	t.Parallel()
+// ftsIndexRow is one row of the index: where it sits and whose it is.
+type ftsIndexRow struct{ rowid, messageID int64 }
+
+// ftsIndexRows returns every index row, in rowid order.
+func ftsIndexRows(t *testing.T, db *sql.DB) []ftsIndexRow {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(), "SELECT rowid, message_id FROM messages_fts5 ORDER BY rowid")
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	var out []ftsIndexRow
+	for rows.Next() {
+		var r ftsIndexRow
+		require.NoError(t, rows.Scan(&r.rowid, &r.messageID))
+		out = append(out, r)
+	}
+	require.NoError(t, rows.Err())
+	return out
+}
+
+// ftsTriggerTexts returns the stored text of the sync triggers that exist,
+// by name, with whitespace collapsed.
+func ftsTriggerTexts(t *testing.T, db *sql.DB) map[string]string {
+	t.Helper()
+	out, err := readMessagesFTSTriggers(context.Background(), db)
+	require.NoError(t, err)
+	return out
+}
+
+// ftsLimitPages stops the database from growing on the pooled connection of
+// db, which must have one connection (the limit is a per-connection setting).
+// A failed upgrade may discard that connection, so set the limit again before
+// each attempt.
+func ftsLimitPages(t *testing.T, db *sql.DB) {
+	t.Helper()
+	pages := ftsCount(t, db, "PRAGMA page_count")
+	ftsCount(t, db, fmt.Sprintf("PRAGMA max_page_count = %d", pages))
+}
+
+// ftsUnlimitPages removes the limit of ftsLimitPages.
+func ftsUnlimitPages(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ftsCount(t, db, "PRAGMA max_page_count = 1073741823")
+}
+
+// buildUnfittableLegacyFTS opens a store at path and puts it in a state where
+// the upgrade must fail once ftsLimitPages is set: the old triggers, an old
+// index that holds only the five seeded messages, and 300 more messages that
+// the rebuild must index. The rebuild then needs far more pages than dropping
+// the old index frees. The store has one pooled connection.
+func buildUnfittableLegacyFTS(t *testing.T, path string) (*SessionStore, ftsFixture) {
+	t.Helper()
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "fts.db")
 	store := openFTSStore(t, path)
-	// One connection, so the page limit below (a per-connection setting)
-	// applies to the connection the upgrade uses.
+	// One connection, so the page limit (a per-connection setting) applies
+	// to the connection the upgrade uses.
 	store.db.SetMaxOpenConns(1)
 
 	_, err := store.db.ExecContext(ctx, legacyMessagesFTSSchema)
 	require.NoError(t, err)
 	fx := seedFTSMessages(t, store)
 
-	// Many messages the old index does not hold yet, so the rebuild needs
-	// far more pages than dropping the old index frees.
 	_, err = store.db.ExecContext(ctx, "DROP TRIGGER messages_fts5_insert")
 	require.NoError(t, err)
 	var words strings.Builder
@@ -556,41 +599,21 @@ func TestMessagesFTS_FailedUpgradeKeepsOldIndex(t *testing.T) {
 	}
 	_, err = store.db.ExecContext(ctx, legacyMessagesFTSTriggers)
 	require.NoError(t, err, "the legacy insert trigger must come back")
+	return store, fx
+}
 
-	type indexRow struct{ rowid, messageID int64 }
-	indexRows := func() []indexRow {
-		rows, err := store.db.QueryContext(ctx, "SELECT rowid, message_id FROM messages_fts5 ORDER BY rowid")
-		require.NoError(t, err)
-		defer func() { _ = rows.Close() }()
-		var out []indexRow
-		for rows.Next() {
-			var r indexRow
-			require.NoError(t, rows.Scan(&r.rowid, &r.messageID))
-			out = append(out, r)
-		}
-		require.NoError(t, rows.Err())
-		return out
-	}
-	triggers := func() map[string]string {
-		out := map[string]string{}
-		for _, trg := range messagesFTSTriggers {
-			var ddl sql.NullString
-			err := store.db.QueryRowContext(ctx,
-				"SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", trg.name).Scan(&ddl)
-			if err == nil {
-				out[trg.name] = normalizeSQL(ddl.String)
-			}
-		}
-		return out
-	}
-	// limitPages stops the database from growing on the pooled connection.
-	// A failed upgrade may discard that connection, so the limit is set
-	// again before each attempt.
-	limitPages := func() {
-		pages := ftsCount(t, store.db, "PRAGMA page_count")
-		ftsCount(t, store.db, fmt.Sprintf("PRAGMA max_page_count = %d", pages))
-	}
-	unlimitPages := func() { ftsCount(t, store.db, "PRAGMA max_page_count = 1073741823") }
+// TestMessagesFTS_FailedUpgradeKeepsOldIndex makes the rebuild fail in the
+// middle of its transaction (the database may not grow, and the new index
+// does not fit) and checks that the old triggers and index rows are still
+// there, and what initSchema's wrapper then decides.
+func TestMessagesFTS_FailedUpgradeKeepsOldIndex(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, fx := buildUnfittableLegacyFTS(t, filepath.Join(t.TempDir(), "fts.db"))
+	indexRows := func() []ftsIndexRow { return ftsIndexRows(t, store.db) }
+	triggers := func() map[string]string { return ftsTriggerTexts(t, store.db) }
+	limitPages := func() { ftsLimitPages(t, store.db) }
+	unlimitPages := func() { ftsUnlimitPages(t, store.db) }
 
 	rowsBefore, triggersBefore := indexRows(), triggers()
 	require.Len(t, triggersBefore, 3, "the fixture must have the three old triggers")
@@ -598,7 +621,7 @@ func TestMessagesFTS_FailedUpgradeKeepsOldIndex(t *testing.T) {
 
 	// 1. The rebuild fails and rolls back.
 	limitPages()
-	_, err = store.ensureMessagesFTS(ctx)
+	_, err := store.ensureMessagesFTS(ctx)
 	require.Error(t, err, "the rebuild must fail when the database cannot grow")
 	unlimitPages()
 	assert.Equal(t, triggersBefore, triggers(), "the old triggers must stay after a failed upgrade")
@@ -902,4 +925,74 @@ func TestMessagesFTS_FirstKeyedTriggersAreReplacedWithoutRebuild(t *testing.T) {
 	assertFTSTriggersKeyed(t, again.db)
 	assert.Empty(t, ftsSearchIDs(t, again.db, "obsidian"), "an open must not rebuild an index that is keyed already")
 	assert.Equal(t, fx.want["quartz"], ftsSearchIDs(t, again.db, "quartz"), "the other index rows must be as they were")
+}
+
+// TestMessagesFTS_FailedUpgradeThenMigrate runs the open of the session store
+// and then the SQLite migrator on a database whose index upgrade fails, which
+// is the order of looms serve with auto_migrate. The store must open with a
+// warning, Migrate must succeed, and the old triggers and index must be as
+// they were, with search still working. The next open, with the fault gone,
+// must upgrade the index.
+//
+// The fault is the one of TestMessagesFTS_FailedUpgradeKeepsOldIndex: the
+// store's connection may not grow the database. The migrator has its own
+// connection, as it has in the backend, without the fault: a migration that
+// rebuilt the index would succeed there and change the index, and one that
+// failed would fail Migrate. Both are caught.
+func TestMessagesFTS_FailedUpgradeThenMigrate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fts.db")
+	store, fx := buildUnfittableLegacyFTS(t, path)
+	rowsBefore, triggersBefore := ftsIndexRows(t, store.db), ftsTriggerTexts(t, store.db)
+	require.Len(t, triggersBefore, 3, "the fixture must have the three old triggers")
+
+	migratorDB, err := sql.Open("sqlite3", sqlitedriver.DSN(path, sqlitedriver.Options{
+		BusyTimeoutMS: 5000,
+		WAL:           true,
+		ForeignKeys:   true,
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = migratorDB.Close() })
+	migrator, err := sqlite.NewMigrator(migratorDB, observability.NewNoOpTracer())
+	require.NoError(t, err)
+
+	// 1. The open. initSchema is what NewSessionStoreWithConfig runs.
+	ftsLimitPages(t, store.db)
+	require.NoError(t, store.initSchema(), "a failed index upgrade must not stop the open of the store")
+	ftsUnlimitPages(t, store.db)
+	current, err := messagesFTSCurrent(ctx, store.db)
+	require.NoError(t, err)
+	require.False(t, current, "the fault must have made the upgrade fail")
+
+	// 2. Migrate, right after the open.
+	require.NoError(t, migrator.MigrateUp(ctx), "Migrate must succeed after a failed index upgrade")
+	pending, err := migrator.PendingMigrations(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, pending, "no migration may be pending")
+
+	// 3. Nothing changed, and search and saves work on the old index.
+	assert.Equal(t, triggersBefore, ftsTriggerTexts(t, store.db), "the old triggers must stay")
+	assert.Equal(t, rowsBefore, ftsIndexRows(t, store.db), "the old index rows must stay")
+	for term, ids := range fx.want {
+		assert.Equal(t, ids, ftsSearchIDs(t, store.db, term), "search for %q must still work", term)
+	}
+	found, err := store.SearchMessages(ctx, fx.sessionB, "harbor", 5)
+	require.NoError(t, err, "SearchMessages must work on the old index")
+	require.Len(t, found, 1, "SearchMessages must find the message")
+	msg := &Message{Role: "assistant", Content: "feldspar epsilon", Timestamp: time.Now()}
+	require.NoError(t, store.SaveMessage(ctx, fx.sessionA, msg, false), "a message must save under the old triggers")
+	assert.Len(t, ftsSearchIDs(t, store.db, "feldspar"), 1, "the old triggers must index the new message")
+	require.NoError(t, store.Close())
+
+	// 4. The next open, with the fault gone, upgrades the index.
+	again := openFTSStore(t, path)
+	assertFTSTriggersKeyed(t, again.db)
+	assertFTSKeyed(t, again.db)
+	for term, ids := range fx.want {
+		assert.Equal(t, ids, ftsSearchIDs(t, again.db, term), "search for %q after the upgrade", term)
+	}
+	assert.Len(t, ftsSearchIDs(t, again.db, "feldspar"), 1, "the message saved before the upgrade must be found")
+	require.NoError(t, migrator.MigrateUp(ctx), "Migrate must succeed after the upgrade")
+	assertFTSTriggersKeyed(t, again.db)
 }

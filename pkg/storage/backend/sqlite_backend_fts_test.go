@@ -31,11 +31,11 @@ import (
 	"github.com/teradata-labs/loom/pkg/storage/sqlite"
 )
 
-// The message search index has two schema paths on one database file: the
-// session store (pkg/agent/session_store_fts.go) and migration
-// 000015_messages_fts_rowid of the SQLite migrator. This file checks that
-// each path recognises the triggers the other one wrote, so the index is
-// rebuilt once and not once for each path.
+// The session store (pkg/agent/session_store_fts.go) is the one owner of the
+// shape of the message search index. The SQLite migrator works on the same
+// database file: its 000001 creates the earlier triggers on a database it
+// makes first, and it has no migration for the keyed index. This file checks
+// both orders of the two on one file.
 
 // openRawSQLite opens the database file the way the backend's own stores do.
 func openRawSQLite(t *testing.T, path string) *sql.DB {
@@ -109,103 +109,108 @@ func seedRawMessages(t *testing.T, db *sql.DB) (first, second, third int64) {
 	return insert("quartz ledger alpha"), insert("quartz ledger beta"), insert("obsidian payload gamma")
 }
 
-// TestMessagesFTS_SchemaPathsAgree runs the two schema paths on one database
-// file, in both orders. After the first path has keyed the index, one index
-// row is removed out of band; the second path would write it back if it
-// rebuilt the index.
-func TestMessagesFTS_SchemaPathsAgree(t *testing.T) {
+// ftsPathsTriggers returns the stored text of the three sync triggers, by
+// name.
+func ftsPathsTriggers(t *testing.T, db *sql.DB) map[string]string {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(),
+		`SELECT name, sql FROM sqlite_master
+		 WHERE type = 'trigger'
+		   AND name IN ('messages_fts5_insert', 'messages_fts5_update', 'messages_fts5_delete')`)
+	require.NoError(t, err, "the triggers must be readable")
+	defer func() { _ = rows.Close() }()
+	out := map[string]string{}
+	for rows.Next() {
+		var name, ddl string
+		require.NoError(t, rows.Scan(&name, &ddl))
+		out[name] = ddl
+	}
+	require.NoError(t, rows.Err())
+	return out
+}
+
+// assertFTSPathsTriggersKeyed checks that the three triggers are the keyed
+// ones of the session store.
+func assertFTSPathsTriggersKeyed(t *testing.T, triggers map[string]string) {
+	t.Helper()
+	require.Len(t, triggers, 3, "the three sync triggers must exist")
+	assert.Contains(t, triggers["messages_fts5_insert"], "DELETE FROM messages_fts5 WHERE rowid = NEW.id;",
+		"the insert trigger must remove a stale row first")
+	assert.Contains(t, triggers["messages_fts5_insert"], "INSERT INTO messages_fts5(rowid, message_id,",
+		"the insert trigger must set the rowid")
+	assert.Contains(t, triggers["messages_fts5_update"], "AFTER UPDATE OF id, session_id, role, content, timestamp ON messages",
+		"the update trigger must name the indexed columns")
+	assert.Contains(t, triggers["messages_fts5_update"], "DELETE FROM messages_fts5 WHERE rowid = OLD.id;",
+		"the update trigger must delete by rowid")
+	assert.Contains(t, triggers["messages_fts5_delete"], "DELETE FROM messages_fts5 WHERE rowid = OLD.id;",
+		"the delete trigger must delete by rowid")
+}
+
+// ftsPathsIndexRows returns "rowid:message_id" for each index row, in rowid
+// order.
+func ftsPathsIndexRows(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(), "SELECT rowid || ':' || message_id FROM messages_fts5 ORDER BY rowid")
+	require.NoError(t, err, "the index rows must be readable")
+	defer func() { _ = rows.Close() }()
+	out := []string{}
+	for rows.Next() {
+		var r string
+		require.NoError(t, rows.Scan(&r))
+		out = append(out, r)
+	}
+	require.NoError(t, rows.Err())
+	return out
+}
+
+// TestMessagesFTS_StoreAndMigratorOrders runs the session store and the
+// SQLite migrator on one database file, in both orders.
+func TestMessagesFTS_StoreAndMigratorOrders(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	t.Run("session store first, then the migrator", func(t *testing.T) {
-		t.Parallel()
-		path := filepath.Join(t.TempDir(), "loom.db")
-		cfg := &loomv1.SQLiteStorageConfig{Path: path}
-
-		// A database at version 14 with the old triggers, filled there. The
-		// down migration of 000015 is what restores them.
-		b, err := NewSQLiteBackend(cfg, nil)
-		require.NoError(t, err)
-		require.NoError(t, b.Migrate(ctx), "the new database must migrate")
-		require.NoError(t, b.Close())
-
-		raw := openRawSQLite(t, path)
-		migrator, err := sqlite.NewMigrator(raw, observability.NewNoOpTracer())
-		require.NoError(t, err)
-		require.NoError(t, migrator.MigrateDown(ctx, 1), "000015 must roll back")
-		first, second, third := seedRawMessages(t, raw)
-		_, err = raw.ExecContext(ctx, "UPDATE messages SET token_count = 7 WHERE id = ?", first)
-		require.NoError(t, err)
-		require.Positive(t, ftsPathsCount(t, raw, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid != message_id"),
-			"the legacy fixture must have index rows whose rowid is not the message id")
-
-		// Path 1: the session store opens the database and keys the index.
-		b, err = NewSQLiteBackend(cfg, nil)
-		require.NoError(t, err, "the backend must open the legacy database")
-		assertFTSPathsKeyed(t, raw, 0)
-		assert.Equal(t, []int64{first, second}, ftsPathsSearch(t, raw, "ledger"),
-			"search must return the same ids after the session store's upgrade")
-
-		_, err = raw.ExecContext(ctx, "DELETE FROM messages_fts5 WHERE rowid = ?", third)
-		require.NoError(t, err)
-		require.Empty(t, ftsPathsSearch(t, raw, "obsidian"), "the index row must be gone before the migration")
-
-		// Path 2: the migrator applies 000015 to the keyed database.
-		pending, err := b.PendingMigrations(ctx)
-		require.NoError(t, err)
-		require.Len(t, pending, 1, "000015 must be pending after the rollback")
-		require.NoError(t, b.Migrate(ctx), "000015 must apply")
-		assert.Empty(t, ftsPathsSearch(t, raw, "obsidian"),
-			"000015 must not rebuild the index the session store keyed")
-		assertFTSPathsKeyed(t, raw, third)
-
-		// The triggers now carry the text of the migration file. An update of
-		// a column the index does not hold must leave the index row alone.
-		_, err = raw.ExecContext(ctx, "UPDATE messages_fts5 SET content = 'zzsentinel' WHERE rowid = ?", first)
-		require.NoError(t, err)
-		_, err = raw.ExecContext(ctx, "UPDATE messages SET folded = 1, task_id = 'task-1' WHERE id = ?", first)
-		require.NoError(t, err)
-		assert.Equal(t, []int64{first}, ftsPathsSearch(t, raw, "zzsentinel"),
-			"an update of folded and task_id must not rewrite the index row")
-		require.NoError(t, b.Close())
-
-		// Path 1 again: the session store must recognise the migration's
-		// triggers as the keyed ones.
-		b, err = NewSQLiteBackend(cfg, nil)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = b.Close() })
-		assert.Empty(t, ftsPathsSearch(t, raw, "obsidian"),
-			"the session store must not rebuild the index the migration left")
-		assert.Equal(t, []int64{first}, ftsPathsSearch(t, raw, "zzsentinel"),
-			"the session store must not rebuild the index the migration left")
-		assertFTSPathsKeyed(t, raw, third)
-	})
-
+	// The migrator makes the database: 000001 creates the earlier triggers
+	// (delete by message_id). The session store must key the index at its
+	// first open, and the migrator must leave that alone afterwards.
 	t.Run("migrator first, then the session store", func(t *testing.T) {
 		t.Parallel()
 		path := filepath.Join(t.TempDir(), "loom.db")
 		raw := openRawSQLite(t, path)
 
-		// Path 2 on a new file: every migration, 000015 included.
 		migrator, err := sqlite.NewMigrator(raw, observability.NewNoOpTracer())
 		require.NoError(t, err)
 		require.NoError(t, migrator.MigrateUp(ctx), "the new database must migrate")
+		old := ftsPathsTriggers(t, raw)
+		require.Contains(t, old["messages_fts5_update"], "DELETE FROM messages_fts5 WHERE message_id = OLD.id;",
+			"a database the migrator makes must have the earlier triggers")
+
 		first, second, third := seedRawMessages(t, raw)
-		assertFTSPathsKeyed(t, raw, 0)
-
-		_, err = raw.ExecContext(ctx, "DELETE FROM messages_fts5 WHERE rowid = ?", third)
+		_, err = raw.ExecContext(ctx, "UPDATE messages SET token_count = 7 WHERE id = ?", first)
 		require.NoError(t, err)
-		require.Empty(t, ftsPathsSearch(t, raw, "obsidian"), "the index row must be gone before the store opens")
+		require.Positive(t, ftsPathsCount(t, raw, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid != message_id"),
+			"the earlier triggers must leave index rows whose rowid is not the message id")
 
-		// Path 1: the session store opens the migrated database.
 		b, err := NewSQLiteBackend(&loomv1.SQLiteStorageConfig{Path: path}, nil)
 		require.NoError(t, err, "the backend must open the migrated database")
-		t.Cleanup(func() { _ = b.Close() })
-		assert.Empty(t, ftsPathsSearch(t, raw, "obsidian"),
-			"the session store must not rebuild the index the migration keyed")
-		assert.Equal(t, []int64{first, second}, ftsPathsSearch(t, raw, "ledger"), "search must still return the same ids")
-		require.NoError(t, b.Migrate(ctx), "a second Migrate must do nothing")
-		assertFTSPathsKeyed(t, raw, third)
+		keyed := ftsPathsTriggers(t, raw)
+		assertFTSPathsTriggersKeyed(t, keyed)
+		assertFTSPathsKeyed(t, raw, 0)
+		assert.Equal(t, []int64{first, second}, ftsPathsSearch(t, raw, "ledger"),
+			"search must find the same messages after the session store's upgrade")
+		assert.Equal(t, []int64{third}, ftsPathsSearch(t, raw, "obsidian"),
+			"search must find the same messages after the session store's upgrade")
+
+		// A rebuild at a later step would write this row back.
+		_, err = raw.ExecContext(ctx, "DELETE FROM messages_fts5 WHERE rowid = ?", third)
+		require.NoError(t, err)
+		rows := ftsPathsIndexRows(t, raw)
+
+		require.NoError(t, b.Migrate(ctx), "Migrate must succeed on the keyed database")
+		pending, err := b.PendingMigrations(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, pending, "no migration may be pending")
+		assert.Equal(t, keyed, ftsPathsTriggers(t, raw), "the migrator must not change the keyed triggers")
+		assert.Equal(t, rows, ftsPathsIndexRows(t, raw), "the migrator must not change the index rows")
 
 		// A message saved through the store is indexed at its id.
 		store := b.SessionStorage()
@@ -216,5 +221,61 @@ func TestMessagesFTS_SchemaPathsAgree(t *testing.T) {
 		require.Len(t, found, 1, "the saved message must be found")
 		assert.Equal(t, "feldspar epsilon", found[0].Content, "the search must return the saved message")
 		assertFTSPathsKeyed(t, raw, third)
+		require.NoError(t, b.Close())
+
+		// The next open finds the keyed triggers and does not rebuild.
+		b, err = NewSQLiteBackend(&loomv1.SQLiteStorageConfig{Path: path}, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = b.Close() })
+		assert.Equal(t, keyed, ftsPathsTriggers(t, raw), "a second open must not change the triggers")
+		assert.Empty(t, ftsPathsSearch(t, raw, "obsidian"), "a second open must not rebuild the index")
+	})
+
+	// The session store makes the database (the order in looms serve). The
+	// migrator then takes it over at version 1 and applies the later
+	// migrations: it must leave the keyed triggers and the index alone.
+	t.Run("session store first, then the migrator", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "loom.db")
+		cfg := &loomv1.SQLiteStorageConfig{Path: path}
+		b, err := NewSQLiteBackend(cfg, nil)
+		require.NoError(t, err)
+
+		raw := openRawSQLite(t, path)
+		keyed := ftsPathsTriggers(t, raw)
+		assertFTSPathsTriggersKeyed(t, keyed)
+		first, second, third := seedRawMessages(t, raw)
+		assertFTSPathsKeyed(t, raw, 0)
+
+		// A rebuild at a later step would write this row back.
+		_, err = raw.ExecContext(ctx, "DELETE FROM messages_fts5 WHERE rowid = ?", third)
+		require.NoError(t, err)
+		rows := ftsPathsIndexRows(t, raw)
+
+		require.NoError(t, b.Migrate(ctx), "Migrate must succeed")
+		pending, err := b.PendingMigrations(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, pending, "no migration may be pending after Migrate")
+		assert.Equal(t, keyed, ftsPathsTriggers(t, raw), "the migrator must not change the keyed triggers")
+		assert.Equal(t, rows, ftsPathsIndexRows(t, raw), "the migrator must not change the index rows")
+		assert.Equal(t, []int64{first, second}, ftsPathsSearch(t, raw, "ledger"), "search must still find the messages")
+
+		// An update of a column the index does not hold leaves the row alone.
+		_, err = raw.ExecContext(ctx, "UPDATE messages_fts5 SET content = 'zzsentinel' WHERE rowid = ?", first)
+		require.NoError(t, err)
+		_, err = raw.ExecContext(ctx, "UPDATE messages SET folded = 1, task_id = 'task-1' WHERE id = ?", first)
+		require.NoError(t, err)
+		assert.Equal(t, []int64{first}, ftsPathsSearch(t, raw, "zzsentinel"),
+			"an update of folded and task_id must not rewrite the index row")
+		require.NoError(t, b.Close())
+
+		b, err = NewSQLiteBackend(cfg, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = b.Close() })
+		assert.Equal(t, keyed, ftsPathsTriggers(t, raw), "a second open must not change the triggers")
+		assert.Empty(t, ftsPathsSearch(t, raw, "obsidian"), "a second open must not rebuild the index")
+		pending, err = b.PendingMigrations(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, pending, "no migration may be pending at the second open")
 	})
 }

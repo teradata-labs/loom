@@ -551,9 +551,21 @@ END;
 
 Measured on a file database of 40,000 messages of about 1 KB each (Apple M4 Pro, no race detector): a fold of 1,000 messages took 14.0 s with the earlier triggers (`DELETE ... WHERE message_id = OLD.id`, no column list) and 17 ms with these.
 
-**Two schema paths define these triggers**, and each recognises the other's text in `sqlite_master`, so a database is rebuilt once:
-- The session store (`pkg/agent/session_store_fts.go`) checks the three triggers on every open, with one read of `sqlite_master`. If they are not the definitions above, it replaces them in one transaction. If the earlier triggers did not key the rows by `rowid`, the same transaction drops the index table, creates it and writes one row for each message with `rowid = id`; if they did (an earlier form of the keyed triggers), the index rows stay as they are (measured: 1.7 ms for 40,000 messages). If that fails on a database that still has its three earlier triggers, they and the index stay, the store opens with a warning, and the next open tries again. The rebuild measured 3.0 s for 40,000 messages.
-- Migration `000015_messages_fts_rowid` of the SQLite migrator does the same with `DELETE` and `INSERT ... SELECT` (5.2 s for 40,000 messages), and changes no index row when the triggers are keyed already (24 ms). Its down migration restores the earlier triggers; the session store installs the keyed ones again at its next open.
+**The session store is the one owner of the shape of this index** (`pkg/agent/session_store_fts.go`). Every statement that writes a `messages` row or reads `messages_fts5` is a method of `SessionStore`, and every `SessionStore` is made by `NewSessionStoreWithConfig`, which runs the upgrade below. The SQLite migrator has no migration for it. Migration `000001` still creates the earlier triggers on a database that the migrator makes first; the session store replaces them when it first opens that database.
+
+On every open the store reads the three triggers from `sqlite_master` (three rows, no index row) and compares them with the definitions above:
+- **They are the definitions above**: no work.
+- **They are an earlier form of the keyed triggers**: the store replaces the triggers and leaves the index rows as they are (measured: 1.7 ms for 40,000 messages).
+- **Anything else** (a database written before the keyed index, or one the migrator made): the store takes the write lock, drops the triggers and the index table, creates the table, writes one row for each message with `rowid = id` and creates the triggers. This is one transaction.
+
+**Cost of the rebuild.** Measured: 3.0 s for 40,000 messages of about 1 KB each (Apple M4 Pro); the file was 143.6 MB before and 143.8 MB after. Only that size was measured; the time grows with the number and the size of the messages. The store holds the write lock of the database file for the whole rebuild. Another process that writes to the file waits, and fails with `database is locked` when it has waited for its busy timeout (5 s in Loom's stores).
+
+**A failed upgrade** (the disk is full, or another process holds the write lock for more than 5 s) rolls back. On a database that still has its three earlier triggers, the earlier triggers and index stay, the store opens, and it logs a warning (`message search index upgrade failed`, also on stderr). Search works. Updates and deletes of messages keep the earlier cost, so folds stay slow in a large database. The next open tries again. `looms serve` then runs its storage migrations as usual: none of them touches this index. On a database that has no complete set of triggers the store does not open, because nothing would maintain the index.
+
+**Limits.**
+- No setting postpones or skips the rebuild, and the open shows no progress: one line (`Message search index rebuilt once, keyed by message id (N messages, T)`) is printed when it is done.
+- The upgrade under concurrent opens is tested with several connection pools in one process, not with several operating-system processes.
+- A database that only the migrator opens (`loom decision replay` on a file that no build with the keyed index has opened) keeps the earlier triggers until a session store opens it. They are correct, only slow.
 
 **Limitation**: the other FTS5 indexes (`artifacts_fts5`, `graph_entities_fts`, `graph_memories_fts`, `tasks_fts`) still delete by an `UNINDEXED` id column. Their ids are text, so they cannot be keyed by `rowid` the same way.
 

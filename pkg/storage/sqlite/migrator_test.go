@@ -403,3 +403,25 @@ func TestNewMigrator_NilTracer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, latestMigrationVersion(t), version, "migration should succeed with nil tracer fallback")
 }
+
+// TestMigrations_LeaveTheMessageSearchIndexToTheSessionStore checks that no
+// migration after 000001 touches messages_fts5 or its triggers. The session
+// store is the one owner of the shape of that index
+// (pkg/agent/session_store_fts.go): it upgrades the index when it opens a
+// database, and it lets the server start with a warning when the upgrade
+// fails. A migration that changed the index would run right after that open
+// and stop the server when it failed for the same reason.
+func TestMigrations_LeaveTheMessageSearchIndexToTheSessionStore(t *testing.T) {
+	migrations, err := loadMigrations()
+	require.NoError(t, err)
+	require.NotEmpty(t, migrations, "the embedded migrations must load")
+	for _, m := range migrations {
+		if m.Version == 1 {
+			continue // creates the table and the earlier triggers on a new database
+		}
+		assert.NotContains(t, m.UpSQL, "messages_fts5",
+			"migration %d (%s) up must not touch the message search index", m.Version, m.Description)
+		assert.NotContains(t, m.DownSQL, "messages_fts5",
+			"migration %d (%s) down must not touch the message search index", m.Version, m.Description)
+	}
+}

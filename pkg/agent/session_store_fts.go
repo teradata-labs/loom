@@ -38,12 +38,17 @@ import (
 // so the cost of one changed message does not grow with the index. The
 // message_id column is still written: the search queries join on it.
 //
-// The same three triggers are defined in
-// pkg/storage/sqlite/migrations/000015_messages_fts_rowid.up.sql. Keep the two
-// in step: the migration recognises the text below (it does not rebuild an
-// index that initSchema has already keyed), and messagesFTSCurrent recognises
-// the text of the migration. TestMessagesFTS_SchemaPathsAgree in
-// pkg/storage/backend pins both directions.
+// The session store is the one owner of the shape of this index. Every
+// statement that writes a messages row or reads messages_fts5 is a method of
+// SessionStore, and the only way to get a SessionStore is
+// NewSessionStoreWithConfig, which runs initSchema and so
+// installMessagesFTS. There is no migration of the SQLite migrator for this
+// change, on purpose: a second upgrade path cannot do nothing when this one
+// failed (SQL cannot make trigger DDL conditional), and it stopped a server
+// that this path had let start with a warning. Migration 000001 still
+// creates the earlier triggers on a database the migrator makes first; the
+// session store replaces them at its first open of that database
+// (TestMessagesFTS_StoreAndMigratorOrders in pkg/storage/backend).
 
 // messagesFTSTableDDL creates the index table. initSchema runs it for a new
 // database, and upgradeMessagesFTS runs it again after it drops the table.
@@ -132,9 +137,8 @@ type sqlQueryer interface {
 }
 
 // normalizeSQL collapses each run of whitespace to one space. SQLite stores
-// the text of a trigger as it was written, so the same definition indented
-// with tabs (this file) and with spaces (the migration file) must compare
-// equal.
+// the text of a trigger as it was written, so a definition must compare
+// equal however it was indented.
 func normalizeSQL(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
@@ -180,7 +184,7 @@ func messagesFTSTriggersCurrent(found map[string]string) bool {
 }
 
 // The statements that make a set of triggers a keyed one, whatever else the
-// triggers hold. Migration 000015 tests for the same three with LIKE.
+// triggers hold.
 const (
 	messagesFTSKeyedInsert = "INSERT INTO messages_fts5(rowid, message_id,"
 	messagesFTSKeyedDelete = "DELETE FROM messages_fts5 WHERE rowid = OLD.id;"
@@ -191,10 +195,15 @@ const (
 // by message id: the insert and update triggers write each row at its
 // rowid, and the update and delete triggers delete by rowid.
 //
-// Such triggers are the record that the index rows have rowid = id: only a
-// rebuild installs them, in the same transaction. A database with keyed
-// triggers that are not the current ones (an earlier form of them) therefore
-// needs new triggers and no rebuild.
+// Such triggers are the record that the index rows have rowid = id.
+// ensureMessagesFTS installs keyed triggers in two cases only: together with
+// a rebuild, in one transaction, or in place of triggers that were keyed
+// already. A database with keyed triggers that are not the current ones (an
+// earlier form of them) therefore needs new triggers and no rebuild.
+//
+// This is a substring test: it accepts any trigger text that holds the two
+// statements. That is enough because only this file writes triggers with
+// these names with those statements.
 func messagesFTSTriggersKeyed(found map[string]string) bool {
 	return strings.Contains(found["messages_fts5_insert"], messagesFTSKeyedInsert) &&
 		strings.Contains(found["messages_fts5_update"], messagesFTSKeyedInsert) &&
