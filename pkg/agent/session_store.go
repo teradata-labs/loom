@@ -669,6 +669,16 @@ func (s *SessionStore) initSchema() error {
 		return fmt.Errorf("failed to create idx_messages_session_turn: %w", err)
 	}
 
+	// SessionsInRun reads the sessions of one run for one user
+	// (WHERE run_id = ? AND user_id = ?). The index is made here, after the
+	// pass that adds user_id and run_id to a database from before them, so a
+	// new database and an upgraded one both have it. It has the name and the
+	// columns of the Postgres index (migration 000033).
+	if _, err := s.db.ExecContext(ctx,
+		"CREATE INDEX IF NOT EXISTS idx_sessions_user_run ON sessions(user_id, run_id)"); err != nil {
+		return fmt.Errorf("failed to create idx_sessions_user_run: %w", err)
+	}
+
 	return nil
 }
 

@@ -90,6 +90,7 @@ func TestLoadMigrations_SpecificVersions(t *testing.T) {
 		{31, "session_turns", "turns"},
 		{32, "messages_session_turn", "idx_messages_session_turn"},
 		{33, "session_run_id", "ADD COLUMN IF NOT EXISTS run_id"},
+		{33, "session_run_id", "CREATE INDEX IF NOT EXISTS idx_sessions_user_run ON sessions(user_id, run_id)"},
 	}
 
 	for _, tt := range tests {
