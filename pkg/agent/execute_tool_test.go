@@ -1,0 +1,226 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package agent
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/shuttle"
+)
+
+// executeToolHold is how long the blocking resolver of these tests would hold
+// a call that reached it. A call that takes less than executeToolAtOnce did
+// not reach it.
+const (
+	executeToolHold   = 3 * time.Second
+	executeToolAtOnce = 1 * time.Second
+)
+
+// executeToolAgent is an agent whose admission chain has hooks and the
+// blocking HITL resolver, as looms serve wires it when approvals are not
+// parked. The store is the one the resolver writes a held call to.
+func executeToolAgent(t *testing.T, hooks ...shuttle.Hook) (*Agent, *shuttle.InMemoryHumanRequestStore) {
+	t.Helper()
+	store := shuttle.NewInMemoryHumanRequestStore()
+	chain := shuttle.NewChain(hooks, nil,
+		shuttle.NewHITLAskResolver(store, executeToolHold, 10*time.Millisecond, nil))
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	ag := NewAgent(&mockBackend{}, &mockSimpleLLM{}, WithConfig(cfg), WithAdmissionHooks(chain))
+	return ag, store
+}
+
+// ExecuteTool is the path of a state machine's tool state: no model made the
+// call and no person is on a session to answer. A call that needs an
+// approval is refused at once with approval_required. It does not go to the
+// blocking resolver, no request is stored, and the tool does not run. An
+// approval that the caller's context carries for another call does not cover
+// it. A denied tool is refused with the deny's reason, and an allowed tool
+// runs.
+func TestExecuteToolRefusesACallThatNeedsAnApprovalAtOnce(t *testing.T) {
+	tests := []struct {
+		name string
+		// hooks are the admission hooks on the tool "export_csv".
+		hooks []shuttle.Hook
+		// grant is an approval the caller's context carries, or nil.
+		grant *shuttle.AskGrant
+		// wantCode is the error code of the refusal; empty means the tool runs.
+		wantCode string
+		// wantText is a part of the refusal's message.
+		wantText string
+	}{
+		{
+			name:     "a tool that needs an approval is refused",
+			hooks:    []shuttle.Hook{scopedAskHook{tool: "export_csv"}},
+			wantCode: ToolApprovalRequiredCode,
+			wantText: "export_csv",
+		},
+		{
+			// The refusal carries the hook's reason: the context's approval is
+			// hidden before the call is judged, so the hook's Ask is what is
+			// reported, and not an Ask the approval already answered.
+			name:     "an approval of another call in the context does not cover it",
+			hooks:    []shuttle.Hook{reasonGrantAskHook{tool: "export_csv", reason: cardReasonDestination, grant: cardGrantDestination}},
+			grant:    &shuttle.AskGrant{Approved: true},
+			wantCode: ToolApprovalRequiredCode,
+			wantText: cardReasonDestination,
+		},
+		{
+			name:     "a denied tool is refused with the reason of the deny",
+			hooks:    []shuttle.Hook{scopedDenyHook{tool: "export_csv"}},
+			wantCode: "permission_denied",
+			wantText: "denied by policy",
+		},
+		{
+			name:  "a tool that no hook matches runs",
+			hooks: []shuttle.Hook{scopedAskHook{tool: "another_tool"}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ag, store := executeToolAgent(t, tc.hooks...)
+			tool := &grantRecordingTool{name: "export_csv"}
+			ag.RegisterTool(tool)
+			ctx := context.Background()
+			if tc.grant != nil {
+				ctx = shuttle.ContextWithAskGrant(ctx, tc.grant)
+			}
+
+			start := time.Now()
+			res, err := ag.ExecuteTool(ctx, "export_csv", map[string]interface{}{"v": "w"})
+			took := time.Since(start)
+
+			require.NoError(t, err, "a refusal is a result, not an error")
+			require.NotNil(t, res, "the call has a result")
+			assert.Less(t, took, executeToolAtOnce, "the call must not wait for a person")
+			held, listErr := store.ListBySession(context.Background(), "")
+			require.NoError(t, listErr, "list the requests of the call's (empty) session")
+			assert.Empty(t, held, "no approval request may be stored for a call that has no session")
+
+			if tc.wantCode == "" {
+				assert.True(t, res.Success, "the allowed tool runs")
+				assert.Len(t, tool.seen(), 1, "the tool body ran once")
+				return
+			}
+			assert.False(t, res.Success, "the call is refused")
+			require.NotNil(t, res.Error, "a refusal says why")
+			assert.Equal(t, tc.wantCode, res.Error.Code, "the code of the refusal")
+			assert.Contains(t, res.Error.Message, tc.wantText, "the message of the refusal")
+			assert.Empty(t, tool.seen(), "the tool body must not run")
+		})
+	}
+}
+
+// lateAskHook allows the first evaluation of a call to its tool and asks for
+// an approval on every later one: the state that a hook reads can change
+// between the Preflight and the call.
+type lateAskHook struct {
+	tool  string
+	calls *atomic.Int32
+}
+
+func (h lateAskHook) Matches(r shuttle.AdmissionRequest) bool { return r.ToolName == h.tool }
+func (h lateAskHook) Evaluate(shuttle.AdmissionRequest) shuttle.Decision {
+	if h.calls.Add(1) == 1 {
+		return shuttle.Decision{Kind: shuttle.Allow}
+	}
+	return shuttle.Decision{Kind: shuttle.Ask}
+}
+
+// A hook that asks for an approval only at the call, after the Preflight
+// allowed it, is answered at once too: the call is refused with
+// approval_required, does not reach the blocking resolver, and does not run.
+func TestExecuteToolRefusesAnApprovalAskedOnlyAtTheCall(t *testing.T) {
+	t.Parallel()
+	hook := lateAskHook{tool: "export_csv", calls: &atomic.Int32{}}
+	ag, store := executeToolAgent(t, hook)
+	tool := &grantRecordingTool{name: "export_csv"}
+	ag.RegisterTool(tool)
+
+	start := time.Now()
+	res, err := ag.ExecuteTool(context.Background(), "export_csv", map[string]interface{}{"v": "w"})
+	took := time.Since(start)
+
+	require.NoError(t, err, "a refusal is a result, not an error")
+	require.NotNil(t, res, "the call has a result")
+	assert.Equal(t, int32(2), hook.calls.Load(), "the hook judged the Preflight and the call")
+	assert.Less(t, took, executeToolAtOnce, "the call must not wait for a person")
+	assert.False(t, res.Success, "the call is refused")
+	require.NotNil(t, res.Error, "a refusal says why")
+	assert.Equal(t, ToolApprovalRequiredCode, res.Error.Code, "the code of the refusal")
+	assert.Contains(t, res.Error.Message, "export_csv", "the refusal names the tool")
+	assert.Empty(t, tool.seen(), "the tool body must not run")
+	held, listErr := store.ListBySession(context.Background(), "")
+	require.NoError(t, listErr, "list the requests of the call's (empty) session")
+	assert.Empty(t, held, "no approval request may be stored for a call that has no session")
+}
+
+// ExecuteTool takes the tool by its exact registered name. A name that only
+// resembles a registered tool (the part after the server prefix, or the
+// sanitized form) is an error, and the call registers no alias for it:
+// Executor.Execute would have matched it by suffix (tryDynamicRegistration).
+func TestExecuteToolTakesOnlyAnExactRegisteredName(t *testing.T) {
+	tests := []struct {
+		name string
+		// call is the name ExecuteTool is given.
+		call string
+	}{
+		{name: "a name that is not registered", call: "not_a_tool"},
+		{name: "the part after the server prefix", call: "export_csv"},
+		{name: "the sanitized form of the name", call: "srv_export_csv"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ag, _ := executeToolAgent(t)
+			tool := &grantRecordingTool{name: "srv:export_csv"}
+			ag.RegisterTool(tool)
+
+			res, err := ag.ExecuteTool(context.Background(), tc.call, map[string]interface{}{})
+
+			require.Error(t, err, "a name that is not registered must be an error")
+			assert.Nil(t, res, "a refused name has no result")
+			assert.ErrorContains(t, err, tc.call, "the error names the tool")
+			assert.False(t, ag.HasTool(tc.call), "the call must not register an alias for the name")
+			assert.Empty(t, tool.seen(), "the tool that the name resembles must not run")
+
+			res, err = ag.ExecuteTool(context.Background(), "srv:export_csv", map[string]interface{}{})
+			require.NoError(t, err, "the exact name runs")
+			assert.True(t, res.Success, "the tool ran under its exact name")
+		})
+	}
+}
+
+// A cancelled context is reported before the tool is looked up.
+func TestExecuteToolStopsOnACancelledContext(t *testing.T) {
+	t.Parallel()
+	ag, _ := executeToolAgent(t)
+	tool := &grantRecordingTool{name: "export_csv"}
+	ag.RegisterTool(tool)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := ag.ExecuteTool(ctx, "export_csv", nil)
+
+	require.ErrorIs(t, err, context.Canceled, "the cancellation is the error")
+	assert.Empty(t, tool.seen(), "the tool must not run")
+}

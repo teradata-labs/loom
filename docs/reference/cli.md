@@ -588,7 +588,14 @@ For a state machine, `looms workflow run` does these things:
   `execution_log.enabled: true` turns the log on for every other pattern too.
 - It runs tool states, edge hooks and computed destinations with the tools of
   the workflow's own agents: the agents that the machine names. The call goes
-  through the admission chain of the agent that has the tool. The file named
+  through the admission chain of the agent that has the tool. A tool is
+  taken by its exact registered name. A call that needs a person's approval
+  (an approval binding of the chain) is refused at once with
+  `approval_required`: such a call has no session, so it does not wait for a
+  person. A refused or denied tool is a tool that failed: the step escalates
+  to its manager, or, with no manager, the run parks at that state with the
+  refusal as its error. To let the step run, allow the tool for that agent and
+  resume the run, or make the step an agent state. The file named
   on the command line is the operator's own run
   (`orchestration.PatternPolicy.Operator`), so these calls are not held to
   `workflows.remote_tool_state_tools`, unless the file is in the

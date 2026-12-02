@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -295,6 +296,57 @@ func TestAListedRemoteToolIsHeldToThePermissionChecker(t *testing.T) {
 			assert.Zero(t, tool.count(), "the disabled tool ran")
 		})
 	}
+}
+
+// askForTool is an admission hook that asks for a person's approval of every
+// call to one tool.
+type askForTool struct{ tool string }
+
+func (h askForTool) Matches(r shuttle.AdmissionRequest) bool { return r.ToolName == h.tool }
+func (h askForTool) Evaluate(shuttle.AdmissionRequest) shuttle.Decision {
+	return shuttle.Decision{Kind: shuttle.Ask, Reason: "exports leave the tenant"}
+}
+
+// A tool state whose tool needs a person's approval does not wait for one:
+// the call has no session, so nobody would see the request. The tool is
+// refused at once, and the engine handles it as a tool that failed. With no
+// manager the run parks at that state (SUSPEND_REASON_ERROR), and its error
+// names the tool and says that it needs an approval. The tool does not run
+// and no approval request is stored. The blocking resolver of this test
+// would hold the call for 30 seconds.
+func TestAToolStateThatNeedsAnApprovalParksAtOnce(t *testing.T) {
+	const hold = 30 * time.Second
+	requests := shuttle.NewInMemoryHumanRequestStore()
+	chain := shuttle.NewChain([]shuttle.Hook{askForTool{tool: "danger"}}, nil,
+		shuttle.NewHITLAskResolver(requests, hold, 10*time.Millisecond, nil))
+	store := machineStore(t)
+	cfg := agent.DefaultConfig()
+	cfg.PatternConfig = agent.DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	ag := agent.NewAgent(&mockBackend{}, newRecordingLLMProvider("going\ndone"), agent.WithName("lender"), agent.WithConfig(cfg),
+		agent.WithMemory(agent.NewMemoryWithStore(store)), agent.WithEventLog(machineEventLog(t, store)),
+		agent.WithAdmissionHooks(chain))
+	tool := &policyTool{name: "danger"}
+	ag.RegisterTool(tool)
+	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), PatternPolicy: PatternPolicy{Operator: true}})
+	orch.RegisterAgent("lender", ag)
+	orch.SetToolExecutor(AgentTools(orch))
+
+	ctx, cancel := context.WithTimeout(context.Background(), hold/2)
+	defer cancel()
+	_, err := orch.ExecutePattern(ctx, toolMachine("needs-approval", "", "danger", nil))
+
+	require.NoError(t, ctx.Err(), "the tool state waited for a person")
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked, "the run parks at the tool state")
+	assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_ERROR, parked.Checkpoint.GetSuspendReason(), "the park is a step that could not run")
+	assert.Equal(t, []string{"RUN"}, parked.Checkpoint.GetStatePath(), "the run waits at the tool state")
+	assert.Contains(t, parked.Checkpoint.GetError(), `tool "danger" needs a person's approval`, "the park says why")
+	assert.Contains(t, parked.Checkpoint.GetError(), "exports leave the tenant", "the park has the reason the hook gave")
+	assert.Zero(t, tool.count(), "the tool ran without an approval")
+	held, listErr := requests.ListBySession(context.Background(), "")
+	require.NoError(t, listErr, "list the requests of the call's (empty) session")
+	assert.Empty(t, held, "an approval request was stored for a call that has no session")
 }
 
 // The executor of a remote machine refuses an unlisted tool at the call too,

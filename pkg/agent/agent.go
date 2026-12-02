@@ -6248,21 +6248,102 @@ func (a *Agent) HasTool(name string) bool {
 	return ok
 }
 
+// ToolApprovalRequiredCode is the error code of the result ExecuteTool gives
+// for a call that needs a person's approval. It is the code a Lua script gets
+// for the same refusal (luasandbox.CodeApprovalRequired).
+const ToolApprovalRequiredCode = "approval_required"
+
+// executeToolLateAskReason is the deny reason of the grant ExecuteTool runs
+// the tool under. The chain gives it to a hook that asks for an approval only
+// at the call, after Preflight said the call needs none.
+const executeToolLateAskReason = "this call needs a person's approval, and a call made outside a conversation turn cannot ask for one"
+
 // ExecuteTool runs one registered tool outside a conversation turn, through
-// the agent's own executor. The call goes through the same admission chain,
-// permission checker and approved set as a tool call the model makes, so a
-// state machine's tool state cannot do what the agent's model cannot do. No
-// turn is running, so the turn's bookkeeping (circuit breaker, guardrails,
-// transcript, lease events) does not apply. A tool that is not registered when
-// the call starts is an error; the call does not ask for dynamic registration.
+// the agent's own executor. A state machine's tool states, edge hooks and
+// computed destinations call it (orchestration.AgentTools). The call goes
+// through the same admission chain, permission checker and approved set as a
+// tool call the model makes, so a state machine's tool state cannot do what
+// the agent's model cannot do. No turn is running, so the turn's bookkeeping
+// (circuit breaker, guardrails, transcript, lease events) does not apply.
+//
+// The model did not make this call, so it does not go through
+// Executor.Execute, which matches a name by suffix and registers tools on
+// demand. The tool is taken by its exact registered name; a name that is not
+// registered when the call starts is an error.
+//
+// A call that needs a person's approval is refused at once, with a result
+// whose error code is ToolApprovalRequiredCode. It never goes to the blocking
+// approval resolver: the call has no session, so no person would see the
+// request, and the call would hold its caller until the approval timeout. An
+// approval that ctx carries for another call (shuttle.AskGrant) does not
+// cover this call. A denied call is refused with the result the executor
+// gives every denied call (permission_denied). Both refusals are results,
+// not errors, and the tool does not run. The state machine handles a refused
+// tool as a tool that failed: the step escalates to its manager, or the run
+// parks at that state (SUSPEND_REASON_ERROR) with the refusal as its error.
 func (a *Agent) ExecuteTool(ctx context.Context, name string, params map[string]interface{}) (*shuttle.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !a.HasTool(name) {
+	tool, ok := a.tools.Get(name)
+	if !ok {
 		return nil, fmt.Errorf("agent %q has no tool %q", a.config.Name, name)
 	}
-	return a.executor.Execute(ctx, name, params)
+
+	ctx, span := a.tracer.StartSpan(ctx, "agent.execute_tool")
+	defer a.tracer.EndSpan(span)
+	span.SetAttribute(observability.AttrToolName, name)
+
+	// An approval granted for an enclosing call never covers this call.
+	callCtx := shuttle.ContextWithoutAskGrant(ctx)
+
+	// Preflight first, so a call that needs a person is refused and never
+	// waits for one. A Deny is left to ExecuteWithTool, which gives the same
+	// result and audit stamp as for any denied call.
+	if dec := a.executor.Preflight(callCtx, name, params); dec.Kind == shuttle.Ask {
+		span.SetAttribute("admission.decision", ToolApprovalRequiredCode)
+		return a.approvalRequired(name, dec.Reason), nil
+	}
+
+	// Execute under a deny grant: if a hook answers Ask now (state changed
+	// since Preflight), the chain resolves it from the grant at once instead
+	// of calling the blocking resolver.
+	execCtx := shuttle.ContextWithAskGrant(callCtx, &shuttle.AskGrant{Approved: false, Reason: executeToolLateAskReason})
+	res, err := a.executor.ExecuteWithTool(execCtx, tool, params)
+	if err != nil {
+		span.RecordError(err)
+		return res, err
+	}
+	if res != nil && !res.Success && res.Error != nil &&
+		res.Error.Code == "permission_denied" && strings.Contains(res.Error.Message, executeToolLateAskReason) {
+		span.SetAttribute("admission.decision", ToolApprovalRequiredCode)
+		return a.approvalRequired(name, ""), nil
+	}
+	return res, nil
+}
+
+// approvalRequired is the result ExecuteTool gives for a call to the tool
+// name that needs a person's approval. why is the reason the asking hooks
+// gave, or empty. It logs the refusal with the agent and the tool; the
+// parameters are not logged.
+func (a *Agent) approvalRequired(name, why string) *shuttle.Result {
+	msg := fmt.Sprintf("tool %q needs a person's approval, and a call made outside a conversation turn cannot ask for one", name)
+	if why != "" {
+		msg += " (" + why + ")"
+	}
+	zap.L().Warn("A tool call made outside a conversation turn was refused: it needs a person's approval",
+		zap.String("agent", a.config.Name),
+		zap.String("tool", name),
+		zap.String("reason", why))
+	return &shuttle.Result{
+		Success: false,
+		Error: &shuttle.Error{
+			Code:       ToolApprovalRequiredCode,
+			Message:    msg,
+			Suggestion: "allow the tool for this agent (tools.permissions.allowed_tools, or the approval binding that matches it), or run the step as an agent state, where a person can approve the call",
+			Retryable:  false,
+		},
+	}
 }
 
 // RegisteredToolsByBackend returns all tools registered for a specific backend.

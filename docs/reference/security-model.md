@@ -302,6 +302,22 @@ Loom has no way yet to ask a person for an approval: with
 `require_approval: true`, a listed tool that is not in `allowed_tools` is
 refused.
 
+**A tool state does not wait for an approval.** This holds for every
+workflow, the operator's own included. A tool-state call (a tool state, an
+edge hook, a computed destination) runs through `agent.Agent.ExecuteTool`,
+not through the path of a model's tool call. It takes the tool by its exact
+registered name and registers no tool on demand. When a hook of the lending
+agent's admission chain asks for an approval of the call, the call is refused
+at once with the error code `approval_required`, and the tool does not run.
+The call does not go to the approval resolver and stores no approval request,
+because it has no session in which a person could answer. An approval that
+was given for another call does not cover it. The engine treats the refusal
+as a tool that failed: the step escalates to its manager, or, with no
+manager, the run parks at that state (`SUSPEND_REASON_ERROR`) with the
+refusal as its error. A resume enters the state again, so allow the tool for
+that agent first, or make the step an agent state, where a person can
+approve the call.
+
 **When the check runs.** A machine is checked when it is started or
 resumed, before any of its states runs. Its `dir` is checked then. Its tool
 list is checked then for the machine, for every child written inline into it,
