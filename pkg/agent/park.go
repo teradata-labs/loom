@@ -1783,7 +1783,11 @@ func (a *Agent) completeParkedBatch(ctx Context, sess *Session, batch Message, r
 	// dispatchOneCall fills st.errTexts on both paths, so without this a
 	// resumed batch's failures would collect lesson evidence and silently
 	// drop it — the drift sharing the dispatch body exists to prevent.
-	if len(st.errTexts) > 0 {
+	// A batch that ended the turn (EndsTurnKey) recalls none, as in the loop:
+	// ResumeChat asks the model for nothing after it. batchEndedBy is the
+	// test ResumeChat itself ends the turn on: it reads the batch's rows, so
+	// it sees a call that ended the turn now and one that ended it earlier.
+	if len(st.errTexts) > 0 && batchEndedBy(sess) == "" {
 		a.injectErrorLessons(ctx, sess, st.errTexts)
 	}
 }

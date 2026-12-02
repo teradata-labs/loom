@@ -4012,7 +4012,11 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// lesson partition with the error text, so a lesson whose trigger is
 		// the error itself (invisible to the conversation-start lane, which
 		// matches task wording) lands right before the model's retry turn.
-		if len(st.errTexts) > 0 {
+		// A turn a tool ended (EndsTurnKey) has no retry turn, so it recalls
+		// none: the reminder would stay in the session after the turn's last
+		// batch and ride the next turn's first request. Both resume paths
+		// hold the same rule (completeParkedBatch, ResumeSession).
+		if len(st.errTexts) > 0 && st.endedBy == "" {
 			a.injectErrorLessons(ctx, session, st.errTexts)
 		}
 
