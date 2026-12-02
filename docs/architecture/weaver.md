@@ -670,7 +670,7 @@ VALIDATION RULES ENFORCED:
 - ✅ Upfront validation (fail before write)
 - ✅ Security restriction (weaver + guide only)
 - ✅ No write for a config that fails validation or for a refused name
-- ⚠️ `apply_template` writes several files (each agent, then the workflow). A write error, or a workflow file that is already there, stops it part way. The agents written before that stay, and a second call reuses them.
+- ⚠️ `apply_template` writes several files (each agent, then the workflow). A workflow file that is already there refuses the call before any agent is written. A write error stops it part way: the agents written before that stay, and a second call reuses them.
 - ✅ LLM-friendly errors (actionable fixes)
 - ✅ Automatic directory management
 

@@ -202,8 +202,14 @@ func (t *AgentManagementTool) executeApplyTemplate(params map[string]interface{}
 	// Check the workflow name and each agent name before the first write,
 	// so a call with a refused name writes no file. An agent that is
 	// there is reused, not written, so it takes the name check only.
-	if _, perr := configWritePath(config.GetLoomSubDir("workflows"), workflowName); perr != nil {
+	workflowPath, perr := configWritePath(config.GetLoomSubDir("workflows"), workflowName)
+	if perr != nil {
 		return invalidConfigName(perr, start), nil
+	}
+	// A workflow file that is already there refuses the call before any
+	// agent is written, not after.
+	if _, serr := os.Stat(workflowPath); serr == nil {
+		return workflowExists(workflowPath, start), nil
 	}
 	for _, agentName := range resolvedNames {
 		check := configWritePath

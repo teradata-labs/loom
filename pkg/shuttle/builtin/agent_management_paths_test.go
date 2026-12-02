@@ -597,3 +597,116 @@ func TestConfigPath_AcceptsEveryTemplateAgentName(t *testing.T) {
 	}
 	assert.Positive(t, count, "the templates have agents")
 }
+
+// weaverAgentConfig is a structured agent config with the given name.
+func weaverAgentConfig(name string) map[string]interface{} {
+	return map[string]interface{}{"metadata": map[string]interface{}{"name": name, "description": "d"},
+		"spec": map[string]interface{}{"system_prompt": "p", "tools": []string{"publish"}}}
+}
+
+// The name inside a config is the name the registry loads it under, so an
+// update refuses a config name that breaks the name rule, although the file
+// is named by the name parameter. The stored file stays as it was.
+func TestAgentManagementTool_AnUpdateChecksTheNameInsideTheConfig(t *testing.T) {
+	t.Setenv("LOOM_DATA_DIR", t.TempDir())
+	ctx := session.WithAgentID(context.Background(), "weaver")
+	tool := NewAgentManagementTool()
+
+	res, err := tool.Execute(ctx, map[string]interface{}{"action": "create_agent", "config": weaverAgentConfig("plain")})
+	require.NoError(t, err, "the tool answers")
+	require.True(t, res.Success, "the agent is created: %+v", res.Error)
+	agentFile := filepath.Join(config.GetLoomSubDir("agents"), "plain.yaml")
+	before, err := os.ReadFile(agentFile)
+	require.NoError(t, err, "the agent file is there")
+
+	workflow := func(name string) map[string]interface{} {
+		return map[string]interface{}{"metadata": map[string]interface{}{"name": name, "description": "d"},
+			"spec": map[string]interface{}{"type": "pipeline", "initial_prompt": "go",
+				"stages": []interface{}{map[string]interface{}{"agent_id": "plain", "prompt_template": "do"}}}}
+	}
+	res, err = tool.Execute(ctx, map[string]interface{}{"action": "create_workflow", "config": workflow("flow")})
+	require.NoError(t, err, "the tool answers")
+	require.True(t, res.Success, "the workflow is created: %+v", res.Error)
+	workflowFile := filepath.Join(config.GetLoomSubDir("workflows"), "flow.yaml")
+	beforeFlow, err := os.ReadFile(workflowFile)
+	require.NoError(t, err, "the workflow file is there")
+
+	for _, tc := range []struct {
+		action, name string
+		cfg          map[string]interface{}
+		file         string
+		want         []byte
+	}{
+		{"update_agent", "plain", weaverAgentConfig("../x"), agentFile, before},
+		{"update_agent", "plain", weaverAgentConfig("a/b"), agentFile, before},
+		{"update_workflow", "flow", workflow("../x"), workflowFile, beforeFlow},
+	} {
+		t.Run(tc.action+" "+tc.cfg["metadata"].(map[string]interface{})["name"].(string), func(t *testing.T) {
+			res, err := tool.Execute(ctx, map[string]interface{}{"action": tc.action, "name": tc.name, "config": tc.cfg})
+			require.NoError(t, err, "the tool answers")
+			require.False(t, res.Success, "a config name that breaks the name rule is refused")
+			require.NotNil(t, res.Error)
+			assert.Equal(t, "INVALID_PARAMS", res.Error.Code)
+			assert.Contains(t, res.Error.Message, "metadata.name", "the refusal says which name")
+			got, err := os.ReadFile(tc.file)
+			require.NoError(t, err)
+			assert.Equal(t, string(tc.want), string(got), "the stored file is unchanged")
+		})
+	}
+
+	// A config name that keeps the rule still updates.
+	res, err = tool.Execute(ctx, map[string]interface{}{"action": "update_agent", "name": "plain", "config": weaverAgentConfig("plain")})
+	require.NoError(t, err, "the tool answers")
+	assert.True(t, res.Success, "a plain config name is updated: %+v", res.Error)
+}
+
+// A write goes through a symbolic link that stays inside the folder: only a
+// link that leads outside is refused. The file the link leads to takes the
+// new content.
+func TestAgentManagementTool_AWriteThroughALinkInsideTheFolderWorks(t *testing.T) {
+	for _, target := range []string{"real.yaml", filepath.Join("team", "real.yaml")} {
+		t.Run(target, func(t *testing.T) {
+			t.Setenv("LOOM_DATA_DIR", t.TempDir())
+			ctx := session.WithAgentID(context.Background(), "weaver")
+			tool := NewAgentManagementTool()
+			agents := config.GetLoomSubDir("agents")
+			realFile := filepath.Join(agents, target)
+			require.NoError(t, os.MkdirAll(filepath.Dir(realFile), 0o750), "make the folder of the real file")
+			require.NoError(t, os.WriteFile(realFile, []byte("apiVersion: loom/v1\nkind: Agent\nmetadata:\n  name: alias\nspec:\n  system_prompt: old\n"), 0o600))
+			if err := os.Symlink(realFile, filepath.Join(agents, "alias.yaml")); err != nil {
+				t.Skip("symlinks unsupported")
+			}
+
+			cfg := weaverAgentConfig("alias")
+			cfg["spec"].(map[string]interface{})["system_prompt"] = "new prompt"
+			res, err := tool.Execute(ctx, map[string]interface{}{"action": "update_agent", "name": "alias", "config": cfg})
+			require.NoError(t, err, "the tool answers")
+			require.True(t, res.Success, "a link that stays inside the folder is written through: %+v", res.Error)
+			got, err := os.ReadFile(realFile)
+			require.NoError(t, err)
+			assert.Contains(t, string(got), "new prompt", "the file the link leads to has the new content")
+			info, err := os.Lstat(filepath.Join(agents, "alias.yaml"))
+			require.NoError(t, err)
+			assert.NotZero(t, info.Mode()&os.ModeSymlink, "the link is still a link")
+		})
+	}
+}
+
+// apply_template refuses a workflow file that is already there before it
+// writes any agent, so a refused call leaves the agents folder as it was.
+func TestAgentManagementTool_ApplyTemplateRefusesAnExistingWorkflowBeforeItWrites(t *testing.T) {
+	t.Setenv("LOOM_DATA_DIR", t.TempDir())
+	ctx := session.WithAgentID(context.Background(), "weaver")
+	tool := NewAgentManagementTool()
+	workflows := config.GetLoomSubDir("workflows")
+	require.NoError(t, os.MkdirAll(workflows, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(workflows, "wf.yaml"), []byte("kept\n"), 0o600))
+	before := treeOf(t, os.Getenv("LOOM_DATA_DIR"))
+
+	res, err := tool.Execute(ctx, map[string]interface{}{"action": "apply_template", "name": "research-report", "workflow_name": "wf"})
+	require.NoError(t, err, "the tool answers")
+	require.False(t, res.Success, "a workflow file that is there refuses the call")
+	require.NotNil(t, res.Error)
+	assert.Equal(t, "FILE_EXISTS", res.Error.Code)
+	assert.Equal(t, before, treeOf(t, os.Getenv("LOOM_DATA_DIR")), "nothing was written")
+}

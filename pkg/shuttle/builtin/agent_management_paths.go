@@ -66,6 +66,13 @@ func checkConfigName(name string, isLocal func(string) bool) error {
 	return nil
 }
 
+// checkHostConfigName is checkConfigName with this host's rule for a local
+// path element. The update actions use it for the name inside a config,
+// which names no file but is the name the registry loads the config under.
+func checkHostConfigName(name string) error {
+	return checkConfigName(name, filepath.IsLocal)
+}
+
 // configPath is the file of the config called name in dir: dir/<name>.yaml,
 // or dir/<name> when name already ends with .yaml or .yml. Every weaver file
 // action builds its path here or in configWritePath, so the file of a name
