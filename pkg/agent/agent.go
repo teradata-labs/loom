@@ -4586,10 +4586,24 @@ func (a *Agent) applyGatewayBudgetWindow() {
 	if a.config.MaxContextTokens > 0 || a.llm == nil {
 		return
 	}
+	// A memory manager handed in with its own window (WithMemory) keeps it: it
+	// was set on purpose, and a catalog window must not replace it.
+	if a.memory != nil && a.memory.contextWindow() > 0 {
+		return
+	}
 	provider, model := a.llm.Name(), a.llm.Model()
-	window, src := gatewayBudgetWindow(provider, model, a.config.MaxContextTokens, a.config.MaxModelContextTokens)
+	var listed *loomv1.ModelInfo
+	if llm.IsVercelAIGateway(provider) {
+		listed = gatewayCatalogEntry(a.llm, provider, model)
+	}
+	window, src := gatewayBudgetWindow(provider, listed, a.config.MaxContextTokens, a.config.MaxModelContextTokens)
 	switch src {
 	case budgetWindowServed, budgetWindowCatalog:
+		// WithConfig keeps the pointer it is given, so the caller may share
+		// this config with another agent. Write the derived window to a copy
+		// that only this agent holds.
+		cfg := *a.config
+		a.config = &cfg
 		a.config.MaxContextTokens = window
 		// The builder resolved ReservedOutputTokens with no window, so it
 		// holds no tenth-of-the-window floor. Derive the reservation as for a

@@ -14,6 +14,7 @@
 package agent
 
 import (
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/catalog"
 )
@@ -309,7 +310,11 @@ const (
 // the caller keeps today's default. NewAgent calls it through
 // applyGatewayBudgetWindow. Other providers are unchanged: their budget
 // default is a separate decision.
-func gatewayBudgetWindow(provider, model string, configured, served int) (int, budgetWindowSource) {
+//
+// listed is the catalog entry for the model, read from the catalog of the
+// endpoint the agent's own client talks to (gatewayCatalogEntry), nil when
+// there is none.
+func gatewayBudgetWindow(provider string, listed *loomv1.ModelInfo, configured, served int) (int, budgetWindowSource) {
 	if configured > 0 {
 		return configured, budgetWindowConfigured
 	}
@@ -319,14 +324,31 @@ func gatewayBudgetWindow(provider, model string, configured, served int) (int, b
 	if served > 0 {
 		return served, budgetWindowServed
 	}
-	info := catalog.Lookup(llm.NormalizeProviderName(provider), model)
-	if info == nil || info.ContextWindow <= 0 {
+	if listed == nil || listed.ContextWindow <= 0 {
 		return 0, budgetWindowCatalogMiss
 	}
-	if int(info.ContextWindow) >= defaultContextWindowTokens {
+	if int(listed.ContextWindow) >= defaultContextWindowTokens {
 		return 0, budgetWindowCatalogNotSmaller
 	}
-	return int(info.ContextWindow), budgetWindowCatalog
+	return int(listed.ContextWindow), budgetWindowCatalog
+}
+
+// endpointCatalogProvider is implemented by an LLM client that reads the model
+// catalog of its own endpoint (vercelgateway.Client).
+type endpointCatalogProvider interface {
+	CatalogModel() *loomv1.ModelInfo
+}
+
+// gatewayCatalogEntry returns the catalog entry for the gateway model llmProvider
+// serves. A client that knows its endpoint answers from that endpoint's catalog
+// alone: two endpoints can list one model with different windows, and the
+// package-level catalog.Lookup answers from whichever registered first. Only an
+// LLM with no endpoint of its own falls back to the package-level lookup.
+func gatewayCatalogEntry(llmProvider LLMProvider, provider, model string) *loomv1.ModelInfo {
+	if ec, ok := llmProvider.(endpointCatalogProvider); ok {
+		return ec.CatalogModel()
+	}
+	return catalog.Lookup(llm.NormalizeProviderName(provider), model)
 }
 
 // ResolveContextLimits determines the context limits to use, with fallback precedence:

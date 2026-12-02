@@ -109,7 +109,8 @@ func TestGatewayBudgetWindow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			window, src := gatewayBudgetWindow(tt.provider, tt.model, tt.configured, tt.served)
+			listed := catalog.Lookup(llm.NormalizeProviderName(tt.provider), tt.model)
+			window, src := gatewayBudgetWindow(tt.provider, listed, tt.configured, tt.served)
 			assert.Equal(t, tt.wantWindow, window, "window")
 			assert.Equal(t, tt.wantSource, src, "source")
 		})
@@ -232,4 +233,64 @@ func TestNewAgent_GatewayBudgetWindowReservation(t *testing.T) {
 			assert.GreaterOrEqual(t, ag.config.ReservedOutputTokens, want, "never below a configured window's reservation")
 		})
 	}
+}
+
+// endpointLLM is a gateway LLM that reads the catalog of its own endpoint, as
+// vercelgateway.Client does, and so ignores the package-level catalog.
+type endpointLLM struct {
+	namedLLM
+	entry *loomv1.ModelInfo
+}
+
+func (e *endpointLLM) CatalogModel() *loomv1.ModelInfo { return e.entry }
+
+// An agent whose client answers from its own endpoint's catalog budgets against
+// that window, even when the package-level catalog lists the model larger or
+// smaller (two endpoints that list one model with different windows).
+func TestNewAgent_GatewayBudgetWindowUsesClientEndpointCatalog(t *testing.T) {
+	registerBudgetCatalog(t) // package-level catalog lists budgetTestSmallModel at 128K
+	tests := []struct {
+		name  string
+		entry *loomv1.ModelInfo
+		want  int
+	}{
+		{"endpoint lists a smaller window than the package-level catalog", &loomv1.ModelInfo{ContextWindow: 64_000}, 64_000},
+		{"endpoint does not list the model: default, not the other endpoint's window", nil, defaultContextWindowTokens},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := &endpointLLM{namedLLM: namedLLM{provider: llm.ProviderVercelAIGateway, model: budgetTestSmallModel}, entry: tt.entry}
+			budget, _ := budgetOf(t, l, &Config{})
+			assert.Equal(t, tt.want, budget)
+		})
+	}
+}
+
+// A memory manager injected with its own window keeps it: the catalog window
+// does not replace it.
+func TestNewAgent_GatewayBudgetWindowKeepsInjectedMemoryLimit(t *testing.T) {
+	registerBudgetCatalog(t)
+	mem := NewMemory()
+	mem.SetContextLimits(64_000, 0)
+	ag := NewAgent(&mockBackend{}, &namedLLM{provider: llm.ProviderVercelAIGateway, model: budgetTestSmallModel},
+		WithMemory(mem), WithConfig(&Config{}))
+	session := mem.GetOrCreateSession(context.Background(), "injected-memory")
+	sm, ok := session.SegmentedMem.(*SegmentedMemory)
+	require.True(t, ok)
+	assert.Equal(t, 64_000, sm.GetTokenBudgetMax(), "the injected 64K window survives a 128K catalog entry")
+	assert.Zero(t, ag.config.MaxContextTokens, "no derived window written when memory has its own")
+}
+
+// WithConfig keeps the pointer it is given. The window derived for a gateway
+// agent stays on that agent; a config reused for another agent is unchanged.
+func TestNewAgent_GatewayBudgetWindowDoesNotMutateSharedConfig(t *testing.T) {
+	registerBudgetCatalog(t)
+	shared := &Config{MaxTokens: 4096, ReservedOutputTokens: 1_000}
+	gw := NewAgent(&mockBackend{}, &namedLLM{provider: llm.ProviderVercelAIGateway, model: budgetTestSmallModel}, WithConfig(shared))
+	require.Equal(t, budgetTestSmallWindow, gw.config.MaxContextTokens, "the gateway agent derived the catalog window")
+	assert.Zero(t, shared.MaxContextTokens, "the shared config keeps no derived window")
+	assert.Equal(t, 1_000, shared.ReservedOutputTokens, "the shared config keeps its reserve")
+
+	other, _ := budgetOf(t, &namedLLM{provider: "anthropic", model: "claude-sonnet-4-5"}, shared)
+	assert.Equal(t, defaultContextWindowTokens, other, "a second agent on the shared config keeps the default window")
 }

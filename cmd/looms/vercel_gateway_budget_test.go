@@ -176,3 +176,39 @@ func TestEnsureVercelGatewayCatalog_WaitIsBounded(t *testing.T) {
 	ensureVercelGatewayCatalogWithin(srv.URL, logger, time.Minute)
 	assert.Less(t, time.Since(start), time.Second, "after the first fetch, a build does not wait")
 }
+
+// Two gateway endpoints list one model with 128K and 64K windows. Each agent
+// budgets against the window its own endpoint lists, whichever endpoint
+// registered its catalog first (review on #690).
+func TestServeGatewayAgent_BudgetsAgainstOwnEndpointWindow(t *testing.T) {
+	const model = "acme/two-endpoint-budget"
+	serve := func(window string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != vercelgateway.ModelsPath {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = io.WriteString(w, `{"data":[{"id":"`+model+`","type":"language","context_window":`+window+`,"max_tokens":8000}]}`)
+		}))
+	}
+	t.Cleanup(func() { catalog.Register(nil) })
+	isolateGatewayEnv(t)
+	big, small := serve("128000"), serve("64000")
+	defer big.Close()
+	defer small.Close()
+
+	build := func(endpoint string) int {
+		server := &Config{LLM: LLMConfig{VercelGatewayEndpoint: endpoint, VercelGatewayAPIKey: testGatewayKey}}
+		llmCfg := &loomv1.LLMConfig{Provider: vercelgateway.ProviderName, Model: model}
+		client, err := createLLMProviderFromProtoConfig(llmCfg, server, zap.L())
+		require.NoError(t, err)
+		mem := agent.NewMemory()
+		agentCfg := serveAgentConfig(&loomv1.AgentConfig{Name: "gw-two-endpoints", Llm: llmCfg}, false)
+		_ = agent.NewAgent(&mockBackend{}, client, agent.WithMemory(mem), agent.WithConfig(agentCfg))
+		return sessionBudget(t, mem)
+	}
+	// 128K registers first, then 64K; each agent still sees its own window.
+	assert.Equal(t, 128_000, build(big.URL), "agent on the 128K endpoint")
+	assert.Equal(t, 64_000, build(small.URL), "agent on the 64K endpoint")
+	assert.Equal(t, 128_000, build(big.URL), "agent on the 128K endpoint, built after the 64K one")
+}
