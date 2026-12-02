@@ -20,6 +20,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/orchestration"
 )
 
 // TestValidateSingleFile_AgentRunsTheServerLoader pins that `looms validate`
@@ -87,6 +89,65 @@ func TestValidateSingleFile_AgentRunsTheServerLoader(t *testing.T) {
 			}
 			require.Error(t, err, "a file the server refuses must fail validation")
 			assert.Contains(t, err.Error(), tc.wantErrContains, "the error must name what the server would refuse")
+		})
+	}
+}
+
+// TestValidateSingleFile_StateMachineRunsTheWorkflowLoader pins that `looms
+// validate file` refuses a state machine that `looms workflow validate` and
+// `looms workflow run` refuse, with the loader's message. Before, it checked
+// only that entry_state and states were there, and accepted every defective
+// file of this table.
+func TestValidateSingleFile_StateMachineRunsTheWorkflowLoader(t *testing.T) {
+	const head = "apiVersion: loom/v1\nkind: Workflow\nmetadata:\n  name: checked\nspec:\n  type: state-machine\n"
+
+	tests := []struct {
+		name string
+		spec string
+		want string // empty: the file is valid
+	}{
+		{
+			name: "a machine with no defect",
+			spec: "  entry_state: DO\n  states:\n    DO: {agent: {agent_id: worker}, route: {done: FIN}}\n    FIN: {terminal: true}\n",
+		},
+		{
+			name: "an unknown key",
+			spec: "  entry_state: DO\n  states:\n    DO: {agent: {agent_id: worker}, rout: {done: FIN}}\n    FIN: {terminal: true}\n",
+			want: "invalid workflow structure: spec.states.DO.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab",
+		},
+		{
+			name: "a value of the wrong type",
+			spec: "  entry_state: DO\n  max_cost_usd: \"5\"\n  states:\n    DO: {agent: {agent_id: worker}, route: {done: FIN}}\n    FIN: {terminal: true}\n",
+			want: `invalid workflow structure: spec.max_cost_usd: must be a number, got the string "5"`,
+		},
+		{
+			name: "a logic_seat that is not an agent state",
+			spec: "  entry_state: DO\n  logic_seat: FIN\n  states:\n    DO: {agent: {agent_id: worker}, route: {done: FIN}}\n    FIN: {terminal: true}\n",
+			want: `invalid workflow structure: logic_seat "FIN" is not an agent state`,
+		},
+		{
+			name: "a route to a state that is not there",
+			spec: "  entry_state: DO\n  states:\n    DO: {agent: {agent_id: worker}, route: {done: GHOST}}\n    FIN: {terminal: true}\n",
+			want: `invalid workflow structure: state "DO" signal "done" routes to unknown state "GHOST"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "checked.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(head+tc.spec), 0o600), "the test file must be written")
+
+			err := validateSingleFile(path)
+			_, loadErr := orchestration.LoadWorkflowFromYAML(path)
+			if tc.want == "" {
+				require.NoError(t, err, "`looms validate file` must accept a machine with no defect")
+				require.NoError(t, loadErr, "the workflow loader must accept it too")
+				return
+			}
+			require.Error(t, err, "`looms validate file` must refuse the machine")
+			require.Error(t, loadErr, "the workflow loader must refuse the machine")
+			assert.Equal(t, tc.want, loadErr.Error(), "the workflow loader must say what is wrong")
+			assert.Contains(t, err.Error(), loadErr.Error(), "`looms validate file` must give the workflow loader's message")
 		})
 	}
 }

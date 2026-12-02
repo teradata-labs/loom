@@ -15,17 +15,20 @@ import (
 	"go.uber.org/zap"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"github.com/teradata-labs/loom/pkg/types"
 	"github.com/teradata-labs/loom/pkg/validation"
 	"gopkg.in/yaml.v3"
 )
 
-// Custom errors for workflow config loading
+// Custom errors for workflow config loading. ErrInvalidWorkflow is
+// workflowdef.ErrInvalidWorkflow, the same value: the state-machine loader is
+// in that leaf package and returns it.
 var (
 	ErrFileNotFound       = fmt.Errorf("workflow file not found")
 	ErrInvalidPermissions = fmt.Errorf("insufficient permissions to read workflow file")
 	ErrInvalidYAML        = fmt.Errorf("invalid YAML syntax in workflow file")
-	ErrInvalidWorkflow    = fmt.Errorf("invalid workflow structure")
+	ErrInvalidWorkflow    = workflowdef.ErrInvalidWorkflow
 	ErrUnsupportedPattern = fmt.Errorf("unsupported workflow pattern type")
 )
 
@@ -1021,74 +1024,11 @@ func parseOutputPolicy(enclosing map[string]interface{}, path string, logger *za
 }
 
 // parseHITLGate parses an optional hitl_gate block from a pipeline stage.
-// Returns nil when the stage has no gate.
-//
-// YAML shape:
-//
-//	hitl_gate:
-//	  prompt_template: "Review this DDL:\n{{output}}"   # optional
-//	  request_type: approval                             # optional
-//	  timeout_seconds: 1800                              # optional
-//	  revise_target_stage_id: ddl-designer               # optional
-//	  max_revisions: 3                                   # optional
-//	  on_timeout: fail | reject | approve                # optional
+// Returns nil when the stage has no gate. It is workflowdef.ParseHITLGate,
+// which gives the YAML shape: the state-machine loader reads a state's gate
+// with the same function, and that loader is in the leaf package.
 func parseHITLGate(stageMap map[string]interface{}) (*loomv1.HITLGate, error) {
-	gateRaw, ok := stageMap["hitl_gate"]
-	if !ok || gateRaw == nil {
-		return nil, nil
-	}
-	gateMap, ok := gateRaw.(map[string]interface{})
-	if !ok {
-		return nil, fmt.Errorf("hitl_gate must be an object")
-	}
-
-	gate := &loomv1.HITLGate{}
-	gate.PromptTemplate, _ = gateMap["prompt_template"].(string)
-	gate.RequestType, _ = gateMap["request_type"].(string)
-	gate.ReviseTargetStageId, _ = gateMap["revise_target_stage_id"].(string)
-
-	if raw, ok := gateMap["timeout_seconds"]; ok {
-		switch v := raw.(type) {
-		case int:
-			gate.TimeoutSeconds = types.SafeInt32(v)
-		case int32:
-			gate.TimeoutSeconds = v
-		case int64:
-			gate.TimeoutSeconds = types.SafeInt32FromInt64(v)
-		default:
-			return nil, fmt.Errorf("hitl_gate.timeout_seconds must be an integer, got %T", v)
-		}
-	}
-	if raw, ok := gateMap["max_revisions"]; ok {
-		switch v := raw.(type) {
-		case int:
-			gate.MaxRevisions = types.SafeInt32(v)
-		case int32:
-			gate.MaxRevisions = v
-		case int64:
-			gate.MaxRevisions = types.SafeInt32FromInt64(v)
-		default:
-			return nil, fmt.Errorf("hitl_gate.max_revisions must be an integer, got %T", v)
-		}
-	}
-	if raw, ok := gateMap["on_timeout"]; ok {
-		s, ok := raw.(string)
-		if !ok {
-			return nil, fmt.Errorf("hitl_gate.on_timeout must be a string")
-		}
-		switch s {
-		case "", "fail":
-			gate.OnTimeout = loomv1.GateTimeoutAction_GATE_TIMEOUT_ACTION_FAIL
-		case "reject":
-			gate.OnTimeout = loomv1.GateTimeoutAction_GATE_TIMEOUT_ACTION_REJECT
-		case "approve":
-			gate.OnTimeout = loomv1.GateTimeoutAction_GATE_TIMEOUT_ACTION_APPROVE
-		default:
-			return nil, fmt.Errorf("hitl_gate.on_timeout must be one of fail, reject, approve (got %q)", s)
-		}
-	}
-
-	return gate, nil
+	return workflowdef.ParseHITLGate(stageMap)
 }
 
 // parseMergeStrategy converts string to MergeStrategy enum

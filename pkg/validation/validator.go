@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"gopkg.in/yaml.v3"
 )
 
@@ -553,31 +554,20 @@ func validatePatternSpecificFields(spec map[string]interface{}, patternType stri
 		}
 
 	case "state-machine":
-		// state-machine requires: entry_state, states
-		if _, ok := spec["entry_state"]; !ok {
+		// A state machine is checked by its loader, and not by a list of
+		// required fields here: workflowdef.CheckStateMachineSpec is the
+		// strict loader and the definition checks that pkg/orchestration
+		// runs for `looms workflow validate`, `looms workflow run`, `looms
+		// serve` and the engine. So this validator (`looms validate`, and
+		// the weaver's create_workflow and update_workflow) refuses the same
+		// spec with the same message. The loader stops at the first defect,
+		// so a state machine gives one error here.
+		if err := workflowdef.CheckStateMachineSpec(spec); err != nil {
 			errors = append(errors, ValidationError{
-				Level:    LevelStructure,
-				Field:    "spec.entry_state",
-				Message:  "Missing required field for state-machine pattern",
-				Expected: "entry_state: string (the state the walk begins in)",
-				Fix:      "Add 'entry_state: P_CREATE' under spec",
-			})
-		}
-		if states, ok := spec["states"]; !ok {
-			errors = append(errors, ValidationError{
-				Level:    LevelStructure,
-				Field:    "spec.states",
-				Message:  "Missing required field for state-machine pattern",
-				Expected: "states: a map of state name to {agent|tool|delegate, route}, or {terminal: true}",
-				Fix:      "Add a 'states:' block under spec",
-			})
-		} else if stateMap, ok := states.(map[string]interface{}); ok && len(stateMap) == 0 {
-			errors = append(errors, ValidationError{
-				Level:    LevelStructure,
-				Field:    "spec.states",
-				Message:  "states cannot be empty",
-				Expected: "At least an entry state and a terminal state",
-				Fix:      "Declare the states the machine walks",
+				Level:   LevelStructure,
+				Field:   "spec",
+				Message: err.Error(),
+				Fix:     "Correct the key, the value or the state that the message names. The keys of a state-machine spec are in docs/reference/workflow-state-machine.md",
 			})
 		}
 

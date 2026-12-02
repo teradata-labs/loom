@@ -19,9 +19,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"google.golang.org/protobuf/proto"
-
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 )
 
 // A machine's manager.
@@ -62,97 +61,34 @@ func Seated(spec *loomv1.StateMachinePattern, find func(name string) (*loomv1.Wo
 }
 
 // seated is Seated with the text of the manager's step map from texts.
+//
+// The routes and the words are workflowdef.SeatRoutes: the loader needs them
+// too, to know which signals an agent state can end with, so they are worked
+// out in one place. The step map is the engine's text, and is added here.
 func seated(spec *loomv1.StateMachinePattern, find func(name string) (*loomv1.WorkflowPattern, error), texts engineTexts) (*loomv1.StateMachinePattern, error) {
-	seat := strings.TrimSpace(spec.GetLogicSeat())
-	if seat == "" {
-		return spec, nil
-	}
-	if err := checkLogicSeat(spec); err != nil {
+	sm, err := workflowdef.SeatRoutes(spec, find)
+	if err != nil {
 		return nil, err
 	}
-	sm, _ := proto.Clone(spec).(*loomv1.StateMachinePattern)
-	manager := sm.GetStates()[seat]
-	if manager.Route == nil {
-		manager.Route = map[string]*loomv1.Transition{}
-	}
-	// A manager whose words were its routes' — it declared none — keeps them
-	// as words when the steps' words are added.
-	if len(manager.Vocab) == 0 {
-		manager.Vocab = routeKeys(manager)
-		slices.Sort(manager.Vocab)
-	}
-	names := make([]string, 0, len(sm.GetStates()))
-	for name := range sm.GetStates() {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	sendsTo := func(name string) {
-		word := strings.ToLower(name)
-		if manager.Route[word] == nil {
-			manager.Route[word] = &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: name}}
-		}
-		if !slices.Contains(manager.Vocab, word) {
-			manager.Vocab = append(manager.Vocab, word)
-		}
-	}
-	for _, name := range names {
-		st := sm.GetStates()[name]
-		if name == seat {
-			continue
-		}
-		d := st.GetDelegate()
-		if d == nil && st.GetAgent() == nil && st.GetTool() == nil {
-			continue
-		}
-		if st.Route == nil {
-			st.Route = map[string]*loomv1.Transition{}
-		}
-		// A step that runs one child machine ends with how that machine ended.
-		// Every end but done is a step that could not go on, and it goes to the
-		// manager, who may send the machine back into that step by its name.
-		if d != nil && d.GetItemsKey() == "" {
-			child := d.GetWorkflow()
-			if child == nil && d.GetWorkflowName() != "" && find != nil {
-				child, _ = find(d.GetWorkflowName())
-			}
-			for _, end := range childEnds(child) {
-				if st.Route[end] == nil {
-					st.Route[end] = &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: seat}}
-				}
-			}
-		}
-		// An agent step's escalation is its own, and a command step's is that
-		// it could not run; a delegating step's is a stop of the work below it
-		// that nothing below routed.
-		word := EscalateSignal
-		if d != nil {
-			word = EscalatedSignal
-		}
-		if st.Route[word] == nil {
-			st.Route[word] = &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: seat}}
-		}
-		sendsTo(name)
+	seat := strings.TrimSpace(spec.GetLogicSeat())
+	if seat == "" {
+		return sm, nil
 	}
 	// The manager is given the machine's shape: every step in walk order, the
 	// word that sends the machine there, and what the step is for. Without it
 	// a manager can name any step and knows none of them. How a manager works —
 	// what it does with what reaches it, and what its own escalation means —
 	// is the host's to tell it: the engine routes, and says nothing of that.
+	manager := sm.GetStates()[seat]
 	manager.GetAgent().Instructions = withLoopMap(manager.GetAgent().GetInstructions(), sm, seat, texts)
 	return sm, nil
 }
 
 // childEnds are the words a child machine can end with other than done: its
-// terminal states, as the engine hands them to the parent.
+// terminal states, as the engine hands them to the parent. It is
+// workflowdef.ChildEnds.
 func childEnds(child *loomv1.WorkflowPattern) []string {
-	var out []string
-	for name, st := range child.GetStateMachine().GetStates() {
-		if st.GetTerminal() && !strings.EqualFold(name, DoneTerminal) {
-			out = append(out, strings.ToLower(name))
-		}
-	}
-	slices.Sort(out)
-	return out
+	return workflowdef.ChildEnds(child)
 }
 
 // withLoopMap appends the machine's steps to the manager's prompt, once. The

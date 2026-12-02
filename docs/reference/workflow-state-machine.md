@@ -4,7 +4,7 @@
 
 **Status**: ⚠️ Partial. The engine walks, parks and resumes a machine, with tests, in `pkg/orchestration`. A parked run can be resumed only by `looms workflow resume`; `looms serve` and its scheduler keep no checkpoint. See [Limitations](#limitations).
 
-**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration` passes with no race reported; the package's statement coverage is 86.3% (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
+**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 85.9% for `pkg/orchestration` and 92.1% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
 
 A `state-machine` workflow is a graph of named states. A run walks it: it runs a state, reads the signal the state ends with, looks the signal up in the state's `route` table, and goes to the state the route names. The same state may be visited any number of times. A move is a map lookup: it makes no LLM call. Models run only inside agent states.
 
@@ -74,7 +74,7 @@ Keys of a state:
 
 ### What the Loader Refuses
 
-The YAML loader of a state machine refuses what it does not read. Each refusal names the path of the key in the file:
+The YAML loader of a state machine refuses what it does not read. Each refusal names the path of the key in the file. There is one loader (`pkg/orchestration/workflowdef`), and every command that accepts a state machine runs it; see [Checks Before Any State Runs](#checks-before-any-state-runs) for which command runs what. It reads the states, the edges and the other mappings in the order of their names, so a file with more than one defect is refused for the same one each time.
 
 | Refused | Example of the refusal |
 |---------|------------------------|
@@ -85,7 +85,7 @@ The YAML loader of a state machine refuses what it does not read. Each refusal n
 
 The types are those of the tables on this page. An integer key (`max_transitions`, `max_parallel`, a gate's `timeout_seconds` and `max_revisions`) takes a YAML integer, not a fraction. A list of words (`loopback_states`, `bubble_signals`, `vocab`, `dismiss`, `inherit`, a signal's fields) takes strings; a number or a boolean in it is taken as its text. A tool's `params` and a delegate's `vars` take a string, a number or a boolean for each value, which becomes a string; a list or a mapping is refused. A key written with no value is a key that is not there. An agent state can end with a signal that its `route` names or that is in its `vocab`, and with `escalate`; an agent state with no `route` and no `vocab` can end with any signal; the manager can also end with the name of each step in lower case.
 
-A child machine written into a delegate state is read by the same loader, with its path (`spec.states.DEV.delegate.workflow.states.A.rout`). A child of another pattern type is read by that pattern's loader. The loaders of the other patterns are not strict in this way: they ignore a key they do not know, and most of their numbers keep the default when the value is quoted.
+A child machine written into a delegate state is read by the same loader, with its path (`spec.states.DEV.delegate.workflow.states.A.rout`). A child of another pattern type is read by that pattern's loader, which is in `pkg/orchestration`; `looms validate` and the weaver do not read such a child (see [Limitations](#limitations)). The loaders of the other patterns are not strict in this way: they ignore a key they do not know, and most of their numbers keep the default when the value is quoted.
 
 Every other defect that the definition alone shows is refused by one function, `orchestration.ValidateStateMachine`, which the loader and the engine both call; see [Checks Before Any State Runs](#checks-before-any-state-runs).
 
@@ -283,7 +283,9 @@ A decision on a `COST_CAP` park that is not REJECT means that the run goes on, s
 
 The engine refuses a machine before any state runs (`NotWalkable`), at `Execute`, `Resume` and `CanWalk`. The checks are of two kinds.
 
-**Checks of the definition** need no host. They are `orchestration.ValidateStateMachine(sm)`, and every refusal is an `orchestration.ErrInvalidMachine` with the same text wherever it is made: in the YAML loader (so `looms workflow validate`, `looms workflow run --dry-run`, `looms workflow run`, a saved workflow that `looms serve` or its scheduler loads, and a `workflow_yaml` sent to the MCP bridge), where the error is also an `ErrInvalidWorkflow`; and in the engine (so an inline pattern sent to `ExecuteWorkflow`). A host that builds the proto message itself can call the function.
+**Checks of the definition** need no host. They are `orchestration.ValidateStateMachine(sm)`, and every refusal is an `orchestration.ErrInvalidMachine` with the same text wherever it is made: in the YAML loader (so `looms validate`, the weaver's `create_workflow` and `update_workflow`, `looms workflow validate`, `looms workflow run --dry-run`, `looms workflow run`, a saved workflow that `looms serve` or its scheduler loads, and a `workflow_yaml` sent to the MCP bridge), where the error is also an `ErrInvalidWorkflow`; and in the engine (so an inline pattern sent to `ExecuteWorkflow`). A host that builds the proto message itself can call the function.
+
+Which command checks what: `looms validate file`, `looms validate dir` and the weaver's `create_workflow` and `update_workflow` run the loader and the checks of the definition; `looms workflow validate` and `looms workflow run --dry-run` run these and also read the workflows that the machine names from the saved-workflows folder; `looms workflow run` and `looms serve` run the loader and the checks of the definition, and the engine then makes the checks that need the host.
 
 | Check | Refusal |
 |-------|---------|
@@ -392,7 +394,7 @@ spec:
 - ⚠️ **Edge checkpoints are not kept by any host in this repository.** `checkpoint: true` does nothing on `looms workflow run` or `looms serve`.
 - ⚠️ **Model-written variables reach tool parameters unquoted.** A `shell_execute` `command` that names a variable an agent writes runs what the model wrote. Do not put such a variable, or `{loom_message}`, in a shell command.
 - ⚠️ **`looms workflow validate` does not check what needs the host.** It checks the definition as the engine does, and the named workflows that are in the saved-workflows folder. It does not check that the agents exist and have an event log, that the tools exist and are allowed, or `dir` against `workflows.dir_roots`; `looms workflow run` checks these before any state runs. Its output names them in one line.
-- ⚠️ **`looms validate file` and the weaver's `create_workflow` and `update_workflow` do not make these checks.** They use `pkg/validation`, which checks only that a state machine has `entry_state` and a non-empty `states`. A machine they accept can be refused when it is loaded.
+- ⚠️ **`looms validate` and the weaver's `create_workflow` and `update_workflow` do not read all that the workflow loader reads.** For the machine itself they run the same loader and the same checks of the definition as `looms workflow validate`, and give the same message (`pkg/validation` calls `workflowdef.CheckStateMachineSpec`). They do not read a child of another pattern type that is written into a delegate state, whatever it holds. They accept an `apiVersion` that begins with `loom` (for every workflow type), and the loader accepts only `loom/v1`. A file they accept for one of these two reasons is refused when it is loaded. They do not read the workflows that the machine names, and they do not check what needs the host.
 - ⚠️ **The step an edge's `enter` names is checked only when the state runs.** An `enter` that names a step the child's machine does not have, or one that runs no children, stops the delegate state then (an escalation, or a park with an error).
 - ⚠️ **`vocab` applies to agent states only.** On a tool or delegate state it is loaded and not read; the loader does not refuse it. The test machines in `pkg/orchestration/testdata/machines/` write it on tool states.
 - ⚠️ **Only the state-machine loader is strict.** The loaders of the other workflow patterns ignore a key they do not know.

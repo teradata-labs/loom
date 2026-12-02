@@ -1,0 +1,57 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package workflowdef holds the parts of a workflow definition that need
+// nothing but the generated proto: the strict YAML loader of a state-machine
+// spec, the checks of a state machine that its definition alone shows, the
+// routes and words a manager (logic_seat) gives a machine, and the reader of
+// a hitl_gate block.
+//
+// It is a leaf: it imports the generated proto and the standard library, and
+// no other package of this module. That is why it exists. pkg/validation
+// (`looms validate`, and the weaver's create_workflow and update_workflow)
+// and pkg/orchestration (`looms workflow validate`, `looms workflow run`,
+// `looms serve`, the engine) must refuse the same state machine with the
+// same message. pkg/orchestration imports pkg/validation through pkg/agent
+// and pkg/shuttle/builtin, so pkg/validation cannot call it. Both call this
+// package.
+//
+// pkg/orchestration keeps the names a host uses (ValidateStateMachine,
+// ErrInvalidMachine, ErrInvalidWorkflow, Seated, EscalateSignal and the
+// others) as forwards to this package. The engine that runs a machine, and
+// the loaders of the other patterns, are in pkg/orchestration.
+package workflowdef
+
+import "errors"
+
+// ErrInvalidWorkflow marks a workflow definition that a loader refuses. Every
+// refusal of LoadStateMachine is one. pkg/orchestration exports it as
+// orchestration.ErrInvalidWorkflow (the same value), and its loaders of the
+// other patterns return it too.
+var ErrInvalidWorkflow = errors.New("invalid workflow structure")
+
+// int32Of is n as an int32, capped at the ends of the int32 range. The YAML
+// readers call it for a key that the proto holds as an int32. It does what
+// types.SafeInt32FromInt64 does; pkg/types is not imported here, because it
+// imports the tool and storage packages and this package is a leaf.
+func int32Of(n int64) int32 {
+	const maxInt32, minInt32 = 1<<31 - 1, -1 << 31
+	if n > maxInt32 {
+		return maxInt32
+	}
+	if n < minInt32 {
+		return minInt32
+	}
+	return int32(n)
+}

@@ -25,6 +25,7 @@ import (
 	"sync"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 )
 
 // A run's own record.
@@ -595,7 +596,7 @@ func asked(note string) string { return strings.TrimPrefix(note, "item:") }
 // child stopped on a word its loop does not route, or ended in a way the
 // state does not route: the work below cannot go on. The state's own route
 // table says who judges it.
-const EscalatedSignal = "escalated"
+const EscalatedSignal = workflowdef.EscalatedSignal
 
 // heldPrefixes are the engine's notes on a run's record that are about a
 // walk in hand: none of them is carried when a run that ended is sent back in.

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
@@ -55,7 +56,7 @@ const SteppedSignal = "stepped"
 // to returns the walk to the state that waits on its answer when it ends on
 // it (leaving).
 const (
-	DoneTerminal = "DONE"
+	DoneTerminal = workflowdef.DoneTerminal
 	DoneSignal   = "done"
 )
 
@@ -1118,8 +1119,9 @@ func distinctItems(state string, template *loomv1.WorkflowPattern, entries []lis
 
 // childID is the id of a child run: its parent's id, the state that runs it,
 // and its item. The parts are joined by "-" and are not escaped; validate
-// (distinctChildIDs) and runDelegateState (distinctItems) refuse the machines
-// and lists in which two children of one tree would get the same id.
+// (distinctChildIDs in workflowdef) and runDelegateState (distinctItems)
+// refuse the machines and lists in which two children of one tree would get
+// the same id.
 func childID(workflowID, state, item string) string {
 	id := workflowID + "-" + state
 	if item != "" {

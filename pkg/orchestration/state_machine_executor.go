@@ -30,6 +30,7 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
@@ -2315,26 +2316,17 @@ func quoted(words []string) string {
 // with the nearest one, and a loop whose seats can only succeed goes round
 // until a ceiling stops it. This is the engine's rule, applied when the state
 // runs, so it holds for every machine at every depth.
+//
+// It is workflowdef.StateVocab: the loader reads the same set, to refuse a
+// signal_fields entry that no agent state can end with.
 func stateVocab(st *loomv1.WorkflowState) []string {
-	var out []string
-	if v := st.GetVocab(); len(v) > 0 {
-		out = make([]string, 0, len(v)+1)
-		for _, s := range v {
-			out = append(out, normalizeSignal(s))
-		}
-	} else {
-		out = routeKeys(st)
-	}
-	if st.GetAgent() != nil && len(out) > 0 && !contains(out, EscalateSignal) {
-		out = append(out, EscalateSignal)
-	}
-	return out
+	return workflowdef.StateVocab(st)
 }
 
 // EscalateSignal is what an agent state says when none of the words it was
 // given is true. A state that routes it keeps its own handling; unrouted, it
 // stops the run where it stands, for whoever asked for the work.
-const EscalateSignal = "escalate"
+const EscalateSignal = workflowdef.EscalateSignal
 
 // withTheWayOut adds the way out to a step's instructions, once, in the
 // engine's default text.
@@ -2586,17 +2578,15 @@ func lastNonEmptyLine(s string) string {
 }
 
 // normalizeSignal folds the trivial differences between what a model writes
-// and what a route table declares.
+// and what a route table declares. It is workflowdef.NormalizeSignal.
 func normalizeSignal(s string) string {
-	return strings.ToLower(strings.TrimRight(strings.TrimSpace(s), ".!"))
+	return workflowdef.NormalizeSignal(s)
 }
 
+// routeKeys are the signals a state routes, in no order. It is
+// workflowdef.RouteKeys.
 func routeKeys(st *loomv1.WorkflowState) []string {
-	keys := make([]string, 0, len(st.GetRoute()))
-	for k := range st.GetRoute() {
-		keys = append(keys, k)
-	}
-	return keys
+	return workflowdef.RouteKeys(st)
 }
 
 func stateAgentID(st *loomv1.WorkflowState, fallback string) string {

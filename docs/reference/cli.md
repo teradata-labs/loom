@@ -1022,7 +1022,7 @@ looms validate <subcommand> [flags]
 The `file` subcommand automatically detects file type by reading the `kind` field in the YAML:
 - `Agent` -- Agent configuration. After the structure check, the file is loaded and validated the way `looms serve` loads it at start (the YAML loader, then `ValidateAgentConfig`), so a file the server refuses fails here. A file in the legacy layout (`agent:` at the top, no `kind`) gets the same two checks. The loader expands environment variables; run the command in the server's environment.
 - `AgentTemplate` -- Agent template configuration
-- `Workflow` -- Workflow configuration
+- `Workflow` -- Workflow configuration. A state machine (`spec.type: state-machine`) is read by the loader that `looms workflow validate` and `looms workflow run` use, so a machine they refuse fails here with the same message. This command does not read the workflows that the machine names, or a child of another pattern type written into a delegate state; see [State-machine workflows](workflow-state-machine.md#limitations).
 - `Skill` -- Skill configuration
 - `Project` -- Project configuration
 - `Backend` -- Backend configuration
