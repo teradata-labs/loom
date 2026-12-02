@@ -62,15 +62,22 @@ func TestTheWeaverShellRunsWhenItsFolderWasNeverCopied(t *testing.T) {
 }
 
 // When the folder cannot be created, the weaver keeps a shell that starts in
-// LOOM_SANDBOX_DIR, and the failure is logged at error level.
+// LOOM_SANDBOX_DIR, and the failure is logged at error level. The fallback
+// tool is built with the weaver's folder, as the weaver's tool is on main: a
+// relative working_dir is beneath that folder, and not beneath the directory
+// the server was started in.
 func TestTheWeaverShellFallsBackWhenItsFolderCannotBeMade(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err, "resolve the test folder")
 	data := filepath.Join(root, "data")
 	require.NoError(t, os.MkdirAll(data, 0o750), "make LOOM_DATA_DIR")
 	// A file where examples/ should be makes MkdirAll fail.
 	require.NoError(t, os.WriteFile(filepath.Join(data, "examples"), nil, 0o600), "block the folder")
 	t.Setenv("LOOM_DATA_DIR", data)
 	t.Setenv("LOOM_SANDBOX_DIR", data)
+	// The server's working directory has a folder "sub", inside LOOM_DATA_DIR.
+	require.NoError(t, os.MkdirAll(filepath.Join(data, "sub"), 0o750), "make a folder in the server's working directory")
+	t.Chdir(data)
 
 	core, logs := observer.New(zapcore.InfoLevel)
 	tool := newWeaverShellTool(data, zap.New(core))
@@ -81,6 +88,13 @@ func TestTheWeaverShellFallsBackWhenItsFolderCannotBeMade(t *testing.T) {
 	require.NoError(t, err, "Execute returns refusals in the result")
 	require.Nil(t, res.Error, "the fallback shell refused a call with no working_dir")
 	assert.True(t, res.Success, "the fallback shell call failed")
+
+	res, err = tool.Execute(ctx, map[string]interface{}{"command": "pwd", "working_dir": "sub"})
+	require.NoError(t, err, "Execute returns refusals in the result")
+	require.NotNil(t, res.Error, "a relative working_dir ran in the server's working directory")
+	assert.Equal(t, "INVALID_WORKDIR", res.Error.Code, "the code of the refusal")
+	assert.Contains(t, res.Error.Message, filepath.Join(weaverShellDir(data), "sub"),
+		"a relative working_dir is beneath the weaver's folder")
 }
 
 // currentUmask reads the process umask without changing it for long.
