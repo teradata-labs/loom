@@ -231,34 +231,12 @@ func (s *SessionStore) initSchema() error {
 		FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 	);
 
-	-- FTS5 virtual table for semantic search (BM25 ranking)
-	CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts5 USING fts5(
-		message_id UNINDEXED,
-		session_id UNINDEXED,
-		role UNINDEXED,
-		content,
-		timestamp UNINDEXED,
-		tokenize='porter unicode61'
-	);
-
-	-- Sync triggers: Keep FTS5 in sync with messages table
-	CREATE TRIGGER IF NOT EXISTS messages_fts5_insert AFTER INSERT ON messages
-	BEGIN
-		INSERT INTO messages_fts5(message_id, session_id, role, content, timestamp)
-		VALUES (NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
-	END;
-
-	CREATE TRIGGER IF NOT EXISTS messages_fts5_update AFTER UPDATE ON messages
-	BEGIN
-		DELETE FROM messages_fts5 WHERE message_id = OLD.id;
-		INSERT INTO messages_fts5(message_id, session_id, role, content, timestamp)
-		VALUES (NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
-	END;
-
-	CREATE TRIGGER IF NOT EXISTS messages_fts5_delete AFTER DELETE ON messages
-	BEGIN
-		DELETE FROM messages_fts5 WHERE message_id = OLD.id;
-	END;
+	-- FTS5 virtual table for semantic search (BM25 ranking). The triggers
+	-- that keep it in step with messages are not created here: a database
+	-- written by an earlier build has triggers of the same names with other
+	-- definitions, and CREATE TRIGGER IF NOT EXISTS would leave them in
+	-- place. ensureMessagesFTS installs them, below.
+	` + messagesFTSTableDDL + `;
 
 	CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
 	CREATE INDEX IF NOT EXISTS idx_tool_executions_session ON tool_executions(session_id);
@@ -500,6 +478,14 @@ func (s *SessionStore) initSchema() error {
 				span.SetAttribute("migration_applied_artifacts_session_id", "true")
 			}
 		}
+	}
+
+	// Key the message search index by message id and install its sync
+	// triggers. A new database gets the triggers; a database written by an
+	// earlier build gets them and one rebuild of the index. After that, this
+	// is one read of sqlite_master on each open.
+	if err := s.installMessagesFTS(ctx, span); err != nil {
+		return err
 	}
 
 	// Backfill FTS5 index for existing messages (one-time operation)
@@ -1997,10 +1983,11 @@ func (s *SessionStore) backfillFTS5(ctx context.Context) error {
 		return nil
 	}
 
-	// Backfill from messages table
+	// Backfill from messages table. Each index row is keyed by its message
+	// id (rowid = id), as the sync triggers require: see session_store_fts.go.
 	query := `
-		INSERT INTO messages_fts5(message_id, session_id, role, content, timestamp)
-		SELECT id, session_id, role, content, timestamp
+		INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+		SELECT id, id, session_id, role, content, timestamp
 		FROM messages
 		WHERE content IS NOT NULL AND content != ''
 	`

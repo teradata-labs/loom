@@ -310,6 +310,10 @@ CREATE INDEX idx_artifacts_session ON artifacts(session_id);
 
 **Note**: The schema also includes FTS5 sync triggers (insert/update/delete) and an artifacts FTS5 virtual table. The `-tags fts5` build tag is required for FTS5 support.
 
+**Message search index** (✅ Implemented): each `messages_fts5` row is keyed by the id of its message (`rowid = messages.id`). The update and delete triggers find the row with `WHERE rowid = OLD.id`, a primary-key lookup, and the update trigger runs only for `id`, `session_id`, `role`, `content` and `timestamp`. The trigger definitions are in `docs/architecture/memory-systems.md`.
+
+**One-time rebuild after an upgrade**: a database written by a build before this change has triggers that delete by `message_id` and index rows with other rowids. The first start of the new build replaces the triggers and rebuilds the index from `messages`, in one transaction, and prints `Message search index rebuilt once, keyed by message id (N messages, T)` to stderr. Measured on an Apple M4 Pro: 3.0 s for 40,000 messages of about 1 KB each. Other processes that write to the same file wait for that time, and a writer that waits longer than its busy timeout (5 s) fails with `database is locked`. Later starts read three rows of `sqlite_master` and do not rebuild. If the rebuild fails, the earlier triggers and index stay, the server starts with a warning, and the next start tries again. SQLite migration `000015_messages_fts_rowid` makes the same change for a database that only the migrator opens (`loom decision replay`), and does not rebuild an index that is keyed already.
+
 ### Usage
 
 ```go

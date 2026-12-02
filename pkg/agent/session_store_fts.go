@@ -1,0 +1,348 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package agent
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/teradata-labs/loom/pkg/observability"
+)
+
+// The message search index (messages_fts5) and the triggers that keep it in
+// step with the messages table.
+//
+// Each index row is keyed by the id of its message: messages_fts5.rowid =
+// messages.id. FTS5 finds a row by rowid with a primary-key lookup. It can
+// find a row by message_id only by reading every index row, because
+// message_id is an UNINDEXED column. The triggers therefore delete by rowid,
+// so the cost of one changed message does not grow with the index. The
+// message_id column is still written: the search queries join on it.
+//
+// The same three triggers are defined in
+// pkg/storage/sqlite/migrations/000015_messages_fts_rowid.up.sql. Keep the two
+// in step: the migration recognises the text below (it does not rebuild an
+// index that initSchema has already keyed), and messagesFTSCurrent recognises
+// the text of the migration. TestMessagesFTS_SchemaPathsAgree in
+// pkg/storage/backend pins both directions.
+
+// messagesFTSTableDDL creates the index table. initSchema runs it for a new
+// database, and upgradeMessagesFTS runs it again after it drops the table.
+const messagesFTSTableDDL = `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts5 USING fts5(
+		message_id UNINDEXED,
+		session_id UNINDEXED,
+		role UNINDEXED,
+		content,
+		timestamp UNINDEXED,
+		tokenize='porter unicode61'
+	)`
+
+// messagesFTSTrigger is one of the triggers that keep messages_fts5 in step
+// with messages.
+type messagesFTSTrigger struct {
+	name string
+	ddl  string
+}
+
+// messagesFTSTriggers are the definitions a database must have. The update
+// trigger names the columns the index row holds, so an update of any other
+// column (folded, task_id, cost_usd, ...) does not touch the index.
+var messagesFTSTriggers = []messagesFTSTrigger{
+	{
+		name: "messages_fts5_insert",
+		ddl: `CREATE TRIGGER messages_fts5_insert AFTER INSERT ON messages
+	BEGIN
+		INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+		VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+	END`,
+	},
+	{
+		name: "messages_fts5_update",
+		ddl: `CREATE TRIGGER messages_fts5_update AFTER UPDATE OF id, session_id, role, content, timestamp ON messages
+	BEGIN
+		DELETE FROM messages_fts5 WHERE rowid = OLD.id;
+		INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+		VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+	END`,
+	},
+	{
+		name: "messages_fts5_delete",
+		ddl: `CREATE TRIGGER messages_fts5_delete AFTER DELETE ON messages
+	BEGIN
+		DELETE FROM messages_fts5 WHERE rowid = OLD.id;
+	END`,
+	},
+}
+
+// messagesFTSFillSQL writes one index row for each message, keyed by the
+// message id. It is the only statement that fills an empty index: a row
+// without rowid = id would collide with the insert trigger later.
+const messagesFTSFillSQL = `
+	INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+	SELECT id, id, session_id, role, content, timestamp
+	FROM messages
+	ORDER BY id`
+
+// messagesFTSUpgrade is what ensureMessagesFTS did.
+type messagesFTSUpgrade struct {
+	// Rebuilt is true when the triggers were replaced and the index was
+	// filled again from messages.
+	Rebuilt bool
+	// Rows is the number of index rows the rebuild wrote.
+	Rows int64
+	// Elapsed is the time the rebuild took, lock wait included.
+	Elapsed time.Duration
+}
+
+// sqlQueryer is the read both *sql.DB and *sql.Conn offer, so
+// messagesFTSCurrent runs outside and inside the upgrade transaction.
+type sqlQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// normalizeSQL collapses each run of whitespace to one space. SQLite stores
+// the text of a trigger as it was written, so the same definition indented
+// with tabs (this file) and with spaces (the migration file) must compare
+// equal.
+func normalizeSQL(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// messagesFTSCurrent reports whether the database has exactly the triggers in
+// messagesFTSTriggers. It reads three rows of sqlite_master and no index row,
+// so initSchema can call it on every open.
+//
+// The trigger text is the record that the index is keyed by message id: the
+// rebuild and the trigger replacement commit in one transaction, so a
+// database has the new triggers only if its index rows have rowid = id. A
+// missing trigger or one with any other text means the index must be rebuilt.
+func messagesFTSCurrent(ctx context.Context, q sqlQueryer) (bool, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT name, sql FROM sqlite_master
+		 WHERE type = 'trigger'
+		   AND name IN ('messages_fts5_insert', 'messages_fts5_update', 'messages_fts5_delete')`)
+	if err != nil {
+		return false, fmt.Errorf("failed to read the message search triggers: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	found := make(map[string]string, len(messagesFTSTriggers))
+	for rows.Next() {
+		var name string
+		var ddl sql.NullString
+		if err := rows.Scan(&name, &ddl); err != nil {
+			return false, fmt.Errorf("failed to scan a message search trigger: %w", err)
+		}
+		found[name] = normalizeSQL(ddl.String)
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("failed to read the message search triggers: %w", err)
+	}
+
+	for _, trg := range messagesFTSTriggers {
+		if found[trg.name] != normalizeSQL(trg.ddl) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// messagesFTSTriggerCount returns how many of the three sync triggers exist,
+// with any definition. initSchema uses it after a failed upgrade: three means
+// the previous triggers are still in place and the index is still maintained.
+func messagesFTSTriggerCount(ctx context.Context, q sqlQueryer) (int, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master
+		 WHERE type = 'trigger'
+		   AND name IN ('messages_fts5_insert', 'messages_fts5_update', 'messages_fts5_delete')`)
+	if err != nil {
+		return 0, fmt.Errorf("failed to count the message search triggers: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var n int
+	if rows.Next() {
+		if err := rows.Scan(&n); err != nil {
+			return 0, fmt.Errorf("failed to scan the message search trigger count: %w", err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("failed to count the message search triggers: %w", err)
+	}
+	return n, nil
+}
+
+// ensureMessagesFTS brings the message search index to the keyed shape, once
+// per database. initSchema calls it on every open, after the static schema has
+// created the messages and messages_fts5 tables.
+//
+// When the triggers are current it returns after one read of sqlite_master.
+// Otherwise (a new database, or one written by a build whose triggers deleted
+// by message_id) it takes the write lock, drops the triggers and the index
+// table, creates the table again, writes one index row for each message with
+// rowid = id, and creates the triggers. All of that is one transaction: if a
+// step fails, the previous index and triggers stay.
+func (s *SessionStore) ensureMessagesFTS(ctx context.Context) (messagesFTSUpgrade, error) {
+	var out messagesFTSUpgrade
+
+	current, err := messagesFTSCurrent(ctx, s.db)
+	if err != nil {
+		return out, err
+	}
+	if current {
+		return out, nil
+	}
+
+	start := time.Now()
+
+	// One connection for the whole transaction. BEGIN IMMEDIATE takes the
+	// write lock before the first read, so the busy timeout applies to the
+	// wait. A deferred transaction that reads and then writes fails at once
+	// with SQLITE_BUSY_SNAPSHOT when another connection commits in between.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return out, fmt.Errorf("failed to get a connection for the message search upgrade: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return out, fmt.Errorf("failed to begin the message search upgrade: %w", err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		// The rollback must run even when ctx is already cancelled. A
+		// connection that cannot roll back must not return to the pool with
+		// the transaction open, so it is discarded.
+		if _, rbErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rbErr != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+
+	// Another process may have upgraded the database while this one waited
+	// for the lock.
+	current, err = messagesFTSCurrent(ctx, conn)
+	if err != nil {
+		return out, err
+	}
+	if current {
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return out, fmt.Errorf("failed to end the message search upgrade: %w", err)
+		}
+		committed = true
+		return out, nil
+	}
+
+	for _, trg := range messagesFTSTriggers {
+		// #nosec G202 -- trg.name is a constant of this package, not input.
+		if _, err := conn.ExecContext(ctx, "DROP TRIGGER IF EXISTS "+trg.name); err != nil {
+			return out, fmt.Errorf("failed to drop trigger %s: %w", trg.name, err)
+		}
+	}
+
+	// Drop and create, not DELETE: FTS5 deletes row by row and tokenizes each
+	// row again to do it, and a table with a damaged index cannot be emptied
+	// that way at all.
+	if _, err := conn.ExecContext(ctx, "DROP TABLE IF EXISTS messages_fts5"); err != nil {
+		return out, fmt.Errorf("failed to drop the message search index: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, messagesFTSTableDDL); err != nil {
+		return out, fmt.Errorf("failed to create the message search index: %w", err)
+	}
+
+	res, err := conn.ExecContext(ctx, messagesFTSFillSQL)
+	if err != nil {
+		return out, fmt.Errorf("failed to fill the message search index: %w", err)
+	}
+	if n, raErr := res.RowsAffected(); raErr == nil {
+		out.Rows = n
+	}
+
+	for _, trg := range messagesFTSTriggers {
+		if _, err := conn.ExecContext(ctx, trg.ddl); err != nil {
+			return out, fmt.Errorf("failed to create trigger %s: %w", trg.name, err)
+		}
+	}
+
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return out, fmt.Errorf("failed to commit the message search upgrade: %w", err)
+	}
+	committed = true
+
+	out.Rebuilt = true
+	out.Elapsed = time.Since(start)
+	return out, nil
+}
+
+// errMessagesFTSUnmaintained is returned by installMessagesFTS when the
+// upgrade failed and the database does not have all three sync triggers: new
+// messages would not reach the search index.
+var errMessagesFTSUnmaintained = errors.New("message search index has no complete set of sync triggers")
+
+// installMessagesFTS runs ensureMessagesFTS for initSchema and decides what a
+// failure means. span is the init_schema span, or nil when the store has no
+// tracer.
+//
+// The upgrade is one transaction, so a failure leaves the database as it was.
+// With all three triggers still there (an existing database), the index is
+// still maintained, only at the old cost: the store opens, the failure is
+// logged, and the next open tries again. Without them (a new database)
+// nothing would maintain the index, so the error is returned and the store
+// does not open.
+func (s *SessionStore) installMessagesFTS(ctx context.Context, span *observability.Span) error {
+	upgrade, err := s.ensureMessagesFTS(ctx)
+	if err != nil {
+		if span != nil {
+			span.RecordError(fmt.Errorf("messages_fts upgrade: %w", err))
+		}
+		n, countErr := messagesFTSTriggerCount(ctx, s.db)
+		if countErr != nil || n != len(messagesFTSTriggers) {
+			return fmt.Errorf("%w: %w", errMessagesFTSUnmaintained, errors.Join(err, countErr))
+		}
+		zap.L().Warn("message search index upgrade failed; the previous triggers stay",
+			zap.Error(err))
+		fmt.Fprintf(os.Stderr, "WARNING: message search index upgrade failed (non-fatal): %v\n", err)
+		fmt.Fprintf(os.Stderr, "         Search still works. An update or a delete of a message stays slow\n")
+		fmt.Fprintf(os.Stderr, "         in a large database until the upgrade succeeds at a later start.\n")
+		return nil
+	}
+	if !upgrade.Rebuilt {
+		return nil
+	}
+
+	if span != nil {
+		span.SetAttribute("messages_fts_rebuilt", "true")
+		span.SetAttribute("messages_fts_rebuild_rows", fmt.Sprintf("%d", upgrade.Rows))
+		span.SetAttribute("messages_fts_rebuild_ms", fmt.Sprintf("%d", upgrade.Elapsed.Milliseconds()))
+	}
+	// A new database also gets here, with no rows: say nothing.
+	if upgrade.Rows > 0 {
+		zap.L().Info("message search index rebuilt, keyed by message id",
+			zap.Int64("messages", upgrade.Rows),
+			zap.Duration("elapsed", upgrade.Elapsed))
+		fmt.Fprintf(os.Stderr, "Message search index rebuilt once, keyed by message id (%d messages, %s)\n",
+			upgrade.Rows, upgrade.Elapsed.Round(time.Millisecond))
+	}
+	return nil
+}

@@ -523,13 +523,37 @@ CREATE VIRTUAL TABLE messages_fts5 USING fts5(
     tokenize='porter unicode61'     -- Porter stemming + Unicode
 );
 
--- Automatic sync triggers keep FTS5 current
+-- Sync triggers keep FTS5 current. Each index row is keyed by the id of its
+-- message (rowid = messages.id).
 CREATE TRIGGER messages_fts5_insert AFTER INSERT ON messages
 BEGIN
-    INSERT INTO messages_fts5(message_id, session_id, role, content, timestamp)
-    VALUES (NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+    INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+    VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+END;
+
+-- Runs only when a column the index row holds is in the SET list.
+CREATE TRIGGER messages_fts5_update AFTER UPDATE OF id, session_id, role, content, timestamp ON messages
+BEGIN
+    DELETE FROM messages_fts5 WHERE rowid = OLD.id;
+    INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+    VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+END;
+
+CREATE TRIGGER messages_fts5_delete AFTER DELETE ON messages
+BEGIN
+    DELETE FROM messages_fts5 WHERE rowid = OLD.id;
 END;
 ```
+
+**Index rows are keyed by message id** (✅ Implemented). `message_id` is an `UNINDEXED` column, so FTS5 can find a row by it only by reading every index row. A lookup by `rowid` is a primary-key lookup. The triggers therefore write each row at `rowid = messages.id` and delete by `rowid`, and the cost of one updated or deleted message does not grow with the index. The update trigger names the indexed columns, so an update of `folded`, `task_id` or a cost column does not touch the index. The search queries still join on `message_id`.
+
+Measured on a file database of 40,000 messages of about 1 KB each (Apple M4 Pro, no race detector): a fold of 1,000 messages took 14.0 s with the earlier triggers (`DELETE ... WHERE message_id = OLD.id`, no column list) and 17 ms with these.
+
+**Two schema paths define these triggers**, and each recognises the other's text in `sqlite_master`, so a database is rebuilt once:
+- The session store (`pkg/agent/session_store_fts.go`) checks the three triggers on every open, with one read of `sqlite_master`. If they are not the definitions above, it drops the triggers and the index table, creates the table, writes one row for each message with `rowid = id`, and creates the triggers, in one transaction. If that fails on a database that still has its three earlier triggers, they and the index stay, the store opens with a warning, and the next open tries again. Measured: 3.0 s for 40,000 messages.
+- Migration `000015_messages_fts_rowid` of the SQLite migrator does the same with `DELETE` and `INSERT ... SELECT` (5.2 s for 40,000 messages), and changes no index row when the triggers are keyed already (24 ms). Its down migration restores the earlier triggers; the session store installs the keyed ones again at its next open.
+
+**Limitation**: the other FTS5 indexes (`artifacts_fts5`, `graph_entities_fts`, `graph_memories_fts`, `tasks_fts`) still delete by an `UNINDEXED` id column. Their ids are text, so they cannot be keyed by `rowid` the same way.
 
 **Reranking Prompt**:
 ```
