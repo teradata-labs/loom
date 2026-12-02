@@ -311,8 +311,14 @@ registered name and registers no tool on demand. When a hook of the lending
 agent's admission chain asks for an approval of the call, the call is refused
 at once with the error code `approval_required`, and the tool does not run.
 The call does not go to the approval resolver and stores no approval request,
-because it has no session in which a person could answer. An approval that
-was given for another call does not cover it. The engine treats the refusal
+because a held call blocks the run and its caller until a person answers or
+the approval timeout ends (`tools.permissions.timeout_seconds`, 300 s when
+unset). The refusal at once is a choice, not a limit of the store. The
+resolver would store the request with an empty session id; on the SQLite
+backend of `looms serve` it is in `$LOOM_DATA_DIR/hitl.db`, `looms hitl list`
+without `--session` lists every pending request, and `looms hitl respond`
+could answer it. An approval that was given for another call does not cover
+it. The engine treats the refusal
 as a tool that failed: the step escalates to its manager, or, with no
 manager, the run parks at that state (`SUSPEND_REASON_ERROR`) with the
 refusal as its error. A resume enters the state again, so make the step an

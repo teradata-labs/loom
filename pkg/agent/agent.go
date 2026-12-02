@@ -6519,10 +6519,15 @@ const toolApprovalRemedy = "make the step an agent state: the model's call then 
 //
 // A call that needs a person's approval is refused at once, with a result
 // whose error code is ToolApprovalRequiredCode. It never goes to the blocking
-// approval resolver: the call has no session, so no person would see the
-// request, and the call would hold its caller until the approval timeout. An
-// approval that ctx carries for another call (shuttle.AskGrant) does not
-// cover this call. A denied call is refused with the result the executor
+// approval resolver: a held call blocks the run and its caller until a person
+// answers or the approval timeout ends (tools.permissions.timeout_seconds on
+// looms serve, 300 s when unset). The refusal at once is a choice, not a
+// limit of the store. The resolver would store the request with an empty
+// session id, and a person could answer it: on the SQLite backend of looms
+// serve the request is in $LOOM_DATA_DIR/hitl.db, `looms hitl list` without
+// --session lists every pending request, and `looms hitl respond` answers
+// one. An approval that ctx carries for another call (shuttle.AskGrant) does
+// not cover this call. A denied call is refused with the result the executor
 // gives every denied call (permission_denied). Both refusals are results,
 // not errors, and the tool does not run. The state machine handles a refused
 // tool as a tool that failed: the step escalates to its manager, or the run

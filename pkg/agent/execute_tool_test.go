@@ -49,7 +49,7 @@ func executeToolAgent(t *testing.T, hooks ...shuttle.Hook) (*Agent, *shuttle.InM
 }
 
 // ExecuteTool is the path of a state machine's tool state: no model made the
-// call and no person is on a session to answer. A call that needs an
+// call, and a call held for a person would block the run. A call that needs an
 // approval is refused at once with approval_required. It does not go to the
 // blocking resolver, no request is stored, and the tool does not run. An
 // approval that the caller's context carries for another call does not cover

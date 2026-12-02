@@ -591,8 +591,9 @@ For a state machine, `looms workflow run` does these things:
   through the admission chain of the agent that has the tool. A tool is
   taken by its exact registered name. A call that needs a person's approval
   (an approval binding of the chain) is refused at once with
-  `approval_required`: such a call has no session, so it does not wait for a
-  person. A refused or denied tool is a tool that failed: the step escalates
+  `approval_required`: a held call would block the run until a person
+  answers or the approval timeout ends, so it does not wait for a person. A
+  refused or denied tool is a tool that failed: the step escalates
   to its manager, or, with no manager, the run parks at that state with the
   refusal as its error. To let the step run, make the step an agent state:
   the model's call then asks for the approval in a session, where a person

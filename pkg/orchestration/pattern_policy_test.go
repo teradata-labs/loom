@@ -308,7 +308,7 @@ func (h askForTool) Evaluate(shuttle.AdmissionRequest) shuttle.Decision {
 }
 
 // A tool state whose tool needs a person's approval does not wait for one:
-// the call has no session, so nobody would see the request. The tool is
+// a held call would block the run until the approval timeout. The tool is
 // refused at once, and the engine handles it as a tool that failed. With no
 // manager the run parks at that state (SUSPEND_REASON_ERROR), and its error
 // names the tool and says that it needs an approval. The tool does not run
