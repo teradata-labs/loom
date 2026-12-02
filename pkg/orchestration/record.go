@@ -288,7 +288,8 @@ type savedRecords struct {
 	Children map[string][]string   `json:"children,omitempty"`
 }
 
-// savedPlace is a Place as recordsVar holds it.
+// savedPlace is a Place as recordsVar holds it. The record of a run that has
+// ended is held without its message (savedPlaceOf).
 type savedPlace struct {
 	StatePath []string          `json:"state_path,omitempty"`
 	Vars      map[string]string `json:"vars,omitempty"`
@@ -298,10 +299,36 @@ type savedPlace struct {
 	Terminal  string            `json:"terminal,omitempty"`
 }
 
+// savedPlaceOf is the record p as a checkpoint holds it: whole for a run that
+// has not ended, and without its message for a run that has ended. snapshot
+// calls it for every record it writes.
+//
+// The message of an ended run is the words its last step was entered with:
+// what the step before it handed over. No run is taken up with it. A run that
+// has ended is not run again (runChildren takes the end on its record as its
+// outcome, or it is not among the children still to run), or it is started
+// again, and ChildStarted opens a new record for it. A DONE child that a
+// route sends back in (sentBackIn) is started with its variables and the
+// words of its parent's state. The two places that read a record's message
+// (runChildren, for a child its state holds and for a child taken up where it
+// stands) read the record of a child that stopped, which has not ended. So
+// the message is left out: it can be most of an ended child's record, and the
+// records of a checkpoint are bounded (MaxRecordsBytes). Its variables stay:
+// sentBackIn reads them. The record in memory is not changed.
+func savedPlaceOf(p *Place) savedPlace {
+	saved := savedPlace{StatePath: p.StatePath, Vars: p.Vars, Message: p.Message,
+		StopWord: p.StopWord, Ended: p.Ended, Terminal: p.Terminal}
+	if p.Ended {
+		saved.Message = ""
+	}
+	return saved
+}
+
 // snapshot is the records of walk as recordsVar holds them, without the
 // record of top (the run whose checkpoint carries them: the checkpoint is
-// that record). It is "" when the walk has no other record.
-// buildCheckpoint calls it for a top run.
+// that record). It is "" when the walk has no other record. The record of a
+// run that has ended is written without its message (savedPlaceOf); the
+// records in memory stay whole. buildCheckpoint calls it for a top run.
 func (m *memRecords) snapshot(walk, top string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -312,8 +339,7 @@ func (m *memRecords) snapshot(walk, top string) (string, error) {
 		if !ok || id == top {
 			continue
 		}
-		out.Runs[id] = savedPlace{StatePath: p.StatePath, Vars: p.Vars, Message: p.Message,
-			StopWord: p.StopWord, Ended: p.Ended, Terminal: p.Terminal}
+		out.Runs[id] = savedPlaceOf(p)
 	}
 	if len(out.Runs) == 0 {
 		return "", nil
@@ -362,9 +388,10 @@ func (r *recordsTooLarge) Error() string {
 func (r *recordsTooLarge) Unwrap() error { return ErrRecordsTooLarge }
 
 // recordsTooLargeRemedy ends an ErrRecordsTooLarge refusal. The records of
-// children that have finished are counted too (snapshot).
+// children that have finished are counted too, without their last message
+// (savedPlaceOf).
 const recordsTooLargeRemedy = "give the walk fewer children, or keep less in the children's variables " +
-	"(the records of children that have finished are counted); no checkpoint was written"
+	"(the records of children that have finished are counted, without their last message); no checkpoint was written"
 
 // MaxRecordsBytes bounds the run records a top run's checkpoint carries
 // (recordsVar), as JSON: 1 MiB. A checkpoint goes to a file, to a storage
@@ -373,6 +400,13 @@ const recordsTooLargeRemedy = "give the walk fewer children, or keep less in the
 // whose records are larger is not checkpointed (ErrRecordsTooLarge): a
 // checkpoint without them could not take its stopped children up, and a
 // checkpoint with part of them would take some up and refuse the rest.
+//
+// What counts toward the bound is what snapshot writes. For every child run
+// of the walk, at every depth: its position, its variables, the word it
+// stopped on, and whether and where it ended. For a child run that has not
+// ended, also the words its next turn reads (its message). The message of a
+// child run that has ended is not written and not counted (savedPlaceOf).
+// The links between parents and children are counted too.
 const MaxRecordsBytes = 1 << 20
 
 // ErrRecordsTooLarge is the refusal to write a checkpoint whose run records
@@ -380,7 +414,8 @@ const MaxRecordsBytes = 1 << 20
 // it, and nothing is written: the run is not left with a checkpoint that
 // lacks the records of its children. The fix is a walk with fewer children,
 // or children that keep less in their variables: the record of every child of
-// the walk is counted, finished or not. The refusal is logged at Error level
+// the walk is counted, finished or not (a finished child's record without
+// its last message, MaxRecordsBytes). The refusal is logged at Error level
 // with the run id, the size and the bound (buildCheckpoint), and marks the
 // top run's span (recordRefusal).
 var ErrRecordsTooLarge = errors.New("the run records are larger than a checkpoint may carry")

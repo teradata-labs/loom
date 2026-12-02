@@ -482,9 +482,26 @@ The records in a checkpoint are at most 1 MiB of JSON
 (`orchestration.MaxRecordsBytes`). A run whose records are larger is not
 checkpointed: it fails when it would park, with an error
 (`orchestration.ErrRecordsTooLarge`) that names the size and the bound. Give
-the run fewer children, or keep less in their variables: the record of every
-child run is counted, finished or not. The failure marks the run's span, and
-the engine logs it at Error level with the run id, the size and the bound.
+the run fewer children, or keep less in their variables. The failure marks
+the run's span, and the engine logs it at Error level with the run id, the
+size and the bound.
+
+What counts toward the bound is the record of every child run, at every
+depth, finished or not:
+
+| Part of a child run's record | Counted |
+|---|---|
+| The step it stands at, and the word it stopped on | Yes |
+| Its variables | Yes, for every child run |
+| Whether it ended, and the terminal it ended at | Yes |
+| Its message (the words its next turn reads) | Only for a child run that has not ended |
+| The list of each run's children | Yes |
+
+The checkpoint does not carry the message of a child run that has ended. A
+resume does not read it: an ended child is not run again, or it is started
+again with the words of the state that runs it. How much smaller the records
+are depends on the length of the words each finished child's last step was
+handed. The variables of a finished child stay in its record and are counted.
 
 **Trust.** `looms workflow run` and `looms workflow resume` trust only the
 workflow file named on the command line. Its tool states, edge hooks and
