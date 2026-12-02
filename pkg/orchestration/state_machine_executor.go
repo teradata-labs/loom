@@ -809,7 +809,12 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			}
 			switch decision.Action {
 			case loomv1.GateAction_GATE_ACTION_REJECT:
-				return nil, &GateRejected{StageAgentID: state.current, Feedback: decision.Feedback}
+				return nil, &GateRejected{
+					StageAgentID: state.current,
+					Feedback:     decision.Feedback,
+					StatePath:    []string{state.current},
+					Reason:       loomv1.SuspendReason_SUSPEND_REASON_GATE,
+				}
 			case loomv1.GateAction_GATE_ACTION_REVISE:
 				e.reportStop(ctx, state)
 				state.gateRevisions[state.current]++

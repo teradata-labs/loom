@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/orchestration"
 )
 
 // TestWriteCheckpointAndPrintGate_PipelineGateTextIsUnchanged pins, to the
@@ -401,6 +403,68 @@ func TestResumeNotices(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.wantNotice, resumeNotice(tt.ckpt, tt.action), "the line before the decision is applied")
 			assert.Equal(t, tt.wantRejected, rejectedNotice(tt.ckpt), "the line for --reject")
+		})
+	}
+}
+
+// TestHandleWorkflowOutcome_SaysWhatWasRejected: the line `looms workflow
+// run` and `looms workflow resume` print for a rejection that the engine
+// returns (orchestration.GateRejected). A pipeline's gate prints as before.
+// A state machine's rejection printed "rejected at gate on stage <state>."
+// for a gate and "rejected at gate on stage ." for a park that is not a gate;
+// it now names the state path and the reason.
+func TestHandleWorkflowOutcome_SaysWhatWasRejected(t *testing.T) {
+	tests := []struct {
+		name     string
+		rejected *orchestration.GateRejected
+		want     string
+	}{
+		{
+			name:     "a pipeline's gate prints as before",
+			rejected: &orchestration.GateRejected{StageAgentID: "designer"},
+			want:     "\n🛑 Workflow rejected at gate on stage designer.\n",
+		},
+		{
+			name:     "a pipeline's gate with feedback prints as before",
+			rejected: &orchestration.GateRejected{StageAgentID: "designer", Feedback: "use MULTISET"},
+			want:     "\n🛑 Workflow rejected at gate on stage designer.\n   Feedback: use MULTISET\n",
+		},
+		{
+			name: "a state machine's gate",
+			rejected: &orchestration.GateRejected{StageAgentID: "WRITE", StatePath: []string{"WRITE"},
+				Reason: loomv1.SuspendReason_SUSPEND_REASON_GATE},
+			want: "\n🛑 Workflow rejected at gate on state WRITE.\n",
+		},
+		{
+			name: "a state machine's child on its cost ceiling",
+			rejected: &orchestration.GateRejected{StatePath: []string{"DEV", "BUILD"},
+				Reason: loomv1.SuspendReason_SUSPEND_REASON_COST_CAP, Feedback: "too dear"},
+			want: "\n🛑 Workflow rejected at state DEV › BUILD, where it parked on the cost ceiling.\n   Feedback: too dear\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := captureStdout(t, func() {
+				handleWorkflowOutcome(nil, "wf.yaml", nil, fmt.Errorf("resume: %w", tt.rejected), 0)
+			})
+			assert.Equal(t, tt.want, out, "the line for a rejection")
+		})
+	}
+}
+
+// TestParkShortNamesAreTheEngines: the short name of a park's reason in the
+// one-line messages of this command is the engine's
+// (orchestration.ParkReasonName), so the command and the engine's rejection
+// error name a reason with the same words.
+func TestParkShortNamesAreTheEngines(t *testing.T) {
+	t.Parallel()
+	for value, name := range loomv1.SuspendReason_name {
+		reason := loomv1.SuspendReason(value)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			park := orchestration.ParkOf(machineCheckpoint("S", reason))
+			assert.Equal(t, orchestration.ParkReasonName(reason), parkTextOf(park).short, "the short name of %s", name)
+			assert.NotEmpty(t, parkTextOf(park).short, "every reason has a short name")
 		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/orchestration"
 )
 
 // stateMachinePatternType is WorkflowCheckpoint.pattern_type of a state
@@ -108,64 +109,16 @@ func writeResumeByID(b *strings.Builder, ckpt *loomv1.WorkflowCheckpoint, target
 	fmt.Fprintf(b, "  looms workflow resume %s --workflow-id %s%s --approve\n", target.workflowPath, ckpt.GetWorkflowId(), target.userArg())
 }
 
-// parkedAt is where and why a state machine's run parked: the path of states
-// from the top run down to the run that stopped, and that run's own
-// checkpoint. A run that parked because a child parked (SUSPEND_REASON_NESTED)
-// holds the child's checkpoint, and a person's decision goes to that child, so
-// the child's reason is the one a person answers.
-type parkedAt struct {
-	// path is the state each run stands at, the top run first.
-	path []string
-	// at is the checkpoint of the run that stopped: the innermost one.
-	at *loomv1.WorkflowCheckpoint
-}
-
-// parkOf walks a state machine's checkpoint down its nested checkpoints.
-func parkOf(ckpt *loomv1.WorkflowCheckpoint) parkedAt {
-	p := parkedAt{at: ckpt}
-	for {
-		p.path = append(p.path, placeIn(p.at))
-		inner := p.at.GetNestedCheckpoint()
-		if p.at.GetSuspendReason() != loomv1.SuspendReason_SUSPEND_REASON_NESTED || inner == nil {
-			return p
-		}
-		p.at = inner
-	}
-}
-
-// placeIn names where one run stands: its state, for a state machine; the
-// gated stage, for a child that is a pipeline or an iterative workflow.
-func placeIn(ckpt *loomv1.WorkflowCheckpoint) string {
-	if path := ckpt.GetStatePath(); len(path) > 0 {
-		return strings.Join(path, parkPathSeparator)
-	}
-	if gate := ckpt.GetPendingGate(); gate != nil {
-		return fmt.Sprintf("stage %d (%s)", gate.GetStageNumber(), gate.GetStageAgentId())
-	}
-	return "(no state recorded)"
-}
-
-// parkPathSeparator joins the states of a park's path. It is the separator
-// the engine uses for the path of a step deep in children.
-const parkPathSeparator = " › "
-
-// where is the path as one line.
-func (p parkedAt) where() string { return strings.Join(p.path, parkPathSeparator) }
-
-// isGate reports whether the run that stopped waits at a person's gate. A
-// child that is a pipeline has no suspend reason: it stops only at a gate.
-func (p parkedAt) isGate() bool {
-	if !isStateMachineCheckpoint(p.at) {
-		return p.at.GetPendingGate() != nil
-	}
-	return p.at.GetSuspendReason() == loomv1.SuspendReason_SUSPEND_REASON_GATE
-}
-
 // parkText is what the command says about one reason a run parked: a title
 // for the banner, a short name for one-line messages, the reason in words,
 // and what each decision does. A decision with an empty text is not offered:
 // the engine refuses it for that park (a NESTED checkpoint with no child
 // checkpoint cannot be resumed).
+//
+// Where the run parked and why come from the engine (orchestration.ParkOf):
+// it walks the nested checkpoints down to the run that stopped and names the
+// reason (orchestration.ParkReasonName), so this command and the engine's
+// rejection error (orchestration.GateRejected) name a park in the same way.
 type parkText struct {
 	title   string
 	short   string
@@ -178,36 +131,42 @@ type parkText struct {
 // rejectEndsTheRun is what --reject does, for every reason.
 const rejectEndsTheRun = "End the run. Nothing more runs."
 
-// text is the words for the park. The decisions are the rows of the Resume
-// table in docs/reference/workflow-state-machine.md.
-func (p parkedAt) text() parkText {
-	if p.isGate() && !isStateMachineCheckpoint(p.at) {
+// parkTextOf is the words for the park, with the engine's short name of its
+// reason. The decisions are the rows of the Resume table in
+// docs/reference/workflow-state-machine.md.
+func parkTextOf(p orchestration.Park) parkText {
+	text := parkWords(p)
+	text.short = orchestration.ParkReasonName(p.Reason())
+	return text
+}
+
+// parkWords is the title, the reason in words and what each decision does,
+// for the park. parkTextOf calls it and adds the short name.
+func parkWords(p orchestration.Park) parkText {
+	if p.IsGate() && !isStateMachineCheckpoint(p.At) {
 		// A child that is a pipeline or an iterative workflow, at a stage gate.
 		return parkText{
 			title:   "HUMAN REVIEW REQUIRED",
-			short:   "a gate",
 			reason:  "A person's gate (hitl_gate) on this stage waits for a decision.",
 			approve: "Go on to the stage after the gate.",
 			revise:  "Run the gate's revise target stage again with your feedback.",
 			reject:  rejectEndsTheRun,
 		}
 	}
-	if p.isGate() {
+	if p.IsGate() {
 		return parkText{
 			title:   "HUMAN REVIEW REQUIRED",
-			short:   "a gate",
 			reason:  "A person's gate (hitl_gate) on this state waits for a decision.",
 			approve: "Go on from the answer under review. The state does not run again.",
 			revise:  "Run the state again, or the gate's revise_target_stage_id, with your feedback.",
 			reject:  rejectEndsTheRun,
 		}
 	}
-	at := p.at
+	at := p.At
 	switch at.GetSuspendReason() {
 	case loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE:
 		return parkText{
 			title:   "UNROUTED SIGNAL",
-			short:   "an unrouted signal",
 			reason:  "The state ended with a signal that its route does not name.",
 			approve: "Run the state again.",
 			revise:  "Run the state again with your feedback.",
@@ -220,7 +179,6 @@ func (p parkedAt) text() parkText {
 		}
 		return parkText{
 			title:   "COST CEILING REACHED",
-			short:   "the cost ceiling",
 			reason:  reason,
 			approve: "Raise the ceiling to what was spent plus one max_cost_usd, and go on from the state's answer. The state does not run again.",
 			revise:  "Raise the ceiling in the same way, and run the state again with your feedback.",
@@ -233,7 +191,6 @@ func (p parkedAt) text() parkText {
 		}
 		return parkText{
 			title:   "TRANSITION BOUND REACHED",
-			short:   "the transition bound",
 			reason:  reason,
 			approve: "Enter the state. The counts start again from zero, so the walk has one more bound.",
 			revise:  "Enter the state with your feedback. The counts start again from zero too.",
@@ -242,7 +199,6 @@ func (p parkedAt) text() parkText {
 	case loomv1.SuspendReason_SUSPEND_REASON_BUBBLED:
 		return parkText{
 			title:   "SIGNAL FOR THE RUN ABOVE",
-			short:   "a bubbled signal",
 			reason:  "The state ended with an unrouted signal that its machine lists in bubble_signals. The decision belongs to whoever started the run.",
 			approve: "Run the state again.",
 			revise:  "Run the state again with your feedback.",
@@ -251,18 +207,16 @@ func (p parkedAt) text() parkText {
 	case loomv1.SuspendReason_SUSPEND_REASON_ERROR:
 		return parkText{
 			title:   "A STEP COULD NOT RUN",
-			short:   "a step that could not run",
 			reason:  "The state could not run. Everything before it is kept.",
 			approve: "Run the state again. Do this when you have dealt with the error.",
 			revise:  "Run the state again with your feedback.",
 			reject:  rejectEndsTheRun,
 		}
 	case loomv1.SuspendReason_SUSPEND_REASON_NESTED:
-		// parkOf stops at a NESTED checkpoint only when it holds no child
+		// ParkOf stops at a NESTED checkpoint only when it holds no child
 		// checkpoint: the engine refuses to resume it (answerNested).
 		return parkText{
 			title:  "A CHILD RUN PARKED",
-			short:  "a child run that parked",
 			reason: "A child run of this state parked, and the checkpoint does not hold the child's own checkpoint. The engine cannot resume it.",
 			reject: rejectEndsTheRun,
 		}
@@ -271,7 +225,6 @@ func (p parkedAt) text() parkText {
 		// marked `checkpoint: true`. The run did not park.
 		return parkText{
 			title:   "CHECKPOINT ON AN EDGE",
-			short:   "an edge checkpoint",
 			reason:  "The checkpoint was written on an edge marked `checkpoint: true`, before this state ran. The run did not park.",
 			approve: "Enter the state.",
 			revise:  "Enter the state with your feedback.",
@@ -295,23 +248,23 @@ func spentIn(ckpt *loomv1.WorkflowCheckpoint) float64 {
 // the question when a person's gate asks one, where the checkpoint is, and
 // the commands that take the run up, each with what it does for that reason.
 func renderPark(ckpt *loomv1.WorkflowCheckpoint, target resumeTarget) string {
-	park := parkOf(ckpt)
-	text := park.text()
+	park := orchestration.ParkOf(ckpt)
+	text := parkTextOf(park)
 
 	var b strings.Builder
 	b.WriteString("\n" + strings.Repeat("=", 80) + "\n")
 	b.WriteString("⏸  WORKFLOW PARKED — " + text.title + "\n")
 	b.WriteString(strings.Repeat("=", 80) + "\n")
-	fmt.Fprintf(&b, "\nState:  %s\n", park.where())
-	if len(park.path) > 1 {
+	fmt.Fprintf(&b, "\nState:  %s\n", park.Where())
+	if len(park.Path) > 1 {
 		b.WriteString("        The last state is in a child run. Your decision goes to that child.\n")
 	}
 	fmt.Fprintf(&b, "Reason: %s\n", text.reason)
-	if msg := strings.TrimSpace(park.at.GetError()); msg != "" {
+	if msg := strings.TrimSpace(park.At.GetError()); msg != "" {
 		fmt.Fprintf(&b, "Error:  %s\n", msg)
 	}
-	if park.isGate() {
-		gate := park.at.GetPendingGate()
+	if park.IsGate() {
+		gate := park.At.GetPendingGate()
 		fmt.Fprintf(&b, "\nThe gate asks:\n\n%s\n", gate.GetQuestion())
 		writeOutputUnderReview(&b, gate.GetStageOutput())
 	}
@@ -339,8 +292,8 @@ func resumeNotice(ckpt *loomv1.WorkflowCheckpoint, action loomv1.GateAction) str
 		return fmt.Sprintf("   Pending gate: stage %d (%s), decision: %s",
 			gate.GetStageNumber(), gate.GetStageAgentId(), action.String())
 	}
-	park := parkOf(ckpt)
-	return fmt.Sprintf("   Parked at: %s (%s), decision: %s", park.where(), park.text().short, action.String())
+	park := orchestration.ParkOf(ckpt)
+	return fmt.Sprintf("   Parked at: %s (%s), decision: %s", park.Where(), parkTextOf(park).short, action.String())
 }
 
 // rejectedNotice is the line `looms workflow resume --reject` prints: the run
@@ -350,7 +303,7 @@ func rejectedNotice(ckpt *loomv1.WorkflowCheckpoint) string {
 		return fmt.Sprintf("\n🛑 Workflow rejected at gate on stage %s. No further stages executed.",
 			ckpt.GetPendingGate().GetStageAgentId())
 	}
-	park := parkOf(ckpt)
+	park := orchestration.ParkOf(ckpt)
 	return fmt.Sprintf("\n🛑 Workflow rejected at state %s, where it parked on %s. No further states run.",
-		park.where(), park.text().short)
+		park.Where(), parkTextOf(park).short)
 }

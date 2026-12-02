@@ -27,7 +27,8 @@ import (
 //   - REVISE jumps back to the gate's revise target with GateDecision.feedback
 //     threaded into that stage's prompt ({{revision_feedback}}).
 //   - REJECT ends the run immediately with a *GateRejected error; nothing
-//     executes.
+//     executes. For a state machine the error names the state path and the
+//     reason of the park that was rejected.
 //
 // A resumed run can suspend again at a later gate — callers should handle
 // *WorkflowSuspended exactly as they do for ExecutePattern.
@@ -46,13 +47,14 @@ func (o *Orchestrator) ResumeWorkflow(ctx context.Context, pattern *loomv1.Workf
 	}
 
 	if decision.Action == loomv1.GateAction_GATE_ACTION_REJECT {
-		o.logger.Info("Workflow rejected at HITL gate",
+		rejected := rejectionOf(ckpt, decision.Feedback)
+		o.logger.Info("Workflow rejected",
 			zap.String("workflow_id", ckpt.WorkflowId),
-			zap.String("stage", ckpt.GetPendingGate().GetStageAgentId()))
-		return nil, &GateRejected{
-			StageAgentID: ckpt.GetPendingGate().GetStageAgentId(),
-			Feedback:     decision.Feedback,
-		}
+			zap.String("rejected_at", rejected.Where()),
+			zap.String("stage", rejected.StageAgentID),
+			zap.Strings("state_path", rejected.StatePath),
+			zap.String("suspend_reason", rejected.Reason.String()))
+		return nil, rejected
 	}
 
 	switch p := pattern.Pattern.(type) {

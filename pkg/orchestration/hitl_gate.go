@@ -83,19 +83,71 @@ func (s *WorkflowSuspended) Error() string {
 	return msg
 }
 
-// GateRejected is returned (as an error) when a human rejects a gate. The
-// workflow ends without executing later stages. Detect it with errors.As.
+// GateRejected is returned (as an error) when a human rejects a gate, or a
+// state machine's run that parked for another reason (a cost ceiling, a
+// transition bound, a signal nothing routes, a step that could not run, a
+// child that parked). The workflow ends without executing later stages.
+// Detect it with errors.As.
 type GateRejected struct {
+	// StageAgentID is the agent of the gate that was rejected: the gated
+	// stage's agent, for a pipeline or an iterative workflow. For a state
+	// machine it is the agent of the checkpoint's own pending gate on a
+	// resume, and the gated state's name when the gate was answered inline;
+	// it is empty for a park that is not a gate.
 	StageAgentID string
-	Feedback     string
+	// Feedback is the reviewer's words (GateDecision.feedback).
+	Feedback string
+	// StatePath is where a state machine's run was when it was rejected:
+	// the place of each run from the top run down to the run that stopped
+	// (Park.Path). It is empty for a pipeline or an iterative workflow.
+	StatePath []string
+	// Reason is why that run had stopped (Park.Reason):
+	// SUSPEND_REASON_GATE for a person's gate. It is
+	// SUSPEND_REASON_UNSPECIFIED for a pipeline or an iterative workflow,
+	// which stops only at a gate.
+	Reason loomv1.SuspendReason
 }
 
-// Error implements the error interface.
-func (r *GateRejected) Error() string {
-	if r.Feedback == "" {
-		return fmt.Sprintf("workflow rejected by human at gate on stage %s", r.StageAgentID)
+// rejectionOf is the GateRejected for a REJECT of the run that ckpt holds.
+// ResumeWorkflow calls it. For a state machine it reads the path and the
+// reason from the run that stopped, which for a nested park is the child's.
+func rejectionOf(ckpt *loomv1.WorkflowCheckpoint, feedback string) *GateRejected {
+	rejected := &GateRejected{
+		StageAgentID: ckpt.GetPendingGate().GetStageAgentId(),
+		Feedback:     feedback,
 	}
-	return fmt.Sprintf("workflow rejected by human at gate on stage %s: %s", r.StageAgentID, r.Feedback)
+	if ckpt.GetPatternType() == patternTypeStateMachine {
+		park := ParkOf(ckpt)
+		rejected.StatePath = park.Path
+		rejected.Reason = park.Reason()
+	}
+	return rejected
+}
+
+// Where says what was rejected, with no feedback: "gate on stage <agent>"
+// for a pipeline or an iterative workflow; "gate on state <path>" for a
+// state machine's gate; and "state <path>, where it parked on <reason>" for
+// a state machine's park that is not a gate. Error and the `looms workflow`
+// commands call it.
+func (r *GateRejected) Where() string {
+	if len(r.StatePath) == 0 {
+		return "gate on stage " + r.StageAgentID
+	}
+	at := strings.Join(r.StatePath, ParkPathSeparator)
+	if r.Reason == loomv1.SuspendReason_SUSPEND_REASON_GATE {
+		return "gate on state " + at
+	}
+	return fmt.Sprintf("state %s, where it parked on %s", at, ParkReasonName(r.Reason))
+}
+
+// Error implements the error interface. The text is "workflow rejected by
+// human at " and Where, then the feedback when there is one.
+func (r *GateRejected) Error() string {
+	msg := "workflow rejected by human at " + r.Where()
+	if r.Feedback != "" {
+		msg += ": " + r.Feedback
+	}
+	return msg
 }
 
 // WorkflowFingerprint returns the SHA-256 hex digest of the deterministically

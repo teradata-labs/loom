@@ -583,7 +583,9 @@ func handleWorkflowOutcome(rt *workflowRuntime, workflowPath string, result *loo
 	}
 	var rejected *orchestration.GateRejected
 	if errors.As(err, &rejected) {
-		fmt.Printf("\n🛑 Workflow rejected at gate on stage %s.\n", rejected.StageAgentID)
+		// Where names what was rejected: a stage gate, a state's gate, or a
+		// state machine's park and its reason.
+		fmt.Printf("\n🛑 Workflow rejected at %s.\n", rejected.Where())
 		if rejected.Feedback != "" {
 			fmt.Printf("   Feedback: %s\n", rejected.Feedback)
 		}

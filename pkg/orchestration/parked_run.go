@@ -16,6 +16,8 @@ package orchestration
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 )
@@ -68,4 +70,113 @@ func ParkedRunOf(err error) (ParkedRun, bool) {
 func (p ParkedRun) NotKeptText() string {
 	return "workflow parked: " + p.Where +
 		"; this host does not keep the checkpoint, so the run cannot be resumed here; " + NoResumeRemedy
+}
+
+// patternTypeStateMachine is WorkflowCheckpoint.pattern_type of a state
+// machine's checkpoint. Only a state machine parks for a reason other than a
+// gate, and only its checkpoint has a state path, a suspend reason and an
+// error.
+const patternTypeStateMachine = "state_machine"
+
+// ParkPathSeparator joins the states of a park's path, the top run first
+// (Park.Where). It is the separator the engine uses for the path of a step
+// deep in children (raisedFrom).
+const ParkPathSeparator = " › "
+
+// Park is where and why a state machine's run stopped with a checkpoint: the
+// path of states from the top run down to the run that stopped, and that
+// run's own checkpoint. A run that parked because a child parked
+// (SUSPEND_REASON_NESTED) holds the child's checkpoint, and a person's
+// decision goes to that child, so the child's reason is the one a person
+// answers.
+//
+// ParkOf builds it. The engine reads it to say what a REJECT rejected
+// (GateRejected), and `looms workflow run` and `looms workflow resume` read it
+// to say why a run parked.
+type Park struct {
+	// Path is the place each run stands at, the top run first: its state,
+	// for a state machine; the gated stage, for a child that is a pipeline
+	// or an iterative workflow.
+	Path []string
+	// At is the checkpoint of the run that stopped: the innermost one.
+	At *loomv1.WorkflowCheckpoint
+}
+
+// ParkOf walks a state machine's checkpoint down its nested checkpoints to
+// the run that stopped. It stops at a SUSPEND_REASON_NESTED checkpoint only
+// when that checkpoint holds no child checkpoint.
+func ParkOf(ckpt *loomv1.WorkflowCheckpoint) Park {
+	p := Park{At: ckpt}
+	for {
+		p.Path = append(p.Path, placeIn(p.At))
+		inner := p.At.GetNestedCheckpoint()
+		if p.At.GetSuspendReason() != loomv1.SuspendReason_SUSPEND_REASON_NESTED || inner == nil {
+			return p
+		}
+		p.At = inner
+	}
+}
+
+// placeIn names where one run stands: its state, for a state machine; the
+// gated stage, for a child that is a pipeline or an iterative workflow.
+// ParkOf calls it for each run of the path.
+func placeIn(ckpt *loomv1.WorkflowCheckpoint) string {
+	if path := ckpt.GetStatePath(); len(path) > 0 {
+		return strings.Join(path, ParkPathSeparator)
+	}
+	if gate := ckpt.GetPendingGate(); gate != nil {
+		return fmt.Sprintf("stage %d (%s)", gate.GetStageNumber(), gate.GetStageAgentId())
+	}
+	return "(no state recorded)"
+}
+
+// Where is the path as one line.
+func (p Park) Where() string { return strings.Join(p.Path, ParkPathSeparator) }
+
+// IsGate reports whether the run that stopped waits at a person's gate. A
+// child that is a pipeline or an iterative workflow has no suspend reason: it
+// stops only at a gate.
+func (p Park) IsGate() bool {
+	if p.At.GetPatternType() != patternTypeStateMachine {
+		return p.At.GetPendingGate() != nil
+	}
+	return p.At.GetSuspendReason() == loomv1.SuspendReason_SUSPEND_REASON_GATE
+}
+
+// Reason is why the run that stopped parked: SUSPEND_REASON_GATE for a
+// person's gate, of a state or of a child pipeline's stage; else the suspend
+// reason of that run's checkpoint.
+func (p Park) Reason() loomv1.SuspendReason {
+	if p.IsGate() {
+		return loomv1.SuspendReason_SUSPEND_REASON_GATE
+	}
+	return p.At.GetSuspendReason()
+}
+
+// ParkReasonName is a short name of a reason a run parked, for a one-line
+// message: "the cost ceiling", "a step that could not run". GateRejected and
+// the `looms workflow` commands say a park's reason with it.
+func ParkReasonName(reason loomv1.SuspendReason) string {
+	switch reason {
+	case loomv1.SuspendReason_SUSPEND_REASON_GATE:
+		return "a gate"
+	case loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE:
+		return "an unrouted signal"
+	case loomv1.SuspendReason_SUSPEND_REASON_COST_CAP:
+		return "the cost ceiling"
+	case loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS:
+		return "the transition bound"
+	case loomv1.SuspendReason_SUSPEND_REASON_BUBBLED:
+		return "a bubbled signal"
+	case loomv1.SuspendReason_SUSPEND_REASON_ERROR:
+		return "a step that could not run"
+	case loomv1.SuspendReason_SUSPEND_REASON_NESTED:
+		// ParkOf stops at a NESTED checkpoint only when it holds no child
+		// checkpoint.
+		return "a child run that parked"
+	default:
+		// SUSPEND_REASON_UNSPECIFIED: a checkpoint a host kept on an edge
+		// marked `checkpoint: true`. The run did not park.
+		return "an edge checkpoint"
+	}
 }

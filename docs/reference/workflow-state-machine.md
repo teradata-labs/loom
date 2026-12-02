@@ -4,7 +4,7 @@
 
 **Status**: ⚠️ Partial. The engine walks, parks and resumes a machine, with tests, in `pkg/orchestration`. A parked run can be resumed only by `looms workflow resume`; `looms serve` and its scheduler keep no checkpoint. See [Limitations](#limitations).
 
-**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 85.9% for `pkg/orchestration` and 92.1% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
+**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 86.0% for `pkg/orchestration` and 92.1% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
 
 A `state-machine` workflow is a graph of named states. A run walks it: it runs a state, reads the signal the state ends with, looks the signal up in the state's `route` table, and goes to the state the route names. The same state may be visited any number of times. A move is a map lookup: it makes no LLM call. Models run only inside agent states.
 
@@ -252,7 +252,7 @@ A placeholder the run cannot fill stays as written, except in `agent_dir`. An ag
 
 With no inline handler (`HITLHandler`), the gate parks the run (`SUSPEND_REASON_GATE`). REJECT ends the run with `GateRejected`.
 
-**Resume.** `Orchestrator.ResumeWorkflow(ctx, pattern, checkpoint, decision)` takes the run up on the machine `pattern` as it is now. The only change it refuses is a run that stands in a state the machine no longer has. REJECT ends the run; nothing runs. REVISE needs feedback, which reaches the next agent turn.
+**Resume.** `Orchestrator.ResumeWorkflow(ctx, pattern, checkpoint, decision)` takes the run up on the machine `pattern` as it is now. The only change it refuses is a run that stands in a state the machine no longer has. REJECT ends the run; nothing runs. Its error is a `*GateRejected` that says what was rejected: `workflow rejected by human at gate on state WRITE` for a gate, and the state path with the reason for any other park, for example `workflow rejected by human at state DEV › BUILD, where it parked on the cost ceiling`; the feedback follows after a colon. For a run that parked around a child's park (`NESTED`), the path goes down to the child's state and the reason is the child's. `GateRejected.StatePath` and `GateRejected.Reason` hold the two. REVISE needs feedback, which reaches the next agent turn.
 
 | `suspend_reason` | APPROVE | REVISE |
 |------------------|---------|--------|

@@ -1556,14 +1556,14 @@ func (e *StateMachineExecutor) raisedFrom(name, item string, ckpt *loomv1.Workfl
 	}
 	if below := meta[raisedPathKey]; word == EscalatedSignal && below != "" {
 		return raised{
-			path:      here + " › " + below,
+			path:      here + ParkPathSeparator + below,
 			ends:      meta[raisedEndsKey],
 			endsKnown: meta[raisedEndsKnownKey] == "true",
 			said:      meta[raisedSaidKey],
 		}
 	}
 	return raised{
-		path:      here + " › " + firstOf(ckpt.GetStatePath()),
+		path:      here + ParkPathSeparator + firstOf(ckpt.GetStatePath()),
 		ends:      ends,
 		endsKnown: ends != "" || word != "",
 		said:      said,
