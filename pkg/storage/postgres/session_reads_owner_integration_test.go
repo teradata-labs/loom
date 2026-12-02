@@ -53,39 +53,3 @@ func TestSessionReads_AnotherUsersSessionReadsAsMissing(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, turns, "another user read the owner's turn count")
 }
-
-// TestHolding_ReportsFailuresAndMissingSessions: a failed lookup of who holds
-// a conversation is an error, not "nobody"; a write to a session that is not
-// there, or is another user's, is an error, not a silent no-op.
-func TestHolding_ReportsFailuresAndMissingSessions(t *testing.T) {
-	pool := migratedAdminPool(t)
-	store := newPGTestSessionStore(pool)
-	userID := testUID("user-hold")
-	sessionID := saveTestSession(t, store, userID, testUID("sess-hold"), "hold-agent")
-	ctx := ContextWithUserID(context.Background(), userID)
-
-	require.NoError(t, store.SetHolding(ctx, sessionID, "r1"), "set holding on an owned session")
-	holding, err := store.Holding(ctx, sessionID)
-	require.NoError(t, err, "read holding")
-	require.Equal(t, "r1", holding, "the run that was set must be read back")
-
-	// A lookup the database could not run is an error.
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
-	_, err = store.Holding(cancelled, sessionID)
-	require.Error(t, err, "a failed lookup must not read as nobody holding it")
-
-	// A session with no row reads as nobody; a write to it is an error.
-	missing := testUID("no-such-session")
-	holding, err = store.Holding(ctx, missing)
-	require.NoError(t, err, "a missing session is not a failure to read")
-	require.Empty(t, holding, "a missing session is held by nobody")
-	require.Error(t, store.SetHolding(ctx, missing, "r2"), "a write that changed no row must be reported")
-
-	// Another user cannot hand the conversation to a run.
-	other := ContextWithUserID(context.Background(), testUID("someone-else"))
-	require.Error(t, store.SetHolding(other, sessionID, "r3"), "another user's write must be refused")
-	holding, err = store.Holding(ctx, sessionID)
-	require.NoError(t, err, "read holding after the refused write")
-	require.Equal(t, "r1", holding, "the refused write must change nothing")
-}

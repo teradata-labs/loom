@@ -656,27 +656,10 @@ func (s *MultiAgentServer) processSpawnedAgentMessages(ctx context.Context, spaw
 			zap.String("agent", spawned.subAgentID),
 			zap.String("session", spawned.subSessionID))
 
-		// A bus message cannot be put back once it is read. A session busy
-		// with another turn is therefore waited out; each attempt has its own
-		// timeout, and nothing is held between attempts.
-		var resp *agent.Response
-		err := s.waitWhileBusy(ctx, func() error {
-			chatCtx, chatCancel := context.WithTimeout(ctx, 2*time.Minute)
-			defer chatCancel()
-			var chatErr error
-			resp, chatErr = spawned.agent.Chat(chatCtx, spawned.subSessionID, content)
-			return chatErr
-		})
+		chatCtx, chatCancel := context.WithTimeout(ctx, 2*time.Minute)
+		resp, err := spawned.agent.Chat(chatCtx, spawned.subSessionID, content)
+		chatCancel()
 
-		if injectNotDelivered(err) {
-			logger.Error("Bus message dropped: the spawned agent's session stayed busy",
-				zap.String("agent", spawned.subAgentID),
-				zap.String("session_id", spawned.subSessionID),
-				zap.String("from", msg.FromAgent),
-				zap.String("topic", msg.Topic),
-				zap.Error(err))
-			continue
-		}
 		if err != nil {
 			logger.Warn("Spawned agent failed to process message",
 				zap.String("agent", spawned.subAgentID),

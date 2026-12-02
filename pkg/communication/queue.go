@@ -33,14 +33,13 @@ import (
 
 // Hawk span constants for queue operations
 const (
-	SpanQueueEnqueue           = "queue.enqueue"
-	SpanQueueDequeue           = "queue.dequeue"
-	SpanQueueAck               = "queue.ack"
-	SpanQueueRequeue           = "queue.requeue"
-	SpanQueueReturnUndelivered = "queue.return_undelivered"
-	SpanQueuePersist           = "queue.persist"
-	SpanQueueRecover           = "queue.recover"
-	SpanQueueSendAndReceive    = "queue.send_and_receive"
+	SpanQueueEnqueue        = "queue.enqueue"
+	SpanQueueDequeue        = "queue.dequeue"
+	SpanQueueAck            = "queue.ack"
+	SpanQueueRequeue        = "queue.requeue"
+	SpanQueuePersist        = "queue.persist"
+	SpanQueueRecover        = "queue.recover"
+	SpanQueueSendAndReceive = "queue.send_and_receive"
 )
 
 // Default queue configuration values
@@ -536,27 +535,14 @@ func (q *MessageQueue) Requeue(ctx context.Context, messageID string) error {
 	return nil
 }
 
-// ReturnUndelivered puts an in-flight message back to pending when its
-// receiver never saw it: the receiver's session was busy with another turn,
-// or the worker stopped before it could hand the message over. It is the
-// caller of Dequeue that decides this, after its delivery attempt reported
-// that the message did not reach the conversation.
-//
-// It differs from Requeue in one way: the dequeue is not counted. Requeue is
-// for a delivery that was tried and failed, and it spends one of the
-// message's MaxRetries. A message that was never offered has spent nothing,
-// so its DequeueCount goes back to what it was before the Dequeue. The
-// message still expires at ExpiresAt, which bounds how long it can wait.
-func (q *MessageQueue) ReturnUndelivered(ctx context.Context, messageID string) error {
+// Defer returns an in-flight message to pending without counting the
+// delivery against its retries: the recipient could not take it now (its
+// session was busy with another turn), which is not a failed attempt. The
+// message keeps its place in the queue, and its lifetime (ExpiresAt) still
+// bounds how long it can be deferred.
+func (q *MessageQueue) Defer(ctx context.Context, messageID string) error {
 	if q.closed.Load() {
 		return fmt.Errorf("message queue is closed")
-	}
-
-	var span *observability.Span
-	if q.tracer != nil {
-		ctx, span = q.tracer.StartSpan(ctx, SpanQueueReturnUndelivered)
-		defer q.tracer.EndSpan(span)
-		span.SetAttribute("message_id", messageID)
 	}
 
 	q.mu.Lock()
@@ -566,29 +552,25 @@ func (q *MessageQueue) ReturnUndelivered(ctx context.Context, messageID string) 
 	if !exists {
 		return fmt.Errorf("message not in-flight: %s", messageID)
 	}
-
-	msg.Status = QueueMessageStatusPending
 	if msg.DequeueCount > 0 {
 		msg.DequeueCount--
 	}
+	msg.Status = QueueMessageStatusPending
 	delete(q.inFlight, messageID)
 
+	// The count is written back with the status: a restart recovers it from
+	// the database.
 	if _, err := q.db.ExecContext(ctx, `
 		UPDATE message_queue
 		SET status = ?, dequeue_count = ?, updated_at = ?
 		WHERE id = ?
 	`, QueueMessageStatusPending, msg.DequeueCount, time.Now().UnixMilli(), messageID); err != nil {
-		q.logger.Warn("Failed to update returned message in database",
-			zap.String("message_id", messageID), zap.Error(err))
+		q.logger.Warn("Failed to update deferred message in database", zap.Error(err))
 	}
 
-	if span != nil {
-		span.SetAttribute("dequeue_count", msg.DequeueCount)
-	}
-	q.logger.Debug("message returned undelivered",
+	q.logger.Debug("message deferred",
 		zap.String("message_id", messageID),
 		zap.Int32("dequeue_count", msg.DequeueCount))
-
 	return nil
 }
 

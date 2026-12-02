@@ -580,7 +580,7 @@ looms workflow run examples/reference/workflows/state-machine/workflows/note-and
 For a state machine, `looms workflow run` does these things:
 
 - It gives every agent an execution log, with no setting. A state machine
-  runs one turn at a time in each session, and that rule needs the log. The
+  refuses an agent that has no execution log. The
   log and the run's sessions are in the storage backend of `looms.yaml`. On
   Postgres, give `--user`. If the backend cannot be opened or migrated, the
   run stops before any agent is built, and the error names the cause.

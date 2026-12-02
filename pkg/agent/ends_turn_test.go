@@ -16,6 +16,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
@@ -65,6 +67,9 @@ func TestAToolThatEndsTheTurnEndsIt(t *testing.T) {
 	if resp.Metadata["ended_by"] != "hand_off" {
 		t.Errorf("the reply does not say what ended the turn: %v", resp.Metadata)
 	}
+	if resp.TurnLLMCalls != 1 {
+		t.Errorf("the turn reports %d LLM calls, want the one it made", resp.TurnLLMCalls)
+	}
 	// Its words are stored once, with the call.
 	msgs, _ := ag.memory.GetOrCreateSession(context.Background(), "s-ends"), 0
 	count := 0
@@ -75,5 +80,104 @@ func TestAToolThatEndsTheTurnEndsIt(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("the turn's words are stored %d times, want once", count)
+	}
+}
+
+// bigHandOff ends the turn and returns more than the result bound holds.
+type bigHandOff struct{ handOff }
+
+func (h *bigHandOff) Execute(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+	h.calls++
+	return &shuttle.Result{Success: true, Data: strings.Repeat("handed off row\n", 20000),
+		Metadata: map[string]interface{}{EndsTurnKey: true}}, nil
+}
+
+// A tool ends the turn whatever the size of what it returned, on the resume
+// path as in a turn that never parked: the word that it ended the turn
+// outlives the record too large to store.
+func TestAnEndingToolWithALargeResultEndsTheTurnOnResume(t *testing.T) {
+	f := newParkFixture(t, []shuttle.Hook{scopedAskHook{tool: "hand_off"}}, []mockLLMResponse{
+		{content: "Taking you back.", toolCalls: []llmtypes.ToolCall{{ID: "c1", Name: "hand_off", Input: map[string]interface{}{}}}},
+		{content: "said to nobody"},
+	})
+	f.ag.RegisterTool(&bigHandOff{})
+	_, err := f.ag.Chat(context.Background(), "s1", "go")
+	var parked *TurnParkedError
+	if !errors.As(err, &parked) {
+		t.Fatalf("want a park, got %v", err)
+	}
+	hr := f.pendingParked(t, "s1")
+
+	resp, err := f.ag.ResumeChat(context.Background(), "s1", ParkDecision{RequestID: hr.ID, ItemIDs: paramKeys(hr), Approved: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "Taking you back." {
+		t.Fatalf("reply = %q: the model was asked again after the tool ended the turn", resp.Content)
+	}
+	if resp.Metadata["ended_by"] != "hand_off" {
+		t.Fatalf("ended_by = %v, want hand_off", resp.Metadata["ended_by"])
+	}
+}
+
+// A turn a tool ended is finished. A crash resume of the session finds
+// nothing to resume, and does not ask the model for the reply the tool ended.
+func TestResumeSession_ATurnAToolEndedHasNothingToResume(t *testing.T) {
+	recorder := &recordingEventLog{}
+	llm := &mockToolCallingLLM{responses: []mockLLMResponse{
+		{content: "Taking you back.", toolCalls: []llmtypes.ToolCall{{ID: "c1", Name: "hand_off", Input: map[string]interface{}{}}}},
+		{content: "said to nobody"},
+	}}
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	ag := NewAgent(&mockBackend{}, llm, WithConfig(cfg), WithEventLog(recorder))
+	ag.RegisterTool(&handOff{})
+	if _, err := ag.Chat(context.Background(), "s-ended", "take me back"); err != nil {
+		t.Fatal(err)
+	}
+	if llm.currentIdx != 1 {
+		t.Fatalf("fixture: the model was asked %d times", llm.currentIdx)
+	}
+
+	_, err := ag.ResumeSession(context.Background(), "s-ended")
+	if !errors.Is(err, ErrNothingParked) {
+		t.Fatalf("ResumeSession on a turn a tool ended = %v, want ErrNothingParked", err)
+	}
+	if llm.currentIdx != 1 {
+		t.Fatalf("the model was asked again after the tool ended the turn (%d calls)", llm.currentIdx)
+	}
+}
+
+// A crashed batch whose call that never ran is the ending tool: the resume
+// runs it, and the turn ends there.
+func TestResumeSession_AnEndingToolRunOnResumeEndsTheTurn(t *testing.T) {
+	recorder := &recordingEventLog{}
+	llm := &mockToolCallingLLM{responses: []mockLLMResponse{{content: "said to nobody"}}}
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	ag := NewAgent(&mockBackend{}, llm, WithConfig(cfg), WithEventLog(recorder))
+	h := &handOff{}
+	ag.RegisterTool(h)
+	ctx := context.Background()
+	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, "s-ended-on-resume", ag.config.Name, "")
+	ag.appendMessage(ctx, sess, Message{Role: "user", Content: "go"}, true)
+	ag.appendMessage(ctx, sess, Message{Role: "assistant", Content: "Taking you back.",
+		ToolCalls: []llmtypes.ToolCall{{ID: "c1", Name: "hand_off", Input: map[string]interface{}{}}}}, false)
+	recordTailBatch(t, recorder, sess, 0)
+
+	resp, err := ag.ResumeSession(ctx, "s-ended-on-resume")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.calls != 1 {
+		t.Fatalf("hand_off ran %d times", h.calls)
+	}
+	if llm.currentIdx != 0 {
+		t.Fatalf("the model was asked %d times after the ending tool ran; reply = %q", llm.currentIdx, resp.Content)
+	}
+	if resp.Content != "Taking you back." || resp.Metadata["ended_by"] != "hand_off" {
+		t.Fatalf("response = %q ended_by %v, want the batch's words and hand_off", resp.Content, resp.Metadata["ended_by"])
 	}
 }

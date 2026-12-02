@@ -18,35 +18,17 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/communication"
-	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
-	"github.com/teradata-labs/loom/pkg/shuttle"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
-// A turn refused because its session is busy reaches a gRPC client as Aborted
-// (the session lease's mapping, isSessionLeaseError) and is never cached as an
-// outcome.
-func TestABusySessionIsUnavailableToAClient(t *testing.T) {
-	busy := fmt.Errorf("turn: %w", agent.ErrSessionBusy)
-	err := wrapAgentError(busy)
-	assert.Equal(t, codes.Aborted, status.Code(err), "a busy session must reach the client as Aborted")
-	assert.True(t, isTransientOutcome(err), "a busy session's refusal must not be cached as an outcome")
-}
-
-// A queued message handed to a busy session is not lost: it goes back to the
-// queue and is delivered again. One the session heard is settled.
+// A queued message whose session was busy is offered again, and one the
+// session heard is not.
 func TestAQueuedMessageForABusySessionIsDeliveredAgain(t *testing.T) {
 	q, err := communication.NewMessageQueue(":memory:", nil, zaptest.NewLogger(t))
 	if err != nil {
@@ -54,221 +36,116 @@ func TestAQueuedMessageForABusySessionIsDeliveredAgain(t *testing.T) {
 	}
 	defer func() { _ = q.Close() }()
 	ctx := context.Background()
-	send := func() {
-		if err := q.Enqueue(ctx, &communication.QueueMessage{ToAgent: "coord", FromAgent: "sub", MessageType: "result",
-			Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("done")}}, MaxRetries: 3}); err != nil {
-			t.Fatal(err)
-		}
+	if err := q.Enqueue(ctx, &communication.QueueMessage{ToAgent: "coord", FromAgent: "sub", MessageType: "result",
+		Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("done")}}, MaxRetries: 3}); err != nil {
+		t.Fatal(err)
 	}
 
-	send()
 	first, err := q.Dequeue(ctx, "coord")
 	if err != nil || first == nil {
 		t.Fatalf("dequeue: %v %v", first, err)
 	}
-	settleQueued(ctx, q, zaptest.NewLogger(t), first.ID, agent.ErrSessionBusy)
+	returnUndelivered(ctx, q, zaptest.NewLogger(t), first.ID, agent.ErrSessionBusy)
 	again, err := q.Dequeue(ctx, "coord")
 	if err != nil || again == nil || again.ID != first.ID {
 		t.Fatalf("the message for a busy session was lost: %v %v", again, err)
 	}
-
-	settleQueued(ctx, q, zaptest.NewLogger(t), again.ID, nil)
+	if err := q.Acknowledge(ctx, again.ID); err != nil {
+		t.Fatal(err)
+	}
 	if next, _ := q.Dequeue(ctx, "coord"); next != nil {
 		t.Fatalf("a message the session heard was delivered again: %v", next)
 	}
 }
 
-// A busy bounce is not a delivery attempt: the session never heard the
-// message, so the bounce must not spend the queue's retry budget. A reply
-// bounced more often than the budget allows is still delivered once the
-// session is free.
-func TestABusyBounceDoesNotSpendTheRetryBudget(t *testing.T) {
-	logger := zaptest.NewLogger(t)
-	q, err := communication.NewMessageQueue(":memory:", nil, logger)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = q.Close() })
-	ctx := context.Background()
-	require.NoError(t, q.Enqueue(ctx, &communication.QueueMessage{ID: "reply", ToAgent: "coord", FromAgent: "sub",
-		MessageType: "result", MaxRetries: 3,
-		Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("done")}}}))
-
-	busy := fmt.Errorf("%w: %w", errInjectNotDelivered, agent.ErrSessionBusy)
-	for bounce := 1; bounce <= 10; bounce++ {
-		msg, err := q.Dequeue(ctx, "coord")
-		require.NoError(t, err)
-		require.NotNil(t, msg, "the reply was dropped after %d busy bounces", bounce-1)
-		settleQueued(ctx, q, logger, msg.ID, busy)
+// A message refused as busy more times than its retries is still delivered:
+// a busy session is not a failed attempt. Its count survives a restart.
+func TestABusySessionNeverUsesUpAMessagesRetries(t *testing.T) {
+	path := t.TempDir() + "/queue.db"
+	q, err := communication.NewMessageQueue(path, nil, zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	msg, err := q.Dequeue(ctx, "coord")
-	require.NoError(t, err)
-	require.NotNil(t, msg, "the reply was dropped after ten busy bounces")
-	assert.Equal(t, int32(1), msg.DequeueCount, "busy bounces were counted as delivery attempts")
-	settleQueued(ctx, q, logger, msg.ID, nil)
-	next, err := q.Dequeue(ctx, "coord")
-	require.NoError(t, err)
-	assert.Nil(t, next, "a message the session heard was delivered again")
-}
-
-// busyLLM records the last message of every turn it is asked to run.
-type busyLLM struct {
-	mu      sync.Mutex
-	prompts []string
-}
-
-func (l *busyLLM) Chat(_ context.Context, messages []llmtypes.Message, _ []shuttle.Tool) (*llmtypes.LLMResponse, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.prompts = append(l.prompts, messages[len(messages)-1].Content)
-	return &llmtypes.LLMResponse{Content: "ok", StopReason: "end_turn"}, nil
-}
-func (l *busyLLM) Name() string  { return "busy-test" }
-func (l *busyLLM) Model() string { return "busy-test-v1" }
-
-// saw counts the turns whose last message contains substr.
-func (l *busyLLM) saw(substr string) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	n := 0
-	for _, p := range l.prompts {
-		if strings.Contains(p, substr) {
-			n++
+	ctx := context.Background()
+	if err := q.Enqueue(ctx, &communication.QueueMessage{ToAgent: "coord", FromAgent: "sub", MessageType: "result",
+		Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("done")}}, MaxRetries: 3}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		m, err := q.Dequeue(ctx, "coord")
+		if err != nil || m == nil {
+			t.Fatalf("delivery %d: the message is gone after %d busy refusals (%v)", i+1, i, err)
 		}
+		returnUndelivered(ctx, q, zaptest.NewLogger(t), m.ID, agent.ErrSessionBusy)
 	}
-	return n
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	q, err = communication.NewMessageQueue(path, nil, zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	m, err := q.Dequeue(ctx, "coord")
+	if err != nil || m == nil {
+		t.Fatalf("after a restart the deferred message is gone: %v", err)
+	}
+	if m.DequeueCount != 1 {
+		t.Fatalf("after a restart the message counts %d deliveries, want 1 (busy refusals are not counted)", m.DequeueCount)
+	}
 }
 
-// busySessionRig is an agent over a session store and an event log, so a
-// turn can be refused as busy by the session lease, and a server to inject
-// messages with.
-type busySessionRig struct {
-	stores resumeStores
-	llm    *busyLLM
-	ag     *agent.Agent
-	srv    *MultiAgentServer
-}
-
-func newBusySessionRig(t *testing.T) *busySessionRig {
-	t.Helper()
-	stores := newResumeStores(t)
-	llm := &busyLLM{}
-	ag := agent.NewAgent(&mockBackend{}, llm, agent.WithName("worker"),
-		agent.WithMemory(agent.NewMemoryWithStore(stores.sessions)),
-		agent.WithEventLog(stores.log))
-	srv := setupBroadcastTestServer(t, map[string]*agent.Agent{"worker": ag}, nil)
-	srv.injectBusy = injectBusyPolicy{initial: 10 * time.Millisecond, max: 20 * time.Millisecond, total: 10 * time.Second}
-	return &busySessionRig{stores: stores, llm: llm, ag: ag, srv: srv}
-}
-
-// hold takes sessionID's lease for another turn, as a person's own turn in the
-// session would, and returns how to end that turn.
-func (r *busySessionRig) hold(t *testing.T, sessionID string) (free func()) {
-	t.Helper()
+// A busy refusal reaches the queue the way chatInjected reports it, wrapped
+// under "not delivered": it is still deferred, not charged a delivery.
+func TestABusyRefusalThroughInjectionIsDeferred(t *testing.T) {
+	q, err := communication.NewMessageQueue(":memory:", nil, zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
 	ctx := context.Background()
-	require.NoError(t, r.stores.sessions.SaveSession(ctx, &agent.Session{
-		ID: sessionID, AgentID: "worker", CreatedAt: time.Now(), UpdatedAt: time.Now()}))
-	won, err := r.stores.log.AcquireSessionLease(ctx, sessionID, "another-turn", time.Hour)
-	require.NoError(t, err)
-	require.True(t, won, "the session could not be made busy")
-	var once sync.Once
-	return func() {
-		once.Do(func() { assert.NoError(t, r.stores.log.ReleaseSessionLease(ctx, sessionID, "another-turn")) })
+	if err := q.Enqueue(ctx, &communication.QueueMessage{ToAgent: "coord", FromAgent: "sub", MessageType: "result",
+		Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("done")}}, MaxRetries: 3}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := q.Dequeue(ctx, "coord")
+	if err != nil || first == nil {
+		t.Fatalf("dequeue: %v %v", first, err)
+	}
+	asInjected := fmt.Errorf("%w: %w", errInjectNotDelivered, fmt.Errorf("session coord: %w", agent.ErrSessionBusy))
+	if !injectNotDelivered(asInjected) {
+		t.Fatal("the test's error is not what chatInjected reports")
+	}
+	returnUndelivered(ctx, q, zaptest.NewLogger(t), first.ID, asInjected)
+	again, err := q.Dequeue(ctx, "coord")
+	if err != nil || again == nil {
+		t.Fatalf("the message was lost: %v %v", again, err)
+	}
+	if again.DequeueCount != 1 {
+		t.Fatalf("a busy refusal was charged as a delivery: count %d, want 1", again.DequeueCount)
 	}
 }
 
-// Waiting for a busy session holds no LLM concurrency slot: with a limit of
-// one, another agent's call still gets the slot while the injection waits.
-func TestWaitingOnABusySessionHoldsNoLLMSlot(t *testing.T) {
-	rig := newBusySessionRig(t)
-	rig.srv.SetLLMConcurrencyLimit(1)
-	free := rig.hold(t, "s-slot")
-
+// A broadcast a busy session could not take within the wait is queued for it
+// and comes out of the queue for that agent with its topic and its sender,
+// instead of being dropped.
+func TestABroadcastThatOutlastsTheWaitIsQueued(t *testing.T) {
+	q, err := communication.NewMessageQueue(":memory:", nil, zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
 	ctx := context.Background()
-	done := make(chan error, 1)
-	go func() {
-		done <- rig.srv.chatInjected(ctx, ctx, rig.ag, "s-slot", "[MESSAGE FROM coordinator]: result", time.Second)
-	}()
-
-	// Every probe while the injection waits must get the only slot at once.
-	for probe := 0; probe < 20; probe++ {
-		release, err := rig.srv.acquireLLMSlot(ctx, 500*time.Millisecond)
-		require.NoError(t, err, "an injection waiting on a busy session held the only LLM slot")
-		release()
-		time.Sleep(5 * time.Millisecond)
+	if err := queueBroadcast(ctx, q, "coord", "worker-2", "progress", "half done"); err != nil {
+		t.Fatal(err)
 	}
-	free()
-	select {
-	case err := <-done:
-		require.NoError(t, err, "the injection must be delivered once the session is free")
-	case <-time.After(10 * time.Second):
-		t.Fatal("the injection was never delivered")
+	m, err := q.Dequeue(ctx, "coord")
+	if err != nil || m == nil {
+		t.Fatalf("the queued broadcast did not come out for its agent: %v %v", m, err)
 	}
-}
-
-// A workflow sub-agent whose session is busy does not strand the messages it
-// dequeued: they go back to the queue and are delivered once the session is
-// free.
-func TestAWorkflowSubAgentKeepsItsMessagesWhileItsSessionIsBusy(t *testing.T) {
-	rig := newBusySessionRig(t)
-	rig.srv.injectBusy.total = 300 * time.Millisecond
-	free := rig.hold(t, "s-workflow")
-
-	ctx, stop := context.WithCancel(context.Background())
-	notify := make(chan struct{}, 1)
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		rig.srv.runWorkflowSubAgent(ctx, rig.ag, "worker", "coord-session:worker", "s-workflow", "wf", notify)
-	}()
-	t.Cleanup(func() { stop(); <-exited })
-
-	require.NoError(t, rig.srv.messageQueue.Enqueue(ctx, &communication.QueueMessage{ID: "task-1", ToAgent: "worker",
-		FromAgent: "coordinator", MessageType: "task", MaxRetries: 3,
-		Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("task: count the rows")}}}))
-	// The queue monitor's part: tell the worker while a message is pending.
-	renotify := func() {
-		if rig.srv.messageQueue.GetQueueDepth("worker") > 0 {
-			select {
-			case notify <- struct{}{}:
-			default:
-			}
-		}
+	text := string(m.Payload.GetValue())
+	if m.FromAgent != "worker-2" || m.Metadata["topic"] != "progress" || !strings.Contains(text, "progress") || !strings.Contains(text, "half done") {
+		t.Fatalf("the broadcast lost its sender, topic or words: from=%q meta=%v text=%q", m.FromAgent, m.Metadata, text)
 	}
-
-	// Bounce once on the busy session, then free it.
-	renotify()
-	require.Eventually(t, func() bool { return rig.srv.messageQueue.GetQueueDepth("worker") == 0 },
-		5*time.Second, time.Millisecond, "the worker never took the message")
-	require.Eventually(t, func() bool { return rig.srv.messageQueue.GetQueueDepth("worker") == 1 },
-		5*time.Second, 10*time.Millisecond, "the message dequeued for a busy session was not put back")
-	assert.Zero(t, rig.llm.saw("count the rows"), "the message reached a session another turn was driving")
-	free()
-
-	require.Eventually(t, func() bool { renotify(); return rig.llm.saw("count the rows") == 1 },
-		10*time.Second, 20*time.Millisecond, "the message was lost while the session was busy")
-	require.Eventually(t, func() bool {
-		next, err := rig.srv.messageQueue.Dequeue(ctx, "worker")
-		return err == nil && next == nil && rig.srv.messageQueue.GetQueueDepth("worker") == 0
-	}, 5*time.Second, 20*time.Millisecond, "the delivered message is still queued")
-}
-
-// A spawned agent whose session is busy does not drop the bus message it
-// read: a bus message cannot be put back, so the agent waits for the session
-// and answers once it is free.
-func TestASpawnedAgentWaitsOutABusySession(t *testing.T) {
-	rig := newBusySessionRig(t)
-	ctx := context.Background()
-	sub, err := rig.srv.messageBus.Subscribe(ctx, "worker", "findings", nil, 8)
-	require.NoError(t, err)
-	_, _, err = rig.srv.messageBus.Publish(ctx, "findings", &loomv1.BusMessage{Id: "m1", Topic: "findings",
-		FromAgent: "peer", Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("finding: 42 rows")}}})
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { return len(sub.Channel) == 1 }, 5*time.Second, 5*time.Millisecond)
-
-	free := rig.hold(t, "s-spawned")
-	time.AfterFunc(200*time.Millisecond, free)
-	rig.srv.processSpawnedAgentMessages(ctx, &spawnedAgentContext{
-		subAgentID: "worker", subSessionID: "s-spawned", agent: rig.ag, runCtx: ctx})
-
-	assert.Equal(t, 1, rig.llm.saw("42 rows"), "the bus message was dropped because the session was busy")
 }

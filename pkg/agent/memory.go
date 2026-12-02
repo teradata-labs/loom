@@ -56,9 +56,6 @@ func (f MemoryObserverFunc) OnMessageAdded(agentID string, sessionID string, msg
 type Memory struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session
-	// turnsSeen is, per session held in sessions, how many turns it had when
-	// this object's copy was last current (session_turns.go).
-	turnsSeen map[string]int64
 	// reloadPending holds the ids of cached sessions that were created empty
 	// because the store failed to load them. The next ReloadPendingSession
 	// call (a turn start, under the session lease) retries the load instead
@@ -68,7 +65,7 @@ type Memory struct {
 	// standIns marks every session object created empty after a failed load,
 	// by identity, for as long as anything holds it. A turn may still hold a
 	// stand-in after another caller replaced it in the cache (no session lease
-	// without an execution log), and a save of it must still be skipped.
+	// without a lease store), and a save of it must still be skipped.
 	// Weak keys: a stand-in nothing references is pruned. Guarded by mu.
 	standIns map[weak.Pointer[Session]]struct{}
 	// rowPending holds the ids of cached sessions that are new (the store
@@ -79,7 +76,10 @@ type Memory struct {
 	// ensurePendingSessionRow creates the row before the lease is taken and
 	// before the turn's first message save; a PersistSession save that
 	// succeeds also clears the mark. Guarded by mu; nil until first used.
-	rowPending           map[string]bool
+	rowPending map[string]bool
+	// turnsSeen is, per session held in sessions, how many turns it had when
+	// this object's copy was last current (session_turns.go).
+	turnsSeen            map[string]int64
 	store                SessionStorage             // Optional persistent storage (SQLite, PostgreSQL, etc.)
 	sharedMemory         *storage.SharedMemoryStore // Optional shared memory for large data
 	systemPromptFunc     SystemPromptFunc           // Optional function to generate system prompts
@@ -104,6 +104,7 @@ type Memory struct {
 	// the restore walk calls these to reconstruct a session's runtime state
 	// from its durable messages. nil hooks disable the corresponding re-fire.
 	restoreActivateSkill func(sessionID, skillName string) // re-activate a loaded skill + wire its required tools
+	restoreResetSkills   func(sessionID string)            // clear a session's active skills before the re-fire rebuilds them
 
 	// Per-mutation debug carrier, forwarded to each SegmentedMemory this manager
 	// builds and read by the restore re-fire pass. nil or off is a no-op.
@@ -361,16 +362,20 @@ func (m *Memory) SetCompressionProfile(profile *CompressionProfile) {
 	m.compressionProfile = profile
 }
 
-// SetRestoreReFireHooks wires the callback the restore replay uses to rebuild
-// a session's runtime state from its durable messages: activateSkill re-fires a
-// load marker (no-evict activation + required-tool wiring). The agent layer
+// SetRestoreReFireHooks wires the callbacks the restore replay uses to rebuild
+// a session's runtime state from its durable messages: resetSkills clears the
+// session's active skills, and activateSkill re-fires each load marker in the
+// live history (no-evict activation + required-tool wiring). Active skills are
+// a function of the live history, so a reload rebuilds them rather than adding
+// to what an earlier copy left: a skill whose load was undone does not survive. The agent layer
 // supplies it because it touches the skill orchestrator and the per-session
 // tool ledger. Disclosure re-fire is deleted (HLD §8): refs never survive a
 // turn, so there is nothing to re-advertise on restore, and the error store is
 // gone.
-func (m *Memory) SetRestoreReFireHooks(activateSkill func(sessionID, skillName string)) {
+func (m *Memory) SetRestoreReFireHooks(resetSkills func(sessionID string), activateSkill func(sessionID, skillName string)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.restoreResetSkills = resetSkills
 	m.restoreActivateSkill = activateSkill
 }
 
@@ -680,6 +685,7 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 			var restoreSnapshot []Message
 			var replayInto *SegmentedMemory
 			var activateSkill func(sessionID, skillName string)
+			var resetSkills func(sessionID string)
 			if needsReplay {
 				if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok {
 					replayInto = segMem
@@ -687,6 +693,7 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 				restoreSnapshot = make([]Message, len(session.Messages))
 				copy(restoreSnapshot, session.Messages)
 				activateSkill = m.restoreActivateSkill
+				resetSkills = m.restoreResetSkills
 			}
 			m.sessions[sessionID] = session
 			m.mu.Unlock()
@@ -697,7 +704,12 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 			}
 
 			// Restore re-fire runs after replay and outside the lock,
-			// reconstructing skill activations from the durable snapshot.
+			// reconstructing skill activations from the durable snapshot:
+			// first cleared, so a skill whose load is no longer in the live
+			// history (an undone turn) is not kept from an earlier copy.
+			if resetSkills != nil {
+				resetSkills(sessionID)
+			}
 			if activateSkill != nil {
 				m.reFireOnRestore(sessionID, restoreSnapshot, activateSkill, ctxDebug)
 			}
@@ -837,7 +849,7 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 	if store != nil && !loadFailed {
 		if err := store.SaveSession(ctx, session); err != nil {
 			// The session is cached with no stored row. Say so and mark it:
-			// the session lease (with the execution log on) and the message
+			// the session lease (with a lease store attached) and the message
 			// rows need the row. Without the mark every later turn failed on
 			// the lease, and without the lease this turn's messages were not
 			// stored.
@@ -1011,9 +1023,9 @@ func (m *Memory) loadSummary(ctx context.Context, store SessionStorage, sessionI
 	}
 }
 
-// newestFold is a session's newest summary version: rows are {"n","text"}
-// JSON under snapshot_type='fold', and the newest is max(n). n is 0 when the
-// session never folded.
+// newestFold is a session's newest summary version: rows are FoldRecord JSON
+// (fold_record.go) under snapshot_type='fold', and the newest is max(n). n is
+// 0 when the session never folded.
 func newestFold(ctx context.Context, store SessionStorage, sessionID string) (int, string, error) {
 	snapshots, err := store.LoadMemorySnapshots(ctx, sessionID, "fold", 0)
 	if err != nil {
@@ -1160,26 +1172,23 @@ func (m *Memory) DeleteSession(sessionID string) {
 
 // staleCopy is whether this object holds a copy of a session that may be
 // older than the session: one from a number of turns other than the
-// session's own. freshCopy (session_turns.go) calls it with the session's
-// turn count.
+// session's own, or one whose number it never saw.
 //
-// A copy whose number this object never saw is stale only when the session
-// has had a turn. A session with zero turns has had no turn in any agent
-// object or process, so nothing can be newer than the copy held here: it is
-// the session an embedder created and filled before its first turn
-// (CreateSession, then Session.AddMessage), and dropping it would lose what
-// the embedder put there and leave the embedder's pointer dangling.
+// A stand-in is not a copy of the session (an earlier load failed,
+// reloadPending), so it is never stale: the turn holder's
+// ReloadPendingSession is what replaces it, and dropping it here would
+// remove its mark and build another stand-in when the load fails again.
 func (m *Memory) staleCopy(sessionID string, turns int64) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if _, held := m.sessions[sessionID]; !held {
 		return false
 	}
-	seen, known := m.turnsSeen[sessionID]
-	if !known {
-		return turns != 0
+	if m.reloadPending[sessionID] {
+		return false
 	}
-	return seen != turns
+	seen, known := m.turnsSeen[sessionID]
+	return !known || seen != turns
 }
 
 // sawTurns records that this object's copy of a session is current as of a
@@ -1220,6 +1229,7 @@ func (m *Memory) ClearAll() {
 	defer m.mu.Unlock()
 
 	m.sessions = make(map[string]*Session)
+	m.turnsSeen = nil
 	m.turnPayloads = nil
 }
 
@@ -1268,11 +1278,12 @@ func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID 
 
 // ensurePendingSessionRow creates the stored row of a cached session that has
 // none, in two cases. Agent.holdSessionLease calls it at every entry into the
-// conversation loop, with or without the execution log. With the log, the
-// lease row references the session row: without the row no turn could take
-// the lease, and the session stayed wedged. Without the log, the message rows
-// reference it: every message save of the turn failed on the foreign key, and
-// the turn's messages were never stored.
+// conversation loop, with or without a session lease store (the execution
+// log, or WithSessionLeases). With one, the lease row references the session
+// row: without the row no turn could take the lease, and the session stayed
+// wedged. Without one, the message rows reference it: every message save of
+// the turn failed on the foreign key, and the turn's messages were never
+// stored.
 //
 // A stand-in (an earlier load failed, reloadPending): a new session first
 // seen during an outage has no row, and no turn could retry the load
@@ -1298,8 +1309,8 @@ func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID 
 // another user owns is never taken as missing. The Postgres store answers
 // under the caller's row security: such an id reads as missing,
 // CreateSessionIfAbsent then inserts nothing (the id is taken), and the
-// lease table's policy refuses the lease. With the execution log, no turn
-// can run on the session meanwhile: none can hold its lease while its row is
+// lease table's policy refuses the lease. With a lease store, no turn can
+// run on the session meanwhile: none can hold its lease while its row is
 // missing.
 func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) error {
 	m.mu.RLock()

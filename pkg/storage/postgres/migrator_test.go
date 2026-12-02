@@ -26,7 +26,7 @@ func TestLoadMigrations(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, migrations, "should have embedded migrations")
 
-	// Verify we have all 35 migrations.
+	// Verify we have all 33 migrations.
 	// Bumped from 11 by 000012_skill_index and 000013_task_idempotency
 	// (skills overhaul Phases 4 and 8), then 000014_analytics_views,
 	// 000015_rls_infrastructure_tables, 000016_rls_honor_jwt_sub,
@@ -37,9 +37,9 @@ func TestLoadMigrations(t *testing.T) {
 	// 000025_workflow_checkpoints, 000026_execution_events,
 	// 000027_decision_shadow (typed decision layer, pkg/decision),
 	// 000028_decision_shadow_error and 000029_decision_shadow_subject, then
-	// 000030_message_billing, then the state-machine work's
-	// 000031_session_holding, 000032_session_turns and
-	// 000033_tool_execution_turn.
+	// 000030_message_billing, then 000031_session_turns and
+	// 000032_messages_session_turn, then the state-machine work's
+	// 000033_session_run_id.
 	assert.Len(t, migrations, 33, "should have 33 migration versions")
 
 	// Verify ordering
@@ -87,9 +87,9 @@ func TestLoadMigrations_SpecificVersions(t *testing.T) {
 		{28, "decision_shadow_error", "ADD COLUMN IF NOT EXISTS error"},
 		{29, "decision_shadow_subject", "ADD COLUMN IF NOT EXISTS subject"},
 		{30, "message_billing", "cache_create_1h_tokens"},
-		{31, "session_holding", "ADD COLUMN IF NOT EXISTS holding"},
-		{32, "session_turns", "ADD COLUMN IF NOT EXISTS turns"},
-		{33, "tool_execution_turn", "ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS turn"},
+		{31, "session_turns", "turns"},
+		{32, "messages_session_turn", "idx_messages_session_turn"},
+		{33, "session_run_id", "ADD COLUMN IF NOT EXISTS run_id"},
 	}
 
 	for _, tt := range tests {

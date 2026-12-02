@@ -443,6 +443,85 @@ func TestChat_ExecutionLogNewSessionRecoversFromAFailedFirstSave_Postgres(t *tes
 	}
 }
 
+// The session lease with no execution log (agent.WithSessionLeases), on
+// Postgres and under the caller's row-security context: every turn takes the
+// lease, and the lease row references the session row. A new session whose
+// row cannot be created is refused with an error that names the missing row,
+// not with the foreign key failure of the lease statement. Once the store
+// accepts writes, the turn creates the row before it takes the lease.
+func TestChat_SessionLeaseWithoutExecutionLog_AMissingSessionRow_Postgres(t *testing.T) {
+	f := newEventLogFixture(t)
+	for _, tc := range []struct {
+		name       string
+		createDown bool // CreateSessionIfAbsent also fails during turn 1
+		turn1Fails bool
+	}{
+		{name: "one failed save"},
+		{name: "every write fails during turn 1", createDown: true, turn1Fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userID := "lease-user-" + uuid.NewString()
+			sessionID := "lease-sess-" + uuid.NewString()
+			ctx := ContextWithUserID(context.Background(), userID)
+			t.Cleanup(func() {
+				_, _ = f.admin.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", sessionID)
+			})
+			sessions := NewSessionStore(f.app, nil, zap.NewNop())
+			blip := &pgSaveBlipSessions{SessionStore: sessions}
+			blip.failSaves.Store(1)
+			blip.createDown.Store(tc.createDown)
+			cfg := agent.DefaultConfig()
+			cfg.PatternConfig = agent.DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			ag := agent.NewAgent(nil, replyLLM{}, agent.WithConfig(cfg), agent.WithName("lease-agent"),
+				agent.WithMemory(agent.NewMemoryWithStore(blip)), agent.WithSessionLeases(f.store))
+
+			_, err := ag.Chat(ctx, sessionID, "first")
+			if tc.turn1Fails {
+				require.Error(t, err, "turn 1 has no session row and is refused")
+				require.ErrorIs(t, err, errPGDown, "the error must carry the store's own failure")
+				require.ErrorContains(t, err, "creating the row of session "+sessionID, "the error must name the missing row")
+				require.NotContains(t, err.Error(), "execution_leases", "the turn must be refused before the lease statement runs")
+			} else {
+				require.NoError(t, err, "turn 1 runs: the row is created before the lease")
+			}
+
+			// The store accepts writes again.
+			blip.createDown.Store(false)
+			blip.failSaves.Store(0)
+			_, err = ag.Chat(ctx, sessionID, "second")
+			require.NoError(t, err, "the turn after the failed save runs")
+
+			got, err := sessions.LoadSession(ctx, sessionID)
+			require.NoError(t, err, "the session row is readable by its owner")
+			require.NotNil(t, got, "the session row exists")
+			var stored []string
+			for _, m := range got.Messages {
+				stored = append(stored, m.Role+":"+m.Content)
+			}
+			want := []string{"user:first", "assistant:answered", "user:second", "assistant:answered"}
+			if tc.turn1Fails {
+				want = want[2:]
+			}
+			require.Equal(t, want, stored, "the stored messages must be those of the turns that ran")
+			var owner string
+			require.NoError(t, f.admin.QueryRow(context.Background(),
+				"SELECT user_id FROM sessions WHERE id = $1", sessionID).Scan(&owner), "the row is in the table")
+			require.Equal(t, userID, owner, "the row belongs to the caller")
+			// Each turn that held the lease moved the count twice; the
+			// refused turn held none, so it moved nothing.
+			var turns int64
+			require.NoError(t, f.admin.QueryRow(context.Background(),
+				"SELECT turns FROM sessions WHERE id = $1", sessionID).Scan(&turns), "the row has a turn count")
+			wantTurns := int64(4)
+			if tc.turn1Fails {
+				wantTurns = 2
+			}
+			require.Equal(t, wantTurns, turns, "the turn count must be two for each turn that took the lease")
+		})
+	}
+}
+
 // Pre-PR review round 2, R12 on Postgres, under the caller's row-security
 // context and with no execution log: the first save of a new session failed,
 // so the session had no row for the whole turn. Each message save of that
@@ -510,4 +589,33 @@ func TestSessionStore_CreateSessionIfAbsent_Postgres(t *testing.T) {
 	exists, err := sessions.SessionExists(ctx, newID)
 	require.NoError(t, err)
 	require.True(t, exists, "the caller sees the new row")
+}
+
+// The holder of a live lease is readable; an expired lease has none.
+func TestEventLogStore_SessionLeaseHolder(t *testing.T) {
+	f := newEventLogFixture(t)
+	ctx, sessionID := f.session(t)
+
+	holder, remaining, err := f.store.SessionLeaseHolder(ctx, sessionID)
+	require.NoError(t, err)
+	require.Empty(t, holder, "a session nobody holds has a holder")
+	require.Zero(t, remaining)
+
+	won, err := f.store.AcquireSessionLease(ctx, sessionID, "h1", time.Minute)
+	require.NoError(t, err)
+	require.True(t, won)
+	holder, remaining, err = f.store.SessionLeaseHolder(ctx, sessionID)
+	require.NoError(t, err)
+	require.Equal(t, "h1", holder)
+	require.Greater(t, remaining, 50*time.Second, "a lease taken for a minute reports less than most of it left")
+	require.LessOrEqual(t, remaining, time.Minute)
+
+	require.NoError(t, f.store.ReleaseSessionLease(ctx, sessionID, "h1"))
+	won, err = f.store.AcquireSessionLease(ctx, sessionID, "h2", -time.Second)
+	require.NoError(t, err)
+	require.True(t, won)
+	holder, remaining, err = f.store.SessionLeaseHolder(ctx, sessionID)
+	require.NoError(t, err)
+	require.Empty(t, holder, "an expired lease still names its holder")
+	require.Zero(t, remaining, "an expired lease still has time left")
 }

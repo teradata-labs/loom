@@ -65,12 +65,11 @@ func ContextWithProgressCallback(ctx context.Context, callback ProgressCallback)
 }
 
 // ContextWithoutProgressCallback drops whatever progress callback the context
-// carries. Work that outlives the call it was started from — a loop walking in
-// the background — must not stream into the caller's reply.
-//
-// Embedder API: no code in this repository calls it; it is kept for hosts that
-// embed loom. TestContextWithoutProgressCallbackDropsIt pins the
-// contract.
+// carries. Work that outlives the call it was started from must not stream
+// into that caller's reply. It drops only the callback: the caller's
+// cancellation, its tool-approval grant and its task attribution still ride on
+// the context, and work meant to outlive its caller removes those too (for
+// cancellation, context.WithoutCancel).
 func ContextWithoutProgressCallback(ctx context.Context) context.Context {
 	return context.WithValue(ctx, progressCallbackKey{}, nil)
 }
@@ -531,7 +530,7 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	// implied by durable error/large-result records, so a restored session
 	// advertises the same tools and reports the same active skills as a live one.
 	if a.memory != nil {
-		a.memory.SetRestoreReFireHooks(a.reFireSkillActivation)
+		a.memory.SetRestoreReFireHooks(a.resetSessionSkills, a.reFireSkillActivation)
 		a.memory.SetContextDebug(a.ctxDebug)
 	}
 
@@ -870,20 +869,36 @@ func WithSkillTaskEmitter(e *skilltasks.Emitter) Option {
 }
 
 // WithEventLog enables the durable, tool-call-granularity execution log
-// (issue #229) for crash-resumable conversation loops. A nil store leaves
-// recording disabled — every write-ahead call becomes a no-op, and
-// ResumeSession is unavailable (returns ErrEventLogDisabled).
+// (issue #229) for crash-resumable conversation loops, and holds the session
+// lease on that store. A nil store leaves recording disabled — every
+// write-ahead call becomes a no-op, and ResumeSession is unavailable (returns
+// ErrEventLogDisabled).
 func WithEventLog(store eventlog.EventLogStore) Option {
 	return func(a *Agent) {
 		a.eventLog = store
+		if store != nil {
+			a.sessionLeases = store
+		}
+	}
+}
+
+// WithSessionLeases holds the session lease on store without recording
+// events: one turn at a time per session, whichever process or agent object
+// runs it. The lease is the lock the event log uses; a backend that has the
+// log's tables has the lock, whether or not recording is on.
+func WithSessionLeases(store eventlog.SessionLeaseStore) Option {
+	return func(a *Agent) {
+		if store != nil {
+			a.sessionLeases = store
+		}
 	}
 }
 
 // HasEventLog reports whether the agent was built with an event log
-// (WithEventLog). Without one the session lease is a no-op
-// (holdSessionLease), so two turns in one session are not kept apart. The
-// state-machine executor in pkg/orchestration calls it to refuse a machine
-// whose agents could run two turns in one session at once.
+// (WithEventLog). An agent built with one holds the session lease on the
+// log's store (holdSessionLease), so two turns in one session are kept
+// apart. The state-machine executor in pkg/orchestration calls it, and
+// refuses a machine that names an agent without an event log.
 func (a *Agent) HasEventLog() bool {
 	return a.eventLog != nil
 }
@@ -1008,6 +1023,33 @@ func (a *Agent) enforceRequiredSkillTools(sessionID string) {
 			a.registerSessionTool(sessionID, name)
 		}
 	}
+}
+
+// resetSessionSkills deactivates every active skill of a session, with the
+// tools only those skills required, ahead of a reload's re-fire, which then
+// re-activates exactly the skills loaded in the live history.
+func (a *Agent) resetSessionSkills(sessionID string) {
+	if a.skillOrchestrator == nil {
+		return
+	}
+	for _, as := range a.skillOrchestrator.GetActiveSkills(sessionID) {
+		if as != nil && as.Skill != nil && historyBackedActivation(as.TriggerType) {
+			a.deactivateSkillForFold(sessionID, as.Skill.Name)
+		}
+	}
+}
+
+// historyBackedActivation is whether a skill activation has a manage_skills
+// load row in the session's history behind it, so a reload re-fires it from
+// that row: a load the model made, a slash command, or an earlier replay. An
+// activation from elsewhere — the MCP bridge's API, a keyword or an
+// always-on rule — has no row, and a reload leaves it in place.
+func historyBackedActivation(triggerType string) bool {
+	switch triggerType {
+	case "manual_load", "slash_command", "restore_replay":
+		return true
+	}
+	return false
 }
 
 // deactivateSkillForFold is fold's skill-deactivation path (HLD §4.5): when a
@@ -1306,6 +1348,23 @@ func (a *Agent) GetContextState(sessionID string) *ContextState {
 	}
 
 	return state
+}
+
+// ContextUsage is how full a session's context is, for a meter: the context as
+// it would be sent now, and G, the size at which it is folded (see
+// SegmentedMemory.ContextUsage). ok is false for a session this agent does not
+// hold in memory, which has no context to measure.
+func (a *Agent) ContextUsage(sessionID string) (used, foldAt int, ok bool) {
+	sess, found := a.memory.GetSession(sessionID)
+	if !found {
+		return 0, 0, false
+	}
+	segMem, held := sess.SegmentedMem.(*SegmentedMemory)
+	if !held {
+		return 0, 0, false
+	}
+	used, foldAt = segMem.ContextUsage()
+	return used, foldAt, true
 }
 
 // ResetSessionContext clears the context window for a session, preserving ROM and
@@ -2010,18 +2069,9 @@ func (a *Agent) ChatWithProgress(ctx context.Context, sessionID string, userMess
 // stated rather than assumed.
 //
 // A turn's input is usually a person addressing this agent, which is `direct`.
-// It is sometimes machinery: a report handed back when another agent released
-// the conversation is the router's next input, and recording that as `direct`
-// would put it on screen as something somebody said. The agent reads it either
-// way; only what is shown changes.
-//
-// The context is the turn's kind: every row the turn writes that names no
-// session_context of its own takes it (the assistant's messages, the tool
-// calls and their results), also after the turn was parked and resumed. A
-// turn started with Chat or ChatWithProgress is direct throughout, as before.
-//
-// Embedder API: no code in this repository calls it; it is kept for hosts that
-// embed loom. The tests in turn_kind_test.go pin the contract.
+// It is sometimes machinery: a report handed back by another agent is the next
+// input, and recording that as `direct` would show it as something somebody
+// said. The agent reads it either way; only what is shown changes.
 func (a *Agent) ChatWithProgressAs(ctx context.Context, sessionID string, userMessage string, sessionContext types.SessionContext, progressCallback ProgressCallback) (*Response, error) {
 	return a.chat(ctx, sessionID, userMessage, chatParams{
 		spanName:         "agent.chat_with_progress",
@@ -2080,10 +2130,10 @@ type chatParams struct {
 	reportContentBlocks bool
 
 	// sessionContext is what the turn's own input message is recorded as. Empty
-	// means `direct` — someone addressed this agent — which is every ordinary
-	// turn. `coordinator` marks an input that machinery produced rather than a
+	// means `direct`: someone addressed this agent, which is every ordinary
+	// turn. Another value marks an input that machinery produced rather than a
 	// person, so a renderer showing a conversation can leave it out while the
-	// agent still reads it as its input.
+	// agent still reads it as its input. The rest of the turn's rows inherit it.
 	sessionContext types.SessionContext
 }
 
@@ -2127,11 +2177,6 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 
 	// Inject session ID into context for tool access
 	ctx = session.WithSessionID(ctx, sessionID)
-
-	// A turn started with a kind is that kind's throughout (appendMessage).
-	if p.sessionContext != "" && p.sessionContext != types.SessionContextDirect {
-		ctx = context.WithValue(ctx, turnKindKey{}, p.sessionContext)
-	}
 
 	// Session-handle lifecycle (issue #345): MCP tools that mint session
 	// handles get them auto-released when this conversation ends. Agent
@@ -2189,40 +2234,33 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// Get or create session with agent metadata for proper ReferenceStore namespacing
 	session := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
 
-	// With an event log, one process at a time drives a session's loop
-	// (session_lease.go): a concurrent turn or crash resume would otherwise
-	// record events and dispatch calls at the same steps. Taken after the
-	// session exists, because the lease row references it.
+	// With a session lease store, one holder at a time drives a session's
+	// loop (session_lease.go): a concurrent turn, rewind or crash resume
+	// would otherwise write the same history, and record events and dispatch
+	// calls at the same steps. Taken after the session exists, because the
+	// lease row references it.
 	ctx, releaseLease, err := a.holdSessionLease(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseLease()
 	defer func() { retErr = leaseLostError(ctx, retErr) }()
-
-	// Another agent object may have taken a turn in the session, or rewound
-	// it, since this object loaded its copy: the copy is then dropped and
-	// loaded again here, under the lease (session_turns.go).
-	if a.freshCopy(ctx, sessionID) {
-		session = a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
-	}
-
-	// The turn holder retries a session whose earlier load failed; any other
-	// caller is served the cached stand-in, so it is never swapped mid-turn.
+	// Taking the lease drops this object's copy of the session when another
+	// turn has made it stale (session_turns.go), so the copy is read again
+	// here, under the lease; a copy that was current is the same object.
+	// The same read retries a session whose earlier load failed: only the
+	// turn holder does, and any other caller is served the cached stand-in,
+	// so it is never swapped mid-turn.
 	session = a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
 	if a.memory.isLoadPlaceholder(session) {
 		// The conversation is in the store, which cannot be read yet: a turn
 		// run now would answer with no history and write into the stored
-		// session. Nothing has been appended, so no turn is counted; the
-		// caller retries.
+		// session. Nothing has been appended; the caller retries.
 		err := fmt.Errorf("session %s: %w", sessionID, ErrSessionNotLoaded)
 		span.RecordError(err)
 		span.AddEvent("conversation.refused", map[string]interface{}{"reason": "session_not_loaded"})
 		return nil, err
 	}
-	// The turn is counted on every way out from here, before the lease is
-	// released.
-	defer a.countTurn(ctx, sessionID)
 
 	// A session holding backend leases from a previous turn starts this turn
 	// in the RESOURCE_HOLDER class — the previous turn's SlotInfo died with
@@ -2422,12 +2460,12 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// intermediate tool-use turns already wrote their own rows, so
 	// SUM(messages.cost) over the session equals the whole conversation's
 	// cost. A turn a tool ended has no final call: its words were stored with
-	// the call that ended it (that row also carried what earlier calls left
-	// unbilled), and the loop pruned that call's step when it resolved
-	// (pruneStepIfResolved), so the reply is not reported as persisted here
-	// and the turn's events are kept.
+	// the call that ended it, which also carried what the turn had left
+	// unbilled, and that step was pruned when its rows proved durable, so the
+	// finished-turn prune waits for a turn with a reply row.
 	replyPersisted := false
 	if _, ended := response.Metadata["ended_by"]; !ended {
+		stopReason, _ := response.Metadata["stop_reason"].(string)
 		row := response.rowUsage()
 		_, replyPersisted = a.appendMessage(ctx, session, Message{
 			Role: "assistant",
@@ -2437,6 +2475,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 			// unchanged: thinkingPrefix in context_compilation.go.)
 			Content:           response.Content,
 			Thinking:          response.Thinking,
+			StopReason:        stopReason,
 			AgentID:           a.GetID(), // Track which agent generated this response
 			Timestamp:         time.Now(),
 			TokenCount:        row.TotalTokens,
@@ -2790,7 +2829,7 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 		// record over the bound, and memory holds the same row the store does.
 		if msg.ToolResult != nil {
 			if raw, err := json.Marshal(msg.ToolResult); err != nil || len(raw) > threshold {
-				msg.ToolResult = nil
+				msg.ToolResult = endsTurnRecord(msg.ToolResult)
 			}
 		}
 	}
@@ -2814,15 +2853,15 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 		t++
 	}
 	msg.Turn = t
-
-	// A turn started with a kind (ChatWithProgressAs) is that kind's
-	// throughout: every row this turn writes that names no session_context
-	// takes the kind of the turn's first row. The agent stamps it here, where
-	// it knows the turn; the store keeps what a row says and guesses nothing.
-	// A turn started without a kind, and a row written outside a turn
-	// (Memory.AddMessage), is unchanged: direct.
-	if msg.SessionContext == "" && !turnStart {
-		msg.SessionContext = turnKind(ctx, session, t)
+	// The turn's origin, derived as the store derives it: a row that names
+	// none takes the origin of its turn's first row, and a turn's first row
+	// that names none is direct. With a store, its read-back sets the same.
+	if msg.SessionContext == "" {
+		if turnStart {
+			msg.SessionContext = types.SessionContextDirect
+		} else {
+			msg.SessionContext = turnOrigin(session, t)
+		}
 	}
 
 	persisted := true
@@ -2841,36 +2880,6 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 
 	session.AddMessage(ctx, msg)
 	return msg, persisted
-}
-
-// turnKindKey carries the session_context a turn was started with.
-type turnKindKey struct{}
-
-// turnKind is the session_context the turn in hand was started with: the one
-// chat put on the context (ChatWithProgressAs), or else that of the first
-// message of turn still in the session's history (a resumed turn has a new
-// context). It is "" for a turn started without one, or as direct.
-// appendMessage calls it for each row a turn writes after its first.
-func turnKind(ctx context.Context, session *Session, turn int64) types.SessionContext {
-	if kind, ok := ctx.Value(turnKindKey{}).(types.SessionContext); ok && kind != "" {
-		return kind
-	}
-	if session == nil || turn <= 0 {
-		return ""
-	}
-	// FindMessage walks newest to oldest: the last message of this turn it
-	// passes is the turn's first, and the walk stops at an older turn.
-	var first types.SessionContext
-	session.FindMessage(func(m Message) bool {
-		if m.Turn == turn {
-			first = m.SessionContext
-		}
-		return m.Turn < turn
-	})
-	if first == types.SessionContextDirect {
-		return ""
-	}
-	return first
 }
 
 // toolNameOf is the tool a result answers: the call with this id on the
@@ -2997,14 +3006,6 @@ type Response struct {
 	// Thinking contains the agent's internal reasoning process
 	// (for models that support extended thinking)
 	Thinking string
-}
-
-// latest is the later of two settings, when the later one says anything.
-func latest(later, earlier string) string {
-	if later != "" {
-		return later
-	}
-	return earlier
 }
 
 // TurnFailed is a turn that failed after its calls had spent something: the
@@ -3832,13 +3833,18 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			// check.
 			a.pruneStepIfResolved(ctx, session.ID, thisStep, true)
 			if strings.TrimSpace(llmResp.Content) == "" && !emptyRetried {
-				// One-shot retry: nudge the LLM to produce a response.
+				// One-shot retry: nudge the LLM to produce a response. The
+				// empty reply itself is stored nowhere, so the thinking it
+				// came with rides this row to the store; a provider is never
+				// sent it.
 				emptyRetried = true
 				a.appendMessage(ctx, session, Message{
-					Role:      roleEmptyResponseRetry,
-					Content:   "Your previous response was empty. Please provide a response summarizing what you found or explaining what went wrong.",
-					AgentID:   a.GetID(),
-					Timestamp: time.Now(),
+					Role:       roleEmptyResponseRetry,
+					Content:    "Your previous response was empty. Please provide a response summarizing what you found or explaining what went wrong.",
+					Thinking:   llmResp.Thinking,
+					StopReason: llmResp.StopReason,
+					AgentID:    a.GetID(),
+					Timestamp:  time.Now(),
 				}, false)
 				continue // re-enter conversation loop for one more LLM call
 			}
@@ -3884,16 +3890,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 				"stop_reason":     llmResp.StopReason,
 				"empty_retried":   emptyRetried,
 			}
-			if hygieneLast != nil {
-				meta["hygiene_policy"] = hygieneLast.Policy.String()
-				meta["hygiene_violations_found"] = hygieneLast.ViolationsFound
-				meta["hygiene_by_kind"] = hygieneLast.ViolationsByKind
-				meta["hygiene_resolved"] = hygieneLast.Resolved
-				meta["hygiene_hitl_spawned"] = hygieneLast.HITLSpawned
-				if hygieneLast.FallthroughReason != "" {
-					meta["hygiene_fallthrough"] = hygieneLast.FallthroughReason
-				}
-			}
+			addHygieneMeta(meta, hygieneLast)
 			// The caller writes the final row (Response.rowUsage), which
 			// carries what the calls before this one left unbilled.
 			unbilled = Usage{}
@@ -3919,6 +3916,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			Content:           llmResp.Content,
 			ToolCalls:         llmResp.ToolCalls,
 			Thinking:          llmResp.Thinking,
+			StopReason:        llmResp.StopReason,
 			ThinkingBlocks:    llmResp.ThinkingBlocks,
 			AgentID:           a.GetID(), // Track which agent generated this response
 			TokenCount:        row.TotalTokens,
@@ -4014,8 +4012,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// lesson partition with the error text, so a lesson whose trigger is
 		// the error itself (invisible to the conversation-start lane, which
 		// matches task wording) lands right before the model's retry turn.
-		// A turn a tool ended has no retry turn, so it recalls none.
-		if len(st.errTexts) > 0 && st.endedBy == "" {
+		if len(st.errTexts) > 0 {
 			a.injectErrorLessons(ctx, session, st.errTexts)
 		}
 
@@ -4037,9 +4034,21 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// failed to persist, a resume after a crash reads a session without
 		// them and must find this step's events to avoid re-running a call.
 		a.pruneStepIfResolved(ctx, session.ID, thisStep, assistantPersisted && !st.rowNotPersisted)
-
-		// A tool that ends the turn ends it here, after its batch is recorded.
 		if st.endedBy != "" {
+			// A tool that ends the turn hands the work on, and the work goes on
+			// elsewhere: like a park, the other exit where work continues, the
+			// turn runs no end-of-turn hygiene pass, which would treat its
+			// live tasks as abandoned.
+			meta := map[string]interface{}{
+				"turns":           turnCount,
+				"tool_executions": toolExecutionCount,
+				"stop_reason":     llmResp.StopReason,
+				"ended_by":        st.endedBy,
+			}
+			span.SetAttribute("conversation.turns", turnCount)
+			span.SetAttribute("conversation.tool_executions", toolExecutionCount)
+			span.SetAttribute("conversation.stop_reason", llmResp.StopReason)
+			span.SetAttribute("conversation.ended_by", st.endedBy)
 			return &Response{
 				Content:        llmResp.Content,
 				Usage:          llmResp.Usage,
@@ -4047,11 +4056,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 				TurnLLMCalls:   turnCalls,
 				ToolExecutions: allToolExecutions,
 				Thinking:       llmResp.Thinking,
-				Metadata: map[string]interface{}{
-					"turns":           turnCount,
-					"tool_executions": toolExecutionCount,
-					"ended_by":        st.endedBy,
-				},
+				Metadata:       meta,
 			}, nil
 		}
 	}
@@ -4124,10 +4129,76 @@ type batchState struct {
 	barrierReason string
 }
 
+// addHygieneMeta surfaces an end-of-turn hygiene outcome in a response's
+// metadata; a nil outcome adds nothing.
+func addHygieneMeta(meta map[string]interface{}, o *hygiene.EnforcementOutcome) {
+	if o == nil {
+		return
+	}
+	meta["hygiene_policy"] = o.Policy.String()
+	meta["hygiene_violations_found"] = o.ViolationsFound
+	meta["hygiene_by_kind"] = o.ViolationsByKind
+	meta["hygiene_resolved"] = o.Resolved
+	meta["hygiene_hitl_spawned"] = o.HITLSpawned
+	if o.FallthroughReason != "" {
+		meta["hygiene_fallthrough"] = o.FallthroughReason
+	}
+}
+
+// endsTurnRecord is what is kept of a result record too large to store: the
+// word that it ended the turn, when it did. A resumed turn reads that word
+// from the stored row, so it must outlive the record it came in.
+func endsTurnRecord(r *shuttle.Result) *shuttle.Result {
+	if r == nil || r.Metadata == nil {
+		return nil
+	}
+	if ends, _ := r.Metadata[EndsTurnKey].(bool); !ends {
+		return nil
+	}
+	return &shuttle.Result{Success: r.Success, Metadata: map[string]interface{}{EndsTurnKey: true}}
+}
+
+// turnOrigin is the origin of turn t: the one its first row carries, or ""
+// when the session holds no row of the turn.
+func turnOrigin(session *Session, t int64) types.SessionContext {
+	for _, m := range rawSessionMessages(session) {
+		if m.Turn == t {
+			return m.SessionContext
+		}
+	}
+	return ""
+}
+
+// errTurnUndone is why a parked request is closed by a rewind.
+var errTurnUndone = errors.New("the turn that raised this request was undone")
+
+// retireUndoneParks closes the session's pending parked requests after a
+// rewind removed the turn that raised them: the request is closed, its parked
+// handles are released and its task is settled, as for any parked turn that
+// can no longer be resumed. Approvals already given for the turns that remain
+// are not touched.
+func (a *Agent) retireUndoneParks(ctx context.Context, sessionID string) {
+	if a.hitlPark == nil {
+		return
+	}
+	reqs, err := a.hitlPark.store.ListBySession(ctx, sessionID)
+	if err != nil {
+		zap.L().Error("rewind: listing the session's requests failed; a parked request of an undone turn may still hold the session",
+			zap.String("session_id", sessionID), zap.Error(err))
+		return
+	}
+	for _, r := range reqs {
+		if r == nil || r.RequestType != "parked" || r.Status != "pending" {
+			continue
+		}
+		a.abandonParkedRequest(ctx, r, errTurnUndone)
+	}
+}
+
 // EndsTurnKey is the result metadata a tool sets to end the turn it ran in.
-// The turn's reply is then the words the model said alongside the call —
-// nothing is generated after it. For a tool that hands something off, where
-// anything said afterwards would be said to nobody.
+// The turn's reply is then the words the model said alongside the call, which
+// may be none, and nothing is generated after it: for a tool that hands
+// something off, where anything said afterwards would be said to nobody.
 const EndsTurnKey = "end_turn"
 
 // dispatchOneCall runs one call of a tool batch through the full per-call
@@ -4695,6 +4766,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 			"max_turns_hit":   turnCount >= a.config.MaxTurns,
 			"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
 			"synthesized":     true,
+			"stop_reason":     finalResp.StopReason,
 		},
 	}, nil
 }
@@ -5978,15 +6050,11 @@ func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) (err error
 const forkCleanupTimeout = 10 * time.Second
 
 // forkableHistory is the part of a parent's history a fork copies. ForkSession
-// calls it on the rows it read. It leaves out two things:
-//
-//   - A tool call without its result. An assistant message whose calls are not
-//     all answered loses its calls, and the results that did come back for
-//     that message are left out with them; the message's own text is kept,
-//     and a message that was only calls is left out. A history that ends in
-//     an unanswered call is one a provider rejects.
-//   - The rows that keep the usage of rewound turns
-//     (types.SessionContextRewound). They are the parent's accounting.
+// calls it on the rows it read. It leaves out a tool call without its result.
+// An assistant message whose calls are not all answered loses its calls, and
+// the results that did come back for that message are left out with them; the
+// message's own text is kept, and a message that was only calls is left out.
+// A history that ends in an unanswered call is one a provider rejects.
 func forkableHistory(history []Message) []Message {
 	answered := make(map[string]bool)
 	for _, m := range history {
@@ -5997,9 +6065,6 @@ func forkableHistory(history []Message) []Message {
 	dropped := make(map[string]bool)
 	out := make([]Message, 0, len(history))
 	for _, m := range history {
-		if m.SessionContext == types.SessionContextRewound {
-			continue
-		}
 		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
 			whole := true
 			for _, call := range m.ToolCalls {
@@ -6024,88 +6089,6 @@ func forkableHistory(history []Message) []Message {
 		out = append(out, m)
 	}
 	return out
-}
-
-// ErrRewindUnsupported is RewindSession on a session store that does not
-// implement Rewinder.
-var ErrRewindUnsupported = errors.New("session storage does not support rewind")
-
-// RewindSession undoes the last n turns of a conversation and reports how many
-// turns it actually removed, which is fewer than asked when the session is
-// shorter than that. A host calls it for an "undo" on a conversation.
-//
-// Both halves are required and neither is sufficient. Deleting the rows alone
-// leaves the loaded session in memory still holding them, so the next turn
-// compiles history that no longer exists on disk; dropping the in-memory
-// session alone makes the next access reload the very messages the user asked
-// to remove. Doing both means the reload sees the truncated history, which is
-// why the memory eviction is not an optimisation here but the point.
-//
-// A rewind takes the session lease, like a turn (session_lease.go; with an
-// event log only). While a turn runs in the session, in this agent object or
-// another, it returns ErrSessionBusy and removes nothing: that turn would write
-// its result on top of the rewind. The rewind also counts as a turn
-// (session_turns.go), so every other agent object drops its copy of the
-// session before its next turn.
-//
-// What the removed turns billed is kept, their tool executions are removed,
-// and a rewind into folded history is refused with ErrRewindCrossesFold; see
-// Rewinder.TruncateFrom, which does those in one transaction.
-//
-// Embedder API: no code in this repository calls it; it is kept for hosts that
-// embed loom. The tests in session_rewind_test.go pin the contract.
-func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) (_ int, retErr error) {
-	if turns <= 0 {
-		return 0, fmt.Errorf("turns must be positive, got %d", turns)
-	}
-	store, ok := a.memory.GetStore().(Rewinder)
-	if !ok {
-		return 0, ErrRewindUnsupported
-	}
-
-	// Read once before the lease. A session this caller cannot rewind (not
-	// found, not owned) fails here or reads as having no turns, and a session
-	// with no turns has nothing to undo. Both return before the lease, which
-	// references the session's row.
-	if turnsNow, err := store.MaxTurn(ctx, sessionID); err != nil {
-		return 0, err
-	} else if turnsNow == 0 {
-		return 0, nil
-	}
-	ctx, releaseLease, err := a.holdSessionLease(ctx, sessionID)
-	if err != nil {
-		return 0, err
-	}
-	defer releaseLease()
-	defer func() { retErr = leaseLostError(ctx, retErr) }()
-	// The rewind counts as a turn, so every other agent object drops its copy
-	// of the session before its next turn (session_turns.go).
-	defer a.countTurn(ctx, sessionID)
-
-	// Read again under the lease: a turn may have ended between the two.
-	maxTurn, err := store.MaxTurn(ctx, sessionID)
-	if err != nil {
-		return 0, err
-	}
-	if maxTurn == 0 {
-		return 0, nil
-	}
-	from := maxTurn - turns + 1
-	if from < 1 {
-		from = 1
-	}
-	if _, err := store.TruncateFrom(ctx, sessionID, from); err != nil {
-		return 0, err
-	}
-	// The loaded copy is now stale. Dropping it makes the next access reload
-	// the truncated history from the store.
-	//
-	// Only the loaded copy: retiring the whole session here would also discard
-	// its recorded approvals, leases and in-turn databases, and a rewind of one
-	// exchange must not revoke permission a human gave for the turns that
-	// remain.
-	a.memory.DeleteSession(sessionID)
-	return maxTurn - from + 1, nil
 }
 
 // ApprovedSet returns the executor's approved-set accessor; nil until one is
@@ -6824,4 +6807,97 @@ func triggerNames(trs []loomv1.ImplicitTaskTrigger) []string {
 		out = append(out, strings.ToLower(strings.TrimPrefix(tr.String(), "IMPLICIT_TASK_TRIGGER_")))
 	}
 	return out
+}
+
+// ErrRewindUnsupported is RewindSession on a session store that does not
+// implement Rewinder.
+var ErrRewindUnsupported = errors.New("session storage does not support rewind")
+
+// RewindSession undoes the last n turns of a conversation and reports how many
+// turns it actually removed, which is fewer than asked when the session is
+// shorter than that.
+//
+// Both halves are required and neither is sufficient. Deleting the rows alone
+// leaves the loaded session in memory still holding them, so the next turn
+// compiles history that no longer exists on disk; dropping the in-memory
+// session alone makes the next access reload the very messages the user asked
+// to remove. Doing both means the reload sees the truncated history, which is
+// why the memory eviction is not an optimisation here but the point.
+//
+// A rewind holds the session lease like a turn: while a turn runs in the
+// session it is refused with ErrSessionBusy, so it never cuts under a turn
+// that would write its result back on top of the rewind. It counts as a
+// turn, so every other agent object holding the session reloads it.
+//
+// A parked request of an undone turn is closed after the turns are removed.
+// If the request store fails then, the rewind has still happened and is
+// reported as done; the failure is logged, and the request stops holding the
+// session when it expires or is closed with `looms hitl expire`.
+func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) (int, error) {
+	if turns <= 0 {
+		return 0, fmt.Errorf("turns must be positive, got %d", turns)
+	}
+	store, ok := a.memory.GetStore().(Rewinder)
+	if !ok {
+		return 0, ErrRewindUnsupported
+	}
+	// A session with no row has no history to undo, and must get none from
+	// this: the lease row would reference a session that does not exist.
+	exists, err := a.memory.GetStore().SessionExists(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, nil
+	}
+	// A rewind is a turn in the session's history like any other: it takes
+	// the session lease, so it never cuts under a running turn and is refused
+	// as busy while one runs, and it counts as a turn, so every other object
+	// holding the session reloads it.
+	ctx, releaseLease, err := a.holdSessionLease(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	defer releaseLease()
+
+	ctx, span := a.tracer.StartSpan(ctx, "agent.rewind_session")
+	defer a.tracer.EndSpan(span)
+	span.SetAttribute("session.id", sessionID)
+	span.SetAttribute("rewind.turns_asked", turns)
+
+	maxTurn, err := store.MaxTurn(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	if maxTurn == 0 {
+		return 0, nil
+	}
+	from := maxTurn - turns + 1
+	if from < 1 {
+		from = 1
+	}
+	if _, err := store.TruncateFrom(ctx, sessionID, from); err != nil {
+		return 0, err
+	}
+	// A turn waiting for a person's decision is the session's last turn, so it
+	// is among the turns just undone: its request is closed with it. Left
+	// pending, it would refuse every later turn of the session, and nothing
+	// could answer it, because the batch it asked about is gone.
+	a.retireUndoneParks(ctx, sessionID)
+	// The loaded copy is now stale. Dropping it makes the next access reload
+	// the truncated history from the store.
+	//
+	// Only the loaded copy: retiring the whole session here would also discard
+	// its recorded approvals, leases and in-turn databases, and a rewind of one
+	// exchange must not revoke permission a human gave for the turns that
+	// remain.
+	a.memory.DeleteSession(sessionID)
+	undone := maxTurn - from + 1
+	span.SetAttribute("rewind.from_turn", from)
+	span.SetAttribute("rewind.turns_undone", undone)
+	zap.L().Info("session rewound",
+		zap.String("session_id", sessionID),
+		zap.Int("from_turn", from),
+		zap.Int("turns_undone", undone))
+	return undone, nil
 }

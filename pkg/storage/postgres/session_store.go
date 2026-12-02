@@ -444,26 +444,31 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *a
 			turnIncrement = 1
 		}
 
-		// A row keeps the session_context it names; a row that names none is
-		// direct. The store does not derive it from the rows beside it (see
-		// the SQLite store); the agent stamps the rows of a turn that was
-		// started with a kind before it stores them.
 		// task_id is stamped from the turn's ambient attribution, the same rule
-		// the SQLite session store applies.
+		// the SQLite session store applies — before this, migration 000024
+		// installed a column this store never wrote, and the whole
+		// message-attribution half of the timeline was dead on Postgres while
+		// the doc claimed stamping was implemented.
 		taskIDValue := msg.TaskID
 		if taskIDValue == "" {
 			taskIDValue = taskctx.TaskIDFromContext(ctx)
 		}
 
+		// A row that says who it is for keeps it; one that does not takes the
+		// session_context of its turn's first row, derived at insert like the
+		// turn itself. A turn's first row that says nothing is direct.
 		var seq, turn int64
 		var kind string
 		err := tx.QueryRow(ctx, `
-		INSERT INTO messages (session_id, user_id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, evicted, folded, turn, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, task_id)
+		INSERT INTO messages (session_id, user_id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn)
 		VALUES ($1, $2, $3, $4, $5, $6, $7,
-			COALESCE(NULLIF($8, ''), 'direct'),
-			$9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-			(SELECT COALESCE(MAX(turn), 0) + $19 FROM messages WHERE session_id = $1),
-			$20, $21, $22, $23, $24, $25)
+			COALESCE(NULLIF($8, ''),
+				CASE WHEN $25 = 0 THEN (SELECT m.session_context FROM messages m
+					WHERE m.session_id = $1 AND m.turn = (SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = $1)
+					ORDER BY m.id LIMIT 1) END,
+				'direct'),
+			$9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
+			(SELECT COALESCE(MAX(turn), 0) + $25 FROM messages WHERE session_id = $1))
 		RETURNING id, turn, session_context`,
 			sessionID,
 			userID,
@@ -474,6 +479,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *a
 			nullableBytes(toolResultJSON),
 			string(msg.SessionContext),
 			nullableString(msg.AgentID),
+			nullableString(taskIDValue),
 			msg.Timestamp,
 			msg.TokenCount,
 			msg.CostUSD,
@@ -481,18 +487,17 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *a
 			msg.OutputTokens,
 			msg.CacheReadTokens,
 			msg.CacheCreateTokens,
-			msg.Evicted,
-			msg.Folded,
-			turnIncrement,
 			msg.Model,
 			msg.Effort,
 			msg.CacheCreate1hTokens,
 			msg.CacheCreate5mTokens,
 			msg.ThinkingTokens,
-			nullableString(taskIDValue),
+			msg.Evicted,
+			msg.Folded,
+			turnIncrement,
 		).Scan(&seq, &turn, &kind)
 		if err == nil {
-			// RETURNING stamps all three onto the in-memory message (HLD §4.5).
+			// RETURNING stamps these onto the in-memory message (HLD §4.5).
 			msg.ID = fmt.Sprintf("%d", seq)
 			msg.Turn = turn
 			msg.SessionContext = types.SessionContext(kind)
@@ -552,113 +557,6 @@ func (s *SessionStore) LoadMessages(ctx context.Context, sessionID string) ([]ag
 	return messages, nil
 }
 
-// TruncateFrom removes every message from the given turn onward and reports
-// how many message rows went. See agent.Rewinder for the contract; the SQLite
-// store does the same four steps. They run in one transaction under the
-// caller's row-security identity:
-//
-//  1. Refuse with agent.ErrRewindCrossesFold when a row to remove is folded.
-//  2. Write the usage of the rows to remove to one row for each model and
-//     effort (session_context 'rewound', folded, turn 0), so billed cost and
-//     tokens stay in every sum over the session's messages.
-//  3. Delete the tool executions of the removed turns (tool_executions.turn).
-//  4. Delete the messages.
-func (s *SessionStore) TruncateFrom(ctx context.Context, sessionID string, turn int) (int, error) {
-	if turn <= 0 {
-		return 0, fmt.Errorf("turn must be positive, got %d", turn)
-	}
-	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.truncate_from")
-	defer s.tracer.EndSpan(span)
-	span.SetAttribute("session_id", sessionID)
-	span.SetAttribute("turn", fmt.Sprintf("%d", turn))
-
-	var rows, toolRows int
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		userID := UserIDFromContext(ctx)
-
-		var folded int
-		if err := tx.QueryRow(ctx,
-			`SELECT COUNT(*) FROM messages
-			 WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND turn >= $3 AND folded`,
-			sessionID, userID, turn,
-		).Scan(&folded); err != nil {
-			return fmt.Errorf("failed to check the rewind range for folded messages: %w", err)
-		}
-		if folded > 0 {
-			return fmt.Errorf("session %s from turn %d: %w", sessionID, turn, agent.ErrRewindCrossesFold)
-		}
-
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO messages (session_id, user_id, role, content, session_context, timestamp, token_count,
-				cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens,
-				model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens,
-				evicted, folded, turn)
-			SELECT $1, $2, 'system', $4, $5, $6, 0,
-				SUM(cost_usd), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_create_tokens),
-				model, effort, SUM(cache_create_1h_tokens), SUM(cache_create_5m_tokens), SUM(thinking_tokens),
-				FALSE, TRUE, 0
-			FROM messages
-			WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL AND turn >= $3
-			GROUP BY model, effort
-			HAVING SUM(cost_usd) <> 0 OR SUM(input_tokens) <> 0 OR SUM(output_tokens) <> 0
-				OR SUM(cache_read_tokens) <> 0 OR SUM(cache_create_tokens) <> 0 OR SUM(thinking_tokens) <> 0`,
-			sessionID, userID, turn, agent.RewoundUsageContent, string(types.SessionContextRewound), time.Now().UTC(),
-		); err != nil {
-			return fmt.Errorf("failed to keep the usage of the rewound turns: %w", err)
-		}
-
-		tag, err := tx.Exec(ctx,
-			"DELETE FROM tool_executions WHERE session_id = $1 AND user_id = $2 AND turn >= $3",
-			sessionID, userID, turn,
-		)
-		if err != nil {
-			return fmt.Errorf("failed to remove the tool executions of the rewound turns: %w", err)
-		}
-		toolRows = int(tag.RowsAffected())
-
-		tag, err = tx.Exec(ctx,
-			"DELETE FROM messages WHERE session_id = $1 AND user_id = $2 AND turn >= $3",
-			sessionID, userID, turn,
-		)
-		if err != nil {
-			return fmt.Errorf("failed to truncate messages: %w", err)
-		}
-		rows = int(tag.RowsAffected())
-		return nil
-	})
-	if err != nil {
-		span.RecordError(err)
-		return 0, err
-	}
-	span.SetAttribute("rows", fmt.Sprintf("%d", rows))
-	span.SetAttribute("tool_execution_rows", fmt.Sprintf("%d", toolRows))
-	return rows, nil
-}
-
-// MaxTurn reports the highest turn number in a session, or 0 when it has no
-// messages.
-func (s *SessionStore) MaxTurn(ctx context.Context, sessionID string) (int, error) {
-	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.max_turn")
-	defer s.tracer.EndSpan(span)
-	span.SetAttribute("session_id", sessionID)
-
-	var turn *int
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx,
-			"SELECT MAX(turn) FROM messages WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL",
-			sessionID, UserIDFromContext(ctx),
-		).Scan(&turn)
-	})
-	if err != nil {
-		span.RecordError(err)
-		return 0, fmt.Errorf("failed to read max turn: %w", err)
-	}
-	if turn == nil {
-		return 0, nil
-	}
-	return *turn, nil
-}
-
 // FoldMessages writes summary version n (snapshot_type='fold', content = JSON
 // {"n","text"}) and sets the region's folded flags in ONE transaction (HLD
 // §5.4.6) — never a fold that evaporates on reload.
@@ -668,18 +566,26 @@ func (s *SessionStore) FoldMessages(ctx context.Context, sessionID string, seqs 
 	span.SetAttribute("session_id", sessionID)
 	span.SetAttribute("version", fmt.Sprintf("%d", n))
 
-	content, err := json.Marshal(map[string]interface{}{"n": n, "text": text})
-	if err != nil {
-		span.RecordError(err)
-		return fmt.Errorf("failed to marshal fold snapshot: %w", err)
-	}
-
 	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
+		// The fold records the turn it is made in and the rows it folds, so a
+		// rewind of that turn can remove it and restore what it folded.
+		var turn int64
+		if err := tx.QueryRow(ctx,
+			"SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = $1 AND user_id = $2",
+			sessionID, userID).Scan(&turn); err != nil {
+			span.RecordError(err)
+			return fmt.Errorf("failed to read the fold's turn: %w", err)
+		}
+		content, err := agent.EncodeFoldRecord(n, text, seqs, turn)
+		if err != nil {
+			span.RecordError(err)
+			return fmt.Errorf("failed to marshal fold snapshot: %w", err)
+		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO memory_snapshots (session_id, user_id, snapshot_type, content, token_count, created_at)
 			 VALUES ($1, $2, 'fold', $3, $4, $5)`,
-			sessionID, userID, string(content), (len(text)+2)/3, time.Now().UTC(),
+			sessionID, userID, content, (len(text)+2)/3, time.Now().UTC(),
 		); err != nil {
 			span.RecordError(err)
 			return fmt.Errorf("failed to insert fold snapshot: %w", err)
@@ -907,7 +813,6 @@ func (s *SessionStore) SearchMessagesByAgent(ctx context.Context, agentID, query
 	return messages, nil
 }
 
-// SaveToolExecution persists a tool execution record.
 // ToolExecutions reads a session's tool calls, oldest first.
 //
 // The same read as the SQLite store's, and it has to exist here for the same
@@ -953,6 +858,7 @@ func (s *SessionStore) ToolExecutions(ctx context.Context, sessionID string) ([]
 	return out, nil
 }
 
+// SaveToolExecution persists a tool execution record.
 func (s *SessionStore) SaveToolExecution(ctx context.Context, sessionID string, exec agent.ToolExecution) error {
 	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.save_tool_execution")
 	defer s.tracer.EndSpan(span)
@@ -992,13 +898,9 @@ func (s *SessionStore) SaveToolExecution(ctx context.Context, sessionID string, 
 			admissionDecision = &exec.AdmissionDecision
 		}
 
-		// turn is the session's current turn, derived at insert like
-		// messages.turn: a tool runs after the user message that started its
-		// turn was stored. TruncateFrom removes executions by it.
 		_, err = tx.Exec(ctx, `
-		INSERT INTO tool_executions (session_id, user_id, tool_name, input_json, result_json, error, execution_time_ms, admission_decision, timestamp, turn)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
-			(SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL))`,
+		INSERT INTO tool_executions (session_id, user_id, tool_name, input_json, result_json, error, execution_time_ms, admission_decision, timestamp)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 			sessionID,
 			userID,
 			exec.ToolName,
@@ -1429,11 +1331,163 @@ func nullableBytes(b []byte) []byte {
 
 // Compile-time check: SessionStore implements agent.SessionStorage.
 var _ agent.SessionStorage = (*SessionStore)(nil)
-var _ agent.RunAttribution = (*SessionStore)(nil)
-var _ agent.ConversationRouting = (*SessionStore)(nil)
-var _ agent.ToolHistory = (*SessionStore)(nil)
-var _ agent.Rewinder = (*SessionStore)(nil)
+
+// TruncateFrom deletes every message from the given turn onward and reports how
+// many rows went, with the folds made during those turns (and every later
+// fold); rows those folds folded that the rewind keeps are live again. See
+// agent.SessionStore.TruncateFrom. A session in the trash is not rewound.
+func (s *SessionStore) TruncateFrom(ctx context.Context, sessionID string, turn int) (int, error) {
+	if turn <= 0 {
+		return 0, fmt.Errorf("turn must be positive, got %d", turn)
+	}
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.truncate_from")
+	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
+	span.SetAttribute("turn", fmt.Sprintf("%d", turn))
+
+	var rows int
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		userID := UserIDFromContext(ctx)
+		// When the undone turns began: the time of their first row.
+		var madeFrom time.Time
+		err := tx.QueryRow(ctx,
+			`SELECT m.timestamp FROM messages m
+			 JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
+			 WHERE m.session_id = $1 AND m.user_id = $2 AND m.turn >= $3
+			 ORDER BY m.id LIMIT 1`,
+			sessionID, userID, turn).Scan(&madeFrom)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("failed to read the rewound turns: %w", err)
+		}
+
+		fr, err := tx.Query(ctx,
+			`SELECT id, content, created_at FROM memory_snapshots
+			 WHERE session_id = $1 AND user_id = $2 AND snapshot_type = 'fold' ORDER BY id`,
+			sessionID, userID)
+		if err != nil {
+			return fmt.Errorf("failed to read folds: %w", err)
+		}
+		var ids []int64
+		var folds []agent.FoldRecord
+		var made []int64
+		for fr.Next() {
+			var id int64
+			var content string
+			var createdAt time.Time
+			if err := fr.Scan(&id, &content, &createdAt); err != nil {
+				fr.Close()
+				return fmt.Errorf("failed to read a fold: %w", err)
+			}
+			if r, ok := agent.DecodeFoldRecord(content); ok {
+				ids, folds, made = append(ids, id), append(folds, r), append(made, createdAt.UnixMicro())
+			}
+		}
+		fr.Close()
+		if err := fr.Err(); err != nil {
+			return err
+		}
+		undo, err := agent.FoldsToUndo(folds, made, int64(turn), madeFrom.UnixMicro())
+		if err != nil {
+			return err
+		}
+		var unfold []int64
+		for _, i := range undo {
+			if _, err := tx.Exec(ctx, "DELETE FROM memory_snapshots WHERE id = $1 AND user_id = $2", ids[i], userID); err != nil {
+				return fmt.Errorf("failed to remove a fold: %w", err)
+			}
+			unfold = append(unfold, folds[i].Seqs...)
+		}
+		if len(unfold) > 0 {
+			if _, err := tx.Exec(ctx,
+				"UPDATE messages SET folded = FALSE WHERE session_id = $1 AND user_id = $2 AND id = ANY($3)",
+				sessionID, userID, unfold); err != nil {
+				return fmt.Errorf("failed to restore folded rows: %w", err)
+			}
+		}
+		tag, err := tx.Exec(ctx,
+			"DELETE FROM messages WHERE session_id = $1 AND user_id = $2 AND turn >= $3",
+			sessionID, userID, turn,
+		)
+		if err != nil {
+			span.RecordError(err)
+			return fmt.Errorf("failed to truncate messages: %w", err)
+		}
+		rows = int(tag.RowsAffected())
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	span.SetAttribute("rows", fmt.Sprintf("%d", rows))
+	return rows, nil
+}
+
+// MaxTurn reports the highest turn number in a session, or 0 when it has no
+// messages.
+func (s *SessionStore) MaxTurn(ctx context.Context, sessionID string) (int, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.max_turn")
+	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
+
+	var turn *int
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			`SELECT MAX(m.turn) FROM messages m
+			 JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
+			 WHERE m.session_id = $1 AND m.user_id = $2 AND m.deleted_at IS NULL`,
+			sessionID, UserIDFromContext(ctx),
+		).Scan(&turn)
+	})
+	if err != nil {
+		span.RecordError(err)
+		return 0, fmt.Errorf("failed to read max turn: %w", err)
+	}
+	if turn == nil {
+		return 0, nil
+	}
+	return *turn, nil
+}
+
+// Turns is how many turns the session has had; 0 for a session with no row.
+func (s *SessionStore) Turns(ctx context.Context, sessionID string) (int64, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.turns")
+	defer s.tracer.EndSpan(span)
+
+	var turns int64
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		err := tx.QueryRow(ctx,
+			`SELECT turns FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
+			sessionID, UserIDFromContext(ctx)).Scan(&turns)
+		if errors.Is(err, pgx.ErrNoRows) {
+			turns = 0
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		span.RecordError(err)
+		return 0, fmt.Errorf("read the turn count of session %s: %w", sessionID, err)
+	}
+	return turns, nil
+}
+
+// CountTurn counts one more turn for the session.
+func (s *SessionStore) CountTurn(ctx context.Context, sessionID string) error {
+	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx,
+			`UPDATE sessions SET turns = turns + 1 WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
+			sessionID, UserIDFromContext(ctx))
+		return err
+	})
+}
+
 var _ agent.TurnCounter = (*SessionStore)(nil)
+var _ agent.Rewinder = (*SessionStore)(nil)
+var _ agent.RunAttribution = (*SessionStore)(nil)
+var _ agent.ToolHistory = (*SessionStore)(nil)
 
 // SessionsInRun returns every session stamped with this run_id. Same
 // semantics as the SQLite backend.
@@ -1490,108 +1544,4 @@ func (s *SessionStore) StampRunID(ctx context.Context, sessionID, runID string) 
 		return fmt.Errorf("stamp run_id: %w", err)
 	}
 	return nil
-}
-
-// SetHolding records which run has a conversation. An empty runID hands it
-// back. The column and the semantics are the same as in the SQLite store. A
-// session with no row, or one the caller does not own, is an error: the write
-// changed nothing, and the router must not go on as if the run had the
-// conversation.
-func (s *SessionStore) SetHolding(ctx context.Context, sessionID, runID string) error {
-	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.set_holding")
-	defer s.tracer.EndSpan(span)
-	span.SetAttribute("session_id", sessionID)
-
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx,
-			"UPDATE sessions SET holding = $1 WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL",
-			runID, sessionID, UserIDFromContext(ctx))
-		if err != nil {
-			return fmt.Errorf("failed to set holding: %w", err)
-		}
-		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("session %s not found", sessionID)
-		}
-		return nil
-	})
-	if err != nil {
-		span.RecordError(err)
-		return err
-	}
-	return nil
-}
-
-// Holding returns the run that has this conversation, or "" for nobody. A
-// session with no row, or one the caller does not own, reads as nobody. A
-// database failure is returned, not read as nobody.
-func (s *SessionStore) Holding(ctx context.Context, sessionID string) (string, error) {
-	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.holding")
-	defer s.tracer.EndSpan(span)
-	span.SetAttribute("session_id", sessionID)
-
-	var holding string
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		err := tx.QueryRow(ctx,
-			"SELECT COALESCE(holding, '') FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
-			sessionID, UserIDFromContext(ctx)).Scan(&holding)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil // absent reads as nobody holding it
-		}
-		return err
-	})
-	if err != nil {
-		span.RecordError(err)
-		return "", fmt.Errorf("read who holds session %s: %w", sessionID, err)
-	}
-	return holding, nil
-}
-
-// TurnCount reports how many turns the session has had (agent.TurnCounter).
-// A session with no row, or one the caller does not own, has had none.
-func (s *SessionStore) TurnCount(ctx context.Context, sessionID string) (int64, error) {
-	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.turn_count")
-	defer s.tracer.EndSpan(span)
-
-	var n int64
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		err := tx.QueryRow(ctx,
-			`SELECT turns FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
-			sessionID, UserIDFromContext(ctx)).Scan(&n)
-		if errors.Is(err, pgx.ErrNoRows) {
-			n = 0
-			return nil
-		}
-		return err
-	})
-	if err != nil {
-		span.RecordError(err)
-		return 0, fmt.Errorf("read the turn count of session %s: %w", sessionID, err)
-	}
-	return n, nil
-}
-
-// CountTurn adds one to the session's turn count and reports the new count
-// (agent.TurnCounter). A session with no row is not counted and reports 0.
-func (s *SessionStore) CountTurn(ctx context.Context, sessionID string) (int64, error) {
-	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.count_turn")
-	defer s.tracer.EndSpan(span)
-
-	var n int64
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		err := tx.QueryRow(ctx,
-			`UPDATE sessions SET turns = turns + 1
-			 WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
-			 RETURNING turns`,
-			sessionID, UserIDFromContext(ctx)).Scan(&n)
-		if errors.Is(err, pgx.ErrNoRows) {
-			n = 0
-			return nil
-		}
-		return err
-	})
-	if err != nil {
-		span.RecordError(err)
-		return 0, fmt.Errorf("count a turn of session %s: %w", sessionID, err)
-	}
-	return n, nil
 }

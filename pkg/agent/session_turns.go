@@ -19,142 +19,147 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"go.uber.org/zap"
 )
 
 // A session can be reached by more than one agent object — a loop's step and
-// the conversation a person is connected to — and each object holds the
-// sessions it has loaded in memory. The session lease (session_lease.go) lets
-// one turn at a time drive a session. The turn count below tells an object
-// that its copy is older than the session: another object took a turn in it,
-// or rewound it, since this object last saw it. The object then drops its copy
-// and loads the session fresh.
-//
-// The count only grows. Every entry into the conversation loop that held the
-// session (Chat, ResumeChat) counts one, and so does a rewind. A rewind
-// followed by new turns therefore never brings the count back to a number an
-// old copy saw.
+// the conversation a person is connected to — and by more than one process.
+// The session lease (session_lease.go) lets one turn at a time run in it. An
+// agent object holds each session it has loaded in memory; the turn count says
+// how many turns the session has had, so an object whose copy is from fewer
+// turns ago — another object or process took one since — drops it and loads
+// fresh. A store without the counter runs with copies trusted as they are.
 
-// TurnCounter is a session store that counts the turns each session has had.
-// It is optional: a store without it serves every turn, and an agent object
-// then cannot tell that its copy of a session is stale. loom's SQLite and
-// Postgres stores implement it.
+// TurnCounter is a session store that counts a session's turns.
 type TurnCounter interface {
-	// TurnCount reports how many turns the session has had. A session with no
-	// row, or one the caller does not own, has had none.
-	TurnCount(ctx context.Context, sessionID string) (int64, error)
-	// CountTurn adds one to the session's count and reports the new count.
-	// A session with no row is not counted and reports 0.
-	CountTurn(ctx context.Context, sessionID string) (int64, error)
+	// Turns is the session's turn count; 0 for a session with no row yet.
+	// It moves whenever a turn in the session begins or ends, so two reads
+	// that agree mean no turn ran between them.
+	Turns(ctx context.Context, sessionID string) (int64, error)
+	// CountTurn moves the session's turn count by one. A session with no row
+	// is not counted: its first turn's persist gives it the row.
+	CountTurn(ctx context.Context, sessionID string) error
 }
 
-// turnCountTimeout bounds one call to the store for the turn count. A store
-// that does not answer must not hold a turn that has not started, or one that
-// has ended. A count that is not written leaves other objects with a copy they
-// believe is current until the next counted turn.
-var turnCountTimeout = 10 * time.Second
+// beginTurnCount reads the session's turn count as a turn begins and drops
+// this object's copy of the session when it is from another count. It
+// returns the count the turn began at.
+func (a *Agent) beginTurnCount(ctx context.Context, sessionID string) int64 {
+	store := a.turnCounter()
+	if store == nil {
+		return 0
+	}
+	turns, err := store.Turns(ctx, sessionID)
+	if err != nil {
+		zap.L().Warn("could not read the session's turn count; keeping this copy",
+			zap.String("session_id", sessionID), zap.Error(err))
+		return 0
+	}
+	if turns == 0 {
+		// No turn has run in the session, so no copy of it can be behind:
+		// a session this object just created is current as it stands.
+		a.memory.sawTurns(sessionID, 0)
+		return 0
+	}
+	if a.memory.staleCopy(sessionID, turns) {
+		a.memory.DeleteSession(sessionID)
+	}
+	return turns
+}
 
-// TurnCount reports how many turns the session has had (TurnCounter).
-func (s *SessionStore) TurnCount(ctx context.Context, sessionID string) (int64, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var n int64
+// endTurnCount counts the turn as it ends and records the count this object's
+// copy of the session is current as of. holdSessionLease's release calls it.
+// began is the count the session had before this write: the count
+// beginTurnCount read, plus one when the turn was also counted at the lease
+// take. ownTake says that the take's count landed.
+//
+// The end count landed: the copy is current as of began+1.
+//
+// The end count did not land (a store outage that began during the turn) and
+// the take's count did: the store holds began, which this object's own take
+// produced, and the object's memory still says the count from before the
+// take. The copy is recorded as current as of began. Otherwise the object's
+// next turn would read its own take as another holder's turn, drop the copy
+// and load the session from the store, without the rows of this turn that
+// the store refused and that only the copy holds. A turn another holder
+// runs before then moves the stored count past began, so the copy is still
+// dropped when it is stale.
+//
+// Neither count landed, or there is no lease store and the end count is the
+// only one: nothing is recorded, and the stored count did not move. A copy
+// the object held before the turn keeps the count it had, so it is kept. A
+// copy that beginTurnCount dropped as stale and the turn loaded again has no
+// recorded count: the object's next turn loads the session again, without
+// the rows of this turn that the store refused.
+//
+// CountTurn answers nil when no row matched (a session with no row), so
+// ownTake can be true although the store counted nothing, and began is then
+// a count the store does not hold. That holds for the count recorded when
+// the end count lands, too.
+func (a *Agent) endTurnCount(ctx context.Context, sessionID string, began int64, ownTake bool) {
+	switch {
+	case a.countTurn(ctx, sessionID):
+		a.memory.sawTurns(sessionID, began+1)
+	case ownTake && a.memory != nil:
+		// countTurn logged the failure; this line says what was done about it.
+		zap.L().Info("the turn's end count did not land; this copy of the session is kept as of the count taken with the lease",
+			zap.String("session_id", sessionID), zap.Int64("turns", began))
+		a.memory.sawTurns(sessionID, began)
+	}
+}
+
+// countTurn counts one more turn for the session and reports whether the
+// count landed.
+func (a *Agent) countTurn(ctx context.Context, sessionID string) bool {
+	store := a.turnCounter()
+	if store == nil {
+		return false
+	}
+	if err := store.CountTurn(ctx, sessionID); err != nil {
+		zap.L().Warn("could not count the session's turn",
+			zap.String("session_id", sessionID), zap.Error(err))
+		return false
+	}
+	return true
+}
+
+// turnCounter is the session store's counter, or nil for an agent without a
+// memory or with a store that does not count.
+func (a *Agent) turnCounter() TurnCounter {
+	if a.memory == nil {
+		return nil
+	}
+	store, ok := a.memory.GetStore().(TurnCounter)
+	if !ok {
+		return nil
+	}
+	return store
+}
+
+func (s *SessionStore) Turns(ctx context.Context, sessionID string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var turns int64
 	err := s.db.QueryRowContext(ctx,
 		`SELECT turns FROM sessions WHERE id = ? AND user_id = ?`,
-		sessionID, storeUserID(ctx)).Scan(&n)
+		sessionID, storeUserID(ctx)).Scan(&turns)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, fmt.Errorf("read the turn count of session %s: %w", sessionID, err)
 	}
-	return n, nil
+	return turns, nil
 }
 
-// CountTurn adds one to the session's turn count (TurnCounter).
-func (s *SessionStore) CountTurn(ctx context.Context, sessionID string) (int64, error) {
-	// The SQLite library in use has no RETURNING, so the update and the read
-	// are two statements. The store's mutex keeps a second CountTurn of this
-	// store from running between them.
+func (s *SessionStore) CountTurn(ctx context.Context, sessionID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	user := storeUserID(ctx)
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE sessions SET turns = turns + 1 WHERE id = ? AND user_id = ?`, sessionID, user)
-	if err != nil {
-		return 0, fmt.Errorf("count a turn of session %s: %w", sessionID, err)
-	}
-	if rows, err := res.RowsAffected(); err != nil {
-		return 0, fmt.Errorf("count a turn of session %s: %w", sessionID, err)
-	} else if rows == 0 {
-		return 0, nil
-	}
-	var n int64
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT turns FROM sessions WHERE id = ? AND user_id = ?`, sessionID, user).Scan(&n); err != nil {
-		return 0, fmt.Errorf("read the turn count of session %s: %w", sessionID, err)
-	}
-	return n, nil
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET turns = turns + 1 WHERE id = ? AND user_id = ?`,
+		sessionID, storeUserID(ctx))
+	return err
 }
 
 var _ TurnCounter = (*SessionStore)(nil)
-
-// freshCopy drops this object's copy of a session when the session has had a
-// turn, or a rewind, that this object did not see, so the next
-// GetOrCreateSessionWithAgent loads it from the store. It reports whether it
-// dropped the copy. Chat, ResumeChat, ResumeSession, ResolveExecutionGap and
-// CompactSession call it while they hold the session lease, so no other turn can change the
-// count between the read and the turn. RewindSession reads the store under
-// the lease and does not use the copy.
-//
-// A store that is not a TurnCounter, or a count that cannot be read, keeps the
-// copy: the failure is logged, and the turn runs on what this object holds.
-func (a *Agent) freshCopy(ctx context.Context, sessionID string) bool {
-	counter, ok := a.memory.GetStore().(TurnCounter)
-	if !ok || sessionID == "" {
-		return false
-	}
-	readCtx, cancel := context.WithTimeout(ctx, turnCountTimeout)
-	defer cancel()
-	turns, err := counter.TurnCount(readCtx, sessionID)
-	if err != nil {
-		zap.L().Warn("session turn count not read; the copy in memory is used as it is",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return false
-	}
-	if !a.memory.staleCopy(sessionID, turns) {
-		a.memory.sawTurns(sessionID, turns)
-		return false
-	}
-	a.memory.DeleteSession(sessionID)
-	// The caller loads the session again while it holds the lease, so the
-	// copy it loads is current as of this count.
-	a.memory.sawTurns(sessionID, turns)
-	return true
-}
-
-// countTurn counts one turn of a session in the store and records that this
-// object's copy is current as of the new count. Chat, ResumeChat,
-// ResumeSession and RewindSession defer it while they hold the session lease, so it runs before
-// the lease is released, on every way out. CompactSession defers it the same
-// way, but counts only a compaction that folded. It outlives a cancelled turn but
-// keeps its values (the caller identity the store scopes by).
-func (a *Agent) countTurn(ctx context.Context, sessionID string) {
-	counter, ok := a.memory.GetStore().(TurnCounter)
-	if !ok || sessionID == "" {
-		return
-	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), turnCountTimeout)
-	defer cancel()
-	turns, err := counter.CountTurn(writeCtx, sessionID)
-	if err != nil {
-		zap.L().Error("session turn was not counted; another agent object may keep a stale copy until the next turn",
-			zap.String("session_id", sessionID), zap.Error(err))
-		return
-	}
-	if turns > 0 {
-		a.memory.sawTurns(sessionID, turns)
-	}
-}

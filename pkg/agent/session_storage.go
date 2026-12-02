@@ -36,6 +36,7 @@ type SessionStorage interface {
 	ListSessions(ctx context.Context) ([]string, error)
 	DeleteSession(ctx context.Context, sessionID string) error
 	LoadAgentSessions(ctx context.Context, agentID string) ([]string, error)
+
 	// SessionExists reports whether any session row has this id, regardless
 	// of owner. It is an authorization primitive, not a data read: resume
 	// gates use it to distinguish exists-but-foreign (must deny) from absent
@@ -94,73 +95,6 @@ type SessionStorage interface {
 	GetStats(ctx context.Context) (*Stats, error)
 	Close() error
 }
-
-// The interfaces below are optional: a SessionStorage may implement any of
-// them, and a feature that needs one checks for it with a type assertion, as
-// with SoftDeleteStorage. loom's own stores implement all of them. A store
-// that does not still serves every turn; only that feature is unavailable.
-
-// RunAttribution binds sessions to the loop run that created them, so the cost
-// of a run is a sum over its sessions.
-type RunAttribution interface {
-	// StampRunID binds a session to the loop run that created it, once. A
-	// caller that stamps twice with different values keeps the first (the
-	// write requires an empty run_id). Empty runID is a no-op.
-	StampRunID(ctx context.Context, sessionID, runID string) error
-	// SessionsInRun returns every session StampRunID bound to runID. Empty
-	// for a runID no session was stamped with.
-	SessionsInRun(ctx context.Context, runID string) ([]string, error)
-}
-
-// ConversationRouting records which run holds a conversation.
-type ConversationRouting interface {
-	// Holding is read on every message that arrives: when it names a run,
-	// delivery goes there. "" means nobody, so the conversation's own agent
-	// answers. It is set only on a conversation's root session, and only by
-	// the router: a second writer would put the conversation in two places.
-	SetHolding(ctx context.Context, sessionID, runID string) error
-	Holding(ctx context.Context, sessionID string) (string, error)
-}
-
-// ToolHistory reads back what a session's tools did: which, how long, how much
-// came back, and what failed, oldest first.
-type ToolHistory interface {
-	ToolExecutions(ctx context.Context, sessionID string) ([]ToolRecord, error)
-}
-
-// Rewinder removes exchanges that should not have happened. Distinct from
-// relief, which shrinks what a turn costs while keeping it in the history.
-// Agent.RewindSession is the caller; it holds the session lease (with an event
-// log) while it calls TruncateFrom.
-type Rewinder interface {
-	// TruncateFrom removes every message from the given turn onward and
-	// reports how many message rows went. Turn is the unit because a turn
-	// groups a user message with every call it caused, so a tool call is
-	// never orphaned. In one transaction it:
-	//
-	//   - refuses with ErrRewindCrossesFold when a row to remove is folded,
-	//     and removes nothing;
-	//   - keeps what the removed rows billed: one row for each model and
-	//     effort carries their summed cost and tokens, with session_context
-	//     types.SessionContextRewound, folded (so no conversation load
-	//     returns it) and turn 0 (so it is in no turn and no later rewind
-	//     removes it);
-	//   - deletes the tool executions recorded in the removed turns;
-	//   - deletes the messages.
-	TruncateFrom(ctx context.Context, sessionID string, turn int) (int, error)
-	// MaxTurn reports the highest turn in a session, 0 when it has none.
-	MaxTurn(ctx context.Context, sessionID string) (int, error)
-}
-
-// ErrRewindCrossesFold is a rewind refused because a turn it would remove
-// holds folded messages. A fold's summary describes those messages; removing
-// them would leave a summary of exchanges the history no longer holds.
-// Rewinder.TruncateFrom returns it, and Agent.RewindSession passes it on.
-var ErrRewindCrossesFold = errors.New("rewind crosses a fold")
-
-// RewoundUsageContent is the content of the row that keeps the usage of
-// rewound turns (see Rewinder.TruncateFrom). Both of loom's stores write it.
-const RewoundUsageContent = "[usage of rewound turns]"
 
 // CostStorage is the optional operation a store offers when it can sum what a
 // session cost where the rows are kept, so a host shows a cost without loading
@@ -260,12 +194,47 @@ type SoftDeleteStorage interface {
 	PurgeDeleted(ctx context.Context, graceInterval string) error
 }
 
+// The two interfaces below are optional, like SoftDeleteStorage: a
+// SessionStorage may implement either, and a feature that needs one checks
+// for it with a type assertion. loom's own stores implement both. A store
+// that does not still serves every turn; only that feature is unavailable.
+
+// RunAttribution binds sessions to the workflow run that created them, so the
+// cost of a run is a sum over its sessions. The state-machine executor stamps
+// each session it opens (Agent.StampSessionRunID).
+type RunAttribution interface {
+	// StampRunID binds a session to the run that created it, once. A caller
+	// that stamps twice with different values keeps the first (the write
+	// requires an empty run_id). Empty runID is a no-op.
+	StampRunID(ctx context.Context, sessionID, runID string) error
+	// SessionsInRun returns every session StampRunID bound to runID. Empty
+	// for a runID no session was stamped with.
+	SessionsInRun(ctx context.Context, runID string) ([]string, error)
+}
+
+// ToolHistory reads back what a session's tools did: which, how long, how much
+// came back, and what failed, oldest first.
+type ToolHistory interface {
+	ToolExecutions(ctx context.Context, sessionID string) ([]ToolRecord, error)
+}
+
+// Rewinder removes exchanges that should not have happened. Distinct from
+// relief, which shrinks what a turn costs while keeping it in the history.
+type Rewinder interface {
+	// TruncateFrom deletes every message from the given turn onward and
+	// reports the row count. Turn is the unit because a turn groups a user
+	// message with every call it caused, so a tool call is never orphaned.
+	TruncateFrom(ctx context.Context, sessionID string, turn int) (int, error)
+	// MaxTurn reports the highest turn in a session, 0 when it has none.
+	MaxTurn(ctx context.Context, sessionID string) (int, error)
+}
+
 // Compile-time check: SessionStore (SQLite) implements SessionStorage.
 var _ SessionStorage = (*SessionStore)(nil)
-var _ RunAttribution = (*SessionStore)(nil)
-var _ ConversationRouting = (*SessionStore)(nil)
-var _ ToolHistory = (*SessionStore)(nil)
+
 var _ Rewinder = (*SessionStore)(nil)
+var _ RunAttribution = (*SessionStore)(nil)
+var _ ToolHistory = (*SessionStore)(nil)
 
 // warnOnce logs msg the first time key is seen in this process.
 func warnOnce(key, msg string, fields ...zap.Field) {

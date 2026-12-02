@@ -39,10 +39,9 @@ func TestABaseOnlyStoreServesATurn(t *testing.T) {
 	store := baseOnlyStore{sqlite}
 
 	for name, ok := range map[string]bool{
-		"RunAttribution":      implements[RunAttribution](store),
-		"ConversationRouting": implements[ConversationRouting](store),
-		"ToolHistory":         implements[ToolHistory](store),
-		"Rewinder":            implements[Rewinder](store),
+		"RunAttribution": implements[RunAttribution](store),
+		"ToolHistory":    implements[ToolHistory](store),
+		"Rewinder":       implements[Rewinder](store),
 	} {
 		if ok {
 			t.Fatalf("the base-only store should not implement %s", name)

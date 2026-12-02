@@ -196,36 +196,18 @@ func (a *Agent) CompactSession(ctx context.Context, sessionID string, opts Compa
 			span.SetAttribute("compaction.tokens_after", res.TokensAfter)
 		}()
 	}
-	sess := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
-
 	ctx, release, err := a.holdSessionLease(ctx, sessionID)
 	if err != nil {
 		return CompactResult{}, err
 	}
 	defer release()
-	defer func() { err = leaseLostError(ctx, err) }()
-
-	// Another agent object may have taken a turn in the session, or rewound
-	// it, since this object loaded its copy. A fold of that copy would
-	// summarise old history and keep the wrong turns, so the copy is loaded
-	// again here, under the lease (session_turns.go). A compaction that folds
-	// changes the history, as a rewind does, so it counts one turn before the
-	// lease is released: every other object then drops its copy. A
-	// compaction that folds nothing, or is refused, changes nothing and does
-	// not count.
-	if a.freshCopy(ctx, sessionID) {
-		sess = a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
-	}
-	defer func() {
-		if res.Compacted {
-			a.countTurn(ctx, sessionID)
-		}
-	}()
-
-	// The turn holder retries a session whose earlier load failed. If it still
-	// cannot be loaded, the cached session is an empty stand-in: compacting it
-	// would fold and snapshot a partial memory over the stored session.
-	sess = a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
+	// Taking the lease drops this object's copy of the session when another
+	// turn has made it stale, so the session is read here, under the lease, as
+	// a turn reads it. The same read retries a session whose earlier load
+	// failed, as the turn holder does. If it still cannot be loaded, the
+	// cached session is an empty stand-in: compacting it would fold and
+	// snapshot a partial memory over the stored session.
+	sess := a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
 	if a.memory.isLoadPlaceholder(sess) {
 		return CompactResult{}, fmt.Errorf("session %s: %w", sessionID, ErrSessionNotLoaded)
 	}

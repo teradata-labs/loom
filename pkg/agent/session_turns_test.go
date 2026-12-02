@@ -11,7 +11,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 package agent
 
 import (
@@ -23,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/teradata-labs/loom/pkg/observability"
@@ -96,6 +94,7 @@ func (m *gatedLLM) holdNext() (entered <-chan struct{}, release func()) {
 	return m.entered, func() { close(hold) }
 }
 
+// failNext makes the next turn fail: more failures than the agent retries.
 func (m *gatedLLM) failNext() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -123,25 +122,26 @@ func turnStore(t *testing.T) *SessionStore {
 	return store
 }
 
-// twoObjects is one agent, built twice over one store and one event log — as a
-// loop's step and the conversation a person is connected to each build it.
-// The shared event log is what puts both under one session lease.
-func twoObjects(t *testing.T, store *SessionStore) (*Agent, *gatedLLM, *Agent, *gatedLLM) {
+// twoObjects is one agent, built twice over one store and one lease store —
+// as a loop's step and the conversation a person is connected to each build
+// it. Neither records events: the lock holds on its own.
+func twoObjects(t *testing.T, store *SessionStore, leases *recordingEventLog) (*Agent, *gatedLLM, *Agent, *gatedLLM) {
 	t.Helper()
-	log := &recordingEventLog{}
 	llmA, llmB := &gatedLLM{}, &gatedLLM{}
-	a := NewAgent(nil, llmA, WithName("manager"), WithMemory(NewMemoryWithStore(store)), WithEventLog(log))
-	b := NewAgent(nil, llmB, WithName("manager"), WithMemory(NewMemoryWithStore(store)), WithEventLog(log))
+	a := NewAgent(nil, llmA, WithName("manager"), WithMemory(NewMemoryWithStore(store)), WithSessionLeases(leases))
+	b := NewAgent(nil, llmB, WithName("manager"), WithMemory(NewMemoryWithStore(store)), WithSessionLeases(leases))
+	require.Nil(t, a.eventLog, "the lock must hold without recording")
+	require.Nil(t, b.eventLog, "the lock must hold without recording")
 	return a, llmA, b, llmB
 }
 
-// One turn at a time in a session, whichever agent object takes it: a second
-// turn while one runs is refused as busy. Afterwards the other object sees the
-// session as it now is — the turn it did not take included — not the copy it
-// held before.
+// One turn at a time in a session, whichever agent object takes it, recording
+// on or off: a second turn while one runs is refused as busy. Afterwards the
+// other object sees the session as it now is — the turn it did not take
+// included — not the copy it held before.
 func TestOneTurnAtATimeInASession(t *testing.T) {
 	store := turnStore(t)
-	a, llmA, b, llmB := twoObjects(t, store)
+	a, llmA, b, llmB := twoObjects(t, store, &recordingEventLog{})
 	ctx := context.Background()
 
 	_, err := a.Chat(ctx, "s1", "one")
@@ -160,7 +160,7 @@ func TestOneTurnAtATimeInASession(t *testing.T) {
 	require.NoError(t, <-done)
 
 	_, err = b.Chat(ctx, "s1", "five")
-	require.NoError(t, err, "the session was left claimed after its turn")
+	require.NoError(t, err, "the session was left leased after its turn")
 	seen := llmB.lastCall()
 	require.Contains(t, seen, "reply to three", "the other object used its old copy of the session")
 	require.NotContains(t, seen, "four", "the refused turn wrote into the session")
@@ -170,7 +170,7 @@ func TestOneTurnAtATimeInASession(t *testing.T) {
 // one that ends well.
 func TestEveryWayOutOfATurnReleasesTheSession(t *testing.T) {
 	store := turnStore(t)
-	a, llmA, b, _ := twoObjects(t, store)
+	a, llmA, b, _ := twoObjects(t, store, &recordingEventLog{})
 	ctx := context.Background()
 	_, err := a.Chat(ctx, "s1", "one")
 	require.NoError(t, err)
@@ -179,7 +179,7 @@ func TestEveryWayOutOfATurnReleasesTheSession(t *testing.T) {
 	_, err = a.Chat(ctx, "s1", "fails")
 	require.Error(t, err)
 	_, err = b.Chat(ctx, "s1", "after a failure")
-	require.NoError(t, err, "a failed turn left the session claimed")
+	require.NoError(t, err, "a failed turn left the session leased")
 
 	cancelled, cancel := context.WithCancel(ctx)
 	entered, _ := llmA.holdNext()
@@ -189,198 +189,149 @@ func TestEveryWayOutOfATurnReleasesTheSession(t *testing.T) {
 	cancel()
 	<-done
 	_, err = b.Chat(ctx, "s1", "after a cancel")
-	require.NoError(t, err, "a cancelled turn left the session claimed")
+	require.NoError(t, err, "a cancelled turn left the session leased")
 }
 
-// Taking a turn up after a park is a turn too: refused while another runs.
-func TestAResumedTurnWaitsItsTurn(t *testing.T) {
+// orderedLeases checks, as a lease is released, what the release expects to
+// have happened already.
+type orderedLeases struct {
+	recordingEventLog
+	onRelease func(sessionID string)
+}
+
+func (o *orderedLeases) ReleaseSessionLease(ctx context.Context, sessionID, holder string) error {
+	if o.onRelease != nil {
+		o.onRelease(sessionID)
+	}
+	return o.recordingEventLog.ReleaseSessionLease(ctx, sessionID, holder)
+}
+
+// The turn is counted while the lease is still held, so the count and the
+// history it stands for change under one lock.
+func TestTheTurnIsCountedBeforeTheLeaseIsReleased(t *testing.T) {
 	store := turnStore(t)
-	log := &recordingEventLog{}
-	// ResumeChat refuses an agent with no park configured before it asks
-	// for the lease, so this agent can park.
-	a := NewAgent(nil, &gatedLLM{}, WithName("manager"), WithMemory(NewMemoryWithStore(store)),
-		WithEventLog(log), WithHITLPark(shuttle.NewInMemoryHumanRequestStore(), 0, nil))
 	ctx := context.Background()
+	leases := &orderedLeases{}
+	var countedAtRelease []int64
+	leases.onRelease = func(sessionID string) {
+		n, err := store.Turns(ctx, sessionID)
+		require.NoError(t, err)
+		countedAtRelease = append(countedAtRelease, n)
+	}
+	a := NewAgent(nil, &gatedLLM{}, WithName("solo"), WithMemory(NewMemoryWithStore(store)), WithSessionLeases(leases))
 	_, err := a.Chat(ctx, "s1", "one")
 	require.NoError(t, err)
-	won, err := log.AcquireSessionLease(ctx, "s1", "another-process", time.Hour)
+	_, err = a.Chat(ctx, "s1", "two")
 	require.NoError(t, err)
-	require.True(t, won, "the other process must hold the lease")
-	_, err = a.ResumeChat(ctx, "s1", ParkDecision{RequestID: "r1", Approved: true}, nil)
-	require.ErrorIs(t, err, ErrSessionBusy)
+	require.Equal(t, []int64{2, 4}, countedAtRelease, "the lease was released before the turn was counted")
 }
 
-// A brand-new session is held by its first turn like any other: a second
-// first turn, on another agent object, is refused rather than writing beside
-// it.
-func TestTheFirstTurnOfANewSessionHoldsIt(t *testing.T) {
+// A holder that dies mid-turn never releases its lease, but its turn was
+// counted when it took the lease: once the lease is gone, another object
+// loads the rows the dead holder saved instead of running on its old copy.
+func TestATurnWhoseHolderDiedIsSeenByTheNextObject(t *testing.T) {
 	store := turnStore(t)
-	a, llmA, b, _ := twoObjects(t, store)
+	leases := &recordingEventLog{}
+	a, _, b, llmB := twoObjects(t, store, leases)
 	ctx := context.Background()
 
-	entered, release := llmA.holdNext()
-	done := make(chan error, 1)
-	go func() { _, err := a.Chat(ctx, "fresh", "one"); done <- err }()
-	began(t, entered, done)
-	_, err := b.Chat(ctx, "fresh", "two")
-	require.ErrorIs(t, err, ErrSessionBusy, "a second first turn ran beside the first")
-	release()
-	require.NoError(t, <-done)
+	_, err := a.Chat(ctx, "s1", "one")
+	require.NoError(t, err)
+	_, err = b.Chat(ctx, "s1", "two")
+	require.NoError(t, err)
+
+	// a takes the lease, saves a row and dies: release never runs.
+	_, release, err := a.holdSessionLease(ctx, "s1")
+	require.NoError(t, err)
+	t.Cleanup(release) // stops the renewal goroutine once the test is over
+	require.NoError(t, store.SaveMessage(ctx, "s1", &Message{
+		Role: "user", Content: "three, from the holder that died", Timestamp: time.Now(),
+	}, true))
+	// Its lease expires.
+	leases.mu.Lock()
+	delete(leases.claims, "s1")
+	delete(leases.expiry, "s1")
+	leases.mu.Unlock()
+
+	_, err = b.Chat(ctx, "s1", "four")
+	require.NoError(t, err)
+	require.Contains(t, llmB.lastCall(), "three, from the holder that died",
+		"the next object ran on its old copy, without the dead holder's rows")
 }
 
-// What an agent keeps on its own copy of a session, outside the messages,
-// carries into its next turn: nothing else took a turn, so its copy is current
-// and is not thrown away and reloaded.
+// A holder whose lease ran out while it was still alive saves its rows late,
+// after another object has taken a turn: the count moves when it lets go, so
+// the other object loads those rows too.
+func TestAHolderThatOutlivedItsLeaseIsSeenByTheNextObject(t *testing.T) {
+	store := turnStore(t)
+	leases := &recordingEventLog{}
+	a, _, b, llmB := twoObjects(t, store, leases)
+	ctx := context.Background()
+
+	_, err := a.Chat(ctx, "s1", "one")
+	require.NoError(t, err)
+
+	_, release, err := a.holdSessionLease(ctx, "s1")
+	require.NoError(t, err)
+	leases.mu.Lock()
+	delete(leases.claims, "s1")
+	delete(leases.expiry, "s1")
+	leases.mu.Unlock()
+	_, err = b.Chat(ctx, "s1", "two")
+	require.NoError(t, err)
+
+	require.NoError(t, store.SaveMessage(ctx, "s1", &Message{
+		Role: "user", Content: "three, saved late", Timestamp: time.Now(),
+	}, true))
+	release()
+
+	_, err = b.Chat(ctx, "s1", "four")
+	require.NoError(t, err)
+	require.Contains(t, llmB.lastCall(), "three, saved late",
+		"the next object ran on its old copy, without the late rows")
+}
+
+// turn it did not take makes it reload.
 func TestAnAgentsOwnCopySurvivesIntoItsNextTurn(t *testing.T) {
 	store := turnStore(t)
-	a := NewAgent(nil, &gatedLLM{}, WithName("solo"), WithMemory(NewMemoryWithStore(store)))
+	a := NewAgent(nil, &gatedLLM{}, WithName("solo"), WithMemory(NewMemoryWithStore(store)), WithSessionLeases(&recordingEventLog{}))
 	ctx := context.Background()
 
 	_, err := a.Chat(ctx, "kept", "one")
 	require.NoError(t, err)
 	first, ok := a.memory.GetSession("kept")
 	require.True(t, ok)
-	first.Tasks = types.NewTaskList()
 
 	_, err = a.Chat(ctx, "kept", "two")
 	require.NoError(t, err)
 	second, ok := a.memory.GetSession("kept")
 	require.True(t, ok)
-	require.Same(t, first, second, "the session was reloaded at turn two, losing what it held")
-	require.NotNil(t, second.Tasks, "the task list did not survive into turn two")
+	require.Same(t, first, second, "the session was reloaded at turn two")
+
+	turns, err := store.Turns(ctx, "kept")
+	require.NoError(t, err)
+	require.EqualValues(t, 4, turns, "two turns, each counted as it began and as it ended")
 }
 
-// A session the embedder created and seeded in memory before its first turn
-// is this agent's own, current copy: no turn has run in it anywhere, so
-// nothing can be newer. The first turn under the lease keeps it, the seed reaches the
-// model, and the pointer the embedder holds is still the live session.
-func TestTheFirstTurnKeepsASessionTheEmbedderSeeded(t *testing.T) {
+// A requested compaction works on the session, not on a copy another object's
+// turns have made stale: taking the lease drops that copy, and the compaction
+// reads the session after it.
+func TestCompactSession_CompactsTheSessionNotAStaleCopy(t *testing.T) {
 	store := turnStore(t)
-	llm := &gatedLLM{}
-	a := NewAgent(nil, llm, WithName("solo"), WithMemory(NewMemoryWithStore(store)))
-	ctx := context.Background()
-
-	seeded := a.CreateSession(ctx, "seeded", "")
-	seeded.AddMessage(ctx, Message{Role: "user", Content: "seed: the table is ORDERS", Timestamp: time.Now()})
-
-	_, err := a.Chat(ctx, "seeded", "one")
-	require.NoError(t, err)
-	require.Contains(t, llm.lastCall(), "seed: the table is ORDERS",
-		"the first turn threw away what the embedder put in the session")
-	live, ok := a.memory.GetSession("seeded")
-	require.True(t, ok)
-	require.Same(t, seeded, live, "the embedder's session pointer is no longer the live session")
-}
-
-// A copy this object never took a turn with is still dropped when the session
-// has had turns: another object took them, and the store is newer.
-func TestACopyOfUnknownAgeIsDroppedOnceTheSessionHasHadTurns(t *testing.T) {
-	store := turnStore(t)
-	a, _, b, llmB := twoObjects(t, store)
-	ctx := context.Background()
-
-	held := b.CreateSession(ctx, "shared", "")
-	_, err := a.Chat(ctx, "shared", "one")
-	require.NoError(t, err)
-
-	_, err = b.Chat(ctx, "shared", "two")
-	require.NoError(t, err)
-	require.Contains(t, llmB.lastCall(), "reply to one", "the object used a copy older than the session")
-	live, ok := b.memory.GetSession("shared")
-	require.True(t, ok)
-	require.NotSame(t, held, live, "a copy from before another object's turn was kept")
-}
-
-// A rewind followed by new turns can bring a session back to as many turns as
-// an old copy held. The turn count only grows, so the old copy is still
-// dropped: the other object's next turn does not see the rewound exchange.
-func TestAnOldCopyIsDroppedAfterARewindAndNewTurns(t *testing.T) {
-	store := turnStore(t)
-	a, llmA, b, _ := twoObjects(t, store)
+	a, _, b, _ := twoObjects(t, store, &recordingEventLog{})
+	a.memory.SetCompressor(&recordingCompressor{})
 	ctx := context.Background()
 
 	_, err := a.Chat(ctx, "s1", "one")
-	require.NoError(t, err, "turn one")
-	_, err = a.Chat(ctx, "s1", "two")
-	require.NoError(t, err, "turn two")
-
-	undone, err := b.RewindSession(ctx, "s1", 1)
-	require.NoError(t, err, "the rewind")
-	require.Equal(t, 1, undone, "the rewind must remove turn two")
-	_, err = b.Chat(ctx, "s1", "replacement")
-	require.NoError(t, err, "the turn that replaces turn two")
-	turns, err := store.MaxTurn(ctx, "s1")
 	require.NoError(t, err)
-	require.Equal(t, 2, turns, "the session must have as many turns as the old copy")
-
-	_, err = a.Chat(ctx, "s1", "three")
-	require.NoError(t, err, "turn three on the other object")
-	seen := llmA.lastCall()
-	require.NotContains(t, seen, "reply to two", "the other object kept the rewound exchange")
-	require.Contains(t, seen, "reply to replacement", "the other object did not load the session as it now is")
-}
-
-// SessionHasUserTurnWithPrefix is embedder API: it reports whether a
-// session's live history holds a user message that starts with the prefix.
-// With storage, storage answers, so another agent object over the same store
-// answers the same as the one that wrote the turn. Without storage, the
-// in-memory session answers.
-func TestSessionHasUserTurnWithPrefix_ReadsTheLiveHistory(t *testing.T) {
-	store := turnStore(t)
-	a, _, b, _ := twoObjects(t, store)
-	ctx := context.Background()
-	_, err := a.Chat(ctx, "s1", "[req-1] look at the logs")
-	require.NoError(t, err, "a turn with a tagged message")
-
-	for name, ag := range map[string]*Agent{"the object that wrote it": a, "another object over the store": b} {
-		has, err := ag.SessionHasUserTurnWithPrefix(ctx, "s1", "[req-1]")
-		require.NoError(t, err, "%s: the read", name)
-		assert.True(t, has, "%s: the tagged turn is in the live history", name)
-		has, err = ag.SessionHasUserTurnWithPrefix(ctx, "s1", "[req-2]")
-		require.NoError(t, err, "%s: the read", name)
-		assert.False(t, has, "%s: no turn has the other prefix", name)
+	for _, q := range []string{"two", "three", "four", "five"} {
+		_, err = b.Chat(ctx, "s1", q)
+		require.NoError(t, err)
 	}
-	has, err := a.SessionHasUserTurnWithPrefix(ctx, "no-such-session", "[req-1]")
-	require.NoError(t, err, "a session that does not exist is not an error")
-	assert.False(t, has, "a session that does not exist holds no turn")
 
-	mem := NewAgent(nil, &gatedLLM{}, WithName("manager"))
-	_, err = mem.Chat(ctx, "m1", "[req-3] hello")
-	require.NoError(t, err, "a turn with no storage")
-	has, err = mem.SessionHasUserTurnWithPrefix(ctx, "m1", "[req-3]")
-	require.NoError(t, err, "the in-memory read")
-	assert.True(t, has, "without storage the in-memory session answers")
-}
-
-// A turn that Chat refuses because the store cannot load the session changed
-// nothing, so it counts no turn (as a refused resume and a compaction that
-// folds nothing count none): another agent object need not drop its copy.
-// The turn after the store answers counts one.
-func TestChat_ATurnRefusedOnAStandInCountsNoTurn(t *testing.T) {
-	ctx := context.Background()
-	sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	// a's copy holds one turn; the session has five.
+	res, err := a.CompactSession(ctx, "s1", CompactOptions{KeepTurns: 2})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = sqlite.Close() })
-	require.NoError(t, sqlite.SaveSession(ctx, &Session{ID: "s-count", AgentID: "a", Context: map[string]interface{}{}}))
-	require.NoError(t, sqlite.SaveMessage(ctx, "s-count", &Message{Role: "user", Content: "earlier"}, true))
-
-	store := &flakyLoadStore{SessionStore: sqlite}
-	store.down.Store(true)
-	cfg := DefaultConfig()
-	cfg.PatternConfig = DefaultPatternConfig()
-	cfg.PatternConfig.UseLLMClassifier = false
-	ag := NewAgent(&mockBackend{}, &simpleLLM{response: "hi"}, WithConfig(cfg), WithMemory(NewMemoryWithStore(store)))
-
-	_, err = ag.Chat(ctx, "s-count", "question")
-	require.ErrorIs(t, err, ErrSessionNotLoaded)
-	turns, err := sqlite.TurnCount(ctx, "s-count")
-	require.NoError(t, err)
-	assert.Zero(t, turns, "a refused turn was counted")
-
-	store.down.Store(false)
-	_, err = ag.Chat(ctx, "s-count", "question")
-	require.NoError(t, err)
-	turns, err = sqlite.TurnCount(ctx, "s-count")
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, turns, "the turn that ran was not counted once")
+	require.True(t, res.Compacted, "the compaction ran on a copy with nothing to fold")
+	require.Equal(t, 2, res.TurnsKept)
 }

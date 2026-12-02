@@ -1930,16 +1930,18 @@ func (e *StateMachineExecutor) result(state *machineState, output string, startT
 }
 
 // ErrNoEventLog is the reason a state machine is not walkable when one of its
-// agent states names an agent built without an event log. A state machine
-// relies on one turn at a time per session: a seat's step and the
-// conversation a person holds with that seat share a session. That rule is
-// the session lease (agent.Agent.HasEventLog), and the lease exists only with
-// an event log. validate refuses the machine before any state runs, at Execute
-// and at Resume, and CanWalk reports it to a host. The fix is to give every
-// agent the machine names an event log. How to do that is the host's to say:
-// the refusal ends with Config.EventLogRemedy, or with
-// DefaultEventLogRemedy when the host set none.
-var ErrNoEventLog = errors.New("a state machine needs an event log on every agent it runs: without one the session lease is off and two turns can run in one session")
+// agent states names an agent built without an event log
+// (agent.Agent.HasEventLog). A state machine relies on one turn at a time per
+// session: a seat's step and the conversation a person holds with that seat
+// share a session. That rule is the session lease, and an agent built with an
+// event log holds the lease on the log's store. The engine asks for the event
+// log and nothing less: an agent that holds the lease without a log
+// (agent.WithSessionLeases) is refused too. validate refuses the machine
+// before any state runs, at Execute and at Resume, and CanWalk reports it to a
+// host. The fix is to give every agent the machine names an event log. How to
+// do that is the host's to say: the refusal ends with Config.EventLogRemedy,
+// or with DefaultEventLogRemedy when the host set none.
+var ErrNoEventLog = errors.New("a state machine needs an event log on every agent it runs")
 
 // DefaultEventLogRemedy is how an embedder gives an agent an event log. The
 // ErrNoEventLog refusal ends with it when Config.EventLogRemedy is empty.

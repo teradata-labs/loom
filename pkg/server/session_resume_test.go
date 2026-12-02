@@ -658,3 +658,112 @@ func TestChat_NoExecutionLogKeepsTheMessagesOfATurnWhoseFirstSaveFailed(t *testi
 		})
 	}
 }
+
+// leaseOnlyAgent is the agent with the session lease held on the execution
+// log's store and no execution log (agent.WithSessionLeases): every turn
+// takes the lease, and nothing is recorded. The error-level lines of its
+// memory are returned.
+func (r resumeStores) leaseOnlyAgent(llm agent.LLMProvider) (*agent.Agent, *observer.ObservedLogs) {
+	cfg := agent.DefaultConfig()
+	cfg.PatternConfig = agent.DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	core, logs := observer.New(zapcore.ErrorLevel)
+	mem := agent.NewMemoryWithStore(r.sessions)
+	mem.SetLogger(zap.New(core))
+	ag := agent.NewAgent(nil, llm,
+		agent.WithConfig(cfg),
+		agent.WithName("resume-agent"),
+		agent.WithMemory(mem),
+		agent.WithSessionLeases(r.log),
+	)
+	return ag, logs
+}
+
+// The session lease is held for every turn when a lease store is attached,
+// with or without the execution log (agent.WithSessionLeases), and the lease
+// row references the session row. So the cases the execution-log tests above
+// cover hold with a lease store alone: a session with no row gets its row
+// before the lease is taken, and when the row cannot be created the turn is
+// refused with an error that names the missing row, not with the foreign key
+// failure of the lease statement.
+func TestChat_SessionLeaseWithoutExecutionLog_AMissingSessionRow(t *testing.T) {
+	ctx := context.Background()
+	storedContents := func(t *testing.T, stores resumeStores, id string) []string {
+		t.Helper()
+		got, err := stores.sessions.LoadSession(ctx, id)
+		require.NoError(t, err, "the session row exists")
+		require.NotNil(t, got, "the session row exists")
+		var contents []string
+		for _, m := range got.Messages {
+			contents = append(contents, m.Role+":"+m.Content)
+		}
+		return contents
+	}
+
+	t.Run("a new session first seen in an outage recovers", func(t *testing.T) {
+		stores := newResumeStores(t)
+		outage := &outageSessions{SessionStorage: stores.sessions}
+		outage.down.Store(true)
+		llm := &resumeLLM{script: []*llmtypes.LLMResponse{{Content: "answer one"}}}
+		ag, _ := resumeStores{sessions: outageCreatorSessions{outage}, log: stores.log}.leaseOnlyAgent(llm)
+
+		_, err := ag.Chat(ctx, "s-lease-outage", "first")
+		require.Error(t, err, "a turn during the outage fails")
+
+		outage.down.Store(false)
+		resp, err := ag.Chat(ctx, "s-lease-outage", "after recovery")
+		require.NoError(t, err, "the first turn after the store recovers runs: the row is created before the lease")
+		assert.Equal(t, "answer one", resp.Content, "the turn reached the model")
+		assert.Equal(t, []string{"user:after recovery", "assistant:answer one"}, storedContents(t, stores, "s-lease-outage"),
+			"the turn's messages are stored")
+	})
+
+	t.Run("one failed first save: the row is created before the lease", func(t *testing.T) {
+		stores := newResumeStores(t)
+		blip := &saveBlipSessions{SessionStorage: stores.sessions}
+		blip.failSaves.Store(1)
+		llm := &resumeLLM{script: []*llmtypes.LLMResponse{{Content: "answer one"}, {Content: "answer two"}}}
+		ag, logs := resumeStores{sessions: saveBlipCreatorSessions{blip}, log: stores.log}.leaseOnlyAgent(llm)
+
+		_, err := ag.Chat(ctx, "s-lease-blip", "first")
+		require.NoError(t, err, "turn 1 runs: the row is created before the lease")
+		_, err = ag.Chat(ctx, "s-lease-blip", "second")
+		require.NoError(t, err, "turn 2 runs")
+		assert.Equal(t, []string{"user:first", "assistant:answer one", "user:second", "assistant:answer two"},
+			storedContents(t, stores, "s-lease-blip"), "the stored messages must be those of both turns")
+		assert.Zero(t, logs.FilterMessageSnippet("could not create the missing row").Len(),
+			"no line may say that the row could not be created")
+	})
+
+	t.Run("the row cannot be created: the turn is refused and the error names the row", func(t *testing.T) {
+		stores := newResumeStores(t)
+		blip := &saveBlipSessions{SessionStorage: stores.sessions}
+		blip.failSaves.Store(1)
+		blip.createDown.Store(true)
+		llm := &resumeLLM{script: []*llmtypes.LLMResponse{{Content: "answer one"}, {Content: "answer two"}}}
+		ag, logs := resumeStores{sessions: saveBlipCreatorSessions{blip}, log: stores.log}.leaseOnlyAgent(llm)
+
+		_, err := ag.Chat(ctx, "s-lease-norow", "first")
+		require.Error(t, err, "turn 1 has no session row and is refused")
+		assert.ErrorIs(t, err, errSaveBlip, "the error must carry the store's own failure")
+		assert.ErrorContains(t, err, "creating the row of session s-lease-norow", "the error must name the missing row")
+		assert.NotContains(t, err.Error(), "FOREIGN KEY", "the turn must be refused before the lease statement fails on its reference")
+		assert.NotErrorIs(t, err, agent.ErrSessionBusy, "turn 1 is not refused as busy")
+		assert.Equal(t, 0, llm.calls, "a refused turn must not reach the model")
+		refused := logs.FilterMessageSnippet("could not create the missing row of a session; the session lease will fail")
+		require.Equal(t, 1, refused.Len(), "one error line must say why the lease will fail")
+		assert.Equal(t, "s-lease-norow", refused.All()[0].ContextMap()["session_id"], "the line must name the session")
+		assert.Zero(t, logs.FilterMessageSnippet("the messages of this turn will not be stored").Len(),
+			"with a lease store the turn does not run without its row")
+
+		// The store accepts writes again.
+		blip.createDown.Store(false)
+		blip.failSaves.Store(0)
+		_, err = ag.Chat(ctx, "s-lease-norow", "second")
+		require.NoError(t, err, "the turn after the failed writes runs")
+		_, err = ag.Chat(ctx, "s-lease-norow", "third")
+		require.NoError(t, err, "a later turn runs too")
+		assert.Equal(t, []string{"user:second", "assistant:answer one", "user:third", "assistant:answer two"},
+			storedContents(t, stores, "s-lease-norow"), "the stored messages must be those of the turns that ran")
+	})
+}

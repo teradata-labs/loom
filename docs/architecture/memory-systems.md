@@ -897,8 +897,10 @@ of two calls with the same ID gets a result.
 session is served as an empty stand-in. No turn runs on it (`Chat` returns
 `ErrSessionNotLoaded`), and no save writes it over the stored row. The turn
 that holds the session lease loads it again (`Memory.ReloadPendingSession`).
-With the execution log on, the lease row references the session row, so a new
-session first seen during the outage has no row to take a lease on. Before the
+With a session lease store (the execution log, or a lease store attached
+without it, `agent.WithSessionLeases`), the lease row references the session
+row, so a new session first seen during the outage has no row to take a lease
+on. Before the
 lease, the turn creates that row (`ensurePendingSessionRow`) when the store now
 answers that the session does not exist. The step asks with `SessionExists`
 and does not load the session; the lease holder loads it once, afterwards. It
@@ -910,7 +912,30 @@ loads: a store whose `SessionExists` wrongly answers "no row" keeps its
 stored session, and one warning line names the session. A store that cannot
 answer is left alone, and the lease attempt reports the failure. The step
 runs at every entry into the conversation loop (`holdSessionLease`), also
-without the execution log; there the turn then loads the row it created.
+without a lease store; there the turn then loads the row it created.
+
+**The turn count and a stand-in.** The session row counts its turns, and an
+agent object whose copy of a session is from another count drops it and loads
+the session again (`session_turns.go`). A stand-in is not a copy of the
+session, so the count never drops it: the turn holder replaces it
+(`Memory.ReloadPendingSession`). The count moves for every entry that takes
+the session, also one that is then refused with `ErrSessionNotLoaded`. With a
+lease store the count moves when the lease is taken and again when it is
+released. If the release count does not land after the take's count did (a
+store outage that begins during the turn), the object records its copy as
+current as of the count its own take produced (`endTurnCount`). Its next turn
+then keeps the copy, with the rows of the cut turn that the store refused,
+unless another holder ran a turn in the session in between: that turn moves
+the count, so the copy is dropped and the session is loaded from the store.
+The refused rows are in memory only: the model is shown them on later turns
+of that object, and nothing stores them afterwards. If the take's count does
+not land either, nothing is recorded. A copy the object already held is kept.
+A copy that the take dropped as stale and the turn loaded again has no
+recorded count, so the next turn loads the session again, without the refused
+rows. Without a lease store the turn is counted at its end only: a copy the
+object already held is kept, and the same limit holds for a copy the turn
+loaded again. `CountTurn` returns no error for a session with no row, so in
+that case the recorded count is one the store does not hold.
 
 **A failed first save.** A new session is saved when it is created, and that
 save creates its row. When the save fails (a locked or unreachable database),
@@ -918,12 +943,13 @@ the session is cached with no row. The failure is logged at error level with
 the session ID, and the session is marked (`rowPending`). It is a real
 session, not a stand-in. The turn creates the row before it writes anything
 else, in the same step as above (`ensurePendingSessionRow`), with or without
-the execution log, and the mark is cleared when the row exists. The lease row
+a lease store, and the mark is cleared when the row exists. The lease row
 and the message rows both reference the session row:
 
-- With the execution log on, the turn needs the row to take the lease. When
-  the row cannot be created, the turn is refused.
-- Without the execution log, the turn needs the row to store its messages.
+- With a lease store (the execution log, or `agent.WithSessionLeases`), the
+  turn needs the row to take the lease. When the row cannot be created, the
+  turn is refused, and the error names the missing row.
+- Without a lease store, the turn needs the row to store its messages.
   Before the step ran on this path, every message save of that turn failed on
   the foreign key with a warning, and the messages of the turn were never
   stored. When the row cannot be created, the turn still runs, one error line

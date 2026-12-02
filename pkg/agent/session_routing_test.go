@@ -56,72 +56,6 @@ func say(t *testing.T, store *SessionStore, ctx context.Context, session, role, 
 	}
 }
 
-// TestNobodyHoldsANewConversation is the invariant that makes this additive: a
-// conversation nothing has been handed to reads as unheld, so every existing
-// session behaves exactly as it did before routing existed.
-func TestNobodyHoldsANewConversation(t *testing.T) {
-	store, ctx := routingStore(t)
-
-	holding, err := store.Holding(ctx, "root")
-	if err != nil {
-		t.Fatalf("holding: %v", err)
-	}
-	if holding != "" {
-		t.Errorf("a fresh conversation reads as held by %q, want nobody", holding)
-	}
-}
-
-// TestHoldingIsHandedOverAndBack walks the only two transitions there are. The
-// hand-back has to return exactly the empty string rather than any other
-// sentinel, because that is what the delivery read tests for.
-func TestHoldingIsHandedOverAndBack(t *testing.T) {
-	store, ctx := routingStore(t)
-
-	if err := store.SetHolding(ctx, "root", "r1"); err != nil {
-		t.Fatalf("set holding: %v", err)
-	}
-	if got, _ := store.Holding(ctx, "root"); got != "r1" {
-		t.Errorf("holding = %q, want r1", got)
-	}
-
-	if err := store.SetHolding(ctx, "root", ""); err != nil {
-		t.Fatalf("release holding: %v", err)
-	}
-	if got, _ := store.Holding(ctx, "root"); got != "" {
-		t.Errorf("after release holding = %q, want nobody", got)
-	}
-}
-
-// TestHoldingSurvivesReopening is what makes a restart find the conversation
-// where it was left. Kept in the row rather than in memory precisely so that
-// closing the terminal does not silently return the user to the router.
-func TestHoldingSurvivesReopening(t *testing.T) {
-	dir := t.TempDir()
-	ctx := context.Background()
-
-	store, err := NewSessionStore(dir+"/routing.db", observability.NewNoOpTracer())
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	if err := store.SaveSession(ctx, &Session{ID: "root"}); err != nil {
-		t.Fatalf("save session: %v", err)
-	}
-	if err := store.SetHolding(ctx, "root", "r1"); err != nil {
-		t.Fatalf("set holding: %v", err)
-	}
-	_ = store.Close()
-
-	reopened, err := NewSessionStore(dir+"/routing.db", observability.NewNoOpTracer())
-	if err != nil {
-		t.Fatalf("reopen store: %v", err)
-	}
-	t.Cleanup(func() { _ = reopened.Close() })
-
-	if got, _ := reopened.Holding(ctx, "root"); got != "r1" {
-		t.Errorf("after reopen holding = %q, want r1", got)
-	}
-}
-
 // TestThreadInterleavesTheSessionsItIsGiven is the render rule. Two agents spoke
 // in one conversation and their rows live in different sessions, so the order on
 // screen can only come from the message id — which is one sequence across every
@@ -275,7 +209,6 @@ func TestThreadTagsComeFromTheCaller(t *testing.T) {
 		{name: "direct is in every thread", kind: types.SessionContextDirect, want: true},
 		{name: "coordinator is in every thread", kind: types.SessionContextCoordinator, want: true},
 		{name: "shared memory is in no thread", kind: types.SessionContextShared, want: false},
-		{name: "the usage of rewound turns is in no thread", kind: types.SessionContextRewound, want: false},
 		{name: "a host tag the caller did not name is out", kind: "host-report", want: false},
 		{name: "a host tag the caller named is in", kind: "host-report", kinds: hostKinds, want: true},
 		{name: "a host prefix the caller did not name is out", kind: "loop:run-1@1", want: false},
@@ -296,24 +229,4 @@ func TestThreadTagsComeFromTheCaller(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestHoldingReportsAStoreFailure: a lookup that failed is not "nobody holds
-// it". The router would answer a message that belongs to a run.
-func TestHoldingReportsAStoreFailure(t *testing.T) {
-	store, ctx := routingStore(t)
-	require.NoError(t, store.SetHolding(ctx, "root", "r1"), "set holding")
-
-	// The session is still there and owned; only the read of who holds it fails.
-	_, err := store.db.ExecContext(ctx, `ALTER TABLE sessions RENAME COLUMN holding TO holding_gone`)
-	require.NoError(t, err, "break the holding read")
-
-	holding, err := store.Holding(ctx, "root")
-	require.Error(t, err, "a failed read of who holds a conversation must be reported")
-	assert.Empty(t, holding, "a failed read must name nobody")
-
-	// A session with no row still reads as nobody, without an error.
-	holding, err = store.Holding(ctx, "no-such-session")
-	require.NoError(t, err, "a missing session is not a failure")
-	assert.Empty(t, holding, "a missing session is held by nobody")
 }

@@ -15,14 +15,12 @@
 package server
 
 // Delivery of messages injected into an agent's session by the multi-agent
-// plumbing (a worker's reply to its coordinator, a broadcast, a message to a
-// spawned agent). Injection runs Chat on a session another turn may already be
-// driving. With an event log configured, Chat refuses that with
-// agent.ErrSessionBusy instead of waiting (the session lease,
-// agent/session_lease.go), and the refusal happens before the turn touches the
-// conversation, so the same prompt can be offered again. Treating it like any
-// other Chat failure would acknowledge, or drop, a message that was never
-// delivered.
+// plumbing (a worker's reply to its coordinator, a broadcast). Injection runs
+// Chat on a session another turn may already be driving. With a session lease
+// store, Chat refuses that with agent.ErrSessionBusy instead of waiting,
+// and the refusal happens before the turn touches the conversation, so the
+// same prompt can be offered again. Treating it like any other Chat failure
+// would acknowledge a message that was never delivered.
 
 import (
 	"context"
@@ -52,9 +50,7 @@ type injectBusyPolicy struct {
 }
 
 // defaultInjectBusyPolicy waits long enough to outlast a lease a crashed
-// process left behind (it only expires after the lease TTL), plus a margin. A
-// queued message still refused after that is offered again by the queue
-// monitor; a bus message is lost.
+// process left behind (it only expires after the lease TTL), plus a margin.
 func defaultInjectBusyPolicy() injectBusyPolicy {
 	return injectBusyPolicy{
 		initial: 250 * time.Millisecond,
@@ -121,31 +117,16 @@ func (s *MultiAgentServer) acquireLLMSlot(ctx context.Context, timeout time.Dura
 // An error wrapping errInjectNotDelivered means the prompt never reached the
 // conversation; any other error comes from a turn that ran.
 func (s *MultiAgentServer) chatInjected(waitCtx, chatCtx context.Context, ag *agent.Agent, sessionID, prompt string, slotTimeout time.Duration) error {
-	return s.waitWhileBusy(waitCtx, func() error {
-		release, err := s.acquireLLMSlot(waitCtx, slotTimeout)
-		if err != nil {
-			return fmt.Errorf("%w: %w", errInjectNotDelivered, err)
-		}
-		defer release()
-		_, err = ag.Chat(chatCtx, sessionID, prompt)
-		return err
-	})
-}
-
-// waitWhileBusy runs turn, and runs it again with backoff for as long as it
-// is refused with agent.ErrSessionBusy, until the policy's total wait is spent
-// or waitCtx ends. Nothing is held between attempts. A turn still refused at
-// the end is reported as errInjectNotDelivered wrapping the refusal; any other
-// result of turn is returned as it is.
-//
-// chatInjected is the caller for turns that take an LLM slot. A caller whose
-// turns take no slot (a spawned agent's bus messages) calls this directly.
-func (s *MultiAgentServer) waitWhileBusy(waitCtx context.Context, turn func() error) error {
 	policy := s.injectPolicy()
 	deadline := time.Now().Add(policy.total)
 	delay := policy.initial
 	for {
-		err := turn()
+		release, err := s.acquireLLMSlot(waitCtx, slotTimeout)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errInjectNotDelivered, err)
+		}
+		_, err = ag.Chat(chatCtx, sessionID, prompt)
+		release()
 		if !errors.Is(err, agent.ErrSessionBusy) {
 			return err
 		}

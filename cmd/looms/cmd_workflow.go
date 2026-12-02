@@ -1109,6 +1109,21 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 	return rt, nil
 }
 
+// sqliteBackendAt is whether the storage backend built from cfg is the SQLite
+// file at dbPath. Both are open by the time it is asked, so both files exist.
+func sqliteBackendAt(cfg *loomv1.StorageConfig, dbPath string) bool {
+	if cfg.GetBackend() != loomv1.StorageBackendType_STORAGE_BACKEND_TYPE_SQLITE {
+		return false
+	}
+	backendPath := cfg.GetSqlite().GetPath()
+	if backendPath == "" {
+		backendPath = filepath.Join(loomconfig.GetLoomDataDir(), "loom.db")
+	}
+	a, errA := os.Stat(backendPath)
+	b, errB := os.Stat(dbPath)
+	return errA == nil && errB == nil && os.SameFile(a, b)
+}
+
 // workflowRegistryConfig is rc with the server-level settings of cfg that
 // `looms serve` also gives its registry: MaxTokens, the server's
 // llm.max_tokens, which an agent with no max_tokens of its own sends and
@@ -1153,11 +1168,14 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	}
 
 	// The storage backend `looms serve` uses. It keeps the decision layer's
-	// shadow rows and, when the run needs one, the execution log.
-	storageBackend, sbErr := backend.NewStorageBackend(context.Background(), config.BuildProtoStorageConfig(), tracer)
+	// shadow rows, the session lease (the lock that keeps a workflow turn and
+	// a served turn on one session from running together) and, when the run
+	// needs one, the execution log.
+	storageConfig := config.BuildProtoStorageConfig()
+	storageBackend, sbErr := backend.NewStorageBackend(context.Background(), storageConfig, tracer)
 	var migErr error
 	if sbErr != nil {
-		logger.Warn("Storage backend unavailable; decision shadow rows will not be persisted", zap.Error(sbErr))
+		logger.Warn("Storage backend unavailable; turns run unlocked and decision shadow rows will not be persisted", zap.Error(sbErr))
 	} else {
 		rt.closers = append(rt.closers, func() { _ = storageBackend.Close() })
 		// Migrate as `looms serve` does: a schema behind this binary makes
@@ -1172,10 +1190,18 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		return err
 	}
 
-	// Session store. With an execution log the sessions are the storage
-	// backend's, as in `looms serve`: the session lease row references the
-	// session row, so the two must be in one database.
+	// Session store, and the session lease. The lease row references the
+	// session's row, so the two must be in one database.
+	//
+	// With an execution log (every state machine, and every run when
+	// execution_log.enabled is set) the sessions are the storage backend's, as
+	// in `looms serve`, and the log's store holds the lease (agent.WithEventLog).
+	//
+	// Without one the sessions are in the SQLite file at dbPath, and the lease
+	// is held only when the storage backend is that same file. Otherwise the
+	// turns run unlocked, and that is said once.
 	var sessionStore agent.SessionStorage
+	var sessionLeases eventlog.SessionLeaseStore
 	if executionLog != nil {
 		sessionStore = storageBackend.SessionStorage()
 		if storageIsPostgres() {
@@ -1197,6 +1223,18 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		}
 		rt.closers = append(rt.closers, func() { _ = sqliteSessions.Close() })
 		sessionStore = sqliteSessions
+		switch {
+		case sbErr != nil:
+			// Already said above: the backend is unavailable.
+		case !sqliteBackendAt(storageConfig, dbPath):
+			logger.Warn("Session lease unavailable; turns run unlocked: the storage backend is not the database the workflow's sessions are in",
+				zap.String("session_database", dbPath))
+		default:
+			var leaseErr error
+			if sessionLeases, leaseErr = backend.SessionLeases(context.Background(), storageBackend); leaseErr != nil {
+				logger.Warn("Session lease unavailable; turns run unlocked. Run the storage migrations to hold one turn at a time per session", zap.Error(leaseErr))
+			}
+		}
 	}
 
 	// Initialize MCP manager if MCP servers are configured
@@ -1222,25 +1260,24 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	}
 
 	registry, err := agent.NewRegistry(workflowRegistryConfig(agent.RegistryConfig{
-		ConfigDir:     configDir,
-		DBPath:        dbPath,
-		MCPManager:    mcpManager,
-		LLMProvider:   llmProvider,
-		Logger:        logger,
-		Tracer:        tracer,
-		SessionStore:  sessionStore,
-		EventLogStore: executionLog,
+		ConfigDir:         configDir,
+		DBPath:            dbPath,
+		MCPManager:        mcpManager,
+		LLMProvider:       llmProvider,
+		Logger:            logger,
+		Tracer:            tracer,
+		SessionStore:      sessionStore,
+		EventLogStore:     executionLog,
+		SessionLeaseStore: sessionLeases,
 	}, config))
 	if err != nil {
 		return fmt.Errorf("failed to create agent registry: %w", err)
 	}
 	rt.registry = registry
 
-	// Decision-layer shadow store: the same storage backend `looms serve`
-	// uses, so shadow rows from workflow runs land where `loom decision
-	// report` reads. Without this an agent's decision layer would evaluate
-	// and trace its comparisons but persist none of them.
-	if sbErr == nil {
+	// Decision-layer shadow store: shadow rows from workflow runs land where
+	// `loom decision report` reads.
+	if storageBackend != nil {
 		if dsp, ok := storageBackend.(backend.DecisionShadowProvider); ok {
 			registry.SetDecisionShadowStore(dsp.DecisionShadowStore())
 		}

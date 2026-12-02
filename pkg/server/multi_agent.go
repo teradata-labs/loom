@@ -1906,7 +1906,9 @@ func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinat
 				// This triggers the coordinator to process the sub-agent's response and generate a synthesis.
 				// chatInjected holds an LLM slot only while Chat runs, and waits
 				// out a session another turn is driving (the user's own turn on
-				// the coordinator, or a lease left by a crashed process).
+				// the coordinator, or a lease left by a crashed process) for the
+				// inject policy's total; a session still busy after that has
+				// the message deferred below, not charged a delivery.
 				s.logger.Info("Coordinator calling Chat() for sub-agent response",
 					zap.String("coordinator", coordinatorID))
 				err = s.chatInjected(coordinatorCtx, turnIdentityCtx, coordinatorAgent, sessionID, injectedPrompt, 0) // #nosec -- intentional: background worker goroutine that must outlive request context; carries tenant identity only
@@ -1915,21 +1917,32 @@ func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinat
 					zap.Bool("has_error", err != nil))
 
 				if injectNotDelivered(err) {
-					// The prompt never reached the session. settleQueued puts
-					// the reply back for the queue monitor to offer again.
+					// The prompt never reached the session. Acknowledging would
+					// lose the sub-agent's reply for good; put it back so the
+					// queue monitor offers it again: deferred without counting
+					// when the session was busy, requeued under the queue's
+					// retry limit otherwise.
 					s.logger.Warn("Coordinator session unavailable; leaving sub-agent response for redelivery",
 						zap.String("coordinator", coordinatorID),
 						zap.String("from_agent", queueMsg.FromAgent),
 						zap.String("message_id", queueMsg.ID),
 						zap.Error(err))
-				} else if err != nil {
+					returnUndelivered(turnIdentityCtx, s.messageQueue, s.logger, queueMsg.ID, err) // #nosec -- intentional: background worker goroutine that must outlive request context
+					continue
+				}
+				if err != nil {
 					s.logger.Warn("Failed to inject sub-agent response to coordinator",
 						zap.String("coordinator", coordinatorID),
 						zap.String("from_agent", queueMsg.FromAgent),
 						zap.Error(err))
 				}
 
-				settleQueued(turnIdentityCtx, s.messageQueue, s.logger, queueMsg.ID, err) // #nosec -- intentional: background worker goroutine that must outlive request context
+				// Acknowledge the message
+				if ackErr := s.messageQueue.Acknowledge(turnIdentityCtx, queueMsg.ID); ackErr != nil { // #nosec -- intentional: background worker goroutine that must outlive request context
+					s.logger.Warn("Failed to acknowledge message",
+						zap.String("message_id", queueMsg.ID),
+						zap.Error(ackErr))
+				}
 			}
 		}
 	})
@@ -2266,7 +2279,21 @@ func (s *MultiAgentServer) processCoordinatorBroadcastMessages(
 					zap.String("coordinator", coordinatorID))
 				return
 			}
-			// A broadcast has no queue behind it to redeliver from.
+			// A broadcast is not redelivered by a queue of its own, so a busy
+			// one is put on the message queue.
+			if errors.Is(err, agent.ErrSessionBusy) && s.messageQueue != nil {
+				// Busy past the wait: queued, delivered when the session is
+				// free, never charged a delivery for the busy refusals.
+				if qErr := queueBroadcast(turnIdentityContext(ctx), s.messageQueue, coordinatorID, msg.FromAgent, busMsg.topic, content); qErr == nil {
+					s.logger.Info("Broadcast queued: the coordinator's session is busy past the wait",
+						zap.String("coordinator", coordinatorID),
+						zap.String("from_agent", msg.FromAgent),
+						zap.String("topic", busMsg.topic))
+					continue
+				} else {
+					err = fmt.Errorf("%w; queueing it: %w", err, qErr)
+				}
+			}
 			s.logger.Error("Broadcast message dropped: the coordinator's session stayed unavailable",
 				zap.String("coordinator", coordinatorID),
 				zap.String("from_agent", msg.FromAgent),
@@ -2289,28 +2316,41 @@ func (s *MultiAgentServer) processCoordinatorBroadcastMessages(
 	}
 }
 
-// settleQueued settles a queued message after the delivery it was dequeued
-// for. The coordinator's reply loop and a workflow sub-agent's message loop
-// call it once per dequeued message.
-//
-// A message that never reached the session (injectNotDelivered: the session
-// stayed busy, no LLM slot, or the worker is stopping) goes back to the queue
-// with ReturnUndelivered, which does not spend the message's retry budget:
-// nothing was tried. The queue monitor offers it again. Anything else is
-// acknowledged: the turn ran, and a turn that failed would fail again.
-//
-// A bare agent.ErrSessionBusy is treated like a not-delivered error, so a
-// caller that passes Chat's own error gets the same result.
-func settleQueued(ctx context.Context, q *communication.MessageQueue, logger *zap.Logger, id string, turnErr error) {
-	if injectNotDelivered(turnErr) || errors.Is(turnErr, agent.ErrSessionBusy) {
-		if err := q.ReturnUndelivered(ctx, id); err != nil {
-			logger.Error("Message could not be returned to the queue and is lost",
+// returnUndelivered puts a queued message the session did not hear back for
+// the queue monitor to offer again. A session busy with another turn has not
+// heard it: it is deferred, without counting against its retries, since a
+// busy session is not a failed attempt; a busy session never uses up a
+// message's retries. Any other reason the prompt never arrived counts as a
+// delivery, and the queue's retry limit bounds how often that happens.
+// queueBroadcast hands a broadcast the session could not take now to the
+// durable queue, so it is delivered when the session is free. A bus message,
+// once read, cannot be put back on the bus, and a session busy with a long
+// turn outlasts the inject policy's wait; dropping the broadcast then would
+// lose it, so it joins the queue, where a busy session never uses up a
+// message. The queued path renders it as a message from its sender; the
+// topic rides in the text and the metadata.
+func queueBroadcast(ctx context.Context, q *communication.MessageQueue, toAgent, fromAgent, topic, content string) error {
+	return q.Enqueue(ctx, &communication.QueueMessage{
+		ToAgent:     toAgent,
+		FromAgent:   fromAgent,
+		MessageType: "broadcast",
+		Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{
+			Value: []byte(fmt.Sprintf("[BROADCAST on topic '%s']:\n\n%s", topic, content))}},
+		Metadata: map[string]string{"topic": topic},
+	})
+}
+
+func returnUndelivered(ctx context.Context, q *communication.MessageQueue, logger *zap.Logger, id string, cause error) {
+	if errors.Is(cause, agent.ErrSessionBusy) {
+		if err := q.Defer(ctx, id); err != nil {
+			logger.Error("Session busy and the message could not be deferred; it is lost",
 				zap.String("message_id", id), zap.Error(err))
 		}
 		return
 	}
-	if err := q.Acknowledge(ctx, id); err != nil {
-		logger.Warn("Failed to acknowledge message", zap.String("message_id", id), zap.Error(err))
+	if err := q.Requeue(ctx, id); err != nil {
+		logger.Error("Message could not be requeued and is lost",
+			zap.String("message_id", id), zap.Error(err))
 	}
 }
 
@@ -2414,8 +2454,8 @@ done:
 			sub.Topic, msg.FromAgent, content)
 
 		// Inject message on a context carrying the worker's tenant identity but
-		// not its cancellation (see processCoordinatorBroadcastMessages). A busy
-		// session is waited out; the LLM slot is held only while a Chat runs.
+		// not its cancellation, and wait out a busy session (see
+		// processCoordinatorBroadcastMessages).
 		err := s.chatInjected(ctx, turnIdentityContext(ctx), subAgent, sessionID, injectedPrompt, 30*time.Second)
 
 		if injectNotDelivered(err) {
@@ -2424,7 +2464,17 @@ done:
 					zap.String("sub_agent", subAgentID))
 				return
 			}
-			// A broadcast has no queue behind it to redeliver from.
+			if errors.Is(err, agent.ErrSessionBusy) && s.messageQueue != nil {
+				if qErr := queueBroadcast(turnIdentityContext(ctx), s.messageQueue, subAgentID, msg.FromAgent, sub.Topic, content); qErr == nil {
+					s.logger.Info("Broadcast queued: the sub-agent's session is busy past the wait",
+						zap.String("sub_agent", subAgentID),
+						zap.String("from_agent", msg.FromAgent),
+						zap.String("topic", sub.Topic))
+					continue
+				} else {
+					err = fmt.Errorf("%w; queueing it: %w", err, qErr)
+				}
+			}
 			s.logger.Error("Broadcast message dropped: the sub-agent's session stayed unavailable",
 				zap.String("sub_agent", subAgentID),
 				zap.String("from_agent", msg.FromAgent),
@@ -2833,11 +2883,10 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 						// The prompt never reached the session (busy, or the
 						// worker is stopping). The messages are in flight and
 						// nothing else returns them, so put them back for the
-						// queue monitor to offer again. The worker's context
-						// may be cancelled; the return must still land.
-						returnCtx := turnIdentityContext(ctx)
+						// queue monitor to offer again.
+						requeueCtx := turnIdentityContext(ctx)
 						for _, msgID := range messageIDs {
-							settleQueued(returnCtx, s.messageQueue, s.logger, msgID, err)
+							returnUndelivered(requeueCtx, s.messageQueue, s.logger, msgID, err)
 						}
 						s.logger.Warn("Sub-agent session unavailable; left messages for redelivery",
 							zap.String("agent", agentID),

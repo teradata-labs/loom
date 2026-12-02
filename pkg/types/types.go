@@ -92,13 +92,6 @@ const (
 	// SessionContextShared indicates message is visible across sessions
 	// (e.g., sub-agent response visible in both coordinator and direct sessions)
 	SessionContextShared SessionContext = "shared"
-
-	// SessionContextRewound marks the row that keeps what rewound turns
-	// billed. A rewind deletes the turns' messages; their cost and tokens
-	// stay on this row so sums over a session's messages do not lose them.
-	// The row is folded and is in no turn, so no conversation load returns
-	// it. Session stores write it in their rewind (agent.Rewinder).
-	SessionContextRewound SessionContext = "rewound"
 )
 
 // Message represents a single message in the conversation.
@@ -123,6 +116,11 @@ type Message struct {
 	// persistence — lands in the store's thinking_content). Never sent to
 	// the provider; the wire form is ThinkingBlocks.
 	Thinking string
+
+	// StopReason is why the provider ended the reply this message was made
+	// from (end_turn, tool_use, max_tokens, ...). Stored for reading a session
+	// back; never sent to a provider.
+	StopReason string
 
 	// ThinkingBlocks carries the assistant's extended-thinking blocks for
 	// replay: always within the turn (tool-loop continuations), and on a

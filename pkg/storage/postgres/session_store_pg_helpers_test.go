@@ -15,24 +15,20 @@
 package postgres
 
 import (
-	"context"
 	"fmt"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/stretchr/testify/require"
 
-	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/observability"
 )
 
-// These helpers have no build tag. The session store tests for rewind, the
-// turn count, holding, the task list and owner reads use them, so those tests
-// run in the ordinary CI gate (which sets TEST_POSTGRES_URL) and skip without
-// it, through migratedAdminPool. The integration-tagged helpers in
-// rls_integration_test.go do the same work for the older tagged tests.
+// These helpers have no build tag. The session store tests for the task list
+// and owner reads use them, so those tests run in the ordinary CI gate (which
+// sets TEST_POSTGRES_URL) and skip without it, through migratedAdminPool. The
+// integration-tagged helpers in rls_integration_test.go do the same work for
+// the older tagged tests.
 
 // newPGTestSessionStore is a SessionStore on pool with a no-op tracer.
 func newPGTestSessionStore(pool *pgxpool.Pool) *SessionStore {
@@ -47,20 +43,4 @@ var testUIDSeq atomic.Int64
 // see each other's rows.
 func testUID(prefix string) string {
 	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixNano(), testUIDSeq.Add(1))
-}
-
-// saveTestSession saves a session owned by userID and deletes it, as that
-// user, when the test ends. It returns sessionID.
-func saveTestSession(t *testing.T, store *SessionStore, userID, sessionID, agentID string) string {
-	t.Helper()
-	ctx := ContextWithUserID(context.Background(), userID)
-	now := time.Now().UTC()
-	require.NoError(t, store.SaveSession(ctx, &agent.Session{
-		ID: sessionID, AgentID: agentID, UserID: userID, CreatedAt: now, UpdatedAt: now,
-	}), "save the test session of user %s", userID)
-	t.Cleanup(func() {
-		// Best effort: the test has its result already.
-		_ = store.DeleteSession(ContextWithUserID(context.Background(), userID), sessionID)
-	})
-	return sessionID
 }

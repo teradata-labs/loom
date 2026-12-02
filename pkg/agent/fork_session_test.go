@@ -216,27 +216,3 @@ func TestAForkDoesNotCopyAToolCallWithoutItsResult(t *testing.T) {
 	require.NoError(t, err, "read the parent")
 	assert.Len(t, parentRows, 11, "the parent must be left as it was")
 }
-
-// The row that keeps the usage of rewound turns belongs to the parent: a fork
-// does not copy it.
-func TestAForkDoesNotCopyTheUsageOfRewoundTurns(t *testing.T) {
-	ctx := context.Background()
-	store, err := NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
-	require.NoError(t, err, "open the store")
-	t.Cleanup(func() { _ = store.Close() })
-	forkParent(t, store, ctx)
-	require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "user", Content: "step 3"}, true), "user row")
-	require.NoError(t, store.SaveMessage(ctx, "parent", &Message{Role: "assistant", Content: "done 3",
-		Model: "model-a", CostUSD: 0.5, InputTokens: 10, OutputTokens: 5}, false), "billed row")
-	_, err = store.TruncateFrom(ctx, "parent", 3)
-	require.NoError(t, err, "rewind turn 3")
-
-	a := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection())
-	require.NoError(t, a.ForkSession(ctx, "parent", "fork"), "fork")
-	rows, err := store.ListMessagesBySeqRange(ctx, "fork", 0, 1<<62)
-	require.NoError(t, err, "read the fork")
-	assert.Len(t, rows, 8, "the fork holds the two turns and nothing else")
-	for _, m := range rows {
-		assert.NotEqual(t, RewoundUsageContent, m.Content, "the fork copied the parent's usage row")
-	}
-}

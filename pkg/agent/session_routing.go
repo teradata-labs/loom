@@ -16,8 +16,6 @@ package agent
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -45,13 +43,13 @@ type ThreadKinds struct {
 // holds is whether a message with this session_context belongs in a thread.
 // The framework's own contexts are fixed: a message with no context, a direct
 // one and a coordinator one are in every thread; a shared one (another
-// agent's memory) and the usage row of rewound turns are in none. Any other
-// value is the host's, and is in when k names it.
+// agent's memory) is in none. Any other value is the host's, and is in when
+// k names it.
 func (k ThreadKinds) holds(c types.SessionContext) bool {
 	switch c {
 	case "", types.SessionContextDirect, types.SessionContextCoordinator:
 		return true
-	case types.SessionContextShared, types.SessionContextRewound:
+	case types.SessionContextShared:
 		return false
 	}
 	for _, exact := range k.Exact {
@@ -139,52 +137,4 @@ func messageSeq(id string) int64 {
 		return -1
 	}
 	return n
-}
-
-// SetHolding records which run has a conversation. An empty runID hands it back.
-func (s *SessionStore) SetHolding(ctx context.Context, sessionID, runID string) error {
-	ctx, span := s.tracer.StartSpan(ctx, "session_store.set_holding")
-	defer s.tracer.EndSpan(span)
-	span.SetAttribute("session_id", sessionID)
-	span.SetAttribute("holding", runID)
-
-	if owned, err := s.ownsSession(ctx, sessionID); err != nil {
-		return err
-	} else if !owned {
-		return fmt.Errorf("session %s not found", sessionID)
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE sessions SET holding = ? WHERE id = ? AND user_id = ?`,
-		runID, sessionID, storeUserID(ctx))
-	return err
-}
-
-// Holding returns the run that has this conversation, or "" for nobody — which
-// means the conversation's own agent answers. A session with no row, or one
-// the caller does not own, reads as nobody. A store failure is returned: the
-// router must not read a failed lookup as "nobody holds it" and answer a
-// message that belongs to a run.
-func (s *SessionStore) Holding(ctx context.Context, sessionID string) (string, error) {
-	if owned, err := s.ownsSession(ctx, sessionID); err != nil {
-		return "", err
-	} else if !owned {
-		return "", nil
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var holding string
-	err := s.db.QueryRowContext(ctx,
-		`SELECT COALESCE(holding, '') FROM sessions WHERE id = ? AND user_id = ?`,
-		sessionID, storeUserID(ctx)).Scan(&holding)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil // absent reads as nobody holding it
-	}
-	if err != nil {
-		return "", fmt.Errorf("read who holds session %s: %w", sessionID, err)
-	}
-	return holding, nil
 }

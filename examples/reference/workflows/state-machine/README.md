@@ -25,10 +25,10 @@ looms workflow run workflows/note-and-check.yaml
 
 ## What `looms workflow run` gives a state machine
 
-- **An execution log on every agent.** A state machine runs one turn at a
-  time in each session. That rule is the session lease, and the lease needs
-  the execution log. For a state machine, `looms workflow run` turns the log
-  on with no setting. The log is in the storage backend of `looms.yaml`, and
+- **An execution log on every agent.** A state machine refuses an agent
+  that has no execution log. It runs one turn at a time in each session, and
+  the log's store holds the lock for that (the session lease). For a state
+  machine, `looms workflow run` turns the log on with no setting. The log is in the storage backend of `looms.yaml`, and
   the sessions of the run are in the same backend. On Postgres, give `--user`.
 - **The agents' tools.** A tool state, an edge hook and a computed
   destination call a tool of one of the workflow's own agents. The call goes

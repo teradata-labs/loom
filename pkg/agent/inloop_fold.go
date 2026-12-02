@@ -284,19 +284,45 @@ func (sm *SegmentedMemory) ApplyFoldReply(ctx context.Context, summary string) (
 	return true, estimate
 }
 
-// dropThinkingLocked removes every thinking block the context holds. A block
-// is signed over what preceded it when the model made it, and a provider that
-// checks the binding (claude-fable-5) refuses a request that replays it on
-// anything else. A committed fold rewrites what precedes the rows it keeps, so
-// it drops their blocks. The rows keep their words and their tool calls, and
-// the window estimate is taken from the compile, so it follows. The turn is
-// recorded (foldedTurn): the rows of the turn in flight now call tools without
-// a block, which one provider form does not accept with thinking on
-// (FoldedThisTurn). Must hold lock.
-func (sm *SegmentedMemory) dropThinkingLocked() {
+// DropThinking removes every thinking block the context holds.
+//
+// A block is replay material for the request that follows the one it was made
+// on, and it is signed over what preceded it: the system prompt, the tool list
+// and every message before it. Once any of that has changed the block belongs
+// to a conversation that no longer exists, and a provider that checks the
+// binding (claude-fable-5) refuses the whole request. Two things change it. A
+// fold rewrites the messages, so a committed fold drops the blocks of the rows
+// it keeps (dropThinkingLocked). Anything else — a tool list that changed
+// mid-turn, a system prompt that did — is known only to the provider, so its
+// refusal drops them (chatWithRetry), through this method. The rows keep
+// their words and their tool calls: only the reasoning that led to them goes,
+// and the model reasons again from what it reads. The window estimate is
+// taken from the compile, so it follows.
+//
+// It does not record the turn as folded (FoldedThisTurn): the provider that
+// refused the block is sent the same request without it, and a request it
+// then accepts needs no change to its thinking setting.
+func (sm *SegmentedMemory) DropThinking() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.clearThinkingLocked()
+}
+
+// clearThinkingLocked removes every thinking block the context holds and
+// nothing else. Must hold lock.
+func (sm *SegmentedMemory) clearThinkingLocked() {
 	for i := range sm.contextMessages {
 		sm.contextMessages[i].ThinkingBlocks = nil
 	}
+}
+
+// dropThinkingLocked is what a committed fold does to the thinking blocks: it
+// removes them (clearThinkingLocked) and records the turn (foldedTurn). The
+// rows of the turn in flight now call tools without a block, which one
+// provider form does not accept with thinking on (FoldedThisTurn). Must hold
+// lock.
+func (sm *SegmentedMemory) dropThinkingLocked() {
+	sm.clearThinkingLocked()
 	sm.foldedTurn = sm.currentTurnLocked()
 }
 

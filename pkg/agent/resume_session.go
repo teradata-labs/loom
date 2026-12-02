@@ -102,23 +102,6 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	}
 	defer releaseLease()
 	defer func() { retErr = leaseLostError(ctx, retErr) }()
-	// The resumed turn counts as a turn, and starts from a current copy of the
-	// session (session_turns.go), as in Chat and ResumeChat. Another agent
-	// object may have taken a turn since this object loaded its copy; resumed
-	// on the old copy, the crashed turn's words are not there. A resume
-	// counts only once it passes its refusals (parked, batch not saved,
-	// nothing to resume, not recorded) and starts to change the session: a
-	// refusal changes nothing, so other agent objects need not reload. A
-	// resume that stops at an ExecutionGap before it writes a row of the
-	// batch changes nothing either, and counts none. Once it runs, the count
-	// is written before the lease is released, on every way out.
-	a.freshCopy(ctx, sessionID)
-	ran := false
-	defer func() {
-		if ran {
-			a.countTurn(ctx, sessionID)
-		}
-	}()
 
 	ctx, span := a.tracer.StartSpan(ctx, "agent.conversation.resume_session")
 	defer a.tracer.EndSpan(span)
@@ -181,7 +164,6 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	}
 	if unansweredTurnTail(msgs) {
 		span.AddEvent("resume_session.unanswered_turn", nil)
-		ran = true
 		return a.finishResumedTurn(ctx, agentCtx, sess, handleCollector, &parkedAgain)
 	}
 
@@ -196,8 +178,13 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// decision, so the turn just continues, exactly like ResumeChat. (The
 	// batch's step may already be pruned, since its rows are durable.)
 	if len(rowless) == 0 {
+		// A batch a tool ended has no reply to wait for: that turn finished
+		// when the tool ended it, and there is nothing to resume.
+		if batchEndedBy(sess) != "" {
+			span.AddEvent("resume_session.turn_ended", nil)
+			return nil, ErrNothingParked
+		}
 		span.AddEvent("resume_session.batch_complete", nil)
-		ran = true
 		return a.finishResumedTurn(ctx, agentCtx, sess, handleCollector, &parkedAgain)
 	}
 	step, eventPositions, recorded := recordedStepForBatch(events, batch)
@@ -205,8 +192,6 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 		span.AddEvent("resume_session.not_recorded", nil)
 		return nil, fmt.Errorf("session %s: %w", sessionID, ErrTurnNotRecorded)
 	}
-	// Past every refusal: from here the resume writes the batch's rows.
-	ran = true
 	span.SetAttribute("resume.step_index", step)
 
 	// The same recovery orchestrator the loop and ResumeChat give a batch, so
@@ -245,9 +230,6 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// store query_tool_result calls. This loom stores them.
 	var neverAttempted []ToolCall
 	var neverAttemptedPositions, neverAttemptedEventPositions []int
-	// wrote says a row of the batch was written: a gap met before that
-	// leaves the session as it was, and the resume counts no turn.
-	wrote := false
 	for j, call := range rowless {
 		eventPos := eventPositions[positions[j]]
 		intentEvt, resultEvt := findEventPair(events, step, eventPos)
@@ -267,7 +249,6 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 			if err != nil {
 				return nil, fmt.Errorf("backfilling call %s from recorded result: %w", call.ID, err)
 			}
-			wrote = true
 			if !persisted {
 				st.rowNotPersisted = true
 			}
@@ -277,11 +258,6 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 			// FindExecutionGap, the same function ResolveExecutionGap
 			// uses, so the gap resume reports is the gap resolve-gap resolves.
 			if gap := FindExecutionGap(sess, events); gap != nil {
-				if !wrote {
-					// Nothing of the batch was written: like a refusal,
-					// the resume changed nothing and counts no turn.
-					ran = false
-				}
 				return nil, gap
 			}
 			return nil, fmt.Errorf("internal: call %s at position %d has an intent but no result and FindExecutionGap did not report it", call.ID, eventPos)
@@ -326,6 +302,31 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// are durable.
 	a.pruneStepIfResolved(ctx, sessionID, step, !st.rowNotPersisted)
 
+	// A call of the batch that ended the turn (EndsTurnKey) ends it here,
+	// whether it ran now or before the crash, as on the parked path: the
+	// model is not asked for anything more, and the turn's words are the ones
+	// said with the batch.
+	endedBy := st.endedBy
+	if endedBy == "" {
+		endedBy = batchEndedBy(sess)
+	}
+	if endedBy != "" {
+		span.AddEvent("resume_session.turn_ended", map[string]interface{}{"ended_by": endedBy})
+		response := &Response{
+			Content: batch.Content,
+			Metadata: map[string]interface{}{
+				"turns":           0,
+				"tool_executions": len(rowless),
+				"ended_by":        endedBy,
+			},
+		}
+		a.pruneFinishedTurn(ctx, sessionID, false)
+		if perr := a.memory.PersistSession(ctx, sess); perr != nil {
+			zap.L().Warn("failed to persist session after resume", zap.String("session_id", sessionID), zap.Error(perr))
+		}
+		return response, nil
+	}
+
 	return a.finishResumedTurn(ctx, agentCtx, sess, handleCollector, &parkedAgain)
 }
 
@@ -351,12 +352,9 @@ func (a *Agent) finishResumedTurn(ctx context.Context, agentCtx *agentContext, s
 	// runConversationLoop never appends its own final assistant message, so
 	// every caller must (as Chat and ResumeChat do). Without it the batch
 	// never reaches a terminal state and a second resume would re-run the loop.
-	//
-	// A turn a tool ended has no final call, as in chat(): its words were
-	// stored with the call that ended it, and that row also carried what the
-	// turn's earlier calls left unbilled. A second row here would store the
-	// words twice and count that call's cost twice. The reply is then not
-	// reported as persisted, so pruneFinishedTurn keeps the turn's events.
+	// A turn a tool ended is the exception on every path: it has no final
+	// call, its words were stored with the call that ended it, and that step
+	// was pruned when its rows proved durable.
 	replyPersisted := false
 	if _, ended := response.Metadata["ended_by"]; !ended {
 		row := response.rowUsage() // the final call's usage, with what the turn left unbilled
@@ -734,10 +732,6 @@ func (a *Agent) ResolveExecutionGap(ctx context.Context, sessionID string, outco
 	}
 	defer releaseLease()
 	defer func() { retErr = leaseLostError(ctx, retErr) }()
-
-	// The gap is found on the session's rows: read them from a current copy.
-	// Resolving writes only the event log, so it counts no turn.
-	a.freshCopy(ctx, sessionID)
 
 	ctx, span := a.tracer.StartSpan(ctx, "agent.conversation.resolve_execution_gap")
 	defer a.tracer.EndSpan(span)

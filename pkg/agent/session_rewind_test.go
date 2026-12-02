@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 package agent
 
 import (
@@ -230,5 +231,37 @@ func TestRewindSession_EmptySessionIsANoOp(t *testing.T) {
 	}
 	if undone != 0 {
 		t.Errorf("expected 0 turns undone, got %d", undone)
+	}
+}
+
+// TestRewindSession_SeveralTurnsGoTogether: undoing two of three turns removes
+// both, every row of each, and leaves the first exactly as it was.
+func TestRewindSession_SeveralTurnsGoTogether(t *testing.T) {
+	store, ctx := rewindStore(t)
+	exchange(t, store, ctx, "first")
+	exchange(t, store, ctx, "second")
+	exchange(t, store, ctx, "third")
+
+	ag := NewAgent(&mockBackend{}, nil, WithName("rewind"), WithMemory(NewMemoryWithStore(store)))
+	undone, err := ag.RewindSession(ctx, "s", 2)
+	if err != nil {
+		t.Fatalf("rewind: %v", err)
+	}
+	if undone != 2 {
+		t.Fatalf("undone = %d, want 2", undone)
+	}
+	msgs, err := store.LoadMessages(ctx, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"first", "tool output for first", "reply to first"}
+	got := contents(msgs)
+	if len(got) != len(want) {
+		t.Fatalf("history after rewind = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("history after rewind = %q, want %q", got, want)
+		}
 	}
 }

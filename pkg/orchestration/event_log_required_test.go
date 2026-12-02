@@ -27,9 +27,9 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 )
 
-// A state machine runs one turn at a time per session only under the session
-// lease, and the lease exists only with an event log. A machine whose agent
-// has no event log is refused before any state runs: by CanWalk, at Execute,
+// A state machine runs one turn at a time per session under the session
+// lease, and it takes the event log as its proof of the lease. A machine whose
+// agent has no event log is refused before any state runs: by CanWalk, at Execute,
 // and at Resume. The error ends with the host's remedy: DefaultEventLogRemedy
 // for an embedder, or the text the host set (looms serve names its config
 // key). With an event log the same machine walks.
