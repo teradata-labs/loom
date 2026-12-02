@@ -4,7 +4,7 @@
 
 **Status**: ⚠️ Partial. The engine walks, parks and resumes a machine, with tests, in `pkg/orchestration`. A parked run can be resumed only by `looms workflow resume`; `looms serve` and its scheduler keep no checkpoint. See [Limitations](#limitations).
 
-**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration` passes with no race reported; the package's statement coverage is 85.9% (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
+**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration` passes with no race reported; the package's statement coverage is 86.3% (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
 
 A `state-machine` workflow is a graph of named states. A run walks it: it runs a state, reads the signal the state ends with, looks the signal up in the state's `route` table, and goes to the state the route names. The same state may be visited any number of times. A move is a map lookup: it makes no LLM call. Models run only inside agent states.
 
