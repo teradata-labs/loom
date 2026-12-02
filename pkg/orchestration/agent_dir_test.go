@@ -89,7 +89,10 @@ func lookOnce(t *testing.T, built, run, agentDir string, vars map[string]string)
 	store := machineStore(t)
 	model := &looksAround{}
 	seat := machineAgent(t, "looker", store, model)
-	seat.RegisterTool(builtin.NewShellExecuteTool(built))
+	// Placed: with no agent_dir, the seat's command starts where its tools
+	// were built, as its read does. A shell that is not placed starts in
+	// LOOM_SANDBOX_DIR.
+	seat.RegisterTool(builtin.NewPlacedShellExecuteTool(built))
 	seat.RegisterTool(builtin.NewFileReadTool(built))
 	// The folders placed made are the ones this host allows.
 	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(),

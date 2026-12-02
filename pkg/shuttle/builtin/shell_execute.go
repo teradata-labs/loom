@@ -53,7 +53,7 @@ const (
 // With session-based path restrictions for security.
 type ShellExecuteTool struct {
 	baseDir        string   // Base directory for resolving relative paths
-	placed         bool     // Built with a base directory: commands start there
+	placed         bool     // Built by NewPlacedShellExecuteTool: commands start in baseDir
 	loomDataDir    string   // LOOM_DATA_DIR for boundary checking
 	restrictWrites bool     // Enforce write restrictions (default: true)
 	restrictReads  string   // Read restriction level: "session" or "all_sessions"
@@ -87,23 +87,18 @@ func ShellJail() *shelljail.Runner { return defaultJail.Load() }
 var testHookAfterWorkingDirCheck func()
 
 // NewShellExecuteTool creates a new shell execution tool.
-// A tool built with a baseDir starts its commands there: whoever builds the
-// tool says where its agent works. Built with none, commands start in
-// LOOM_SANDBOX_DIR and relative paths resolve against the current directory.
+// baseDir is where a relative working_dir resolves; empty means the current
+// directory. Commands start in LOOM_SANDBOX_DIR unless the call or the turn
+// names a directory, whatever baseDir is, and a session's commands may run in
+// LOOM_SANDBOX_DIR and in the temp directory. A host that wants a tool that
+// starts in its own directory builds it with NewPlacedShellExecuteTool.
 // Defaults: restrictWrites=true, restrictReads="session"
 func NewShellExecuteTool(baseDir string) *ShellExecuteTool {
-	placed := baseDir != ""
-	if placed {
-		// Absolute, so it is the same place wherever it is resolved from.
-		if abs, err := filepath.Abs(baseDir); err == nil {
-			baseDir = abs
-		}
-	} else {
+	if baseDir == "" {
 		baseDir, _ = os.Getwd()
 	}
 	return &ShellExecuteTool{
 		baseDir:        baseDir,
-		placed:         placed,
 		loomDataDir:    os.Getenv("LOOM_DATA_DIR"), // Will be set from config in agent initialization
 		restrictWrites: true,                       // Default to restricted writes
 		restrictReads:  "session",                  // Default to session-only reads
@@ -112,7 +107,34 @@ func NewShellExecuteTool(baseDir string) *ShellExecuteTool {
 	}
 }
 
-// Allow lets a placed tool run commands in more folders than its own.
+// NewPlacedShellExecuteTool creates a shell execution tool that works in dir:
+// whoever builds the tool says where its agent works. A host calls it for an
+// agent that has a folder of its own, as looms serve does for the weaver.
+//
+// A placed tool starts its commands in dir when the call and the turn name no
+// directory, and a relative working_dir is beneath dir. In a session it may
+// run in LOOM_DATA_DIR, in dir, in the folders given with Allow and in the
+// turn's directory, and not in LOOM_SANDBOX_DIR or the temp directory: the
+// sandbox is one value for the process, and two agents for two places can
+// live in it. dir is made absolute, so it is the same place wherever it is
+// resolved from.
+//
+// An empty dir names no place: the result is the tool NewShellExecuteTool("")
+// builds, which is not placed.
+func NewPlacedShellExecuteTool(dir string) *ShellExecuteTool {
+	if dir == "" {
+		return NewShellExecuteTool("")
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	t := NewShellExecuteTool(dir)
+	t.placed = true
+	return t
+}
+
+// Allow lets a placed tool (NewPlacedShellExecuteTool) run commands in more
+// folders than its own. It changes nothing for a tool that is not placed.
 func (t *ShellExecuteTool) Allow(dirs ...string) {
 	for _, d := range dirs {
 		if abs, err := filepath.Abs(d); err == nil {
@@ -303,11 +325,13 @@ func (t *ShellExecuteTool) Execute(ctx context.Context, params map[string]interf
 
 	// Determine working directory
 	// Priority: 1) explicit working_dir param, 2) the turn's working
-	// directory, 3) the directory the tool was built with,
-	// 4) LOOM_SANDBOX_DIR (agent execution context).
-	// LOOM_SANDBOX_DIR is one value for the process; where one agent's
-	// commands start is that agent's own, so a placed tool does not take it.
-	// A relative working_dir is beneath whichever of 2 and 3 applies.
+	// directory, 3) a placed tool's own directory
+	// (NewPlacedShellExecuteTool), 4) LOOM_SANDBOX_DIR (agent execution
+	// context). LOOM_SANDBOX_DIR is one value for the process; where one
+	// agent's commands start is that agent's own, so a placed tool does not
+	// take it. A tool that is not placed starts in LOOM_SANDBOX_DIR whatever
+	// directory it was built with. A relative working_dir is beneath the
+	// turn's directory, or else beneath the directory the tool was built with.
 	// Note: LOOM_SANDBOX_DIR defaults to LOOM_DATA_DIR (see config.GetLoomSandboxDir)
 	baseDir := t.baseDir
 	workingDir := config.GetLoomSandboxDir()
@@ -753,11 +777,12 @@ func (t *ShellExecuteTool) runJailed(ctx context.Context, start time.Time, run j
 // agent_dir, and a definition can come from a remote caller. The engine holds
 // that folder to the host's allowed folders (orchestration.PatternPolicy) before
 // it installs it, so this check trusts it. The working_dir a model passes is
-// held to the places listed here. A tool built with no place also runs in
-// LOOM_SANDBOX_DIR and in the temp directory. A tool built for a place runs
-// in that place and in the folders it was allowed (Allow), and not in the
-// sandbox or the temp directory: the sandbox is one value for the process,
-// and two agents for two places can live in it.
+// held to the places listed here. A tool that is not placed
+// (NewShellExecuteTool) also runs in LOOM_SANDBOX_DIR and in the temp
+// directory, whatever directory it was built with. A placed tool
+// (NewPlacedShellExecuteTool) runs in its place and in the folders it was
+// allowed (Allow), and not in the sandbox or the temp directory: the sandbox
+// is one value for the process, and two agents for two places can live in it.
 //
 // Containment is judged on symlink-resolved paths (resolvedAbs) with a
 // path-component comparison (pathWithin), never a string prefix: a link

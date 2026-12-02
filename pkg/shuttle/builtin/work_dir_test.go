@@ -32,9 +32,8 @@ import (
 // A turn that says where it works is served there by tools built somewhere
 // else: a command starts in the turn's directory, a relative working_dir is
 // beneath it, and a relative path is read and written there. The same tools,
-// in a turn that says nothing, work where they were built: a tool built with
-// a directory starts its commands there (NewShellExecuteTool), where the
-// base's test had LOOM_SANDBOX_DIR.
+// in a turn that says nothing, behave as before: a command starts in
+// LOOM_SANDBOX_DIR, and relative paths resolve where the tool was built.
 func TestToolsWorkWhereTheTurnSays(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("pwd")
@@ -70,7 +69,7 @@ func TestToolsWorkWhereTheTurnSays(t *testing.T) {
 		start string
 	}{
 		"a turn that says where it works": {shuttle.ContextWithWorkDir(context.Background(), turn), turn, turn},
-		"a turn that says nothing":        {context.Background(), built, built},
+		"a turn that says nothing":        {context.Background(), built, root},
 	} {
 		says := "the-" + filepath.Base(tc.home) + "-copy"
 		assert.Equal(t, tc.start, pwd(tc.ctx, map[string]interface{}{}), "%s: where a command started", name)

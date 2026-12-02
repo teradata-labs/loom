@@ -512,13 +512,13 @@ type ShellExecuteTool struct {
 | `session` | Current session only | Default (most agents) |
 | `all_sessions` | All sessions | Coordinator/research agents |
 
-Note: `restrictReads` and `restrictWrites` fields exist on the struct and have setters, but enforcement was removed in favor of the working-directory boundary check (PATH_RESTRICTED). A tool built without a folder allows a working directory inside `$LOOM_DATA_DIR`, `$LOOM_SANDBOX_DIR`, the turn's folder or `/tmp` (`%TEMP%` on Windows). A tool built with a folder (`NewShellExecuteTool(dir)`, for example the weaver's) allows `$LOOM_DATA_DIR`, the turn's folder, its own folder and the folders the host allowed it (`Allow`), and not `$LOOM_SANDBOX_DIR` or `/tmp`.
+Note: `restrictReads` and `restrictWrites` fields exist on the struct and have setters, but enforcement was removed in favor of the working-directory boundary check (PATH_RESTRICTED). A tool that is not placed (`NewShellExecuteTool(dir)`, with a folder or with none) allows a working directory inside `$LOOM_DATA_DIR`, `$LOOM_SANDBOX_DIR`, the turn's folder or `/tmp` (`%TEMP%` on Windows). A placed tool (`NewPlacedShellExecuteTool(dir)`, for example the weaver's) allows `$LOOM_DATA_DIR`, the turn's folder, its own folder and the folders the host allowed it (`Allow`), and not `$LOOM_SANDBOX_DIR` or `/tmp`.
 
 **Security Model** (current enforcement):
 
 | Check | Behavior |
 |-------|----------|
-| **Working directory boundary** | Must be within `$LOOM_DATA_DIR`, `$LOOM_SANDBOX_DIR`, the turn's folder or `/tmp` (`%TEMP%` on Windows) for a tool built without a folder, and within `$LOOM_DATA_DIR`, the turn's folder, the tool's folder or a folder the host allowed it (`Allow`) for a tool built with one (PATH_RESTRICTED error otherwise; the error's suggestion names the folders that this tool allows). Judged on the symlink-resolved path, by whole path components: a link inside `$LOOM_DATA_DIR` that points elsewhere is refused, and `/tmpfoo` is not inside `/tmp`. The command starts in the resolved directory that was checked, not the link |
+| **Working directory boundary** | Must be within `$LOOM_DATA_DIR`, `$LOOM_SANDBOX_DIR`, the turn's folder or `/tmp` (`%TEMP%` on Windows) for a tool that is not placed, and within `$LOOM_DATA_DIR`, the turn's folder, the tool's folder or a folder the host allowed it (`Allow`) for a placed tool (PATH_RESTRICTED error otherwise; the error's suggestion names the folders that this tool allows). Judged on the symlink-resolved path, by whole path components: a link inside `$LOOM_DATA_DIR` that points elsewhere is refused, and `/tmpfoo` is not inside `/tmp`. The command starts in the resolved directory that was checked, not the link |
 | **Blocked system directories** | `/etc`, `/bin`, `/sbin`, `/boot`, `/sys`, `/proc`, etc. blocked (UNSAFE_PATH error), checked on the path as given and on where its symlinks lead |
 | **Sensitive env vars withheld** | Applies to the server environment the command inherits **and** to the call's `env` param. Withheld: names containing `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `PASSCODE`, `CREDENTIAL`, `APIKEY`, `PRIVATE_KEY`, `PRIVATEKEY`, `AUTHTOKEN`, `ACCESSKEY`, `SIGNINGKEY`, `BEARER`, `COOKIE`, `JWT` or `WEBHOOK`; names with a whole `KEY`, `PASS`, `DSN`, `AUTH`, `AUTHORIZATION` or `HEADERS` part (`AWS_ACCESS_KEY_ID`, `LOOM_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_HEADERS`, but not `KEYBOARD_LAYOUT` or `GIT_AUTHOR_NAME`); names with a part ending in `TOKEN` (`GH_TOKEN`, `GITHUBTOKEN`, but not `TOKENIZERS_PARALLELISM`); names ending in `DATABASE_URL` or `_PWD` (the shell's own `PWD` and `OLDPWD` pass); `DATABASE_PASSWORD`, `DB_PASS`; and any value that is a URL with a password (`postgres://u:pw@h`). `LOOM_SHELL_PASS_ENV=GH_TOKEN,NPM_TOKEN` passes the named server variables anyway (see `ENV_VARS.md`). `SSH_AUTH_SOCK` is passed on purpose: it is a socket path, not a secret, but a command that can reach the socket can use the SSH keys loaded in the operator's agent |
 | **Process tree kill** | The shell runs in its own process group. A timeout, a cancelled turn, or output past `max_output_bytes` kills the whole group, so background jobs and their children do not outlive the call. On Windows the group is a Job Object the shell is placed in before it runs (started suspended, then resumed), so a descendant whose parent has exited is killed too; if the job cannot be set up, `taskkill /T /F` is used, which misses such a descendant. A process that calls `setsid` (Unix) or is started outside the shell's tree (Windows) leaves the group. Normal completion kills nothing, so `server > log 2>&1 &` keeps running |
@@ -534,7 +534,7 @@ $SESSION_ARTIFACT_DIR      # $LOOM_DATA_DIR/artifacts/sessions/<session>/agent/
 $SESSION_SCRATCHPAD_DIR    # $LOOM_DATA_DIR/artifacts/sessions/<session>/scratchpad/
 ```
 
-**Working Directory**: A tool built without a folder starts in `LOOM_SANDBOX_DIR` (falls back to `LOOM_DATA_DIR` if not set). A tool built with a folder starts in that folder; `looms serve` builds the weaver's tool with `$LOOM_DATA_DIR/examples/reference` and creates that folder when it is missing. Agents can override with the `working_dir` parameter.
+**Working Directory**: A tool that is not placed (`NewShellExecuteTool(dir)`) starts in `LOOM_SANDBOX_DIR` (falls back to `LOOM_DATA_DIR` if not set); `dir` is only where a relative `working_dir` resolves. A placed tool (`NewPlacedShellExecuteTool(dir)`) starts in its folder; `looms serve` places the weaver's tool in `$LOOM_DATA_DIR/examples/reference` and creates that folder when it is missing. A turn that names a directory (`shuttle.ContextWithWorkDir`) starts both there. Agents can override with the `working_dir` parameter.
 
 **Path Validation** (working directory restriction):
 ```go
@@ -544,7 +544,7 @@ $SESSION_SCRATCHPAD_DIR    # $LOOM_DATA_DIR/artifacts/sessions/<session>/scratch
 // components. LOOM_SANDBOX_DIR is allowed the same way.
 resolvedWorkingDir := resolvedAbs(cleanWorkingDir)
 isAllowed := pathWithin(resolvedWorkingDir, resolvedAbs(loomDataDir))
-// A tool built without a folder also allows /tmp; a placed tool does not
+// A tool that is not placed also allows /tmp; a placed tool does not
 if !isAllowed && pathWithin(resolvedWorkingDir, resolvedAbs("/tmp")) {
     isAllowed = true
 }

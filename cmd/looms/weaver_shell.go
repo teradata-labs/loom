@@ -34,13 +34,14 @@ func weaverShellDir(loomDataDir string) string {
 // newWeaverShellTool builds the weaver's shell_execute tool. looms serve calls
 // it at both places that register the weaver's tools (startup and hot reload).
 //
-// A tool built with a folder starts every command there and refuses the call
-// when the folder is missing (INVALID_WORKDIR). serve copies examples/ into
+// The weaver's tool is placed (builtin.NewPlacedShellExecuteTool): it starts
+// every command in its folder and refuses the call when the folder is missing
+// (INVALID_WORKDIR). serve copies examples/ into
 // LOOM_DATA_DIR only when it finds a source copy, and the runtime image and
 // the Homebrew formulas ship none. So this function creates the folder before
-// it builds the tool. If the folder cannot be created, the tool is built
-// without a folder: its commands then start in LOOM_SANDBOX_DIR, as they did
-// before a tool could be placed, and the failure is logged.
+// it builds the tool. If the folder cannot be created, the tool is not placed
+// (builtin.NewShellExecuteTool): its commands then start in LOOM_SANDBOX_DIR,
+// as they did before a tool could be placed, and the failure is logged.
 func newWeaverShellTool(loomDataDir string, logger *zap.Logger) *builtin.ShellExecuteTool {
 	dir := weaverShellDir(loomDataDir)
 	if err := os.MkdirAll(dir, weaverShellDirPerm); err != nil {
@@ -49,5 +50,5 @@ func newWeaverShellTool(loomDataDir string, logger *zap.Logger) *builtin.ShellEx
 		return builtin.NewShellExecuteTool("")
 	}
 	logger.Info("Auto-registered shell_execute tool for the weaver", zap.String("dir", dir))
-	return builtin.NewShellExecuteTool(dir)
+	return builtin.NewPlacedShellExecuteTool(dir)
 }

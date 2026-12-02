@@ -124,7 +124,8 @@ func TestShellBatch_CancelStopsEveryProcessAndKeepsFinishedOutput(t *testing.T) 
 	t.Setenv("TMPDIR", tmp)
 	pidFile := filepath.Join(dir, "child.pid")
 
-	tool := NewShellExecuteTool(dir)
+	// Placed, so that the command's relative child.pid lands in dir.
+	tool := NewPlacedShellExecuteTool(dir)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -173,7 +174,8 @@ func TestShellBatch_CancelStopsEveryProcessAndKeepsFinishedOutput(t *testing.T) 
 func TestShellBatch_TimeoutStopsOneCommandAndKeepsTheOthers(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "child.pid")
-	tool := NewShellExecuteTool(dir)
+	// Placed, so that the command's relative child.pid lands in dir.
+	tool := NewPlacedShellExecuteTool(dir)
 
 	text, data, res := batchText(t, context.Background(), tool, map[string]interface{}{
 		"timeout_seconds": float64(2),

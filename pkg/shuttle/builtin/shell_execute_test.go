@@ -1013,11 +1013,12 @@ func TestShellExecute_BatchTimeoutStatesPerCommandBudget(t *testing.T) {
 	}
 }
 
-// A shell built with a directory starts its commands there, whatever
-// LOOM_SANDBOX_DIR says: the sandbox is one value for the process, and where
-// one agent's commands start is that agent's own. A relative working_dir
-// resolves against it. Built with none, commands start in the sandbox.
-func TestShellExecuteTool_StartsWhereItWasBuilt(t *testing.T) {
+// A placed shell (NewPlacedShellExecuteTool) starts its commands in its own
+// directory, whatever LOOM_SANDBOX_DIR says: the sandbox is one value for the
+// process, and where one agent's commands start is that agent's own. A
+// relative working_dir resolves against it. A shell that is not placed starts
+// in the sandbox, built with a directory or with none.
+func TestShellExecuteTool_APlacedShellStartsInItsOwnDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("pwd")
 	}
@@ -1035,17 +1036,19 @@ func TestShellExecuteTool_StartsWhereItWasBuilt(t *testing.T) {
 		return strings.TrimSpace(res.Data.(map[string]interface{})["stdout"].(string))
 	}
 
-	assert.Equal(t, own, pwd(NewShellExecuteTool(own), map[string]interface{}{}),
+	assert.Equal(t, own, pwd(NewPlacedShellExecuteTool(own), map[string]interface{}{}),
 		"a placed shell started somewhere other than its own directory")
-	assert.Equal(t, filepath.Join(own, "repo"), pwd(NewShellExecuteTool(own), map[string]interface{}{"working_dir": "repo"}),
+	assert.Equal(t, filepath.Join(own, "repo"), pwd(NewPlacedShellExecuteTool(own), map[string]interface{}{"working_dir": "repo"}),
 		"a relative working_dir did not resolve against the shell's own directory")
 	assert.Equal(t, sandbox, pwd(NewShellExecuteTool(""), map[string]interface{}{}),
 		"an unplaced shell did not start in the sandbox")
+	assert.Equal(t, sandbox, pwd(NewShellExecuteTool(own), map[string]interface{}{}),
+		"a shell built with a directory by the plain constructor did not start in the sandbox")
 
-	// Built with a relative directory, it is that directory as seen from where
+	// Placed in a relative directory, it is that directory as seen from where
 	// the tool was built.
 	t.Chdir(sandbox)
-	assert.Equal(t, own, pwd(NewShellExecuteTool(filepath.Join("units", "u-1")), map[string]interface{}{}),
+	assert.Equal(t, own, pwd(NewPlacedShellExecuteTool(filepath.Join("units", "u-1")), map[string]interface{}{}),
 		"a shell built with a relative directory started somewhere else")
 }
 
