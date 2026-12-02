@@ -52,6 +52,33 @@ func newMigratorUpTo(t *testing.T, db *sql.DB, maxVersion int) *Migrator {
 	return m
 }
 
+// firstKeyedMigrationTriggers replaces the sync triggers with the first keyed
+// form of them (commit e35ffd4c on this branch): the rows are keyed by
+// message id, but the insert trigger does not remove a stale row first.
+const firstKeyedMigrationTriggers = `
+DROP TRIGGER IF EXISTS messages_fts5_insert;
+DROP TRIGGER IF EXISTS messages_fts5_update;
+DROP TRIGGER IF EXISTS messages_fts5_delete;
+
+CREATE TRIGGER messages_fts5_insert AFTER INSERT ON messages
+BEGIN
+    INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+    VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+END;
+
+CREATE TRIGGER messages_fts5_update AFTER UPDATE OF id, session_id, role, content, timestamp ON messages
+BEGIN
+    DELETE FROM messages_fts5 WHERE rowid = OLD.id;
+    INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+    VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+END;
+
+CREATE TRIGGER messages_fts5_delete AFTER DELETE ON messages
+BEGIN
+    DELETE FROM messages_fts5 WHERE rowid = OLD.id;
+END;
+`
+
 // migFTSFixture is the content seedMigratorMessages wrote.
 type migFTSFixture struct {
 	// sessionA holds userID, assistantID, callID and toolID. sessionB holds
@@ -152,13 +179,14 @@ func assertMigFTSKeyed(t *testing.T, db *sql.DB) {
 }
 
 // migFTSTriggersKeyed reports whether the three triggers have the keyed
-// definitions.
+// definitions of 000015, the guard of the insert trigger included.
 func migFTSTriggersKeyed(t *testing.T, db *sql.DB) bool {
 	t.Helper()
 	insert := migFTSTriggerSQL(t, db, "messages_fts5_insert")
 	update := migFTSTriggerSQL(t, db, "messages_fts5_update")
 	del := migFTSTriggerSQL(t, db, "messages_fts5_delete")
-	return strings.Contains(insert, "INSERT INTO messages_fts5(rowid, message_id,") &&
+	return strings.Contains(insert, "DELETE FROM messages_fts5 WHERE rowid = NEW.id;") &&
+		strings.Contains(insert, "INSERT INTO messages_fts5(rowid, message_id,") &&
 		strings.Contains(insert, "VALUES (NEW.id, NEW.id,") &&
 		strings.Contains(update, "AFTER UPDATE OF id, session_id, role, content, timestamp ON messages") &&
 		strings.Contains(update, "DELETE FROM messages_fts5 WHERE rowid = OLD.id;") &&
@@ -337,8 +365,8 @@ func TestMigration15_TriggerEffects(t *testing.T) {
 	}
 }
 
-// TestMigration15_TriggerDeletePlan checks that the DELETE inside the update
-// and delete triggers finds the index row by rowid. FTS5 reports each
+// TestMigration15_TriggerDeletePlan checks that the DELETE inside each of the
+// three triggers finds the index row by rowid. FTS5 reports each
 // constraint it uses after "INDEX n:", and "=" is equality on the rowid. With
 // no constraint (the old WHERE message_id = OLD.id) it reads every row.
 func TestMigration15_TriggerDeletePlan(t *testing.T) {
@@ -348,7 +376,7 @@ func TestMigration15_TriggerDeletePlan(t *testing.T) {
 	plan := func(t *testing.T, db *sql.DB, statement string) []string {
 		t.Helper()
 		rows, err := db.QueryContext(context.Background(),
-			"EXPLAIN QUERY PLAN "+strings.ReplaceAll(statement, "OLD.id", "?"), 1)
+			"EXPLAIN QUERY PLAN "+strings.NewReplacer("OLD.id", "?", "NEW.id", "?").Replace(statement), 1)
 		require.NoError(t, err, "plan of %q", statement)
 		defer func() { _ = rows.Close() }()
 		var out []string
@@ -363,7 +391,7 @@ func TestMigration15_TriggerDeletePlan(t *testing.T) {
 	}
 
 	for _, kind := range migFTSDatabaseKinds {
-		for _, trigger := range []string{"messages_fts5_update", "messages_fts5_delete"} {
+		for _, trigger := range []string{"messages_fts5_insert", "messages_fts5_update", "messages_fts5_delete"} {
 			t.Run(kind.name+"/"+trigger, func(t *testing.T) {
 				t.Parallel()
 				db, _ := openMigFTSKind(t, kind.legacy)
@@ -553,4 +581,116 @@ func TestMigration15_BootstrappedWithoutMessages(t *testing.T) {
 	assert.True(t, migFTSTriggersKeyed(t, db), "the keyed triggers must be installed")
 	assertMigFTSKeyed(t, db)
 	assert.Equal(t, fx.want["quartz"], migFTSSearchIDs(t, db, "quartz"), "messages written afterwards must be indexed")
+}
+
+// TestMigration15_StaleIndexRowDoesNotFailInsert puts an index row at the id
+// the next message gets and inserts a message. The state before it is the one
+// an earlier build leaves when it fills an emptied index: keyed triggers and
+// index rows without rowid = id. The insert must succeed and leave exactly
+// one index row at that rowid, with the new content.
+//
+// The second case installs the first keyed triggers, which have no guard:
+// there the same insert must fail with a constraint error, or the first case
+// proves nothing.
+func TestMigration15_StaleIndexRowDoesNotFailInsert(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	tests := []struct {
+		name            string
+		firstKeyed      bool
+		wantInsertError string
+	}{
+		{name: "triggers of 000015 remove the stale row"},
+		{name: "first keyed triggers fail the insert", firstKeyed: true, wantInsertError: "constraint"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db, fx := openMigFTSKind(t, false)
+			if tc.firstKeyed {
+				_, err := db.ExecContext(ctx, firstKeyedMigrationTriggers)
+				require.NoError(t, err, "the first keyed triggers must install")
+			}
+
+			// The index emptied, then filled the way builds before the keyed
+			// index filled it: FTS5 picks the rowids.
+			_, err := db.ExecContext(ctx, "DELETE FROM messages_fts5")
+			require.NoError(t, err)
+			_, err = db.ExecContext(ctx, `
+				INSERT INTO messages_fts5(message_id, session_id, role, content, timestamp)
+				SELECT id, session_id, role, content, timestamp
+				FROM messages
+				WHERE content IS NOT NULL AND content != ''`)
+			require.NoError(t, err)
+			require.Positive(t, migFTSCount(t, db, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid != message_id"),
+				"the fill must leave index rows whose rowid is not the message id")
+
+			// That fill cannot reach the next message id by itself: it writes
+			// rowids 1..n for n messages, and AUTOINCREMENT gives the next
+			// message an id above every earlier one. The stale row at that id
+			// is written here, out of band.
+			nextID := int64(migFTSCount(t, db, "SELECT seq FROM sqlite_sequence WHERE name = 'messages'")) + 1
+			require.Zero(t, migFTSCount(t, db, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid = ?", nextID),
+				"the fill alone must not put a row at the next message id")
+			_, err = db.ExecContext(ctx, `
+				INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+				VALUES (?, 999999, 'gone-session', 'user', 'ghostword stale', 0)`, nextID)
+			require.NoError(t, err)
+			require.Equal(t, []int64{999999}, migFTSSearchIDs(t, db, "ghostword"), "the stale row must be searchable")
+
+			res, err := db.ExecContext(ctx,
+				"INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'assistant', 'feldspar epsilon', 1700000003)",
+				fx.sessionB)
+			if tc.wantInsertError != "" {
+				require.Error(t, err, "without the guard the stale row must fail the insert")
+				assert.Contains(t, err.Error(), tc.wantInsertError, "the failure must be the constraint error of the index")
+				assert.Zero(t, migFTSCount(t, db, "SELECT COUNT(*) FROM messages WHERE id = ?", nextID),
+					"the message must not be saved when its index row cannot be written")
+				return
+			}
+			require.NoError(t, err, "a stale index row must not fail the insert of a message")
+			id, err := res.LastInsertId()
+			require.NoError(t, err)
+			require.Equal(t, nextID, id, "the message must get the id the stale row sat at")
+
+			assert.Equal(t, 1, migFTSCount(t, db, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid = ?", nextID),
+				"there must be exactly one index row at the rowid of the message")
+			var content string
+			var messageID int64
+			require.NoError(t, db.QueryRowContext(ctx,
+				"SELECT content, message_id FROM messages_fts5 WHERE rowid = ?", nextID).Scan(&content, &messageID))
+			assert.Equal(t, "feldspar epsilon", content, "the index row must hold the content of the new message")
+			assert.Equal(t, nextID, messageID, "the index row must belong to the new message")
+			assert.Empty(t, migFTSSearchIDs(t, db, "ghostword"), "the stale row must be gone")
+			assert.Equal(t, []int64{nextID}, migFTSSearchIDs(t, db, "feldspar"), "the new message must be found")
+		})
+	}
+}
+
+// TestMigration15_FirstKeyedTriggersAreReplacedWithoutRebuild applies 000015
+// to a database that has an earlier form of the keyed triggers and no record
+// of 000015. Its index rows are keyed already, so only the triggers may
+// change. One index row is removed out of band first: a rebuild would write
+// it back.
+func TestMigration15_FirstKeyedTriggersAreReplacedWithoutRebuild(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, fx := openMigFTSKind(t, false)
+
+	_, err := db.ExecContext(ctx, firstKeyedMigrationTriggers)
+	require.NoError(t, err, "the first keyed triggers must install")
+	require.False(t, migFTSTriggersKeyed(t, db), "the first keyed triggers must not have the guard")
+	_, err = db.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = ?", messagesFTSMigration)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "DELETE FROM messages_fts5 WHERE rowid = ?", fx.toolID)
+	require.NoError(t, err)
+
+	m, err := NewMigrator(db, observability.NewNoOpTracer())
+	require.NoError(t, err)
+	require.NoError(t, m.MigrateUp(ctx), "000015 must apply")
+
+	assert.True(t, migFTSTriggersKeyed(t, db), "the triggers must be the ones of 000015, with the guard")
+	assert.Empty(t, migFTSSearchIDs(t, db, "obsidian"), "000015 must not rebuild an index that is keyed already")
+	assert.Equal(t, fx.want["quartz"], migFTSSearchIDs(t, db, "quartz"), "the other index rows must be as they were")
 }

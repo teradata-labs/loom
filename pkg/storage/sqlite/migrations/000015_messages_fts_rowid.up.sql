@@ -69,16 +69,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts5 USING fts5(
 -- Step 1: rebuild the index rows with rowid = id, once.
 --
 -- The rows of an existing index have rowids that FTS5 assigned, not message
--- ids, and the new insert trigger would collide with them. The trigger text
--- in sqlite_master is the record that a database is already keyed: when all
--- three triggers already have the new text (the session store got there
--- first), both statements below change nothing.
+-- ids, so the new triggers would not find them. The trigger text in
+-- sqlite_master is the record that a database is already keyed: when the
+-- insert and update triggers already write each row at its rowid and the
+-- update and delete triggers already delete by rowid (the session store got
+-- there first, with these triggers or an earlier form of them), both
+-- statements below change nothing. messagesFTSTriggersKeyed in
+-- pkg/agent/session_store_fts.go is the same test.
 DELETE FROM messages_fts5
 WHERE (
     SELECT COUNT(*) FROM sqlite_master
     WHERE type = 'trigger'
       AND ((name = 'messages_fts5_insert' AND sql LIKE '%INSERT INTO messages_fts5(rowid, message_id,%')
-        OR (name = 'messages_fts5_update' AND sql LIKE '%AFTER UPDATE OF id, session_id, role, content, timestamp ON messages%'
+        OR (name = 'messages_fts5_update' AND sql LIKE '%INSERT INTO messages_fts5(rowid, message_id,%'
                                           AND sql LIKE '%DELETE FROM messages_fts5 WHERE rowid = OLD.id;%')
         OR (name = 'messages_fts5_delete' AND sql LIKE '%DELETE FROM messages_fts5 WHERE rowid = OLD.id;%'))
 ) < 3;
@@ -90,7 +93,7 @@ WHERE (
     SELECT COUNT(*) FROM sqlite_master
     WHERE type = 'trigger'
       AND ((name = 'messages_fts5_insert' AND sql LIKE '%INSERT INTO messages_fts5(rowid, message_id,%')
-        OR (name = 'messages_fts5_update' AND sql LIKE '%AFTER UPDATE OF id, session_id, role, content, timestamp ON messages%'
+        OR (name = 'messages_fts5_update' AND sql LIKE '%INSERT INTO messages_fts5(rowid, message_id,%'
                                           AND sql LIKE '%DELETE FROM messages_fts5 WHERE rowid = OLD.id;%')
         OR (name = 'messages_fts5_delete' AND sql LIKE '%DELETE FROM messages_fts5 WHERE rowid = OLD.id;%'))
 ) < 3
@@ -102,8 +105,13 @@ DROP TRIGGER IF EXISTS messages_fts5_insert;
 DROP TRIGGER IF EXISTS messages_fts5_update;
 DROP TRIGGER IF EXISTS messages_fts5_delete;
 
+-- The insert trigger first removes any index row at rowid = NEW.id. No row
+-- is there when the index is in step. A stale one (written out of band)
+-- would fail the INSERT with a constraint error, and the save of the message
+-- with it.
 CREATE TRIGGER messages_fts5_insert AFTER INSERT ON messages
 BEGIN
+    DELETE FROM messages_fts5 WHERE rowid = NEW.id;
     INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
     VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
 END;

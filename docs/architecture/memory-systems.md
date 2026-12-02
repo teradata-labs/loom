@@ -524,9 +524,11 @@ CREATE VIRTUAL TABLE messages_fts5 USING fts5(
 );
 
 -- Sync triggers keep FTS5 current. Each index row is keyed by the id of its
--- message (rowid = messages.id).
+-- message (rowid = messages.id). The insert trigger first removes a stale
+-- row at that rowid, so such a row cannot fail the save of a message.
 CREATE TRIGGER messages_fts5_insert AFTER INSERT ON messages
 BEGIN
+    DELETE FROM messages_fts5 WHERE rowid = NEW.id;
     INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
     VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
 END;
@@ -550,7 +552,7 @@ END;
 Measured on a file database of 40,000 messages of about 1 KB each (Apple M4 Pro, no race detector): a fold of 1,000 messages took 14.0 s with the earlier triggers (`DELETE ... WHERE message_id = OLD.id`, no column list) and 17 ms with these.
 
 **Two schema paths define these triggers**, and each recognises the other's text in `sqlite_master`, so a database is rebuilt once:
-- The session store (`pkg/agent/session_store_fts.go`) checks the three triggers on every open, with one read of `sqlite_master`. If they are not the definitions above, it drops the triggers and the index table, creates the table, writes one row for each message with `rowid = id`, and creates the triggers, in one transaction. If that fails on a database that still has its three earlier triggers, they and the index stay, the store opens with a warning, and the next open tries again. Measured: 3.0 s for 40,000 messages.
+- The session store (`pkg/agent/session_store_fts.go`) checks the three triggers on every open, with one read of `sqlite_master`. If they are not the definitions above, it replaces them in one transaction. If the earlier triggers did not key the rows by `rowid`, the same transaction drops the index table, creates it and writes one row for each message with `rowid = id`; if they did (an earlier form of the keyed triggers), the index rows stay as they are (measured: 1.7 ms for 40,000 messages). If that fails on a database that still has its three earlier triggers, they and the index stay, the store opens with a warning, and the next open tries again. The rebuild measured 3.0 s for 40,000 messages.
 - Migration `000015_messages_fts_rowid` of the SQLite migrator does the same with `DELETE` and `INSERT ... SELECT` (5.2 s for 40,000 messages), and changes no index row when the triggers are keyed already (24 ms). Its down migration restores the earlier triggers; the session store installs the keyed ones again at its next open.
 
 **Limitation**: the other FTS5 indexes (`artifacts_fts5`, `graph_entities_fts`, `graph_memories_fts`, `tasks_fts`) still delete by an `UNINDEXED` id column. Their ids are text, so they cannot be keyed by `rowid` the same way.

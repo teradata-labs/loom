@@ -75,6 +75,33 @@ const legacyMessagesFTSTriggers = `
 	END;
 `
 
+// firstKeyedMessagesFTSTriggers replaces the sync triggers with the first
+// keyed form of them (commit e35ffd4c on this branch): the rows are keyed by
+// message id, but the insert trigger does not remove a stale row first.
+const firstKeyedMessagesFTSTriggers = `
+	DROP TRIGGER IF EXISTS messages_fts5_insert;
+	DROP TRIGGER IF EXISTS messages_fts5_update;
+	DROP TRIGGER IF EXISTS messages_fts5_delete;
+
+	CREATE TRIGGER messages_fts5_insert AFTER INSERT ON messages
+	BEGIN
+		INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+		VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+	END;
+
+	CREATE TRIGGER messages_fts5_update AFTER UPDATE OF id, session_id, role, content, timestamp ON messages
+	BEGIN
+		DELETE FROM messages_fts5 WHERE rowid = OLD.id;
+		INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+		VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+	END;
+
+	CREATE TRIGGER messages_fts5_delete AFTER DELETE ON messages
+	BEGIN
+		DELETE FROM messages_fts5 WHERE rowid = OLD.id;
+	END;
+`
+
 // ftsFixture is the content seedFTSMessages wrote.
 type ftsFixture struct {
 	// sessionA holds userID, assistantID, callID and toolID. sessionB holds
@@ -241,6 +268,8 @@ func assertFTSTriggersKeyed(t *testing.T, db *sql.DB) {
 	assert.True(t, current, "the three sync triggers must have the keyed definitions")
 
 	insert := ftsTriggerSQL(t, db, "messages_fts5_insert")
+	assert.Contains(t, insert, "DELETE FROM messages_fts5 WHERE rowid = NEW.id;",
+		"the insert trigger must remove a stale row at its rowid first")
 	assert.Contains(t, insert, "INSERT INTO messages_fts5(rowid, message_id,",
 		"the insert trigger must set the rowid")
 	assert.Contains(t, insert, "VALUES (NEW.id, NEW.id,", "the insert trigger must key the row by NEW.id")
@@ -415,11 +444,11 @@ func TestMessagesFTS_TriggerEffects(t *testing.T) {
 }
 
 // ftsDeletePlan returns the query plan of the DELETE statement inside a
-// trigger, with OLD.id as a bound parameter.
+// trigger, with OLD.id or NEW.id as a bound parameter.
 func ftsDeletePlan(t *testing.T, db *sql.DB, statement string) []string {
 	t.Helper()
 	rows, err := db.QueryContext(context.Background(),
-		"EXPLAIN QUERY PLAN "+strings.ReplaceAll(statement, "OLD.id", "?"), 1)
+		"EXPLAIN QUERY PLAN "+strings.NewReplacer("OLD.id", "?", "NEW.id", "?").Replace(statement), 1)
 	require.NoError(t, err, "plan of %q", statement)
 	defer func() { _ = rows.Close() }()
 	var plan []string
@@ -433,8 +462,8 @@ func ftsDeletePlan(t *testing.T, db *sql.DB, statement string) []string {
 	return plan
 }
 
-// TestMessagesFTS_TriggerDeletePlan checks that the DELETE inside the update
-// and delete triggers finds the index row by rowid. FTS5 reports each
+// TestMessagesFTS_TriggerDeletePlan checks that the DELETE inside each of the
+// three triggers finds the index row by rowid. FTS5 reports each
 // constraint it uses after "INDEX n:", and "=" is equality on the rowid. With
 // no constraint (the old WHERE message_id = OLD.id) it reads every row.
 func TestMessagesFTS_TriggerDeletePlan(t *testing.T) {
@@ -443,7 +472,7 @@ func TestMessagesFTS_TriggerDeletePlan(t *testing.T) {
 	rowidLookup := regexp.MustCompile(`messages_fts5 VIRTUAL TABLE INDEX \d+:=$`)
 
 	for _, kind := range ftsDatabaseKinds {
-		for _, trigger := range []string{"messages_fts5_update", "messages_fts5_delete"} {
+		for _, trigger := range []string{"messages_fts5_insert", "messages_fts5_update", "messages_fts5_delete"} {
 			t.Run(kind.name+"/"+trigger, func(t *testing.T) {
 				t.Parallel()
 				store, _, _ := openFTSKind(t, kind.legacy)
@@ -488,7 +517,8 @@ func TestMessagesFTS_SecondOpenDoesNotRebuild(t *testing.T) {
 
 			upgrade, err := again.ensureMessagesFTS(ctx)
 			require.NoError(t, err)
-			assert.False(t, upgrade.Rebuilt, "ensureMessagesFTS must do nothing on a keyed database")
+			assert.False(t, upgrade.Rebuilt || upgrade.TriggersReplaced,
+				"ensureMessagesFTS must do nothing on a database with the current triggers")
 		})
 	}
 }
@@ -709,6 +739,8 @@ func TestMessagesFTS_ConcurrentUpgradeRebuildsOnce(t *testing.T) {
 	rebuilds := 0
 	for i := range results {
 		require.NoError(t, errs[i], "upgrade %d must succeed", i)
+		assert.False(t, results[i].TriggersReplaced,
+			"upgrade %d: one that finds the work done under the lock must change nothing", i)
 		if results[i].Rebuilt {
 			rebuilds++
 			assert.Equal(t, int64(5), results[i].Rows, "the rebuild must write one row for each message")
@@ -747,4 +779,127 @@ func TestMessagesFTS_EncryptedDatabase(t *testing.T) {
 
 	_, err := OpenDB(DBConfig{Path: cfg.Path})
 	require.Error(t, err, "the fixture must be encrypted: it must not open without the key")
+}
+
+// TestMessagesFTS_StaleIndexRowDoesNotFailSave puts an index row at the id
+// the next message gets and saves a message. The state before it is the one
+// an earlier build leaves when it fills an emptied index: keyed triggers and
+// index rows without rowid = id. The save must succeed and leave exactly one
+// index row at that rowid, with the new content.
+//
+// The second case installs the first keyed triggers, which have no guard:
+// there the same save must fail with a constraint error, or the first case
+// proves nothing.
+func TestMessagesFTS_StaleIndexRowDoesNotFailSave(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	tests := []struct {
+		name          string
+		firstKeyed    bool
+		wantSaveError string
+	}{
+		{name: "current triggers remove the stale row"},
+		{name: "first keyed triggers fail the save", firstKeyed: true, wantSaveError: "constraint"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, fx, _ := openFTSKind(t, false)
+			if tc.firstKeyed {
+				_, err := store.db.ExecContext(ctx, firstKeyedMessagesFTSTriggers)
+				require.NoError(t, err, "the first keyed triggers must install")
+			}
+
+			// The index emptied, then filled the way builds before the keyed
+			// index filled it: FTS5 picks the rowids.
+			_, err := store.db.ExecContext(ctx, "DELETE FROM messages_fts5")
+			require.NoError(t, err)
+			_, err = store.db.ExecContext(ctx, `
+				INSERT INTO messages_fts5(message_id, session_id, role, content, timestamp)
+				SELECT id, session_id, role, content, timestamp
+				FROM messages
+				WHERE content IS NOT NULL AND content != ''`)
+			require.NoError(t, err)
+			require.Positive(t, ftsCount(t, store.db, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid != message_id"),
+				"the fill must leave index rows whose rowid is not the message id")
+
+			// That fill cannot reach the next message id by itself: it writes
+			// rowids 1..n for n messages, and AUTOINCREMENT gives the next
+			// message an id above every earlier one. The stale row at that id
+			// is written here, out of band.
+			nextID := int64(ftsCount(t, store.db, "SELECT seq FROM sqlite_sequence WHERE name = 'messages'")) + 1
+			require.Zero(t, ftsCount(t, store.db, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid = ?", nextID),
+				"the fill alone must not put a row at the next message id")
+			_, err = store.db.ExecContext(ctx, `
+				INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+				VALUES (?, 999999, 'gone-session', 'user', 'ghostword stale', 0)`, nextID)
+			require.NoError(t, err)
+			require.Equal(t, []int64{999999}, ftsSearchIDs(t, store.db, "ghostword"), "the stale row must be searchable")
+
+			msg := &Message{Role: "assistant", Content: "feldspar epsilon", Timestamp: time.Now()}
+			err = store.SaveMessage(ctx, fx.sessionB, msg, false)
+			if tc.wantSaveError != "" {
+				require.Error(t, err, "without the guard the stale row must fail the save")
+				assert.Contains(t, err.Error(), tc.wantSaveError, "the failure must be the constraint error of the index")
+				assert.Zero(t, ftsCount(t, store.db, "SELECT COUNT(*) FROM messages WHERE id = ?", nextID),
+					"the message must not be saved when its index row cannot be written")
+				return
+			}
+			require.NoError(t, err, "a stale index row must not fail the save of a message")
+			assert.Equal(t, fmt.Sprintf("%d", nextID), msg.ID, "the message must get the id the stale row sat at")
+
+			assert.Equal(t, 1, ftsCount(t, store.db, "SELECT COUNT(*) FROM messages_fts5 WHERE rowid = ?", nextID),
+				"there must be exactly one index row at the rowid of the message")
+			var content string
+			var messageID int64
+			require.NoError(t, store.db.QueryRowContext(ctx,
+				"SELECT content, message_id FROM messages_fts5 WHERE rowid = ?", nextID).Scan(&content, &messageID))
+			assert.Equal(t, "feldspar epsilon", content, "the index row must hold the content of the new message")
+			assert.Equal(t, nextID, messageID, "the index row must belong to the new message")
+			assert.Empty(t, ftsSearchIDs(t, store.db, "ghostword"), "the stale row must be gone")
+			assert.Equal(t, []int64{nextID}, ftsSearchIDs(t, store.db, "feldspar"), "the new message must be found")
+		})
+	}
+}
+
+// TestMessagesFTS_FirstKeyedTriggersAreReplacedWithoutRebuild upgrades a
+// database that has an earlier form of the keyed triggers. Its index rows are
+// keyed already, so only the triggers may change. One index row is removed
+// out of band first: a rebuild would write it back.
+func TestMessagesFTS_FirstKeyedTriggersAreReplacedWithoutRebuild(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, fx, path := openFTSKind(t, false)
+
+	toFirstKeyed := func(db *sql.DB) {
+		_, err := db.ExecContext(ctx, firstKeyedMessagesFTSTriggers)
+		require.NoError(t, err, "the first keyed triggers must install")
+		current, err := messagesFTSCurrent(ctx, db)
+		require.NoError(t, err)
+		require.False(t, current, "the first keyed triggers must not count as the current ones")
+	}
+	toFirstKeyed(store.db)
+	_, err := store.db.ExecContext(ctx, "DELETE FROM messages_fts5 WHERE rowid = ?", fx.toolID)
+	require.NoError(t, err)
+
+	upgrade, err := store.ensureMessagesFTS(ctx)
+	require.NoError(t, err)
+	assert.True(t, upgrade.TriggersReplaced, "the triggers must be replaced")
+	assert.False(t, upgrade.Rebuilt, "an index that is keyed already must not be rebuilt")
+	assert.Zero(t, upgrade.Rows, "no index row may be written")
+	assertFTSTriggersKeyed(t, store.db)
+	assert.Empty(t, ftsSearchIDs(t, store.db, "obsidian"), "the index must not be rebuilt")
+
+	upgrade, err = store.ensureMessagesFTS(ctx)
+	require.NoError(t, err)
+	assert.False(t, upgrade.TriggersReplaced || upgrade.Rebuilt, "a second run must do nothing")
+
+	// The same through an open of the database.
+	toFirstKeyed(store.db)
+	require.NoError(t, store.Close())
+	again := openFTSStore(t, path)
+	assertFTSTriggersKeyed(t, again.db)
+	assert.Empty(t, ftsSearchIDs(t, again.db, "obsidian"), "an open must not rebuild an index that is keyed already")
+	assert.Equal(t, fx.want["quartz"], ftsSearchIDs(t, again.db, "quartz"), "the other index rows must be as they were")
 }
