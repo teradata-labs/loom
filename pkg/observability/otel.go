@@ -347,6 +347,12 @@ func redactAttributeValue(value interface{}, cfg PrivacyConfig) (interface{}, er
 		}
 		return out, nil
 	default:
+		if s, ok, err := attributeStringForm(value); ok {
+			if err != nil {
+				return nil, err
+			}
+			return redactConfiguredString(s, cfg), nil
+		}
 		if err := inspectAttributeValue(reflect.ValueOf(value), make(map[attributeVisit]struct{}), 0); err != nil {
 			return nil, err
 		}

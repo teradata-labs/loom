@@ -757,7 +757,12 @@ and event keys and replaces recognized credential values in text and supported
 JSON-marshalable nested maps and lists. PII redaction replaces supported
 email, phone, SSN and card patterns in strings, including nested map keys,
 nested values and the status message.
-Nested values are encoded as JSON for OTLP. Attributes containing nonempty
+Nested values are encoded as JSON for OTLP. A top-level `error` or
+`fmt.Stringer` value without its own JSON or text encoding is exported as its
+string form (an error as its message, a `time.Duration` as `1.5s`), and that
+string goes through the same redaction; JSON would encode these as `{}` or a
+nanosecond count. Such values nested inside a map or list are still encoded
+as JSON. Attributes containing nonempty
 byte slices or byte arrays that may be serialized are omitted when privacy is
 enabled, since encoding them first could hide credentials in base64 or numeric
 data; `json.RawMessage` is inspected as JSON instead. Attributes that cannot
