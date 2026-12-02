@@ -117,3 +117,125 @@ func TestForksOntoOneTargetAtTheSameTimeCopyTheParentOnce_Postgres(t *testing.T)
 		}
 	}
 }
+
+// forkShape is what a session holds on the Postgres store: its live rows,
+// its folded rows, and for each summary the rows it stands for.
+type forkShape struct {
+	Live   []string
+	Folded []string
+	Folds  map[string][]string
+}
+
+func forkShapeOf(t *testing.T, store *SessionStore, ctx context.Context, sessionID string) forkShape {
+	t.Helper()
+	rows, err := store.ListMessagesBySeqRange(ctx, sessionID, 0, 1<<62)
+	require.NoError(t, err, "read the rows of %s", sessionID)
+	shape := forkShape{Live: []string{}, Folded: []string{}, Folds: map[string][]string{}}
+	content := make(map[int64]string, len(rows))
+	for _, m := range rows {
+		seq, perr := strconv.ParseInt(m.ID, 10, 64)
+		require.NoError(t, perr, "a row id of %s", sessionID)
+		content[seq] = m.Content
+		if m.Folded {
+			shape.Folded = append(shape.Folded, m.Content)
+		} else {
+			shape.Live = append(shape.Live, m.Content)
+		}
+	}
+	snaps, err := store.LoadMemorySnapshots(ctx, sessionID, "fold", 0)
+	require.NoError(t, err, "read the folds of %s", sessionID)
+	for _, snap := range snaps {
+		r, ok := agent.DecodeFoldRecord(snap.Content)
+		require.True(t, ok, "a fold of %s decodes", sessionID)
+		under := []string{}
+		for _, seq := range r.Seqs {
+			under = append(under, content[seq])
+		}
+		shape.Folds["v"+strconv.Itoa(r.N)] = under
+	}
+	return shape
+}
+
+// A fork of a parent that folded twice holds both summaries on Postgres, each
+// with the rows its parent's summary stands for, and a rewind of the fork
+// leaves what the same rewind of the parent leaves. The parent folds turn one
+// during turn three (v1) and turns two and three during turn four (v2).
+func TestARewindOfAForkOfATwiceFoldedParentLeavesWhatItsParentKeeps_Postgres(t *testing.T) {
+	tests := []struct {
+		name string
+		undo int
+		want forkShape
+	}{
+		{
+			name: "the turn after the second fold",
+			undo: 1,
+			want: forkShape{
+				Live:   []string{"step 4", "done 4"},
+				Folded: []string{"step 1", "done 1", "step 2", "done 2", "step 3", "done 3"},
+				Folds:  map[string][]string{"v1": {"step 1", "done 1"}, "v2": {"step 2", "done 2", "step 3", "done 3"}},
+			},
+		},
+		{
+			name: "back to the turn of the second fold",
+			undo: 2,
+			want: forkShape{
+				Live:   []string{"step 2", "done 2", "step 3", "done 3"},
+				Folded: []string{"step 1", "done 1"},
+				Folds:  map[string][]string{"v1": {"step 1", "done 1"}},
+			},
+		},
+		{
+			name: "back to the turn of the first fold",
+			undo: 3,
+			want: forkShape{
+				Live:   []string{"step 1", "done 1", "step 2", "done 2"},
+				Folded: []string{},
+				Folds:  map[string][]string{},
+			},
+		},
+	}
+	admin := migratedAdminPool(t)
+	store := NewSessionStore(rlsSubjectPool(t, admin), observability.NewNoOpTracer(), zap.NewNop())
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			userID := hrUniqueID("fork-fold-user")
+			parent, fork := hrUniqueID("fork-fold-parent"), hrUniqueID("fork-fold-target")
+			forkTestCleanup(t, admin, func() []string { return []string{parent, fork} })
+			ctx := ContextWithUserID(context.Background(), userID)
+
+			require.NoError(t, store.SaveSession(ctx, &agent.Session{ID: parent, AgentID: "creator", UserID: userID}), "save the parent session")
+			seqs := map[int][]int64{}
+			turn := func(k int) {
+				for _, m := range []*agent.Message{
+					{Role: "user", Content: "step " + strconv.Itoa(k)},
+					{Role: "assistant", Content: "done " + strconv.Itoa(k)},
+				} {
+					require.NoError(t, store.SaveMessage(ctx, parent, m, m.Role == "user"), "a row of turn %d", k)
+					seq, perr := strconv.ParseInt(m.ID, 10, 64)
+					require.NoError(t, perr, "the row id of turn %d", k)
+					seqs[k] = append(seqs[k], seq)
+				}
+			}
+			turn(1)
+			turn(2)
+			turn(3)
+			require.NoError(t, store.FoldMessages(ctx, parent, seqs[1], 1, "summary v1: step one"), "fold during turn three")
+			turn(4)
+			require.NoError(t, store.FoldMessages(ctx, parent, append(append([]int64{}, seqs[2]...), seqs[3]...), 2, "summary v2: steps one to three"),
+				"fold during turn four")
+			turn(5)
+
+			ag := forkTestAgent(store)
+			require.NoError(t, ag.ForkSession(ctx, parent, fork), "fork the parent")
+			require.Equal(t, forkShapeOf(t, store, ctx, parent), forkShapeOf(t, store, ctx, fork), "the fork starts as its parent is")
+
+			for _, id := range []string{parent, fork} {
+				undone, err := ag.RewindSession(ctx, id, tc.undo)
+				require.NoError(t, err, "rewind %s", id)
+				require.Equal(t, tc.undo, undone, "turns undone in %s", id)
+			}
+			assert.Equal(t, tc.want, forkShapeOf(t, store, ctx, parent), "the parent after the rewind")
+			assert.Equal(t, tc.want, forkShapeOf(t, store, ctx, fork), "the fork after the same rewind")
+		})
+	}
+}
