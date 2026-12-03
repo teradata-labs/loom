@@ -54,6 +54,16 @@ observability:
     - "backend."
     - "mcp."
 
+  # Also keep the embedded eval_runs record (one row per span, every span,
+  # including those otlp_include_spans keeps out of the export) in a local
+  # SQLite file. Rows are written BEFORE export redaction: the file can hold
+  # unredacted message previews, tool arguments and results. Restrict access
+  # to it and delete it according to your retention policy; export redaction
+  # does not protect it. Requires storage_type: sqlite and sqlite_path.
+  # otlp_record_eval_runs: true
+  # storage_type: sqlite
+  # sqlite_path: /tmp/loom-opik-observability.db
+
 storage:
   backend: sqlite
   sqlite:

@@ -303,6 +303,7 @@ OTelConfig
   FlushInterval  time.Duration     // BatchSpanProcessor flush interval (default: 5s)
   MaxBatchSize   int               // BatchSpanProcessor batch size (default: 512)
   Privacy        PrivacyConfig     // PII redaction (reused from HawkTracer)
+  Recorder       *EvalRunRecorder  // optional local eval_runs record (nil = none)
 ```
 
 **Standard OTel environment variable support** (resolved automatically if config fields are empty):
@@ -457,6 +458,8 @@ OTelConfig
   FlushInterval  time.Duration     BatchSpanProcessor schedule delay. Default: 5s.
   MaxBatchSize   int               BatchSpanProcessor max export batch size. Default: 512.
   Privacy        PrivacyConfig     Reused from HawkTracer. PII + credential redaction.
+  Recorder       *EvalRunRecorder  Optional. Writes each span as an eval_runs row before
+                                   redaction; flushed on Flush, closed on Shutdown.
 ```
 
 **Invariants**:
@@ -580,7 +583,7 @@ translateAttrs(otelSpan trace.Span, attrs map[string]interface{}):
 
 **Consequences**:
 - Two code paths to maintain (OTelTracer + optional OTLPSpanExporter)
-- Option A cannot simultaneously write to embedded storage — hybrid mode requires Option B
+- Option A can also keep the embedded `eval_runs` record through an `EvalRunRecorder` (Decision 4); Option B remains the path for exporting spans from `EmbeddedTracer` to non-OTLP stores
 
 ---
 
@@ -621,6 +624,42 @@ translateAttrs(otelSpan trace.Span, attrs map[string]interface{}):
 - gRPC-only backends (rare) are not supported
 - Binary size remains smaller (one exporter package vs. two)
 - Can add `otlptracegrpc` later without breaking the interface
+
+---
+
+### Decision 4: Local eval_runs Record During OTLP Export
+
+**Problem**: `observability.mode` selects exactly one tracer. Analysis and judge workflows read `eval_runs` rows (one per span, Loom-native attribute names in `configuration_json`) from the embedded SQLite store, so switching a deployment to `mode: otel` stops the rows they depend on.
+
+**Chosen approach**: `EvalRunRecorder` holds the storage half of `EmbeddedTracer`: span-to-row conversion, the `evals` row of the process run, the `eval_metrics` flush loop and shutdown. `EmbeddedTracer` delegates to it. `OTelTracer` calls the same recorder from `EndSpan` when `OTelConfig.Recorder` is set. `looms serve` and `looms workflow` set it when `observability.otlp_record_eval_runs: true` (valid only with `storage_type: sqlite` and `sqlite_path`).
+
+```
+                      OTelTracer.EndSpan(span)
+                               │
+             ┌─────────────────┴──────────────────┐
+             ▼                                    ▼
+   EvalRunRecorder.Record(span)        redactOTelSpan → translateAttrs
+   (as recorded: unredacted,                       │
+    Loom-native keys, unfiltered)                  ▼
+             │                         SDK span → filteringSpanProcessor
+             ▼                                    → BatchSpanProcessor → OTLP
+   {eval_runs row} in SQLite
+```
+
+**Invariants**:
+- For the same span, the row written under `mode: otel` with a recorder equals the row `mode: embedded` writes, except for `id` (each tracer's span ID), `eval_id`, `timestamp` and `execution_time_ms`. Resource attributes are not stored in `eval_runs`. `TestEvalRunRecorder_RowParityWithEmbedded` checks this, and also compares the `evals` row without its `id` and `created_at`.
+- `eval_runs.session_id` is the span's own `session.id` attribute. A span without one gets an empty column; the recorder does not invent an ID. Spans that inherit `session.id` from their parent at start carry the inherited value, including memory spans that end after the turn. Analysis that groups rows into sessions must group by `session_id`, not by row order.
+- One `evals` row groups all spans of a process run (eval ID `loom-session-<unix-seconds>`), as in embedded mode. Concurrent sessions share it.
+- A local write failure is logged and does not stop the export of the same span.
+
+**Shutdown**: `Close` stops the flush loop and waits for it and for `Record` and `Flush` calls already past the closed check, then writes final metrics, marks the eval `completed` and closes the storage. A `Record` after `Close` returns `ErrRecorderClosed`; `Flush` and `Close` after `Close` return nil. `OTelTracer.Shutdown` closes the recorder after the provider.
+
+**Alternatives considered**:
+- **OTLPSpanExporter on `EmbeddedTracer`** (Decision 1, Option B): span identity and parent linkage live in `OTelTracer`; an exporter would rebuild them from UUIDs.
+- **A fan-out tracer** wrapping both tracers: two span ID spaces, so the rows would not carry the exported span ID.
+- **Read eval data back from the trace backend**: adds a network dependency to local analysis and couples it to one backend.
+
+**Consequences**: the recorder writes before redaction, matching `mode: embedded`; operators who enable it keep an unredacted local file next to a redacted export (see Security Considerations). Recording runs on the `EndSpan` path, so a slow SQLite write delays the caller as it does in embedded mode.
 
 
 ## Constraints and Limitations
@@ -751,6 +790,14 @@ The `OTelTracer` follows the same best-effort strategy as `HawkTracer`:
 `PrivacyConfig` is applied by `redactOTelSpan` in `OTelTracer.EndSpan` before attributes are passed to the OTel SDK. Credential and PII redaction default to enabled when no privacy configuration is supplied.
 
 The redaction function operates on a copy so exporting a span does not mutate the caller-owned span or event attributes.
+
+### Local eval_runs Record
+
+With `otlp_record_eval_runs: true`, `eval_runs` rows are written **before** export redaction. `configuration_json` holds every span attribute as recorded: message and response previews, tool arguments and results, and any other sensitive value a span carries. Enabling or tightening export redaction does not change this file. The operator is responsible for:
+
+- **Access**: restrict the SQLite file (and its `-wal` / `-shm` files) to the account that runs Loom and the people allowed to read raw agent content.
+- **Retention**: Loom does not expire rows; delete or rotate the file according to the data's retention policy.
+- **Deletion**: removing the file deletes the record; rows for one run can be removed by `eval_id` from `eval_runs`, `eval_metrics` and `evals`.
 
 ### Transport Security
 
