@@ -73,7 +73,7 @@ func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 	t.Parallel()
 	const rows = "id,total\n1,9.5\n2,20"
 	atBound := strings.Repeat("r", MaxOutputVarBytes)
-	tooLarge := fmt.Sprintf(`state "CALL" tool "query": the output is %d bytes, and output_var "rows" keeps at most %d bytes (MaxOutputVarBytes); it was not stored`,
+	tooLarge := fmt.Sprintf(`state "CALL" tool "query": the output is %d bytes, and output_var "rows" keeps at most %d bytes (MaxOutputVarBytes); it was not stored. The tool ran and succeeded: running this state again calls it again`,
 		MaxOutputVarBytes+1, MaxOutputVarBytes)
 	failed := func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 		return nil, errors.New("the warehouse is down")
@@ -130,7 +130,7 @@ func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 			wantEnd: "NAMED", wantVar: "from the tool's vars", wantSet: true, wantSeen: "see_done", wantArg: "from the tool's vars", wantKept: true},
 		{name: "signal: an output over the bound stops the state, whatever its route", keys: []string{okRoute, errorRoute, "done"}, does: says(atBound + "x\ndone"),
 			wantPark: loomv1.SuspendReason_SUSPEND_REASON_ERROR,
-			wantError: fmt.Sprintf(`state "CALL" tool "query": the output is %d bytes, and output_var "rows" keeps at most %d bytes (MaxOutputVarBytes); it was not stored`,
+			wantError: fmt.Sprintf(`state "CALL" tool "query": the output is %d bytes, and output_var "rows" keeps at most %d bytes (MaxOutputVarBytes); it was not stored. The tool ran and succeeded: running this state again calls it again`,
 				MaxOutputVarBytes+6, MaxOutputVarBytes)},
 		{name: "signal: the output is kept before the route is settled: an unrouted word parks with it", keys: []string{"done"}, does: says(rows),
 			wantPark: loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, wantVar: rows, wantSet: true, wantKept: true},
@@ -314,6 +314,115 @@ func TestAGatesReviseLeavesTheOutputInTheOutputVar(t *testing.T) {
 	assert.Len(t, tools.calls["query"], 2, "the approved body does not run again")
 }
 
+// What a resume does after a state stopped on an output too large for its
+// output_var, in both modes. The park is a step that could not run, so
+// APPROVE and REVISE run the state again, and REJECT ends the run. The tool
+// succeeded the first time, and a state that runs again calls it again: the
+// park's error says so, because the decision is the person's. The engine
+// keeps no way to go on from the first call.
+func TestAResumeAfterAnOutputTooLargeRunsTheToolAgain(t *testing.T) {
+	t.Parallel()
+	large := strings.Repeat("r", MaxOutputVarBytes+1)
+	for _, mode := range []struct {
+		name          string
+		status        bool
+		keys          []string
+		first, second string
+		wantEnd       string
+	}{
+		{name: "status", status: true, keys: []string{okRoute, errorRoute}, first: large, second: "two rows", wantEnd: "DONE"},
+		{name: "signal", keys: []string{errorRoute, "done"}, first: large + "\ndone", second: "two rows\ndone", wantEnd: "NAMED"},
+	} {
+		for _, decision := range []struct {
+			name      string
+			decision  *loomv1.GateDecision
+			wantCalls int
+			wantRuns  bool
+		}{
+			{name: "approve", decision: approve(), wantCalls: 2, wantRuns: true},
+			{name: "revise", decision: &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: "ask for fewer rows"}, wantCalls: 2, wantRuns: true},
+			{name: "reject", decision: &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REJECT, Feedback: "stop here"}, wantCalls: 1},
+		} {
+			t.Run(mode.name+", "+decision.name, func(t *testing.T) {
+				t.Parallel()
+				answers := []string{mode.first, mode.second}
+				calls := 0
+				tools := newRouteTools(map[string]toolFunc{"query": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+					calls++
+					return &shuttle.Result{Success: true, Data: answers[calls-1]}, nil
+				}})
+				orch := routeOrchestrator(t, tools)
+				pattern := func() *loomv1.WorkflowPattern {
+					return keepsMachine(t, "resume-large-"+mode.name+"-"+decision.name, mode.status, mode.keys...)
+				}
+
+				_, err := orch.ExecutePattern(context.Background(), pattern())
+				var parked *WorkflowSuspended
+				require.ErrorAs(t, err, &parked, "the run parks at the state")
+				require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_ERROR, parked.Checkpoint.GetSuspendReason(), "the park is a step that could not run")
+				assert.Contains(t, parked.Checkpoint.GetError(), "it was not stored. The tool ran and succeeded: running this state again calls it again",
+					"the park's error says what a resume that runs the state again does")
+				require.Len(t, tools.calls["query"], 1, "the tool ran once before the park")
+
+				result, err := orch.ResumeWorkflow(context.Background(), pattern(), parked.Checkpoint, decision.decision)
+				assert.Len(t, tools.calls["query"], decision.wantCalls, "how many times the tool ran after the decision")
+				if !decision.wantRuns {
+					var rejected *GateRejected
+					require.ErrorAs(t, err, &rejected, "a REJECT ends the run")
+					return
+				}
+				require.NoError(t, err, "the state runs again and the run ends")
+				assert.Equal(t, mode.wantEnd, result.GetMetadata()["terminal_state"], "where the run ends")
+				assert.Equal(t, mode.second, varsOf(t, result.GetMetadata()["vars"])["rows"], "the second output is kept")
+			})
+		}
+	}
+}
+
+// In a machine with a manager, a state that stopped on an output too large is
+// the step's escalation. The manager is told that the tool ran and succeeded
+// and that running the state again calls it again. Its word for the step
+// runs the state, and the tool, a second time.
+func TestAManagerIsToldThatAnOutputTooLargeCameFromACallThatSucceeded(t *testing.T) {
+	t.Parallel()
+	for _, status := range []bool{true, false} {
+		name := "signal"
+		if status {
+			name = "status"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			model := &byStep{says: map[string][]string{"MANAGE": {"once more\n" + `{"signal":"run"}`}}}
+			answers := []string{strings.Repeat("r", MaxOutputVarBytes+1), "two rows\ndone"}
+			calls := 0
+			tools := newRouteTools(map[string]toolFunc{"bench": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+				calls++
+				return &shuttle.Result{Success: true, Data: answers[calls-1]}, nil
+			}})
+			orch := routeOrchestrator(t, tools)
+			orch.RegisterAgent("boss", machineAgent(t, "boss", machineStore(t), model))
+			p := commanded("boss")
+			p.WorkflowId = "managed-large-" + name
+			run := p.GetStateMachine().States["RUN"]
+			run.GetTool().OutputVar = "rows"
+			if status {
+				run.GetTool().RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS
+				run.Route = map[string]*loomv1.Transition{okRoute: to("FIN"), errorRoute: to("FIN")}
+			}
+
+			result, err := orch.ExecutePattern(context.Background(), p)
+			require.NoError(t, err, "the manager's word runs the step again, and the run ends")
+			assert.Equal(t, "FIN", result.GetMetadata()["terminal_state"], "where the run ends")
+			told := model.told("MANAGE")
+			require.Len(t, told, 1, "the manager was asked once: the stop did not take the error route")
+			assert.Contains(t, told[0], "RUN could not run", "the manager is told that the step could not run")
+			assert.Contains(t, told[0], "it was not stored. The tool ran and succeeded: running this state again calls it again",
+				"the manager is told what sending the walk back to the step does")
+			assert.Len(t, tools.calls["bench"], 2, "the manager's word ran the tool a second time")
+		})
+	}
+}
+
 // The state's span names the variable and the size of what was kept. For an
 // output one byte over the bound the tool's span has ended as a success, so
 // the state's span is the one that says why the state stopped: it records
@@ -347,6 +456,7 @@ func TestAnOutputVarIsOnTheStatesSpan(t *testing.T) {
 			if !tc.wantLarge {
 				require.NoError(t, err, "the run ends")
 				assert.Equal(t, len(tc.output), attrs["state.output_var_bytes"], "the span has the size of what was kept")
+				assert.NotContains(t, attrs, "state.output_var_max_bytes", "the bound is on the span of an output that was not kept")
 				assert.NotContains(t, attrs, "state.refusal", "nothing was refused")
 				assert.NotEqual(t, observability.StatusError, states[0].Status.Code, "the state's span has no error")
 				return
@@ -356,9 +466,9 @@ func TestAnOutputVarIsOnTheStatesSpan(t *testing.T) {
 			assert.Equal(t, observability.StatusError, states[0].Status.Code, "the state's span records the error")
 			assert.Contains(t, states[0].Status.Message, "it was not stored", "the state's span says what happened")
 			assert.Equal(t, refusalOutputTooLarge, attrs["state.refusal"], "the state's span says why the state stopped")
-			assert.Equal(t, MaxOutputVarBytes+1, attrs["state.output_bytes"], "the state's span has the size of the output")
+			assert.Equal(t, MaxOutputVarBytes+1, attrs["state.output_var_bytes"], "the state's span has the size of the output, under the name a kept output has")
 			assert.Equal(t, MaxOutputVarBytes, attrs["state.output_var_max_bytes"], "the state's span has the bound")
-			assert.NotContains(t, attrs, "state.output_var_bytes", "nothing was kept")
+			assert.NotContains(t, attrs, "state.output_bytes", "the size has one name")
 			assert.NotContains(t, attrs, "state.reserved_route", "the state took no route")
 		})
 	}

@@ -1811,6 +1811,13 @@ func statusRouted(t *loomv1.ToolState) bool {
 // (workflowdef.RouteOnStatus).
 const routeOnStatus = workflowdef.RouteOnStatus
 
+// outputTooLargeNote ends the error of an output too large for a state's
+// output_var. The stop is a park on an error, or the step's escalation to a
+// manager, and both can run the state again (Resume with APPROVE or REVISE;
+// the manager's word for the step). The tool then runs a second time although
+// its first call succeeded, so whoever decides is told.
+const outputTooLargeNote = "The tool ran and succeeded: running this state again calls it again"
+
 // outputVarKey is the metadata key, on a tool state's result, of the run
 // variable that keeps the state's output (ToolState.output_var).
 const outputVarKey = "output_var"
@@ -1828,8 +1835,12 @@ const outputVarKey = "output_var"
 //
 // An output larger than MaxOutputVarBytes is not stored and not cut, and the
 // variable keeps what it held: the error gives the size and the bound, and
-// the span gets them too (state.output_var, state.output_bytes,
-// state.output_var_max_bytes). metadata is the state's result metadata and
+// the span gets them too (state.output_var, state.output_var_bytes,
+// state.output_var_max_bytes: the size has one name, kept or not). The
+// error also says that the tool ran and succeeded and that running the state
+// again calls it again: a person who resumes the park, and a manager that
+// sends the walk back to the state, decide that with the text in front of
+// them. The engine has no way to take the state up after the call. metadata is the state's result metadata and
 // span the state's span: both get the name of the variable when the output
 // was kept.
 func (e *StateMachineExecutor) keepOutput(state *machineState, t *loomv1.ToolState, name, output string, metadata map[string]string, span *observability.Span) error {
@@ -1847,11 +1858,11 @@ func (e *StateMachineExecutor) keepOutput(state *machineState, t *loomv1.ToolSta
 			zap.Int("max_output_var_bytes", MaxOutputVarBytes))
 		if span != nil {
 			span.SetAttribute("state.output_var", variable)
-			span.SetAttribute("state.output_bytes", len(output))
+			span.SetAttribute("state.output_var_bytes", len(output))
 			span.SetAttribute("state.output_var_max_bytes", MaxOutputVarBytes)
 		}
-		return fmt.Errorf("state %q tool %q: the output is %d bytes, and output_var %q keeps at most %d bytes (MaxOutputVarBytes); it was not stored",
-			name, t.GetTool(), len(output), variable, MaxOutputVarBytes)
+		return fmt.Errorf("state %q tool %q: the output is %d bytes, and output_var %q keeps at most %d bytes (MaxOutputVarBytes); it was not stored. %s",
+			name, t.GetTool(), len(output), variable, MaxOutputVarBytes, outputTooLargeNote)
 	}
 	if state.vars == nil {
 		state.vars = map[string]string{}
