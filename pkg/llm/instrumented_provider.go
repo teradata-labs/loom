@@ -147,6 +147,10 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 
 	// Capture usage metrics
 	span.SetAttribute("llm.tokens.input", resp.Usage.InputTokens)
+	// types.Usage keeps the cache buckets out of InputTokens (a client that
+	// parses no cache fields reports none, and its InputTokens is the whole
+	// prompt), so the exporter adds the buckets set below once.
+	span.SetAttribute(observability.AttrLLMTokensInputIncludesCache, false)
 	span.SetAttribute("llm.tokens.output", resp.Usage.OutputTokens)
 	span.SetAttribute("llm.tokens.total", resp.Usage.TotalTokens)
 	span.SetAttribute("llm.cost.usd", resp.Usage.CostUSD)
@@ -369,6 +373,10 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 
 	// Capture usage metrics
 	span.SetAttribute("llm.tokens.input", resp.Usage.InputTokens)
+	// types.Usage keeps the cache buckets out of InputTokens (a client that
+	// parses no cache fields reports none, and its InputTokens is the whole
+	// prompt), so the exporter adds the buckets set below once.
+	span.SetAttribute(observability.AttrLLMTokensInputIncludesCache, false)
 	span.SetAttribute("llm.tokens.output", resp.Usage.OutputTokens)
 	span.SetAttribute("llm.tokens.total", resp.Usage.TotalTokens)
 	span.SetAttribute("llm.cost.usd", resp.Usage.CostUSD)

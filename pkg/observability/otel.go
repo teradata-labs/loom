@@ -168,8 +168,13 @@ func (t *OTelTracer) EndSpan(span *Span) {
 
 	redacted := redactOTelSpan(span, t.privacy)
 
-	// Translate span attributes.
-	translateAttrs(otelSpan, redacted.Attributes)
+	// Export span attributes: gen_ai.* mapping, OpenInference pass-through and
+	// derived attributes, one per key in key order.
+	attrs, invalid := exportAttributes(redacted.Name, redacted.Attributes)
+	for _, v := range invalid {
+		reportInvalidAttribute("span", v)
+	}
+	otelSpan.SetAttributes(attrs...)
 
 	// Forward resource attributes (service.name, agent.id, session.id, etc.).
 	for k, v := range redacted.ResourceAttributes {
@@ -346,6 +351,16 @@ func redactAttributeValue(value interface{}, cfg PrivacyConfig) (interface{}, er
 			out[i] = redactConfiguredString(s, cfg)
 		}
 		return out, nil
+	case []int, []int64, []bool:
+		// No text to redact; kept typed so they export as OTLP arrays.
+		return value, nil
+	case []float64:
+		for _, f := range v {
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return nil, fmt.Errorf("non-finite float")
+			}
+		}
+		return value, nil
 	default:
 		if s, ok, err := attributeStringForm(value); ok {
 			if err != nil {

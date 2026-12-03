@@ -127,27 +127,16 @@ func TestSpanKindFor(t *testing.T) {
 
 func TestLoomToGenAIMappings(t *testing.T) {
 	expected := map[string]string{
-		// LLM span — required OTel GenAI spec attributes
-		"llm.provider":  "gen_ai.system",
-		"llm.model":     "gen_ai.request.model",
-		"llm.operation": "gen_ai.operation.name",
-		// Token usage
-		"llm.tokens.input":       "gen_ai.usage.input_tokens",
-		"llm.tokens.output":      "gen_ai.usage.output_tokens",
-		"llm.tokens.total":       "gen_ai.usage.total_tokens",
-		"llm.tokens.cache_read":  "gen_ai.usage.cache_read_input_tokens",
-		"llm.tokens.cache_write": "gen_ai.usage.cache_creation_input_tokens",
-		"llm.stop_reason":        "gen_ai.response.finish_reasons",
-		"llm.cost.usd":           "gen_ai.usage.cost",
-		// Input/Output columns (Opik + standard content representation)
+		// LLM span identity and request parameters
+		"llm.provider":    "gen_ai.system",
+		"llm.model":       "gen_ai.request.model",
+		"llm.operation":   "gen_ai.operation.name",
+		"llm.temperature": "gen_ai.request.temperature",
+		"llm.max_tokens":  "gen_ai.request.max_tokens",
+		"llm.stop_reason": "gen_ai.response.finish_reasons",
+		// Input/Output columns (Opik)
 		"message.preview":  "gen_ai.prompt",
 		"response.preview": "gen_ai.completion",
-		// Conversation span token aggregates
-		"conversation.tokens.input":  "gen_ai.usage.input_tokens",
-		"conversation.tokens.output": "gen_ai.usage.output_tokens",
-		"conversation.tokens.total":  "gen_ai.usage.total_tokens",
-		"conversation.cost.usd":      "gen_ai.usage.cost",
-		"conversation.stop_reason":   "gen_ai.response.finish_reasons",
 		// Tool/MCP
 		"tool.name":     "gen_ai.tool.name",
 		"mcp.tool.name": "gen_ai.tool.name",
@@ -155,8 +144,9 @@ func TestLoomToGenAIMappings(t *testing.T) {
 		// MCP server (OTel RPC semconv)
 		"mcp.server.name":    "server.address",
 		"mcp.server.version": "server.version",
-		// Agent identity (OTel GenAI agent semconv, draft)
+		// Agent identity
 		"agent_id": "gen_ai.agent.id",
+		"agent.id": "gen_ai.agent.id",
 		// Error / exception semconv
 		"error.message": "exception.message",
 		"error.type":    "exception.type",
@@ -170,6 +160,26 @@ func TestLoomToGenAIMappings(t *testing.T) {
 			t.Errorf("loomToGenAI[%q] = %q, want %q", loomKey, got, otelKey)
 		}
 	}
+	// Usage keys map on LLM spans only, and turn totals not at all.
+	for _, k := range []string{"llm.tokens.input", "llm.tokens.output", "llm.tokens.total",
+		"llm.tokens.cache_read", "llm.tokens.cache_write", "llm.cost.usd",
+		"conversation.tokens.input", "conversation.tokens.output", "conversation.tokens.total",
+		"conversation.cost.usd", "conversation.stop_reason"} {
+		if got, ok := loomToGenAI[k]; ok {
+			t.Errorf("loomToGenAI[%q] = %q; usage keys must not map on every span", k, got)
+		}
+	}
+	wantUsage := map[string]string{
+		"llm.tokens.output":      "gen_ai.usage.output_tokens",
+		"llm.tokens.cache_read":  "gen_ai.usage.cache_read.input_tokens",
+		"llm.tokens.cache_write": "gen_ai.usage.cache_write.input_tokens",
+		"llm.cost.usd":           "gen_ai.usage.cost",
+	}
+	for loomKey, otelKey := range wantUsage {
+		if got := llmUsageToGenAI[loomKey]; got != otelKey {
+			t.Errorf("llmUsageToGenAI[%q] = %q, want %q", loomKey, got, otelKey)
+		}
+	}
 }
 
 func TestGenAISystemNormalization(t *testing.T) {
@@ -177,15 +187,15 @@ func TestGenAISystemNormalization(t *testing.T) {
 		provider string
 		want     string
 	}{
-		{"anthropic", "anthropic"},         // already matches spec — no normalization
-		{"openai", "openai"},               // already matches spec
-		{"ollama", "ollama"},               // community convention, kept as-is
-		{"mistral", "mistral"},             // kept as-is
-		{"bedrock", "aws.bedrock"},         // normalized
-		{"bedrock-mantle", "aws.bedrock"},  // normalized (Mantle endpoint of the same service)
-		{"azure-openai", "azure_openai"},   // normalized
-		{"gemini", "google.generative_ai"}, // normalized
-		{"huggingface", "hugging_face"},    // normalized
+		{"anthropic", "anthropic"},          // already matches spec — no normalization
+		{"openai", "openai"},                // already matches spec
+		{"ollama", "ollama"},                // community convention, kept as-is
+		{"mistral", "mistral"},              // kept as-is
+		{"bedrock", "aws.bedrock"},          // normalized
+		{"bedrock-mantle", "aws.bedrock"},   // normalized (Mantle endpoint of the same service)
+		{"azure-openai", "azure.ai.openai"}, // normalized
+		{"gemini", "gcp.gemini"},            // normalized
+		{"huggingface", "hugging_face"},     // normalized
 	}
 	for _, tc := range tests {
 		t.Run(tc.provider, func(t *testing.T) {

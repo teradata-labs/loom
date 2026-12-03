@@ -28,7 +28,7 @@ Architecture for exporting Loom traces via OpenTelemetry Protocol (OTLP), enabli
   - [Span Mapping Table](#span-mapping-table)
 - [Algorithms](#algorithms)
   - [Loom-to-OTel Span Bridge](#loom-to-otel-span-bridge)
-  - [GenAI Attribute Translation](#genai-attribute-translation)
+  - [GenAI and OpenInference Attribute Export](#genai-and-openinference-attribute-export)
 - [Design Trade-offs](#design-trade-offs)
 - [Constraints and Limitations](#constraints-and-limitations)
 - [Performance Characteristics](#performance-characteristics)
@@ -53,7 +53,7 @@ The primary motivation is **backend freedom**: a Loom deployment wired for Opik 
 ## Design Goals
 
 1. **Backend-agnostic**: Any OTLP HTTP endpoint works without code changes
-2. **Standard attribute mapping**: Loom attributes translate to OTel GenAI semantic conventions (`gen_ai.*`) so backends render LLM/tool spans correctly out of the box
+2. **Standard attribute mapping**: Loom attributes translate to OTel GenAI semantic conventions (`gen_ai.*`), and OpenInference attributes (`openinference.span.kind`, `input.value`, `llm.token_count.*`) are derived for backends that read them, such as Arize Phoenix
 3. **Zero instrumentation change**: Existing `StartSpan` / `EndSpan` call sites are untouched
 4. **Consistent config pattern**: `mode: otel` follows the same `looms.yaml` / env var pattern as `mode: service` and `mode: embedded`
 5. **Privacy preservation**: Configured credential and PII redaction applied before OTLP export; Hawk shares the credential-key rule but has different value coverage
@@ -95,7 +95,7 @@ cmd/looms/config.go   ✅  ObservabilityConfig.Provider = "hawk, otlp" (comment 
 
 ```
 pkg/observability/otel.go         ✅  OTelTracer implementation
-pkg/observability/otel_attrs.go   ✅  Loom AttrLLM* → gen_ai.* translation map
+pkg/observability/otel_attrs.go   ✅  Loom → gen_ai.* / OpenInference export (exportAttributes)
 pkg/observability/otel_config.go  ✅  OTelConfig struct + env var loading
 pkg/observability/otel_test.go    ✅  Unit tests, including exported parent linkage
 
@@ -227,7 +227,7 @@ The `OTelTracer` owns an OTel `TracerProvider` internally. On `StartSpan`, it cr
 │    1. Calculate duration (same as all tracers)       │
 │    2. Apply privacy redaction                        │
 │    3. Load otelSpan from activeSpans                 │
-│    4. Call translateAttrs(otelSpan, span.Attributes) │
+│    4. exportAttributes(name, attrs) → SetAttributes  │
 │    5. Set OTel span status from span.Status          │
 │    6. Call otelSpan.End()                            │
 │                                                      │
@@ -263,7 +263,11 @@ Cross-process children derive a remote parent from Loom IDs when no active paren
 
 ### Attribute Translation Layer
 
-**Responsibility**: Map Loom's internal attribute constants (`AttrLLM*`, `AttrTool*`, etc.) to OTel's GenAI semantic conventions (`gen_ai.*`). This layer is what makes traces render correctly in Opik, Grafana, and other backends without custom configuration.
+**Responsibility**: Map Loom's internal attribute constants (`AttrLLM*`, `AttrTool*`, etc.) to OTel's GenAI semantic conventions (`gen_ai.*`) and derive the OpenInference attributes Arize Phoenix reads. One mapping serves every OTLP backend; there is no per-backend configuration.
+
+**Target vocabularies**:
+- OTel GenAI registry at revision `e6658f14c9d9ea0760825f029cb82e7673f48fab` (2026-11-06). These conventions have Development status, not Stable: recheck the revision before changing a `gen_ai.*` name or value.
+- OpenInference semantic conventions (`openinference.span.kind`, `input.value`, `output.value`, `llm.token_count.*`, `llm.cost.total`, `tool.name`, `metadata`).
 
 **File**: `pkg/observability/otel_attrs.go`
 
@@ -403,7 +407,7 @@ Agent Code      OTelTracer       OTel SDK          OTLP HTTP
     ├─ EndSpan ─────▶│                │                  │
     │               ├─ calcDuration   │                  │
     │               ├─ redact(span)   │                  │
-    │               ├─ translateAttrs │                  │
+    │               ├─ exportAttrs    │                  │
     │               ├─ load otelSpan  │                  │
     │               ├─ otelSpan.SetAttributes            │
     │               ├─ otelSpan.SetStatus                │
@@ -423,24 +427,29 @@ Agent Code      OTelTracer       OTel SDK          OTLP HTTP
 ### Attribute Translation Flow
 
 ```
-Loom Span.Attributes        translateAttrs()        OTel Span
-  {                               │                  .SetAttribute(
-    "llm.provider": "anthropic"   ├── gen_ai.system      "gen_ai.system", "anthropic")
-    "llm.model": "claude-..."     ├── gen_ai.request.model  "claude-...")
-    "llm.tokens.input": 1234      ├── gen_ai.usage.input_tokens  1234)
-    "llm.tokens.output": 567      ├── gen_ai.usage.output_tokens  567)
-    "llm.cost": 0.0023            ├── (pass-through as "loom.llm.cost")
-    "tool.name": "query_db"       ├── gen_ai.tool.name  "query_db")
-    "session.id": "abc-123"       ├── session.id  "abc-123")
-    "error.message": "timeout"    └── exception.message  "timeout")
-  }
+Loom Span (redacted)                exportAttributes(name, attrs)              OTel span
+┌──────────────────────────┐      ┌──────────────────────────────────┐      ┌────────────────────┐
+│ name: "llm.completion"   │      │ 1. kind = explicit               │      │ one attribute per  │
+│ llm.provider: "gemini"   │─────▶│    openinference.span.kind,      │─────▶│ key, sorted by key │
+│ llm.tokens.input: 240    │      │    else table by exact name,     │      │                    │
+│ llm.tokens.cache_read:   │      │    else CHAIN                    │      │ gen_ai.system /    │
+│   1600                   │      │ 2. each Loom key, sorted:        │      │ gen_ai.provider.   │
+│ llm.tokens.output: 112   │      │    loomToGenAI │ llmUsageToGenAI │      │   name: gcp.gemini │
+│ llm.tokens.input_        │      │    (LLM only) │ passthrough │    │      │ gen_ai.usage.      │
+│   includes_cache: false  │      │    "loom." + key; plus           │      │   input_tokens 1840│
+│ message.preview: "..."   │      │    loomAlsoExport second keys    │      │ llm.token_count.   │
+│ llm.tools.names: [a, b]  │      │ 3. derived values fill free keys │      │   prompt 1840      │
+└──────────────────────────┘      │    (kind, input/output.value,    │      │ input.value "..."  │
+                                  │    LLM token counts and cost)    │      │ loom.llm.tools.    │
+                                  └──────────────────────────────────┘      │   names [a, b]     │
+                                                                            └────────────────────┘
 ```
 
-**Pass-through rule**: Loom attributes with no OTel equivalent are forwarded with a `loom.` prefix. This preserves Loom-specific metadata (e.g., `loom.llm.cost`, `loom.pattern.name`) without polluting the `gen_ai.*` namespace.
-
-**Privacy-first ordering**: Redaction runs before translation. Attributes removed by the redactor are never passed to `translateAttrs`.
-
-
+**Key rules**:
+- **Mapped keys**: `loomToGenAI` applies on every span. Per-call usage keys (`llm.tokens.*`, `llm.cost.usd`) map to `gen_ai.usage.*` on LLM spans only; on other spans they stay `loom.*`.
+- **Pass-through**: keys that already have OpenInference or OTel names export unchanged: `openinference.*`, `input.*`, `output.*`, `llm.token_count.*`, `llm.cost.*` (Loom's own `llm.cost.usd` excepted), `llm.invocation_parameters`, `llm.input_messages.*`, `llm.output_messages.*`, `llm.prompt_template.*`, `tool.parameters`, `tool.description`, `tool.id`, `retrieval.documents.*`, `reranker.*`, `embedding.*`, `graph.node.*`, `agent.name`, `metadata` (exact; `metadata.*` stays prefixed), `tag.tags`, `gen_ai.*`.
+- **Everything else** is forwarded with a `loom.` prefix, so Loom-specific metadata (`loom.llm.duration_ms`, `loom.pattern.name`, `loom.conversation.*`) never collides with a standard name.
+- **Privacy-first ordering**: redaction runs before export. Attributes the redactor removes never reach `exportAttributes`. The previews are redacted as text by `PrivacyConfig`; the mapping itself is not a privacy control.
 ## Data Structures
 
 ### OTelConfig Struct
@@ -469,27 +478,55 @@ MaxBatchSize > 0                 (defaults to 512 if zero)
 
 ### Span Mapping Table
 
-Loom attribute constants (`pkg/observability/instrumentation.go`) → OTel GenAI semantic conventions (OTel semconv v1.28+):
+Loom attribute keys (`pkg/observability/instrumentation.go`, `pkg/llm/instrumented_provider.go`) → exported keys:
 
-| Loom Constant | Loom Value | OTel Attribute | Notes |
-|---|---|---|---|
-| `AttrLLMProvider` | `"anthropic"` | `gen_ai.system` | |
-| `AttrLLMModel` | `"claude-sonnet-4-5"` | `gen_ai.request.model` | |
-| `AttrLLMInputTokens` | `1234` | `gen_ai.usage.input_tokens` | |
-| `AttrLLMOutputTokens` | `567` | `gen_ai.usage.output_tokens` | |
-| `AttrLLMCacheReadTokens` | `890` | `gen_ai.usage.cache_read_input_tokens` | |
-| `AttrLLMTemperature` | `0.7` | `gen_ai.request.temperature` | |
-| `AttrLLMMaxTokens` | `4096` | `gen_ai.request.max_tokens` | |
-| `AttrLLMStopReason` | `"end_turn"` | `gen_ai.response.finish_reasons` | wrapped as array |
-| `AttrToolName` | `"query_db"` | `gen_ai.tool.name` | |
-| `AttrSessionID` | `"sess-abc"` | `session.id` | resource attr |
-| `AttrAgentID` | `"agent-1"` | `loom.agent.id` | no OTel equiv → prefix |
-| `AttrLLMCost` | `0.0023` | `loom.llm.cost` | no OTel equiv → prefix |
-| `AttrPatternName` | `"sql-analysis"` | `loom.pattern.name` | no OTel equiv → prefix |
-| `AttrErrorMessage` | `"timeout"` | `exception.message` | OTel exception semconv |
-| `AttrErrorType` | `"DeadlineExceeded"` | `exception.type` | |
-| `ResourceAttrServiceName` | `"looms"` | `service.name` | resource attribute |
-| `ResourceAttrServiceVersion` | `"1.3.0"` | `service.version` | resource attribute |
+| Loom key | Exported as | Notes |
+|---|---|---|
+| `llm.provider` | `gen_ai.system` and `gen_ai.provider.name` | value normalized: `bedrock`, `bedrock-mantle` → `aws.bedrock`; `azure-openai` → `azure.ai.openai`; `gemini` → `gcp.gemini`; `huggingface` → `hugging_face`; `anthropic`, `openai`, `ollama`, `mistral` unchanged |
+| `llm.model` | `gen_ai.request.model` | |
+| `llm.operation` | `gen_ai.operation.name` | |
+| `llm.temperature`, `llm.max_tokens` | `gen_ai.request.temperature`, `gen_ai.request.max_tokens` | |
+| `llm.stop_reason` | `gen_ai.response.finish_reasons` | |
+| `llm.tokens.input` | `gen_ai.usage.input_tokens` (LLM spans) | cache-inclusive prompt total; see [Token Normalization](#token-normalization). `loom.llm.tokens.input` when the total is not known |
+| `llm.tokens.output` | `gen_ai.usage.output_tokens` (LLM spans) | |
+| `llm.tokens.cache_read` | `gen_ai.usage.cache_read.input_tokens` (LLM spans) | |
+| `llm.tokens.cache_write` | `gen_ai.usage.cache_write.input_tokens` (LLM spans) | |
+| `llm.tokens.total` | `gen_ai.usage.total_tokens` (LLM spans) | recomputed as normalized input + output; a compatibility key the pinned registry does not define. `loom.llm.tokens.total` when not computable |
+| `llm.tokens.input_includes_cache` | `loom.llm.tokens.input_includes_cache` | declares the input semantics; read by the exporter |
+| `llm.cost.usd` | `gen_ai.usage.cost` (LLM spans) | also derives `llm.cost.total` |
+| `message.preview`, `response.preview` | `gen_ai.prompt`, `gen_ai.completion` | Opik's Input/Output columns; also derive `input.value`, `output.value` |
+| `tool.name` | `gen_ai.tool.name` and `tool.name` | `tool.name` is the OpenInference key naming a TOOL span's tool |
+| `mcp.tool.name`, `mcp.tool.args` | `gen_ai.tool.name`, `gen_ai.tool.call.arguments` | |
+| `mcp.server.name`, `mcp.server.version` | `server.address`, `server.version` | OTel RPC semconv |
+| `agent.id`, `agent_id` | `gen_ai.agent.id` | |
+| `agent.name` | `agent.name` and `gen_ai.agent.name` | |
+| `error.message`, `error.type`, `error.stack` | `exception.message`, `exception.type`, `exception.stacktrace` | OTel exception semconv |
+| `session.id`, `user.id`, `trace.id` | unchanged | indexed by backends without a prefix |
+| `conversation.tokens.*`, `conversation.cost.usd`, `conversation.stop_reason` | `loom.conversation.*` | turn totals; not `gen_ai.usage.*`, so a backend summing usage over a trace counts each LLM call once |
+| any other key, e.g. `pattern.name`, `llm.tools.names` | `loom.<key>` | |
+| resource attributes (`service.name`, `service.version`, `agent.id`, ...) | unchanged | set from `Span.ResourceAttributes` |
+
+**OpenInference span kind** (`openinference.span.kind`), by exact span name:
+
+| Span name | Kind |
+|---|---|
+| `llm.completion` | `LLM` |
+| `agent.chat`, `agent.chat_with_progress`, `agent.chat_with_content_blocks`, `agent.conversation.resume` | `AGENT` |
+| `agent.tool_execution`, `tool.execute`, `mcp.tools.call` | `TOOL` |
+| `graph_memory.recall`, `memory.search_messages` | `RETRIEVER` |
+| `memory.rerank_search_results` | `RERANKER` |
+| any other name (including `agent.chat_*` names not listed) | `CHAIN` |
+
+A non-empty `openinference.span.kind` set on the span wins. Token derivation applies to spans whose kind is `LLM`.
+
+**Not derived**: `llm.provider`, `llm.system`, `llm.model_name`. Phoenix derives them from `gen_ai.provider.name` / `gen_ai.system` and `gen_ai.request.model`; an explicit value would override that mapping.
+
+**Value types**:
+- `string`, integers, floats and `bool` export as scalars.
+- `[]string`, `[]int`, `[]int64`, `[]float64` and `[]bool` export as typed OTLP arrays. The redactor keeps the numeric and bool slices typed.
+- Maps with string keys and other JSON-marshalable composites export as compact JSON strings (keys sorted, as `encoding/json` writes them).
+- `error` and `fmt.Stringer` values export as their text.
+- A value that cannot be encoded (a channel, a function, a non-finite float) is omitted and reported through `otel.Handle`. It is never formatted with `%v`.
 
 **Span name pass-through**: Loom span names (`llm.completion`, `tool.execute`, `agent.chat`, etc.) are forwarded as-is to OTel. These are already meaningful; backends display them in their trace UIs without transformation.
 
@@ -519,7 +556,9 @@ EndSpan(span):
   raw, ok = t.activeSpans.LoadAndDelete(span.SpanID)
   if !ok: return                                   // span was never started (no-op)
   otelSpan = raw.(trace.Span)
-  translateAttrs(otelSpan, redacted.Attributes)
+  attrs, invalid = exportAttributes(redacted.Name, redacted.Attributes)
+  report each invalid value to otel.Handle   // omitted, never %v-formatted
+  otelSpan.SetAttributes(attrs...)
   for _, event := range redacted.Events:
     otelSpan.AddEvent(event.Name, ...)
   if redacted.Status.Code == StatusError:
@@ -535,27 +574,107 @@ EndSpan(span):
 **TraceID / SpanID format**: OTel uses 128-bit trace IDs and 64-bit span IDs in W3C hex format. Loom uses UUID strings. The bridge converts Loom UUIDs to OTel IDs by stripping hyphens and truncating / zero-padding to the required byte lengths.
 
 
-### GenAI Attribute Translation
+### GenAI and OpenInference Attribute Export
 
-**Problem**: Backends identify LLM spans by the presence of `gen_ai.*` attributes. Without translation, Opik and Grafana would show raw Loom attribute names (`llm.model`, `llm.tokens.input`) instead of recognised GenAI fields.
+**Problem**: Backends classify spans from different vocabularies. Opik and Grafana read `gen_ai.*`; Phoenix reads OpenInference. Before this mapping:
+- Phoenix classified `agent.chat` as an LLM span (it carried `gen_ai.request.model`) and counted the turn's tokens twice.
+- Turn totals were exported as `gen_ai.usage.*`, so a backend summing usage over a trace counted them on top of the LLM spans.
+- Every other span was `UNKNOWN`, and Phoenix's Input/Output columns were empty.
+- The prompt count left out cache reads and writes.
+- Slices were Go `%v` strings, and two Loom keys mapped to one OTel key resolved by map iteration order.
 
-**Solution**: Static lookup table applied at `EndSpan`.
+**Solution**: `exportAttributes` returns one attribute per exported key, sorted by key.
 
 ```
-translateAttrs(otelSpan trace.Span, attrs map[string]interface{}):
-  for key, value in attrs:
-    if otelKey = loomToGenAI[key]; otelKey != "":
-      otelSpan.SetAttribute(otelKey, value)
-    else:
-      otelSpan.SetAttribute("loom." + key, value)   // preserve with namespace
+exportAttributes(name, attrs) → (attributes, invalid values):
+  kind  = openInferenceKind(name, attrs)
+  isLLM = kind == "LLM"
+  for key in sorted(attrs):
+    skip openinference.span.kind              // exported once, below
+    on LLM spans skip llm.tokens.input/total  // normalized, below
+    value = normalize provider name if key == llm.provider
+    (otelKey, direct) = exportKey(key, isLLM)
+    put(otelKey, value, direct)
+    put(loomAlsoExport[key], value)           // second key, if any
+  derive(openinference.span.kind, kind)
+  derive(input.value,  message.preview)
+  derive(output.value, response.preview)
+  if isLLM: exportLLMUsage(attrs)
+  return sorted(exported), invalid
+
+put(key, value, direct):    keep an existing direct value; a direct value
+                            replaces a mapped one; else first (lexically
+                            first Loom key) wins
+derive(key, value):         only if no span key exports key
 ```
 
-`loomToGenAI` is a `map[string]string` constant defined in `otel_attrs.go`. Lookups are O(1). The table is initialised once at package init.
+**Precedence rule**:
+1. A key the span sets under its exported name (pass-through, for example an explicit `gen_ai.tool.name`) wins over a mapped alias.
+2. Between mapped aliases, the lexically first Loom key wins (`mcp.tool.name` before `tool.name` for `gen_ai.tool.name`; `agent.id` before `agent_id` for `gen_ai.agent.id`).
+3. Derived values fill only keys the span does not export.
 
-Supported, permitted attributes are exported under their canonical `gen_ai.*`
-name or a `loom.*` fallback. Privacy rules can remove attributes, and values
-that cannot be encoded are omitted and reported.
+**Invariant**: for a given span name and attribute map the output is identical on every run: same keys, same values, same order. Each key appears once.
 
+#### Token Normalization
+
+The pinned GenAI registry defines `gen_ai.usage.input_tokens` as the prompt total including cached input. Loom's `types.Usage` keeps the cache buckets out of `InputTokens`. Whether a span's `llm.tokens.input` includes cached tokens is declared on the span, at the provider boundary, in `llm.tokens.input_includes_cache`:
+
+| Declaration | Normalized input |
+|---|---|
+| `false` | `llm.tokens.input` + each reported cache bucket (`llm.tokens.cache_read`, `llm.tokens.cache_write`), each added once. A bucket the span does not set separated no tokens. |
+| `true` | `llm.tokens.input` as is. Cache buckets are details, not added again. |
+| absent | unknown: no `gen_ai.usage.input_tokens`, no derived prompt or total; the raw value exports as `loom.llm.tokens.input`. |
+
+`InstrumentedProvider` declares `false` on every `llm.completion` span, following the `types.Usage` contract: clients that parse cache fields subtract them from `InputTokens`, and clients that parse none (Azure OpenAI, Ollama) report no buckets and a whole-prompt `InputTokens`. The exporter never infers the semantics from the numbers.
+
+**OpenInference counts on LLM spans**:
+- **Prompt** (`llm.token_count.prompt`): explicit value, else explicit `gen_ai.usage.input_tokens`, else normalized input.
+- **Completion** (`llm.token_count.completion`): explicit value, else explicit `gen_ai.usage.output_tokens`, else `llm.tokens.output`.
+- **Total** (`llm.token_count.total`): explicit value; else prompt + completion when both are known, using the values chosen above.
+- **Cache details** (`llm.token_count.prompt_details.cache_read` / `.cache_write`): the reported bucket values.
+- **Cost** (`llm.cost.total`): explicit value, else `llm.cost.usd`.
+- `gen_ai.usage.total_tokens` is recomputed the same way from the `gen_ai.usage.input_tokens` and `.output_tokens` values.
+
+**Missing versus zero**: a count or cost that is not reported is omitted, never exported as `0`. An explicitly reported `0` is exported.
+
+**Explicit values are authoritative**: an explicit `llm.token_count.prompt` of 100 next to counters summing to 10 exports 100, and the derived total uses 100. Only derived counts are guaranteed to equal the component arithmetic.
+
+Worked example (one `llm.completion` span, exclusive input):
+
+```
+llm.tokens.input 240, llm.tokens.cache_read 1600, llm.tokens.output 112,
+llm.tokens.input_includes_cache false
+  → gen_ai.usage.input_tokens               1840   (240 + 1600)
+    gen_ai.usage.cache_read.input_tokens    1600
+    gen_ai.usage.total_tokens               1952
+    llm.token_count.prompt                  1840
+    llm.token_count.completion               112
+    llm.token_count.total                   1952
+    llm.token_count.prompt_details.cache_read 1600
+    openinference.span.kind                  LLM
+```
+
+**Complexity**: O(n log n) per span for n attributes (two sorts); n is typically under 30.
+
+Supported, permitted attributes are exported under a standard name or a
+`loom.*` fallback. Privacy rules can remove attributes, and values that cannot
+be encoded are omitted and reported.
+
+#### Compatibility with Non-Phoenix Consumers
+
+The mapping is shared by every OTLP backend. Compared with the earlier export, for an Opik deployment (Opik reads `gen_ai.*` and `gen_ai.prompt` / `gen_ai.completion`):
+
+| Unchanged | Changed |
+|---|---|
+| `gen_ai.request.model`, `gen_ai.operation.name`, `gen_ai.response.finish_reasons` on LLM spans | `gen_ai.usage.input_tokens` on LLM spans includes cached input (larger when the call read or wrote the cache) |
+| `gen_ai.prompt`, `gen_ai.completion` | cache keys renamed to `gen_ai.usage.cache_read.input_tokens` / `cache_write.input_tokens` |
+| `gen_ai.usage.output_tokens`, `gen_ai.usage.cost` on LLM spans | `gen_ai.usage.total_tokens` recomputed from the inclusive input |
+| `gen_ai.tool.name`, `exception.*`, `session.id`, `user.id`, `server.*` | `agent.chat` no longer carries `gen_ai.usage.*` or `gen_ai.response.finish_reasons` (now `loom.conversation.*`) |
+| all other `loom.*` keys | provider values `azure.ai.openai`, `gcp.gemini`; new `gen_ai.provider.name`; `gen_ai.agent.id` / `gen_ai.agent.name` replace `loom.agent.id` / `loom.agent.name` |
+| | slices are OTLP arrays and maps are JSON strings, not `%v` strings |
+| | additional OpenInference keys (`openinference.span.kind`, `input.value`, `llm.token_count.*`, `tool.name`, ...) |
+
+`TestExportAttributesUnaffectedOpikKeys` pins the unchanged keys; the changed ones have their own tests in `otel_export_attrs_test.go`. Dashboards keyed on the old names need updating (see the CHANGELOG).
 
 ## Design Trade-offs
 
