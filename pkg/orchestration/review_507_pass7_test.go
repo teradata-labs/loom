@@ -78,6 +78,7 @@ func (e *endedTools) Execute(_ context.Context, name string, params map[string]i
 		if stops && n == 1 {
 			return &shuttle.Result{Success: true, Data: "needs a look\nhitl"}, nil
 		}
+		return &shuttle.Result{Success: true, Data: "review done\nreviewed"}, nil
 	case "check":
 		return &shuttle.Result{Success: true, Data: strings.Repeat("w", e.words) + "\nok"}, nil
 	}

@@ -54,6 +54,7 @@ func (p *recordTools) Execute(_ context.Context, name string, _ map[string]inter
 		if n == 1 {
 			return &shuttle.Result{Success: true, Data: "needs a look\nhitl"}, nil
 		}
+		return &shuttle.Result{Success: true, Data: "review done\nreviewed"}, nil
 	}
 	return &shuttle.Result{Success: true, Data: name + " done\nok"}, nil
 }

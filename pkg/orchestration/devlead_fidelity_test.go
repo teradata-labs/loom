@@ -54,7 +54,7 @@ func TestReleaseFixture_WalksWithAgentsAndChildren(t *testing.T) {
 	actions := newScriptedActions()
 	actions.signals = map[string]string{
 		"announce":  "announced",
-		"run-build": "ok",
+		"run-build": "compiled",
 		"inspect":   "inspected",
 		"audit":     "clean",
 	}

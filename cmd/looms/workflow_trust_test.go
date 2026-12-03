@@ -128,7 +128,9 @@ func TestWorkflowRun_ASavedFileIsRemoteUnlessTrusted(t *testing.T) {
 // WRITE names the sample's agent (so the tool states may use its
 // shell_execute), then FAN runs an inline child whose PREP appends a line to
 // prep.log and whose REVIEW stops once on "hitl", a word the child's loop
-// does not route. The run parks with the child standing at REVIEW.
+// does not route. The run parks with the child standing at REVIEW. REVIEW
+// routes "reviewed" and not "ok": a tool state whose route has "ok" takes it
+// for every output the route does not name, so it would not stop on "hitl".
 func stopOnceMachine(dir string) string {
 	return `apiVersion: loom/v1
 kind: Workflow
@@ -163,10 +165,10 @@ spec:
               tool:
                 name: shell_execute
                 params:
-                  command: "if [ -f ` + dir + `/reviewed ]; then echo ok; else touch ` + dir + `/reviewed; echo hitl; fi"
-              vocab: [ok, hitl]
+                  command: "if [ -f ` + dir + `/reviewed ]; then echo reviewed; else touch ` + dir + `/reviewed; echo hitl; fi"
+              vocab: [reviewed, hitl]
               route:
-                ok: DONE
+                reviewed: DONE
             DONE:
               terminal: true
       vocab: [done]

@@ -17,11 +17,13 @@ package orchestration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
@@ -84,18 +86,144 @@ const (
 	toolAsNext = "state_machine.next_tool"
 )
 
+// The two route keys of a tool state that the engine gives the walk itself.
+// A tool state whose route has one of them uses it as runToolState says: a
+// call that succeeded with an output the route does not name takes okRoute,
+// and a call that failed takes errorRoute. They are for a tool state's body
+// only. On an agent or delegate state, on an edge's hook and on a computed
+// destination they are plain words.
+const (
+	okRoute    = "ok"
+	errorRoute = "error"
+)
+
+// Metadata keys of a tool state's result (AgentResult.Metadata).
+const (
+	// reservedRouteKey holds the route key the engine gave the visit: okRoute
+	// or errorRoute. It is absent when the word was read from the tool's
+	// output. Resume reads it (ranBefore), so a walk taken up after the body
+	// ran does with the answer what the unbroken walk does.
+	reservedRouteKey = "reserved_route"
+	// callFailedKey is "true" on the result of a call that failed and took
+	// the errorRoute. The result's output is then the error text.
+	callFailedKey = "call_failed"
+)
+
+// Why a tool call that did not succeed is not a failed call. Each word is the
+// value of the span attribute tool.refusal and of the log field "refusal".
+const (
+	// refusalStopped: the run's context is done. The run is being stopped.
+	refusalStopped = "stopped"
+	// refusalNoExecutor: the host gave the engine no ToolExecutor.
+	refusalNoExecutor = "no_tool_executor"
+	// refusalNotAllowed: the host's policy does not allow the tool
+	// (ErrRemoteToolNotAllowed).
+	refusalNotAllowed = "tool_not_allowed"
+	// refusalUnknownTool: the executor has no such tool (ErrNoAgentHasTool, or
+	// an executor that says so through HasTool).
+	refusalUnknownTool = "unknown_tool"
+	// refusalApproval: the call needs a person's approval
+	// (agent.ToolApprovalRequiredCode).
+	refusalApproval = "approval_required"
+	// refusalDenied: the executor's permission checker or admission chain
+	// denied the call (permissionDeniedCode).
+	refusalDenied = "permission_denied"
+)
+
+// permissionDeniedCode is the error code of the result that shuttle.Executor
+// gives for a call its permission checker or its admission chain denied
+// (Executor.admit). pkg/shuttle has no name for the code; pkg/luasandbox
+// keeps the same copy (CodePermissionDenied). The rows of
+// TestARefusedOrStoppedCallNeverTakesTheErrorRoute that deny a call run it
+// through the executor itself, so a change of the code there fails here.
+const permissionDeniedCode = "permission_denied"
+
+// toolCall is how one call of runTool ended.
+type toolCall struct {
+	// signal and output are what a call that succeeded produced: the word
+	// read from the output, and the output as text.
+	signal, output string
+	// failed says the call was made and failed: the tool reported failure, or
+	// the executor returned an error for the call itself. runTool sets it
+	// beside the error. It is false for a refusal and for a run that is being
+	// stopped. It is a field, and not a type of the error, because the error
+	// wraps what the executor returned: an executor that runs a workflow of
+	// its own can return an error of that engine, and a search of the chain
+	// would take that inner failure for this call's.
+	failed bool
+	// refusal is why a call that did not succeed is not a failed call (the
+	// refusal* words); "" when the call succeeded or failed.
+	refusal string
+}
+
+// refusalOf is why a tool call that did not succeed was refused or stopped,
+// or "" when the call was made and failed. tools is the executor the call
+// went to, name the tool, and result and err what the executor returned.
+// runTool calls it.
+//
+// A refusal is told from a failure by how the hosts of this repository report
+// it. The run's context is done. The error is ErrRemoteToolNotAllowed (the
+// policy's guard) or ErrNoAgentHasTool (AgentTools), or the executor says it
+// has no such tool (toolLister: agent.Agent.ExecuteTool returns an error
+// with no sentinel for a tool that was removed after AgentTools chose its
+// agent). The result's error code is agent.ToolApprovalRequiredCode or
+// permissionDeniedCode; agent.Agent.ExecuteTool and shuttle.Executor return
+// those refusals as results, not as errors. A tool whose own result carries
+// one of the two codes is therefore taken as refused too, as
+// pkg/agent/lua_host.go takes it: the engine has nothing else to read. An
+// embedder's ToolExecutor is read by the same marks. Everything else is a
+// failed call, which includes an error for a deadline of the tool's own
+// while the run's context is live.
+func refusalOf(ctx context.Context, tools ToolExecutor, name string, result *shuttle.Result, err error) string {
+	if ctx.Err() != nil {
+		return refusalStopped
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrRemoteToolNotAllowed):
+			return refusalNotAllowed
+		case errors.Is(err, ErrNoAgentHasTool):
+			return refusalUnknownTool
+		}
+		if lister, ok := tools.(toolLister); ok && !lister.HasTool(name) {
+			return refusalUnknownTool
+		}
+		return ""
+	}
+	if result == nil || result.Success || result.Error == nil {
+		return ""
+	}
+	switch result.Error.Code {
+	case agent.ToolApprovalRequiredCode:
+		return refusalApproval
+	case permissionDeniedCode:
+		return refusalDenied
+	}
+	return ""
+}
+
 // runTool invokes a tool state, an edge's hook or the tool that computes an
 // edge's destination, and returns its signal and output. The signal is read
 // from the tool's output exactly as an agent's is, so a deterministic body is
 // not a trusted one: an unexpected signal from a tool is unroutable in the
-// same way.
+// same way, unless the state's route has okRoute (runToolState).
+//
+// A call that does not succeed returns an error, with the text it had before
+// the reserved routes: `state "S" tool "T" failed: ...` for an error of the
+// executor, and `state "S" tool "T" reported failure: ...` (toolError) for a
+// result that reports failure. The toolCall beside the error says which it
+// was: a failed call (failed), or a refusal or a stopped run (refusal,
+// refusalOf). Only runToolState reads the difference; for a hook and a
+// computed destination every error is the step's, as before.
 //
 // Every call is traced under the span its role names (toolAsBody, toolAsHook,
 // toolAsNext), with the state, the tool, and for an edge the word that took
 // it. A hook and a computed destination run between states, outside any
 // state's span: without a span of their own, a commit that hung on an edge
-// would show in a trace as time nobody spent.
-func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loomv1.ToolState, stateName, signal, message string, vars map[string]string) (_, _ string, err error) {
+// would show in a trace as time nobody spent. A call that was refused or
+// stopped has the attribute tool.refusal; a call that failed has
+// tool.call_failed.
+func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loomv1.ToolState, stateName, signal, message string, vars map[string]string) (call toolCall, err error) {
 	ctx, span := e.orchestrator.tracer.StartSpan(ctx, role)
 	defer e.orchestrator.tracer.EndSpan(span)
 	if span != nil {
@@ -109,12 +237,18 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 			if err != nil {
 				span.RecordError(err)
 			}
+			if call.refusal != "" {
+				span.SetAttribute("tool.refusal", call.refusal)
+			}
+			if call.failed {
+				span.SetAttribute("tool.call_failed", true)
+			}
 		}()
 	}
 
 	tools := e.tools(ctx)
 	if tools == nil {
-		return "", "", fmt.Errorf("state %q calls tool %q but no ToolExecutor is configured", stateName, t.GetTool())
+		return toolCall{refusal: refusalNoExecutor}, fmt.Errorf("state %q calls tool %q but no ToolExecutor is configured", stateName, t.GetTool())
 	}
 
 	reserved := map[string]string{
@@ -138,13 +272,17 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 
 	result, err := tools.Execute(ctx, t.GetTool(), params)
 	if err != nil {
-		return "", "", fmt.Errorf("state %q tool %q failed: %w", stateName, t.GetTool(), err)
+		refusal := refusalOf(ctx, tools, t.GetTool(), result, err)
+		return toolCall{failed: refusal == "", refusal: refusal},
+			fmt.Errorf("state %q tool %q failed: %w", stateName, t.GetTool(), err)
 	}
 	if result != nil && !result.Success {
-		return "", "", fmt.Errorf("state %q tool %q reported failure: %s", stateName, t.GetTool(), toolError(result))
+		refusal := refusalOf(ctx, tools, t.GetTool(), result, nil)
+		return toolCall{failed: refusal == "", refusal: refusal},
+			fmt.Errorf("state %q tool %q reported failure: %s", stateName, t.GetTool(), toolError(result))
 	}
 
-	return signalOf(toolOutput(result)), toolOutput(result), nil
+	return toolCall{signal: signalOf(toolOutput(result)), output: toolOutput(result)}, nil
 }
 
 // toolOutput is what a state produced, as text.

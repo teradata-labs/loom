@@ -10777,7 +10777,7 @@
           "description": "Arguments. Values interpolate against the run's own state, so a parameter\ncan name whichever surface or task is active now."
         }
       },
-      "description": "A tool invocation: work that needs no judgement.\n\nIt goes through the host's ToolExecutor. The executor the hosts in this\nrepository give (orchestration.AgentTools) takes the tool, by its exact\nregistered name, from an agent the machine names, and runs it under that\nagent's admission chain and permission checker. It is not the path of a\ntool call a model makes: a call that needs a person's approval is refused\nat once and does not wait for one."
+      "description": "A tool invocation: work that needs no judgement.\n\nIt goes through the host's ToolExecutor. The executor the hosts in this\nrepository give (orchestration.AgentTools) takes the tool, by its exact\nregistered name, from an agent the machine names, and runs it under that\nagent's admission chain and permission checker. It is not the path of a\ntool call a model makes: a call that needs a person's approval is refused\nat once and does not wait for one.\n\nAs a state's body, its signal is read from the tool's output, as an agent's\nis from its reply; the state's route can also name \"ok\" and \"error\", which\nthe engine gives (WorkflowState.route). As an edge's hook or next_tool it\nhas no such keys."
     },
     "v1ToolUseCase": {
       "type": "object",
@@ -11606,7 +11606,7 @@
           "additionalProperties": {
             "$ref": "#/definitions/v1Transition"
           },
-          "description": "signal -\u003e transition. The keys ARE the legal signal vocabulary: a signal\nabsent from this map is unroutable by definition, which is what makes\n\"escalate to a human\" decidable rather than a judgement call."
+          "description": "signal -\u003e transition. The keys ARE the legal signal vocabulary: a signal\nabsent from this map is unroutable by definition, which is what makes\n\"escalate to a human\" decidable rather than a judgement call.\n\nOn a tool state, the keys \"ok\" and \"error\" are the engine's. With \"ok\"\nin the route, a call that succeeded takes \"ok\" for every output that is\nnot another key of the route: rows, an empty output, a last line that\nreads \"error\". With \"error\" in the route, a call that failed takes\n\"error\", and the state's output is the error text; a call that succeeded\nnever takes \"error\". A refusal made before the tool runs (no executor, a\ntool the host does not allow or does not have, a call that needs an\napproval or that the permission checker or the admission chain denied)\nand a run that is being stopped are not a failed call: they stop the run\nor escalate, as on a state without the key. On an agent or delegate\nstate the two keys are plain signals."
         },
         "hitlGate": {
           "$ref": "#/definitions/v1HITLGate",

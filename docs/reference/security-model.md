@@ -319,9 +319,10 @@ backend of `looms serve` it is in `$LOOM_DATA_DIR/hitl.db`, `looms hitl list`
 without `--session` lists every pending request, and `looms hitl respond`
 could answer it. An approval that was given for another call does not cover
 it. The engine treats the refusal
-as a tool that failed: the step escalates to its manager, or, with no
+as a step that could not run: the step escalates to its manager, or, with no
 manager, the run parks at that state (`SUSPEND_REASON_ERROR`) with the
-refusal as its error. The refusal comes on `looms serve` and in a host that
+refusal as its error. A refused or denied call does not take the state's
+`error` route, which is for a call that failed. The refusal comes on `looms serve` and in a host that
 sets an admission chain; `looms workflow run` sets none. `looms serve` keeps
 no checkpoint and has no resume call, so there the run must be started again.
 A resume exists only under `looms workflow run` and `looms workflow resume`,

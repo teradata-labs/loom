@@ -4057,6 +4057,18 @@ type WorkflowState struct {
 	// signal -> transition. The keys ARE the legal signal vocabulary: a signal
 	// absent from this map is unroutable by definition, which is what makes
 	// "escalate to a human" decidable rather than a judgement call.
+	//
+	// On a tool state, the keys "ok" and "error" are the engine's. With "ok"
+	// in the route, a call that succeeded takes "ok" for every output that is
+	// not another key of the route: rows, an empty output, a last line that
+	// reads "error". With "error" in the route, a call that failed takes
+	// "error", and the state's output is the error text; a call that succeeded
+	// never takes "error". A refusal made before the tool runs (no executor, a
+	// tool the host does not allow or does not have, a call that needs an
+	// approval or that the permission checker or the admission chain denied)
+	// and a run that is being stopped are not a failed call: they stop the run
+	// or escalate, as on a state without the key. On an agent or delegate
+	// state the two keys are plain signals.
 	Route map[string]*Transition `protobuf:"bytes,4,rep,name=route,proto3" json:"route,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Optional human gate evaluated after the body, before routing.
 	HitlGate *HITLGate `protobuf:"bytes,5,opt,name=hitl_gate,json=hitlGate,proto3" json:"hitl_gate,omitempty"`
@@ -4287,6 +4299,11 @@ func (x *AgentState) GetForkOf() string {
 // agent's admission chain and permission checker. It is not the path of a
 // tool call a model makes: a call that needs a person's approval is refused
 // at once and does not wait for one.
+//
+// As a state's body, its signal is read from the tool's output, as an agent's
+// is from its reply; the state's route can also name "ok" and "error", which
+// the engine gives (WorkflowState.route). As an edge's hook or next_tool it
+// has no such keys.
 type ToolState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Tool name in the registry.

@@ -4,7 +4,7 @@
 
 **Status**: ⚠️ Partial. The engine walks, parks and resumes a machine, with tests, in `pkg/orchestration`. A parked run can be resumed only by `looms workflow resume`; `looms serve` and its scheduler keep no checkpoint. See [Limitations](#limitations).
 
-**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 86.0% for `pkg/orchestration` and 92.1% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
+**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 86.1% for `pkg/orchestration` and 92.4% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
 
 A `state-machine` workflow is a graph of named states. A run walks it: it runs a state, reads the signal the state ends with, looks the signal up in the state's `route` table, and goes to the state the route names. The same state may be visited any number of times. A move is a map lookup: it makes no LLM call. Models run only inside agent states.
 
@@ -18,6 +18,7 @@ The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`Work
 - [States and Signals](#states-and-signals)
 - [Agent States](#agent-states)
 - [Tool States](#tool-states)
+  - [The `ok` and `error` Routes](#the-ok-and-error-routes)
 - [Delegate States](#delegate-states)
 - [The Manager Seat](#the-manager-seat)
 - [Edges](#edges)
@@ -38,7 +39,8 @@ The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`Work
 | Required | `entry_state`, a non-empty `states` map, at least one `terminal: true` state |
 | State kinds | agent, tool, delegate (exactly one body), or terminal (a body is optional) |
 | Signal | The last line of a state's output that is not blank and not a code fence, or the `signal` field of a JSON object that ends the output. Compared in lower case, with surrounding spaces and trailing `.` or `!` removed |
-| Unrouted signal | The run parks (`SUSPEND_REASON_UNROUTABLE`), or bubbles in a nested run (`bubble_signals`) |
+| Unrouted signal | The run parks (`SUSPEND_REASON_UNROUTABLE`), or bubbles in a nested run (`bubble_signals`). A tool state whose route has `ok` takes `ok` instead |
+| Tool state `ok`, `error` | Two route keys the engine gives a tool state: `ok` for a call that succeeded with an output the route does not name, `error` for a call that failed ([The `ok` and `error` Routes](#the-ok-and-error-routes)) |
 | Done convention | A child machine that ends in the terminal state `DONE` (any case) is done (`DoneTerminal`); its parent hears the signal `done` (`DoneSignal`) |
 | Manager | `logic_seat` names an agent state that hears every escalation a step does not route itself, and can send the walk back to any step by name |
 | Bounds | `max_transitions` (default 100), `max_cost_usd` (0 = no cap), a gate per state |
@@ -68,7 +70,7 @@ Keys of a state:
 |-----|------|----------------------|
 | `agent` / `tool` / `delegate` | object | The body. A non-terminal state needs exactly one. |
 | `terminal` | bool | Ends the run in this state. `route` is ignored. A terminal state with a body runs the body first. |
-| `route` | map of signal → edge | The legal routes. Keys are lower-cased at load. An edge is a state name, or an object ([Edges](#edges)). |
+| `route` | map of signal → edge | The legal routes. Keys are lower-cased at load. An edge is a state name, or an object ([Edges](#edges)). On a tool state the keys `ok` and `error` are the engine's ([The `ok` and `error` Routes](#the-ok-and-error-routes)). |
 | `vocab` | list of signals | For an agent state: the signals it may end with. Empty means the route keys. Read only for agent states. |
 | `hitl_gate` | object | A person's gate after the body, before routing; see [Bounds and Parks](#bounds-and-parks). |
 
@@ -94,7 +96,7 @@ Every other defect that the definition alone shows is refused by one function, `
 | Kind | Produces its signal from | Cost |
 |------|--------------------------|------|
 | agent | The model's reply | The turn's tokens and calls |
-| tool | The tool's output text (the `stdout`, `output`, `content`, `text` or `result` field of a map result; else the whole result) | None |
+| tool | The tool's output text (the `stdout`, `output`, `content`, `text` or `result` field of a map result; else the whole result). With `ok` or `error` in its route, the engine gives those two words ([The `ok` and `error` Routes](#the-ok-and-error-routes)) | None |
 | delegate | How its children ended ([Delegate States](#delegate-states)) | What the children spent |
 | terminal | No signal: the run ends | None |
 
@@ -109,11 +111,11 @@ The engine reads `signal` to route and `vars` to set [run variables](#run-variab
 
 **Unusable answers (agent states only).** The engine sends an answer back to the agent once, with the line it read and what is wrong, when the signal is outside the state's vocabulary and not routed, or when a signal in `signal_fields` lacks a field. Still unusable, the answer becomes the state's `escalate`. A signal inside the vocabulary that the route does not name is the step's own choice: it is not sent back.
 
-**Unrouted signals.** A signal the route does not name parks the run with `SUSPEND_REASON_UNROUTABLE`. In a nested run, a signal listed in `bubble_signals` parks with `SUSPEND_REASON_BUBBLED` instead. In a managed machine, `escalate` is routed to the manager ([The Manager Seat](#the-manager-seat)).
+**Unrouted signals.** A signal the route does not name parks the run with `SUSPEND_REASON_UNROUTABLE`. In a nested run, a signal listed in `bubble_signals` parks with `SUSPEND_REASON_BUBBLED` instead. In a managed machine, `escalate` is routed to the manager ([The Manager Seat](#the-manager-seat)). A tool state whose route has `ok` has no unrouted signal: every output that its route does not name takes `ok`.
 
 **The way out.** Every agent state may end with `escalate`. The engine adds it to the state's legal signals, ends every agent turn that has legal signals with their list (and the `signal_fields` each needs), and appends an instruction on how to escalate to the instructions of every agent state that has a route or a vocabulary, except the manager.
 
-**A step that could not run.** For example a failed model call, a failed tool (an error, or a result with `Success: false`), a list or budget a delegate cannot use, or an `agent_dir` it cannot place: in a machine with a manager here or above, the engine records the failure as the step's `escalate` (`escalated` for a delegate state) and routes it. Otherwise, and for the manager's own step, the run parks with `SUSPEND_REASON_ERROR` and the checkpoint's `error`.
+**A step that could not run.** For example a failed model call, a failed tool (an error, or a result with `Success: false`) on a state with no `error` route, a tool call that was refused, a list or budget a delegate cannot use, or an `agent_dir` it cannot place: in a machine with a manager here or above, the engine records the failure as the step's `escalate` (`escalated` for a delegate state) and routes it. Otherwise, and for the manager's own step, the run parks with `SUSPEND_REASON_ERROR` and the checkpoint's `error`.
 
 ## Agent States
 
@@ -142,6 +144,35 @@ The engine reads `signal` to route and `vars` to set [run variables](#run-variab
 Every call also receives `loom_dir`, `loom_state`, `loom_signal` (empty for a tool state body), `loom_message` (the message the state was entered with) and `loom_run` as parameters. Interpolation reads the text once: a value put in is not read again. Values are put in as plain text, with no quoting: see [Limitations](#limitations).
 
 A machine with a tool state, hook or `next_tool` and no `ToolExecutor` is refused before any state runs. With the hosts' executor (`AgentTools`), a tool that none of the machine's agents has is refused before any state runs too.
+
+### The `ok` and `error` Routes
+
+A tool state whose `route` has the key `ok` or the key `error` uses them as this table says. The engine gives the two words. It gives them for a tool state's body only: on an agent state, a delegate state, an edge `hook` and a `next_tool` they are plain words. A machine with neither key behaves as it did before the keys had a meaning.
+
+| The call | The route | What the walk does |
+|----------|-----------|--------------------|
+| Succeeded, and the word read from the output is a key of the route other than `error` | any | Takes that key, as on any state. The next state's message is the output above the signal line. |
+| Succeeded, with any other output: rows, an empty output, a last line that reads `error` | has `ok` | Takes `ok`. The next state's message is the whole output. |
+| Succeeded, with any other output | has no `ok` | The signal is unrouted: the run parks, or bubbles. A last line that reads `error` does not take the `error` route. A call that succeeded never takes it. |
+| Failed: the tool reported failure (`Success: false`), or the `ToolExecutor` returned an error for the call itself | has `error` | Takes `error`. The state's output, and the next state's message, is the error text that the park would have carried: `state "S" tool "T" reported failure: ...` or `state "S" tool "T" failed: ...`. The error text sets no variable and starts no list. |
+| Failed | has no `error` | A step that could not run: it escalates, or the run parks with `SUSPEND_REASON_ERROR` ([States and Signals](#states-and-signals)). |
+
+The move counts as a transition, and the state costs nothing, as for any tool state. In a machine with a manager, a failed call takes the state's own `error` route and the manager is not asked. A `hitl_gate` on the state is asked about the answer the engine routes: the output of a call that succeeded, or the error text of a call that failed.
+
+⚠️ A tool state with an `ok` route does not stop on a word that its route does not name: it takes `ok`. Give a tool state no `ok` route when it must park on such a word.
+
+**Not a failed call.** A refusal made before the tool runs, and a run that is being stopped, do not take `error`. They keep the behaviour they have on a state without the key, so that an `error` route does not hide a host that is set up wrong or a run that is being stopped.
+
+| Not a failed call | How the engine tells it | What happens |
+|-------------------|-------------------------|--------------|
+| The run's context is cancelled or expired | The run's context is done when the call returns | The run ends with the context's error. Nothing parks. |
+| No `ToolExecutor` | The engine has none | Refused before any state runs. |
+| A tool the host's policy does not allow | The error is `ErrRemoteToolNotAllowed` | Refused before any state runs; at the call, a step that could not run. |
+| A tool the executor does not have | The error is `ErrNoAgentHasTool`, or the executor says through `HasTool` that it has no such tool | Refused before any state runs; at the call, a step that could not run. |
+| A call that needs a person's approval | The result's error code is `approval_required` | A step that could not run. |
+| A call that the permission checker or the admission chain denied | The result's error code is `permission_denied` | A step that could not run. |
+
+The engine reads the two codes from the result, because `agent.Agent.ExecuteTool` and `shuttle.Executor` return these refusals as results. A tool whose own result has one of the two codes is taken as refused too. An embedder's `ToolExecutor` is read by the same marks: every other error and every other failed result is a failed call. A deadline or a cancellation of the tool's own, while the run's context is live, is a failed call.
 
 ## Delegate States
 
@@ -205,15 +236,15 @@ An edge is a state name, or an object:
 The order in which the engine settles a state that has run:
 
 1. A terminal state ends the run.
-2. `vars` from the signal object are applied.
+2. `vars` from the signal object are applied. The error text of a failed call that took `error` sets none.
 3. An unrouted signal in a nested run that is in `bubble_signals` parks the run (bubbled).
 4. The route is looked up; an unrouted signal parks the run (unroutable).
 5. `dismiss`, then `hook` (with `loom_signal` and `loom_message` set to the signal and the state's whole output), then `next_tool`. A failed hook or `next_tool` is the step's escalation, or parks the run with an error.
-6. A list in the output is stored; the message for the next state is set.
+6. A list in the output is stored; the message for the next state is set. A tool state that took `ok` or `error` as the engine's word hands on its whole output.
 7. `checkpoint`, when a host keeps it.
 8. The host's observers hear the move; the bounds are counted.
 
-The gate runs before this list, after the body.
+The gate runs before this list, after the body. A tool state's `ok` and `error` are settled before the gate, when the body ends.
 
 ## Run Variables
 
@@ -239,7 +270,7 @@ A placeholder the run cannot fill stays as written, except in `agent_dir`. An ag
 
 **`max_cost_usd`.** After each body runs, when the run's spending (children included) is above the ceiling, the run parks with `SUSPEND_REASON_COST_CAP`.
 
-**`hitl_gate`.** Evaluated after the body and the send-back check, before routing, and not for a failed step.
+**`hitl_gate`.** Evaluated after the body and the send-back check, before routing, and not for a failed step. A tool state's failed call that takes its `error` route is not a failed step: the gate is asked, with the error text as the output.
 
 | Key | Type | Default | What the engine does |
 |-----|------|---------|----------------------|
@@ -328,15 +359,15 @@ The detail is in [cli.md, "Running a state machine"](cli.md) and [Trust Model: S
 
 ## Cost and Trace
 
-`WorkflowResult.cost` sums the run's results. `total_cost_usd` and `total_tokens` add every result; `agent_costs_usd` is keyed by agent id (by state name for tool and delegate states and for the engine's escalation records, `<STATE>:<item>` for a child, `<STATE>:` for a single child). `llm_calls` counts: for an agent state, every call of its turn (`Response.TurnLLMCalls`); for a failed turn, the calls it made before it failed; for a child, its whole run; for a tool state, none. A result with tokens and no call count counts as one call. `WorkflowResult.metadata` has `terminal_state`, `last_state`, `transitions` and `vars` (JSON).
+`WorkflowResult.cost` sums the run's results. `total_cost_usd` and `total_tokens` add every result; `agent_costs_usd` is keyed by agent id (by state name for tool and delegate states and for the engine's escalation records, `<STATE>:<item>` for a child, `<STATE>:` for a single child). `llm_calls` counts: for an agent state, every call of its turn (`Response.TurnLLMCalls`); for a failed turn, the calls it made before it failed; for a child, its whole run; for a tool state, none. A result with tokens and no call count counts as one call. `WorkflowResult.metadata` has `terminal_state`, `last_state`, `transitions` and `vars` (JSON). The result of a tool state has the metadata `reserved_route` (`ok` or `error`) when the engine gave the word, and `call_failed: "true"` when the call failed and took `error`.
 
 | Span | When | Attributes |
 |------|------|------------|
 | `workflow.execution` | `ExecutePattern` (not on resume) | `pattern_type`; `workflow.suspended` on a park |
 | `workflow.state_machine` | A run starts | `workflow.type`, `workflow.id`, `machine.entry_state`, `machine.state_count` |
 | `workflow.state_machine.resume` | A run is resumed | `workflow.id`, `resume.state`, `resume.reason`, `resume.decision` |
-| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind` |
-| `state_machine.tool`, `state_machine.hook`, `state_machine.next_tool` | Each tool call | `workflow.id`, `state.name`, `tool.name`, `edge.signal` on an edge |
+| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind`; for a tool state that took `ok` or `error` as the engine's word: `state.reserved_route` |
+| `state_machine.tool`, `state_machine.hook`, `state_machine.next_tool` | Each tool call | `workflow.id`, `state.name`, `tool.name`, `edge.signal` on an edge; `tool.call_failed` for a call that failed; `tool.refusal` for a call that was refused or stopped (`stopped`, `no_tool_executor`, `tool_not_allowed`, `unknown_tool`, `approval_required`, `permission_denied`) |
 
 A refusal before any state runs, a refused child, `ErrChildRecordMissing` and `ErrRecordsTooLarge` mark the run's span with the error.
 
@@ -396,6 +427,7 @@ spec:
 - ⚠️ **`looms workflow validate` does not check what needs the host.** It checks the definition as the engine does, and the named workflows that are in the saved-workflows folder. It does not check that the agents exist and have an event log, that the tools exist and are allowed, or `dir` against `workflows.dir_roots`; `looms workflow run` checks these before any state runs. Its output names them in one line.
 - ⚠️ **`looms validate` and the weaver's `create_workflow` and `update_workflow` do not read all that the workflow loader reads.** For the machine itself they run the same loader and the same checks of the definition as `looms workflow validate`, and give the same message (`pkg/validation` calls `workflowdef.CheckStateMachineSpec`). They do not read a child of another pattern type that is written into a delegate state, whatever it holds. They accept an `apiVersion` that begins with `loom` (for every workflow type), and the loader accepts only `loom/v1`. A file they accept for one of these two reasons is refused when it is loaded. They do not read the workflows that the machine names, and they do not check what needs the host.
 - ⚠️ **The step an edge's `enter` names is checked only when the state runs.** An `enter` that names a step the child's machine does not have, or one that runs no children, stops the delegate state then (an escalation, or a park with an error).
+- ⚠️ **No `error` route for agent or delegate states.** `ok` and `error` are the engine's words on a tool state's body only. A failed model call and a failed child escalate or park as before, and an edge `hook` or `next_tool` that fails is the step's failure.
 - ⚠️ **`vocab` applies to agent states only.** On a tool or delegate state it is loaded and not read; the loader does not refuse it. The test machines in `pkg/orchestration/testdata/machines/` write it on tool states.
 - ⚠️ **Only the state-machine loader is strict.** The loaders of the other workflow patterns ignore a key they do not know.
 - ⚠️ **No host in this repository sets starting variables, an opening message, `fork:` or `session:`.** These are for embedders (`WithRunVars`, `WithInitialMessage`); on the repository's hosts a run's variables come from its states' `vars` and from `ExecuteWorkflow` `variables`.
