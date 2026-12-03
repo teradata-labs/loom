@@ -762,7 +762,11 @@ Nested values are encoded as JSON for OTLP. A top-level `error` or
 string form (an error as its message, a `time.Duration` as `1.5s`), and that
 string goes through the same redaction; JSON would encode these as `{}` or a
 nanosecond count. Such values nested inside a map or list are still encoded
-as JSON. Attributes containing nonempty
+as JSON. A value whose JSON form is a string, such as a `time.Time`, exports
+as that string without JSON quotes (`2026-12-02T10:30:00Z`), with or without
+redaction. Before #643 these values exported as their `%v` text (for
+`time.Time`, `2026-12-02 10:30:00 +0000 UTC`), so consumers that parse that
+format need to change. Attributes containing nonempty
 byte slices or byte arrays that may be serialized are omitted when privacy is
 enabled, since encoding them first could hide credentials in base64 or numeric
 data; `json.RawMessage` is inspected as JSON instead. Attributes that cannot
