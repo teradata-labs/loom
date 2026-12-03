@@ -15,6 +15,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -95,10 +96,7 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 		span.SetAttribute("llm.tools.names", toolNames)
 	}
 
-	// Last user message — maps to gen_ai.prompt → Opik input column.
-	if preview := lastUserMessagePreview(messages); preview != "" {
-		span.SetAttribute("message.preview", preview)
-	}
+	setRequestPreviews(span, messages)
 
 	// Record event: LLM call started
 	span.AddEvent("llm.call.started", map[string]interface{}{
@@ -177,10 +175,7 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 		span.SetAttribute("llm.tool_calls.names", toolCallNames)
 	}
 
-	// Bounded response preview — maps to gen_ai.completion → Opik output column.
-	if preview := truncatePreview(resp.Content); preview != "" {
-		span.SetAttribute("response.preview", preview)
-	}
+	setResponsePreviews(span, resp)
 
 	// Capture content length (for analysis)
 	span.SetAttribute("llm.content.length", len(resp.Content))
@@ -293,10 +288,7 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 		span.SetAttribute("llm.tools.names", toolNames)
 	}
 
-	// Last user message — maps to gen_ai.prompt → Opik input column.
-	if preview := lastUserMessagePreview(messages); preview != "" {
-		span.SetAttribute("message.preview", preview)
-	}
+	setRequestPreviews(span, messages)
 
 	// Record event: streaming started
 	span.AddEvent("stream.started", map[string]interface{}{
@@ -428,10 +420,7 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 		span.SetAttribute("llm.tool_calls.names", toolCallNames)
 	}
 
-	// Bounded response preview — maps to gen_ai.completion → Opik output column.
-	if preview := truncatePreview(resp.Content); preview != "" {
-		span.SetAttribute("response.preview", preview)
-	}
+	setResponsePreviews(span, resp)
 
 	// Capture content length (for analysis)
 	span.SetAttribute("llm.content.length", len(resp.Content))
@@ -513,37 +502,143 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	return resp, nil
 }
 
-const maxPreviewRunes = 200
+// redactPreview builds every content preview on LLM spans. Tests replace it
+// to count preview work.
+var redactPreview = observability.RedactPreview //nolint:gochecknoglobals
 
-// truncatePreview bounds content exported to observability backends.
-func truncatePreview(content string) string {
-	runes := []rune(content)
-	if len(runes) <= maxPreviewRunes {
-		return content
+// Span attributes for the content of an LLM call. input.value and output.value
+// are the OpenInference names a trace viewer shows as the call's input and
+// output.
+const (
+	attrInputValue  = "input.value"
+	attrOutputValue = "output.value"
+
+	// eventPreviewOmitted is recorded when a content preview is left out
+	// because part of it cannot be serialized. Its attributes name the
+	// attribute and the tool, never the content.
+	eventPreviewOmitted = "llm.preview.omitted"
+)
+
+// setRequestPreviews records the request's content previews on span: the last
+// user message as message.preview, and as input.value the input the model has
+// not seen yet (see newInputPreview). Nothing is built for a span that is not
+// exported.
+func setRequestPreviews(span *observability.Span, messages []llmtypes.Message) {
+	if !span.IsRecording() {
+		return
 	}
-	return string(runes[:maxPreviewRunes]) + "…"
+	// Last user message — maps to gen_ai.prompt → Opik input column.
+	if preview := lastUserMessagePreview(messages); preview != "" {
+		span.SetAttribute("message.preview", preview)
+	}
+	// Set even when empty: a call with no new input must not show a stale
+	// user message as its input.
+	span.SetAttribute(attrInputValue, newInputPreview(messages))
 }
 
-// lastUserMessagePreview returns a bounded preview of the last user message.
-// For multi-modal messages it concatenates text blocks, skipping image blocks.
+// setResponsePreviews records the response's content previews on span: its
+// text as response.preview and, for a response that calls tools, its text and
+// calls as output.value (see toolCallOutputPreview). Nothing is built for a
+// span that is not exported.
+func setResponsePreviews(span *observability.Span, resp *llmtypes.LLMResponse) {
+	if !span.IsRecording() || resp == nil {
+		return
+	}
+	// Bounded response preview — maps to gen_ai.completion → Opik output column.
+	if preview := redactPreview(resp.Content); preview != "" {
+		span.SetAttribute("response.preview", preview)
+	}
+	if len(resp.ToolCalls) == 0 {
+		return
+	}
+	output, failedTool := toolCallOutputPreview(resp)
+	if failedTool != "" {
+		span.AddEvent(eventPreviewOmitted, map[string]interface{}{
+			"attribute": attrOutputValue,
+			"tool_name": failedTool,
+			"reason":    "tool call arguments are not JSON-serializable",
+		})
+		return
+	}
+	span.SetAttribute(attrOutputValue, output)
+}
+
+// lastUserMessagePreview returns the redacted, bounded preview of the last
+// user message. For multi-modal messages it joins the text blocks, skipping
+// image blocks.
 func lastUserMessagePreview(messages []llmtypes.Message) string {
 	for i := len(messages) - 1; i >= 0; i-- {
-		m := messages[i]
-		if m.Role != "user" {
-			continue
+		if messages[i].Role == "user" {
+			return redactPreview(messageText(messages[i]))
 		}
-		if m.Content != "" {
-			return truncatePreview(m.Content)
-		}
-		var parts []string
-		for _, b := range m.ContentBlocks {
-			if b.Type == "text" && b.Text != "" {
-				parts = append(parts, b.Text)
-			}
-		}
-		return truncatePreview(strings.Join(parts, " "))
 	}
 	return ""
+}
+
+// newInputPreview returns the redacted, bounded preview of the input the model
+// has not seen yet: the non-system messages after the last assistant message.
+// System messages (the system prompt, session context, memory injected for the
+// turn) are not input and are left out wherever they appear. A lone user
+// message is rendered as its text, as message.preview is; several messages, or
+// one that is not a user message (a tool result), are rendered one per line as
+// "role: text". It returns "" when there is no new input.
+func newInputPreview(messages []llmtypes.Message) string {
+	start := len(messages)
+	for start > 0 && messages[start-1].Role != "assistant" {
+		start--
+	}
+	newest := make([]llmtypes.Message, 0, len(messages)-start)
+	for _, m := range messages[start:] {
+		if m.Role != "system" {
+			newest = append(newest, m)
+		}
+	}
+	switch {
+	case len(newest) == 0:
+		return ""
+	case len(newest) == 1 && newest[0].Role == "user":
+		return redactPreview(messageText(newest[0]))
+	}
+	lines := make([]string, 0, len(newest))
+	for _, m := range newest {
+		lines = append(lines, m.Role+": "+messageText(m))
+	}
+	return redactPreview(strings.Join(lines, "\n"))
+}
+
+// messageText returns a message's text: its Content, else its text blocks
+// joined by spaces (image blocks are skipped).
+func messageText(m llmtypes.Message) string {
+	if m.Content != "" {
+		return m.Content
+	}
+	var parts []string
+	for _, b := range m.ContentBlocks {
+		if b.Type == "text" && b.Text != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// toolCallOutputPreview returns the redacted, bounded preview of a response
+// that calls tools: its text, then one line per call as name(arguments as
+// JSON). If a call's arguments cannot be encoded as JSON, it returns "" and
+// that call's tool name: the preview is left out rather than filled with Go
+// formatting of the raw value.
+func toolCallOutputPreview(resp *llmtypes.LLMResponse) (preview, failedTool string) {
+	lines := make([]string, 0, len(resp.ToolCalls)+1)
+	if resp.Content != "" {
+		lines = append(lines, resp.Content)
+	}
+	for _, tc := range resp.ToolCalls {
+		args, err := json.Marshal(tc.Input)
+		if err != nil {
+			return "", tc.Name
+		}
+		lines = append(lines, tc.Name+"("+string(args)+")")
+	}
+	return redactPreview(strings.Join(lines, "\n")), ""
 }
 
 // Ensure InstrumentedProvider implements LLMProvider interface

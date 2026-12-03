@@ -3813,6 +3813,7 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 	// Execute tool with tracing — always created
 	_, toolSpan := ctx.Tracer().StartSpan(ctx, "agent.tool_execution")
 	toolSpan.SetAttribute("tool_name", toolCall.Name)
+	setToolSpanInput(toolSpan, toolCall)
 	if st.barrierReason != "" {
 		toolSpan.SetAttribute("dispatch.parallel", false)
 		toolSpan.SetAttribute("dispatch.barrier_reason", st.barrierReason)
@@ -3966,17 +3967,7 @@ func addToolExecutionEvent(st *batchState, pc *preparedCall, result *shuttle.Res
 
 // endToolSpan records a settled call's outcome on its tool span and ends it.
 func endToolSpan(ctx Context, toolSpan *observability.Span, result *shuttle.Result, err error) {
-	if err != nil {
-		toolSpan.RecordError(err)
-	} else if result != nil && !result.Success && result.Error != nil {
-		toolSpan.RecordError(fmt.Errorf("%s: %s", result.Error.Code, result.Error.Message))
-		toolSpan.SetAttribute("error.code", result.Error.Code)
-		toolSpan.SetAttribute("error.message", result.Error.Message)
-	}
-	toolSpan.SetAttribute("success", fmt.Sprintf("%t", err == nil && (result == nil || result.Success)))
-	if result != nil {
-		toolSpan.SetAttribute("execution_time_ms", fmt.Sprintf("%d", result.ExecutionTimeMs))
-	}
+	recordToolSpanOutcome(toolSpan, result, err)
 	ctx.Tracer().EndSpan(toolSpan)
 }
 
