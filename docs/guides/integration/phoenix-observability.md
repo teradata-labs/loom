@@ -78,7 +78,7 @@ spec:
     Answer in one short sentence.
 ```
 
-The tool policy in `otlp-phoenix.yaml` (`yolo: false`, `require_approval: true`, `allowed_tools: []`, `default_action: deny`) hides every tool from the model, including the tools the server adds to every agent, because no approval mechanism is wired up yet.
+The tool policy in `otlp-phoenix.yaml` (`yolo: false`, `require_approval: true`, `allowed_tools: []`, `default_action: deny`) hides every tool from the model, including the tools the server adds to every agent and the results of `tool_search`, because `tools.permissions.require_approval` has no approval prompt yet: a tool that is not in `allowed_tools` could never run, so it is not offered.
 
 ### 3. Start Loom
 
@@ -186,7 +186,7 @@ Run on 2026-11-19, Windows 11, Loom commit `aef3f2e1` built with `go build -tags
 
 **Spans land in the `default` project.** Check that `otlp_headers` sets `x-project-name` to the intended project. If both endpoint and header env vars are set, check `x-project-name` in the environment headers instead.
 
-**The turn fails with a tool permission error.** The agent called a tool. Use the no-tool agent from step 2; this example's policy denies every tool.
+**A tool call returns `permission_denied`.** This example's policy offers the model no tools, so any tool call names a tool that was not offered. Loom does not run it: the model gets a `permission_denied` result and the turn continues. Use the no-tool agent from step 2.
 
 **Phoenix is down.** Export runs in a background batch processor, off the request path, so turns do not wait on Phoenix (see the [verification record](#verification-record)). `looms` logs `traces export: ...` errors. Spans the exporter cannot deliver are dropped and are not replayed when Phoenix returns.
 
