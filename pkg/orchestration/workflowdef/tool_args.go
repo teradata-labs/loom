@@ -67,10 +67,33 @@ var argAsWords = []string{ArgAsString, ArgAsNumber, ArgAsBool, ArgAsJSON}
 
 // MaxExactInteger is the largest integer, as a magnitude, that a float64
 // holds exactly: 2^53. A tool's args hold every number as a float64
-// (google.protobuf.Struct), so the YAML loader refuses an integer beyond it,
-// and the engine refuses one that a binding reads from a variable. wholeNumber
-// has the same bound for the engine's own integer keys.
+// (google.protobuf.Struct), so a number beyond it is refused wherever args
+// are read (ArgNumberProblem): by the YAML loader, by the definition check,
+// and by the engine, which also refuses one that a binding reads from a
+// variable. wholeNumber has the same bound for the engine's own integer keys.
 const MaxExactInteger = 1 << 53
+
+// ArgNumberProblem is what is wrong with a number that a tool's args hold, or
+// "" for a number a tool can be given. A number that is not finite is
+// refused: JSON has none. A number whose magnitude is above MaxExactInteger
+// is refused: every float64 of that size is a whole number, and the one that
+// args hold is in general not the one that was written. YAML and JSON read an
+// integer too large for an int64 as a float64, so 100000000000000000001
+// arrives as 100000000000000000000, with nothing to say so. The refusal
+// shows the number that args hold.
+//
+// The YAML loader (argOf), the definition check (checkArgValue) and the
+// engine's resolver (resolveArg in pkg/orchestration) call it, so a
+// definition that came through JSON is held to the rule the loader has.
+func ArgNumberProblem(n float64) string {
+	switch {
+	case math.IsNaN(n) || math.IsInf(n, 0):
+		return fmt.Sprintf("must be a finite number, got %v", n)
+	case math.Abs(n) > MaxExactInteger:
+		return inexactProblem(strconv.FormatFloat(n, 'f', 0, 64))
+	}
+	return ""
+}
 
 // ArgBindingError is what is wrong with a mapping of a tool's args that has a
 // key which begins with "$". Key is the key of the mapping the problem is at
@@ -324,7 +347,8 @@ func checkOutputVar(where, written string) error {
 // checkArgs refuses a tool's args that break the "$" rule: at any depth, a
 // mapping with a key that begins with "$" must be a variable binding
 // (ArgBinding). The top level is the tool's parameters, so it cannot be a
-// binding itself. Each refusal names the path of the mapping, and the same
+// binding itself. It also refuses a number that a tool cannot be given
+// (ArgNumberProblem), at any depth. Each refusal names the path of the mapping, and the same
 // args are refused for the same mapping each time: keys are read in order.
 func checkArgs(path string, args *structpb.Struct) error {
 	if args == nil {
@@ -370,6 +394,10 @@ func checkArgValue(path string, v *structpb.Value) error {
 				return err
 			}
 		}
+	case *structpb.Value_NumberValue:
+		if problem := ArgNumberProblem(kind.NumberValue); problem != "" {
+			return Defectf("%s: %s", path, problem)
+		}
 	}
 	return nil
 }
@@ -378,9 +406,10 @@ func checkArgValue(path string, v *structpb.Value) error {
 // ToolState.args holds. args is data: the loader's unknown-key rule does not
 // apply inside it. A value is a string, a number, a boolean, null, a list or
 // a mapping with string keys; anything else is refused with its path (a
-// mapping with a key that is not a string, a date that is not in quotes). An
-// integer beyond MaxExactInteger is refused: the Struct holds every number
-// as a float64, which would give the tool another integer. The "$" rule is
+// mapping with a key that is not a string, a date that is not in quotes). A
+// number beyond MaxExactInteger is refused, as an integer or as the float64
+// that YAML makes of an integer too large for an int64: the Struct holds
+// every number as a float64, which would give the tool another integer. The "$" rule is
 // not checked here: ValidateStateMachine checks it for a definition from any
 // source. parseToolState calls it.
 func argsOf(args specMap) (*structpb.Struct, error) {
@@ -417,8 +446,8 @@ func argOf(path string, v interface{}) (*structpb.Value, error) {
 		}
 		return structpb.NewNumberValue(float64(value)), nil
 	case float64:
-		if math.IsNaN(value) || math.IsInf(value, 0) {
-			return nil, specError(path, "must be a finite number, got %v", value)
+		if problem := ArgNumberProblem(value); problem != "" {
+			return nil, specError(path, "%s", problem)
 		}
 		return structpb.NewNumberValue(value), nil
 	case []interface{}:
@@ -454,8 +483,14 @@ func exactArg(path string, n int64) (*structpb.Value, error) {
 	return structpb.NewNumberValue(float64(n)), nil
 }
 
-// inexactArg is the refusal of an integer that a float64 does not hold
-// exactly.
+// inexactArg is the loader's refusal of an integer that a float64 does not
+// hold exactly.
 func inexactArg(path, integer string) error {
-	return specError(path, "the integer %s is beyond what a number holds exactly (2^53 = %d); write it as a string", integer, int64(MaxExactInteger))
+	return specError(path, "%s", inexactProblem(integer))
+}
+
+// inexactProblem is what is wrong with an integer of args whose magnitude is
+// above MaxExactInteger. integer is the number in digits.
+func inexactProblem(integer string) string {
+	return fmt.Sprintf("the integer %s is beyond what a number holds exactly (2^53 = %d); write it as a string", integer, int64(MaxExactInteger))
 }

@@ -288,10 +288,11 @@ func TestBindArgConvertsAVariableToItsType(t *testing.T) {
 }
 
 // The definition check refuses a mapping of args that has a key which begins
-// with "$" and is not a binding, before any state runs. The resolver refuses
-// it too, with the same words, so such a mapping never reaches a tool as
-// data when a host calls the engine with a machine it did not check.
-func TestResolveArgsRefusesAMappingThatIsNotABinding(t *testing.T) {
+// with "$" and is not a binding, and a number that a tool cannot be given,
+// before any state runs. The resolver refuses them too, with the same words,
+// so neither reaches a tool when a host calls the engine with a machine it
+// did not check.
+func TestResolveArgsRefusesWhatTheDefinitionCheckRefuses(t *testing.T) {
 	t.Parallel()
 	// The variable with the empty name is what a binding with no name would
 	// read, if the resolver took the mapping for a binding.
@@ -309,6 +310,8 @@ func TestResolveArgsRefusesAMappingThatIsNotABinding(t *testing.T) {
 			want: `argument args.x.$as: must be one of string, number, bool, json; got the string "int"`},
 		{name: "the top level", args: map[string]interface{}{"$var": "v"},
 			want: "argument args: " + workflowdef.ArgsTopLevelProblem},
+		{name: "a number beyond the exact range", args: map[string]interface{}{"ids": []interface{}{1.0, 100000000000000000001.0}},
+			want: `argument args.ids[1]: the integer 100000000000000000000 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -420,6 +423,7 @@ func FuzzResolveArgs(f *testing.F) {
 	f.Add(`{"n":{"$var":"x","$as":"number"}}`, "x", "9007199254740993", "y", "abc")
 	f.Add(`{"n":{"$var":"x","$as":"json"},"m":{"$var":"y","$as":"int"}}`, "x", `{"k":[1e999]}`, "y", "")
 	f.Add(`{"deep":[[[[{"$var":"gone"}]]]],"k":null}`, "", "", "x", "{x}")
+	f.Add(`{"id":100000000000000000001,"m":[-9223372036854775809,9007199254740992]}`, "a", "1", "b", "2")
 	f.Fuzz(func(t *testing.T, argsJSON, name1, value1, name2, value2 string) {
 		var raw map[string]interface{}
 		if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil {

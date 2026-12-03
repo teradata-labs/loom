@@ -58,7 +58,9 @@ func (e *argError) Error() string { return "argument " + e.path + ": " + e.reaso
 //     The value is put in whole, with the type "$as" gives, and is never read
 //     for placeholders or for bindings.
 //   - A number, a boolean, null, a list and any other mapping pass through. A
-//     key is never interpolated.
+//     key is never interpolated. A number that a tool cannot be given
+//     (workflowdef.ArgNumberProblem) is refused, as the definition check
+//     refuses it.
 //
 // The result holds no binding of the definition: each is replaced, or the
 // call fails. It fails, with an *argError, when a binding names a variable
@@ -101,6 +103,9 @@ func resolveArg(path string, v *structpb.Value, reserved, vars map[string]string
 	case *structpb.Value_StringValue:
 		return interpolateRun(kind.StringValue, reserved, vars), nil
 	case *structpb.Value_NumberValue:
+		if problem := workflowdef.ArgNumberProblem(kind.NumberValue); problem != "" {
+			return nil, &argError{path: path, reason: problem}
+		}
 		return kind.NumberValue, nil
 	case *structpb.Value_BoolValue:
 		return kind.BoolValue, nil
