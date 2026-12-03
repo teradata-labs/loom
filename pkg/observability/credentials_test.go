@@ -16,6 +16,7 @@ package observability
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -187,13 +188,22 @@ func TestRedactCredentialString_ReencodedDocumentKeepsNumbers(t *testing.T) {
 func TestIsCredentialField(t *testing.T) {
 	for _, k := range []string{"password", "Authorization", "X-API-Key", "api_key", "apiKey", "Set-Cookie", "cookie",
 		"client_secret", "access_token", "next_page_token", "token", "aws_secret_access_key", "auth", "privateKey_x",
-		"db.password", "SECRET_VALUE", "accessToken", "refreshToken", "SessionToken", "authToken", "XApiKey"} {
+		"db.password", "SECRET_VALUE", "accessToken", "refreshToken", "SessionToken", "authToken", "XApiKey",
+		// A token segment anywhere (F2 on #698; main's Hawk filter dropped
+		// every key containing "token").
+		"token_value", "tokenValue", "oauth_token_value", "access_token_value", "csrftoken", "access_tokens",
+		"x_amz_security_token", "token_type",
+		// API keys by segment.
+		"stripe_api_key", "openaiApiKey", "api_auth_key", "googleapikey", "APIKey"} {
 		if !isCredentialField(k) {
 			t.Errorf("%q should name a credential", k)
 		}
 	}
 	for _, k := range []string{"max_tokens", "total_tokens", "token_count", "maxTokens", "inputTokenCount",
-		"token_value", "tokens", "key", "keyword", "author", "url", "headers", "model"} {
+		"tokens", "llm.tokens.input", "conversation.tokens.output", "cache_read_input_tokens", "token_usage",
+		"key", "keyword", "author", "url", "headers", "model",
+		// "api" and "key" only as parts of other words (Q3 on #698).
+		"rapid_key", "monkey_apis", "capital_key", "rapid_keyboard", "api_version"} {
 		if isCredentialField(k) {
 			t.Errorf("%q should not name a credential", k)
 		}
@@ -226,6 +236,59 @@ func TestRedactTextNestedAndAdjacent(t *testing.T) {
 	}
 }
 
+// TestRedactTextAssignmentAfterLabel covers #710: a name=value credential
+// after an earlier "label:" clause was consumed as that label's value.
+func TestRedactTextAssignmentAfterLabel(t *testing.T) {
+	const secret = "S3cr3tValue123"
+	tests := []struct{ in, want string }{
+		{"auth failed: password=" + secret + " for x", "auth failed: password=" + RedactedValue + " for x"},
+		{"auth failed: password=" + secret, "auth failed: password=" + RedactedValue},
+		{"auth failed: api_key=" + secret + " for x", "auth failed: api_key=" + RedactedValue + " for x"},
+		{"error: connect: token=" + secret, "error: connect: token=" + RedactedValue},
+		{`msg="password=` + secret + `"`, `msg="password=` + RedactedValue + `"`},
+		{"retry: attempt=3 password: " + secret, "retry: attempt=3 password: " + RedactedValue},
+		{"time: 10:30:00 status=ok", "time: 10:30:00 status=ok"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			for name, redact := range map[string]func(string) string{"RedactText": RedactText, "credential": redactCredentialString} {
+				if got := redact(tt.in); got != tt.want {
+					t.Errorf("%s(%q) = %q, want %q", name, tt.in, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+// TestRedactTextURLUserinfo covers Q4 on #698: the password in URL userinfo.
+func TestRedactTextURLUserinfo(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"dial https://dbc:hunter2xyz@host/db failed", "dial https://dbc:" + RedactedValue + "@host/db failed"},
+		{"postgres://user:hunter2xyz@db:5432/app", "postgres://user:" + RedactedValue + "@db:5432/app"},
+		{"teradatasql://dbc:p%40ss@td.example:1025", "teradatasql://dbc:" + RedactedValue + "@td.example:1025"},
+		{"https://host:8443/path", "https://host:8443/path"},
+		{"https://user@host/path", "https://user@host/path"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			if got := RedactText(tt.in); got != tt.want {
+				t.Errorf("RedactText(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+	u, err := url.Parse("https://dbc:hunter2xyz@host/db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := redactAttributeValue(u, PrivacyConfig{RedactCredentials: true})
+	if err != nil {
+		t.Fatalf("redactAttributeValue(*url.URL) error: %v", err)
+	}
+	if s, _ := got.(string); strings.Contains(s, "hunter2xyz") {
+		t.Errorf("*url.URL attribute kept the password: %q", s)
+	}
+}
+
 func TestRedactTextFailsClosedAtEightPasses(t *testing.T) {
 	key := "AKIA0000000000000000"
 	input := strings.Repeat(key, 9)
@@ -243,8 +306,8 @@ func TestRedactTextFailsClosedAtEightPasses(t *testing.T) {
 }
 
 func TestRedactSpanCredentialKeysAndPrivacyFlags(t *testing.T) {
-	credentials := []string{"accessToken", "refreshToken", "SessionToken", "authToken", "XApiKey"}
-	counters := []string{"maxTokens", "inputTokenCount", "max_tokens", "token_value"}
+	credentials := []string{"accessToken", "refreshToken", "SessionToken", "authToken", "XApiKey", "token_value", "access_token_value"}
+	counters := []string{"maxTokens", "inputTokenCount", "max_tokens"}
 	attrs := make(map[string]interface{})
 	for _, key := range credentials {
 		attrs[key] = "opaque-value"
