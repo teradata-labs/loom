@@ -163,6 +163,13 @@ func toOTelAttr(key string, v interface{}) (attribute.KeyValue, error) {
 		if err != nil {
 			return attribute.KeyValue{}, err
 		}
+		// A value whose JSON form is a string, such as time.Time, exports as
+		// that string without the JSON quotes. The redaction path decodes the
+		// JSON first, so this keeps both paths' output the same.
+		var scalar string
+		if len(encoded) > 0 && encoded[0] == '"' && json.Unmarshal(encoded, &scalar) == nil {
+			return attribute.String(key, scalar), nil
+		}
 		return attribute.String(key, string(encoded)), nil
 	}
 }
