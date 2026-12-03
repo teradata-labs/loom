@@ -150,7 +150,7 @@ func TestToolArgsAreRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
 			want: prefix + `spec.states.DO.tool.args.since: is a date or a time that is not in quotes; write it in quotes to give the tool that text`},
 		{name: "an unknown key of the tool beside args",
 			spec: argsMachine(`{name: q, args: {a: 1}, arg: {b: 2}}`, ""),
-			want: prefix + `spec.states.DO.tool.arg: unknown key; the keys here are args, name, params`},
+			want: prefix + `spec.states.DO.tool.arg: unknown key; the keys here are args, name, output_var, params`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -303,6 +303,158 @@ func TestArgBinding(t *testing.T) {
 			require.Nil(t, problem, "the mapping is not refused")
 			assert.Equal(t, tt.wantName, name, "the variable")
 			assert.Equal(t, tt.wantAs, as, "the type")
+		})
+	}
+}
+
+// TestOutputVarIsRefusedByTheCheckAndTheLoaderAlike has one row per refusal
+// of a tool's output_var. Each spec goes to CheckStateMachineSpec and to
+// LoadStateMachine: both give the same text.
+func TestOutputVarIsRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
+	t.Parallel()
+	const prefix = "invalid workflow structure: "
+	type row struct {
+		name        string
+		spec        string
+		want        string
+		wantMachine bool
+	}
+	tests := []row{
+		{name: "a name of the engine's own",
+			spec:        argsMachine(`{name: q, output_var: __rows}`, ""),
+			want:        prefix + `state "DO" tool output_var "__rows": a name that begins with "__" is the engine's own`,
+			wantMachine: true},
+		{name: "a name of the engine's own, with spaces around it",
+			spec:        argsMachine(`{name: q, output_var: "  __records "}`, ""),
+			want:        prefix + `state "DO" tool output_var "__records": a name that begins with "__" is the engine's own`,
+			wantMachine: true},
+		{name: "a name that seats an agent in a copy of a conversation",
+			spec:        argsMachine(`{name: q, output_var: "fork:coder"}`, ""),
+			want:        prefix + `state "DO" tool output_var "fork:coder": a name that begins with "fork:" or "session:" seats an agent in a conversation`,
+			wantMachine: true},
+		{name: "a name that seats an agent in a conversation",
+			spec:        argsMachine(`{name: q, output_var: "session:coder"}`, ""),
+			want:        prefix + `state "DO" tool output_var "session:coder": a name that begins with "fork:" or "session:" seats an agent in a conversation`,
+			wantMachine: true},
+		{name: "a name that is only spaces",
+			spec:        argsMachine(`{name: q, output_var: "   "}`, ""),
+			want:        prefix + `state "DO" tool output_var: must name a run variable; it is blank`,
+			wantMachine: true},
+		{name: "on a hook",
+			spec:        argsMachine(`{name: q}`, `{next_state: FIN, hook: {name: h, output_var: rows}}`),
+			want:        prefix + `state "DO" signal "done" hook gives output_var; only the tool of a state's body keeps its output in a run variable`,
+			wantMachine: true},
+		{name: "on a computed destination",
+			spec:        argsMachine(`{name: q}`, `{next_tool: {name: n, output_var: rows}}`),
+			want:        prefix + `state "DO" signal "done" next_tool gives output_var; only the tool of a state's body keeps its output in a run variable`,
+			wantMachine: true},
+
+		// The loader: what only the YAML shows.
+		{name: "an empty name",
+			spec: argsMachine(`{name: q, output_var: ""}`, ""),
+			want: prefix + `spec.states.DO.tool.output_var: must name a run variable; it is empty`},
+		{name: "a name that is not a string",
+			spec: argsMachine(`{name: q, output_var: [rows]}`, ""),
+			want: prefix + `spec.states.DO.tool.output_var: must be a string, got a list`},
+		{name: "an unknown key of the tool beside output_var",
+			spec: argsMachine(`{name: q, output_var: rows, output: rows}`, ""),
+			want: prefix + `spec.states.DO.tool.output: unknown key; the keys here are args, name, output_var, params`},
+	}
+	for _, reserved := range []string{ParamDir, ParamState, ParamSignal, ParamMessage, ParamRun} {
+		tests = append(tests, row{name: "the reserved parameter " + reserved,
+			spec:        argsMachine(`{name: q, output_var: `+reserved+`}`, ""),
+			want:        prefix + `state "DO" tool output_var "` + reserved + `": is a name the engine supplies (loom_dir, loom_state, loom_signal, loom_message, loom_run)`,
+			wantMachine: true})
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			checkErr := CheckStateMachineSpec(specOf(t, tt.spec))
+			require.Error(t, checkErr, "CheckStateMachineSpec must refuse the spec")
+			assert.Equal(t, tt.want, checkErr.Error(), "the refusal")
+			assert.ErrorIs(t, checkErr, ErrInvalidWorkflow, "the refusal must be an ErrInvalidWorkflow")
+			assert.Equal(t, tt.wantMachine, errors.Is(checkErr, ErrInvalidMachine), "only a defect of the definition is an ErrInvalidMachine")
+
+			pattern, loadErr := LoadStateMachine(specOf(t, tt.spec), refuseOther)
+			require.Error(t, loadErr, "LoadStateMachine must refuse the spec")
+			assert.Nil(t, pattern, "a refused spec gives no pattern")
+			assert.Equal(t, checkErr.Error(), loadErr.Error(), "the check and the loader must give the same text")
+		})
+	}
+}
+
+// TestValidateStateMachineChecksOutputVar: a machine that a host builds as a
+// proto message is held to the same rules, and a name a state may write is
+// accepted.
+func TestValidateStateMachineChecksOutputVar(t *testing.T) {
+	t.Parallel()
+	machine := func(body, hook, next *loomv1.ToolState) *loomv1.StateMachinePattern {
+		edge := &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: "FIN"}, Hook: hook}
+		if next != nil {
+			edge.Target = &loomv1.Transition_NextTool{NextTool: next}
+		}
+		return &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO":  {Body: &loomv1.WorkflowState_Tool{Tool: body}, Route: map[string]*loomv1.Transition{"done": edge}},
+			"FIN": {Terminal: true},
+		}}
+	}
+	tests := []struct {
+		name    string
+		sm      *loomv1.StateMachinePattern
+		want    string // "" when the machine is accepted
+		wantVar string // the variable of DO's tool, for an accepted machine
+	}{
+		{name: "no output_var", sm: machine(&loomv1.ToolState{Tool: "q"}, nil, nil)},
+		{name: "a plain name", sm: machine(&loomv1.ToolState{Tool: "q", OutputVar: "rows"}, nil, nil), wantVar: "rows"},
+		{name: "a name with spaces around it", sm: machine(&loomv1.ToolState{Tool: "q", OutputVar: " rows\t"}, nil, nil), wantVar: "rows"},
+		{name: "a name that only holds a reserved word", sm: machine(&loomv1.ToolState{Tool: "q", OutputVar: "loom_dir_rows"}, nil, nil), wantVar: "loom_dir_rows"},
+		{name: "a name with one underscore", sm: machine(&loomv1.ToolState{Tool: "q", OutputVar: "_rows"}, nil, nil), wantVar: "_rows"},
+		{name: "the engine's prefix", sm: machine(&loomv1.ToolState{Tool: "q", OutputVar: "__message"}, nil, nil),
+			want: `state "DO" tool output_var "__message": a name that begins with "__" is the engine's own`},
+		{name: "a reserved parameter", sm: machine(&loomv1.ToolState{Tool: "q", OutputVar: "loom_message"}, nil, nil),
+			want: `state "DO" tool output_var "loom_message": is a name the engine supplies (loom_dir, loom_state, loom_signal, loom_message, loom_run)`},
+		{name: "fork:", sm: machine(&loomv1.ToolState{Tool: "q", OutputVar: "fork:a"}, nil, nil),
+			want: `state "DO" tool output_var "fork:a": a name that begins with "fork:" or "session:" seats an agent in a conversation`},
+		{name: "session:", sm: machine(&loomv1.ToolState{Tool: "q", OutputVar: "session:a"}, nil, nil),
+			want: `state "DO" tool output_var "session:a": a name that begins with "fork:" or "session:" seats an agent in a conversation`},
+		{name: "only spaces", sm: machine(&loomv1.ToolState{Tool: "q", OutputVar: " \t"}, nil, nil),
+			want: `state "DO" tool output_var: must name a run variable; it is blank`},
+		{name: "on a hook", sm: machine(&loomv1.ToolState{Tool: "q"}, &loomv1.ToolState{Tool: "h", OutputVar: "rows"}, nil),
+			want: `state "DO" signal "done" hook gives output_var; only the tool of a state's body keeps its output in a run variable`},
+		{name: "on a computed destination", sm: machine(&loomv1.ToolState{Tool: "q"}, nil, &loomv1.ToolState{Tool: "n", OutputVar: "rows"}),
+			want: `state "DO" signal "done" next_tool gives output_var; only the tool of a state's body keeps its output in a run variable`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateStateMachine(tt.sm)
+			if tt.want == "" {
+				require.NoError(t, err, "the machine has no defect")
+				assert.Equal(t, tt.wantVar, OutputVar(tt.sm.GetStates()["DO"].GetTool()), "the variable the engine writes")
+				return
+			}
+			require.Error(t, err, "the machine must be refused")
+			assert.Equal(t, tt.want, err.Error(), "the refusal")
+			assert.ErrorIs(t, err, ErrInvalidMachine, "the refusal is a defect of the definition")
+		})
+	}
+}
+
+// TestOutputVarLoads: the YAML key is read as it is written, and a key with
+// no value is a key that is not there.
+func TestOutputVarLoads(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, tool, want string }{
+		{name: "a name", tool: `{name: q, output_var: rows}`, want: "rows"},
+		{name: "a name with spaces around it", tool: `{name: q, output_var: " rows "}`, want: "rows"},
+		{name: "no value", tool: `{name: q, output_var: }`, want: ""},
+		{name: "no key", tool: `{name: q}`, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pattern, err := LoadStateMachine(specOf(t, argsMachine(tc.tool, "")), refuseOther)
+			require.NoError(t, err, "the machine loads")
+			assert.Equal(t, tc.want, OutputVar(pattern.GetStateMachine().GetStates()["DO"].GetTool()), "the variable the engine writes")
 		})
 	}
 }

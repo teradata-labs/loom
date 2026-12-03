@@ -410,6 +410,22 @@ const recordsTooLargeRemedy = "give the walk fewer children, or keep less in the
 // The links between parents and children are counted too.
 const MaxRecordsBytes = 1 << 20
 
+// MaxOutputVarBytes bounds the output that a tool state keeps in a run
+// variable (ToolState.output_var): 64 KiB. A larger output is not stored and
+// not cut: the state fails with the size and this bound in its message
+// (runToolState), because a later state that read part of the rows would not
+// know it.
+//
+// A run's variables have no other bound. They go whole into its checkpoint
+// (WorkflowCheckpoint.vars), into the result's `vars` metadata and to the
+// run's observers. The variables of a child run are in its record, and the
+// records of a walk are bounded at MaxRecordsBytes: sixteen outputs of this
+// size in the children of one walk reach that bound, and the checkpoint is
+// then refused (ErrRecordsTooLarge). The output is also in the state's
+// result and, until the next state leaves, in the run's message, so a
+// checkpoint can hold it three times.
+const MaxOutputVarBytes = 64 << 10
+
 // ErrRecordsTooLarge is the refusal to write a checkpoint whose run records
 // are larger than MaxRecordsBytes. The park or the edge checkpoint fails with
 // it, and nothing is written: the run is not left with a checkpoint that

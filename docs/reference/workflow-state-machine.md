@@ -4,7 +4,7 @@
 
 **Status**: ⚠️ Partial. The engine walks, parks and resumes a machine, with tests, in `pkg/orchestration`. A parked run can be resumed only by `looms workflow resume`; `looms serve` and its scheduler keep no checkpoint. See [Limitations](#limitations).
 
-**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 86.3% for `pkg/orchestration` and 93.0% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`.
+**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 86.3% for `pkg/orchestration` and 93.3% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`; `lookup.yaml` there has a tool state with `args`, `output_var` and the `ok` and `error` routes.
 
 A `state-machine` workflow is a graph of named states. A run walks it: it runs a state, reads the signal the state ends with, looks the signal up in the state's `route` table, and goes to the state the route names. The same state may be visited any number of times. A move is a map lookup: it makes no LLM call. Models run only inside agent states.
 
@@ -19,6 +19,7 @@ The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`Work
 - [Agent States](#agent-states)
 - [Tool States](#tool-states)
   - [Typed Arguments (`args`)](#typed-arguments-args)
+  - [Keeping the Output (`output_var`)](#keeping-the-output-output_var)
   - [The `ok` and `error` Routes](#the-ok-and-error-routes)
 - [Delegate States](#delegate-states)
 - [The Manager Seat](#the-manager-seat)
@@ -85,6 +86,7 @@ The YAML loader of a state machine refuses what it does not read. Each refusal n
 | A value of another type than the key has | `spec.max_cost_usd: must be a number, got the string "5"`; `spec.loopback_states: must be a list, got the string "DO"` |
 | A `signal_fields` entry for a signal that no agent state can end with | `spec.signal_fields.checked: no agent state can end with the signal "checked", ...` |
 | A state with two bodies, a tool without `name`, a delegate that names no workflow, an edge with both `next_state` and `next_tool` | `spec.states.CHECK.route.again: names both a destination (next_state) and a tool to compute one (next_tool)` |
+| A tool's `output_var` written as an empty string | `spec.states.LOOKUP.tool.output_var: must name a run variable; it is empty` |
 | In a tool's `args`: a value that is not a string, a number, a boolean, null, a list or a mapping with string keys (a date that is not in quotes is one); a number that is not finite; an integer beyond ±2^53 | `spec.states.LOOKUP.tool.args.id: the integer 9007199254740993 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string` |
 
 The types are those of the tables on this page. An integer key (`max_transitions`, `max_parallel`, a gate's `timeout_seconds` and `max_revisions`) takes a whole number, not a fraction. A whole number written as a float (`40.0`, `1e+06`) is taken: a definition that came through JSON, such as the weaver's, holds its numbers that way. A list of words (`loopback_states`, `bubble_signals`, `vocab`, `dismiss`, `inherit`, a signal's fields) takes strings; a number or a boolean in it is taken as its text. A tool's `params` and a delegate's `vars` take a string, a number or a boolean for each value, which becomes a string; a list or a mapping is refused. A tool's `args` is data: the loader does not refuse a key inside it, and each value keeps its type ([Typed Arguments (`args`)](#typed-arguments-args)). A key of these tables that is written with no value is a key that is not there. A state, or an entry of `signal_fields`, that is written with no value is refused. An agent state can end with a signal that its `route` names or that is in its `vocab`, and with `escalate`; an agent state with no `route` and no `vocab` can end with any signal; the manager can also end with the name of each step in lower case.
@@ -143,8 +145,9 @@ The engine reads `signal` to route and `vars` to set [run variables](#run-variab
 | `name` | string | required | A tool, by its registered name, run through the host's `ToolExecutor`. |
 | `params` | map of string → string, number or boolean | empty | Arguments, as text. Values become strings and are interpolated with the reserved names and run variables. |
 | `args` | mapping | empty | Arguments, with their types ([Typed Arguments (`args`)](#typed-arguments-args)). A tool gives `params` or `args`, not both. |
+| `output_var` | string | empty | For a tool state's body: the run variable that keeps the tool's output ([Keeping the Output (`output_var`)](#keeping-the-output-output_var)). |
 
-A hook and a `next_tool` take the same keys.
+A hook and a `next_tool` take `name`, `params` and `args`; `output_var` on one of them is refused.
 
 Every call also receives `loom_dir`, `loom_state`, `loom_signal` (empty for a tool state body), `loom_message` (the message the state was entered with) and `loom_run` as parameters. A top-level key of `params` or of `args` with one of these names replaces the engine's value. Interpolation reads the text once: a value put in is not read again. Values are put in as plain text, with no quoting: see [Limitations](#limitations).
 
@@ -193,6 +196,20 @@ LOOKUP:
 
 The `{{name}}` variables of an `ExecuteWorkflow` request are not replaced in `args`.
 
+### Keeping the Output (`output_var`)
+
+`output_var` names a run variable. After a call of the state's body that succeeded, the engine writes the output text to that variable: the text the state's result holds, whole, with its signal line when it has one. A later state names it as `{name}` in text, or as `{$var: name}` in `args`.
+
+| Case | What the engine does |
+|------|----------------------|
+| The call succeeded | Writes the output to the variable when the body ends: before the gate, before the `vars` of the state's own signal object are applied, and before the route is looked up. A `vars` entry of the same name therefore replaces it. An empty output is kept as an empty variable. |
+| The call failed, or was refused | Writes nothing. The variable keeps what it held. |
+| The output is larger than 64 KiB (`MaxOutputVarBytes`, 65536 bytes) | Does not store it and does not cut it. The state fails: `state "LOOKUP" tool "query": the output is 70000 bytes, and output_var "orders" keeps at most 65536 bytes (MaxOutputVarBytes); it was not stored`. That is a failed call: it takes the `error` route when the state has one. The tool did run. |
+
+The definition check refuses a name that begins with `__`, a reserved name (`loom_dir`, `loom_state`, `loom_signal`, `loom_message`, `loom_run`), a name that begins with `fork:` or `session:`, and a name that is only spaces. Spaces around a name are removed. The write is the engine's, and it is held to the rule a tool state's own `vars` has: it can replace a variable the run was started with, which an agent state's `vars` cannot.
+
+The variable is one of the run's variables, so it is in every checkpoint written after the state ([Bounds and Parks](#bounds-and-parks)).
+
 ### The `ok` and `error` Routes
 
 A tool state whose `route` has the key `ok` or the key `error` uses them as this table says. The engine gives the two words. It gives them for a tool state's body only: on an agent state, a delegate state, an edge `hook` and a `next_tool` they are plain words. A machine with neither key behaves as it did before the keys had a meaning.
@@ -202,7 +219,7 @@ A tool state whose `route` has the key `ok` or the key `error` uses them as this
 | Succeeded, and the word read from the output is a key of the route other than `error` | any | Takes that key, as on any state. The next state's message is the output above the signal line. |
 | Succeeded, with any other output: rows, an empty output, a last line that reads `error` | has `ok` | Takes `ok`. The next state's message is the whole output. |
 | Succeeded, with any other output | has no `ok` | The signal is unrouted: the run parks, or bubbles. A last line that reads `error` does not take the `error` route. A call that succeeded never takes it. |
-| Failed: the tool reported failure (`Success: false`), the `ToolExecutor` returned an error for the call itself, or the `args` could not be resolved | has `error` | Takes `error`. The state's output, and the next state's message, is the error text that the park would have carried: `state "S" tool "T" reported failure: ...` or `state "S" tool "T" failed: ...`. The error text sets no variable and starts no list. |
+| Failed: the tool reported failure (`Success: false`), the `ToolExecutor` returned an error for the call itself, the `args` could not be resolved, or the output is too large for the state's `output_var` | has `error` | Takes `error`. The state's output, and the next state's message, is the error text that the park would have carried: `state "S" tool "T" reported failure: ...` or `state "S" tool "T" failed: ...`. The error text sets no variable and starts no list. |
 | Failed | has no `error` | A step that could not run: it escalates, or the run parks with `SUSPEND_REASON_ERROR` ([States and Signals](#states-and-signals)). |
 
 The move counts as a transition, and the state costs nothing, as for any tool state. In a machine with a manager, a failed call takes the state's own `error` route and the manager is not asked. A `hitl_gate` on the state is asked about the answer the engine routes: the output of a call that succeeded, or the error text of a call that failed.
@@ -292,7 +309,7 @@ The order in which the engine settles a state that has run:
 7. `checkpoint`, when a host keeps it.
 8. The host's observers hear the move; the bounds are counted.
 
-The gate runs before this list, after the body. A tool state's `ok` and `error` are settled before the gate, when the body ends.
+The gate runs before this list, after the body. A tool state's `ok` and `error` are settled before the gate, when the body ends, and its `output_var` is written then.
 
 ## Run Variables
 
@@ -303,7 +320,7 @@ The gate runs before this list, after the body. A tool state's `ok` and `error` 
 | `{loom_message}` | The engine: the message in flight | Instructions, tool params |
 | `{loom_signal}` | The engine: the edge's signal | Hook and `next_tool` params only (empty in a tool state body) |
 | `{loom_run}` | The engine: the run id | Instructions, tool params, `agent_dir`, delegate `vars` |
-| `{name}` | A state's `vars`; the run's starting variables (`WithRunVars`) | Everywhere above |
+| `{name}` | A state's `vars`; a tool state's `output_var`; the run's starting variables (`WithRunVars`) | Everywhere above |
 | `{$var: name}` | The same values as `{name}`, a reserved name first | A tool's `args`, as a whole value with a type |
 | `{{name}}` | `ExecuteWorkflow` and `StreamWorkflow` request `variables`, replaced once before the run | Agent `instructions` and `session_key_suffix`, tool-state `params` (not `args`, and not hook or `next_tool` params), gate `prompt_template`, `dismiss`, `dir_template`, inline children |
 
@@ -311,7 +328,7 @@ The gate runs before this list, after the body. A tool state's `ok` and `error` 
 | `fork:<agent>` | A tool state's `vars`, or the starting variables | The conversation that agent's first turn copies |
 | `session:<agent>` | A tool state's `vars`, or the starting variables | The conversation that agent takes its turns in |
 
-A placeholder the run cannot fill stays as written, except in `agent_dir`. An agent state's `vars` cannot write a name that begins with `__`, `session:` or `fork:`, a reserved name, or a name the run was started with; such names are skipped. A tool state's `vars` cannot write a `__` name: it is dropped and logged at Warn. A delegate state's output sets no variables.
+A placeholder the run cannot fill stays as written, except in `agent_dir`. An agent state's `vars` cannot write a name that begins with `__`, `session:` or `fork:`, a reserved name, or a name the run was started with; such names are skipped. A tool state's `vars` cannot write a `__` name: it is dropped and logged at Warn. A tool state's `output_var` cannot name a `__` name, a reserved name or a `fork:` or `session:` name: the machine is refused before any state runs. A delegate state's output sets no variables.
 
 **The `__` rule.** Names that begin with `__` are the engine's notes (`__walk`, `__seat:<id>`, `__list:<state>`, `__outcomes:<state>`, `__budget:<state>`, `__records`, `__message`, and others). A run started with one is refused (`ErrEngineVariable`). On resume they come from the checkpoint only. Observers other than a record keeper get the variables without them. The result's `vars` metadata includes them.
 
@@ -349,7 +366,7 @@ For a delegate state, a REVISE for any reason but `GATE` makes the feedback the 
 
 A decision on a `COST_CAP` park that is not REJECT means that the run goes on, so APPROVE and REVISE grant the same. `granted_cost_usd` in every later checkpoint is the raised ceiling, whichever of the two raised it. For a run that parked around a child's cost-cap park (`NESTED`), the decision goes to the child, and the grant is one further `max_cost_usd` of the child (its own ceiling, or its share of the parent's when that is less).
 
-**The checkpoint.** `WorkflowCheckpoint` with `pattern_type: state_machine`, `state_path` (the state the run stands at), `suspend_reason`, `error`, `nested_checkpoint`, `pending_gate`, `all_results`, `stage_snapshots`, `models_used`, `gate_revision_counts`, `granted_cost_usd`, `granted_transitions` (a record, not a grant), `vars` and `shared_memory`. `config_fingerprint` is empty: no copy and no fingerprint of the machine is kept, so a changed route, prompt, tool, gate or ceiling takes effect on the resumed run. A host that must not resume on an edited machine has to compare its own fingerprint. When the host keeps no run records (true of every host in this repository), a top run's checkpoint carries the records of its children in `vars["__records"]`, as JSON, so a resume in another process takes a stopped child up where it stopped. Above 1 MiB (`MaxRecordsBytes`) the checkpoint is not written and the run fails with `ErrRecordsTooLarge`. A stopped child whose record is missing refuses the run with `ErrChildRecordMissing`; it is not run again from its entry.
+**The checkpoint.** `WorkflowCheckpoint` with `pattern_type: state_machine`, `state_path` (the state the run stands at), `suspend_reason`, `error`, `nested_checkpoint`, `pending_gate`, `all_results`, `stage_snapshots`, `models_used`, `gate_revision_counts`, `granted_cost_usd`, `granted_transitions` (a record, not a grant), `vars` and `shared_memory`. `vars` holds every variable of the run, whole: the engine does not bound them, except that one `output_var` keeps at most 64 KiB (`MaxOutputVarBytes`). The variables of a child run are in that child's record, which counts toward the bound of the records below. `config_fingerprint` is empty: no copy and no fingerprint of the machine is kept, so a changed route, prompt, tool, gate or ceiling takes effect on the resumed run. A host that must not resume on an edited machine has to compare its own fingerprint. When the host keeps no run records (true of every host in this repository), a top run's checkpoint carries the records of its children in `vars["__records"]`, as JSON, so a resume in another process takes a stopped child up where it stopped. Above 1 MiB (`MaxRecordsBytes`) the checkpoint is not written and the run fails with `ErrRecordsTooLarge`. A stopped child whose record is missing refuses the run with `ErrChildRecordMissing`; it is not run again from its entry.
 
 ## What the Host Provides
 
@@ -376,6 +393,7 @@ Which command checks what: `looms validate file`, `looms validate dir` and the w
 | A state that is not terminal has a body | `state "X" has no body and is not terminal` |
 | An agent body has an `agent_id` | `state "X" has an agent body with no agent_id` |
 | A tool (a state's body, a hook, a `next_tool`) gives `params` or `args`, not both | `state "X" tool gives both params and args; a tool takes one of them`, `state "X" signal "s" hook gives both ...` |
+| Only a state's body has an `output_var`, and its name is one a state may write | `state "X" signal "s" hook gives output_var; only the tool of a state's body keeps its output in a run variable`, `state "X" tool output_var "__rows": a name that begins with "__" is the engine's own`, `... output_var "loom_message": is a name the engine supplies (loom_dir, loom_state, loom_signal, loom_message, loom_run)`, `... output_var "fork:coder": a name that begins with "fork:" or "session:" seats an agent in a conversation`, `... output_var: must name a run variable; it is blank` |
 | In `args`, a mapping with a key that begins with `$` is a binding, and the top level is not one | `state "X" tool args.where.id: a mapping with a key that begins with "$" binds a run variable and needs "$var"; it has "$gt"`, `... args.id.$var: must be the name of a run variable, a string that is not empty`, `... args.id.$as: must be one of string, number, bool, json; got the string "int"`, `... args.id: a variable binding takes "$var" and "$as" and nothing else; it also has "default"`, `... args: the top level of args is the tool's parameters and cannot be a variable binding; bind each argument` |
 | An edge has a destination that is a state, or a `next_tool` | `... routes to unknown state "Y"`, `... has neither a destination nor a tool to compute one` |
 | An edge with `enter` goes to a delegate state | `... says where a child takes up, and "Y" runs no child` |
@@ -412,14 +430,14 @@ The detail is in [cli.md, "Running a state machine"](cli.md) and [Trust Model: S
 
 ## Cost and Trace
 
-`WorkflowResult.cost` sums the run's results. `total_cost_usd` and `total_tokens` add every result; `agent_costs_usd` is keyed by agent id (by state name for tool and delegate states and for the engine's escalation records, `<STATE>:<item>` for a child, `<STATE>:` for a single child). `llm_calls` counts: for an agent state, every call of its turn (`Response.TurnLLMCalls`); for a failed turn, the calls it made before it failed; for a child, its whole run; for a tool state, none. A result with tokens and no call count counts as one call. `WorkflowResult.metadata` has `terminal_state`, `last_state`, `transitions` and `vars` (JSON). The result of a tool state has the metadata `reserved_route` (`ok` or `error`) when the engine gave the word, and `call_failed: "true"` when the call failed and took `error`.
+`WorkflowResult.cost` sums the run's results. `total_cost_usd` and `total_tokens` add every result; `agent_costs_usd` is keyed by agent id (by state name for tool and delegate states and for the engine's escalation records, `<STATE>:<item>` for a child, `<STATE>:` for a single child). `llm_calls` counts: for an agent state, every call of its turn (`Response.TurnLLMCalls`); for a failed turn, the calls it made before it failed; for a child, its whole run; for a tool state, none. A result with tokens and no call count counts as one call. `WorkflowResult.metadata` has `terminal_state`, `last_state`, `transitions` and `vars` (JSON). The result of a tool state has the metadata `reserved_route` (`ok` or `error`) when the engine gave the word, `call_failed: "true"` when the call failed and took `error`, and `output_var` (the variable's name) when its output was kept.
 
 | Span | When | Attributes |
 |------|------|------------|
 | `workflow.execution` | `ExecutePattern` (not on resume) | `pattern_type`; `workflow.suspended` on a park |
 | `workflow.state_machine` | A run starts | `workflow.type`, `workflow.id`, `machine.entry_state`, `machine.state_count` |
 | `workflow.state_machine.resume` | A run is resumed | `workflow.id`, `resume.state`, `resume.reason`, `resume.decision` |
-| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind`; for a tool state that took `ok` or `error` as the engine's word: `state.reserved_route` |
+| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind`; for a tool state that took `ok` or `error` as the engine's word: `state.reserved_route`; for a tool state whose output was kept: `state.output_var`, `state.output_var_bytes` |
 | `state_machine.tool`, `state_machine.hook`, `state_machine.next_tool` | Each tool call | `workflow.id`, `state.name`, `tool.name`, `edge.signal` on an edge; `tool.call_failed` for a call that failed; `tool.refusal` for a call that was refused or stopped (`stopped`, `no_tool_executor`, `tool_not_allowed`, `unknown_tool`, `approval_required`, `permission_denied`) |
 
 A refusal before any state runs, a refused child, `ErrChildRecordMissing` and `ErrRecordsTooLarge` mark the run's span with the error.
@@ -478,6 +496,7 @@ spec:
 - ⚠️ **Edge checkpoints are not kept by any host in this repository.** `checkpoint: true` does nothing on `looms workflow run` or `looms serve`.
 - ⚠️ **Model-written variables reach tool parameters unquoted.** A `shell_execute` `command` that names a variable an agent writes runs what the model wrote. Do not put such a variable, or `{loom_message}`, in a shell command. A `{name}` in a string of `args` is the same text replacement. A binding (`{$var: name}`) puts the value in as one argument and does not join it to other text; what the tool then does with that argument is the tool's.
 - ⚠️ **No literal `$` keys in `args`.** A mapping in `args` with a key that begins with `$` is a binding or is refused, so a tool that needs such a key (for example a query operator `$gt`) cannot get it from `args` written in the definition. A value that a binding puts in with `$as: json` can hold such a key.
+- ⚠️ **An `output_var` keeps at most 64 KiB, and a run's variables have no other bound.** A larger output fails the state; the engine does not cut it, and has no way to keep a part of it or a reference to it. The output is also in the state's result and in the message of the next state, so a checkpoint written then can hold it three times. In a child run, the variable is in the child's record, and sixteen such outputs in the children of one walk reach the 1 MiB bound of the records (`ErrRecordsTooLarge`).
 - ⚠️ **`args` holds every number as a float64.** An integer beyond ±2^53 is refused in the definition and in a binding with `$as: number` or `$as: json`. Give such a value as a string.
 - ⚠️ **`looms workflow validate` does not check what needs the host.** It checks the definition as the engine does, and the named workflows that are in the saved-workflows folder. It does not check that the agents exist and have an event log, that the tools exist and are allowed, or `dir` against `workflows.dir_roots`; `looms workflow run` checks these before any state runs. Its output names them in one line.
 - ⚠️ **`looms validate` and the weaver's `create_workflow` and `update_workflow` do not read all that the workflow loader reads.** For the machine itself they run the same loader and the same checks of the definition as `looms workflow validate`, and give the same message (`pkg/validation` calls `workflowdef.CheckStateMachineSpec`). They do not read a child of another pattern type that is written into a delegate state, whatever it holds. They accept an `apiVersion` that begins with `loom` (for every workflow type), and the loader accepts only `loom/v1`. A file they accept for one of these two reasons is refused when it is loaded. They do not read the workflows that the machine names, and they do not check what needs the host.

@@ -24,20 +24,23 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
 // Reserved parameters the engine supplies to every tool call it makes, so a
 // tool knows where it is running and what the state before it handed forward.
+// The names are workflowdef's (the same values): a check of the definition
+// reads them there.
 const (
-	ParamDir     = "loom_dir"
-	ParamState   = "loom_state"
-	ParamSignal  = "loom_signal"
-	ParamMessage = "loom_message"
+	ParamDir     = workflowdef.ParamDir
+	ParamState   = workflowdef.ParamState
+	ParamSignal  = workflowdef.ParamSignal
+	ParamMessage = workflowdef.ParamMessage
 	// ParamRun is the id of the run a state belongs to. Every conversation of a
 	// run is named from it (<run>-<agent>), so a state that has to name one — to
 	// say which conversation another seat should start from — can.
-	ParamRun = "loom_run"
+	ParamRun = workflowdef.ParamRun
 )
 
 // ForkVarPrefix names the run variable that tells a seat where to start from.
@@ -48,8 +51,8 @@ const (
 //
 // Embedder API: the engine reads it, and a host writes it through WithRunVars;
 // no host in this repository does. TestAHostGivenForkSeatsTheAgentInACopyOfTheConversation
-// pins the contract.
-const ForkVarPrefix = "fork:"
+// pins the contract. It is workflowdef.ForkVarPrefix, the same value.
+const ForkVarPrefix = workflowdef.ForkVarPrefix
 
 // SessionVarPrefix names the run variable that seats an agent in a
 // conversation that already exists. `session:<agent>` holds a session id; the
@@ -60,8 +63,8 @@ const ForkVarPrefix = "fork:"
 //
 // Embedder API: the engine reads it, and a host writes it through WithRunVars;
 // no host in this repository does. The tests in seated_conversation_test.go pin
-// the contract.
-const SessionVarPrefix = "session:"
+// the contract. It is workflowdef.SessionVarPrefix, the same value.
+const SessionVarPrefix = workflowdef.SessionVarPrefix
 
 // ToolExecutor runs a tool by name. It is deliberately the shape of
 // shuttle.Executor.Execute: a state machine's tool state is the same

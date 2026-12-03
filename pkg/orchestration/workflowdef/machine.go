@@ -69,7 +69,9 @@ func Defectf(format string, args ...any) error {
 //   - every state that is not terminal has a body, and an agent body has an
 //     agent_id;
 //   - a tool (a state's body, an edge's hook or next_tool) gives params or
-//     args and not both, and its args keep the "$" rule (checkToolCall);
+//     args and not both, and its args keep the "$" rule; only a state's body
+//     has an output_var, and its name is one a state may write
+//     (checkToolCall);
 //   - every edge has a destination state that exists, or a tool that computes
 //     one; an edge with `enter` goes to a delegate state;
 //   - a gate's revise_target_stage_id names a state;
@@ -122,7 +124,7 @@ func ValidateStateMachine(sm *loomv1.StateMachinePattern) error {
 		if b := st.GetAgent(); b != nil && b.GetAgentId() == "" {
 			return Defectf("state %q has an agent body with no agent_id", name)
 		}
-		if err := checkToolCall(fmt.Sprintf("state %q tool", name), st.GetTool()); err != nil {
+		if err := checkToolCall(fmt.Sprintf("state %q tool", name), st.GetTool(), true); err != nil {
 			return err
 		}
 		signals := make([]string, 0, len(st.GetRoute()))
@@ -143,10 +145,10 @@ func ValidateStateMachine(sm *loomv1.StateMachinePattern) error {
 			} else if tr.GetNextTool() == nil {
 				return Defectf("state %q signal %q has neither a destination nor a tool to compute one", name, signal)
 			}
-			if err := checkToolCall(fmt.Sprintf("state %q signal %q hook", name, signal), tr.GetHook()); err != nil {
+			if err := checkToolCall(fmt.Sprintf("state %q signal %q hook", name, signal), tr.GetHook(), false); err != nil {
 				return err
 			}
-			if err := checkToolCall(fmt.Sprintf("state %q signal %q next_tool", name, signal), tr.GetNextTool()); err != nil {
+			if err := checkToolCall(fmt.Sprintf("state %q signal %q next_tool", name, signal), tr.GetNextTool(), false); err != nil {
 				return err
 			}
 		}

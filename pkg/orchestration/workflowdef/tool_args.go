@@ -28,12 +28,14 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 )
 
-// This file holds what a definition says about a tool's typed arguments
-// (ToolState.args): the keys of a variable binding, the check of the
-// definition, and the reader of the YAML `args:` mapping. The engine resolves
-// args at each call (resolveArgs in pkg/orchestration) and reads a binding
-// with ArgBinding, so the check and the engine have one rule for what a
-// binding is.
+// This file holds what a definition says about a tool invocation beyond its
+// name and its params. For its typed arguments (ToolState.args): the keys of
+// a variable binding, the check of the definition, and the reader of the
+// YAML `args:` mapping. The engine resolves args at each call (resolveArgs in
+// pkg/orchestration) and reads a binding with ArgBinding, so the check and
+// the engine have one rule for what a binding is. For the variable that keeps
+// its output (ToolState.output_var): the name (OutputVar) and the check of it
+// (checkOutputVar).
 
 // The keys of a variable binding in a tool's args. A mapping with ArgVarKey
 // is replaced, at the call, by the value of the run variable it names;
@@ -201,20 +203,65 @@ func ArgIndexPath(path string, i int) string { return fmt.Sprintf("%s[%d]", path
 
 // checkToolCall refuses a tool invocation that its definition alone shows to
 // be wrong. where names it in the refusal: `state "S" tool`, or `state "S"
-// signal "w" hook` and `state "S" signal "w" next_tool` for an edge.
-// ValidateStateMachine calls it for every tool state's body, hook and
-// computed destination.
+// signal "w" hook` and `state "S" signal "w" next_tool` for an edge. body
+// says the tool is a state's body, and not an edge's hook or computed
+// destination. ValidateStateMachine calls it for every tool state's body,
+// hook and computed destination.
 //
-// It refuses a tool that gives both params and args, and an args mapping
-// that breaks the "$" rule (checkArgs).
-func checkToolCall(where string, t *loomv1.ToolState) error {
+// It refuses a tool that gives both params and args, an args mapping that
+// breaks the "$" rule (checkArgs), an output_var on an edge's tool, and an
+// output_var that a state's body may not write (checkOutputVar).
+func checkToolCall(where string, t *loomv1.ToolState, body bool) error {
 	if t == nil {
 		return nil
 	}
 	if len(t.GetParams()) > 0 && len(t.GetArgs().GetFields()) > 0 {
 		return Defectf("%s gives both params and args; a tool takes one of them", where)
 	}
-	return checkArgs(where+" args", t.GetArgs())
+	if err := checkArgs(where+" args", t.GetArgs()); err != nil {
+		return err
+	}
+	if !body {
+		if t.GetOutputVar() != "" {
+			return Defectf("%s gives output_var; only the tool of a state's body keeps its output in a run variable", where)
+		}
+		return nil
+	}
+	return checkOutputVar(where, t.GetOutputVar())
+}
+
+// OutputVar is the run variable that keeps the output of a tool state's
+// body: ToolState.output_var without its surrounding spaces, or "" when the
+// state names none. checkOutputVar and the engine (runToolState in
+// pkg/orchestration) read the name here, so both use the same one.
+func OutputVar(t *loomv1.ToolState) string {
+	return strings.TrimSpace(t.GetOutputVar())
+}
+
+// checkOutputVar refuses an output_var that a tool state's body may not
+// write. The write is the engine's, and the engine would make it whatever
+// the name is, so the names that mean something to the engine are refused
+// here: a name that begins with EngineVarPrefix (the engine's notes on a
+// walk), a reserved parameter name (the engine supplies those, and never
+// reads them from a variable), and a name that begins with ForkVarPrefix or
+// SessionVarPrefix (those seat an agent in a conversation). A name that is
+// only spaces is refused: the key was given and names nothing.
+func checkOutputVar(where, written string) error {
+	if written == "" {
+		return nil
+	}
+	name := strings.TrimSpace(written)
+	switch {
+	case name == "":
+		return Defectf("%s output_var: must name a run variable; it is blank", where)
+	case strings.HasPrefix(name, EngineVarPrefix):
+		return Defectf("%s output_var %q: a name that begins with %q is the engine's own", where, name, EngineVarPrefix)
+	case ReservedParam(name):
+		return Defectf("%s output_var %q: is a name the engine supplies (%s)", where, name, strings.Join(reservedParams, ", "))
+	case strings.HasPrefix(name, ForkVarPrefix), strings.HasPrefix(name, SessionVarPrefix):
+		return Defectf("%s output_var %q: a name that begins with %q or %q seats an agent in a conversation", where, name, ForkVarPrefix, SessionVarPrefix)
+	}
+	return nil
 }
 
 // checkArgs refuses a tool's args that break the "$" rule: at any depth, a

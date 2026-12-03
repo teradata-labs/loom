@@ -1233,6 +1233,26 @@ message ToolState {
   // not convert to the type, the call is not made. For a tool state's body
   // that is a call that failed (WorkflowState.route, "error").
   google.protobuf.Struct args = 3;
+
+  // The run variable that keeps this tool's output, for a tool state's body.
+  // After a call that succeeded, the engine writes the output text (what the
+  // state's result holds) to this variable, and then resolves the route, so
+  // a later state can name the output: "{rows}" in text, or {"$var": "rows"}
+  // in args. A call that failed writes nothing. Surrounding spaces of the
+  // name are removed.
+  //
+  // The definition check refuses a name that begins with "__" (the engine's
+  // own variables), a reserved parameter name (loom_dir, loom_state,
+  // loom_signal, loom_message, loom_run), a name that begins with "fork:" or
+  // "session:" (those seat an agent in a conversation), and a name that is
+  // only spaces. It refuses output_var on an edge's hook and on a next_tool.
+  //
+  // An output larger than 64 KiB (orchestration.MaxOutputVarBytes) is not
+  // stored and not cut: the state fails, with the size and the bound in the
+  // message, and for a tool state's body that is a call that failed
+  // (WorkflowState.route, "error"). The write is the engine's: like a tool
+  // state's own "vars", it can replace a variable the run was started with.
+  string output_var = 4;
 }
 
 // Delegate to another workflow.

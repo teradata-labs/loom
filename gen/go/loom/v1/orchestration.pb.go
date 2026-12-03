@@ -4337,7 +4337,26 @@ type ToolState struct {
 	// When a binding names a variable the run does not have, or a value does
 	// not convert to the type, the call is not made. For a tool state's body
 	// that is a call that failed (WorkflowState.route, "error").
-	Args          *structpb.Struct `protobuf:"bytes,3,opt,name=args,proto3" json:"args,omitempty"`
+	Args *structpb.Struct `protobuf:"bytes,3,opt,name=args,proto3" json:"args,omitempty"`
+	// The run variable that keeps this tool's output, for a tool state's body.
+	// After a call that succeeded, the engine writes the output text (what the
+	// state's result holds) to this variable, and then resolves the route, so
+	// a later state can name the output: "{rows}" in text, or {"$var": "rows"}
+	// in args. A call that failed writes nothing. Surrounding spaces of the
+	// name are removed.
+	//
+	// The definition check refuses a name that begins with "__" (the engine's
+	// own variables), a reserved parameter name (loom_dir, loom_state,
+	// loom_signal, loom_message, loom_run), a name that begins with "fork:" or
+	// "session:" (those seat an agent in a conversation), and a name that is
+	// only spaces. It refuses output_var on an edge's hook and on a next_tool.
+	//
+	// An output larger than 64 KiB (orchestration.MaxOutputVarBytes) is not
+	// stored and not cut: the state fails, with the size and the bound in the
+	// message, and for a tool state's body that is a call that failed
+	// (WorkflowState.route, "error"). The write is the engine's: like a tool
+	// state's own "vars", it can replace a variable the run was started with.
+	OutputVar     string `protobuf:"bytes,4,opt,name=output_var,json=outputVar,proto3" json:"output_var,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4391,6 +4410,13 @@ func (x *ToolState) GetArgs() *structpb.Struct {
 		return x.Args
 	}
 	return nil
+}
+
+func (x *ToolState) GetOutputVar() string {
+	if x != nil {
+		return x.OutputVar
+	}
+	return ""
 }
 
 // Delegate to another workflow.
@@ -5052,11 +5078,13 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\"\n" +
 	"\finstructions\x18\x02 \x01(\tR\finstructions\x12,\n" +
 	"\x12session_key_suffix\x18\x04 \x01(\tR\x10sessionKeySuffix\x12\x17\n" +
-	"\afork_of\x18\x05 \x01(\tR\x06forkOfJ\x04\b\x03\x10\x04\"\xbf\x01\n" +
+	"\afork_of\x18\x05 \x01(\tR\x06forkOfJ\x04\b\x03\x10\x04\"\xde\x01\n" +
 	"\tToolState\x12\x12\n" +
 	"\x04tool\x18\x01 \x01(\tR\x04tool\x126\n" +
 	"\x06params\x18\x02 \x03(\v2\x1e.loom.v1.ToolState.ParamsEntryR\x06params\x12+\n" +
-	"\x04args\x18\x03 \x01(\v2\x17.google.protobuf.StructR\x04args\x1a9\n" +
+	"\x04args\x18\x03 \x01(\v2\x17.google.protobuf.StructR\x04args\x12\x1d\n" +
+	"\n" +
+	"output_var\x18\x04 \x01(\tR\toutputVar\x1a9\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x96\x03\n" +

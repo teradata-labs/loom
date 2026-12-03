@@ -1363,7 +1363,7 @@ func decodeVars(s string) (map[string]string, error) {
 
 // ownPrefix opens the name of every variable the engine keeps for a machine's
 // own walk.
-const ownPrefix = "__"
+const ownPrefix = workflowdef.EngineVarPrefix
 
 // A kept child.
 //

@@ -45,6 +45,45 @@ import (
 // other patterns return it too.
 var ErrInvalidWorkflow = errors.New("invalid workflow structure")
 
+// The reserved parameters: the names the engine supplies to every tool call
+// and wherever a state's text is interpolated. pkg/orchestration exports
+// them under the same names (ParamDir and the others), with what each holds.
+// They are here because a check of the definition reads them
+// (checkOutputVar).
+const (
+	ParamDir     = "loom_dir"
+	ParamState   = "loom_state"
+	ParamSignal  = "loom_signal"
+	ParamMessage = "loom_message"
+	ParamRun     = "loom_run"
+)
+
+// reservedParams lists the reserved parameters, in the order a refusal
+// prints them.
+var reservedParams = []string{ParamDir, ParamState, ParamSignal, ParamMessage, ParamRun}
+
+// ReservedParam reports whether name is a reserved parameter. The engine
+// calls it (reservedParam in pkg/orchestration) for a variable a model
+// writes, and checkOutputVar for a tool state's output_var.
+func ReservedParam(name string) bool {
+	return containsWord(reservedParams, name)
+}
+
+// The prefixes of the run variables that mean something to the engine.
+// pkg/orchestration exports ForkVarPrefix and SessionVarPrefix under the same
+// names, with what a variable of each does.
+const (
+	// EngineVarPrefix begins the engine's own notes on a walk. No state and
+	// no host writes a variable with it.
+	EngineVarPrefix = "__"
+	// ForkVarPrefix begins the variable that names the conversation an
+	// agent's first turn copies: `fork:<agent>`.
+	ForkVarPrefix = "fork:"
+	// SessionVarPrefix begins the variable that seats an agent in a
+	// conversation that exists: `session:<agent>`.
+	SessionVarPrefix = "session:"
+)
+
 // int32Of is n as an int32, capped at the ends of the int32 range. The YAML
 // readers call it for a key that the proto holds as an int32. It does what
 // types.SafeInt32FromInt64 does; pkg/types is not imported here, because it

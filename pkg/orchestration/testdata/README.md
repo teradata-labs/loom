@@ -13,6 +13,7 @@ Small state machine specs in the `kind: Workflow` YAML format.
 | `review.yaml` | Agent states with a vocabulary, a required signal field, loopback states, an edge hook, a checkpoint edge, a dismiss-all edge. |
 | `batch.yaml` | A cursor over a list: destinations computed by a tool, a session key suffix, a dismissal by agent name, bubble signals. |
 | `release.yaml` | Two delegate states with a child machine written into each, a cost cap, one agent that takes several states. |
+| `lookup.yaml` | A tool state bound to a tool that returns rows: typed `args` with bindings, `output_var`, the `ok` and `error` routes. It has no written walk; `../lookup_fixture_test.go` walks it on both routes and resumes it from a park. |
 | `fanout.yaml` | Loader coverage only. A named child with `items_key`, `step`, `max_parallel`, `vars`; `logic_seat`; `hitl_gate`; an `enter` edge; tool `params`. No test walks this machine. |
 
 The expected content of each file is in the Go tables in

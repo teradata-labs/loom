@@ -1714,8 +1714,13 @@ func (e *StateMachineExecutor) fork(ctx context.Context, ag *agent.Agent, b *loo
 // escalates it or parks on it, as it does for a state with neither key.
 // A hook and a computed destination do not come here.
 //
+// A state with an output_var keeps the output of a call that succeeded in
+// that run variable, before the route is settled (keepOutput). An output too
+// large to keep is a call that failed.
+//
 // span is the state's span (runState). It gets state.reserved_route when the
-// engine gave the word.
+// engine gave the word, and state.output_var with state.output_var_bytes
+// when the output was kept.
 func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineState, st *loomv1.WorkflowState, t *loomv1.ToolState, name string, span *observability.Span) (visit, error) {
 	startTime := time.Now()
 
@@ -1724,6 +1729,16 @@ func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineS
 	metadata := map[string]string{"state": name, "tool": t.GetTool()}
 
 	call, err := e.runTool(ctx, toolAsBody, t, name, "", state.message, state.vars)
+	if err == nil {
+		if err = e.keepOutput(state, t, name, call.output, metadata, span); err != nil {
+			// The tool ran, and its output cannot be kept. That is a call
+			// that failed, unless the run is being stopped.
+			call = toolCall{failed: true}
+			if ctx.Err() != nil {
+				call = toolCall{refusal: refusalStopped}
+			}
+		}
+	}
 	v := visit{signal: call.signal, output: call.output}
 	switch {
 	case err == nil:
@@ -1768,6 +1783,53 @@ func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineS
 		Cost:            &loomv1.AgentExecutionCost{},
 	})
 	return v, nil
+}
+
+// outputVarKey is the metadata key, on a tool state's result, of the run
+// variable that keeps the state's output (ToolState.output_var).
+const outputVarKey = "output_var"
+
+// keepOutput writes the output of a tool state's call that succeeded to the
+// run variable the state names (ToolState.output_var), and does nothing for
+// a state that names none. runToolState calls it before the route is
+// settled, so the state the route leads to reads the variable.
+//
+// The write is the engine's, not a model's. It is held to the rule that
+// applyVars has for a tool state's own `vars`: it can replace a variable the
+// run was started with, which an agent state's `vars` cannot. The names the
+// engine itself reads are refused in the definition (checkOutputVar in
+// workflowdef), before any state runs.
+//
+// An output larger than MaxOutputVarBytes is not stored and not cut, and the
+// variable keeps what it held: the error gives the size and the bound.
+// metadata is the state's result metadata and span the state's span: both
+// get the name of the variable when the output was kept.
+func (e *StateMachineExecutor) keepOutput(state *machineState, t *loomv1.ToolState, name, output string, metadata map[string]string, span *observability.Span) error {
+	variable := workflowdef.OutputVar(t)
+	if variable == "" {
+		return nil
+	}
+	if len(output) > MaxOutputVarBytes {
+		e.orchestrator.logger.Error("A tool state's output is larger than a run variable may keep; it was not stored",
+			zap.String("workflow_id", e.workflowID),
+			zap.String("state", name),
+			zap.String("tool", t.GetTool()),
+			zap.String("output_var", variable),
+			zap.Int("output_bytes", len(output)),
+			zap.Int("max_output_var_bytes", MaxOutputVarBytes))
+		return fmt.Errorf("state %q tool %q: the output is %d bytes, and output_var %q keeps at most %d bytes (MaxOutputVarBytes); it was not stored",
+			name, t.GetTool(), len(output), variable, MaxOutputVarBytes)
+	}
+	if state.vars == nil {
+		state.vars = map[string]string{}
+	}
+	state.vars[variable] = output
+	metadata[outputVarKey] = variable
+	if span != nil {
+		span.SetAttribute("state.output_var", variable)
+		span.SetAttribute("state.output_var_bytes", len(output))
+	}
+	return nil
 }
 
 // nestedSuspension carries an inner pattern's checkpoint outward so the state
@@ -2371,12 +2433,9 @@ func checkStartVars(vars map[string]string) error {
 }
 
 // reservedParam is a name the engine fills itself wherever a state speaks.
+// It is workflowdef.ReservedParam.
 func reservedParam(k string) bool {
-	switch k {
-	case ParamDir, ParamState, ParamSignal, ParamMessage, ParamRun:
-		return true
-	}
-	return false
+	return workflowdef.ReservedParam(k)
 }
 
 // engineKey is a variable a model may not write: the engine's own notes on the

@@ -242,7 +242,7 @@ var (
 		"logic_seat", "loopback_states", "bubble_signals", "signal_fields"}
 	stateKeys    = []string{"agent", "tool", "delegate", "terminal", "route", "vocab", "hitl_gate"}
 	agentKeys    = []string{"agent_id", "instructions", "session_key_suffix", "fork_of"}
-	toolKeys     = []string{"name", "params", "args"}
+	toolKeys     = []string{"name", "params", "args", "output_var"}
 	delegateKeys = []string{"workflow", "items_key", "dir_template", "step", "max_parallel", "min_budget_usd", "vars", "inherit"}
 	edgeKeys     = []string{"next_state", "next_tool", "checkpoint", "enter", "hook", "dismiss"}
 	gateKeys     = []string{"prompt_template", "request_type", "timeout_seconds", "revise_target_stage_id", "max_revisions", "on_timeout"}
@@ -673,9 +673,12 @@ func parseTransition(path string, raw interface{}) (*loomv1.Transition, error) {
 }
 
 // parseToolState reads a tool invocation (a tool state's body, an edge's hook
-// or next_tool): a name and its arguments, as text (`params`) or with their
-// types (`args`, argsOf). A tool that gives both is refused by
-// ValidateStateMachine.
+// or next_tool): a name, its arguments, as text (`params`) or with their
+// types (`args`, argsOf), and the variable that keeps its output
+// (`output_var`). A tool that gives both params and args, an output_var on an
+// edge's tool and an output_var that a state may not write are refused by
+// ValidateStateMachine. An output_var written as an empty string is refused
+// here: the message has no way to say that the key was given.
 func parseToolState(raw specMap) (*loomv1.ToolState, error) {
 	if err := raw.only(toolKeys...); err != nil {
 		return nil, err
@@ -703,6 +706,12 @@ func parseToolState(raw specMap) (*loomv1.ToolState, error) {
 		if tool.Args, err = argsOf(args); err != nil {
 			return nil, err
 		}
+	}
+	if tool.OutputVar, err = raw.str("output_var"); err != nil {
+		return nil, err
+	}
+	if _, given := raw.value("output_var"); given && tool.OutputVar == "" {
+		return nil, specError(raw.at("output_var"), "must name a run variable; it is empty")
 	}
 	return tool, nil
 }

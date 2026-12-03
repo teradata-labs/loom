@@ -174,6 +174,12 @@ func assertBody(t *testing.T, stateName string, want wantBody, st *loomv1.Workfl
 		for k, v := range want.params {
 			assert.Equal(t, v, b.GetParams()[k], "%s tool param %s", stateName, k)
 		}
+		if want.args == nil {
+			assert.Nil(t, b.GetArgs(), "%s must have no args", stateName)
+		} else {
+			assert.Equal(t, want.args, b.GetArgs().AsMap(), "%s tool args", stateName)
+		}
+		assert.Equal(t, want.outputVar, b.GetOutputVar(), "%s tool output_var", stateName)
 
 	case want.delegate != nil:
 		b := st.GetDelegate()
