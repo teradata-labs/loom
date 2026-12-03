@@ -111,6 +111,15 @@ type machineState struct {
 	// ended it.
 	last string
 
+	// statusRouteInto is the state that the walk's last move entered by the
+	// reserved route (`ok`, `error`) of a tool state that routes on its
+	// status, and "" when the last move was any other: a word of a state's
+	// own, an escalation. leave sets it at every move. It is not last: a
+	// gate's REVISE can send the walk to another state with no move, and
+	// last then still names the state before. noteEmptyList reads it. It is
+	// not in a checkpoint: a resumed walk has made no move.
+	statusRouteInto string
+
 	// Transitions taken so far.
 	transitions int32
 
@@ -954,6 +963,13 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	// The visit is recorded: a stop before the next state runs has spent
 	// nothing of its own.
 	state.entered = len(state.allResults)
+	// An escalation of such a state (a hook that failed) needs no case of
+	// its own: it goes to the manager, which is an agent state and has no
+	// list to walk.
+	state.statusRouteInto = ""
+	if reserved != "" {
+		state.statusRouteInto = next
+	}
 	state.current = next
 	state.transitions++
 	if state.transitions >= ceiling {

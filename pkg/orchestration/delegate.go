@@ -439,26 +439,29 @@ func (e *StateMachineExecutor) takeList(state *machineState, next, output string
 // walk that ran no child and a walk that had nothing to run look the same in
 // a log.
 //
-// It is Info for an empty list. It is Warn when the state was entered from a
-// tool state that routes on its status: the output of such a state is data,
-// and the engine does not read it for the list (stateWords), so a definition
-// that means that tool to hand the list over runs no child, each time. It is
-// not a refusal of the definition, because an earlier state can set the
-// list.
+// It is Info for an empty list, with the state the walk last left. It is
+// Warn when the walk entered this state by the route of a tool state that
+// routes on its status (machineState.statusRouteInto): the output of such a
+// state is data, and the engine does not read it for the list (stateWords),
+// so a definition that means that tool to hand the list over runs no child,
+// each time. The warning names that tool state. A delegate state that a
+// manager or a gate's REVISE sent the walk to is not blamed on a tool state
+// that the walk left before. It is not a refusal of the definition, because
+// an earlier state can set the list.
 func (e *StateMachineExecutor) noteEmptyList(state *machineState, d *loomv1.DelegateState, name string) {
 	fields := []zap.Field{
 		zap.String("workflow_id", e.workflowID),
 		zap.String("state", name),
 		zap.String("items_key", d.GetItemsKey()),
-		zap.String("entered_from", state.last),
 	}
-	if statusRouted(e.pattern.GetStates()[state.last].GetTool()) {
+	if state.statusRouteInto == name {
 		e.orchestrator.logger.Warn("A delegate state has no list to walk and runs no child; the tool state it was entered from cannot start one",
-			append(fields, zap.String("reason",
+			append(fields, zap.String("entered_from", state.last), zap.String("reason",
 				"a tool state with route_on: status hands its output on as data, and the engine does not read it for a list; route that tool state on its signal, or set the list in an earlier state"))...)
 		return
 	}
-	e.orchestrator.logger.Info("A delegate state has no list to walk and runs no child", fields...)
+	e.orchestrator.logger.Info("A delegate state has no list to walk and runs no child",
+		append(fields, zap.String("last_state", state.last))...)
 }
 
 // listField is the field a list rides on into the state named, if any, so a

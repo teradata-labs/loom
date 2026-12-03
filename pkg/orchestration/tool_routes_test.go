@@ -937,15 +937,169 @@ func TestAStatusRoutedOutputStartsNoList(t *testing.T) {
 			assert.Equal(t, "status-list", fields["workflow_id"], "the line names the run")
 			assert.Equal(t, "FAN", fields["state"], "the line names the delegate state")
 			assert.Equal(t, "repos", fields["items_key"], "the line names the field of the list")
-			assert.Equal(t, "CALL", fields["entered_from"], "the line names the state the walk came from")
 			if tc.wantLevel == zapcore.WarnLevel {
+				assert.Equal(t, "CALL", fields["entered_from"], "the warning names the tool state whose route entered the delegate state")
 				assert.Contains(t, fields["reason"], "route_on: status", "the warning gives the reason")
 				assert.Contains(t, line.Message, "cannot start one", "the warning says that the tool state cannot start a list")
 			} else {
+				assert.Equal(t, "CALL", fields["last_state"], "the line names the state the walk last left")
 				assert.NotContains(t, fields, "reason", "an empty list alone has no reason to give")
 			}
 		})
 	}
+}
+
+// The warning about an empty list blames a status-routed tool state only when
+// the delegate state was entered by that tool state's own route. A delegate
+// state that a manager sent the walk to, after that tool state escalated, and
+// one that a gate's REVISE sent the walk to, while the tool state is still
+// the state the walk last left, get the Info line and no reason.
+func TestAnEmptyListWarningNamesTheRightCause(t *testing.T) {
+	t.Parallel()
+	const emptyList = "A delegate state has no list to walk"
+	child := func() *loomv1.WorkflowPattern {
+		return wrap(&loomv1.StateMachinePattern{EntryState: "WORK", States: map[string]*loomv1.WorkflowState{
+			"WORK": {Body: actionState("work"), Route: map[string]*loomv1.Transition{"done": to("DONE")}},
+			"DONE": {Terminal: true},
+		}})
+	}
+	fan := func() *loomv1.WorkflowState {
+		return &loomv1.WorkflowState{Body: &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{Workflow: child(), ItemsKey: "repos"}},
+			Route: map[string]*loomv1.Transition{"fanned": to("END"), "done": to("END")}}
+	}
+	statusCall := func(route map[string]*loomv1.Transition) *loomv1.WorkflowState {
+		return &loomv1.WorkflowState{Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "query", RouteOn: loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS}}, Route: route}
+	}
+
+	tests := []struct {
+		name    string
+		machine func() *loomv1.StateMachinePattern
+		does    map[string]toolFunc
+		// handler decides the gate of the machine, when it has one.
+		handler HITLHandler
+		// manager says the machine has a manager, whose model is given.
+		manager   bool
+		wantLevel zapcore.Level
+		// wantFrom is the entered_from field of a warning, and wantLast the
+		// last_state field of an Info line.
+		wantFrom, wantLast string
+	}{
+		{name: "entered by the ok route of a status-routed tool state: a warning",
+			machine: func() *loomv1.StateMachinePattern {
+				return &loomv1.StateMachinePattern{EntryState: "CALL", States: map[string]*loomv1.WorkflowState{
+					"CALL": statusCall(map[string]*loomv1.Transition{okRoute: to("FAN")}), "FAN": fan(), "END": {Terminal: true}}}
+			},
+			does: map[string]toolFunc{"query": says("rows")}, wantLevel: zapcore.WarnLevel, wantFrom: "CALL"},
+		{name: "entered by the error route of a status-routed tool state: a warning",
+			machine: func() *loomv1.StateMachinePattern {
+				return &loomv1.StateMachinePattern{EntryState: "CALL", States: map[string]*loomv1.WorkflowState{
+					"CALL": statusCall(map[string]*loomv1.Transition{okRoute: to("END"), errorRoute: to("FAN")}), "FAN": fan(), "END": {Terminal: true}}}
+			},
+			does: map[string]toolFunc{"query": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+				return nil, errors.New("the warehouse is down")
+			}}, wantLevel: zapcore.WarnLevel, wantFrom: "CALL"},
+		{name: "sent by a manager after the tool state escalated: no warning",
+			machine: func() *loomv1.StateMachinePattern {
+				return &loomv1.StateMachinePattern{EntryState: "CALL", LogicSeat: "MANAGE", States: map[string]*loomv1.WorkflowState{
+					"CALL":   statusCall(map[string]*loomv1.Transition{okRoute: to("END")}),
+					"FAN":    fan(),
+					"MANAGE": {Body: &loomv1.WorkflowState_Agent{Agent: &loomv1.AgentState{AgentId: "boss", Instructions: "settle it"}}},
+					"END":    {Terminal: true}}}
+			},
+			does: map[string]toolFunc{"query": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+				return nil, errors.New("the warehouse is down")
+			}}, manager: true, wantLevel: zapcore.InfoLevel, wantLast: "MANAGE"},
+		{name: "sent by a gate's REVISE while the tool state is the state last left: no warning",
+			machine: func() *loomv1.StateMachinePattern {
+				return &loomv1.StateMachinePattern{EntryState: "CALL", States: map[string]*loomv1.WorkflowState{
+					"CALL": statusCall(map[string]*loomv1.Transition{okRoute: to("CHECK")}),
+					"CHECK": {Body: actionState("check"), Route: map[string]*loomv1.Transition{"checked": to("END")},
+						HitlGate: &loomv1.HITLGate{ReviseTargetStageId: "FAN"}},
+					"FAN": fan(), "END": {Terminal: true}}}
+			},
+			does: map[string]toolFunc{"query": says("rows"), "check": says("looked\nchecked")},
+			handler: &scriptedHITLHandler{decisions: []*loomv1.GateDecision{
+				{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: "walk the list first"},
+			}},
+			wantLevel: zapcore.InfoLevel, wantLast: "CALL"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			core, logs := observer.New(zapcore.InfoLevel)
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zap.New(core),
+				Tracer: observability.NewNoOpTracer(), ToolExecutor: newRouteTools(tc.does), HITLHandler: tc.handler})
+			if tc.manager {
+				orch.RegisterAgent("boss", machineAgent(t, "boss", machineStore(t),
+					&byStep{says: map[string][]string{"MANAGE": {"walk the list\n" + `{"signal":"fan"}`}}}))
+			}
+			p := wrap(tc.machine())
+			p.WorkflowId = "empty-list-cause"
+			result, err := orch.ExecutePattern(context.Background(), p)
+			require.NoError(t, err, "the run ends")
+			require.Equal(t, "END", result.GetMetadata()["terminal_state"], "the run ends after the delegate state")
+
+			lines := logs.FilterMessageSnippet(emptyList).All()
+			require.Len(t, lines, 1, "one line says that the delegate state had no list")
+			fields := lines[0].ContextMap()
+			assert.Equal(t, tc.wantLevel, lines[0].Level, "the level of the line")
+			assert.Equal(t, "FAN", fields["state"], "the line names the delegate state")
+			if tc.wantLevel == zapcore.WarnLevel {
+				assert.Equal(t, tc.wantFrom, fields["entered_from"], "the warning names the tool state whose route entered the delegate state")
+				assert.Contains(t, fields["reason"], "route_on: status", "the warning gives the reason")
+				return
+			}
+			assert.Equal(t, tc.wantLast, fields["last_state"], "the line names the state the walk last left")
+			assert.NotContains(t, fields, "reason", "the line blames no tool state")
+			assert.NotContains(t, fields, "entered_from", "the line does not say that the delegate state was entered from a tool state")
+		})
+	}
+}
+
+// The mark of a move by a status route is for that move only. A delegate
+// state that the walk enters a second time, by the word of another state,
+// gets the Info line, although its first entry was by the route of a
+// status-routed tool state and got the warning.
+func TestAnEmptyListWarningIsForTheMoveThatEnteredTheState(t *testing.T) {
+	t.Parallel()
+	looks := 0
+	tools := newRouteTools(map[string]toolFunc{
+		"query": says("rows"),
+		"look": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+			looks++
+			if looks == 1 {
+				return &shuttle.Result{Success: true, Data: "once more\nback"}, nil
+			}
+			return &shuttle.Result{Success: true, Data: "enough\nstop"}, nil
+		},
+	})
+	child := wrap(&loomv1.StateMachinePattern{EntryState: "WORK", States: map[string]*loomv1.WorkflowState{
+		"WORK": {Body: actionState("work"), Route: map[string]*loomv1.Transition{"done": to("DONE")}},
+		"DONE": {Terminal: true},
+	}})
+	p := wrap(&loomv1.StateMachinePattern{EntryState: "CALL", States: map[string]*loomv1.WorkflowState{
+		"CALL": {Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "query", RouteOn: loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS}},
+			Route: map[string]*loomv1.Transition{okRoute: to("FAN")}},
+		"FAN": {Body: &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{Workflow: child, ItemsKey: "repos"}},
+			Route: map[string]*loomv1.Transition{"fanned": to("LOOK")}},
+		"LOOK": {Body: actionState("look"), Route: map[string]*loomv1.Transition{"back": to("FAN"), "stop": to("END")}},
+		"END":  {Terminal: true},
+	}})
+	p.WorkflowId = "empty-list-twice"
+	core, logs := observer.New(zapcore.InfoLevel)
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zap.New(core),
+		Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	result, err := orch.ExecutePattern(context.Background(), p)
+	require.NoError(t, err, "the run ends")
+	require.Equal(t, "END", result.GetMetadata()["terminal_state"], "the run ends after the second look")
+
+	lines := logs.FilterMessageSnippet("A delegate state has no list to walk").All()
+	require.Len(t, lines, 2, "the delegate state was entered twice with no list")
+	assert.Equal(t, zapcore.WarnLevel, lines[0].Level, "the first entry, by the tool state's ok route, is a warning")
+	assert.Equal(t, "CALL", lines[0].ContextMap()["entered_from"], "the warning names the tool state")
+	assert.Equal(t, zapcore.InfoLevel, lines[1].Level, "the second entry, by the word of another state, is not")
+	assert.Equal(t, "LOOK", lines[1].ContextMap()["last_state"], "the line names the state the walk last left")
+	assert.NotContains(t, lines[1].ContextMap(), "reason", "the second line blames no tool state")
 }
 
 // A gate on a tool state that routes on its status is asked about the answer
