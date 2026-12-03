@@ -1,0 +1,357 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package workflowdef
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"google.golang.org/protobuf/types/known/structpb"
+
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+)
+
+// This file holds what a definition says about a tool's typed arguments
+// (ToolState.args): the keys of a variable binding, the check of the
+// definition, and the reader of the YAML `args:` mapping. The engine resolves
+// args at each call (resolveArgs in pkg/orchestration) and reads a binding
+// with ArgBinding, so the check and the engine have one rule for what a
+// binding is.
+
+// The keys of a variable binding in a tool's args. A mapping with ArgVarKey
+// is replaced, at the call, by the value of the run variable it names;
+// ArgAsKey gives the type of that value.
+const (
+	ArgVarKey = "$var"
+	ArgAsKey  = "$as"
+)
+
+// argKeyPrefix begins every key that args reserves. A mapping with a key
+// that begins with it is a binding, or is refused.
+const argKeyPrefix = "$"
+
+// The words ArgAsKey takes. ArgAsString is the default.
+const (
+	// ArgAsString puts the variable's text in as a string.
+	ArgAsString = "string"
+	// ArgAsNumber reads the variable's text as a JSON number.
+	ArgAsNumber = "number"
+	// ArgAsBool reads the text `true` or `false`.
+	ArgAsBool = "bool"
+	// ArgAsJSON parses the variable's text as JSON: any JSON value.
+	ArgAsJSON = "json"
+)
+
+// argAsWords are the words ArgAsKey takes, in the order a refusal lists them.
+var argAsWords = []string{ArgAsString, ArgAsNumber, ArgAsBool, ArgAsJSON}
+
+// MaxExactInteger is the largest integer, as a magnitude, that a float64
+// holds exactly: 2^53. A tool's args hold every number as a float64
+// (google.protobuf.Struct), so the YAML loader refuses an integer beyond it,
+// and the engine refuses one that a binding reads from a variable. wholeNumber
+// has the same bound for the engine's own integer keys.
+const MaxExactInteger = 1 << 53
+
+// ArgBindingError is what is wrong with a mapping of a tool's args that has a
+// key which begins with "$". Key is the key of the mapping the problem is at
+// (ArgVarKey or ArgAsKey), or "" when it is the mapping as a whole. The
+// definition check and the engine's resolver put the path of the mapping
+// before it.
+type ArgBindingError struct {
+	Key     string
+	Problem string
+}
+
+// Error is the problem, with its key when it has one.
+func (e *ArgBindingError) Error() string {
+	if e.Key == "" {
+		return e.Problem
+	}
+	return e.Key + ": " + e.Problem
+}
+
+// At is the path the problem is at, for a mapping at path: the mapping's own
+// path, or the path of the key the problem names.
+func (e *ArgBindingError) At(path string) string {
+	if e.Key == "" {
+		return path
+	}
+	return ArgPath(path, e.Key)
+}
+
+// ArgBinding reads one mapping of a tool's args as a variable binding. bound
+// is false when no key of the mapping begins with "$": the mapping is data,
+// and name and as are empty. Otherwise the mapping is a binding: name is the
+// run variable it names and as is the type of its value (ArgAsString when
+// the mapping has no ArgAsKey). A mapping with such a key that is not a
+// binding returns a problem: it has no ArgVarKey, its ArgVarKey is not a
+// string or is empty after trimming, its ArgAsKey is not one of the four
+// words, or it has a key other than these two.
+//
+// checkArgs (the definition check) and resolveArgs in pkg/orchestration (the
+// engine, at each call) both call it.
+func ArgBinding(fields map[string]*structpb.Value) (name, as string, bound bool, problem *ArgBindingError) {
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+		if strings.HasPrefix(key, argKeyPrefix) {
+			bound = true
+		}
+	}
+	if !bound {
+		return "", "", false, nil
+	}
+	sort.Strings(keys)
+
+	variable, has := fields[ArgVarKey]
+	if !has {
+		return "", "", true, &ArgBindingError{Problem: fmt.Sprintf(
+			"a mapping with a key that begins with %q binds a run variable and needs %q; it has %s",
+			argKeyPrefix, ArgVarKey, quotedList(keys))}
+	}
+	for _, key := range keys {
+		if key != ArgVarKey && key != ArgAsKey {
+			return "", "", true, &ArgBindingError{Problem: fmt.Sprintf(
+				"a variable binding takes %q and %q and nothing else; it also has %q", ArgVarKey, ArgAsKey, key)}
+		}
+	}
+	text, isString := variable.GetKind().(*structpb.Value_StringValue)
+	if !isString || strings.TrimSpace(text.StringValue) == "" {
+		return "", "", true, &ArgBindingError{Key: ArgVarKey, Problem: "must be the name of a run variable, a string that is not empty"}
+	}
+	as = ArgAsString
+	if kind, given := fields[ArgAsKey]; given {
+		word, isString := kind.GetKind().(*structpb.Value_StringValue)
+		if !isString || !containsWord(argAsWords, word.StringValue) {
+			return "", "", true, &ArgBindingError{Key: ArgAsKey, Problem: fmt.Sprintf(
+				"must be one of %s; got %s", strings.Join(argAsWords, ", "), describeArg(kind))}
+		}
+		as = word.StringValue
+	}
+	return text.StringValue, as, true, nil
+}
+
+// containsWord reports whether words has word.
+func containsWord(words []string, word string) bool {
+	for _, w := range words {
+		if w == word {
+			return true
+		}
+	}
+	return false
+}
+
+// quotedList is the words in quotes, joined by commas.
+func quotedList(words []string) string {
+	quoted := make([]string, len(words))
+	for i, word := range words {
+		quoted[i] = strconv.Quote(word)
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// describeArg names the kind of an args value for a refusal, with the value
+// when it is a string.
+func describeArg(v *structpb.Value) string {
+	switch kind := v.GetKind().(type) {
+	case *structpb.Value_StringValue:
+		return "the string " + strconv.Quote(kind.StringValue)
+	case *structpb.Value_NumberValue:
+		return "a number"
+	case *structpb.Value_BoolValue:
+		return "a boolean"
+	case *structpb.Value_ListValue:
+		return "a list"
+	case *structpb.Value_StructValue:
+		return "a mapping"
+	}
+	return "nothing"
+}
+
+// ArgsTopLevelProblem is what is wrong with args whose top level has a key
+// that begins with "$". The top level is the tool's parameters, by name, so
+// it cannot be replaced by one variable. checkArgs and resolveArgs in
+// pkg/orchestration give it.
+const ArgsTopLevelProblem = "the top level of args is the tool's parameters and cannot be a variable binding; bind each argument"
+
+// ArgPath is the path of the key of a mapping at path, as the refusals of
+// args write it: `args.where.id`. checkArgs and resolveArgs in
+// pkg/orchestration build their paths with it and with ArgIndexPath.
+func ArgPath(path, key string) string { return path + "." + key }
+
+// ArgIndexPath is the path of entry i of a list at path: `args.ids[2]`.
+func ArgIndexPath(path string, i int) string { return fmt.Sprintf("%s[%d]", path, i) }
+
+// checkToolCall refuses a tool invocation that its definition alone shows to
+// be wrong. where names it in the refusal: `state "S" tool`, or `state "S"
+// signal "w" hook` and `state "S" signal "w" next_tool` for an edge.
+// ValidateStateMachine calls it for every tool state's body, hook and
+// computed destination.
+//
+// It refuses a tool that gives both params and args, and an args mapping
+// that breaks the "$" rule (checkArgs).
+func checkToolCall(where string, t *loomv1.ToolState) error {
+	if t == nil {
+		return nil
+	}
+	if len(t.GetParams()) > 0 && len(t.GetArgs().GetFields()) > 0 {
+		return Defectf("%s gives both params and args; a tool takes one of them", where)
+	}
+	return checkArgs(where+" args", t.GetArgs())
+}
+
+// checkArgs refuses a tool's args that break the "$" rule: at any depth, a
+// mapping with a key that begins with "$" must be a variable binding
+// (ArgBinding). The top level is the tool's parameters, so it cannot be a
+// binding itself. Each refusal names the path of the mapping, and the same
+// args are refused for the same mapping each time: keys are read in order.
+func checkArgs(path string, args *structpb.Struct) error {
+	if args == nil {
+		return nil
+	}
+	if _, _, bound, _ := ArgBinding(args.GetFields()); bound {
+		return Defectf("%s: %s", path, ArgsTopLevelProblem)
+	}
+	return checkArgFields(path, args.GetFields())
+}
+
+// checkArgFields checks each value of a mapping of args, in key order.
+func checkArgFields(path string, fields map[string]*structpb.Value) error {
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if err := checkArgValue(ArgPath(path, key), fields[key]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkArgValue checks one value of args at path, and what is below it.
+func checkArgValue(path string, v *structpb.Value) error {
+	switch kind := v.GetKind().(type) {
+	case *structpb.Value_StructValue:
+		fields := kind.StructValue.GetFields()
+		_, _, bound, problem := ArgBinding(fields)
+		if problem != nil {
+			return Defectf("%s: %s", problem.At(path), problem.Problem)
+		}
+		if bound {
+			return nil
+		}
+		return checkArgFields(path, fields)
+	case *structpb.Value_ListValue:
+		for i, entry := range kind.ListValue.GetValues() {
+			if err := checkArgValue(ArgIndexPath(path, i), entry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// argsOf reads the YAML `args:` mapping of a tool into the Struct that
+// ToolState.args holds. args is data: the loader's unknown-key rule does not
+// apply inside it. A value is a string, a number, a boolean, null, a list or
+// a mapping with string keys; anything else is refused with its path (a
+// mapping with a key that is not a string, a date that is not in quotes). An
+// integer beyond MaxExactInteger is refused: the Struct holds every number
+// as a float64, which would give the tool another integer. The "$" rule is
+// not checked here: ValidateStateMachine checks it for a definition from any
+// source. parseToolState calls it.
+func argsOf(args specMap) (*structpb.Struct, error) {
+	out := &structpb.Struct{Fields: make(map[string]*structpb.Value, len(args.m))}
+	for _, key := range args.keys() {
+		v, err := argOf(args.at(key), args.m[key])
+		if err != nil {
+			return nil, err
+		}
+		out.Fields[key] = v
+	}
+	return out, nil
+}
+
+// argOf reads one YAML value of args at path.
+func argOf(path string, v interface{}) (*structpb.Value, error) {
+	switch value := v.(type) {
+	case nil:
+		return structpb.NewNullValue(), nil
+	case string:
+		if !utf8.ValidString(value) {
+			return nil, specError(path, "must be text in UTF-8")
+		}
+		return structpb.NewStringValue(value), nil
+	case bool:
+		return structpb.NewBoolValue(value), nil
+	case int:
+		return exactArg(path, int64(value))
+	case int64:
+		return exactArg(path, value)
+	case uint64:
+		if value > MaxExactInteger {
+			return nil, inexactArg(path, strconv.FormatUint(value, 10))
+		}
+		return structpb.NewNumberValue(float64(value)), nil
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return nil, specError(path, "must be a finite number, got %v", value)
+		}
+		return structpb.NewNumberValue(value), nil
+	case []interface{}:
+		list := &structpb.ListValue{Values: make([]*structpb.Value, 0, len(value))}
+		for i, entry := range value {
+			item, err := argOf(ArgIndexPath(path, i), entry)
+			if err != nil {
+				return nil, err
+			}
+			list.Values = append(list.Values, item)
+		}
+		return structpb.NewListValue(list), nil
+	case map[string]interface{}:
+		inner, err := argsOf(specMap{path: path, m: value})
+		if err != nil {
+			return nil, err
+		}
+		return structpb.NewStructValue(inner), nil
+	case time.Time:
+		// YAML reads a date or a time that is not in quotes as a timestamp,
+		// and the text the file had is gone.
+		return nil, specError(path, "is a date or a time that is not in quotes; write it in quotes to give the tool that text")
+	}
+	return nil, specError(path, "must be a string, a number, a boolean, a list or a mapping, got %s", describeYAML(v))
+}
+
+// exactArg is the integer n of args as a number, or the refusal of an integer
+// whose magnitude is beyond MaxExactInteger.
+func exactArg(path string, n int64) (*structpb.Value, error) {
+	if n > MaxExactInteger || n < -MaxExactInteger {
+		return nil, inexactArg(path, strconv.FormatInt(n, 10))
+	}
+	return structpb.NewNumberValue(float64(n)), nil
+}
+
+// inexactArg is the refusal of an integer that a float64 does not hold
+// exactly.
+func inexactArg(path, integer string) error {
+	return specError(path, "the integer %s is beyond what a number holds exactly (2^53 = %d); write it as a string", integer, int64(MaxExactInteger))
+}

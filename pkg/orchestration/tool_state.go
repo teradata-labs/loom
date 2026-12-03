@@ -202,16 +202,30 @@ func refusalOf(ctx context.Context, tools ToolExecutor, name string, result *shu
 	return ""
 }
 
+// unsuccessful is the toolCall of a call that did not succeed: a refusal or a
+// stopped run when refusalOf names one, and a failed call otherwise. runTool
+// calls it for an error of the executor, for a result that reports failure,
+// and for arguments that could not be resolved (the tool is then not called).
+func unsuccessful(ctx context.Context, tools ToolExecutor, name string, result *shuttle.Result, err error) toolCall {
+	refusal := refusalOf(ctx, tools, name, result, err)
+	return toolCall{failed: refusal == "", refusal: refusal}
+}
+
 // runTool invokes a tool state, an edge's hook or the tool that computes an
 // edge's destination, and returns its signal and output. The signal is read
 // from the tool's output exactly as an agent's is, so a deterministic body is
 // not a trusted one: an unexpected signal from a tool is unroutable in the
 // same way, unless the state's route has okRoute (runToolState).
 //
+// The tool's arguments are its params, each interpolated with the run's
+// values, or its typed args (resolveArgs), beside the reserved parameters the
+// engine supplies.
+//
 // A call that does not succeed returns an error, with the text it had before
 // the reserved routes: `state "S" tool "T" failed: ...` for an error of the
 // executor, and `state "S" tool "T" reported failure: ...` (toolError) for a
-// result that reports failure. The toolCall beside the error says which it
+// result that reports failure. Args that cannot be resolved return `state "S"
+// tool "T": argument <path>: ...`, and the tool is not called. The toolCall beside the error says which it
 // was: a failed call (failed), or a refusal or a stopped run (refusal,
 // refusalOf). Only runToolState reads the difference; for a hook and a
 // computed destination every error is the step's, as before.
@@ -269,16 +283,29 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 	for k, v := range t.GetParams() {
 		params[k] = interpolateRun(v, reserved, vars)
 	}
+	// Typed arguments are resolved once, here. A definition gives params or
+	// args (ValidateStateMachine), and a key of either that names a reserved
+	// parameter replaces the engine's value, as it always has for params.
+	if t.GetArgs() != nil {
+		args, err := resolveArgs(t.GetArgs(), reserved, vars)
+		if err != nil {
+			// The tool is not called. For a tool state's body this is a
+			// call that failed, unless the run is being stopped.
+			return unsuccessful(ctx, tools, t.GetTool(), nil, err),
+				fmt.Errorf("state %q tool %q: %w", stateName, t.GetTool(), err)
+		}
+		for k, v := range args {
+			params[k] = v
+		}
+	}
 
 	result, err := tools.Execute(ctx, t.GetTool(), params)
 	if err != nil {
-		refusal := refusalOf(ctx, tools, t.GetTool(), result, err)
-		return toolCall{failed: refusal == "", refusal: refusal},
+		return unsuccessful(ctx, tools, t.GetTool(), result, err),
 			fmt.Errorf("state %q tool %q failed: %w", stateName, t.GetTool(), err)
 	}
 	if result != nil && !result.Success {
-		refusal := refusalOf(ctx, tools, t.GetTool(), result, nil)
-		return toolCall{failed: refusal == "", refusal: refusal},
+		return unsuccessful(ctx, tools, t.GetTool(), result, nil),
 			fmt.Errorf("state %q tool %q reported failure: %s", stateName, t.GetTool(), toolError(result))
 	}
 

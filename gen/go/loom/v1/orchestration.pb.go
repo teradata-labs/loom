@@ -14,6 +14,7 @@ package loomv1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	structpb "google.golang.org/protobuf/types/known/structpb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -4308,9 +4309,35 @@ type ToolState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Tool name in the registry.
 	Tool string `protobuf:"bytes,1,opt,name=tool,proto3" json:"tool,omitempty"`
-	// Arguments. Values interpolate against the run's own state, so a parameter
-	// can name whichever surface or task is active now.
-	Params        map[string]string `protobuf:"bytes,2,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Arguments, as text. Values interpolate against the run's own state, so a
+	// parameter can name whichever surface or task is active now. A tool gives
+	// params or args, not both.
+	Params map[string]string `protobuf:"bytes,2,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Arguments, with their types: a value is a string, a number, a boolean,
+	// null, a list or an object, and reaches the tool as that. A tool gives
+	// params or args, not both; the definition check refuses both.
+	//
+	// The engine resolves args once for each call.
+	//   - A string is interpolated as a params value is: {name} is replaced
+	//     with the run's value, in one reading.
+	//   - An object that has the key "$var" is a binding. It is replaced by
+	//     the value of the run variable that "$var" names (a reserved name
+	//     such as loom_message is allowed, and wins over a run variable of the
+	//     same name). The value is put in whole and is not read for
+	//     placeholders. "$as" gives its type: "string" (the default), "number",
+	//     "bool" (the text true or false), or "json" (the text parsed as JSON,
+	//     any JSON value). A binding takes "$var" and "$as" and no other key.
+	//   - Every other value passes through. A key is never interpolated.
+	//
+	// An object with a key that begins with "$" and that is not such a binding
+	// is refused by the definition check, at any depth, so an argument cannot
+	// have a literal key that begins with "$". The top level of args is the
+	// tool's parameters and cannot itself be a binding.
+	//
+	// When a binding names a variable the run does not have, or a value does
+	// not convert to the type, the call is not made. For a tool state's body
+	// that is a call that failed (WorkflowState.route, "error").
+	Args          *structpb.Struct `protobuf:"bytes,3,opt,name=args,proto3" json:"args,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4355,6 +4382,13 @@ func (x *ToolState) GetTool() string {
 func (x *ToolState) GetParams() map[string]string {
 	if x != nil {
 		return x.Params
+	}
+	return nil
+}
+
+func (x *ToolState) GetArgs() *structpb.Struct {
+	if x != nil {
+		return x.Args
 	}
 	return nil
 }
@@ -4664,7 +4698,7 @@ var File_loom_v1_orchestration_proto protoreflect.FileDescriptor
 
 const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\n" +
-	"\x1bloom/v1/orchestration.proto\x12\aloom.v1\x1a\x1aloom/v1/agent_config.proto\x1a\x1bloom/v1/collaboration.proto\"\xa9\x05\n" +
+	"\x1bloom/v1/orchestration.proto\x12\aloom.v1\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1aloom/v1/agent_config.proto\x1a\x1bloom/v1/collaboration.proto\"\xa9\x05\n" +
 	"\x0fWorkflowPattern\x120\n" +
 	"\x06debate\x18\x01 \x01(\v2\x16.loom.v1.DebatePatternH\x00R\x06debate\x127\n" +
 	"\tfork_join\x18\x02 \x01(\v2\x18.loom.v1.ForkJoinPatternH\x00R\bforkJoin\x126\n" +
@@ -5018,10 +5052,11 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\"\n" +
 	"\finstructions\x18\x02 \x01(\tR\finstructions\x12,\n" +
 	"\x12session_key_suffix\x18\x04 \x01(\tR\x10sessionKeySuffix\x12\x17\n" +
-	"\afork_of\x18\x05 \x01(\tR\x06forkOfJ\x04\b\x03\x10\x04\"\x92\x01\n" +
+	"\afork_of\x18\x05 \x01(\tR\x06forkOfJ\x04\b\x03\x10\x04\"\xbf\x01\n" +
 	"\tToolState\x12\x12\n" +
 	"\x04tool\x18\x01 \x01(\tR\x04tool\x126\n" +
-	"\x06params\x18\x02 \x03(\v2\x1e.loom.v1.ToolState.ParamsEntryR\x06params\x1a9\n" +
+	"\x06params\x18\x02 \x03(\v2\x1e.loom.v1.ToolState.ParamsEntryR\x06params\x12+\n" +
+	"\x04args\x18\x03 \x01(\v2\x17.google.protobuf.StructR\x04args\x1a9\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x96\x03\n" +
@@ -5177,6 +5212,7 @@ var file_loom_v1_orchestration_proto_goTypes = []any{
 	(*TeacherStudentResult)(nil),     // 74: loom.v1.TeacherStudentResult
 	(*CollaborationMetrics)(nil),     // 75: loom.v1.CollaborationMetrics
 	(*DebateRound)(nil),              // 76: loom.v1.DebateRound
+	(*structpb.Struct)(nil),          // 77: google.protobuf.Struct
 }
 var file_loom_v1_orchestration_proto_depIdxs = []int32{
 	6,  // 0: loom.v1.WorkflowPattern.debate:type_name -> loom.v1.DebatePattern
@@ -5255,20 +5291,21 @@ var file_loom_v1_orchestration_proto_depIdxs = []int32{
 	63, // 73: loom.v1.WorkflowState.route:type_name -> loom.v1.WorkflowState.RouteEntry
 	10, // 74: loom.v1.WorkflowState.hitl_gate:type_name -> loom.v1.HITLGate
 	64, // 75: loom.v1.ToolState.params:type_name -> loom.v1.ToolState.ParamsEntry
-	5,  // 76: loom.v1.DelegateState.workflow:type_name -> loom.v1.WorkflowPattern
-	65, // 77: loom.v1.DelegateState.vars:type_name -> loom.v1.DelegateState.VarsEntry
-	44, // 78: loom.v1.Transition.next_tool:type_name -> loom.v1.ToolState
-	44, // 79: loom.v1.Transition.hook:type_name -> loom.v1.ToolState
-	23, // 80: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
-	5,  // 81: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
-	42, // 82: loom.v1.StateMachinePattern.StatesEntry.value:type_name -> loom.v1.WorkflowState
-	41, // 83: loom.v1.StateMachinePattern.SignalFieldsEntry.value:type_name -> loom.v1.SignalFields
-	46, // 84: loom.v1.WorkflowState.RouteEntry.value:type_name -> loom.v1.Transition
-	85, // [85:85] is the sub-list for method output_type
-	85, // [85:85] is the sub-list for method input_type
-	85, // [85:85] is the sub-list for extension type_name
-	85, // [85:85] is the sub-list for extension extendee
-	0,  // [0:85] is the sub-list for field type_name
+	77, // 76: loom.v1.ToolState.args:type_name -> google.protobuf.Struct
+	5,  // 77: loom.v1.DelegateState.workflow:type_name -> loom.v1.WorkflowPattern
+	65, // 78: loom.v1.DelegateState.vars:type_name -> loom.v1.DelegateState.VarsEntry
+	44, // 79: loom.v1.Transition.next_tool:type_name -> loom.v1.ToolState
+	44, // 80: loom.v1.Transition.hook:type_name -> loom.v1.ToolState
+	23, // 81: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
+	5,  // 82: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
+	42, // 83: loom.v1.StateMachinePattern.StatesEntry.value:type_name -> loom.v1.WorkflowState
+	41, // 84: loom.v1.StateMachinePattern.SignalFieldsEntry.value:type_name -> loom.v1.SignalFields
+	46, // 85: loom.v1.WorkflowState.RouteEntry.value:type_name -> loom.v1.Transition
+	86, // [86:86] is the sub-list for method output_type
+	86, // [86:86] is the sub-list for method input_type
+	86, // [86:86] is the sub-list for extension type_name
+	86, // [86:86] is the sub-list for extension extendee
+	0,  // [0:86] is the sub-list for field type_name
 }
 
 func init() { file_loom_v1_orchestration_proto_init() }

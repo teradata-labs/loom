@@ -242,7 +242,7 @@ var (
 		"logic_seat", "loopback_states", "bubble_signals", "signal_fields"}
 	stateKeys    = []string{"agent", "tool", "delegate", "terminal", "route", "vocab", "hitl_gate"}
 	agentKeys    = []string{"agent_id", "instructions", "session_key_suffix", "fork_of"}
-	toolKeys     = []string{"name", "params"}
+	toolKeys     = []string{"name", "params", "args"}
 	delegateKeys = []string{"workflow", "items_key", "dir_template", "step", "max_parallel", "min_budget_usd", "vars", "inherit"}
 	edgeKeys     = []string{"next_state", "next_tool", "checkpoint", "enter", "hook", "dismiss"}
 	gateKeys     = []string{"prompt_template", "request_type", "timeout_seconds", "revise_target_stage_id", "max_revisions", "on_timeout"}
@@ -673,7 +673,9 @@ func parseTransition(path string, raw interface{}) (*loomv1.Transition, error) {
 }
 
 // parseToolState reads a tool invocation (a tool state's body, an edge's hook
-// or next_tool): a name and its arguments.
+// or next_tool): a name and its arguments, as text (`params`) or with their
+// types (`args`, argsOf). A tool that gives both is refused by
+// ValidateStateMachine.
 func parseToolState(raw specMap) (*loomv1.ToolState, error) {
 	if err := raw.only(toolKeys...); err != nil {
 		return nil, err
@@ -692,6 +694,15 @@ func parseToolState(raw specMap) (*loomv1.ToolState, error) {
 	}
 	if ok {
 		tool.Params = params
+	}
+	args, ok, err := raw.object("args")
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		if tool.Args, err = argsOf(args); err != nil {
+			return nil, err
+		}
 	}
 	return tool, nil
 }

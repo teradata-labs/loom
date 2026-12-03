@@ -1,0 +1,308 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package workflowdef
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+)
+
+// argsMachine is a state-machine spec whose one tool state DO has the tool
+// mapping tool (YAML, in flow style), and whose edge has the mapping edge
+// when it is not empty.
+func argsMachine(tool, edge string) string {
+	route := "FIN"
+	if edge != "" {
+		route = edge
+	}
+	return "type: state-machine\nentry_state: DO\nstates:\n  DO:\n    tool: " + tool + "\n    route: {done: " + route + "}\n  FIN: {terminal: true}\n"
+}
+
+// TestToolArgsAreRefusedByTheCheckAndTheLoaderAlike has one row per refusal
+// of a tool's typed arguments. Each spec goes to CheckStateMachineSpec (what
+// pkg/validation calls) and to LoadStateMachine (what pkg/orchestration
+// calls): both give the same text, with the path of the argument. A row with
+// wantMachine is a defect that ValidateStateMachine finds, so the engine
+// refuses the same machine with the same text when it gets the proto.
+func TestToolArgsAreRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
+	t.Parallel()
+	const prefix = "invalid workflow structure: "
+	tests := []struct {
+		name        string
+		spec        string
+		want        string
+		wantMachine bool
+	}{
+		// The definition check: params or args, and the "$" rule.
+		{name: "a tool state with params and args",
+			spec:        argsMachine(`{name: q, params: {a: b}, args: {c: 1}}`, ""),
+			want:        prefix + `state "DO" tool gives both params and args; a tool takes one of them`,
+			wantMachine: true},
+		{name: "a hook with params and args",
+			spec:        argsMachine(`{name: q}`, `{next_state: FIN, hook: {name: h, params: {a: b}, args: {c: 1}}}`),
+			want:        prefix + `state "DO" signal "done" hook gives both params and args; a tool takes one of them`,
+			wantMachine: true},
+		{name: "a computed destination with params and args",
+			spec:        argsMachine(`{name: q}`, `{next_tool: {name: n, params: {a: b}, args: {c: 1}}}`),
+			want:        prefix + `state "DO" signal "done" next_tool gives both params and args; a tool takes one of them`,
+			wantMachine: true},
+		{name: "a binding with no $var",
+			spec:        argsMachine(`{name: q, args: {where: {$as: number}}}`, ""),
+			want:        prefix + `state "DO" tool args.where: a mapping with a key that begins with "$" binds a run variable and needs "$var"; it has "$as"`,
+			wantMachine: true},
+		{name: "a literal key that begins with $",
+			spec:        argsMachine(`{name: q, args: {filter: {age: {$gt: 21, unit: years}}}}`, ""),
+			want:        prefix + `state "DO" tool args.filter.age: a mapping with a key that begins with "$" binds a run variable and needs "$var"; it has "$gt", "unit"`,
+			wantMachine: true},
+		{name: "an empty $var",
+			spec:        argsMachine(`{name: q, args: {id: {$var: "  "}}}`, ""),
+			want:        prefix + `state "DO" tool args.id.$var: must be the name of a run variable, a string that is not empty`,
+			wantMachine: true},
+		{name: "a $var that is not a string",
+			spec:        argsMachine(`{name: q, args: {id: {$var: 7}}}`, ""),
+			want:        prefix + `state "DO" tool args.id.$var: must be the name of a run variable, a string that is not empty`,
+			wantMachine: true},
+		{name: "a $var with no value",
+			spec:        argsMachine(`{name: q, args: {id: {$var: }}}`, ""),
+			want:        prefix + `state "DO" tool args.id.$var: must be the name of a run variable, a string that is not empty`,
+			wantMachine: true},
+		{name: "a $as that is not one of the four words",
+			spec:        argsMachine(`{name: q, args: {id: {$var: id, $as: int}}}`, ""),
+			want:        prefix + `state "DO" tool args.id.$as: must be one of string, number, bool, json; got the string "int"`,
+			wantMachine: true},
+		{name: "a $as that is not a string",
+			spec:        argsMachine(`{name: q, args: {id: {$var: id, $as: [number]}}}`, ""),
+			want:        prefix + `state "DO" tool args.id.$as: must be one of string, number, bool, json; got a list`,
+			wantMachine: true},
+		{name: "a binding with another key",
+			spec:        argsMachine(`{name: q, args: {id: {$var: id, default: 0}}}`, ""),
+			want:        prefix + `state "DO" tool args.id: a variable binding takes "$var" and "$as" and nothing else; it also has "default"`,
+			wantMachine: true},
+		{name: "a binding with another $ key",
+			spec:        argsMachine(`{name: q, args: {id: {$var: id, $default: 0}}}`, ""),
+			want:        prefix + `state "DO" tool args.id: a variable binding takes "$var" and "$as" and nothing else; it also has "$default"`,
+			wantMachine: true},
+		{name: "a defect deep in a list",
+			spec:        argsMachine(`{name: q, args: {filters: [{value: 1}, {value: {$var: v, $as: text}}]}}`, ""),
+			want:        prefix + `state "DO" tool args.filters[1].value.$as: must be one of string, number, bool, json; got the string "text"`,
+			wantMachine: true},
+		{name: "the top level of args as a binding",
+			spec:        argsMachine(`{name: q, args: {$var: all, $as: json}}`, ""),
+			want:        prefix + `state "DO" tool args: the top level of args is the tool's parameters and cannot be a variable binding; bind each argument`,
+			wantMachine: true},
+		{name: "a defect in a hook's args",
+			spec:        argsMachine(`{name: q}`, `{next_state: FIN, hook: {name: h, args: {n: {$var: ""}}}}`),
+			want:        prefix + `state "DO" signal "done" hook args.n.$var: must be the name of a run variable, a string that is not empty`,
+			wantMachine: true},
+		{name: "a defect in a computed destination's args",
+			spec:        argsMachine(`{name: q}`, `{next_tool: {name: n, args: {n: {$as: json}}}}`),
+			want:        prefix + `state "DO" signal "done" next_tool args.n: a mapping with a key that begins with "$" binds a run variable and needs "$var"; it has "$as"`,
+			wantMachine: true},
+		{name: "a defect in the args of a child machine's tool",
+			spec: "type: state-machine\nentry_state: RUN\nstates:\n  RUN:\n    delegate:\n      workflow:\n        type: state-machine\n        entry_state: A\n        states:\n" +
+				"          A: {tool: {name: q, args: {id: {$as: number}}}, route: {done: DONE}}\n          DONE: {terminal: true}\n    route: {done: FIN}\n  FIN: {terminal: true}\n",
+			want:        `state "RUN" delegated workflow: ` + prefix + `state "A" tool args.id: a mapping with a key that begins with "$" binds a run variable and needs "$var"; it has "$as"`,
+			wantMachine: true},
+
+		// The loader: what only the YAML shows.
+		{name: "args that are not a mapping",
+			spec: argsMachine(`{name: q, args: "limit=5"}`, ""),
+			want: prefix + `spec.states.DO.tool.args: must be a mapping, got the string "limit=5"`},
+		{name: "an integer a number cannot hold exactly",
+			spec: argsMachine(`{name: q, args: {id: 9007199254740993}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.id: the integer 9007199254740993 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+		{name: "a negative integer a number cannot hold exactly",
+			spec: argsMachine(`{name: q, args: {id: -9007199254740993}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.id: the integer -9007199254740993 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+		{name: "an unsigned integer beyond the int64 range",
+			spec: argsMachine(`{name: q, args: {ids: [1, 18446744073709551615]}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.ids[1]: the integer 18446744073709551615 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+		{name: "not a number",
+			spec: argsMachine(`{name: q, args: {ratio: .nan}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.ratio: must be a finite number, got NaN`},
+		{name: "infinity",
+			spec: argsMachine(`{name: q, args: {deep: {ratio: -.inf}}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.deep.ratio: must be a finite number, got -Inf`},
+		{name: "a mapping with a key that is not a string",
+			spec: argsMachine(`{name: q, args: {by: {1: a}}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.by: must be a string, a number, a boolean, a list or a mapping, got a mapping with a key that is not a string`},
+		{name: "a date that is not in quotes",
+			spec: argsMachine(`{name: q, args: {since: 2026-01-31}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.since: is a date or a time that is not in quotes; write it in quotes to give the tool that text`},
+		{name: "an unknown key of the tool beside args",
+			spec: argsMachine(`{name: q, args: {a: 1}, arg: {b: 2}}`, ""),
+			want: prefix + `spec.states.DO.tool.arg: unknown key; the keys here are args, name, params`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			checkErr := CheckStateMachineSpec(specOf(t, tt.spec))
+			require.Error(t, checkErr, "CheckStateMachineSpec must refuse the spec")
+			assert.Equal(t, tt.want, checkErr.Error(), "the refusal, with the path of the argument")
+			assert.ErrorIs(t, checkErr, ErrInvalidWorkflow, "the refusal must be an ErrInvalidWorkflow")
+			assert.Equal(t, tt.wantMachine, errors.Is(checkErr, ErrInvalidMachine), "only a defect of the definition is an ErrInvalidMachine")
+
+			pattern, loadErr := LoadStateMachine(specOf(t, tt.spec), refuseOther)
+			require.Error(t, loadErr, "LoadStateMachine must refuse the spec")
+			assert.Nil(t, pattern, "a refused spec gives no pattern")
+			assert.Equal(t, checkErr.Error(), loadErr.Error(), "the check and the loader must give the same text")
+		})
+	}
+}
+
+// argsOfTool builds a Struct from a Go map, for a machine a host builds
+// itself.
+func argsOfTool(t *testing.T, fields map[string]interface{}) *structpb.Struct {
+	t.Helper()
+	args, err := structpb.NewStruct(fields)
+	require.NoError(t, err, "the test's args must be a Struct")
+	return args
+}
+
+// TestValidateStateMachineChecksAToolsArgs: a machine that a host builds as
+// a proto message, without the loader, is refused by ValidateStateMachine
+// with the text the loader gives (less its prefix).
+func TestValidateStateMachineChecksAToolsArgs(t *testing.T) {
+	t.Parallel()
+	machine := func(body, hook, next *loomv1.ToolState) *loomv1.StateMachinePattern {
+		edge := &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: "FIN"}, Hook: hook}
+		if next != nil {
+			edge.Target = &loomv1.Transition_NextTool{NextTool: next}
+		}
+		return &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO":  {Body: &loomv1.WorkflowState_Tool{Tool: body}, Route: map[string]*loomv1.Transition{"done": edge}},
+			"FIN": {Terminal: true},
+		}}
+	}
+	bad := map[string]interface{}{"id": map[string]interface{}{"$var": "id", "$as": "int"}}
+	tests := []struct {
+		name string
+		sm   *loomv1.StateMachinePattern
+		want string // "" when the machine is accepted
+	}{
+		{name: "args with a binding and data",
+			sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{
+				"id": map[string]interface{}{"$var": "id", "$as": "number"}, "where": map[string]interface{}{"name": "x", "tags": []interface{}{"a", 1.0, nil}}})}, nil, nil)},
+		{name: "params alone", sm: machine(&loomv1.ToolState{Tool: "q", Params: map[string]string{"a": "b"}}, nil, nil)},
+		{name: "params and args with no field", sm: machine(&loomv1.ToolState{Tool: "q", Params: map[string]string{"a": "b"}, Args: &structpb.Struct{}}, nil, nil)},
+		{name: "params and args", sm: machine(&loomv1.ToolState{Tool: "q", Params: map[string]string{"a": "b"}, Args: argsOfTool(t, map[string]interface{}{"c": 1.0})}, nil, nil),
+			want: `state "DO" tool gives both params and args; a tool takes one of them`},
+		{name: "a defect in the body's args", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, bad)}, nil, nil),
+			want: `state "DO" tool args.id.$as: must be one of string, number, bool, json; got the string "int"`},
+		{name: "a defect in a hook's args", sm: machine(&loomv1.ToolState{Tool: "q"}, &loomv1.ToolState{Tool: "h", Args: argsOfTool(t, bad)}, nil),
+			want: `state "DO" signal "done" hook args.id.$as: must be one of string, number, bool, json; got the string "int"`},
+		{name: "a defect in a computed destination's args", sm: machine(&loomv1.ToolState{Tool: "q"}, nil, &loomv1.ToolState{Tool: "n", Args: argsOfTool(t, bad)}),
+			want: `state "DO" signal "done" next_tool args.id.$as: must be one of string, number, bool, json; got the string "int"`},
+		{name: "the top level as a binding", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"$var": "all"})}, nil, nil),
+			want: `state "DO" tool args: the top level of args is the tool's parameters and cannot be a variable binding; bind each argument`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateStateMachine(tt.sm)
+			if tt.want == "" {
+				require.NoError(t, err, "the machine has no defect")
+				return
+			}
+			require.Error(t, err, "the machine must be refused")
+			assert.Equal(t, tt.want, err.Error(), "the refusal, with the path of the argument")
+			assert.ErrorIs(t, err, ErrInvalidMachine, "the refusal is a defect of the definition")
+		})
+	}
+}
+
+// TestToolArgsLoadWithTheirTypes: the YAML `args:` mapping is data. Each
+// value keeps its type, a key the loader does not know is kept, and a
+// binding is kept as its mapping for the engine to resolve.
+func TestToolArgsLoadWithTheirTypes(t *testing.T) {
+	t.Parallel()
+	spec := argsMachine(`{name: q, args: {text: "select {n}", count: 3, exact: 9007199254740992, least: -9007199254740992, ratio: 0.5, big: 1e+20, on: true, off: false, none: , `+
+		`list: [a, 2, false, null, [x], {k: v}], nest: {any_key: {deeper: 1}, rout: kept}, id: {$var: customer, $as: number}, name: {$var: who}}}`,
+		`{next_state: FIN, hook: {name: h, args: {to: {$var: lead}}}}`)
+	pattern, err := LoadStateMachine(specOf(t, spec), refuseOther)
+	require.NoError(t, err, "a machine with typed args loads")
+	states := pattern.GetStateMachine().GetStates()
+	tool := states["DO"].GetTool()
+	assert.Empty(t, tool.GetParams(), "a tool with args has no params")
+
+	want := map[string]interface{}{
+		"text": "select {n}", "count": 3.0, "exact": 9007199254740992.0, "least": -9007199254740992.0, "ratio": 0.5, "big": 1e20,
+		"on": true, "off": false, "none": nil,
+		"list": []interface{}{"a", 2.0, false, nil, []interface{}{"x"}, map[string]interface{}{"k": "v"}},
+		"nest": map[string]interface{}{"any_key": map[string]interface{}{"deeper": 1.0}, "rout": "kept"},
+		"id":   map[string]interface{}{"$var": "customer", "$as": "number"},
+		"name": map[string]interface{}{"$var": "who"},
+	}
+	assert.Equal(t, want, tool.GetArgs().AsMap(), "each argument keeps its type")
+	assert.Equal(t, map[string]interface{}{"to": map[string]interface{}{"$var": "lead"}},
+		states["DO"].GetRoute()["done"].GetHook().GetArgs().AsMap(), "a hook's args load too")
+
+	plain, err := LoadStateMachine(specOf(t, argsMachine(`{name: q, args: }`, "")), refuseOther)
+	require.NoError(t, err, "args written with no value is a key that is not there")
+	assert.Nil(t, plain.GetStateMachine().GetStates()["DO"].GetTool().GetArgs(), "no args")
+}
+
+// TestArgBinding: which mappings of args are a binding, which are data, and
+// which are refused.
+func TestArgBinding(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name               string
+		fields             map[string]interface{}
+		wantName, wantAs   string
+		wantBound          bool
+		wantKey, wantWrong string
+	}{
+		{name: "data", fields: map[string]interface{}{"a": 1.0, "var": "x"}},
+		{name: "an empty mapping", fields: map[string]interface{}{}},
+		{name: "a binding", fields: map[string]interface{}{"$var": "id"}, wantName: "id", wantAs: ArgAsString, wantBound: true},
+		{name: "a binding with a type", fields: map[string]interface{}{"$var": "rows", "$as": "json"}, wantName: "rows", wantAs: ArgAsJSON, wantBound: true},
+		{name: "the name is kept as it is written", fields: map[string]interface{}{"$var": " id "}, wantName: " id ", wantAs: ArgAsString, wantBound: true},
+		{name: "no $var", fields: map[string]interface{}{"$as": "bool"}, wantBound: true, wantWrong: `needs "$var"`},
+		{name: "an empty $var", fields: map[string]interface{}{"$var": ""}, wantBound: true, wantKey: ArgVarKey, wantWrong: "a string that is not empty"},
+		{name: "a $var that is null", fields: map[string]interface{}{"$var": nil}, wantBound: true, wantKey: ArgVarKey, wantWrong: "a string that is not empty"},
+		{name: "a $as that is not a word of it", fields: map[string]interface{}{"$var": "id", "$as": "String"}, wantBound: true, wantKey: ArgAsKey, wantWrong: `got the string "String"`},
+		{name: "another key", fields: map[string]interface{}{"$var": "id", "limit": 1.0}, wantBound: true, wantWrong: `it also has "limit"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			name, as, bound, problem := ArgBinding(argsOfTool(t, tt.fields).GetFields())
+			assert.Equal(t, tt.wantBound, bound, "whether the mapping has a key that begins with $")
+			if tt.wantWrong != "" {
+				require.NotNil(t, problem, "the mapping is refused")
+				assert.Equal(t, tt.wantKey, problem.Key, "the key the problem is at")
+				assert.Contains(t, problem.Problem, tt.wantWrong, "what is wrong")
+				wantPath := "args.x"
+				if tt.wantKey != "" {
+					wantPath = "args.x." + tt.wantKey
+				}
+				assert.Equal(t, wantPath, problem.At("args.x"), "the path of the problem")
+				assert.True(t, strings.HasSuffix(problem.Error(), problem.Problem), "the error ends with the problem")
+				return
+			}
+			require.Nil(t, problem, "the mapping is not refused")
+			assert.Equal(t, tt.wantName, name, "the variable")
+			assert.Equal(t, tt.wantAs, as, "the type")
+		})
+	}
+}

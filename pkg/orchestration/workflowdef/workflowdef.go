@@ -18,8 +18,9 @@
 // routes and words a manager (logic_seat) gives a machine, and the reader of
 // a hitl_gate block.
 //
-// It is a leaf: it imports the generated proto and the standard library, and
-// no other package of this module. That is why it exists. pkg/validation
+// It is a leaf: it imports the generated proto, the protobuf runtime (the
+// Struct of a tool's args) and the standard library, and no other package of
+// this module. That is why it exists. pkg/validation
 // (`looms validate`, and the weaver's create_workflow and update_workflow)
 // and pkg/orchestration (`looms workflow validate`, `looms workflow run`,
 // `looms serve`, the engine) must refuse the same state machine with the
@@ -76,8 +77,8 @@ func wholeNumber(v interface{}) (int64, bool) {
 	case int64:
 		return n, true
 	case float64:
-		const exact = 1 << 53 // every whole float64 below 2^53 is exact
-		if n != math.Trunc(n) || n < -exact || n > exact {
+		// Every whole float64 up to 2^53 is exact (MaxExactInteger).
+		if n != math.Trunc(n) || n < -MaxExactInteger || n > MaxExactInteger {
 			return 0, false
 		}
 		return int64(n), true

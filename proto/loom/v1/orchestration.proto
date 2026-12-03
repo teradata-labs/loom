@@ -7,6 +7,7 @@ syntax = "proto3";
 
 package loom.v1;
 
+import "google/protobuf/struct.proto";
 import "loom/v1/agent_config.proto";
 import "loom/v1/collaboration.proto";
 
@@ -1202,9 +1203,36 @@ message ToolState {
   // Tool name in the registry.
   string tool = 1;
 
-  // Arguments. Values interpolate against the run's own state, so a parameter
-  // can name whichever surface or task is active now.
+  // Arguments, as text. Values interpolate against the run's own state, so a
+  // parameter can name whichever surface or task is active now. A tool gives
+  // params or args, not both.
   map<string, string> params = 2;
+
+  // Arguments, with their types: a value is a string, a number, a boolean,
+  // null, a list or an object, and reaches the tool as that. A tool gives
+  // params or args, not both; the definition check refuses both.
+  //
+  // The engine resolves args once for each call.
+  //   - A string is interpolated as a params value is: {name} is replaced
+  //     with the run's value, in one reading.
+  //   - An object that has the key "$var" is a binding. It is replaced by
+  //     the value of the run variable that "$var" names (a reserved name
+  //     such as loom_message is allowed, and wins over a run variable of the
+  //     same name). The value is put in whole and is not read for
+  //     placeholders. "$as" gives its type: "string" (the default), "number",
+  //     "bool" (the text true or false), or "json" (the text parsed as JSON,
+  //     any JSON value). A binding takes "$var" and "$as" and no other key.
+  //   - Every other value passes through. A key is never interpolated.
+  //
+  // An object with a key that begins with "$" and that is not such a binding
+  // is refused by the definition check, at any depth, so an argument cannot
+  // have a literal key that begins with "$". The top level of args is the
+  // tool's parameters and cannot itself be a binding.
+  //
+  // When a binding names a variable the run does not have, or a value does
+  // not convert to the type, the call is not made. For a tool state's body
+  // that is a call that failed (WorkflowState.route, "error").
+  google.protobuf.Struct args = 3;
 }
 
 // Delegate to another workflow.
