@@ -349,14 +349,6 @@ func (q *MessageQueue) Dequeue(ctx context.Context, agentID string) (*QueueMessa
 		return nil, fmt.Errorf("agent ID cannot be empty")
 	}
 
-	// Instrument with Hawk
-	var span *observability.Span
-	if q.tracer != nil {
-		ctx, span = q.tracer.StartSpan(ctx, SpanQueueDequeue)
-		defer q.tracer.EndSpan(span)
-		span.SetAttribute("agent_id", agentID)
-	}
-
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -405,6 +397,18 @@ func (q *MessageQueue) Dequeue(ctx context.Context, agentID string) (*QueueMessa
 		return nil, nil // No pending messages
 	}
 
+	// Trace only a dequeue that returns a message: idle workers poll about once
+	// per second, and a span per empty poll exports a one-span root trace each.
+	if q.tracer != nil {
+		var span *observability.Span
+		ctx, span = q.tracer.StartSpan(ctx, SpanQueueDequeue)
+		defer q.tracer.EndSpan(span)
+		span.SetAttribute("agent_id", agentID)
+		span.SetAttribute("message_id", msg.ID)
+		span.SetAttribute("priority", msg.Priority)
+		span.SetAttribute("dequeue_count", msg.DequeueCount+1)
+	}
+
 	// Mark as in-flight
 	msg.Status = QueueMessageStatusInFlight
 	msg.DequeueCount++
@@ -422,12 +426,6 @@ func (q *MessageQueue) Dequeue(ctx context.Context, agentID string) (*QueueMessa
 	}
 
 	q.totalDequeued.Add(1)
-
-	if span != nil {
-		span.SetAttribute("message_id", msg.ID)
-		span.SetAttribute("priority", msg.Priority)
-		span.SetAttribute("dequeue_count", msg.DequeueCount)
-	}
 
 	q.logger.Debug("message dequeued",
 		zap.String("message_id", msg.ID),
