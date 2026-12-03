@@ -193,6 +193,8 @@ func TestIsCredentialField(t *testing.T) {
 		// every key containing "token").
 		"token_value", "tokenValue", "oauth_token_value", "access_token_value", "csrftoken", "access_tokens",
 		"x_amz_security_token", "token_type",
+		// A plural token segment without counter context (F3 on #698).
+		"github_tokens", "bot_tokens", "personal_tokens", "tokens",
 		// API keys by segment.
 		"stripe_api_key", "openaiApiKey", "api_auth_key", "googleapikey", "APIKey"} {
 		if !isCredentialField(k) {
@@ -200,7 +202,8 @@ func TestIsCredentialField(t *testing.T) {
 		}
 	}
 	for _, k := range []string{"max_tokens", "total_tokens", "token_count", "maxTokens", "inputTokenCount",
-		"tokens", "llm.tokens.input", "conversation.tokens.output", "cache_read_input_tokens", "token_usage",
+		"llm.tokens.input", "conversation.tokens.output", "cache_read_input_tokens", "token_usage",
+		"llm.tokens", "llm.tokens.cache_write", "usage.output_tokens", "compaction.tokens_before", "conversation.total_tokens",
 		"key", "keyword", "author", "url", "headers", "model",
 		// "api" and "key" only as parts of other words (Q3 on #698).
 		"rapid_key", "monkey_apis", "capital_key", "rapid_keyboard", "api_version"} {
@@ -236,6 +239,44 @@ func TestRedactTextNestedAndAdjacent(t *testing.T) {
 	}
 }
 
+// TestBareTokensKeyKeepsCounts covers F3 on #698: a bare "tokens" key is a
+// token count in several Loom spans, so it is kept for whole-number values and
+// treated as a credential otherwise.
+func TestBareTokensKeyKeepsCounts(t *testing.T) {
+	for _, v := range []interface{}{1500, int64(7), float64(42), json.Number("99"), "1234", `"1234"`} {
+		if isCredentialPair("tokens", v) {
+			t.Errorf("tokens=%#v should be kept as a count", v)
+		}
+	}
+	for _, v := range []interface{}{"ghp_opaque", "abc123", 1.5, json.Number("1e3"), "", []string{"t1"}} {
+		if !isCredentialPair("tokens", v) {
+			t.Errorf("tokens=%#v should be treated as a credential", v)
+		}
+	}
+	if !isCredentialPair("github_tokens", 5) {
+		t.Error("github_tokens is a credential whatever its value")
+	}
+
+	cfg := PrivacyConfig{RedactCredentials: true}
+	out := RedactSpan(&Span{Attributes: map[string]interface{}{"tokens": "1500"}}, cfg)
+	if out.Attributes["tokens"] != "1500" {
+		t.Errorf("span tokens count dropped: %#v", out.Attributes)
+	}
+	out = RedactSpan(&Span{Attributes: map[string]interface{}{"tokens": "opaque-secret"}}, cfg)
+	if _, ok := out.Attributes["tokens"]; ok {
+		t.Errorf("span tokens secret kept: %#v", out.Attributes)
+	}
+	for in, want := range map[string]string{
+		`{"tokens":1500,"github_tokens":"ghp_x"}`: `{"github_tokens":"[REDACTED]","tokens":1500}`,
+		"tokens=1500 bot_tokens=opaque":           "tokens=1500 bot_tokens=" + RedactedValue,
+		"tokens=opaque-secret":                    "tokens=" + RedactedValue,
+	} {
+		if got := redactCredentialString(in); got != want {
+			t.Errorf("redactCredentialString(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // TestRedactTextAssignmentAfterLabel covers #710: a name=value credential
 // after an earlier "label:" clause was consumed as that label's value.
 func TestRedactTextAssignmentAfterLabel(t *testing.T) {
@@ -268,11 +309,24 @@ func TestRedactTextURLUserinfo(t *testing.T) {
 		{"teradatasql://dbc:p%40ss@td.example:1025", "teradatasql://dbc:" + RedactedValue + "@td.example:1025"},
 		{"https://host:8443/path", "https://host:8443/path"},
 		{"https://user@host/path", "https://user@host/path"},
+		// F4 on #698: raw '@', '/' and '#' in the password.
+		{"https://u:p@ss@host/db", "https://u:" + RedactedValue + "@host/db"},
+		{"https://u:pa/ss@host/db", "https://u:" + RedactedValue + "@host/db"},
+		{"https://u:pa#ss@host/db", "https://u:" + RedactedValue + "@host/db"},
+		{"https://u:p@host/x?email=a@b.com", "https://u:" + RedactedValue + "@host/x?email=a@b.com"},
+		// DSNs without a scheme.
+		{"dsn=root:hunter2xyz@tcp(db:3306)/app", "dsn=root:" + RedactedValue + "@tcp(db:3306)/app"},
+		{"open root:p@ss@tcp(db:3306)/app", "open root:" + RedactedValue + "@tcp(db:3306)/app"},
+		{"connect dbc:hunter2xyz@td.example:1025 failed", "connect dbc:" + RedactedValue + "@td.example:1025 failed"},
+		{"mailto:a@b.com", "mailto:a@b.com"},
+		{"at 10:30 see user@example.com", "at 10:30 see user@example.com"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {
-			if got := RedactText(tt.in); got != tt.want {
-				t.Errorf("RedactText(%q) = %q, want %q", tt.in, got, tt.want)
+			// The credential pass alone, so PII email masking does not hide
+			// what the userinfo rule kept.
+			if got := redactCredentialString(tt.in); got != tt.want {
+				t.Errorf("redactCredentialString(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
 	}

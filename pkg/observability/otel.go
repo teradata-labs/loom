@@ -296,7 +296,7 @@ func redactAttributes(attrs map[string]interface{}, cfg PrivacyConfig, allowed m
 			out[key] = value
 			continue
 		}
-		if cfg.RedactCredentials && isCredentialField(key) {
+		if cfg.RedactCredentials && isCredentialPair(key, value) {
 			continue
 		}
 		clean, err := redactAttributeValue(value, cfg)
@@ -462,7 +462,7 @@ func redactJSONValue(value interface{}, cfg PrivacyConfig) (interface{}, error) 
 			if _, exists := out[cleanKey]; exists {
 				return nil, errors.New("redacted attribute map keys collide")
 			}
-			if cfg.RedactCredentials && isCredentialField(key) {
+			if cfg.RedactCredentials && isCredentialPair(key, child) {
 				out[cleanKey] = RedactedValue
 			} else {
 				cleanChild, err := redactJSONValue(child, cfg)
