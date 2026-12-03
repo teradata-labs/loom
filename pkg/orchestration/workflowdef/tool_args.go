@@ -73,9 +73,10 @@ var argAsWords = []string{ArgAsString, ArgAsNumber, ArgAsBool, ArgAsJSON}
 // 2^53), so a float64 of that size is not known to be the number that was
 // written. A number beyond the bound is refused wherever args are read
 // (ArgNumberProblem): by the YAML loader, by the definition check, and by
-// the engine, which also refuses one that a binding reads from a variable,
-// in any text. wholeNumber, for the engine's own integer keys, has its own
-// bound (2^53).
+// the engine, which also refuses one that a binding reads from a variable.
+// The rule is applied to the float64: a fraction is rounded first, as for
+// any number, so 9007199254740991.4 is taken as 2^53 - 1. wholeNumber, for
+// the engine's own integer keys, has its own bound (2^53).
 const MaxExactInteger = 1<<53 - 1
 
 // ArgNumberProblem is what is wrong with a number that a tool's args hold, or

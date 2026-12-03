@@ -179,7 +179,7 @@ func bindArg(path, name, as string, reserved, vars map[string]string) (interface
 // map[string]interface{}, an array a []interface{}, a number a float64. The
 // error says what is wrong and does not quote the text: text that is not
 // JSON, text with more after the value, and a number that a float64 does
-// not hold exactly (beyond workflowdef.MaxExactInteger, in any text), which
+// not hold exactly (a float64 beyond workflowdef.MaxExactInteger), which
 // would reach the tool as another number. bindArg calls it for "$as: number" and
 // "$as: json".
 func jsonValue(text string) (interface{}, error) {
@@ -224,12 +224,14 @@ func exactNumbers(value interface{}) (interface{}, error) {
 
 // exactNumber is the float64 of a JSON number that a binding read from a
 // variable. It holds the number to the rule a literal of args has
-// (workflowdef.ArgNumberProblem), whatever its text: an integer, a number
+// (workflowdef.ArgNumberProblem), for each form of text: an integer, a number
 // with a fraction (100000000000000000001.0) or with an exponent (1e20). A
 // literal 1e20 in args is refused, so the same text in a variable is refused
-// too. The bound is 2^53 - 1 for each text: 9007199254740993.0 reads as the
-// float64 2^53, which is refused because it is not known to be what was
-// written. The error does not quote the number: it is a variable's value.
+// too. The rule is applied to the float64 the text reads as:
+// 9007199254740993.0 reads as the float64 2^53, which is refused because it
+// is not known to be what was written, and 9007199254740991.4 reads as
+// 2^53 - 1 and is taken (a fraction is rounded, as for any number). The
+// error does not quote the number: it is a variable's value.
 func exactNumber(n json.Number) (float64, error) {
 	literal := n.String()
 	if !strings.ContainsAny(literal, ".eE") {
