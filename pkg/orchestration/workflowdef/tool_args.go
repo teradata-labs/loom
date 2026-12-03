@@ -241,7 +241,9 @@ func checkToolCall(where string, t *loomv1.ToolState, body bool) error {
 	if t == nil {
 		return nil
 	}
-	if len(t.GetParams()) > 0 && len(t.GetArgs().GetFields()) > 0 {
+	// An args message with no field is still the args key: a tool that
+	// writes it beside params gives both.
+	if len(t.GetParams()) > 0 && t.GetArgs() != nil {
 		return Defectf("%s gives both params and args; a tool takes one of them", where)
 	}
 	if err := checkArgs(where+" args", t.GetArgs()); err != nil {

@@ -66,6 +66,14 @@ func TestToolArgsAreRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
 			spec:        argsMachine(`{name: q}`, `{next_tool: {name: n, params: {a: b}, args: {c: 1}}}`),
 			want:        prefix + `state "DO" signal "done" next_tool gives both params and args; a tool takes one of them`,
 			wantMachine: true},
+		{name: "params and an args key with no entry",
+			spec:        argsMachine(`{name: q, params: {a: b}, args: {}}`, ""),
+			want:        prefix + `state "DO" tool gives both params and args; a tool takes one of them`,
+			wantMachine: true},
+		{name: "a hook with params and an args key with no entry",
+			spec:        argsMachine(`{name: q}`, `{next_state: FIN, hook: {name: h, params: {a: b}, args: {}}}`),
+			want:        prefix + `state "DO" signal "done" hook gives both params and args; a tool takes one of them`,
+			wantMachine: true},
 		{name: "a binding with no $var",
 			spec:        argsMachine(`{name: q, args: {where: {$as: number}}}`, ""),
 			want:        prefix + `state "DO" tool args.where: a mapping with a key that begins with "$" binds a run variable and needs "$var"; it has "$as"`,
@@ -161,6 +169,24 @@ func TestToolArgsAreRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
 		{name: "an unknown key of the tool beside args",
 			spec: argsMachine(`{name: q, args: {a: 1}, arg: {b: 2}}`, ""),
 			want: prefix + `spec.states.DO.tool.arg: unknown key; the keys here are args, name, output_var, params, route_on`},
+		{name: "an unknown key of a hook: only a hook's keys are listed",
+			spec: argsMachine(`{name: q}`, `{next_state: FIN, hook: {name: h, outputvar: rows}}`),
+			want: prefix + `spec.states.DO.route.done.hook.outputvar: unknown key; the keys here are args, name, params`},
+		{name: "an unknown key of a computed destination: only its keys are listed",
+			spec: argsMachine(`{name: q}`, `{next_tool: {name: n, route: status}}`),
+			want: prefix + `spec.states.DO.route.done.next_tool.route: unknown key; the keys here are args, name, params`},
+		{name: "an unknown key of a hook that also has a key of a state's tool",
+			spec: argsMachine(`{name: q}`, `{next_state: FIN, hook: {name: h, output_var: rows, arg: 1}}`),
+			want: prefix + `spec.states.DO.route.done.hook.arg: unknown key; the keys here are args, name, params`},
+		{name: "an empty params key and args",
+			spec: argsMachine(`{name: q, params: {}, args: {c: 1}}`, ""),
+			want: prefix + `spec.states.DO.tool: gives both params and args; a tool takes one of them`},
+		{name: "an empty params key and an empty args key",
+			spec: argsMachine(`{name: q, params: {}, args: {}}`, ""),
+			want: prefix + `spec.states.DO.tool: gives both params and args; a tool takes one of them`},
+		{name: "an empty params key and args, on a computed destination",
+			spec: argsMachine(`{name: q}`, `{next_tool: {name: n, params: {}, args: {c: 1}}}`),
+			want: prefix + `spec.states.DO.route.done.next_tool: gives both params and args; a tool takes one of them`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -213,7 +239,11 @@ func TestValidateStateMachineChecksAToolsArgs(t *testing.T) {
 			sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{
 				"id": map[string]interface{}{"$var": "id", "$as": "number"}, "where": map[string]interface{}{"name": "x", "tags": []interface{}{"a", 1.0, nil}}})}, nil, nil)},
 		{name: "params alone", sm: machine(&loomv1.ToolState{Tool: "q", Params: map[string]string{"a": "b"}}, nil, nil)},
-		{name: "params and args with no field", sm: machine(&loomv1.ToolState{Tool: "q", Params: map[string]string{"a": "b"}, Args: &structpb.Struct{}}, nil, nil)},
+		{name: "args with no field", sm: machine(&loomv1.ToolState{Tool: "q", Args: &structpb.Struct{}}, nil, nil)},
+		{name: "params and args with no field", sm: machine(&loomv1.ToolState{Tool: "q", Params: map[string]string{"a": "b"}, Args: &structpb.Struct{}}, nil, nil),
+			want: `state "DO" tool gives both params and args; a tool takes one of them`},
+		{name: "a hook with params and args with no field", sm: machine(&loomv1.ToolState{Tool: "q"}, &loomv1.ToolState{Tool: "h", Params: map[string]string{"a": "b"}, Args: &structpb.Struct{}}, nil),
+			want: `state "DO" signal "done" hook gives both params and args; a tool takes one of them`},
 		{name: "params and args", sm: machine(&loomv1.ToolState{Tool: "q", Params: map[string]string{"a": "b"}, Args: argsOfTool(t, map[string]interface{}{"c": 1.0})}, nil, nil),
 			want: `state "DO" tool gives both params and args; a tool takes one of them`},
 		{name: "a defect in the body's args", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, bad)}, nil, nil),
@@ -281,9 +311,17 @@ func TestToolArgsLoadWithTheirTypes(t *testing.T) {
 	assert.Equal(t, map[string]interface{}{"to": map[string]interface{}{"$var": "lead"}},
 		states["DO"].GetRoute()["done"].GetHook().GetArgs().AsMap(), "a hook's args load too")
 
-	plain, err := LoadStateMachine(specOf(t, argsMachine(`{name: q, args: }`, "")), refuseOther)
-	require.NoError(t, err, "args written with no value is a key that is not there")
+	plain, err := LoadStateMachine(specOf(t, argsMachine(`{name: q, params: {a: b}, args: }`, "")), refuseOther)
+	require.NoError(t, err, "args written with no value is a key that is not there, beside params too")
 	assert.Nil(t, plain.GetStateMachine().GetStates()["DO"].GetTool().GetArgs(), "no args")
+
+	typed, err := LoadStateMachine(specOf(t, argsMachine(`{name: q, params: , args: {c: 1}}`, "")), refuseOther)
+	require.NoError(t, err, "params written with no value is a key that is not there, beside args too")
+	assert.Equal(t, map[string]interface{}{"c": 1.0}, typed.GetStateMachine().GetStates()["DO"].GetTool().GetArgs().AsMap(), "the args")
+
+	empty, err := LoadStateMachine(specOf(t, argsMachine(`{name: q, args: {}}`, "")), refuseOther)
+	require.NoError(t, err, "an args key with no entry, alone, loads")
+	assert.NotNil(t, empty.GetStateMachine().GetStates()["DO"].GetTool().GetArgs(), "the args key is kept")
 }
 
 // TestArgBinding: which mappings of args are a binding, which are data, and

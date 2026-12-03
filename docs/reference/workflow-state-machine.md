@@ -148,7 +148,7 @@ The engine reads `signal` to route and `vars` to set [run variables](#run-variab
 | `output_var` | string | empty | For a tool state's body: the run variable that keeps the tool's output ([Keeping the Output (`output_var`)](#keeping-the-output-output_var)). |
 | `route_on` | `signal` or `status` | `signal` | For a tool state's body: what the state routes on. `signal`: the word its output ends with; `ok` and `error` are plain words. `status`: whether the call succeeded ([Routing on Status](#routing-on-status-route_on-status)). |
 
-A hook and a `next_tool` take `name`, `params` and `args`; `output_var` or `route_on` on one of them is refused. `args` and `output_var` work with both values of `route_on`.
+A hook and a `next_tool` take `name`, `params` and `args`; `output_var` or `route_on` on one of them is refused by name, and a key the loader does not know is refused with those three keys in its list. `args` and `output_var` work with both values of `route_on`. A tool that writes the `params` key and the `args` key gives both, also when one of them is an empty mapping (`args: {}`); a key written with no value is a key that is not there.
 
 Every call also receives `loom_dir`, `loom_state`, `loom_signal` (empty for a tool state body), `loom_message` (the message the state was entered with) and `loom_run` as parameters. A top-level key of `params` or of `args` with one of these names replaces the engine's value. Interpolation reads the text once: a value put in is not read again. Values are put in as plain text, with no quoting: see [Limitations](#limitations).
 
