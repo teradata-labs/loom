@@ -89,23 +89,25 @@ const (
 	toolAsNext = "state_machine.next_tool"
 )
 
-// The two route keys of a tool state that the engine gives the walk itself.
-// A tool state whose route has one of them uses it as runToolState says: a
-// call that succeeded with an output the route does not name takes okRoute,
-// and a call that failed takes errorRoute. They are for a tool state's body
-// only. On an agent or delegate state, on an edge's hook and on a computed
-// destination they are plain words.
+// The two route keys of a tool state that routes on its status (route_on:
+// status, runToolState): a call that succeeded takes okRoute, and a call
+// that failed takes errorRoute. The engine gives them, for such a state
+// only. On a tool state that routes on its signal, on an agent or delegate
+// state, on an edge's hook and on a computed destination, `ok` and `error`
+// are plain words. They are workflowdef's (the same values): the check of
+// the definition reads them there.
 const (
-	okRoute    = "ok"
-	errorRoute = "error"
+	okRoute    = workflowdef.StatusOKRoute
+	errorRoute = workflowdef.StatusErrorRoute
 )
 
 // Metadata keys of a tool state's result (AgentResult.Metadata).
 const (
-	// reservedRouteKey holds the route key the engine gave the visit: okRoute
-	// or errorRoute. It is absent when the word was read from the tool's
-	// output. Resume reads it (ranBefore), so a walk taken up after the body
-	// ran does with the answer what the unbroken walk does.
+	// reservedRouteKey holds the route key the engine gave the visit of a
+	// state that routes on its status: okRoute or errorRoute. It is absent
+	// when the word was read from the tool's output. Resume reads it
+	// (ranBefore), so a walk taken up after the body ran does with the answer
+	// what the unbroken walk does.
 	reservedRouteKey = "reserved_route"
 	// callFailedKey is "true" on the result of a call that failed and took
 	// the errorRoute. The result's output is then the error text.
@@ -143,9 +145,11 @@ const permissionDeniedCode = "permission_denied"
 
 // toolCall is how one call of runTool ended.
 type toolCall struct {
-	// signal and output are what a call that succeeded produced: the word
-	// read from the output, and the output as text.
-	signal, output string
+	// output is what a call that succeeded produced, as text. runTool does
+	// not read it for a signal: who reads one says so (runToolState for a
+	// state that routes on its signal, resolveTransition for a computed
+	// destination), and a state that routes on its status reads none.
+	output string
 	// failed says the call was made and failed: the tool reported failure, or
 	// the executor returned an error for the call itself. runTool sets it
 	// beside the error. It is false for a refusal and for a run that is being
@@ -215,23 +219,23 @@ func unsuccessful(ctx context.Context, tools ToolExecutor, name string, result *
 }
 
 // runTool invokes a tool state, an edge's hook or the tool that computes an
-// edge's destination, and returns its signal and output. The signal is read
-// from the tool's output exactly as an agent's is, so a deterministic body is
-// not a trusted one: an unexpected signal from a tool is unroutable in the
-// same way, unless the state's route has okRoute (runToolState).
+// edge's destination, and returns its output. A caller that routes on a
+// signal reads it from that output exactly as an agent's is read, so a
+// deterministic body is not a trusted one: an unexpected signal from a tool
+// is unroutable in the same way.
 //
 // The tool's arguments are its params, each interpolated with the run's
 // values, or its typed args (resolveArgs), beside the reserved parameters the
 // engine supplies.
 //
-// A call that does not succeed returns an error, with the text it had before
-// the reserved routes: `state "S" tool "T" failed: ...` for an error of the
-// executor, and `state "S" tool "T" reported failure: ...` (toolError) for a
-// result that reports failure. Args that cannot be resolved return `state "S"
-// tool "T": argument <path>: ...`, and the tool is not called. The toolCall beside the error says which it
-// was: a failed call (failed), or a refusal or a stopped run (refusal,
-// refusalOf). Only runToolState reads the difference; for a hook and a
-// computed destination every error is the step's, as before.
+// A call that does not succeed returns an error: `state "S" tool "T" failed:
+// ...` for an error of the executor, and `state "S" tool "T" reported
+// failure: ...` (toolError) for a result that reports failure. Args that
+// cannot be resolved return `state "S" tool "T": argument <path>: ...`, and
+// the tool is not called. The toolCall beside the error says which it was: a
+// failed call (failed), or a refusal or a stopped run (refusal, refusalOf).
+// Only runToolState reads the difference, for a state that routes on its
+// status; for every other call an error is the step's.
 //
 // Every call is traced under the span its role names (toolAsBody, toolAsHook,
 // toolAsNext), with the state, the tool, and for an edge the word that took
@@ -312,7 +316,7 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 			fmt.Errorf("state %q tool %q reported failure: %s", stateName, t.GetTool(), toolError(result))
 	}
 
-	return toolCall{signal: signalOf(toolOutput(result)), output: toolOutput(result)}, nil
+	return toolCall{output: toolOutput(result)}, nil
 }
 
 // toolOutput is what a state produced, as text.

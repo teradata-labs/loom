@@ -39,14 +39,11 @@ spec:
           type: state-machine
           entry_state: COMPILE
           states:
-            # The route word is not `ok`: a tool state whose route has `ok`
-            # takes it for every output the route does not name, and this
-            # child must stop on a word it does not route (needs-person).
             COMPILE:
               tool:
                 name: run-build
               route:
-                compiled: BUILT
+                ok: BUILT
             BUILT:
               terminal: true
       route:

@@ -150,7 +150,7 @@ func TestToolArgsAreRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
 			want: prefix + `spec.states.DO.tool.args.since: is a date or a time that is not in quotes; write it in quotes to give the tool that text`},
 		{name: "an unknown key of the tool beside args",
 			spec: argsMachine(`{name: q, args: {a: 1}, arg: {b: 2}}`, ""),
-			want: prefix + `spec.states.DO.tool.arg: unknown key; the keys here are args, name, output_var, params`},
+			want: prefix + `spec.states.DO.tool.arg: unknown key; the keys here are args, name, output_var, params, route_on`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -358,7 +358,7 @@ func TestOutputVarIsRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
 			want: prefix + `spec.states.DO.tool.output_var: must be a string, got a list`},
 		{name: "an unknown key of the tool beside output_var",
 			spec: argsMachine(`{name: q, output_var: rows, output: rows}`, ""),
-			want: prefix + `spec.states.DO.tool.output: unknown key; the keys here are args, name, output_var, params`},
+			want: prefix + `spec.states.DO.tool.output: unknown key; the keys here are args, name, output_var, params, route_on`},
 	}
 	for _, reserved := range []string{ParamDir, ParamState, ParamSignal, ParamMessage, ParamRun} {
 		tests = append(tests, row{name: "the reserved parameter " + reserved,
@@ -455,6 +455,180 @@ func TestOutputVarLoads(t *testing.T) {
 			pattern, err := LoadStateMachine(specOf(t, argsMachine(tc.tool, "")), refuseOther)
 			require.NoError(t, err, "the machine loads")
 			assert.Equal(t, tc.want, OutputVar(pattern.GetStateMachine().GetStates()["DO"].GetTool()), "the variable the engine writes")
+		})
+	}
+}
+
+// routeOnMachine is a state-machine spec whose one tool state DO has the tool
+// mapping tool and the route mapping route (YAML, in flow style).
+func routeOnMachine(tool, route string) string {
+	return "type: state-machine\nentry_state: DO\nstates:\n  DO:\n    tool: " + tool + "\n    route: " + route + "\n  FIN: {terminal: true}\n"
+}
+
+// TestRouteOnIsRefusedByTheCheckAndTheLoaderAlike has one row per refusal of
+// a tool's route_on, and of the route of a state that routes on its status.
+// Each spec goes to CheckStateMachineSpec and to LoadStateMachine: both give
+// the same text, with the path of the key.
+func TestRouteOnIsRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
+	t.Parallel()
+	const prefix = "invalid workflow structure: "
+	tests := []struct {
+		name        string
+		spec        string
+		want        string
+		wantMachine bool
+	}{
+		{name: "a route key other than ok and error",
+			spec:        routeOnMachine(`{name: q, route_on: status}`, `{ok: FIN, hitl: FIN}`),
+			want:        prefix + `state "DO" route.hitl: a tool state with route_on: status routes "ok" and "error" and no other word`,
+			wantMachine: true},
+		{name: "the first of two route keys other than ok and error, in order",
+			spec:        routeOnMachine(`{name: q, route_on: status}`, `{ok: FIN, error: FIN, zeta: FIN, done: FIN}`),
+			want:        prefix + `state "DO" route.done: a tool state with route_on: status routes "ok" and "error" and no other word`,
+			wantMachine: true},
+		{name: "no ok route",
+			spec:        routeOnMachine(`{name: q, route_on: status}`, `{error: FIN}`),
+			want:        prefix + `state "DO" route: a tool state with route_on: status needs the route "ok"`,
+			wantMachine: true},
+		{name: "no route at all",
+			spec:        "type: state-machine\nentry_state: DO\nstates:\n  DO:\n    tool: {name: q, route_on: status}\n  FIN: {terminal: true}\n",
+			want:        prefix + `state "DO" route: a tool state with route_on: status needs the route "ok"`,
+			wantMachine: true},
+		{name: "on a hook",
+			spec:        routeOnMachine(`{name: q}`, `{done: {next_state: FIN, hook: {name: h, route_on: status}}}`),
+			want:        prefix + `state "DO" signal "done" hook gives route_on; only the tool of a state's body routes`,
+			wantMachine: true},
+		{name: "on a hook, the default word",
+			spec:        routeOnMachine(`{name: q}`, `{done: {next_state: FIN, hook: {name: h, route_on: signal}}}`),
+			want:        prefix + `state "DO" signal "done" hook gives route_on; only the tool of a state's body routes`,
+			wantMachine: true},
+		{name: "on a computed destination",
+			spec:        routeOnMachine(`{name: q}`, `{done: {next_tool: {name: n, route_on: status}}}`),
+			want:        prefix + `state "DO" signal "done" next_tool gives route_on; only the tool of a state's body routes`,
+			wantMachine: true},
+
+		// The loader: what only the YAML shows.
+		{name: "a word that is not one of the two",
+			spec: routeOnMachine(`{name: q, route_on: result}`, `{ok: FIN}`),
+			want: prefix + `spec.states.DO.tool.route_on: must be signal or status, got the string "result"`},
+		{name: "the word in another case",
+			spec: routeOnMachine(`{name: q, route_on: Status}`, `{ok: FIN}`),
+			want: prefix + `spec.states.DO.tool.route_on: must be signal or status, got the string "Status"`},
+		{name: "a value that is not a string",
+			spec: routeOnMachine(`{name: q, route_on: 2}`, `{ok: FIN}`),
+			want: prefix + `spec.states.DO.tool.route_on: must be signal or status, got the number 2`},
+		{name: "a word that is not one of the two, on a hook",
+			spec: routeOnMachine(`{name: q}`, `{done: {next_state: FIN, hook: {name: h, route_on: always}}}`),
+			want: prefix + `spec.states.DO.route.done.hook.route_on: must be signal or status, got the string "always"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			checkErr := CheckStateMachineSpec(specOf(t, tt.spec))
+			require.Error(t, checkErr, "CheckStateMachineSpec must refuse the spec")
+			assert.Equal(t, tt.want, checkErr.Error(), "the refusal, with the path of the key")
+			assert.ErrorIs(t, checkErr, ErrInvalidWorkflow, "the refusal must be an ErrInvalidWorkflow")
+			assert.Equal(t, tt.wantMachine, errors.Is(checkErr, ErrInvalidMachine), "only a defect of the definition is an ErrInvalidMachine")
+
+			pattern, loadErr := LoadStateMachine(specOf(t, tt.spec), refuseOther)
+			require.Error(t, loadErr, "LoadStateMachine must refuse the spec")
+			assert.Nil(t, pattern, "a refused spec gives no pattern")
+			assert.Equal(t, checkErr.Error(), loadErr.Error(), "the check and the loader must give the same text")
+		})
+	}
+}
+
+// TestValidateStateMachineChecksRouteOn: a machine that a host builds as a
+// proto message is refused with the text the loader gives (less its prefix),
+// and the routes that each mode takes are accepted. A manager's routes are
+// added after the check (SeatRoutes), so a machine with a manager and a state
+// that routes on its status is accepted, and seating it keeps the mode.
+func TestValidateStateMachineChecksRouteOn(t *testing.T) {
+	t.Parallel()
+	const status, signal = loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS, loomv1.ToolRouteOn_TOOL_ROUTE_ON_SIGNAL
+	to := func(state string) *loomv1.Transition {
+		return &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: state}}
+	}
+	machine := func(body *loomv1.ToolState, route map[string]*loomv1.Transition) *loomv1.StateMachinePattern {
+		return &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO":  {Body: &loomv1.WorkflowState_Tool{Tool: body}, Route: route},
+			"FIN": {Terminal: true},
+		}}
+	}
+	onEdge := func(hook, next *loomv1.ToolState) *loomv1.StateMachinePattern {
+		edge := &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: "FIN"}, Hook: hook}
+		if next != nil {
+			edge.Target = &loomv1.Transition_NextTool{NextTool: next}
+		}
+		return machine(&loomv1.ToolState{Tool: "q"}, map[string]*loomv1.Transition{"done": edge})
+	}
+	managed := machine(&loomv1.ToolState{Tool: "q", RouteOn: status}, map[string]*loomv1.Transition{StatusOKRoute: to("FIN")})
+	managed.LogicSeat = "LEAD"
+	managed.States["LEAD"] = &loomv1.WorkflowState{Body: &loomv1.WorkflowState_Agent{Agent: &loomv1.AgentState{AgentId: "lead"}}}
+
+	tests := []struct {
+		name string
+		sm   *loomv1.StateMachinePattern
+		want string // "" when the machine is accepted
+	}{
+		{name: "status, with ok", sm: machine(&loomv1.ToolState{Tool: "q", RouteOn: status}, map[string]*loomv1.Transition{StatusOKRoute: to("FIN")})},
+		{name: "status, with ok and error", sm: machine(&loomv1.ToolState{Tool: "q", RouteOn: status}, map[string]*loomv1.Transition{StatusOKRoute: to("FIN"), StatusErrorRoute: to("FIN")})},
+		{name: "status, in a machine with a manager", sm: managed},
+		{name: "signal, with any words", sm: machine(&loomv1.ToolState{Tool: "q", RouteOn: signal}, map[string]*loomv1.Transition{"ok": to("FIN"), "hitl": to("FIN"), "error": to("FIN")})},
+		{name: "unspecified, with any words", sm: machine(&loomv1.ToolState{Tool: "q"}, map[string]*loomv1.Transition{"error": to("FIN"), "done": to("FIN")})},
+		{name: "status, with another word", sm: machine(&loomv1.ToolState{Tool: "q", RouteOn: status}, map[string]*loomv1.Transition{StatusOKRoute: to("FIN"), "done": to("FIN")}),
+			want: `state "DO" route.done: a tool state with route_on: status routes "ok" and "error" and no other word`},
+		{name: "status, with the manager's word written in", sm: machine(&loomv1.ToolState{Tool: "q", RouteOn: status}, map[string]*loomv1.Transition{StatusOKRoute: to("FIN"), EscalateSignal: to("FIN")}),
+			want: `state "DO" route.escalate: a tool state with route_on: status routes "ok" and "error" and no other word`},
+		{name: "status, with error alone", sm: machine(&loomv1.ToolState{Tool: "q", RouteOn: status}, map[string]*loomv1.Transition{StatusErrorRoute: to("FIN")}),
+			want: `state "DO" route: a tool state with route_on: status needs the route "ok"`},
+		{name: "status on a hook", sm: onEdge(&loomv1.ToolState{Tool: "h", RouteOn: status}, nil),
+			want: `state "DO" signal "done" hook gives route_on; only the tool of a state's body routes`},
+		{name: "signal on a computed destination", sm: onEdge(nil, &loomv1.ToolState{Tool: "n", RouteOn: signal}),
+			want: `state "DO" signal "done" next_tool gives route_on; only the tool of a state's body routes`},
+		{name: "a value the engine does not know", sm: machine(&loomv1.ToolState{Tool: "q", RouteOn: loomv1.ToolRouteOn(7)}, map[string]*loomv1.Transition{StatusOKRoute: to("FIN")}),
+			want: `state "DO" tool route_on: must be signal or status, got the value 7`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateStateMachine(tt.sm)
+			if tt.want == "" {
+				require.NoError(t, err, "the machine has no defect")
+				return
+			}
+			require.Error(t, err, "the machine must be refused")
+			assert.Equal(t, tt.want, err.Error(), "the refusal, with the path of the key")
+			assert.ErrorIs(t, err, ErrInvalidMachine, "the refusal is a defect of the definition")
+		})
+	}
+
+	seated, err := SeatRoutes(managed, nil)
+	require.NoError(t, err, "the managed machine is seated")
+	do := seated.GetStates()["DO"]
+	assert.Equal(t, status, do.GetTool().GetRouteOn(), "seating keeps the mode")
+	assert.Contains(t, do.GetRoute(), EscalateSignal, "the engine adds the manager's route after the check")
+}
+
+// TestRouteOnLoads: the YAML key gives the mode, a key with no value is a key
+// that is not there, and route keys are lower-cased before the check.
+func TestRouteOnLoads(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, tool, route string
+		want              loomv1.ToolRouteOn
+	}{
+		{name: "status", tool: `{name: q, route_on: status}`, route: `{ok: FIN, error: FIN}`, want: loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS},
+		{name: "status, with route keys in another case", tool: `{name: q, route_on: status}`, route: `{OK: FIN, Error: FIN}`, want: loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS},
+		{name: "signal", tool: `{name: q, route_on: signal}`, route: `{ok: FIN, hitl: FIN}`, want: loomv1.ToolRouteOn_TOOL_ROUTE_ON_SIGNAL},
+		{name: "no value", tool: `{name: q, route_on: }`, route: `{done: FIN}`, want: loomv1.ToolRouteOn_TOOL_ROUTE_ON_UNSPECIFIED},
+		{name: "no key", tool: `{name: q}`, route: `{ok: FIN, hitl: FIN}`, want: loomv1.ToolRouteOn_TOOL_ROUTE_ON_UNSPECIFIED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pattern, err := LoadStateMachine(specOf(t, routeOnMachine(tc.tool, tc.route)), refuseOther)
+			require.NoError(t, err, "the machine loads")
+			assert.Equal(t, tc.want, pattern.GetStateMachine().GetStates()["DO"].GetTool().GetRouteOn(), "what the state routes on")
 		})
 	}
 }

@@ -30,9 +30,9 @@ import (
 // The lookup fixture, walked.
 //
 // testdata/machines/lookup.yaml is a tool state bound to a plain tool: the
-// tool returns rows and no signal word. The state takes typed arguments with
-// a binding, keeps its output in a run variable that the next state reads,
-// and routes on `ok` and on `error`. loopyaml_test.go proves the file loads
+// tool returns rows and no signal word. The state routes on its status
+// (`route_on: status`), takes typed arguments with a binding, and keeps its
+// output in a run variable that the next state reads. loopyaml_test.go proves the file loads
 // as its table says; these tests walk it on both routes with a scripted
 // ToolExecutor, and resume it from a park on another orchestrator to show
 // that the variable is in the checkpoint.

@@ -34,12 +34,16 @@ import (
 // The run variable that keeps a tool state's output (ToolState.output_var,
 // keepOutput).
 
-// keepsMachine is routedMachine whose CALL keeps its output in the run
-// variable "rows", and whose states after CALL get that variable as the typed
-// argument "rows" and, in text, as the argument "text".
-func keepsMachine(t testing.TB, id string, keys ...string) *loomv1.WorkflowPattern {
+// keepsMachine is routedMachine, or statusMachine when status is set, whose
+// CALL keeps its output in the run variable "rows", and whose states after
+// CALL get that variable as the typed argument "rows" and, in text, as the
+// argument "text".
+func keepsMachine(t testing.TB, id string, status bool, keys ...string) *loomv1.WorkflowPattern {
 	t.Helper()
 	p := routedMachine(id, keys...)
+	if status {
+		p = statusMachine(id, keys...)
+	}
 	states := p.GetStateMachine().GetStates()
 	states["CALL"].GetTool().OutputVar = "rows"
 	for _, after := range []string{"AFTER_OK", "AFTER_ERROR", "AFTER_DONE"} {
@@ -57,11 +61,13 @@ func varsOf(t *testing.T, raw string) map[string]string {
 }
 
 // After a call that succeeded, the output text of a tool state is in the run
-// variable its output_var names, and the next state can name it. The whole
-// output is kept, with the signal line when it has one. A call that failed
-// writes nothing: the variable keeps what it held. An output larger than
-// MaxOutputVarBytes is not stored and not cut: the state fails with the size
-// and the bound, which is a failed call.
+// variable its output_var names, and the next state can name it, in both
+// modes. The whole output is kept, with the signal line when it has one. A
+// call that failed writes nothing: the variable keeps what it held. An
+// output larger than MaxOutputVarBytes is not stored and not cut: the state
+// fails with the size and the bound, which is a failed call. A state that
+// routes on its status takes its `error` route for it; a state that routes
+// on its signal fails, whatever its route.
 func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 	t.Parallel()
 	const rows = "id,total\n1,9.5\n2,20"
@@ -72,10 +78,14 @@ func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 		return nil, errors.New("the warehouse is down")
 	}
 
+	const object = `{"signal": "done", "vars": {"rows": "from the tool's vars"}}`
+
 	tests := []struct {
 		name string
-		keys []string
-		does toolFunc
+		// status says CALL routes on its status; keys are its route.
+		status bool
+		keys   []string
+		does   toolFunc
 		// started are the variables the run is started with.
 		started map[string]string
 		// wantEnd is the terminal the run ends at; "" when the run parks.
@@ -93,30 +103,35 @@ func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 		wantKept  bool
 		wantError string
 	}{
-		{name: "rows that take ok", keys: []string{okRoute, errorRoute}, does: says(rows),
+		{name: "status: rows are kept", status: true, keys: []string{okRoute, errorRoute}, does: says(rows),
 			wantEnd: "DONE", wantVar: rows, wantSet: true, wantSeen: "see_ok", wantArg: rows, wantKept: true},
-		{name: "an output with a signal line is kept whole", keys: []string{okRoute, "done"}, does: says("two rows\ndone"),
-			wantEnd: "NAMED", wantVar: "two rows\ndone", wantSet: true, wantSeen: "see_done", wantArg: "two rows\ndone", wantKept: true},
-		{name: "an empty output is kept as an empty variable", keys: []string{okRoute}, does: says(""),
+		{name: "status: an empty output is kept as an empty variable", status: true, keys: []string{okRoute}, does: says(""),
 			wantEnd: "DONE", wantVar: "", wantSet: true, wantSeen: "see_ok", wantArg: "", wantKept: true},
-		{name: "the output replaces a variable the run was started with", keys: []string{okRoute}, does: says(rows),
+		{name: "status: the output replaces a variable the run was started with", status: true, keys: []string{okRoute}, does: says(rows),
 			started: map[string]string{"rows": "from the host"},
 			wantEnd: "DONE", wantVar: rows, wantSet: true, wantSeen: "see_ok", wantArg: rows, wantKept: true},
-		{name: "a vars entry of the state's own signal object replaces it after", keys: []string{"done"},
-			does:    says(`{"signal": "done", "vars": {"rows": "from the tool's vars"}}`),
-			wantEnd: "NAMED", wantVar: "from the tool's vars", wantSet: true, wantSeen: "see_done", wantArg: "from the tool's vars", wantKept: true},
-		{name: "an output of exactly the bound is kept", keys: []string{okRoute, errorRoute}, does: says(atBound),
+		{name: "status: a vars object in the output does not replace it", status: true, keys: []string{okRoute}, does: says(object),
+			wantEnd: "DONE", wantVar: object, wantSet: true, wantSeen: "see_ok", wantArg: object, wantKept: true},
+		{name: "status: an output of exactly the bound is kept", status: true, keys: []string{okRoute, errorRoute}, does: says(atBound),
 			wantEnd: "DONE", wantVar: atBound, wantSet: true, wantSeen: "see_ok", wantArg: atBound, wantKept: true},
-
-		{name: "a failed call keeps what the variable held", keys: []string{okRoute, errorRoute}, does: failed,
+		{name: "status: a failed call keeps what the variable held", status: true, keys: []string{okRoute, errorRoute}, does: failed,
 			started: map[string]string{"rows": "from the host"},
 			wantEnd: "HANDLED", wantVar: "from the host", wantSet: true, wantSeen: "see_error", wantArg: "from the host"},
-		{name: "an output over the bound takes error and is not stored", keys: []string{okRoute, errorRoute}, does: says(atBound + "x"),
+		{name: "status: an output over the bound takes error and is not stored", status: true, keys: []string{okRoute, errorRoute}, does: says(atBound + "x"),
 			started: map[string]string{"rows": "from the host"},
 			wantEnd: "HANDLED", wantVar: "from the host", wantSet: true, wantSeen: "see_error", wantArg: "from the host", wantError: tooLarge},
-		{name: "an output over the bound parks a state with no error route", keys: []string{okRoute}, does: says(atBound + "x"),
+		{name: "status: an output over the bound parks a state with no error route", status: true, keys: []string{okRoute}, does: says(atBound + "x"),
 			wantPark: loomv1.SuspendReason_SUSPEND_REASON_ERROR, wantError: tooLarge},
-		{name: "the output is kept before the route is settled: an unrouted word parks with it", keys: []string{"done"}, does: says(rows),
+
+		{name: "signal: an output with a signal line is kept whole", keys: []string{okRoute, "done"}, does: says("two rows\ndone"),
+			wantEnd: "NAMED", wantVar: "two rows\ndone", wantSet: true, wantSeen: "see_done", wantArg: "two rows\ndone", wantKept: true},
+		{name: "signal: a vars entry of the state's own signal object replaces it after", keys: []string{"done"}, does: says(object),
+			wantEnd: "NAMED", wantVar: "from the tool's vars", wantSet: true, wantSeen: "see_done", wantArg: "from the tool's vars", wantKept: true},
+		{name: "signal: an output over the bound fails the state, whatever its route", keys: []string{okRoute, errorRoute, "done"}, does: says(atBound + "x\ndone"),
+			wantPark: loomv1.SuspendReason_SUSPEND_REASON_ERROR,
+			wantError: fmt.Sprintf(`state "CALL" tool "query": the output is %d bytes, and output_var "rows" keeps at most %d bytes (MaxOutputVarBytes); it was not stored`,
+				MaxOutputVarBytes+6, MaxOutputVarBytes)},
+		{name: "signal: the output is kept before the route is settled: an unrouted word parks with it", keys: []string{"done"}, does: says(rows),
 			wantPark: loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, wantVar: rows, wantSet: true, wantKept: true},
 	}
 	for _, tc := range tests {
@@ -124,7 +139,7 @@ func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 			t.Parallel()
 			tools := newRouteTools(map[string]toolFunc{"query": tc.does})
 			ctx := WithRunVars(context.Background(), tc.started)
-			result, err := routeOrchestrator(t, tools).ExecutePattern(ctx, keepsMachine(t, "keeps", tc.keys...))
+			result, err := routeOrchestrator(t, tools).ExecutePattern(ctx, keepsMachine(t, "keeps", tc.status, tc.keys...))
 
 			var vars map[string]string
 			var results []*loomv1.AgentResult
@@ -178,7 +193,7 @@ func TestABindingToAnOutputVarThatWasNotWrittenFails(t *testing.T) {
 	tools := newRouteTools(map[string]toolFunc{"query": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 		return nil, errors.New("the warehouse is down")
 	}})
-	_, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), keepsMachine(t, "not-written", okRoute, errorRoute))
+	_, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), keepsMachine(t, "not-written", true, okRoute, errorRoute))
 	var parked *WorkflowSuspended
 	require.ErrorAs(t, err, &parked, "the state after the failed call parks")
 	assert.Equal(t, []string{"AFTER_ERROR"}, parked.Checkpoint.GetStatePath(), "the run stands at the state that reads the variable")
@@ -187,9 +202,10 @@ func TestABindingToAnOutputVarThatWasNotWrittenFails(t *testing.T) {
 	assert.NotContains(t, resultOf(t, parked.Checkpoint.GetAllResults(), "CALL").GetMetadata(), outputVarKey, "CALL's result names no variable")
 }
 
-// The engine's write to an output_var is held to the rule a tool state's own
-// `vars` has, and not to an agent state's: a tool state can replace a
-// variable the run was started with, and an agent state's `vars` cannot.
+// The engine's write to an output_var is held to the rule that the `vars` of
+// a tool state that routes on its signal have, and not to an agent state's:
+// a tool state can replace a variable the run was started with, and an agent
+// state's `vars` cannot.
 func TestAnOutputVarIsHeldToTheRuleOfAToolStatesVars(t *testing.T) {
 	t.Parallel()
 	started := map[string]string{"rows": "from the host"}
@@ -205,7 +221,7 @@ func TestAnOutputVarIsHeldToTheRuleOfAToolStatesVars(t *testing.T) {
 	t.Run("a tool state's output_var replaces a started variable", func(t *testing.T) {
 		t.Parallel()
 		tools := newRouteTools(map[string]toolFunc{"query": says("from the tool")})
-		result, err := routeOrchestrator(t, tools).ExecutePattern(WithRunVars(context.Background(), started), keepsMachine(t, "tool-output-var", okRoute))
+		result, err := routeOrchestrator(t, tools).ExecutePattern(WithRunVars(context.Background(), started), keepsMachine(t, "tool-output-var", true, okRoute))
 		require.NoError(t, err, "the run ends")
 		assert.Equal(t, "from the tool", varsOf(t, result.GetMetadata()["vars"])["rows"], "the output_var replaces it")
 	})
@@ -234,7 +250,7 @@ func TestAnOutputVarIsInTheCheckpointOfAGate(t *testing.T) {
 	tools := newRouteTools(map[string]toolFunc{"query": says(rows)})
 	orch := routeOrchestrator(t, tools)
 	pattern := func() *loomv1.WorkflowPattern {
-		p := keepsMachine(t, "gated-output-var", okRoute)
+		p := keepsMachine(t, "gated-output-var", true, okRoute)
 		p.GetStateMachine().GetStates()["CALL"].HitlGate = &loomv1.HITLGate{PromptTemplate: "Go on? {{output}}"}
 		return p
 	}
@@ -261,7 +277,7 @@ func TestAnOutputTooLargeOfAStoppedRunTakesNoRoute(t *testing.T) {
 		cancel()
 		return &shuttle.Result{Success: true, Data: strings.Repeat("r", MaxOutputVarBytes+1)}, nil
 	}})
-	p := keepsMachine(t, "stopped-large", okRoute, errorRoute)
+	p := keepsMachine(t, "stopped-large", true, okRoute, errorRoute)
 	e := NewStateMachineExecutor(routeOrchestrator(t, tools), p.GetStateMachine(), p.GetWorkflowId())
 	st := p.GetStateMachine().GetStates()["CALL"]
 	state := &machineState{current: "CALL", vars: map[string]string{}}
@@ -277,7 +293,7 @@ func TestAnOutputVarIsOnTheStatesSpan(t *testing.T) {
 	tracer := observability.NewMockTracer()
 	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
 		Tracer: tracer, ToolExecutor: newRouteTools(map[string]toolFunc{"query": says("12345")})})
-	_, err := orch.ExecutePattern(context.Background(), keepsMachine(t, "span-output-var", okRoute))
+	_, err := orch.ExecutePattern(context.Background(), keepsMachine(t, "span-output-var", true, okRoute))
 	require.NoError(t, err, "the run ends")
 	states := tracer.GetSpansByName("state_machine.state.CALL")
 	require.Len(t, states, 1, "one span of the state")

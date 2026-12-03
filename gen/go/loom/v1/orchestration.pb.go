@@ -264,6 +264,67 @@ func (ScheduledSessionMode) EnumDescriptor() ([]byte, []int) {
 	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{3}
 }
 
+// What a tool state routes on (ToolState.route_on).
+type ToolRouteOn int32
+
+const (
+	// The signal: the same as TOOL_ROUTE_ON_SIGNAL.
+	ToolRouteOn_TOOL_ROUTE_ON_UNSPECIFIED ToolRouteOn = 0
+	// The signal read from the tool's output: its last line, or the "signal"
+	// field of a JSON object that ends it. The "vars" of that object set run
+	// variables. A word the route does not name is unroutable, and a call
+	// that failed is a step that could not run.
+	ToolRouteOn_TOOL_ROUTE_ON_SIGNAL ToolRouteOn = 1
+	// Whether the call succeeded. The route has "ok", may have "error" and has
+	// no other key (the definition check refuses one). A call that succeeded
+	// takes "ok"; a call that failed takes "error" when the route has it. The
+	// output is data: the engine does not read it for a signal, and a "vars"
+	// object in it sets no run variable. It is the whole message of the next
+	// state, and output_var keeps it.
+	ToolRouteOn_TOOL_ROUTE_ON_STATUS ToolRouteOn = 2
+)
+
+// Enum value maps for ToolRouteOn.
+var (
+	ToolRouteOn_name = map[int32]string{
+		0: "TOOL_ROUTE_ON_UNSPECIFIED",
+		1: "TOOL_ROUTE_ON_SIGNAL",
+		2: "TOOL_ROUTE_ON_STATUS",
+	}
+	ToolRouteOn_value = map[string]int32{
+		"TOOL_ROUTE_ON_UNSPECIFIED": 0,
+		"TOOL_ROUTE_ON_SIGNAL":      1,
+		"TOOL_ROUTE_ON_STATUS":      2,
+	}
+)
+
+func (x ToolRouteOn) Enum() *ToolRouteOn {
+	p := new(ToolRouteOn)
+	*p = x
+	return p
+}
+
+func (x ToolRouteOn) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ToolRouteOn) Descriptor() protoreflect.EnumDescriptor {
+	return file_loom_v1_orchestration_proto_enumTypes[4].Descriptor()
+}
+
+func (ToolRouteOn) Type() protoreflect.EnumType {
+	return &file_loom_v1_orchestration_proto_enumTypes[4]
+}
+
+func (x ToolRouteOn) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ToolRouteOn.Descriptor instead.
+func (ToolRouteOn) EnumDescriptor() ([]byte, []int) {
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{4}
+}
+
 // Why a run suspended. Every value is a place a human or supervising agent
 // takes over; none of them is a failure.
 type SuspendReason int32
@@ -329,11 +390,11 @@ func (x SuspendReason) String() string {
 }
 
 func (SuspendReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_loom_v1_orchestration_proto_enumTypes[4].Descriptor()
+	return file_loom_v1_orchestration_proto_enumTypes[5].Descriptor()
 }
 
 func (SuspendReason) Type() protoreflect.EnumType {
-	return &file_loom_v1_orchestration_proto_enumTypes[4]
+	return &file_loom_v1_orchestration_proto_enumTypes[5]
 }
 
 func (x SuspendReason) Number() protoreflect.EnumNumber {
@@ -342,7 +403,7 @@ func (x SuspendReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SuspendReason.Descriptor instead.
 func (SuspendReason) EnumDescriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{4}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{5}
 }
 
 // WorkflowPattern defines orchestration patterns for multi-agent coordination.
@@ -4059,17 +4120,21 @@ type WorkflowState struct {
 	// absent from this map is unroutable by definition, which is what makes
 	// "escalate to a human" decidable rather than a judgement call.
 	//
-	// On a tool state, the keys "ok" and "error" are the engine's. With "ok"
-	// in the route, a call that succeeded takes "ok" for every output that is
-	// not another key of the route: rows, an empty output, a last line that
-	// reads "error". With "error" in the route, a call that failed takes
-	// "error", and the state's output is the error text; a call that succeeded
-	// never takes "error". A refusal made before the tool runs (no executor, a
-	// tool the host does not allow or does not have, a call that needs an
-	// approval or that the permission checker or the admission chain denied)
-	// and a run that is being stopped are not a failed call: they stop the run
-	// or escalate, as on a state without the key. On an agent or delegate
-	// state the two keys are plain signals.
+	// A tool state routes in one of two ways (ToolState.route_on).
+	//
+	// On the signal, which is the default: the keys are the words the tool's
+	// output can end with, as on any state, and "ok" and "error" are plain
+	// words. A call that failed is a step that could not run: it has no route.
+	//
+	// On the status: the route has "ok", may have "error", and has no other
+	// key. A call that succeeded takes "ok" whatever its output is. A call
+	// that failed takes "error", and the state's output is the error text;
+	// with no "error" route it is a step that could not run. A refusal made
+	// before the tool runs (no executor, a tool the host does not allow or
+	// does not have, a call that needs an approval or that the permission
+	// checker or the admission chain denied) and a run that is being stopped
+	// are not a failed call: they stop the run or escalate, as in the other
+	// mode.
 	Route map[string]*Transition `protobuf:"bytes,4,rep,name=route,proto3" json:"route,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Optional human gate evaluated after the body, before routing.
 	HitlGate *HITLGate `protobuf:"bytes,5,opt,name=hitl_gate,json=hitlGate,proto3" json:"hitl_gate,omitempty"`
@@ -4301,10 +4366,9 @@ func (x *AgentState) GetForkOf() string {
 // tool call a model makes: a call that needs a person's approval is refused
 // at once and does not wait for one.
 //
-// As a state's body, its signal is read from the tool's output, as an agent's
-// is from its reply; the state's route can also name "ok" and "error", which
-// the engine gives (WorkflowState.route). As an edge's hook or next_tool it
-// has no such keys.
+// As a state's body it routes on the signal read from its output, as an
+// agent state does, or on whether the call succeeded (route_on). As an
+// edge's hook or next_tool it routes nothing.
 type ToolState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Tool name in the registry.
@@ -4336,7 +4400,8 @@ type ToolState struct {
 	//
 	// When a binding names a variable the run does not have, or a value does
 	// not convert to the type, the call is not made. For a tool state's body
-	// that is a call that failed (WorkflowState.route, "error").
+	// that is a call that failed: it takes the "error" route of a state that
+	// routes on the status, and is a step that could not run otherwise.
 	Args *structpb.Struct `protobuf:"bytes,3,opt,name=args,proto3" json:"args,omitempty"`
 	// The run variable that keeps this tool's output, for a tool state's body.
 	// After a call that succeeded, the engine writes the output text (what the
@@ -4353,10 +4418,14 @@ type ToolState struct {
 	//
 	// An output larger than 64 KiB (orchestration.MaxOutputVarBytes) is not
 	// stored and not cut: the state fails, with the size and the bound in the
-	// message, and for a tool state's body that is a call that failed
-	// (WorkflowState.route, "error"). The write is the engine's: like a tool
-	// state's own "vars", it can replace a variable the run was started with.
-	OutputVar     string `protobuf:"bytes,4,opt,name=output_var,json=outputVar,proto3" json:"output_var,omitempty"`
+	// message. That is a call that failed: it takes the "error" route of a
+	// state that routes on the status, and is a step that could not run
+	// otherwise. The write is the engine's: like a tool state's own "vars", it
+	// can replace a variable the run was started with.
+	OutputVar string `protobuf:"bytes,4,opt,name=output_var,json=outputVar,proto3" json:"output_var,omitempty"`
+	// What a tool state's body routes on. Unspecified is the signal. A value
+	// on an edge's hook or on a next_tool is refused by the definition check.
+	RouteOn       ToolRouteOn `protobuf:"varint,5,opt,name=route_on,json=routeOn,proto3,enum=loom.v1.ToolRouteOn" json:"route_on,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4417,6 +4486,13 @@ func (x *ToolState) GetOutputVar() string {
 		return x.OutputVar
 	}
 	return ""
+}
+
+func (x *ToolState) GetRouteOn() ToolRouteOn {
+	if x != nil {
+		return x.RouteOn
+	}
+	return ToolRouteOn_TOOL_ROUTE_ON_UNSPECIFIED
 }
 
 // Delegate to another workflow.
@@ -5078,13 +5154,14 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\"\n" +
 	"\finstructions\x18\x02 \x01(\tR\finstructions\x12,\n" +
 	"\x12session_key_suffix\x18\x04 \x01(\tR\x10sessionKeySuffix\x12\x17\n" +
-	"\afork_of\x18\x05 \x01(\tR\x06forkOfJ\x04\b\x03\x10\x04\"\xde\x01\n" +
+	"\afork_of\x18\x05 \x01(\tR\x06forkOfJ\x04\b\x03\x10\x04\"\x8f\x02\n" +
 	"\tToolState\x12\x12\n" +
 	"\x04tool\x18\x01 \x01(\tR\x04tool\x126\n" +
 	"\x06params\x18\x02 \x03(\v2\x1e.loom.v1.ToolState.ParamsEntryR\x06params\x12+\n" +
 	"\x04args\x18\x03 \x01(\v2\x17.google.protobuf.StructR\x04args\x12\x1d\n" +
 	"\n" +
-	"output_var\x18\x04 \x01(\tR\toutputVar\x1a9\n" +
+	"output_var\x18\x04 \x01(\tR\toutputVar\x12/\n" +
+	"\broute_on\x18\x05 \x01(\x0e2\x14.loom.v1.ToolRouteOnR\arouteOn\x1a9\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x96\x03\n" +
@@ -5137,7 +5214,11 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x14ScheduledSessionMode\x12&\n" +
 	"\"SCHEDULED_SESSION_MODE_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aSCHEDULED_SESSION_MODE_NEW\x10\x01\x12!\n" +
-	"\x1dSCHEDULED_SESSION_MODE_RESUME\x10\x02*\xf9\x01\n" +
+	"\x1dSCHEDULED_SESSION_MODE_RESUME\x10\x02*`\n" +
+	"\vToolRouteOn\x12\x1d\n" +
+	"\x19TOOL_ROUTE_ON_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14TOOL_ROUTE_ON_SIGNAL\x10\x01\x12\x18\n" +
+	"\x14TOOL_ROUTE_ON_STATUS\x10\x02*\xf9\x01\n" +
 	"\rSuspendReason\x12\x1e\n" +
 	"\x1aSUSPEND_REASON_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13SUSPEND_REASON_GATE\x10\x01\x12\x1d\n" +
@@ -5160,180 +5241,182 @@ func file_loom_v1_orchestration_proto_rawDescGZIP() []byte {
 	return file_loom_v1_orchestration_proto_rawDescData
 }
 
-var file_loom_v1_orchestration_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_loom_v1_orchestration_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
 var file_loom_v1_orchestration_proto_msgTypes = make([]protoimpl.MessageInfo, 61)
 var file_loom_v1_orchestration_proto_goTypes = []any{
 	(GateTimeoutAction)(0),           // 0: loom.v1.GateTimeoutAction
 	(GateAction)(0),                  // 1: loom.v1.GateAction
 	(MergeStrategy)(0),               // 2: loom.v1.MergeStrategy
 	(ScheduledSessionMode)(0),        // 3: loom.v1.ScheduledSessionMode
-	(SuspendReason)(0),               // 4: loom.v1.SuspendReason
-	(*WorkflowPattern)(nil),          // 5: loom.v1.WorkflowPattern
-	(*DebatePattern)(nil),            // 6: loom.v1.DebatePattern
-	(*ForkJoinPattern)(nil),          // 7: loom.v1.ForkJoinPattern
-	(*PipelinePattern)(nil),          // 8: loom.v1.PipelinePattern
-	(*PipelineStage)(nil),            // 9: loom.v1.PipelineStage
-	(*HITLGate)(nil),                 // 10: loom.v1.HITLGate
-	(*HITLGateRequest)(nil),          // 11: loom.v1.HITLGateRequest
-	(*GateDecision)(nil),             // 12: loom.v1.GateDecision
-	(*WorkflowCheckpoint)(nil),       // 13: loom.v1.WorkflowCheckpoint
-	(*CheckpointStageSnapshot)(nil),  // 14: loom.v1.CheckpointStageSnapshot
-	(*CheckpointMemoryEntry)(nil),    // 15: loom.v1.CheckpointMemoryEntry
-	(*IterativeWorkflowPattern)(nil), // 16: loom.v1.IterativeWorkflowPattern
-	(*RestartPolicy)(nil),            // 17: loom.v1.RestartPolicy
-	(*RestartRequest)(nil),           // 18: loom.v1.RestartRequest
-	(*RestartResponse)(nil),          // 19: loom.v1.RestartResponse
-	(*ParallelPattern)(nil),          // 20: loom.v1.ParallelPattern
-	(*AgentTask)(nil),                // 21: loom.v1.AgentTask
-	(*LevelingRung)(nil),             // 22: loom.v1.LevelingRung
-	(*LevelingTierPolicy)(nil),       // 23: loom.v1.LevelingTierPolicy
-	(*LevelingPolicy)(nil),           // 24: loom.v1.LevelingPolicy
-	(*ConditionalPattern)(nil),       // 25: loom.v1.ConditionalPattern
-	(*WorkflowResult)(nil),           // 26: loom.v1.WorkflowResult
-	(*DebateResult)(nil),             // 27: loom.v1.DebateResult
-	(*AgentResult)(nil),              // 28: loom.v1.AgentResult
-	(*AgentExecutionCost)(nil),       // 29: loom.v1.AgentExecutionCost
-	(*WorkflowCost)(nil),             // 30: loom.v1.WorkflowCost
-	(*WorkflowExecution)(nil),        // 31: loom.v1.WorkflowExecution
-	(*ExecuteWorkflowRequest)(nil),   // 32: loom.v1.ExecuteWorkflowRequest
-	(*WorkflowSummary)(nil),          // 33: loom.v1.WorkflowSummary
-	(*ListWorkflowsRequest)(nil),     // 34: loom.v1.ListWorkflowsRequest
-	(*ListWorkflowsResponse)(nil),    // 35: loom.v1.ListWorkflowsResponse
-	(*ExecuteWorkflowResponse)(nil),  // 36: loom.v1.ExecuteWorkflowResponse
-	(*ScheduleConfig)(nil),           // 37: loom.v1.ScheduleConfig
-	(*ScheduledWorkflow)(nil),        // 38: loom.v1.ScheduledWorkflow
-	(*ScheduleStats)(nil),            // 39: loom.v1.ScheduleStats
-	(*StateMachinePattern)(nil),      // 40: loom.v1.StateMachinePattern
-	(*SignalFields)(nil),             // 41: loom.v1.SignalFields
-	(*WorkflowState)(nil),            // 42: loom.v1.WorkflowState
-	(*AgentState)(nil),               // 43: loom.v1.AgentState
-	(*ToolState)(nil),                // 44: loom.v1.ToolState
-	(*DelegateState)(nil),            // 45: loom.v1.DelegateState
-	(*Transition)(nil),               // 46: loom.v1.Transition
-	nil,                              // 47: loom.v1.WorkflowCheckpoint.ModelsUsedEntry
-	nil,                              // 48: loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
-	nil,                              // 49: loom.v1.WorkflowCheckpoint.VarsEntry
-	nil,                              // 50: loom.v1.CheckpointMemoryEntry.MetadataEntry
-	nil,                              // 51: loom.v1.RestartRequest.ParametersEntry
-	nil,                              // 52: loom.v1.AgentTask.MetadataEntry
-	nil,                              // 53: loom.v1.LevelingPolicy.TierPoliciesEntry
-	nil,                              // 54: loom.v1.ConditionalPattern.BranchesEntry
-	nil,                              // 55: loom.v1.WorkflowResult.MetadataEntry
-	nil,                              // 56: loom.v1.WorkflowResult.ModelsUsedEntry
-	nil,                              // 57: loom.v1.AgentResult.MetadataEntry
-	nil,                              // 58: loom.v1.WorkflowCost.AgentCostsUsdEntry
-	nil,                              // 59: loom.v1.ExecuteWorkflowRequest.VariablesEntry
-	nil,                              // 60: loom.v1.ScheduleConfig.VariablesEntry
-	nil,                              // 61: loom.v1.StateMachinePattern.StatesEntry
-	nil,                              // 62: loom.v1.StateMachinePattern.SignalFieldsEntry
-	nil,                              // 63: loom.v1.WorkflowState.RouteEntry
-	nil,                              // 64: loom.v1.ToolState.ParamsEntry
-	nil,                              // 65: loom.v1.DelegateState.VarsEntry
-	(*SwarmPattern)(nil),             // 66: loom.v1.SwarmPattern
-	(*PairProgrammingPattern)(nil),   // 67: loom.v1.PairProgrammingPattern
-	(*TeacherStudentPattern)(nil),    // 68: loom.v1.TeacherStudentPattern
-	(*OutputPolicy)(nil),             // 69: loom.v1.OutputPolicy
-	(*OutputRetryPolicy)(nil),        // 70: loom.v1.OutputRetryPolicy
-	(LLMRole)(0),                     // 71: loom.v1.LLMRole
-	(*SwarmResult)(nil),              // 72: loom.v1.SwarmResult
-	(*PairProgrammingResult)(nil),    // 73: loom.v1.PairProgrammingResult
-	(*TeacherStudentResult)(nil),     // 74: loom.v1.TeacherStudentResult
-	(*CollaborationMetrics)(nil),     // 75: loom.v1.CollaborationMetrics
-	(*DebateRound)(nil),              // 76: loom.v1.DebateRound
-	(*structpb.Struct)(nil),          // 77: google.protobuf.Struct
+	(ToolRouteOn)(0),                 // 4: loom.v1.ToolRouteOn
+	(SuspendReason)(0),               // 5: loom.v1.SuspendReason
+	(*WorkflowPattern)(nil),          // 6: loom.v1.WorkflowPattern
+	(*DebatePattern)(nil),            // 7: loom.v1.DebatePattern
+	(*ForkJoinPattern)(nil),          // 8: loom.v1.ForkJoinPattern
+	(*PipelinePattern)(nil),          // 9: loom.v1.PipelinePattern
+	(*PipelineStage)(nil),            // 10: loom.v1.PipelineStage
+	(*HITLGate)(nil),                 // 11: loom.v1.HITLGate
+	(*HITLGateRequest)(nil),          // 12: loom.v1.HITLGateRequest
+	(*GateDecision)(nil),             // 13: loom.v1.GateDecision
+	(*WorkflowCheckpoint)(nil),       // 14: loom.v1.WorkflowCheckpoint
+	(*CheckpointStageSnapshot)(nil),  // 15: loom.v1.CheckpointStageSnapshot
+	(*CheckpointMemoryEntry)(nil),    // 16: loom.v1.CheckpointMemoryEntry
+	(*IterativeWorkflowPattern)(nil), // 17: loom.v1.IterativeWorkflowPattern
+	(*RestartPolicy)(nil),            // 18: loom.v1.RestartPolicy
+	(*RestartRequest)(nil),           // 19: loom.v1.RestartRequest
+	(*RestartResponse)(nil),          // 20: loom.v1.RestartResponse
+	(*ParallelPattern)(nil),          // 21: loom.v1.ParallelPattern
+	(*AgentTask)(nil),                // 22: loom.v1.AgentTask
+	(*LevelingRung)(nil),             // 23: loom.v1.LevelingRung
+	(*LevelingTierPolicy)(nil),       // 24: loom.v1.LevelingTierPolicy
+	(*LevelingPolicy)(nil),           // 25: loom.v1.LevelingPolicy
+	(*ConditionalPattern)(nil),       // 26: loom.v1.ConditionalPattern
+	(*WorkflowResult)(nil),           // 27: loom.v1.WorkflowResult
+	(*DebateResult)(nil),             // 28: loom.v1.DebateResult
+	(*AgentResult)(nil),              // 29: loom.v1.AgentResult
+	(*AgentExecutionCost)(nil),       // 30: loom.v1.AgentExecutionCost
+	(*WorkflowCost)(nil),             // 31: loom.v1.WorkflowCost
+	(*WorkflowExecution)(nil),        // 32: loom.v1.WorkflowExecution
+	(*ExecuteWorkflowRequest)(nil),   // 33: loom.v1.ExecuteWorkflowRequest
+	(*WorkflowSummary)(nil),          // 34: loom.v1.WorkflowSummary
+	(*ListWorkflowsRequest)(nil),     // 35: loom.v1.ListWorkflowsRequest
+	(*ListWorkflowsResponse)(nil),    // 36: loom.v1.ListWorkflowsResponse
+	(*ExecuteWorkflowResponse)(nil),  // 37: loom.v1.ExecuteWorkflowResponse
+	(*ScheduleConfig)(nil),           // 38: loom.v1.ScheduleConfig
+	(*ScheduledWorkflow)(nil),        // 39: loom.v1.ScheduledWorkflow
+	(*ScheduleStats)(nil),            // 40: loom.v1.ScheduleStats
+	(*StateMachinePattern)(nil),      // 41: loom.v1.StateMachinePattern
+	(*SignalFields)(nil),             // 42: loom.v1.SignalFields
+	(*WorkflowState)(nil),            // 43: loom.v1.WorkflowState
+	(*AgentState)(nil),               // 44: loom.v1.AgentState
+	(*ToolState)(nil),                // 45: loom.v1.ToolState
+	(*DelegateState)(nil),            // 46: loom.v1.DelegateState
+	(*Transition)(nil),               // 47: loom.v1.Transition
+	nil,                              // 48: loom.v1.WorkflowCheckpoint.ModelsUsedEntry
+	nil,                              // 49: loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
+	nil,                              // 50: loom.v1.WorkflowCheckpoint.VarsEntry
+	nil,                              // 51: loom.v1.CheckpointMemoryEntry.MetadataEntry
+	nil,                              // 52: loom.v1.RestartRequest.ParametersEntry
+	nil,                              // 53: loom.v1.AgentTask.MetadataEntry
+	nil,                              // 54: loom.v1.LevelingPolicy.TierPoliciesEntry
+	nil,                              // 55: loom.v1.ConditionalPattern.BranchesEntry
+	nil,                              // 56: loom.v1.WorkflowResult.MetadataEntry
+	nil,                              // 57: loom.v1.WorkflowResult.ModelsUsedEntry
+	nil,                              // 58: loom.v1.AgentResult.MetadataEntry
+	nil,                              // 59: loom.v1.WorkflowCost.AgentCostsUsdEntry
+	nil,                              // 60: loom.v1.ExecuteWorkflowRequest.VariablesEntry
+	nil,                              // 61: loom.v1.ScheduleConfig.VariablesEntry
+	nil,                              // 62: loom.v1.StateMachinePattern.StatesEntry
+	nil,                              // 63: loom.v1.StateMachinePattern.SignalFieldsEntry
+	nil,                              // 64: loom.v1.WorkflowState.RouteEntry
+	nil,                              // 65: loom.v1.ToolState.ParamsEntry
+	nil,                              // 66: loom.v1.DelegateState.VarsEntry
+	(*SwarmPattern)(nil),             // 67: loom.v1.SwarmPattern
+	(*PairProgrammingPattern)(nil),   // 68: loom.v1.PairProgrammingPattern
+	(*TeacherStudentPattern)(nil),    // 69: loom.v1.TeacherStudentPattern
+	(*OutputPolicy)(nil),             // 70: loom.v1.OutputPolicy
+	(*OutputRetryPolicy)(nil),        // 71: loom.v1.OutputRetryPolicy
+	(LLMRole)(0),                     // 72: loom.v1.LLMRole
+	(*SwarmResult)(nil),              // 73: loom.v1.SwarmResult
+	(*PairProgrammingResult)(nil),    // 74: loom.v1.PairProgrammingResult
+	(*TeacherStudentResult)(nil),     // 75: loom.v1.TeacherStudentResult
+	(*CollaborationMetrics)(nil),     // 76: loom.v1.CollaborationMetrics
+	(*DebateRound)(nil),              // 77: loom.v1.DebateRound
+	(*structpb.Struct)(nil),          // 78: google.protobuf.Struct
 }
 var file_loom_v1_orchestration_proto_depIdxs = []int32{
-	6,  // 0: loom.v1.WorkflowPattern.debate:type_name -> loom.v1.DebatePattern
-	7,  // 1: loom.v1.WorkflowPattern.fork_join:type_name -> loom.v1.ForkJoinPattern
-	8,  // 2: loom.v1.WorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
-	20, // 3: loom.v1.WorkflowPattern.parallel:type_name -> loom.v1.ParallelPattern
-	25, // 4: loom.v1.WorkflowPattern.conditional:type_name -> loom.v1.ConditionalPattern
-	66, // 5: loom.v1.WorkflowPattern.swarm:type_name -> loom.v1.SwarmPattern
-	67, // 6: loom.v1.WorkflowPattern.pair_programming:type_name -> loom.v1.PairProgrammingPattern
-	68, // 7: loom.v1.WorkflowPattern.teacher_student:type_name -> loom.v1.TeacherStudentPattern
-	16, // 8: loom.v1.WorkflowPattern.iterative:type_name -> loom.v1.IterativeWorkflowPattern
-	40, // 9: loom.v1.WorkflowPattern.state_machine:type_name -> loom.v1.StateMachinePattern
+	7,  // 0: loom.v1.WorkflowPattern.debate:type_name -> loom.v1.DebatePattern
+	8,  // 1: loom.v1.WorkflowPattern.fork_join:type_name -> loom.v1.ForkJoinPattern
+	9,  // 2: loom.v1.WorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
+	21, // 3: loom.v1.WorkflowPattern.parallel:type_name -> loom.v1.ParallelPattern
+	26, // 4: loom.v1.WorkflowPattern.conditional:type_name -> loom.v1.ConditionalPattern
+	67, // 5: loom.v1.WorkflowPattern.swarm:type_name -> loom.v1.SwarmPattern
+	68, // 6: loom.v1.WorkflowPattern.pair_programming:type_name -> loom.v1.PairProgrammingPattern
+	69, // 7: loom.v1.WorkflowPattern.teacher_student:type_name -> loom.v1.TeacherStudentPattern
+	17, // 8: loom.v1.WorkflowPattern.iterative:type_name -> loom.v1.IterativeWorkflowPattern
+	41, // 9: loom.v1.WorkflowPattern.state_machine:type_name -> loom.v1.StateMachinePattern
 	2,  // 10: loom.v1.DebatePattern.merge_strategy:type_name -> loom.v1.MergeStrategy
 	2,  // 11: loom.v1.ForkJoinPattern.merge_strategy:type_name -> loom.v1.MergeStrategy
-	69, // 12: loom.v1.ForkJoinPattern.agent_output_policy:type_name -> loom.v1.OutputPolicy
-	9,  // 13: loom.v1.PipelinePattern.stages:type_name -> loom.v1.PipelineStage
-	70, // 14: loom.v1.PipelineStage.retry_policy:type_name -> loom.v1.OutputRetryPolicy
-	69, // 15: loom.v1.PipelineStage.output_policy:type_name -> loom.v1.OutputPolicy
-	10, // 16: loom.v1.PipelineStage.hitl_gate:type_name -> loom.v1.HITLGate
-	24, // 17: loom.v1.PipelineStage.leveling_policy:type_name -> loom.v1.LevelingPolicy
+	70, // 12: loom.v1.ForkJoinPattern.agent_output_policy:type_name -> loom.v1.OutputPolicy
+	10, // 13: loom.v1.PipelinePattern.stages:type_name -> loom.v1.PipelineStage
+	71, // 14: loom.v1.PipelineStage.retry_policy:type_name -> loom.v1.OutputRetryPolicy
+	70, // 15: loom.v1.PipelineStage.output_policy:type_name -> loom.v1.OutputPolicy
+	11, // 16: loom.v1.PipelineStage.hitl_gate:type_name -> loom.v1.HITLGate
+	25, // 17: loom.v1.PipelineStage.leveling_policy:type_name -> loom.v1.LevelingPolicy
 	0,  // 18: loom.v1.HITLGate.on_timeout:type_name -> loom.v1.GateTimeoutAction
 	1,  // 19: loom.v1.GateDecision.action:type_name -> loom.v1.GateAction
-	14, // 20: loom.v1.WorkflowCheckpoint.stage_snapshots:type_name -> loom.v1.CheckpointStageSnapshot
-	28, // 21: loom.v1.WorkflowCheckpoint.all_results:type_name -> loom.v1.AgentResult
-	47, // 22: loom.v1.WorkflowCheckpoint.models_used:type_name -> loom.v1.WorkflowCheckpoint.ModelsUsedEntry
-	48, // 23: loom.v1.WorkflowCheckpoint.gate_revision_counts:type_name -> loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
-	11, // 24: loom.v1.WorkflowCheckpoint.pending_gate:type_name -> loom.v1.HITLGateRequest
-	15, // 25: loom.v1.WorkflowCheckpoint.shared_memory:type_name -> loom.v1.CheckpointMemoryEntry
-	4,  // 26: loom.v1.WorkflowCheckpoint.suspend_reason:type_name -> loom.v1.SuspendReason
-	13, // 27: loom.v1.WorkflowCheckpoint.nested_checkpoint:type_name -> loom.v1.WorkflowCheckpoint
-	49, // 28: loom.v1.WorkflowCheckpoint.vars:type_name -> loom.v1.WorkflowCheckpoint.VarsEntry
-	50, // 29: loom.v1.CheckpointMemoryEntry.metadata:type_name -> loom.v1.CheckpointMemoryEntry.MetadataEntry
-	8,  // 30: loom.v1.IterativeWorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
-	17, // 31: loom.v1.IterativeWorkflowPattern.restart_policy:type_name -> loom.v1.RestartPolicy
-	51, // 32: loom.v1.RestartRequest.parameters:type_name -> loom.v1.RestartRequest.ParametersEntry
-	21, // 33: loom.v1.ParallelPattern.tasks:type_name -> loom.v1.AgentTask
+	15, // 20: loom.v1.WorkflowCheckpoint.stage_snapshots:type_name -> loom.v1.CheckpointStageSnapshot
+	29, // 21: loom.v1.WorkflowCheckpoint.all_results:type_name -> loom.v1.AgentResult
+	48, // 22: loom.v1.WorkflowCheckpoint.models_used:type_name -> loom.v1.WorkflowCheckpoint.ModelsUsedEntry
+	49, // 23: loom.v1.WorkflowCheckpoint.gate_revision_counts:type_name -> loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
+	12, // 24: loom.v1.WorkflowCheckpoint.pending_gate:type_name -> loom.v1.HITLGateRequest
+	16, // 25: loom.v1.WorkflowCheckpoint.shared_memory:type_name -> loom.v1.CheckpointMemoryEntry
+	5,  // 26: loom.v1.WorkflowCheckpoint.suspend_reason:type_name -> loom.v1.SuspendReason
+	14, // 27: loom.v1.WorkflowCheckpoint.nested_checkpoint:type_name -> loom.v1.WorkflowCheckpoint
+	50, // 28: loom.v1.WorkflowCheckpoint.vars:type_name -> loom.v1.WorkflowCheckpoint.VarsEntry
+	51, // 29: loom.v1.CheckpointMemoryEntry.metadata:type_name -> loom.v1.CheckpointMemoryEntry.MetadataEntry
+	9,  // 30: loom.v1.IterativeWorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
+	18, // 31: loom.v1.IterativeWorkflowPattern.restart_policy:type_name -> loom.v1.RestartPolicy
+	52, // 32: loom.v1.RestartRequest.parameters:type_name -> loom.v1.RestartRequest.ParametersEntry
+	22, // 33: loom.v1.ParallelPattern.tasks:type_name -> loom.v1.AgentTask
 	2,  // 34: loom.v1.ParallelPattern.merge_strategy:type_name -> loom.v1.MergeStrategy
-	52, // 35: loom.v1.AgentTask.metadata:type_name -> loom.v1.AgentTask.MetadataEntry
-	69, // 36: loom.v1.AgentTask.output_policy:type_name -> loom.v1.OutputPolicy
-	24, // 37: loom.v1.AgentTask.leveling_policy:type_name -> loom.v1.LevelingPolicy
-	71, // 38: loom.v1.LevelingRung.role:type_name -> loom.v1.LLMRole
-	22, // 39: loom.v1.LevelingPolicy.ladder:type_name -> loom.v1.LevelingRung
-	53, // 40: loom.v1.LevelingPolicy.tier_policies:type_name -> loom.v1.LevelingPolicy.TierPoliciesEntry
-	54, // 41: loom.v1.ConditionalPattern.branches:type_name -> loom.v1.ConditionalPattern.BranchesEntry
-	5,  // 42: loom.v1.ConditionalPattern.default_branch:type_name -> loom.v1.WorkflowPattern
-	70, // 43: loom.v1.ConditionalPattern.retry_policy:type_name -> loom.v1.OutputRetryPolicy
-	28, // 44: loom.v1.WorkflowResult.agent_results:type_name -> loom.v1.AgentResult
-	55, // 45: loom.v1.WorkflowResult.metadata:type_name -> loom.v1.WorkflowResult.MetadataEntry
-	30, // 46: loom.v1.WorkflowResult.cost:type_name -> loom.v1.WorkflowCost
-	27, // 47: loom.v1.WorkflowResult.debate_result:type_name -> loom.v1.DebateResult
-	72, // 48: loom.v1.WorkflowResult.swarm_result:type_name -> loom.v1.SwarmResult
-	73, // 49: loom.v1.WorkflowResult.pair_programming_result:type_name -> loom.v1.PairProgrammingResult
-	74, // 50: loom.v1.WorkflowResult.teacher_student_result:type_name -> loom.v1.TeacherStudentResult
-	75, // 51: loom.v1.WorkflowResult.metrics:type_name -> loom.v1.CollaborationMetrics
-	56, // 52: loom.v1.WorkflowResult.models_used:type_name -> loom.v1.WorkflowResult.ModelsUsedEntry
-	76, // 53: loom.v1.DebateResult.rounds:type_name -> loom.v1.DebateRound
-	57, // 54: loom.v1.AgentResult.metadata:type_name -> loom.v1.AgentResult.MetadataEntry
-	29, // 55: loom.v1.AgentResult.cost:type_name -> loom.v1.AgentExecutionCost
-	58, // 56: loom.v1.WorkflowCost.agent_costs_usd:type_name -> loom.v1.WorkflowCost.AgentCostsUsdEntry
-	5,  // 57: loom.v1.WorkflowExecution.pattern:type_name -> loom.v1.WorkflowPattern
-	26, // 58: loom.v1.WorkflowExecution.result:type_name -> loom.v1.WorkflowResult
-	5,  // 59: loom.v1.ExecuteWorkflowRequest.pattern:type_name -> loom.v1.WorkflowPattern
-	59, // 60: loom.v1.ExecuteWorkflowRequest.variables:type_name -> loom.v1.ExecuteWorkflowRequest.VariablesEntry
-	33, // 61: loom.v1.ListWorkflowsResponse.workflows:type_name -> loom.v1.WorkflowSummary
-	26, // 62: loom.v1.ExecuteWorkflowResponse.result:type_name -> loom.v1.WorkflowResult
-	60, // 63: loom.v1.ScheduleConfig.variables:type_name -> loom.v1.ScheduleConfig.VariablesEntry
+	53, // 35: loom.v1.AgentTask.metadata:type_name -> loom.v1.AgentTask.MetadataEntry
+	70, // 36: loom.v1.AgentTask.output_policy:type_name -> loom.v1.OutputPolicy
+	25, // 37: loom.v1.AgentTask.leveling_policy:type_name -> loom.v1.LevelingPolicy
+	72, // 38: loom.v1.LevelingRung.role:type_name -> loom.v1.LLMRole
+	23, // 39: loom.v1.LevelingPolicy.ladder:type_name -> loom.v1.LevelingRung
+	54, // 40: loom.v1.LevelingPolicy.tier_policies:type_name -> loom.v1.LevelingPolicy.TierPoliciesEntry
+	55, // 41: loom.v1.ConditionalPattern.branches:type_name -> loom.v1.ConditionalPattern.BranchesEntry
+	6,  // 42: loom.v1.ConditionalPattern.default_branch:type_name -> loom.v1.WorkflowPattern
+	71, // 43: loom.v1.ConditionalPattern.retry_policy:type_name -> loom.v1.OutputRetryPolicy
+	29, // 44: loom.v1.WorkflowResult.agent_results:type_name -> loom.v1.AgentResult
+	56, // 45: loom.v1.WorkflowResult.metadata:type_name -> loom.v1.WorkflowResult.MetadataEntry
+	31, // 46: loom.v1.WorkflowResult.cost:type_name -> loom.v1.WorkflowCost
+	28, // 47: loom.v1.WorkflowResult.debate_result:type_name -> loom.v1.DebateResult
+	73, // 48: loom.v1.WorkflowResult.swarm_result:type_name -> loom.v1.SwarmResult
+	74, // 49: loom.v1.WorkflowResult.pair_programming_result:type_name -> loom.v1.PairProgrammingResult
+	75, // 50: loom.v1.WorkflowResult.teacher_student_result:type_name -> loom.v1.TeacherStudentResult
+	76, // 51: loom.v1.WorkflowResult.metrics:type_name -> loom.v1.CollaborationMetrics
+	57, // 52: loom.v1.WorkflowResult.models_used:type_name -> loom.v1.WorkflowResult.ModelsUsedEntry
+	77, // 53: loom.v1.DebateResult.rounds:type_name -> loom.v1.DebateRound
+	58, // 54: loom.v1.AgentResult.metadata:type_name -> loom.v1.AgentResult.MetadataEntry
+	30, // 55: loom.v1.AgentResult.cost:type_name -> loom.v1.AgentExecutionCost
+	59, // 56: loom.v1.WorkflowCost.agent_costs_usd:type_name -> loom.v1.WorkflowCost.AgentCostsUsdEntry
+	6,  // 57: loom.v1.WorkflowExecution.pattern:type_name -> loom.v1.WorkflowPattern
+	27, // 58: loom.v1.WorkflowExecution.result:type_name -> loom.v1.WorkflowResult
+	6,  // 59: loom.v1.ExecuteWorkflowRequest.pattern:type_name -> loom.v1.WorkflowPattern
+	60, // 60: loom.v1.ExecuteWorkflowRequest.variables:type_name -> loom.v1.ExecuteWorkflowRequest.VariablesEntry
+	34, // 61: loom.v1.ListWorkflowsResponse.workflows:type_name -> loom.v1.WorkflowSummary
+	27, // 62: loom.v1.ExecuteWorkflowResponse.result:type_name -> loom.v1.WorkflowResult
+	61, // 63: loom.v1.ScheduleConfig.variables:type_name -> loom.v1.ScheduleConfig.VariablesEntry
 	3,  // 64: loom.v1.ScheduleConfig.session_mode:type_name -> loom.v1.ScheduledSessionMode
-	5,  // 65: loom.v1.ScheduledWorkflow.pattern:type_name -> loom.v1.WorkflowPattern
-	37, // 66: loom.v1.ScheduledWorkflow.schedule:type_name -> loom.v1.ScheduleConfig
-	39, // 67: loom.v1.ScheduledWorkflow.stats:type_name -> loom.v1.ScheduleStats
-	61, // 68: loom.v1.StateMachinePattern.states:type_name -> loom.v1.StateMachinePattern.StatesEntry
-	62, // 69: loom.v1.StateMachinePattern.signal_fields:type_name -> loom.v1.StateMachinePattern.SignalFieldsEntry
-	43, // 70: loom.v1.WorkflowState.agent:type_name -> loom.v1.AgentState
-	44, // 71: loom.v1.WorkflowState.tool:type_name -> loom.v1.ToolState
-	45, // 72: loom.v1.WorkflowState.delegate:type_name -> loom.v1.DelegateState
-	63, // 73: loom.v1.WorkflowState.route:type_name -> loom.v1.WorkflowState.RouteEntry
-	10, // 74: loom.v1.WorkflowState.hitl_gate:type_name -> loom.v1.HITLGate
-	64, // 75: loom.v1.ToolState.params:type_name -> loom.v1.ToolState.ParamsEntry
-	77, // 76: loom.v1.ToolState.args:type_name -> google.protobuf.Struct
-	5,  // 77: loom.v1.DelegateState.workflow:type_name -> loom.v1.WorkflowPattern
-	65, // 78: loom.v1.DelegateState.vars:type_name -> loom.v1.DelegateState.VarsEntry
-	44, // 79: loom.v1.Transition.next_tool:type_name -> loom.v1.ToolState
-	44, // 80: loom.v1.Transition.hook:type_name -> loom.v1.ToolState
-	23, // 81: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
-	5,  // 82: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
-	42, // 83: loom.v1.StateMachinePattern.StatesEntry.value:type_name -> loom.v1.WorkflowState
-	41, // 84: loom.v1.StateMachinePattern.SignalFieldsEntry.value:type_name -> loom.v1.SignalFields
-	46, // 85: loom.v1.WorkflowState.RouteEntry.value:type_name -> loom.v1.Transition
-	86, // [86:86] is the sub-list for method output_type
-	86, // [86:86] is the sub-list for method input_type
-	86, // [86:86] is the sub-list for extension type_name
-	86, // [86:86] is the sub-list for extension extendee
-	0,  // [0:86] is the sub-list for field type_name
+	6,  // 65: loom.v1.ScheduledWorkflow.pattern:type_name -> loom.v1.WorkflowPattern
+	38, // 66: loom.v1.ScheduledWorkflow.schedule:type_name -> loom.v1.ScheduleConfig
+	40, // 67: loom.v1.ScheduledWorkflow.stats:type_name -> loom.v1.ScheduleStats
+	62, // 68: loom.v1.StateMachinePattern.states:type_name -> loom.v1.StateMachinePattern.StatesEntry
+	63, // 69: loom.v1.StateMachinePattern.signal_fields:type_name -> loom.v1.StateMachinePattern.SignalFieldsEntry
+	44, // 70: loom.v1.WorkflowState.agent:type_name -> loom.v1.AgentState
+	45, // 71: loom.v1.WorkflowState.tool:type_name -> loom.v1.ToolState
+	46, // 72: loom.v1.WorkflowState.delegate:type_name -> loom.v1.DelegateState
+	64, // 73: loom.v1.WorkflowState.route:type_name -> loom.v1.WorkflowState.RouteEntry
+	11, // 74: loom.v1.WorkflowState.hitl_gate:type_name -> loom.v1.HITLGate
+	65, // 75: loom.v1.ToolState.params:type_name -> loom.v1.ToolState.ParamsEntry
+	78, // 76: loom.v1.ToolState.args:type_name -> google.protobuf.Struct
+	4,  // 77: loom.v1.ToolState.route_on:type_name -> loom.v1.ToolRouteOn
+	6,  // 78: loom.v1.DelegateState.workflow:type_name -> loom.v1.WorkflowPattern
+	66, // 79: loom.v1.DelegateState.vars:type_name -> loom.v1.DelegateState.VarsEntry
+	45, // 80: loom.v1.Transition.next_tool:type_name -> loom.v1.ToolState
+	45, // 81: loom.v1.Transition.hook:type_name -> loom.v1.ToolState
+	24, // 82: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
+	6,  // 83: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
+	43, // 84: loom.v1.StateMachinePattern.StatesEntry.value:type_name -> loom.v1.WorkflowState
+	42, // 85: loom.v1.StateMachinePattern.SignalFieldsEntry.value:type_name -> loom.v1.SignalFields
+	47, // 86: loom.v1.WorkflowState.RouteEntry.value:type_name -> loom.v1.Transition
+	87, // [87:87] is the sub-list for method output_type
+	87, // [87:87] is the sub-list for method input_type
+	87, // [87:87] is the sub-list for extension type_name
+	87, // [87:87] is the sub-list for extension extendee
+	0,  // [0:87] is the sub-list for field type_name
 }
 
 func init() { file_loom_v1_orchestration_proto_init() }
@@ -5376,7 +5459,7 @@ func file_loom_v1_orchestration_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_loom_v1_orchestration_proto_rawDesc), len(file_loom_v1_orchestration_proto_rawDesc)),
-			NumEnums:      5,
+			NumEnums:      6,
 			NumMessages:   61,
 			NumExtensions: 0,
 			NumServices:   0,

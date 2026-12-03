@@ -610,6 +610,7 @@ func FuzzCheckStateMachineSpec(f *testing.F) {
 	f.Add("entry_state: A\nstates:\n  A: {tool: {name: q, args: {id: {$var: id, $as: number}, big: 9007199254740993, m: {1: 2}}}, route: {ok: B}}\n  B: {terminal: true}\n")
 	f.Add("entry_state: A\nstates:\n  A: {tool: {name: q, params: {a: b}, args: {$var: x, when: 2026-01-31, r: .nan}}, route: {error: B}}\n  B: {terminal: true}\n")
 	f.Add("entry_state: A\nstates:\n  A: {tool: {name: q, output_var: __x}, route: {ok: {next_state: B, hook: {name: h, output_var: \"\"}}}}\n  B: {terminal: true}\n")
+	f.Add("entry_state: A\nstates:\n  A: {tool: {name: q, route_on: status}, route: {ok: B, hitl: {next_state: B, hook: {name: h, route_on: signal}}}}\n  B: {terminal: true}\n")
 	f.Fuzz(func(t *testing.T, text string) {
 		var spec map[string]interface{}
 		if err := yaml.Unmarshal([]byte(text), &spec); err != nil {

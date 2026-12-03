@@ -242,7 +242,7 @@ var (
 		"logic_seat", "loopback_states", "bubble_signals", "signal_fields"}
 	stateKeys    = []string{"agent", "tool", "delegate", "terminal", "route", "vocab", "hitl_gate"}
 	agentKeys    = []string{"agent_id", "instructions", "session_key_suffix", "fork_of"}
-	toolKeys     = []string{"name", "params", "args", "output_var"}
+	toolKeys     = []string{"name", "params", "args", "output_var", "route_on"}
 	delegateKeys = []string{"workflow", "items_key", "dir_template", "step", "max_parallel", "min_budget_usd", "vars", "inherit"}
 	edgeKeys     = []string{"next_state", "next_tool", "checkpoint", "enter", "hook", "dismiss"}
 	gateKeys     = []string{"prompt_template", "request_type", "timeout_seconds", "revise_target_stage_id", "max_revisions", "on_timeout"}
@@ -674,11 +674,13 @@ func parseTransition(path string, raw interface{}) (*loomv1.Transition, error) {
 
 // parseToolState reads a tool invocation (a tool state's body, an edge's hook
 // or next_tool): a name, its arguments, as text (`params`) or with their
-// types (`args`, argsOf), and the variable that keeps its output
-// (`output_var`). A tool that gives both params and args, an output_var on an
-// edge's tool and an output_var that a state may not write are refused by
-// ValidateStateMachine. An output_var written as an empty string is refused
-// here: the message has no way to say that the key was given.
+// types (`args`, argsOf), the variable that keeps its output (`output_var`)
+// and what it routes on (`route_on`). A tool that gives both params and args,
+// an output_var or a route_on on an edge's tool, an output_var that a state
+// may not write and a route that route_on: status does not have are refused
+// by ValidateStateMachine. An output_var written as an empty string, and a
+// route_on that is not one of its two words, are refused here: the message
+// has no way to hold them.
 func parseToolState(raw specMap) (*loomv1.ToolState, error) {
 	if err := raw.only(toolKeys...); err != nil {
 		return nil, err
@@ -712,6 +714,16 @@ func parseToolState(raw specMap) (*loomv1.ToolState, error) {
 	}
 	if _, given := raw.value("output_var"); given && tool.OutputVar == "" {
 		return nil, specError(raw.at("output_var"), "must name a run variable; it is empty")
+	}
+	if on, given := raw.value("route_on"); given {
+		switch on {
+		case RouteOnSignal:
+			tool.RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_SIGNAL
+		case RouteOnStatus:
+			tool.RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS
+		default:
+			return nil, specError(raw.at("route_on"), "must be %s or %s, got %s", RouteOnSignal, RouteOnStatus, describeYAML(on))
+		}
 	}
 	return tool, nil
 }

@@ -35,7 +35,8 @@ import (
 // pkg/orchestration) and reads a binding with ArgBinding, so the check and
 // the engine have one rule for what a binding is. For the variable that keeps
 // its output (ToolState.output_var): the name (OutputVar) and the check of it
-// (checkOutputVar).
+// (checkOutputVar). For what it routes on (ToolState.route_on): the words of
+// the YAML key and the check of a route in status mode (checkStatusRoutes).
 
 // The keys of a variable binding in a tool's args. A mapping with ArgVarKey
 // is replaced, at the call, by the value of the run variable it names;
@@ -210,7 +211,9 @@ func ArgIndexPath(path string, i int) string { return fmt.Sprintf("%s[%d]", path
 //
 // It refuses a tool that gives both params and args, an args mapping that
 // breaks the "$" rule (checkArgs), an output_var on an edge's tool, and an
-// output_var that a state's body may not write (checkOutputVar).
+// output_var that a state's body may not write (checkOutputVar), and a
+// route_on on an edge's tool or with a value the engine does not know. What
+// route_on: status asks of the state's route is checkStatusRoutes's.
 func checkToolCall(where string, t *loomv1.ToolState, body bool) error {
 	if t == nil {
 		return nil
@@ -225,9 +228,63 @@ func checkToolCall(where string, t *loomv1.ToolState, body bool) error {
 		if t.GetOutputVar() != "" {
 			return Defectf("%s gives output_var; only the tool of a state's body keeps its output in a run variable", where)
 		}
+		if t.GetRouteOn() != loomv1.ToolRouteOn_TOOL_ROUTE_ON_UNSPECIFIED {
+			return Defectf("%s gives route_on; only the tool of a state's body routes", where)
+		}
 		return nil
 	}
+	switch t.GetRouteOn() {
+	case loomv1.ToolRouteOn_TOOL_ROUTE_ON_UNSPECIFIED, loomv1.ToolRouteOn_TOOL_ROUTE_ON_SIGNAL, loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS:
+	default:
+		return Defectf("%s route_on: must be %s or %s, got the value %d", where, RouteOnSignal, RouteOnStatus, int32(t.GetRouteOn()))
+	}
 	return checkOutputVar(where, t.GetOutputVar())
+}
+
+// The words the YAML key `route_on` of a tool takes (ToolState.route_on).
+const (
+	// RouteOnSignal routes a tool state on the signal read from its output.
+	// It is the default.
+	RouteOnSignal = "signal"
+	// RouteOnStatus routes a tool state on whether its call succeeded.
+	RouteOnStatus = "status"
+)
+
+// The route keys of a tool state that routes on its status. The engine gives
+// them (runToolState in pkg/orchestration): a call that succeeded takes
+// StatusOKRoute, and a call that failed takes StatusErrorRoute.
+const (
+	StatusOKRoute    = "ok"
+	StatusErrorRoute = "error"
+)
+
+// checkStatusRoutes refuses the route of a tool state name that routes on its
+// status (route_on: status) and whose route is not what that mode has: the
+// key StatusOKRoute, which is required, and the key StatusErrorRoute, which
+// is optional. Any other key is refused: in this mode the engine never gives
+// another word, so the edge could not be taken. It checks a state of any
+// other kind, and a tool state that routes on its signal, for nothing.
+// ValidateStateMachine calls it with the route as the definition has it,
+// before a manager's routes are added (SeatRoutes).
+func checkStatusRoutes(name string, st *loomv1.WorkflowState) error {
+	if st.GetTool().GetRouteOn() != loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS {
+		return nil
+	}
+	keys := make([]string, 0, len(st.GetRoute()))
+	for key := range st.GetRoute() {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if key != StatusOKRoute && key != StatusErrorRoute {
+			return Defectf("state %q route.%s: a tool state with route_on: %s routes %q and %q and no other word",
+				name, key, RouteOnStatus, StatusOKRoute, StatusErrorRoute)
+		}
+	}
+	if _, has := st.GetRoute()[StatusOKRoute]; !has {
+		return Defectf("state %q route: a tool state with route_on: %s needs the route %q", name, RouteOnStatus, StatusOKRoute)
+	}
+	return nil
 }
 
 // OutputVar is the run variable that keeps the output of a tool state's

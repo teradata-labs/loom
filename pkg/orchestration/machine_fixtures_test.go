@@ -74,9 +74,11 @@ type wantBody struct {
 	// variable that keeps the tool's output.
 	args      map[string]interface{}
 	outputVar string
-	delegate  *wantDelegate
-	vocab     []string
-	gate      *loomv1.HITLGate
+	// status says the tool state routes on its status (route_on: status).
+	status   bool
+	delegate *wantDelegate
+	vocab    []string
+	gate     *loomv1.HITLGate
 }
 
 // wantMachine is the whole expected content of one fixture.
@@ -192,7 +194,7 @@ var machineFixtures = map[string]wantMachine{
 		terminals: []string{"DONE", "FAILED"},
 		bodies: map[string]wantBody{
 			"FIND": {tool: "find-customer"},
-			"LOOKUP": {tool: "query-orders", outputVar: "orders", args: map[string]interface{}{
+			"LOOKUP": {tool: "query-orders", outputVar: "orders", status: true, args: map[string]interface{}{
 				"sql":    "select id, total from orders where customer_id = ? and region = ?",
 				"params": []interface{}{map[string]interface{}{"$var": "customer_id", "$as": "number"}, "{region}"},
 				"limit":  50.0,
@@ -210,8 +212,8 @@ var machineFixtures = map[string]wantMachine{
 			{"REVIEW", "reviewed"}: {target: "DONE"},
 			{"REPORT", "reported"}: {target: "FAILED"},
 		},
-		// REVIEW has no `ok` route, so a word its route does not name stops
-		// the walk. LOOKUP has one, and stops on no word.
+		// REVIEW routes on its signal, so a word its route does not name
+		// stops the walk. LOOKUP routes on its status, and stops on no word.
 		unrouted: [][2]string{{"REVIEW", "needs-person"}},
 	},
 

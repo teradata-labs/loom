@@ -289,6 +289,23 @@ output cannot write one; the engine drops it and logs a warning. A host
 keeps them, and so does a host that keeps every run's record
 (`PlaceReader` and `RecordObserver`), because a run is taken up from either.
 
+**What a tool's output can do.** A tool state routes on its signal by
+default (`route_on: signal`): the engine reads the last line of the tool's
+output for a word, and the `vars` of a signal object at its end set run
+variables, any name but the engine's. Such a tool names the route and writes
+variables, so its output is trusted as the definition's author is. A tool
+state with `route_on: status` is for a tool that returns data, for example
+the rows of a query. The engine does not read that output: it cannot name a
+route (the route is `ok` when the call succeeded and `error` when it
+failed), it cannot write a run variable (a `vars` object in it is not
+applied), and it starts no list for a delegate state. It reaches the next
+state as its message, and a run variable only through the state's own
+`output_var`, whose name is in the definition; an `output_var` holds at
+most 64 KiB. What a later state does with that text is that state's: an
+agent state reads it as a message, and a tool gets it as an argument (a
+`{$var: name}` binding in `args` puts it in whole and does not join it to
+other text).
+
 **Permission checks.** A listed tool of a remote workflow goes through the
 lending agent's admission chain and permission checker. `tools.permissions.yolo`
 does not let such a call past `disabled_tools` or `require_approval`
@@ -321,8 +338,9 @@ could answer it. An approval that was given for another call does not cover
 it. The engine treats the refusal
 as a step that could not run: the step escalates to its manager, or, with no
 manager, the run parks at that state (`SUSPEND_REASON_ERROR`) with the
-refusal as its error. A refused or denied call does not take the state's
-`error` route, which is for a call that failed. The refusal comes on `looms serve` and in a host that
+refusal as its error. On a tool state that routes on its status
+(`route_on: status`), a refused or denied call does not take the `error`
+route, which is for a call that failed. The refusal comes on `looms serve` and in a host that
 sets an admission chain; `looms workflow run` sets none. `looms serve` keeps
 no checkpoint and has no resume call, so there the run must be started again.
 A resume exists only under `looms workflow run` and `looms workflow resume`,

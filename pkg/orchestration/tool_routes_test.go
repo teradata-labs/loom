@@ -32,7 +32,8 @@ import (
 	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
-// The `ok` and `error` routes of a tool state (runToolState).
+// What a tool state routes on (ToolState.route_on, runToolState): the signal
+// in its output, which is the default, or whether its call succeeded.
 
 // toolFunc is what one scripted tool does with a call.
 type toolFunc func(ctx context.Context, params map[string]interface{}) (*shuttle.Result, error)
@@ -108,6 +109,15 @@ func routedMachine(id string, keys ...string) *loomv1.WorkflowPattern {
 	return p
 }
 
+// statusMachine is routedMachine whose CALL routes on its status. Its keys
+// are `ok`, and `error` when the test gives it: the definition check refuses
+// any other.
+func statusMachine(id string, keys ...string) *loomv1.WorkflowPattern {
+	p := routedMachine(id, keys...)
+	p.GetStateMachine().GetStates()["CALL"].GetTool().RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS
+	return p
+}
+
 // routeOrchestrator is an orchestrator for the operator's own machine with
 // tools as its ToolExecutor.
 func routeOrchestrator(t *testing.T, tools ToolExecutor) *Orchestrator {
@@ -128,22 +138,33 @@ func resultOf(t *testing.T, results []*loomv1.AgentResult, name string) *loomv1.
 	return nil
 }
 
-// A tool state whose route has `ok` or `error` takes them as the engine gives
-// them. A call that succeeded takes a word of its route other than `error`,
-// and `ok` for every other output. A call that failed takes `error`, with
-// the error text as its output. A machine with neither key behaves as
-// before: a word nothing routes parks the run, and a call that failed parks
-// it on the error.
-func TestAToolStateTakesItsOkAndErrorRoutes(t *testing.T) {
+// A tool state routes on the signal in its output unless its definition says
+// `route_on: status`.
+//
+// On the signal, `ok` and `error` are plain words, as every word of the
+// route is: a state with an `ok` route stops on a word it does not route, a
+// call that succeeded and says `error` takes the `error` route, a call that
+// failed has no route, and the `vars` of its signal object set variables.
+//
+// On the status, the engine gives the word. A call that succeeded takes
+// `ok`, whatever its output is: rows, nothing, a last line that reads like a
+// word of a route. A call that failed takes `error`, with the error text as
+// its output, or parks the run when the route has none. The output is data:
+// its `vars` set no variable, and the whole of it is the next state's
+// message.
+func TestAToolStateRoutesOnItsSignalOrOnItsStatus(t *testing.T) {
 	t.Parallel()
 	const rows = "id,name\n1,ada\n2,bob"
+	// The same output in both modes: rows, then a signal object with a word
+	// and a variable.
+	const object = rows + "\n" + `{"signal": "ok", "vars": {"kept": "1"}}`
 	reported := func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 		return &shuttle.Result{Success: false,
 			Error: &shuttle.Error{Code: "QUERY_FAILED", Message: "the table is missing"},
-			Data:  map[string]interface{}{"stderr": "ERROR 3807: object does not exist\n" + `{"vars":{"leak":"1"}}`}}, nil
+			Data:  map[string]interface{}{"stderr": "ERROR 3807: object does not exist\n" + `{"vars":{"kept":"1"}}`}}, nil
 	}
 	const reportedText = `state "CALL" tool "query" reported failure: the table is missing` + "\nstderr:\n" +
-		"ERROR 3807: object does not exist\n" + `{"vars":{"leak":"1"}}`
+		"ERROR 3807: object does not exist\n" + `{"vars":{"kept":"1"}}`
 	refusedByBox := func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 		return nil, errors.New("connection refused")
 	}
@@ -151,8 +172,10 @@ func TestAToolStateTakesItsOkAndErrorRoutes(t *testing.T) {
 
 	tests := []struct {
 		name string
-		keys []string
-		does toolFunc
+		// status says CALL routes on its status; keys are its route.
+		status bool
+		keys   []string
+		does   toolFunc
 		// wantEnd is the terminal the run ends at; "" when the run parks.
 		wantEnd  string
 		wantPark loomv1.SuspendReason
@@ -163,49 +186,66 @@ func TestAToolStateTakesItsOkAndErrorRoutes(t *testing.T) {
 		// wantOutput is CALL's output, and wantMessage what the state after
 		// CALL was entered with.
 		wantOutput, wantMessage string
+		// wantKept says the run has the variable "kept" of the output's
+		// signal object.
+		wantKept bool
 		// wantError is in the park's error.
 		wantError string
 	}{
-		{name: "rows take ok", keys: []string{okRoute, errorRoute}, does: says(rows),
+		// On the status.
+		{name: "status: rows take ok", status: true, keys: []string{okRoute, errorRoute}, does: says(rows),
 			wantEnd: "DONE", wantWord: okRoute, wantReserved: okRoute, wantOutput: rows, wantMessage: rows},
-		{name: "an empty output takes ok", keys: []string{okRoute, errorRoute}, does: says(""),
+		{name: "status: an empty output takes ok", status: true, keys: []string{okRoute}, does: says(""),
 			wantEnd: "DONE", wantWord: okRoute, wantReserved: okRoute},
-		{name: "a last line that reads error takes ok: the call succeeded", keys: []string{okRoute, errorRoute}, does: says("1 row\nerror"),
+		{name: "status: a last line that reads error takes ok", status: true, keys: []string{okRoute, errorRoute}, does: says("1 row\nerror"),
 			wantEnd: "DONE", wantWord: okRoute, wantReserved: okRoute, wantOutput: "1 row\nerror", wantMessage: "1 row\nerror"},
-		{name: "a last line that reads error takes ok when the route has ok alone", keys: []string{okRoute}, does: says("1 row\nerror"),
-			wantEnd: "DONE", wantWord: okRoute, wantReserved: okRoute, wantOutput: "1 row\nerror", wantMessage: "1 row\nerror"},
-		{name: "a last line that reads error does not take error when the route has error alone", keys: []string{errorRoute}, does: says("1 row\nerror"),
-			wantPark: loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, wantWord: errorRoute, wantOutput: "1 row\nerror"},
-		{name: "a word of the route is taken as before", keys: []string{okRoute, errorRoute, "done"}, does: says("two rows\ndone"),
-			wantEnd: "NAMED", wantWord: "done", wantOutput: "two rows\ndone", wantMessage: "two rows"},
-		{name: "the word ok that the tool says is taken as before", keys: []string{okRoute, errorRoute}, does: says("two rows\nok"),
-			wantEnd: "DONE", wantWord: okRoute, wantOutput: "two rows\nok", wantMessage: "two rows"},
-		{name: "rows park a state with neither key", keys: []string{"done"}, does: says(rows),
-			wantPark: loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, wantWord: "2,bob", wantOutput: rows},
-		{name: "rows park a state with error alone", keys: []string{errorRoute}, does: says(rows),
-			wantPark: loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, wantWord: "2,bob", wantOutput: rows},
-
-		{name: "a reported failure takes error", keys: []string{okRoute, errorRoute}, does: reported,
+		{name: "status: a last line that reads hitl takes ok", status: true, keys: []string{okRoute}, does: says("needs a look\nhitl"),
+			wantEnd: "DONE", wantWord: okRoute, wantReserved: okRoute, wantOutput: "needs a look\nhitl", wantMessage: "needs a look\nhitl"},
+		{name: "status: a last line that reads ok is data too", status: true, keys: []string{okRoute}, does: says("two rows\nok"),
+			wantEnd: "DONE", wantWord: okRoute, wantReserved: okRoute, wantOutput: "two rows\nok", wantMessage: "two rows\nok"},
+		{name: "status: a vars object in the output writes no variable", status: true, keys: []string{okRoute, errorRoute}, does: says(object),
+			wantEnd: "DONE", wantWord: okRoute, wantReserved: okRoute, wantOutput: object, wantMessage: object},
+		{name: "status: a reported failure takes error", status: true, keys: []string{okRoute, errorRoute}, does: reported,
 			wantEnd: "HANDLED", wantWord: errorRoute, wantReserved: errorRoute, wantFailed: true, wantOutput: reportedText, wantMessage: reportedText},
-		{name: "an error of the executor takes error", keys: []string{errorRoute}, does: refusedByBox,
+		{name: "status: an error of the executor takes error", status: true, keys: []string{okRoute, errorRoute}, does: refusedByBox,
 			wantEnd: "HANDLED", wantWord: errorRoute, wantReserved: errorRoute, wantFailed: true, wantOutput: refusedText, wantMessage: refusedText},
-		{name: "a deadline of the tool's own takes error: the run is not being stopped", keys: []string{okRoute, errorRoute},
+		{name: "status: a deadline of the tool's own takes error: the run is not being stopped", status: true, keys: []string{okRoute, errorRoute},
 			does: func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 				return nil, context.DeadlineExceeded
 			},
 			wantEnd: "HANDLED", wantWord: errorRoute, wantReserved: errorRoute, wantFailed: true,
 			wantOutput:  `state "CALL" tool "query" failed: context deadline exceeded`,
 			wantMessage: `state "CALL" tool "query" failed: context deadline exceeded`},
-		{name: "a failure parks a state with ok alone", keys: []string{okRoute}, does: reported,
+		{name: "status: a failure parks a state with no error route", status: true, keys: []string{okRoute}, does: reported,
 			wantPark: loomv1.SuspendReason_SUSPEND_REASON_ERROR, wantError: "the table is missing"},
-		{name: "a failure parks a state with neither key", keys: []string{"done"}, does: refusedByBox,
+
+		// On the signal: as before the keys had a meaning anywhere.
+		{name: "signal: rows park a state with an ok route", keys: []string{okRoute, errorRoute}, does: says(rows),
+			wantPark: loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, wantWord: "2,bob", wantOutput: rows},
+		{name: "signal: a state with an ok route stops on a word it does not route", keys: []string{okRoute}, does: says("needs a look\nhitl"),
+			wantPark: loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, wantWord: "hitl", wantOutput: "needs a look\nhitl"},
+		{name: "signal: the word ok is routed as any word", keys: []string{okRoute, errorRoute}, does: says("two rows\nok"),
+			wantEnd: "DONE", wantWord: okRoute, wantOutput: "two rows\nok", wantMessage: "two rows"},
+		{name: "signal: the word error of a call that succeeded is routed as any word", keys: []string{okRoute, errorRoute}, does: says("1 row\nerror"),
+			wantEnd: "HANDLED", wantWord: errorRoute, wantOutput: "1 row\nerror", wantMessage: "1 row"},
+		{name: "signal: a word of the route is taken", keys: []string{okRoute, errorRoute, "done"}, does: says("two rows\ndone"),
+			wantEnd: "NAMED", wantWord: "done", wantOutput: "two rows\ndone", wantMessage: "two rows"},
+		{name: "signal: the vars of the signal object set variables", keys: []string{okRoute, errorRoute}, does: says(object),
+			wantEnd: "DONE", wantWord: okRoute, wantOutput: object, wantMessage: rows, wantKept: true},
+		{name: "signal: a reported failure fails a state with an error route", keys: []string{okRoute, errorRoute}, does: reported,
+			wantPark: loomv1.SuspendReason_SUSPEND_REASON_ERROR, wantError: "the table is missing"},
+		{name: "signal: an error of the executor fails a state with an error route", keys: []string{errorRoute}, does: refusedByBox,
 			wantPark: loomv1.SuspendReason_SUSPEND_REASON_ERROR, wantError: "connection refused"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tools := newRouteTools(map[string]toolFunc{"query": tc.does})
-			result, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), routedMachine("routes", tc.keys...))
+			pattern := routedMachine("routes", tc.keys...)
+			if tc.status {
+				pattern = statusMachine("routes", tc.keys...)
+			}
+			result, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), pattern)
 
 			var results []*loomv1.AgentResult
 			if tc.wantEnd == "" {
@@ -227,7 +267,8 @@ func TestAToolStateTakesItsOkAndErrorRoutes(t *testing.T) {
 				assert.Equal(t, tc.wantEnd, result.GetMetadata()["terminal_state"], "the terminal says which route CALL took")
 				assert.Equal(t, "2", result.GetMetadata()["transitions"], "the move out of CALL counts as one transition")
 				assert.Zero(t, result.GetCost().GetTotalCostUsd(), "a tool state costs nothing")
-				assert.NotContains(t, result.GetMetadata()["vars"], "leak", "an error text sets no variable")
+				_, kept := varsOf(t, result.GetMetadata()["vars"])["kept"]
+				assert.Equal(t, tc.wantKept, kept, "whether the output's vars object set a variable")
 				results = result.GetAgentResults()
 				var heard []string
 				for _, word := range []string{okRoute, errorRoute, "done"} {
@@ -247,14 +288,14 @@ func TestAToolStateTakesItsOkAndErrorRoutes(t *testing.T) {
 }
 
 // refusalMachine is a machine whose agent step ASK names the lending agent
-// (so AgentTools lends its tools), and whose RUN then calls tool and routes
-// `ok` to END and `error` to HANDLED.
+// (so AgentTools lends its tools), and whose RUN then calls tool, routes on
+// its status, and routes `ok` to END and `error` to HANDLED.
 func refusalMachine(id, tool string) *loomv1.WorkflowPattern {
 	p := wrap(&loomv1.StateMachinePattern{EntryState: "ASK",
 		States: map[string]*loomv1.WorkflowState{
 			"ASK": {Body: &loomv1.WorkflowState_Agent{Agent: &loomv1.AgentState{AgentId: "lender", Instructions: "go"}},
 				Vocab: []string{"done"}, Route: map[string]*loomv1.Transition{"done": to("RUN")}},
-			"RUN": {Body: actionState(tool),
+			"RUN": {Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: tool, RouteOn: loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS}},
 				Route: map[string]*loomv1.Transition{okRoute: to("END"), errorRoute: to("HANDLED")}},
 			"END":     {Terminal: true},
 			"HANDLED": {Terminal: true},
@@ -317,9 +358,10 @@ func (v *vanishingTools) Execute(context.Context, string, map[string]interface{}
 func (v *vanishingTools) HasTool(string) bool { return !v.gone.Load() }
 
 // A refusal made before the tool runs, and a run that is being stopped, are
-// not a failed call. They keep the behaviour they had whatever the route
-// says: an `error` route does not hide a host that is set up wrong or a run
-// that is being stopped. Each row is one way a refusal is reported; the last
+// not a failed call. On a state that routes on its status they keep the
+// behaviour they have on the signal, whatever the route says: an `error`
+// route does not hide a host that is set up wrong or a run that is being
+// stopped. Each row is one way a refusal is reported; the last
 // row is the control, a tool of the same executor whose own body fails.
 func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 	t.Parallel()
@@ -337,7 +379,7 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 		}
 	}
 
-	// stoppedRun runs routedMachine with tools under ctx on a tracer, and
+	// stoppedRun runs statusMachine with tools under ctx on a tracer, and
 	// asserts that the call was read as a stopped run: the state took no
 	// reserved route, and nothing after it ran. The walk also stops between
 	// states when its context is done, so the route a stopped run took is
@@ -347,7 +389,7 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 		tracer := observability.NewMockTracer()
 		orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
 			Tracer: tracer, ToolExecutor: tools})
-		_, err := orch.ExecutePattern(ctx, routedMachine(id, okRoute, errorRoute))
+		_, err := orch.ExecutePattern(ctx, statusMachine(id, okRoute, errorRoute))
 		var parked *WorkflowSuspended
 		assert.False(t, errors.As(err, &parked), "a run that is being stopped does not park")
 		assert.Empty(t, tools.heard("see_error"), "the error route did not run")
@@ -398,7 +440,7 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 
 	t.Run("no ToolExecutor, before any state runs", func(t *testing.T) {
 		t.Parallel()
-		_, err := routeOrchestrator(t, nil).ExecutePattern(context.Background(), routedMachine("no-executor", okRoute, errorRoute))
+		_, err := routeOrchestrator(t, nil).ExecutePattern(context.Background(), statusMachine("no-executor", okRoute, errorRoute))
 		var refused *NotWalkable
 		require.ErrorAs(t, err, &refused, "the machine is refused before any state runs")
 		assert.ErrorContains(t, err, "no ToolExecutor is configured", "the refusal says why")
@@ -406,7 +448,7 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 
 	t.Run("no ToolExecutor, at the call", func(t *testing.T) {
 		t.Parallel()
-		p := routedMachine("no-executor-call", okRoute, errorRoute)
+		p := statusMachine("no-executor-call", okRoute, errorRoute)
 		e := NewStateMachineExecutor(routeOrchestrator(t, nil), p.GetStateMachine(), p.GetWorkflowId())
 		st := p.GetStateMachine().GetStates()["CALL"]
 		state := &machineState{current: "CALL", vars: map[string]string{}}
@@ -420,7 +462,7 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 		tools := newRouteTools(nil)
 		orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{RemoteTools: []string{"see_*"}}, Logger: zaptest.NewLogger(t),
 			Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
-		_, err := orch.ExecutePattern(context.Background(), routedMachine("not-listed", okRoute, errorRoute))
+		_, err := orch.ExecutePattern(context.Background(), statusMachine("not-listed", okRoute, errorRoute))
 		require.ErrorIs(t, err, ErrRemoteToolNotAllowed, "the refusal says why")
 		var refused *NotWalkable
 		assert.ErrorAs(t, err, &refused, "the machine is refused before any state runs")
@@ -432,7 +474,7 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 		tools := newRouteTools(nil)
 		orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{RemoteTools: []string{"see_*"}}, Logger: zaptest.NewLogger(t),
 			Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
-		p := routedMachine("not-listed-call", okRoute, errorRoute)
+		p := statusMachine("not-listed-call", okRoute, errorRoute)
 		e := NewStateMachineExecutor(orch, p.GetStateMachine(), p.GetWorkflowId())
 		st := p.GetStateMachine().GetStates()["CALL"]
 		state := &machineState{current: "CALL", vars: map[string]string{}}
@@ -518,7 +560,7 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 
 	t.Run("an unknown tool, at the call, that the executor reports with no sentinel", func(t *testing.T) {
 		t.Parallel()
-		_, err := routeOrchestrator(t, &vanishingTools{}).ExecutePattern(context.Background(), routedMachine("vanished", okRoute, errorRoute))
+		_, err := routeOrchestrator(t, &vanishingTools{}).ExecutePattern(context.Background(), statusMachine("vanished", okRoute, errorRoute))
 		parksOnError(t, err, "CALL", `has no tool "query"`)
 	})
 
@@ -586,11 +628,13 @@ func TestRefusalOfReadsTheMarksOfARefusal(t *testing.T) {
 	}
 }
 
-// `ok` and `error` are the engine's words for a tool state's body only. An
-// agent state that ends with `error` takes its route as a plain word, and so
-// does a delegate state whose child ended at a terminal of that name. A hook
-// and a computed destination that fail are the step's failure, as before.
-func TestOkAndErrorArePlainWordsOutsideAToolStatesBody(t *testing.T) {
+// `ok` and `error` are the engine's words for the body of a tool state that
+// routes on its status, and nowhere else. An agent state that ends with
+// `error` takes its route as a plain word, and so does a delegate state whose
+// child ended at a terminal of that name. A hook and a computed destination
+// of a state that routes on its status are not routed on theirs: one that
+// fails is the step's failure.
+func TestOkAndErrorArePlainWordsOutsideAStatusRoutedBody(t *testing.T) {
 	t.Parallel()
 
 	t.Run("an agent state", func(t *testing.T) {
@@ -636,13 +680,13 @@ func TestOkAndErrorArePlainWordsOutsideAToolStatesBody(t *testing.T) {
 		t.Run("a "+edge+" that fails", func(t *testing.T) {
 			t.Parallel()
 			tools := newRouteTools(map[string]toolFunc{
-				"query": says("two rows\ndone"),
+				"query": says("two rows"),
 				"edge": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 					return nil, errors.New("the commit was refused")
 				},
 			})
-			p := routedMachine("edge-"+edge, errorRoute, "done")
-			tr := p.GetStateMachine().GetStates()["CALL"].GetRoute()["done"]
+			p := statusMachine("edge-"+edge, okRoute, errorRoute)
+			tr := p.GetStateMachine().GetStates()["CALL"].GetRoute()[okRoute]
 			if edge == "hook" {
 				tr.Hook = &loomv1.ToolState{Tool: "edge"}
 			} else {
@@ -656,12 +700,22 @@ func TestOkAndErrorArePlainWordsOutsideAToolStatesBody(t *testing.T) {
 			assert.Empty(t, tools.heard("see_error"), "the error route did not run")
 		})
 	}
+
+	t.Run("a computed destination of a state that routes on its status is read for a state's name", func(t *testing.T) {
+		t.Parallel()
+		tools := newRouteTools(map[string]toolFunc{"query": says("two rows"), "pick": says("picked\nAFTER_ERROR")})
+		p := statusMachine("status-next-tool", okRoute, errorRoute)
+		p.GetStateMachine().GetStates()["CALL"].GetRoute()[okRoute].Target = &loomv1.Transition_NextTool{NextTool: &loomv1.ToolState{Tool: "pick"}}
+		result, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), p)
+		require.NoError(t, err, "the run ends")
+		assert.Equal(t, "HANDLED", result.GetMetadata()["terminal_state"], "the tool of the ok edge named the state to enter")
+	})
 }
 
-// In a machine with a manager, a call that failed takes the state's own
-// `error` route. Without that route it is the step's escalation, and the
-// manager hears it, as before: its word sends the walk back to the step,
-// whose second call succeeds.
+// In a machine with a manager, a call that failed takes the `error` route of
+// a state that routes on its status. Without that route it is the step's
+// escalation, and the manager hears it, as on the signal: its word sends the
+// walk back to the step, whose second call succeeds and takes `ok`.
 func TestAFailedCallTakesItsErrorRouteBeforeTheManager(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -682,6 +736,8 @@ func TestAFailedCallTakesItsErrorRouteBeforeTheManager(t *testing.T) {
 			p.WorkflowId = "managed-error"
 			sm := p.GetStateMachine()
 			sm.States["HANDLED"] = &loomv1.WorkflowState{Terminal: true}
+			sm.States["RUN"].GetTool().RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS
+			sm.States["RUN"].Route = map[string]*loomv1.Transition{okRoute: to("FIN")}
 			if tc.hasError {
 				sm.States["RUN"].Route[errorRoute] = to("HANDLED")
 			}
@@ -693,13 +749,85 @@ func TestAFailedCallTakesItsErrorRouteBeforeTheManager(t *testing.T) {
 	}
 }
 
-// A gate on a tool state is asked about the answer the engine routes: the
-// rows of a call that succeeded, or the error text of a call that failed.
-// The park's record keeps the reserved route, so the approved walk takes the
-// same route, and the next state reads the whole output.
-func TestAToolStatesReservedRouteIsKeptAcrossAGate(t *testing.T) {
+// The hook of the `ok` edge of a state that routes on its status fails, in a
+// machine with a manager. The failure is the step's escalation, as on the
+// signal: the manager is told where it came from and what stopped it, and
+// not handed the tool's output as its message.
+func TestAFailedHookOfAStatusRoutedStateGoesToTheManager(t *testing.T) {
 	t.Parallel()
-	const rows = "id\n1\n2"
+	model := &byStep{says: map[string][]string{"MANAGE": {"the box is back\n" + `{"signal":"run"}`}}}
+	tools := byTool{"bench": {}, "commit": {fails: 1}}
+	orch := routeOrchestrator(t, tools)
+	orch.RegisterAgent("boss", machineAgent(t, "boss", machineStore(t), model))
+	p := commanded("boss")
+	p.WorkflowId = "status-commit"
+	run := p.GetStateMachine().States["RUN"]
+	run.GetTool().RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS
+	run.Route = map[string]*loomv1.Transition{okRoute: {Target: &loomv1.Transition_NextState{NextState: "FIN"}, Hook: &loomv1.ToolState{Tool: "commit"}}}
+
+	_, err := orch.ExecutePattern(context.Background(), p)
+	require.NoError(t, err, "a failed commit reaches the manager, whose word runs the step and its commit again")
+	require.Equal(t, 2, tools["commit"].runs, "the manager's word ran the commit again")
+	told := model.told("MANAGE")
+	require.Len(t, told, 1, "the manager was asked once")
+	assert.Contains(t, told[0], "From: RUN", "the manager is told where the escalation came from")
+	assert.Contains(t, told[0], "RUN could not run", "the manager is told that the step could not run")
+	assert.Contains(t, told[0], "the box is unreachable", "the manager is told what stopped the commit")
+}
+
+// A list that a delegate state walks rides on the signal object of a state's
+// reply, under the field the delegate state names (takeList). The output of
+// a state that routes on its status is data and is not read as a reply, so
+// it starts no list; the same output from a state that routes on its signal
+// does.
+func TestAStatusRoutedOutputStartsNoList(t *testing.T) {
+	t.Parallel()
+	const output = `{"signal": "ok", "repos": "alpha,beta"}`
+	for _, tc := range []struct {
+		name      string
+		status    bool
+		wantWorks int
+	}{
+		{name: "on the status the delegate state gets no list", status: true, wantWorks: 0},
+		{name: "on the signal it walks the list", wantWorks: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tools := newRouteTools(map[string]toolFunc{"query": says(output), "work": says("worked\ndone")})
+			child := wrap(&loomv1.StateMachinePattern{EntryState: "WORK", States: map[string]*loomv1.WorkflowState{
+				"WORK": {Body: actionState("work"), Route: map[string]*loomv1.Transition{"done": to("DONE")}},
+				"DONE": {Terminal: true},
+			}})
+			call := &loomv1.ToolState{Tool: "query"}
+			if tc.status {
+				call.RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS
+			}
+			p := wrap(&loomv1.StateMachinePattern{EntryState: "CALL", States: map[string]*loomv1.WorkflowState{
+				"CALL": {Body: &loomv1.WorkflowState_Tool{Tool: call}, Route: map[string]*loomv1.Transition{okRoute: to("FAN")}},
+				"FAN": {Body: &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{Workflow: child, ItemsKey: "repos"}},
+					Route: map[string]*loomv1.Transition{"fanned": to("END"), "done": to("END")}},
+				"END": {Terminal: true},
+			}})
+			p.WorkflowId = "status-list"
+			result, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), p)
+			require.NoError(t, err, "the run ends")
+			assert.Equal(t, "END", result.GetMetadata()["terminal_state"], "the run ends after the delegate state")
+			assert.Len(t, tools.calls["work"], tc.wantWorks, "how many children ran")
+		})
+	}
+}
+
+// A gate on a tool state that routes on its status is asked about the answer
+// the engine routes: the output of a call that succeeded, or the error text
+// of a call that failed. The park's record keeps the reserved route, so the
+// walk that is resumed keeps the mode: it takes the same route, does not
+// read the output for a word or for variables, and the next state reads the
+// whole output.
+func TestAStatusRoutedStateKeepsItsModeAcrossAGate(t *testing.T) {
+	t.Parallel()
+	// Data that ends with a signal object: read as a reply, it would be the
+	// word `error` and a variable.
+	const rows = "id\n1\n" + `{"signal": "error", "vars": {"kept": "1"}}`
 	for _, tc := range []struct {
 		name        string
 		does        toolFunc
@@ -717,7 +845,7 @@ func TestAToolStatesReservedRouteIsKeptAcrossAGate(t *testing.T) {
 			tools := newRouteTools(map[string]toolFunc{"query": tc.does})
 			orch := routeOrchestrator(t, tools)
 			pattern := func() *loomv1.WorkflowPattern {
-				p := routedMachine("gated-"+tc.name, okRoute, errorRoute)
+				p := statusMachine("gated-"+tc.name, okRoute, errorRoute)
 				p.GetStateMachine().GetStates()["CALL"].HitlGate = &loomv1.HITLGate{PromptTemplate: "Go on? {{output}}"}
 				return p
 			}
@@ -731,17 +859,21 @@ func TestAToolStatesReservedRouteIsKeptAcrossAGate(t *testing.T) {
 			require.NoError(t, err, "the approved walk ends")
 			assert.Equal(t, tc.wantEnd, result.GetMetadata()["terminal_state"], "the approved walk takes the route the body took")
 			assert.Equal(t, []string{tc.wantMessage}, tools.heard(tc.wantSeen), "the next state reads the whole output")
+			assert.NotContains(t, varsOf(t, result.GetMetadata()["vars"]), "kept", "the resumed walk does not read the output for variables")
 			assert.Len(t, tools.heard("query"), 1, "the body does not run again")
 		})
 	}
 }
 
-// The state's span says which reserved route the engine gave, and the tool's
-// span says whether the call failed or was refused.
-func TestAReservedRouteIsOnTheSpans(t *testing.T) {
+// The span of a state that routes on its status says so, and says which
+// route the engine gave. The tool's span says whether the call failed or was
+// refused. The span of a state that routes on its signal has neither
+// attribute.
+func TestAStatusRouteIsOnTheSpans(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name         string
+		signal       bool
 		does         toolFunc
 		wantReserved string
 		wantFailed   bool
@@ -754,18 +886,28 @@ func TestAReservedRouteIsOnTheSpans(t *testing.T) {
 		{name: "a refusal", does: func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 			return nil, ErrRemoteToolNotAllowed
 		}, wantRefusal: refusalNotAllowed},
+		{name: "on the signal", signal: true, does: says("rows\nok")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tracer := observability.NewMockTracer()
 			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
 				Tracer: tracer, ToolExecutor: newRouteTools(map[string]toolFunc{"query": tc.does})})
-			_, _ = orch.ExecutePattern(context.Background(), routedMachine("spans-"+tc.name, okRoute, errorRoute))
+			pattern := statusMachine("spans-"+tc.name, okRoute, errorRoute)
+			if tc.signal {
+				pattern = routedMachine("spans-signal", okRoute, errorRoute)
+			}
+			_, _ = orch.ExecutePattern(context.Background(), pattern)
 
 			states := tracer.GetSpansByName("state_machine.state.CALL")
 			require.Len(t, states, 1, "one span of the state")
+			if tc.signal {
+				assert.NotContains(t, states[0].Attributes, "state.route_on", "a state that routes on its signal has no route_on attribute")
+			} else {
+				assert.Equal(t, routeOnStatus, states[0].Attributes["state.route_on"], "the state's span says it routes on its status")
+			}
 			if tc.wantReserved == "" {
-				assert.NotContains(t, states[0].Attributes, "state.reserved_route", "a refused call took no reserved route")
+				assert.NotContains(t, states[0].Attributes, "state.reserved_route", "the engine gave no word")
 			} else {
 				assert.Equal(t, tc.wantReserved, states[0].Attributes["state.reserved_route"], "the state's span names the reserved route")
 			}

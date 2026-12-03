@@ -58,21 +58,16 @@ func (p *parkPeerTools) Execute(_ context.Context, name string, _ map[string]int
 			<-p.bGo
 			return &shuttle.Result{Success: true, Data: "needs a look\nhitl"}, nil
 		}
-		return &shuttle.Result{Success: true, Data: "review done\nreviewed"}, nil
 	}
 	return &shuttle.Result{Success: true, Data: name + " done\nok"}, nil
 }
 
 // parkPeerPattern is overlapPattern with a REVIEW that may also stop on
-// "hitl", a word its loop does not route. Its REVIEW routes "reviewed" and
-// not "ok": a tool state whose route has "ok" takes it for every output the
-// route does not name (runToolState), so it would not stop on "hitl".
+// "hitl", a word its loop does not route.
 func parkPeerPattern() *loomv1.WorkflowPattern {
 	p := overlapPattern()
 	child := p.GetStateMachine().GetStates()["FAN"].GetDelegate().GetWorkflow()
-	review := child.GetStateMachine().GetStates()["REVIEW"]
-	review.Vocab = []string{"reviewed", "hitl"}
-	review.Route = map[string]*loomv1.Transition{"reviewed": to("CHECK")}
+	child.GetStateMachine().GetStates()["REVIEW"].Vocab = []string{"ok", "hitl"}
 	return p
 }
 

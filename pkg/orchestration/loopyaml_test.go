@@ -180,6 +180,7 @@ func assertBody(t *testing.T, stateName string, want wantBody, st *loomv1.Workfl
 			assert.Equal(t, want.args, b.GetArgs().AsMap(), "%s tool args", stateName)
 		}
 		assert.Equal(t, want.outputVar, b.GetOutputVar(), "%s tool output_var", stateName)
+		assert.Equal(t, want.status, b.GetRouteOn() == loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS, "%s tool route_on: status", stateName)
 
 	case want.delegate != nil:
 		b := st.GetDelegate()

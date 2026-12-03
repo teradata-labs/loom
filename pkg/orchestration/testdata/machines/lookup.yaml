@@ -1,6 +1,7 @@
 # A tool state bound to a plain tool: it returns rows and no signal word. It
-# takes typed arguments, keeps its output in a run variable, and routes on
-# success (`ok`) and on failure (`error`). Written by hand; see ../README.md.
+# routes on its status (`route_on: status`): `ok` when the call succeeded,
+# `error` when it failed. It takes typed arguments and keeps its output in a
+# run variable. Written by hand; see ../README.md.
 apiVersion: loom/v1
 kind: Workflow
 metadata:
@@ -26,6 +27,7 @@ spec:
             - "{region}"
           limit: 50
         output_var: orders
+        route_on: status
       route:
         ok: REVIEW
         error: REPORT
