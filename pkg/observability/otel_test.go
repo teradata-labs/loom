@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -459,6 +460,7 @@ func newInMemoryOTelTracer(t *testing.T) (*OTelTracer, *tracetest.InMemoryExport
 	provider := sdktrace.NewTracerProvider(
 		sdktrace.WithSyncer(exp), // synchronous export so spans are available immediately
 		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithIDGenerator(loomIDGenerator{}),
 	)
 	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
 	return &OTelTracer{
@@ -563,7 +565,7 @@ func TestThreeGenerationChain(t *testing.T) {
 
 func TestOTelTracerExportsParentChildLinkage(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithIDGenerator(loomIDGenerator{}))
 	tr := &OTelTracer{
 		provider: provider,
 		tracer:   provider.Tracer("loom-test"),
@@ -594,6 +596,262 @@ func TestOTelTracerExportsParentChildLinkage(t *testing.T) {
 	}
 	if childSpan.Parent.SpanID() != parentSpan.SpanContext.SpanID() {
 		t.Fatalf("child parent ID %s does not match parent span ID %s", childSpan.Parent.SpanID(), parentSpan.SpanContext.SpanID())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Exported OTel IDs and ContextWithTraceID overrides
+// ---------------------------------------------------------------------------
+
+func exportedByName(exp *tracetest.InMemoryExporter) map[string]tracetest.SpanStub {
+	byName := make(map[string]tracetest.SpanStub)
+	for _, s := range exp.GetSpans() {
+		byName[s.Name] = s
+	}
+	return byName
+}
+
+func TestStartSpan_SyncsLoomAndOTelIDs(t *testing.T) {
+	tr, exp := newInMemoryOTelTracer(t)
+
+	ctx, root := tr.StartSpan(context.Background(), "server.Weave", WithAttribute(AttrSessionID, "sess-sync"))
+	childCtx, child := tr.StartSpan(ctx, "agent.chat")
+	if got := TraceIDFromContext(ctx); got != root.TraceID {
+		t.Errorf("TraceIDFromContext(root ctx) = %s, want %s", got, root.TraceID)
+	}
+	if got := TraceIDFromContext(childCtx); got != root.TraceID {
+		t.Errorf("TraceIDFromContext(child ctx) = %s, want root trace %s", got, root.TraceID)
+	}
+	if got := child.Attributes[AttrSessionID]; got != "sess-sync" {
+		t.Errorf("child session.id = %v, want sess-sync", got)
+	}
+	tr.EndSpan(child)
+	tr.EndSpan(root)
+
+	byName := exportedByName(exp)
+	for _, loomSpan := range []*Span{root, child} {
+		stub, ok := byName[loomSpan.Name]
+		if !ok {
+			t.Fatalf("%s not exported", loomSpan.Name)
+		}
+		if len(loomSpan.TraceID) != 32 || len(loomSpan.SpanID) != 16 {
+			t.Errorf("%s: Loom IDs %q/%q, want 32-hex trace ID and 16-hex span ID", loomSpan.Name, loomSpan.TraceID, loomSpan.SpanID)
+		}
+		if got := stub.SpanContext.TraceID().String(); got != loomSpan.TraceID {
+			t.Errorf("%s: exported trace ID %s, Loom trace ID %s", loomSpan.Name, got, loomSpan.TraceID)
+		}
+		if got := stub.SpanContext.SpanID().String(); got != loomSpan.SpanID {
+			t.Errorf("%s: exported span ID %s, Loom span ID %s", loomSpan.Name, got, loomSpan.SpanID)
+		}
+	}
+	if child.ParentID != root.SpanID {
+		t.Errorf("child.ParentID = %s, want %s", child.ParentID, root.SpanID)
+	}
+	if got := byName["agent.chat"].Parent.SpanID().String(); got != root.SpanID {
+		t.Errorf("exported child parent = %s, want %s", got, root.SpanID)
+	}
+}
+
+func TestStartSpan_LateChildAfterParentEndSharesTraceID(t *testing.T) {
+	tr, exp := newInMemoryOTelTracer(t)
+
+	parentCtx, parent := tr.StartSpan(context.Background(), "agent.chat", WithAttribute(AttrSessionID, "sess-late"))
+	tr.EndSpan(parent)
+
+	_, late := tr.StartSpan(parentCtx, "graph_memory.extract")
+	tr.EndSpan(late)
+
+	byName := exportedByName(exp)
+	parentStub, lateStub := byName["agent.chat"], byName["graph_memory.extract"]
+	if lateStub.SpanContext.TraceID() != parentStub.SpanContext.TraceID() {
+		t.Errorf("late child trace %s, parent trace %s: child was split into a new trace",
+			lateStub.SpanContext.TraceID(), parentStub.SpanContext.TraceID())
+	}
+	if lateStub.Parent.SpanID() != parentStub.SpanContext.SpanID() {
+		t.Errorf("late child parent %s, want exported parent span %s",
+			lateStub.Parent.SpanID(), parentStub.SpanContext.SpanID())
+	}
+	if late.TraceID != parent.TraceID || late.ParentID != parent.SpanID {
+		t.Errorf("late child Loom IDs trace=%s parent=%s, want trace=%s parent=%s",
+			late.TraceID, late.ParentID, parent.TraceID, parent.SpanID)
+	}
+	if got := late.Attributes[AttrSessionID]; got != "sess-late" {
+		t.Errorf("late child session.id = %v, want sess-late", got)
+	}
+}
+
+func TestStartSpan_InheritsParentSessionIDConcurrently(t *testing.T) {
+	tr, _ := newInMemoryOTelTracer(t)
+	parentCtx, parent := tr.StartSpan(context.Background(), "agent.conversation_loop")
+	parent.SetAttribute(AttrSessionID, "sess-concurrent")
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			childCtx, child := tr.StartSpan(parentCtx, "graph_memory.extract")
+			if got := child.Attributes[AttrSessionID]; got != "sess-concurrent" {
+				t.Errorf("child session.id = %v, want sess-concurrent", got)
+			}
+			_, grandChild := tr.StartSpan(childCtx, SpanLLMCompletion)
+			if got := grandChild.Attributes[AttrSessionID]; got != "sess-concurrent" {
+				t.Errorf("grandchild session.id = %v, want sess-concurrent", got)
+			}
+			tr.EndSpan(grandChild)
+			tr.EndSpan(child)
+		}
+	}()
+	for i := 0; i < 1000; i++ {
+		parent.SetAttribute("conversation.turns", i)
+	}
+	wg.Wait()
+	tr.EndSpan(parent)
+}
+
+func TestStartSpan_ContextWithTraceIDOverride(t *testing.T) {
+	t.Run("valid 32-hex override becomes the trace ID of a root without parent", func(t *testing.T) {
+		tr, exp := newInMemoryOTelTracer(t)
+		const hexTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+		ctx := ContextWithTraceID(context.Background(), strings.ToUpper(hexTraceID))
+		spanCtx, root := tr.StartSpan(ctx, "server.Weave")
+		tr.EndSpan(root)
+
+		if root.TraceID != hexTraceID {
+			t.Fatalf("root.TraceID = %s, want %s", root.TraceID, hexTraceID)
+		}
+		if got := TraceIDFromContext(spanCtx); got != hexTraceID {
+			t.Fatalf("TraceIDFromContext = %s, want %s", got, hexTraceID)
+		}
+		if _, ok := root.Attributes["loom.trace_id_override"]; ok {
+			t.Fatal("valid override must not be recorded in loom.trace_id_override")
+		}
+		spans := exp.GetSpans()
+		if len(spans) != 1 {
+			t.Fatalf("exported spans = %d, want 1", len(spans))
+		}
+		if got := spans[0].SpanContext.TraceID().String(); got != hexTraceID {
+			t.Fatalf("exported TraceID = %s, want %s", got, hexTraceID)
+		}
+		if spans[0].Parent.IsValid() {
+			t.Fatalf("exported root has parent span %s (remote=%t), want invalid parent",
+				spans[0].Parent.SpanID(), spans[0].Parent.IsRemote())
+		}
+	})
+
+	for _, tc := range []struct{ name, override string }{
+		{"dashed UUID", "550e8400-e29b-41d4-a716-446655440000"},
+		{"all-zero 32-hex", "00000000000000000000000000000000"},
+		{"short hex", "4bf92f35"},
+	} {
+		t.Run(tc.name+" override is recorded and SDK assigns a valid ID", func(t *testing.T) {
+			tr, exp := newInMemoryOTelTracer(t)
+
+			ctx := ContextWithTraceID(context.Background(), tc.override)
+			_, root := tr.StartSpan(ctx, "server.Weave")
+			tr.EndSpan(root)
+
+			if root.TraceID == tc.override || len(root.TraceID) != 32 {
+				t.Fatalf("root.TraceID = %q, want a 32-hex SDK trace ID", root.TraceID)
+			}
+			if got := root.Attributes["loom.trace_id_override"]; got != tc.override {
+				t.Fatalf("loom.trace_id_override = %v, want %q", got, tc.override)
+			}
+			spans := exp.GetSpans()
+			if len(spans) != 1 {
+				t.Fatalf("exported spans = %d, want 1", len(spans))
+			}
+			if !spans[0].SpanContext.TraceID().IsValid() {
+				t.Fatal("exported trace ID is not valid")
+			}
+			if got := spans[0].SpanContext.TraceID().String(); got != root.TraceID {
+				t.Fatalf("exported TraceID = %s, want %s", got, root.TraceID)
+			}
+			if spans[0].Parent.IsValid() {
+				t.Fatal("exported root has a parent, want none")
+			}
+			if got := spanStubAttr(spans[0], "loom.trace_id_override"); got != tc.override {
+				t.Fatalf("exported loom.trace_id_override = %q, want %q", got, tc.override)
+			}
+		})
+	}
+
+	t.Run("active parent wins over ContextWithTraceID", func(t *testing.T) {
+		tr, exp := newInMemoryOTelTracer(t)
+		parentCtx, parent := tr.StartSpan(context.Background(), "server.Weave")
+		overrideCtx := ContextWithTraceID(parentCtx, "4bf92f3577b34da6a3ce929d0e0e4736")
+		_, child := tr.StartSpan(overrideCtx, "agent.chat")
+		tr.EndSpan(child)
+		tr.EndSpan(parent)
+
+		if child.TraceID != parent.TraceID || child.ParentID != parent.SpanID {
+			t.Fatalf("child trace=%s parent=%s, want trace=%s parent=%s",
+				child.TraceID, child.ParentID, parent.TraceID, parent.SpanID)
+		}
+		if _, ok := child.Attributes["loom.trace_id_override"]; ok {
+			t.Fatal("override must be ignored, not recorded, when a parent exists")
+		}
+		byName := exportedByName(exp)
+		for _, s := range byName {
+			if got := s.SpanContext.TraceID().String(); got != parent.TraceID {
+				t.Fatalf("exported %s TraceID = %s, want %s", s.Name, got, parent.TraceID)
+			}
+		}
+		if got := byName["agent.chat"].Parent.SpanID().String(); got != parent.SpanID {
+			t.Fatalf("exported child parent = %s, want %s", got, parent.SpanID)
+		}
+	})
+
+	t.Run("ended parent wins over ContextWithTraceID", func(t *testing.T) {
+		tr, exp := newInMemoryOTelTracer(t)
+		parentCtx, parent := tr.StartSpan(context.Background(), "agent.chat")
+		tr.EndSpan(parent)
+		overrideCtx := ContextWithTraceID(parentCtx, "4bf92f3577b34da6a3ce929d0e0e4736")
+		_, late := tr.StartSpan(overrideCtx, "graph_memory.extract")
+		tr.EndSpan(late)
+
+		byName := exportedByName(exp)
+		lateStub := byName["graph_memory.extract"]
+		if got := lateStub.SpanContext.TraceID().String(); got != parent.TraceID {
+			t.Fatalf("late child exported TraceID = %s, want parent trace %s", got, parent.TraceID)
+		}
+		if got := lateStub.Parent.SpanID().String(); got != parent.SpanID {
+			t.Fatalf("late child exported parent = %s, want %s", got, parent.SpanID)
+		}
+	})
+}
+
+func spanStubAttr(s tracetest.SpanStub, key string) string {
+	for _, kv := range s.Attributes {
+		if string(kv.Key) == key {
+			return kv.Value.AsString()
+		}
+	}
+	return ""
+}
+
+func TestLoomIDGenerator(t *testing.T) {
+	gen := loomIDGenerator{}
+	want, err := oteltrace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tid, sid := gen.NewIDs(context.WithValue(context.Background(), rootTraceIDOverrideKey{}, want))
+	if tid != want || !sid.IsValid() {
+		t.Fatalf("NewIDs with override = %s/%s, want %s and a valid span ID", tid, sid, want)
+	}
+	tid, sid = gen.NewIDs(context.WithValue(context.Background(), rootTraceIDOverrideKey{}, oteltrace.TraceID{}))
+	if !tid.IsValid() || tid == want || !sid.IsValid() {
+		t.Fatalf("NewIDs with zero override = %s/%s, want random valid IDs", tid, sid)
+	}
+	tid, _ = gen.NewIDs(context.Background())
+	if !tid.IsValid() {
+		t.Fatal("NewIDs without override returned an invalid trace ID")
+	}
+	if sid := gen.NewSpanID(context.Background(), want); !sid.IsValid() {
+		t.Fatal("NewSpanID returned an invalid span ID")
 	}
 }
 

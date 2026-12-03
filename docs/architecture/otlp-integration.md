@@ -504,11 +504,26 @@ Loom attribute constants (`pkg/observability/instrumentation.go`) → OTel GenAI
 
 ```
 StartSpan(ctx, name, opts):
-  loomSpan = newLoomSpan(ctx, name, opts)          // same as NoOpTracer
-  otelCtx, otelSpan = t.tracer.Start(ctx, name,
+  loomSpan = newLoomSpan(name, opts)
+  otelCtx = ctx
+  if parent = SpanFromContext(ctx):
+    inheritParentSessionID(loomSpan, parent)       // session.id, if the child has none
+    if parent is in t.activeSpans:
+      otelCtx = trace.ContextWithSpan(ctx, liveParent)
+    else:                                          // parent ended or came from another tracer
+      otelCtx = trace.ContextWithRemoteSpanContext(ctx, buildOTelSpanContext(parent.TraceID, parent.SpanID))
+  else if override = ContextWithTraceID value:
+    if override is valid, non-zero 32-hex:
+      otelCtx = ctx with no SDK span + override for loomIDGenerator
+    else:
+      loomSpan.SetAttribute("loom.trace_id_override", override)
+  otelCtx, otelSpan = t.tracer.Start(otelCtx, name,
     trace.WithTimestamp(loomSpan.StartTime),
     trace.WithSpanKind(spanKindFor(name)),
   )
+  sc = otelSpan.SpanContext()
+  loomSpan.TraceID = sc.TraceID().String()         // 32-hex OTel trace ID
+  loomSpan.SpanID = sc.SpanID().String()           // 16-hex OTel span ID
   t.activeSpans.Store(loomSpan.SpanID, otelSpan)
   return ContextWithSpan(otelCtx, loomSpan), loomSpan
 
@@ -532,7 +547,24 @@ EndSpan(span):
 
 **Race safety**: `sync.Map` is goroutine-safe. Loom's context propagation ensures `EndSpan` is called by the same goroutine that called `StartSpan` (via `defer`), so no concurrent access to the same `SpanID` entry occurs in practice. `sync.Map` handles the edge case where it could.
 
-**TraceID / SpanID format**: OTel uses 128-bit trace IDs and 64-bit span IDs in W3C hex format. Loom uses UUID strings. The bridge converts Loom UUIDs to OTel IDs by stripping hyphens and truncating / zero-padding to the required byte lengths.
+**TraceID / SpanID format**: OTel uses 128-bit trace IDs (32 lowercase hex characters) and 64-bit span IDs (16 lowercase hex characters) in W3C format.
+
+- `OTelTracer.StartSpan` sets `Span.TraceID` and `Span.SpanID` to the IDs of the exported OTel span. `TraceIDFromContext` and the trace IDs Loom returns are the IDs the OTLP backend stores.
+- A child whose parent is active in the tracer is linked through the parent's live SDK span.
+- A child whose parent is not active (the parent ended first, as asynchronous memory extraction can; or the parent came from another tracer) is linked through `buildOTelSpanContext`. It accepts the parent's 32/16-hex IDs or dashed UUIDs (dashes removed, first 32 / 16 hex characters). Because the parent carries its exported IDs, the child is exported in the parent's trace with the parent's span ID as parent.
+- Other tracers (embedded, Hawk, NoOp, mock) keep dashed UUIDs.
+
+**`ContextWithTraceID` override rule** (`OTelTracer` only):
+
+- It applies only to a root span (no parent span in the context). With a parent, the parent's trace wins and the override is ignored.
+- A valid, non-zero 32-hex value (any case) becomes the root's trace ID. The tracer provider's `IDGenerator` (`loomIDGenerator`) assigns it, so the exported root has no parent span.
+- Any other value (a dashed UUID, 32 zeros, a short string) is recorded on the root span as `loom.trace_id_override`, and the SDK assigns a valid 32-hex trace ID. The first such value is also logged at debug level.
+
+**`session.id` inheritance**: every tracer copies the parent's `session.id` onto a child that sets none, when the child starts.
+
+- `Span.SetAttribute` caches a string `session.id` atomically, and the child reads that cache, so a concurrent `SetAttribute` on the parent does not race with the child's `StartSpan`.
+- A `session.id` set on the parent after a child started does not reach that child.
+- A parent without `session.id` gives its children none.
 
 
 ### GenAI Attribute Translation
@@ -657,7 +689,7 @@ translateAttrs(otelSpan trace.Span, attrs map[string]interface{}):
 
 **Impact**: Multi-agent workflows where agents run in separate processes will show disconnected traces in the backend.
 
-**Workaround**: Manual TraceID correlation using `ContextWithTraceID`.
+**Workaround**: Manual TraceID correlation using `ContextWithTraceID`. Under `OTelTracer` the value must be a valid, non-zero 32-hex trace ID; see the override rule in [Loom-to-OTel Span Bridge](#loom-to-otel-span-bridge).
 
 ---
 
