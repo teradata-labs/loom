@@ -97,6 +97,7 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 	if len(entries) == 0 {
 		// Nothing to do is an outcome, not an error: a round where no repo moved
 		// and a task set that turned out empty both arrive here.
+		e.noteEmptyList(state, d, name)
 		return FannedSignal, "", nil
 	}
 	if !fanned {
@@ -431,6 +432,33 @@ func (e *StateMachineExecutor) takeList(state *machineState, next, output string
 		delete(state.vars, outcomesKeyFor(name))
 		delete(state.vars, "__budget:"+name)
 	}
+}
+
+// noteEmptyList logs that the delegate state name has no entry to run and
+// ends with FannedSignal. runDelegateState calls it. Without the line, a
+// walk that ran no child and a walk that had nothing to run look the same in
+// a log.
+//
+// It is Info for an empty list. It is Warn when the state was entered from a
+// tool state that routes on its status: the output of such a state is data,
+// and the engine does not read it for the list (stateWords), so a definition
+// that means that tool to hand the list over runs no child, each time. It is
+// not a refusal of the definition, because an earlier state can set the
+// list.
+func (e *StateMachineExecutor) noteEmptyList(state *machineState, d *loomv1.DelegateState, name string) {
+	fields := []zap.Field{
+		zap.String("workflow_id", e.workflowID),
+		zap.String("state", name),
+		zap.String("items_key", d.GetItemsKey()),
+		zap.String("entered_from", state.last),
+	}
+	if statusRouted(e.pattern.GetStates()[state.last].GetTool()) {
+		e.orchestrator.logger.Warn("A delegate state has no list to walk and runs no child; the tool state it was entered from cannot start one",
+			append(fields, zap.String("reason",
+				"a tool state with route_on: status hands its output on as data, and the engine does not read it for a list; route that tool state on its signal, or set the list in an earlier state"))...)
+		return
+	}
+	e.orchestrator.logger.Info("A delegate state has no list to walk and runs no child", fields...)
 }
 
 // listField is the field a list rides on into the state named, if any, so a

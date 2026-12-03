@@ -24,7 +24,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
@@ -779,21 +782,32 @@ func TestAFailedHookOfAStatusRoutedStateGoesToTheManager(t *testing.T) {
 // reply, under the field the delegate state names (takeList). The output of
 // a state that routes on its status is data and is not read as a reply, so
 // it starts no list; the same output from a state that routes on its signal
-// does.
+// does. A delegate state with no list runs no child and says so in the log:
+// at Info, and at Warn with the reason when the state it was entered from
+// routes on its status.
 func TestAStatusRoutedOutputStartsNoList(t *testing.T) {
 	t.Parallel()
-	const output = `{"signal": "ok", "repos": "alpha,beta"}`
+	const emptyList = "A delegate state has no list to walk"
 	for _, tc := range []struct {
 		name      string
 		status    bool
+		output    string
 		wantWorks int
+		// wantLevel is the level of the line about the empty list; wantLine
+		// says there is one.
+		wantLine  bool
+		wantLevel zapcore.Level
 	}{
-		{name: "on the status the delegate state gets no list", status: true, wantWorks: 0},
-		{name: "on the signal it walks the list", wantWorks: 2},
+		{name: "on the status the delegate state gets no list, and a warning says why", status: true,
+			output: `{"signal": "ok", "repos": "alpha,beta"}`, wantLine: true, wantLevel: zapcore.WarnLevel},
+		{name: "on the signal it walks the list",
+			output: `{"signal": "ok", "repos": "alpha,beta"}`, wantWorks: 2},
+		{name: "on the signal, an output with no list is an empty list",
+			output: `{"signal": "ok"}`, wantLine: true, wantLevel: zapcore.InfoLevel},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			tools := newRouteTools(map[string]toolFunc{"query": says(output), "work": says("worked\ndone")})
+			tools := newRouteTools(map[string]toolFunc{"query": says(tc.output), "work": says("worked\ndone")})
 			child := wrap(&loomv1.StateMachinePattern{EntryState: "WORK", States: map[string]*loomv1.WorkflowState{
 				"WORK": {Body: actionState("work"), Route: map[string]*loomv1.Transition{"done": to("DONE")}},
 				"DONE": {Terminal: true},
@@ -809,10 +823,33 @@ func TestAStatusRoutedOutputStartsNoList(t *testing.T) {
 				"END": {Terminal: true},
 			}})
 			p.WorkflowId = "status-list"
-			result, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), p)
+			core, logs := observer.New(zapcore.InfoLevel)
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zap.New(core),
+				Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+			result, err := orch.ExecutePattern(context.Background(), p)
 			require.NoError(t, err, "the run ends")
 			assert.Equal(t, "END", result.GetMetadata()["terminal_state"], "the run ends after the delegate state")
 			assert.Len(t, tools.calls["work"], tc.wantWorks, "how many children ran")
+
+			lines := logs.FilterMessageSnippet(emptyList).All()
+			if !tc.wantLine {
+				assert.Empty(t, lines, "a delegate state that walks a list logs no empty list")
+				return
+			}
+			require.Len(t, lines, 1, "one line says that the delegate state had no list")
+			line := lines[0]
+			assert.Equal(t, tc.wantLevel, line.Level, "the level of the line")
+			fields := line.ContextMap()
+			assert.Equal(t, "status-list", fields["workflow_id"], "the line names the run")
+			assert.Equal(t, "FAN", fields["state"], "the line names the delegate state")
+			assert.Equal(t, "repos", fields["items_key"], "the line names the field of the list")
+			assert.Equal(t, "CALL", fields["entered_from"], "the line names the state the walk came from")
+			if tc.wantLevel == zapcore.WarnLevel {
+				assert.Contains(t, fields["reason"], "route_on: status", "the warning gives the reason")
+				assert.Contains(t, line.Message, "cannot start one", "the warning says that the tool state cannot start a list")
+			} else {
+				assert.NotContains(t, fields, "reason", "an empty list alone has no reason to give")
+			}
 		})
 	}
 }
