@@ -412,9 +412,10 @@ const MaxRecordsBytes = 1 << 20
 
 // MaxOutputVarBytes bounds the output that a tool state keeps in a run
 // variable (ToolState.output_var): 64 KiB. A larger output is not stored and
-// not cut: the state fails with the size and this bound in its message
+// not cut: the state stops with the size and this bound in its message
 // (runToolState), because a later state that read part of the rows would not
-// know it.
+// know it. The tool succeeded, so the stop is not a failed call: it takes no
+// `error` route.
 //
 // A run's variables have no other bound. They go whole into its checkpoint
 // (WorkflowCheckpoint.vars), into the result's `vars` metadata and to the

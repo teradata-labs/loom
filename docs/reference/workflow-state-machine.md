@@ -194,7 +194,7 @@ LOOKUP:
 
 **The `$` rule.** In `args`, at any depth, a mapping with a key that begins with `$` must be a binding: it has `$var` (a string that is not empty), it may have `$as` (one of the four words), and it has no other key. So an argument cannot have a literal key that begins with `$`. The top level of `args` is the tool's parameters and cannot be a binding. These are checks of the definition ([Checks Before Any State Runs](#checks-before-any-state-runs)), with the path of the argument: `state "LOOKUP" tool args.params[0].$as: must be one of string, number, bool, json; got the string "int"`.
 
-**When a binding cannot be resolved.** A `$var` that names a variable the run does not have, and a value that does not convert (`$as: number` on `abc`, `$as: json` on text that is not JSON, an integer beyond ±2^53), fail the state before the tool is called. The message names the state, the path of the argument and the variable, and not the variable's value: `state "LOOKUP" tool "query": argument args.params[0]: the run has no variable "customer_id"`. For a tool state's body this is a failed call: with `route_on: status` it takes the `error` route when the state has one, and otherwise it is a step that could not run. For a hook or a `next_tool` it is the step's failure.
+**When a binding cannot be resolved.** A `$var` that names a variable the run does not have, and a value that does not convert (`$as: number` on `abc`, `$as: json` on text that is not JSON, an integer beyond ±2^53), stop the state before the tool is called. The message names the state, the path of the argument and the variable, and not the variable's value: `state "LOOKUP" tool "query": argument args.params[0]: the run has no variable "customer_id"`. The tool did not run, so it did not fail: the state is a step that could not run (it escalates, or the run parks with `SUSPEND_REASON_ERROR`), with either value of `route_on`, and a state with `route_on: status` does not take its `error` route. For a hook or a `next_tool` it is the step's failure too.
 
 The `{{name}}` variables of an `ExecuteWorkflow` request are not replaced in `args`.
 
@@ -206,7 +206,7 @@ The `{{name}}` variables of an `ExecuteWorkflow` request are not replaced in `ar
 |------|----------------------|
 | The call succeeded | Writes the output to the variable when the body ends: before the gate and before the route is looked up. With `route_on: signal`, the `vars` of the state's own signal object are applied after it, so a `vars` entry of the same name replaces it. An empty output is kept as an empty variable. |
 | The call failed, or was refused | Writes nothing. The variable keeps what it held. |
-| The output is larger than 64 KiB (`MaxOutputVarBytes`, 65536 bytes) | Does not store it and does not cut it. The state fails: `state "LOOKUP" tool "query": the output is 70000 bytes, and output_var "orders" keeps at most 65536 bytes (MaxOutputVarBytes); it was not stored`. That is a failed call: with `route_on: status` it takes the `error` route when the state has one, and otherwise it is a step that could not run. The tool did run. |
+| The output is larger than 64 KiB (`MaxOutputVarBytes`, 65536 bytes) | Does not store it and does not cut it. The state stops: `state "LOOKUP" tool "query": the output is 70000 bytes, and output_var "orders" keeps at most 65536 bytes (MaxOutputVarBytes); it was not stored`. The tool ran and succeeded, so this is not a failed call: the state is a step that could not run (it escalates, or the run parks with `SUSPEND_REASON_ERROR`), with either value of `route_on`, and a state with `route_on: status` does not take its `error` route. An `error` route that ran the tool again would repeat a call that succeeded. |
 
 The definition check refuses a name that begins with `__`, a reserved name (`loom_dir`, `loom_state`, `loom_signal`, `loom_message`, `loom_run`), a name that begins with `fork:` or `session:`, and a name that is only spaces. Spaces around a name are removed. The write is the engine's, and it is held to the rule that the `vars` of a tool state with `route_on: signal` have: it can replace a variable the run was started with, which an agent state's `vars` cannot.
 
@@ -221,13 +221,13 @@ A tool state routes on its signal unless its definition says `route_on: status`.
 | Key of `route` | | When the walk takes it |
 |----------------|--|------------------------|
 | `ok` | required | The call succeeded, whatever its output is: rows, an empty output, a last line that reads `error` or `hitl`. |
-| `error` | optional | The call failed: the tool reported failure (`Success: false`), the `ToolExecutor` returned an error for the call itself, the `args` could not be resolved, or the output is too large for the state's `output_var`. |
+| `error` | optional | The tool ran and failed: it reported failure (`Success: false`), or the `ToolExecutor` returned an error for the call itself. |
 | any other key | refused | A check of the definition ([Checks Before Any State Runs](#checks-before-any-state-runs)). The engine would never give the word. |
 
 | The call | What the walk does |
 |----------|--------------------|
 | Succeeded | Takes `ok`. The output is data: the engine does not read it for a signal, a `vars` object in it sets no run variable, and it starts no list for a delegate state. The next state's message is the whole output, and `output_var` keeps it. |
-| Failed, and the route has `error` | Takes `error`. The state's output, and the next state's message, is the error text that the park would have carried: `state "S" tool "T" reported failure: ...`, `state "S" tool "T" failed: ...` or `state "S" tool "T": argument ...`. The error text sets no variable and starts no list. |
+| Failed, and the route has `error` | Takes `error`. The state's output, and the next state's message, is the error text that the park would have carried: `state "S" tool "T" reported failure: ...` or `state "S" tool "T" failed: ...`. The error text sets no variable and starts no list. |
 | Failed, and the route has no `error` | A step that could not run, as with `route_on: signal`: it escalates, or the run parks with `SUSPEND_REASON_ERROR` ([States and Signals](#states-and-signals)). |
 
 ```yaml
@@ -246,7 +246,7 @@ LOOKUP:
 
 The move counts as a transition, and the state costs nothing, as for any tool state. In a machine with a manager, a failed call takes the state's own `error` route and the manager is not asked; with no `error` route the manager hears the step, as with `route_on: signal`. A `hitl_gate` on the state is asked about the answer the engine routes: the output of a call that succeeded, or the error text of a call that failed. A walk that is resumed after the body ran takes the route the body took: the state's result keeps it (`reserved_route`). `vocab` on the state is loaded and not read, as on any tool state.
 
-**Not a failed call.** A refusal made before the tool runs, and a run that is being stopped, do not take `error`. They are what they are with `route_on: signal`, so that an `error` route does not hide a host that is set up wrong or a run that is being stopped.
+**Not a failed call.** The `error` route is for a tool that ran and failed. A refusal made before the tool runs, a run that is being stopped, and a stop that the engine makes itself do not take `error`. They are what they are with `route_on: signal`, so that an `error` route does not hide a host that is set up wrong, a run that is being stopped or a definition that is wrong, and does not run a call that succeeded a second time.
 
 | Not a failed call | How the engine tells it | What happens |
 |-------------------|-------------------------|--------------|
@@ -256,6 +256,8 @@ The move counts as a transition, and the state costs nothing, as for any tool st
 | A tool the executor does not have | The error is `ErrNoAgentHasTool`, or the executor says through `HasTool` that it has no such tool | Refused before any state runs; at the call, a step that could not run. |
 | A call that needs a person's approval | The result's error code is `approval_required` | A step that could not run. |
 | A call that the permission checker or the admission chain denied | The result's error code is `permission_denied` | A step that could not run. |
+| `args` that the engine cannot resolve | The engine did not call the tool ([Typed Arguments (`args`)](#typed-arguments-args)) | A step that could not run. |
+| An output too large for the state's `output_var` | The tool ran and succeeded; the engine did not keep the output ([Keeping the Output (`output_var`)](#keeping-the-output-output_var)) | A step that could not run. |
 
 The engine reads the two codes from the result, because `agent.Agent.ExecuteTool` and `shuttle.Executor` return these refusals as results. A tool whose own result has one of the two codes is taken as refused too. An embedder's `ToolExecutor` is read by the same marks: every other error and every other failed result is a failed call. A deadline or a cancellation of the tool's own, while the run's context is live, is a failed call.
 
@@ -459,8 +461,8 @@ The detail is in [cli.md, "Running a state machine"](cli.md) and [Trust Model: S
 | `workflow.execution` | `ExecutePattern` (not on resume) | `pattern_type`; `workflow.suspended` on a park |
 | `workflow.state_machine` | A run starts | `workflow.type`, `workflow.id`, `machine.entry_state`, `machine.state_count` |
 | `workflow.state_machine.resume` | A run is resumed | `workflow.id`, `resume.state`, `resume.reason`, `resume.decision` |
-| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind`; for a tool state with `route_on: status`: `state.route_on` (`status`) and `state.reserved_route` (`ok` or `error`); for a tool state whose output was kept: `state.output_var`, `state.output_var_bytes` |
-| `state_machine.tool`, `state_machine.hook`, `state_machine.next_tool` | Each tool call | `workflow.id`, `state.name`, `tool.name`, `edge.signal` on an edge; `tool.call_failed` for a call that failed; `tool.refusal` for a call that was refused or stopped (`stopped`, `no_tool_executor`, `tool_not_allowed`, `unknown_tool`, `approval_required`, `permission_denied`) |
+| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind`; for a tool state with `route_on: status`: `state.route_on` (`status`) and `state.reserved_route` (`ok` or `error`); for a tool state whose output was kept: `state.output_var`, `state.output_var_bytes`; `state.refusal` and the error, when the engine stopped a tool state itself: `args_unresolved`, or `output_too_large` with `state.output_var`, `state.output_bytes` and `state.output_var_max_bytes` |
+| `state_machine.tool`, `state_machine.hook`, `state_machine.next_tool` | Each tool call | `workflow.id`, `state.name`, `tool.name`, `edge.signal` on an edge; `tool.call_failed` for a tool that ran and failed; `tool.refusal` for a call that was refused or stopped (`stopped`, `no_tool_executor`, `tool_not_allowed`, `unknown_tool`, `approval_required`, `permission_denied`, `args_unresolved`). A tool whose output was too large for `output_var` succeeded: its span has no error, and the state's span says why the state stopped |
 
 A refusal before any state runs, a refused child, `ErrChildRecordMissing` and `ErrRecordsTooLarge` mark the run's span with the error.
 

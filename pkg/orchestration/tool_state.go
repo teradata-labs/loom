@@ -114,8 +114,11 @@ const (
 	callFailedKey = "call_failed"
 )
 
-// Why a tool call that did not succeed is not a failed call. Each word is the
-// value of the span attribute tool.refusal and of the log field "refusal".
+// Why a tool state did not get an answer from its tool although the tool did
+// not fail: the call was refused or stopped, or the engine itself could not
+// make the call or keep its output. None of them is a failed call. Each word
+// is the value of the span attribute tool.refusal (state.refusal for the two
+// that are the engine's own) and of the log field "refusal".
 const (
 	// refusalStopped: the run's context is done. The run is being stopped.
 	refusalStopped = "stopped"
@@ -133,6 +136,15 @@ const (
 	// refusalDenied: the executor's permission checker or admission chain
 	// denied the call (permissionDeniedCode).
 	refusalDenied = "permission_denied"
+	// refusalArgs: the engine could not resolve the tool's args (resolveArgs),
+	// so it did not call the tool. The fault is the definition's or the
+	// data's, not the tool's.
+	refusalArgs = "args_unresolved"
+	// refusalOutputTooLarge: the tool ran and succeeded, and the engine could
+	// not keep its output in the state's output_var (keepOutput). The call
+	// did not fail: a route that ran it again would run a call that
+	// succeeded a second time.
+	refusalOutputTooLarge = "output_too_large"
 )
 
 // permissionDeniedCode is the error code of the result that shuttle.Executor
@@ -152,8 +164,9 @@ type toolCall struct {
 	output string
 	// failed says the call was made and failed: the tool reported failure, or
 	// the executor returned an error for the call itself. runTool sets it
-	// beside the error. It is false for a refusal and for a run that is being
-	// stopped. It is a field, and not a type of the error, because the error
+	// beside the error. It is false for a refusal, for a run that is being
+	// stopped, and when the engine did not make the call (args it could not
+	// resolve). It is a field, and not a type of the error, because the error
 	// wraps what the executor returned: an executor that runs a workflow of
 	// its own can return an error of that engine, and a search of the chain
 	// would take that inner failure for this call's.
@@ -209,10 +222,10 @@ func refusalOf(ctx context.Context, tools ToolExecutor, name string, result *shu
 	return ""
 }
 
-// unsuccessful is the toolCall of a call that did not succeed: a refusal or a
-// stopped run when refusalOf names one, and a failed call otherwise. runTool
-// calls it for an error of the executor, for a result that reports failure,
-// and for arguments that could not be resolved (the tool is then not called).
+// unsuccessful is the toolCall of a call that the executor did not answer
+// with success: a refusal or a stopped run when refusalOf names one, and a
+// failed call otherwise. runTool calls it for an error of the executor and
+// for a result that reports failure.
 func unsuccessful(ctx context.Context, tools ToolExecutor, name string, result *shuttle.Result, err error) toolCall {
 	refusal := refusalOf(ctx, tools, name, result, err)
 	return toolCall{failed: refusal == "", refusal: refusal}
@@ -231,9 +244,10 @@ func unsuccessful(ctx context.Context, tools ToolExecutor, name string, result *
 // A call that does not succeed returns an error: `state "S" tool "T" failed:
 // ...` for an error of the executor, and `state "S" tool "T" reported
 // failure: ...` (toolError) for a result that reports failure. Args that
-// cannot be resolved return `state "S" tool "T": argument <path>: ...`, and
-// the tool is not called. The toolCall beside the error says which it was: a
-// failed call (failed), or a refusal or a stopped run (refusal, refusalOf).
+// cannot be resolved return `state "S" tool "T": argument <path>: ...`; the
+// tool is not called, and the call is the engine's own refusal (refusalArgs).
+// The toolCall beside the error says which it was: a failed call (failed),
+// or a refusal or a stopped run (refusal, refusalOf).
 // Only runToolState reads the difference, for a state that routes on its
 // status; for every other call an error is the step's.
 //
@@ -296,9 +310,9 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 	if t.GetArgs() != nil {
 		args, err := resolveArgs(t.GetArgs(), reserved, vars)
 		if err != nil {
-			// The tool is not called. For a tool state's body this is a
-			// call that failed, unless the run is being stopped.
-			return unsuccessful(ctx, tools, t.GetTool(), nil, err),
+			// The tool is not called, so it did not fail: the engine
+			// refuses the call itself.
+			return toolCall{refusal: refusalArgs},
 				fmt.Errorf("state %q tool %q: %w", stateName, t.GetTool(), err)
 		}
 		for k, v := range args {

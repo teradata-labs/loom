@@ -24,9 +24,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zaptest"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 )
@@ -153,14 +155,13 @@ func TestAnArgsKeyThatNamesAReservedParameterReplacesIt(t *testing.T) {
 	}
 }
 
-// Args that cannot be resolved fail the state before the tool is called. The
+// Args that cannot be resolved stop the state before the tool is called. The
 // message names the state, the path of the argument and the variable, and
-// not the variable's value. For a tool state's body it is a call that
-// failed, in both modes. A state that routes on its status takes its `error`
-// route, or parks the run on the error when it has none. A state that routes
-// on its signal fails as a failed call does there: it parks the run, and a
-// route named `error` is not taken.
-func TestArgsThatCannotBeResolvedFailTheCallBeforeTheToolRuns(t *testing.T) {
+// not the variable's value. The tool did not run, so it did not fail: the
+// stop is the engine's own refusal, in both modes, and a state that routes
+// on its status does not take its `error` route for it. The state's span
+// records the error and says why.
+func TestArgsThatCannotBeResolvedStopTheStateBeforeTheToolRuns(t *testing.T) {
 	t.Parallel()
 	const secret = "s3cr3t-value-of-the-variable"
 	tests := []struct {
@@ -205,25 +206,13 @@ func TestArgsThatCannotBeResolvedFailTheCallBeforeTheToolRuns(t *testing.T) {
 			t.Parallel()
 			text := `state "CALL" tool "query": ` + tc.want
 
-			t.Run("on the status, with an error route", func(t *testing.T) {
-				t.Parallel()
-				tools := newRouteTools(map[string]toolFunc{"query": says("rows")})
-				result, err := routeOrchestrator(t, tools).ExecutePattern(WithRunVars(context.Background(), tc.vars),
-					argsMachine(t, "bad-args", tc.args, okRoute, errorRoute))
-				require.NoError(t, err, "the run ends")
-				assert.Equal(t, "HANDLED", result.GetMetadata()["terminal_state"], "the failure takes the error route")
-				assert.Empty(t, tools.calls["query"], "the tool is not called")
-				call := resultOf(t, result.GetAgentResults(), "CALL")
-				assert.Equal(t, text, call.GetOutput(), "the state, the path of the argument and the variable")
-				assert.Equal(t, "true", call.GetMetadata()[callFailedKey], "the result marks a failed call")
-				assert.Equal(t, []string{text}, tools.heard("see_error"), "the next state reads the error text")
-				assert.NotContains(t, call.GetOutput(), secret, "the message does not have the variable's value")
-			})
-
 			for _, park := range []struct {
 				name    string
 				pattern func() *loomv1.WorkflowPattern
 			}{
+				{name: "on the status, with an error route", pattern: func() *loomv1.WorkflowPattern {
+					return argsMachine(t, "bad-args", tc.args, okRoute, errorRoute)
+				}},
 				{name: "on the status, with no error route", pattern: func() *loomv1.WorkflowPattern {
 					return argsMachine(t, "bad-args-park", tc.args, okRoute)
 				}},
@@ -236,13 +225,29 @@ func TestArgsThatCannotBeResolvedFailTheCallBeforeTheToolRuns(t *testing.T) {
 				t.Run(park.name, func(t *testing.T) {
 					t.Parallel()
 					tools := newRouteTools(map[string]toolFunc{"query": says("rows")})
-					_, err := routeOrchestrator(t, tools).ExecutePattern(WithRunVars(context.Background(), tc.vars), park.pattern())
+					tracer := observability.NewMockTracer()
+					orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+						Tracer: tracer, ToolExecutor: tools})
+					_, err := orch.ExecutePattern(WithRunVars(context.Background(), tc.vars), park.pattern())
 					var parked *WorkflowSuspended
 					require.ErrorAs(t, err, &parked, "the run parks")
 					assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_ERROR, parked.Checkpoint.GetSuspendReason(), "the park is a step that could not run")
-					assert.Equal(t, text, parked.Checkpoint.GetError(), "the park's error")
+					assert.Equal(t, []string{"CALL"}, parked.Checkpoint.GetStatePath(), "the run stands at the tool state")
+					assert.Equal(t, text, parked.Checkpoint.GetError(), "the state, the path of the argument and the variable")
+					assert.NotContains(t, parked.Checkpoint.GetError(), secret, "the message does not have the variable's value")
 					assert.Empty(t, tools.calls["query"], "the tool is not called")
 					assert.Empty(t, tools.heard("see_error"), "no route was taken")
+					assert.Empty(t, parked.Checkpoint.GetAllResults(), "the state has no result")
+
+					states := tracer.GetSpansByName("state_machine.state.CALL")
+					require.Len(t, states, 1, "one span of the state")
+					assert.Equal(t, observability.StatusError, states[0].Status.Code, "the state's span records the error")
+					assert.Equal(t, refusalArgs, states[0].Attributes["state.refusal"], "the state's span says why")
+					assert.NotContains(t, states[0].Attributes, "state.reserved_route", "no route was taken")
+					calls := tracer.GetSpansByName(toolAsBody)
+					require.Len(t, calls, 1, "one span of the tool call")
+					assert.Equal(t, refusalArgs, calls[0].Attributes["tool.refusal"], "the tool's span says why the tool was not called")
+					assert.NotContains(t, calls[0].Attributes, "tool.call_failed", "the tool did not fail")
 				})
 			}
 		})
@@ -317,38 +322,19 @@ func TestResolveArgsRefusesAMappingThatIsNotABinding(t *testing.T) {
 }
 
 // A hook's args that cannot be resolved are the step's failure, as any
-// failure of a hook is: the `error` route is for the body of a state that
-// routes on its status. A run that is being stopped is not a failed call,
-// whatever its args.
-func TestUnresolvedArgsOutsideAFailedCall(t *testing.T) {
+// failure of a hook is.
+func TestAHooksUnresolvedArgsAreTheStepsFailure(t *testing.T) {
 	t.Parallel()
-
-	t.Run("a hook", func(t *testing.T) {
-		t.Parallel()
-		tools := newRouteTools(map[string]toolFunc{"query": says("two rows")})
-		p := statusMachine("hook-args", okRoute, errorRoute)
-		p.GetStateMachine().GetStates()["CALL"].GetRoute()[okRoute].Hook = &loomv1.ToolState{Tool: "edge",
-			Args: argsOf(t, map[string]interface{}{"to": bind("nobody", "")})}
-		_, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), p)
-		var parked *WorkflowSuspended
-		require.ErrorAs(t, err, &parked, "the run parks: the error route is not for a hook")
-		assert.Equal(t, `state "CALL" tool "edge": argument args.to: the run has no variable "nobody"`, parked.Checkpoint.GetError(), "the park's error")
-		assert.Empty(t, tools.calls["edge"], "the hook's tool is not called")
-		assert.Empty(t, tools.heard("see_error"), "the error route did not run")
-	})
-
-	t.Run("a run that is being stopped", func(t *testing.T) {
-		t.Parallel()
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		p := argsMachine(t, "stopped-args", map[string]interface{}{"id": bind("nobody", "")}, okRoute, errorRoute)
-		e := NewStateMachineExecutor(routeOrchestrator(t, newRouteTools(nil)), p.GetStateMachine(), p.GetWorkflowId())
-		st := p.GetStateMachine().GetStates()["CALL"]
-		state := &machineState{current: "CALL", vars: map[string]string{}}
-		_, err := e.runToolState(ctx, state, st, st.GetTool(), "CALL", nil)
-		require.ErrorContains(t, err, `the run has no variable "nobody"`, "the call is not made")
-		assert.Empty(t, state.allResults, "a stopped run takes no route")
-	})
+	tools := newRouteTools(map[string]toolFunc{"query": says("two rows")})
+	p := statusMachine("hook-args", okRoute, errorRoute)
+	p.GetStateMachine().GetStates()["CALL"].GetRoute()[okRoute].Hook = &loomv1.ToolState{Tool: "edge",
+		Args: argsOf(t, map[string]interface{}{"to": bind("nobody", "")})}
+	_, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), p)
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked, "the run parks")
+	assert.Equal(t, `state "CALL" tool "edge": argument args.to: the run has no variable "nobody"`, parked.Checkpoint.GetError(), "the park's error")
+	assert.Empty(t, tools.calls["edge"], "the hook's tool is not called")
+	assert.Empty(t, tools.heard("see_error"), "the error route did not run")
 }
 
 // The request variables of ExecuteWorkflow ({{name}}, InterpolateVariables)

@@ -1713,17 +1713,25 @@ func (e *StateMachineExecutor) fork(ctx context.Context, ag *agent.Agent, b *loo
 //     (callFailedKey). With no errorRoute the error is returned, as on the
 //     signal.
 //   - A refusal and a run that is being stopped (toolCall.refusal) are not a
-//     failed call: the error is returned whatever the route says.
+//     failed call: the error is returned whatever the route says. Two of
+//     them are the engine's own. Args that it could not resolve
+//     (refusalArgs): the tool did not run. An output too large for the
+//     state's output_var (refusalOutputTooLarge): the tool ran and
+//     succeeded, and a route that ran it again would repeat a call that
+//     succeeded.
 //
 // A hook and a computed destination do not come here.
 //
 // In both modes, a state with an output_var keeps the output of a call that
-// succeeded in that run variable (keepOutput). An output too large to keep,
-// like arguments that cannot be resolved (runTool), is a call that failed.
+// succeeded in that run variable (keepOutput).
 //
 // span is the state's span (runState). It gets state.route_on and
 // state.reserved_route for a state that routed on its status, and
-// state.output_var with state.output_var_bytes when the output was kept.
+// state.output_var with state.output_var_bytes when the output was kept. For
+// the engine's own two refusals it records the error and gets state.refusal;
+// keepOutput adds the size and the bound. For an output too large the tool's
+// span has ended as a success by then, so no other span says why the state
+// stopped.
 func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineState, st *loomv1.WorkflowState, t *loomv1.ToolState, name string, span *observability.Span) (visit, error) {
 	startTime := time.Now()
 
@@ -1737,13 +1745,14 @@ func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineS
 	call, err := e.runTool(ctx, toolAsBody, t, name, "", state.message, state.vars)
 	if err == nil {
 		if err = e.keepOutput(state, t, name, call.output, metadata, span); err != nil {
-			// The tool ran, and its output cannot be kept. That is a call
-			// that failed, unless the run is being stopped.
-			call = toolCall{failed: true}
-			if ctx.Err() != nil {
-				call = toolCall{refusal: refusalStopped}
-			}
+			// The tool ran and succeeded, and its output cannot be kept.
+			// The engine stops the state: the call did not fail.
+			call = toolCall{refusal: refusalOutputTooLarge}
 		}
+	}
+	if span != nil && (call.refusal == refusalArgs || call.refusal == refusalOutputTooLarge) {
+		span.RecordError(err)
+		span.SetAttribute("state.refusal", call.refusal)
 	}
 	var v visit
 	switch {
@@ -1764,7 +1773,7 @@ func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineS
 		if status && hasError && call.refusal != "" {
 			// The run stops here although the state routes `error`: without
 			// this line the trace alone says why the route was not taken.
-			e.orchestrator.logger.Warn("A tool state's call was refused or stopped; its error route is for a call that failed",
+			e.orchestrator.logger.Warn("A tool state's call was refused or stopped, or the engine could not make it or keep its output; its error route is for a tool that ran and failed",
 				zap.String("workflow_id", e.workflowID),
 				zap.String("state", name),
 				zap.String("tool", t.GetTool()),
@@ -1818,9 +1827,11 @@ const outputVarKey = "output_var"
 // workflowdef), before any state runs.
 //
 // An output larger than MaxOutputVarBytes is not stored and not cut, and the
-// variable keeps what it held: the error gives the size and the bound.
-// metadata is the state's result metadata and span the state's span: both
-// get the name of the variable when the output was kept.
+// variable keeps what it held: the error gives the size and the bound, and
+// the span gets them too (state.output_var, state.output_bytes,
+// state.output_var_max_bytes). metadata is the state's result metadata and
+// span the state's span: both get the name of the variable when the output
+// was kept.
 func (e *StateMachineExecutor) keepOutput(state *machineState, t *loomv1.ToolState, name, output string, metadata map[string]string, span *observability.Span) error {
 	variable := workflowdef.OutputVar(t)
 	if variable == "" {
@@ -1834,6 +1845,11 @@ func (e *StateMachineExecutor) keepOutput(state *machineState, t *loomv1.ToolSta
 			zap.String("output_var", variable),
 			zap.Int("output_bytes", len(output)),
 			zap.Int("max_output_var_bytes", MaxOutputVarBytes))
+		if span != nil {
+			span.SetAttribute("state.output_var", variable)
+			span.SetAttribute("state.output_bytes", len(output))
+			span.SetAttribute("state.output_var_max_bytes", MaxOutputVarBytes)
+		}
 		return fmt.Errorf("state %q tool %q: the output is %d bytes, and output_var %q keeps at most %d bytes (MaxOutputVarBytes); it was not stored",
 			name, t.GetTool(), len(output), variable, MaxOutputVarBytes)
 	}

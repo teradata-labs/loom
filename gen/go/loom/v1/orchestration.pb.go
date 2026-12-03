@@ -277,10 +277,10 @@ const (
 	ToolRouteOn_TOOL_ROUTE_ON_SIGNAL ToolRouteOn = 1
 	// Whether the call succeeded. The route has "ok", may have "error" and has
 	// no other key (the definition check refuses one). A call that succeeded
-	// takes "ok"; a call that failed takes "error" when the route has it. The
-	// output is data: the engine does not read it for a signal, and a "vars"
-	// object in it sets no run variable. It is the whole message of the next
-	// state, and output_var keeps it.
+	// takes "ok"; a tool that ran and failed takes "error" when the route has
+	// it. The output is data: the engine does not read it for a signal, and a
+	// "vars" object in it sets no run variable. It is the whole message of the
+	// next state, and output_var keeps it.
 	ToolRouteOn_TOOL_ROUTE_ON_STATUS ToolRouteOn = 2
 )
 
@@ -4127,14 +4127,15 @@ type WorkflowState struct {
 	// words. A call that failed is a step that could not run: it has no route.
 	//
 	// On the status: the route has "ok", may have "error", and has no other
-	// key. A call that succeeded takes "ok" whatever its output is. A call
-	// that failed takes "error", and the state's output is the error text;
-	// with no "error" route it is a step that could not run. A refusal made
-	// before the tool runs (no executor, a tool the host does not allow or
-	// does not have, a call that needs an approval or that the permission
-	// checker or the admission chain denied) and a run that is being stopped
-	// are not a failed call: they stop the run or escalate, as in the other
-	// mode.
+	// key. A call that succeeded takes "ok" whatever its output is. A tool
+	// that ran and failed takes "error", and the state's output is the error
+	// text; with no "error" route it is a step that could not run. A refusal
+	// made before the tool runs (no executor, a tool the host does not allow
+	// or does not have, a call that needs an approval or that the permission
+	// checker or the admission chain denied), a run that is being stopped,
+	// args that the engine cannot resolve and an output too large for
+	// output_var are not a failed call: they stop the run or escalate, as in
+	// the other mode.
 	Route map[string]*Transition `protobuf:"bytes,4,rep,name=route,proto3" json:"route,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Optional human gate evaluated after the body, before routing.
 	HitlGate *HITLGate `protobuf:"bytes,5,opt,name=hitl_gate,json=hitlGate,proto3" json:"hitl_gate,omitempty"`
@@ -4399,9 +4400,9 @@ type ToolState struct {
 	// tool's parameters and cannot itself be a binding.
 	//
 	// When a binding names a variable the run does not have, or a value does
-	// not convert to the type, the call is not made. For a tool state's body
-	// that is a call that failed: it takes the "error" route of a state that
-	// routes on the status, and is a step that could not run otherwise.
+	// not convert to the type, the call is not made. The tool did not run, so
+	// it did not fail: the state is a step that could not run, in both modes
+	// of route_on, and does not take the "error" route.
 	Args *structpb.Struct `protobuf:"bytes,3,opt,name=args,proto3" json:"args,omitempty"`
 	// The run variable that keeps this tool's output, for a tool state's body.
 	// After a call that succeeded, the engine writes the output text (what the
@@ -4417,11 +4418,11 @@ type ToolState struct {
 	// only spaces. It refuses output_var on an edge's hook and on a next_tool.
 	//
 	// An output larger than 64 KiB (orchestration.MaxOutputVarBytes) is not
-	// stored and not cut: the state fails, with the size and the bound in the
-	// message. That is a call that failed: it takes the "error" route of a
-	// state that routes on the status, and is a step that could not run
-	// otherwise. The write is the engine's: like a tool state's own "vars", it
-	// can replace a variable the run was started with.
+	// stored and not cut: the state stops, with the size and the bound in the
+	// message. The tool ran and succeeded, so that is not a call that failed:
+	// the state is a step that could not run, in both modes of route_on, and
+	// does not take the "error" route. The write is the engine's: like a tool
+	// state's own "vars", it can replace a variable the run was started with.
 	OutputVar string `protobuf:"bytes,4,opt,name=output_var,json=outputVar,proto3" json:"output_var,omitempty"`
 	// What a tool state's body routes on. Unspecified is the signal. A value
 	// on an edge's hook or on a next_tool is refused by the definition check.

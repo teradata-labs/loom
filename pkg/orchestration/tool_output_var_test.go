@@ -65,9 +65,10 @@ func varsOf(t *testing.T, raw string) map[string]string {
 // modes. The whole output is kept, with the signal line when it has one. A
 // call that failed writes nothing: the variable keeps what it held. An
 // output larger than MaxOutputVarBytes is not stored and not cut: the state
-// fails with the size and the bound, which is a failed call. A state that
-// routes on its status takes its `error` route for it; a state that routes
-// on its signal fails, whatever its route.
+// stops with the size and the bound. The tool succeeded, so that is not a
+// failed call: a state that routes on its status does not take its `error`
+// route for it, and a state that routes on its signal stops whatever its
+// route.
 func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 	t.Parallel()
 	const rows = "id,total\n1,9.5\n2,20"
@@ -117,17 +118,17 @@ func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 		{name: "status: a failed call keeps what the variable held", status: true, keys: []string{okRoute, errorRoute}, does: failed,
 			started: map[string]string{"rows": "from the host"},
 			wantEnd: "HANDLED", wantVar: "from the host", wantSet: true, wantSeen: "see_error", wantArg: "from the host"},
-		{name: "status: an output over the bound takes error and is not stored", status: true, keys: []string{okRoute, errorRoute}, does: says(atBound + "x"),
-			started: map[string]string{"rows": "from the host"},
-			wantEnd: "HANDLED", wantVar: "from the host", wantSet: true, wantSeen: "see_error", wantArg: "from the host", wantError: tooLarge},
-		{name: "status: an output over the bound parks a state with no error route", status: true, keys: []string{okRoute}, does: says(atBound + "x"),
+		{name: "status: an output over the bound stops a state with an error route, and is not stored", status: true, keys: []string{okRoute, errorRoute}, does: says(atBound + "x"),
+			started:  map[string]string{"rows": "from the host"},
+			wantPark: loomv1.SuspendReason_SUSPEND_REASON_ERROR, wantVar: "from the host", wantSet: true, wantError: tooLarge},
+		{name: "status: an output over the bound stops a state with no error route", status: true, keys: []string{okRoute}, does: says(atBound + "x"),
 			wantPark: loomv1.SuspendReason_SUSPEND_REASON_ERROR, wantError: tooLarge},
 
 		{name: "signal: an output with a signal line is kept whole", keys: []string{okRoute, "done"}, does: says("two rows\ndone"),
 			wantEnd: "NAMED", wantVar: "two rows\ndone", wantSet: true, wantSeen: "see_done", wantArg: "two rows\ndone", wantKept: true},
 		{name: "signal: a vars entry of the state's own signal object replaces it after", keys: []string{"done"}, does: says(object),
 			wantEnd: "NAMED", wantVar: "from the tool's vars", wantSet: true, wantSeen: "see_done", wantArg: "from the tool's vars", wantKept: true},
-		{name: "signal: an output over the bound fails the state, whatever its route", keys: []string{okRoute, errorRoute, "done"}, does: says(atBound + "x\ndone"),
+		{name: "signal: an output over the bound stops the state, whatever its route", keys: []string{okRoute, errorRoute, "done"}, does: says(atBound + "x\ndone"),
 			wantPark: loomv1.SuspendReason_SUSPEND_REASON_ERROR,
 			wantError: fmt.Sprintf(`state "CALL" tool "query": the output is %d bytes, and output_var "rows" keeps at most %d bytes (MaxOutputVarBytes); it was not stored`,
 				MaxOutputVarBytes+6, MaxOutputVarBytes)},
@@ -149,6 +150,10 @@ func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 				require.Equal(t, tc.wantPark, parked.Checkpoint.GetSuspendReason(), "the reason of the park")
 				if tc.wantError != "" {
 					assert.Equal(t, tc.wantError, parked.Checkpoint.GetError(), "the park's error gives the size and the bound")
+					assert.Empty(t, parked.Checkpoint.GetAllResults(), "the state has no result: it took no route")
+					for _, word := range []string{okRoute, errorRoute, "done"} {
+						assert.Empty(t, tools.calls["see_"+word], "no state after CALL ran (%s)", word)
+					}
 				}
 				vars, results = parked.Checkpoint.GetVars(), parked.Checkpoint.GetAllResults()
 			} else {
@@ -176,10 +181,6 @@ func TestAToolStatesOutputIsKeptInItsOutputVar(t *testing.T) {
 				assert.Equal(t, "rows", call.GetMetadata()[outputVarKey], "CALL's result names the variable")
 			} else {
 				assert.NotContains(t, call.GetMetadata(), outputVarKey, "CALL's result names no variable: nothing was kept")
-			}
-			if tc.wantError != "" {
-				assert.Equal(t, tc.wantError, call.GetOutput(), "the error text gives the size and the bound")
-				assert.Equal(t, "true", call.GetMetadata()[callFailedKey], "the result marks a failed call")
 			}
 		})
 	}
@@ -268,35 +269,52 @@ func TestAnOutputVarIsInTheCheckpointOfAGate(t *testing.T) {
 	assert.Len(t, tools.calls["query"], 1, "the body does not run again")
 }
 
-// A run that is being stopped when its output is too large to keep is not a
-// failed call.
-func TestAnOutputTooLargeOfAStoppedRunTakesNoRoute(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	tools := newRouteTools(map[string]toolFunc{"query": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
-		cancel()
-		return &shuttle.Result{Success: true, Data: strings.Repeat("r", MaxOutputVarBytes+1)}, nil
-	}})
-	p := keepsMachine(t, "stopped-large", true, okRoute, errorRoute)
-	e := NewStateMachineExecutor(routeOrchestrator(t, tools), p.GetStateMachine(), p.GetWorkflowId())
-	st := p.GetStateMachine().GetStates()["CALL"]
-	state := &machineState{current: "CALL", vars: map[string]string{}}
-	_, err := e.runToolState(ctx, state, st, st.GetTool(), "CALL", nil)
-	require.ErrorContains(t, err, "it was not stored", "the output is not kept")
-	assert.Empty(t, state.allResults, "a stopped run takes no route")
-	assert.NotContains(t, state.vars, "rows", "nothing was stored")
-}
-
-// The state's span names the variable and the size of what was kept.
+// The state's span names the variable and the size of what was kept. For an
+// output one byte over the bound the tool's span has ended as a success, so
+// the state's span is the one that says why the state stopped: it records
+// the error, the reason, the size and the bound, and names no route.
 func TestAnOutputVarIsOnTheStatesSpan(t *testing.T) {
 	t.Parallel()
-	tracer := observability.NewMockTracer()
-	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
-		Tracer: tracer, ToolExecutor: newRouteTools(map[string]toolFunc{"query": says("12345")})})
-	_, err := orch.ExecutePattern(context.Background(), keepsMachine(t, "span-output-var", true, okRoute))
-	require.NoError(t, err, "the run ends")
-	states := tracer.GetSpansByName("state_machine.state.CALL")
-	require.Len(t, states, 1, "one span of the state")
-	assert.Equal(t, "rows", states[0].Attributes["state.output_var"], "the span names the variable")
-	assert.Equal(t, 5, states[0].Attributes["state.output_var_bytes"], "the span has the size of the output")
+	for _, tc := range []struct {
+		name      string
+		output    string
+		wantLarge bool
+	}{
+		{name: "an output that is kept", output: "12345"},
+		{name: "an output one byte over the bound", output: strings.Repeat("r", MaxOutputVarBytes+1), wantLarge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tracer := observability.NewMockTracer()
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+				Tracer: tracer, ToolExecutor: newRouteTools(map[string]toolFunc{"query": says(tc.output)})})
+			_, err := orch.ExecutePattern(context.Background(), keepsMachine(t, "span-output-var", true, okRoute, errorRoute))
+
+			states := tracer.GetSpansByName("state_machine.state.CALL")
+			require.Len(t, states, 1, "one span of the state")
+			attrs := states[0].Attributes
+			assert.Equal(t, "rows", attrs["state.output_var"], "the span names the variable")
+			calls := tracer.GetSpansByName(toolAsBody)
+			require.NotEmpty(t, calls, "the span of CALL's tool call")
+			assert.NotEqual(t, observability.StatusError, calls[0].Status.Code, "the tool's span has no error: the tool succeeded")
+			assert.NotContains(t, calls[0].Attributes, "tool.call_failed", "the tool's span marks no failed call")
+
+			if !tc.wantLarge {
+				require.NoError(t, err, "the run ends")
+				assert.Equal(t, len(tc.output), attrs["state.output_var_bytes"], "the span has the size of what was kept")
+				assert.NotContains(t, attrs, "state.refusal", "nothing was refused")
+				assert.NotEqual(t, observability.StatusError, states[0].Status.Code, "the state's span has no error")
+				return
+			}
+			var parked *WorkflowSuspended
+			require.ErrorAs(t, err, &parked, "the run parks at the state")
+			assert.Equal(t, observability.StatusError, states[0].Status.Code, "the state's span records the error")
+			assert.Contains(t, states[0].Status.Message, "it was not stored", "the state's span says what happened")
+			assert.Equal(t, refusalOutputTooLarge, attrs["state.refusal"], "the state's span says why the state stopped")
+			assert.Equal(t, MaxOutputVarBytes+1, attrs["state.output_bytes"], "the state's span has the size of the output")
+			assert.Equal(t, MaxOutputVarBytes, attrs["state.output_var_max_bytes"], "the state's span has the bound")
+			assert.NotContains(t, attrs, "state.output_var_bytes", "nothing was kept")
+			assert.NotContains(t, attrs, "state.reserved_route", "the state took no route")
+		})
+	}
 }
