@@ -90,7 +90,7 @@ func ArgNumberProblem(n float64) string {
 	case math.IsNaN(n) || math.IsInf(n, 0):
 		return fmt.Sprintf("must be a finite number, got %v", n)
 	case math.Abs(n) > MaxExactInteger:
-		return inexactProblem(strconv.FormatFloat(n, 'f', 0, 64))
+		return inexactProblem("number", strconv.FormatFloat(n, 'f', 0, 64))
 	}
 	return ""
 }
@@ -488,11 +488,14 @@ func exactArg(path string, n int64) (*structpb.Value, error) {
 // inexactArg is the loader's refusal of an integer that a float64 does not
 // hold exactly.
 func inexactArg(path, integer string) error {
-	return specError(path, "%s", inexactProblem(integer))
+	return specError(path, "%s", inexactProblem("integer", integer))
 }
 
-// inexactProblem is what is wrong with an integer of args whose magnitude is
-// above MaxExactInteger. integer is the number in digits.
-func inexactProblem(integer string) string {
-	return fmt.Sprintf("the integer %s is beyond what a number holds exactly (2^53 = %d); write it as a string", integer, int64(MaxExactInteger))
+// inexactProblem is what is wrong with a number of args whose magnitude is
+// above MaxExactInteger. kind is what the refusal calls it: "integer" for a
+// value that YAML gave as an integer, and "number" for a float64, which can
+// be a literal such as 1e+20 as well as an integer that was too large for an
+// int64. digits is the value in digits.
+func inexactProblem(kind, digits string) string {
+	return fmt.Sprintf("the %s %s is beyond what a number holds exactly (2^53 = %d); write it as a string", kind, digits, int64(MaxExactInteger))
 }

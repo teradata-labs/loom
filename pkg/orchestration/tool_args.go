@@ -178,9 +178,9 @@ func bindArg(path, name, as string, reserved, vars map[string]string) (interface
 // jsonValue parses text as one JSON value: an object is a
 // map[string]interface{}, an array a []interface{}, a number a float64. The
 // error says what is wrong and does not quote the text: text that is not
-// JSON, text with more after the value, and an integer that a float64 does
-// not hold exactly (beyond workflowdef.MaxExactInteger), which would reach
-// the tool as another integer. bindArg calls it for "$as: number" and
+// JSON, text with more after the value, and a number that a float64 does
+// not hold exactly (beyond workflowdef.MaxExactInteger, in any text), which
+// would reach the tool as another number. bindArg calls it for "$as: number" and
 // "$as: json".
 func jsonValue(text string) (interface{}, error) {
 	decoder := json.NewDecoder(bytes.NewReader([]byte(text)))
@@ -196,8 +196,8 @@ func jsonValue(text string) (interface{}, error) {
 }
 
 // exactNumbers replaces every json.Number in a decoded JSON value with its
-// float64, and refuses a number that a float64 cannot hold: one out of its
-// range, and an integer beyond workflowdef.MaxExactInteger.
+// float64, at any depth, and refuses a number that a tool cannot be given
+// (exactNumber).
 func exactNumbers(value interface{}) (interface{}, error) {
 	switch v := value.(type) {
 	case json.Number:
@@ -222,8 +222,12 @@ func exactNumbers(value interface{}) (interface{}, error) {
 	return value, nil
 }
 
-// exactNumber is the float64 of a JSON number. An integer (a number written
-// with no fraction and no exponent) must be one a float64 holds exactly.
+// exactNumber is the float64 of a JSON number that a binding read from a
+// variable. It holds the number to the rule a literal of args has
+// (workflowdef.ArgNumberProblem), whatever its text: an integer, a number
+// with a fraction (100000000000000000001.0) or with an exponent (1e20). A
+// literal 1e20 in args is refused, so the same text in a variable is refused
+// too. The error does not quote the number: it is a variable's value.
 func exactNumber(n json.Number) (float64, error) {
 	literal := n.String()
 	if !strings.ContainsAny(literal, ".eE") {
@@ -236,6 +240,9 @@ func exactNumber(n json.Number) (float64, error) {
 	number, err := n.Float64()
 	if err != nil {
 		return 0, errors.New("it has a number out of range")
+	}
+	if workflowdef.ArgNumberProblem(number) != "" {
+		return 0, errors.New("it has a number beyond what a number holds exactly (2^53)")
 	}
 	return number, nil
 }

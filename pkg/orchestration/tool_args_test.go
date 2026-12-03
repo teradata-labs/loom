@@ -188,6 +188,21 @@ func TestArgsThatCannotBeResolvedStopTheStateBeforeTheToolRuns(t *testing.T) {
 		{name: "a number out of range",
 			args: map[string]interface{}{"id": bind("n", workflowdef.ArgAsNumber)}, vars: map[string]string{"n": "1e999"},
 			want: `argument args.id: the variable "n" does not convert to a number: it has a number out of range`},
+		{name: "a number with a fraction that is beyond the exact range",
+			args: map[string]interface{}{"id": bind("n", workflowdef.ArgAsNumber)}, vars: map[string]string{"n": "100000000000000000001.0"},
+			want: `argument args.id: the variable "n" does not convert to a number: it has a number beyond what a number holds exactly (2^53)`},
+		{name: "a number with an exponent that is beyond the exact range",
+			args: map[string]interface{}{"id": bind("n", workflowdef.ArgAsNumber)}, vars: map[string]string{"n": "1e20"},
+			want: `argument args.id: the variable "n" does not convert to a number: it has a number beyond what a number holds exactly (2^53)`},
+		{name: "JSON that is a number with a fraction beyond the exact range",
+			args: map[string]interface{}{"id": bind("n", workflowdef.ArgAsJSON)}, vars: map[string]string{"n": "-100000000000000000001.0"},
+			want: `argument args.id: the variable "n" does not convert to JSON: it has a number beyond what a number holds exactly (2^53)`},
+		{name: "JSON that is a number with an exponent beyond the exact range",
+			args: map[string]interface{}{"id": bind("n", workflowdef.ArgAsJSON)}, vars: map[string]string{"n": "1e20"},
+			want: `argument args.id: the variable "n" does not convert to JSON: it has a number beyond what a number holds exactly (2^53)`},
+		{name: "JSON with such a number deep in it",
+			args: map[string]interface{}{"rows": bind("rows", workflowdef.ArgAsJSON)}, vars: map[string]string{"rows": `{"a": [1, {"id": 1.0e20}]}`},
+			want: `argument args.rows: the variable "rows" does not convert to JSON: it has a number beyond what a number holds exactly (2^53)`},
 		{name: "a number with text after it",
 			args: map[string]interface{}{"id": bind("n", workflowdef.ArgAsNumber)}, vars: map[string]string{"n": "5 6"},
 			want: `argument args.id: the variable "n" does not convert to a number: it has text after the JSON value`},
@@ -271,6 +286,8 @@ func TestBindArgConvertsAVariableToItsType(t *testing.T) {
 		{name: "a negative fraction", as: workflowdef.ArgAsNumber, text: "-0.5", want: -0.5},
 		{name: "an exponent", as: workflowdef.ArgAsNumber, text: "1e3", want: 1000.0},
 		{name: "the largest exact integer", as: workflowdef.ArgAsNumber, text: "9007199254740992", want: 9007199254740992.0},
+		{name: "the largest exact integer, with a fraction part", as: workflowdef.ArgAsNumber, text: "9007199254740992.0", want: 9007199254740992.0},
+		{name: "the largest exact integer, with an exponent", as: workflowdef.ArgAsJSON, text: "[9.007199254740992e15]", want: []interface{}{9007199254740992.0}},
 		{name: "the least exact integer", as: workflowdef.ArgAsNumber, text: "-9007199254740992", want: -9007199254740992.0},
 		{name: "true", as: workflowdef.ArgAsBool, text: "true", want: true},
 		{name: "false with spaces around it", as: workflowdef.ArgAsBool, text: " false ", want: false},
@@ -314,7 +331,7 @@ func TestResolveArgsRefusesWhatTheDefinitionCheckRefuses(t *testing.T) {
 		{name: "the top level", args: map[string]interface{}{"$var": "v"},
 			want: "argument args: " + workflowdef.ArgsTopLevelProblem},
 		{name: "a number beyond the exact range", args: map[string]interface{}{"ids": []interface{}{1.0, 100000000000000000001.0}},
-			want: `argument args.ids[1]: the integer 100000000000000000000 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: `argument args.ids[1]: the number 100000000000000000000 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -427,6 +444,7 @@ func FuzzResolveArgs(f *testing.F) {
 	f.Add(`{"n":{"$var":"x","$as":"json"},"m":{"$var":"y","$as":"int"}}`, "x", `{"k":[1e999]}`, "y", "")
 	f.Add(`{"deep":[[[[{"$var":"gone"}]]]],"k":null}`, "", "", "x", "{x}")
 	f.Add(`{"id":100000000000000000001,"m":[-9223372036854775809,9007199254740992]}`, "a", "1", "b", "2")
+	f.Add(`{"n":{"$var":"a","$as":"number"},"j":{"$var":"b","$as":"json"}}`, "a", "100000000000000000001.0", "b", `{"k":[1e20]}`)
 	f.Fuzz(func(t *testing.T, argsJSON, name1, value1, name2, value2 string) {
 		var raw map[string]interface{}
 		if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil {
