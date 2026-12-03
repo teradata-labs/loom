@@ -73,9 +73,91 @@ var credentialValueKeys = map[string]bool{ //nolint:gochecknoglobals
 	"x_auth_token": true, "x_amz_security_token": true,
 }
 
-// isCredentialField is shared by structured values and span/event keys. Only
-// a name that is "token" or ends in "_token" counts as a token credential.
+// tokenCredentialQualifiers are key segments that make a token key a
+// credential even when it otherwise reads as a counter ("access_tokens").
+var tokenCredentialQualifiers = map[string]bool{ //nolint:gochecknoglobals
+	"access": true, "refresh": true, "id": true, "auth": true, "session": true, "oauth": true,
+	"bearer": true, "api": true, "csrf": true, "xsrf": true, "jwt": true, "secret": true,
+	"security": true, "client": true, "device": true, "reset": true, "verification": true,
+}
+
+// tokenCountWords follow a "token" segment in counter keys ("token_count").
+var tokenCountWords = map[string]bool{ //nolint:gochecknoglobals
+	"count": true, "counts": true, "usage": true, "limit": true, "limits": true, "budget": true,
+	"total": true, "used": true, "estimate": true, "estimated": true,
+}
+
+// isCredentialField is shared by structured values and span/event keys. Any
+// key containing "token" is a credential unless isTokenCounter recognizes it
+// as an LLM token count; this is the explicit exception to the substring rule.
 func isCredentialField(name string) bool {
+	k := normalizeCredentialKey(name)
+	if credentialValueKeys[k] {
+		return true
+	}
+	if strings.Contains(k, "password") || strings.Contains(k, "passwd") ||
+		strings.Contains(k, "secret") || strings.Contains(k, "authorization") ||
+		strings.Contains(k, "cookie") || strings.Contains(k, "private_key") || strings.Contains(k, "privatekey") ||
+		strings.Contains(k, "access_key") || strings.Contains(k, "accesskey") {
+		return true
+	}
+	segments := strings.FieldsFunc(k, func(r rune) bool { return r == '_' })
+	if isAPIKeyName(segments) {
+		return true
+	}
+	return strings.Contains(k, "token") && !isTokenCounter(segments)
+}
+
+// isAPIKeyName reports an API key name by segment, not by substring, so
+// "rapid_key" and "monkey_apis" are not API keys: a segment that is or ends in
+// "api" followed later by "key" or "keys" ("x_api_key", "xapi_key" from
+// XApiKey, "api_auth_key"), or a segment ending in "apikey" or "apikeys".
+func isAPIKeyName(segments []string) bool {
+	sawAPI := false
+	for _, seg := range segments {
+		if strings.HasSuffix(seg, "apikey") || strings.HasSuffix(seg, "apikeys") {
+			return true
+		}
+		if sawAPI && (seg == "key" || seg == "keys") {
+			return true
+		}
+		if strings.HasSuffix(seg, "api") {
+			sawAPI = true
+		}
+	}
+	return false
+}
+
+// isTokenCounter reports whether a key containing "token" names an LLM token
+// count: a "tokens" segment ("max_tokens", "llm_tokens_input", "tokens") or a
+// "token" segment followed by a count word ("input_token_count"), with no
+// credential qualifier such as "access" and no other segment containing
+// "token". Everything else containing "token" ("token_value",
+// "access_token_value", "csrftoken", "next_page_token") is a credential.
+func isTokenCounter(segments []string) bool {
+	counter := false
+	for i, seg := range segments {
+		if tokenCredentialQualifiers[seg] {
+			return false
+		}
+		switch {
+		case seg == "tokens":
+			counter = true
+		case seg == "token":
+			if i+1 >= len(segments) || !tokenCountWords[segments[i+1]] {
+				return false
+			}
+			counter = true
+		case strings.Contains(seg, "token"):
+			return false
+		}
+	}
+	return counter
+}
+
+// normalizeCredentialKey lower-cases name and turns separators and camelCase
+// boundaries into '_'.
+func normalizeCredentialKey(name string) string {
 	var normalized strings.Builder
 	var previous rune
 	for _, r := range name {
@@ -90,15 +172,7 @@ func isCredentialField(name string) bool {
 		}
 		previous = r
 	}
-	k := normalized.String()
-	if credentialValueKeys[k] {
-		return true
-	}
-	return strings.Contains(k, "password") || strings.Contains(k, "passwd") ||
-		strings.Contains(k, "secret") || strings.Contains(k, "authorization") ||
-		strings.Contains(k, "cookie") || strings.Contains(k, "private_key") || strings.Contains(k, "privatekey") ||
-		strings.Contains(k, "access_key") || strings.Contains(k, "accesskey") || strings.HasSuffix(k, "_token") ||
-		(strings.Contains(k, "api") && strings.Contains(k, "key"))
+	return normalized.String()
 }
 
 var (
@@ -141,6 +215,10 @@ var (
 	// Credential parameters in URLs.
 	urlCredentialParamPattern = regexp.MustCompile(
 		`(?i)([?&](?:api_key|apikey|access_token|refresh_token|token|password|secret|key|auth|sig|signature)=)[^&#\s"'\\]+`)
+	// The password in URL userinfo: scheme://user:password@host. The user
+	// name is kept.
+	urlUserinfoPasswordPattern = regexp.MustCompile(
+		`(\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/?#@"'\\]*:)([^\s/?#@"'\\]+)(@)`)
 )
 
 // redactCredentialString applies the same bounded, fail-closed passes without
@@ -164,32 +242,7 @@ func redactCredentialStringOnce(s string) string {
 		return q + sub[2] + q + sub[3] + q + RedactedValue + q
 	})
 	s = credentialHeaderPattern.ReplaceAllString(s, "${1}${2}"+RedactedValue)
-	s = credentialAssignmentPattern.ReplaceAllStringFunc(s, func(m string) string {
-		sub := credentialAssignmentPattern.FindStringSubmatch(m)
-		if !isCredentialField(sub[1]) {
-			return m
-		}
-		val := sub[3]
-		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
-			if val[1:len(val)-1] == RedactedValue {
-				return m
-			}
-			q := val[:1]
-			return sub[1] + sub[2] + q + RedactedValue + q
-		}
-		suffix := ""
-		openParens := strings.Count(val, "(")
-		closeParens := strings.Count(val, ")")
-		for closeParens > openParens && strings.HasSuffix(val, ")") {
-			val = val[:len(val)-1]
-			suffix += ")"
-			closeParens--
-		}
-		if val == RedactedValue {
-			return m
-		}
-		return sub[1] + sub[2] + RedactedValue + suffix
-	})
+	s = redactCredentialAssignments(s)
 	s = credentialMentionPattern.ReplaceAllStringFunc(s, func(m string) string {
 		sub := credentialMentionPattern.FindStringSubmatch(m)
 		if sub[3] == RedactedValue || !credentialLike(sub[3]) {
@@ -211,7 +264,59 @@ func redactCredentialStringOnce(s string) string {
 	s = jwtPattern.ReplaceAllString(s, RedactedValue)
 	s = jwtPrefixPattern.ReplaceAllString(s, RedactedValue)
 	s = urlCredentialParamPattern.ReplaceAllString(s, "${1}"+RedactedValue)
+	s = urlUserinfoPasswordPattern.ReplaceAllString(s, "${1}"+RedactedValue+"${3}")
 	return redactUnterminatedCredentialValue(s)
+}
+
+// redactCredentialAssignments replaces the value of every name=value or
+// name: value whose name is a credential field. When the name is not a
+// credential, scanning resumes at the start of its value rather than after
+// it, so a pair inside that value is still found: in "auth failed:
+// password=x", "failed" is not a credential and "password=x" is redacted.
+func redactCredentialAssignments(s string) string {
+	var out strings.Builder
+	written, pos := 0, 0
+	for pos < len(s) {
+		loc := credentialAssignmentPattern.FindStringSubmatchIndex(s[pos:])
+		if loc == nil {
+			break
+		}
+		key := s[pos+loc[2] : pos+loc[3]]
+		if !isCredentialField(key) {
+			// loc[6] is the value's start, after the name and separator, so
+			// the scan always advances.
+			pos += loc[6]
+			continue
+		}
+		start, end := pos+loc[0], pos+loc[1]
+		out.WriteString(s[written:start])
+		out.WriteString(redactAssignmentValue(key, s[pos+loc[4]:pos+loc[5]], s[pos+loc[6]:pos+loc[7]]))
+		written, pos = end, end
+	}
+	if written == 0 {
+		return s
+	}
+	out.WriteString(s[written:])
+	return out.String()
+}
+
+// redactAssignmentValue returns key, sep and a redacted val. A quoted value
+// keeps its quotes; unbalanced closing parentheses at the end of an unquoted
+// value belong to the surrounding call and are kept.
+func redactAssignmentValue(key, sep, val string) string {
+	if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
+		q := val[:1]
+		return key + sep + q + RedactedValue + q
+	}
+	suffix := ""
+	openParens := strings.Count(val, "(")
+	closeParens := strings.Count(val, ")")
+	for closeParens > openParens && strings.HasSuffix(val, ")") {
+		val = val[:len(val)-1]
+		suffix += ")"
+		closeParens--
+	}
+	return key + sep + RedactedValue + suffix
 }
 
 // credentialValueOpenerPattern matches a credential-shaped key followed by the

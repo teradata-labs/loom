@@ -775,10 +775,25 @@ omitted and reported through the OpenTelemetry error handler without their
 contents. The caller's span and event attributes are not mutated.
 
 The shared credential-key rule normalizes separators and camelCase before
-matching. It retains counters such as `maxTokens` and keys such as
-`token_value`; an opaque secret under a retained key may not match any value
-pattern. `HawkTracer` uses the same key rule and redacts recognized credentials
-in string values, but does not apply the OTLP nested-value pass.
+matching. Substrings such as `password`, `secret` and `cookie` mark a
+credential anywhere in a key, which also drops keys such as `password_policy`
+and `secretary`; the rule drops a value rather than risk exporting it. Any key
+containing `token` is a credential (`token_value`, `access_token_value`,
+`csrftoken`), as in Hawk's filter before #643, with one explicit exception: an
+LLM token count. A count is a key with a `tokens` segment (`max_tokens`,
+`llm.tokens.input`) or a `token` segment followed by a count word
+(`input_token_count`, `token_usage`), and no credential qualifier such as
+`access`, `refresh`, `session` or `api`. API keys are matched by segment: an
+`api` segment followed later by `key`, or a segment ending in `apikey`, so
+`rapid_key` is not an API key. Opaque secrets under keys that are not
+credential-named may still not match any value pattern. `HawkTracer` uses the
+same key rule and redacts recognized credentials in string values, but does not
+apply the OTLP nested-value pass.
+
+Value patterns include `name=value` and `name: value` pairs anywhere in text,
+including after an earlier `label:` clause (`auth failed: password=…`), and
+the password in URL userinfo (`postgres://user:…@host`, the user name is
+kept).
 
 `AllowedAttributes` bypasses both rules for the named span or event attribute.
 Resource attributes are outside this pass. `looms serve` enables both flags;
