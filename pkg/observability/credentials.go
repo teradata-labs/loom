@@ -139,7 +139,9 @@ var tokenCounterContext = map[string]bool{ //nolint:gochecknoglobals
 	"creation": true, "reasoning": true, "thinking": true, "usage": true, "used": true,
 	"remaining": true, "conversation": true, "response": true, "request": true, "num": true,
 	"context": true, "before": true, "after": true, "per": true, "estimated": true,
-	"budget": true, "limit": true, "count": true,
+	"budget": true, "limit": true, "count": true, "counted": true, "est": true, "estimate": true,
+	"target": true, "saved": true, "ceiling": true, "largest": true, "start": true, "end": true,
+	"available": true, "consumed": true, "minute": true,
 }
 
 // isTokenCounter reports whether a key containing "token" names an LLM token
@@ -257,11 +259,18 @@ var (
 	// Header lines: "Authorization: Bearer x", "Cookie: a=b" (not JSON).
 	credentialHeaderPattern = regexp.MustCompile(
 		`(?im)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token)([ \t]*:[ \t]*)[^\r\n"]+`)
-	// name=value and name: value outside JSON (log lines, env dumps, YAML,
-	// function calls like connect(user="dbc", password="...")); replaced only
-	// when the name is a credential field.
-	credentialAssignmentPattern = regexp.MustCompile(
-		`\b([A-Za-z][A-Za-z0-9_.\-]{0,63})([ \t]*[=:][ \t]*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s&"',;]+)`)
+	// The name and separator of name=value and name: value outside JSON (log
+	// lines, env dumps, YAML, function calls like connect(user="dbc",
+	// password="...")). The value is matched on its own, by
+	// credentialAssignmentValuePattern, and only when the name is a credential
+	// field (see redactCredentialAssignments).
+	credentialAssignmentNamePattern = regexp.MustCompile(
+		`\b([A-Za-z][A-Za-z0-9_.\-]{0,63})([ \t]*[=:][ \t]*)`)
+	// The value of an assignment, anchored after its separator: a
+	// double-quoted string (escapes honoured), a single-quoted string, or a run
+	// up to whitespace, '&', a quote, ',' or ';'.
+	credentialAssignmentValuePattern = regexp.MustCompile(
+		`^(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s&"',;]+)`)
 	// A credential word followed by its value in prose ("the password is
 	// hunter2", "cookie sid=abc1"); replaced only when the value looks like a
 	// credential (see credentialLike).
@@ -285,14 +294,20 @@ var (
 	// password runs to the last '@' before the host: after its first part,
 	// further "@part" runs are taken while they contain none of '/', '?' and
 	// '#'. "u:p@ss@host/db" redacts "p@ss"; "u:p@host/x?a=b@c" redacts "p".
-	// A port followed by "/@" in the path ("host:8080/@user") is redacted too.
+	// A first part that is a port followed by '/', '?' or '#' is a host and
+	// port, not a password, so "https://host:8080/p?email=a@b.com" is kept: the
+	// first part starts with a non-digit, has six or more digits, or has at
+	// most five digits followed by nothing or by a character other than a
+	// digit, '/', '?' and '#'. A password such as "8080/x" is therefore kept.
 	urlUserinfoPasswordPattern = regexp.MustCompile(
-		`(\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/?#@"'\\]*:)([^\s@"'\\]+(?:@[^\s@/?#"'\\]+)*)(@)`)
+		`(\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/?#@"'\\]*:)((?:[^\s@"'\\0-9][^\s@"'\\]*|[0-9]{6,}[^\s@"'\\]*|[0-9]{1,5}(?:[^\s@"'\\0-9/?#][^\s@"'\\]*)?)(?:@[^\s@/?#"'\\]+)*)(@)`)
 	// A DSN without a scheme, in the two forms drivers print: user:password@tcp(host:port)/db
-	// (Go MySQL; also unix and udp) and user:password@host:port. The DSN must
-	// start the text or follow whitespace, '=', '(' or a quote.
+	// (Go MySQL; also unix and udp) and user:password@host:port. The password
+	// may contain ':' and '@' but does not start with '/', so the "scheme://"
+	// of a URL is not read as a user name. The DSN must start the text or
+	// follow whitespace, '=', '(' or a quote.
 	dsnUserinfoPasswordPattern = regexp.MustCompile(
-		`(^|[\s=("'])([A-Za-z0-9_.\-]+:)([^\s@:"'\\]+(?:@[^\s@/?#:"'\\()]+)*)(@(?:tcp|unix|udp)\(|@[A-Za-z0-9.\-]+:[0-9]{1,5}\b)`)
+		`(^|[\s=("'])([A-Za-z0-9_.\-]+:)([^\s@"'\\/][^\s@"'\\]*(?:@[^\s@/?#"'\\()]+)*)(@(?:tcp|unix|udp)\(|@[A-Za-z0-9.\-]+:[0-9]{1,5}\b)`)
 )
 
 // redactCredentialString applies the same bounded, fail-closed passes without
@@ -344,29 +359,43 @@ func redactCredentialStringOnce(s string) string {
 }
 
 // redactCredentialAssignments replaces the value of every name=value or
-// name: value whose name is a credential field. When the name is not a
-// credential, scanning resumes at the start of its value rather than after
-// it, so a pair inside that value is still found: in "auth failed:
-// password=x", "failed" is not a credential and "password=x" is redacted.
+// name: value whose name is a credential field. Every name is examined,
+// including names inside the value of a non-credential name: in "auth
+// failed: password=x", "failed" is not a credential and "password=x" is
+// redacted.
+//
+// The scan is linear in len(s). A value is matched only after a credential
+// name, and scanning then resumes after that value. After any other name,
+// scanning resumes at the end of its separator and the value is never
+// matched: matching it would read the rest of the value once for every name
+// inside it, which is quadratic on text such as "a=a=a=...".
 func redactCredentialAssignments(s string) string {
 	var out strings.Builder
 	written, pos := 0, 0
 	for pos < len(s) {
-		loc := credentialAssignmentPattern.FindStringSubmatchIndex(s[pos:])
+		loc := credentialAssignmentNamePattern.FindStringSubmatchIndex(s[pos:])
 		if loc == nil {
 			break
 		}
-		key := s[pos+loc[2] : pos+loc[3]]
-		if !isCredentialPair(key, s[pos+loc[6]:pos+loc[7]]) {
-			// loc[6] is the value's start, after the name and separator, so
-			// the scan always advances.
-			pos += loc[6]
+		start := pos + loc[0]
+		key, sep := s[pos+loc[2]:pos+loc[3]], s[pos+loc[4]:pos+loc[5]]
+		// The separator is never empty, so the scan always advances.
+		valStart := pos + loc[1]
+		pos = valStart
+		if !isCredentialField(key) {
 			continue
 		}
-		start, end := pos+loc[0], pos+loc[1]
+		v := credentialAssignmentValuePattern.FindStringIndex(s[valStart:])
+		if v == nil {
+			continue
+		}
+		valEnd := valStart + v[1]
+		if !isCredentialPair(key, s[valStart:valEnd]) {
+			continue
+		}
 		out.WriteString(s[written:start])
-		out.WriteString(redactAssignmentValue(key, s[pos+loc[4]:pos+loc[5]], s[pos+loc[6]:pos+loc[7]]))
-		written, pos = end, end
+		out.WriteString(redactAssignmentValue(key, sep, s[valStart:valEnd]))
+		written, pos = valEnd, valEnd
 	}
 	if written == 0 {
 		return s

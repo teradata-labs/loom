@@ -16,9 +16,11 @@ package observability
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Secrets planted in the cases below. None may survive redaction.
@@ -204,6 +206,10 @@ func TestIsCredentialField(t *testing.T) {
 	for _, k := range []string{"max_tokens", "total_tokens", "token_count", "maxTokens", "inputTokenCount",
 		"llm.tokens.input", "conversation.tokens.output", "cache_read_input_tokens", "token_usage",
 		"llm.tokens", "llm.tokens.cache_write", "usage.output_tokens", "compaction.tokens_before", "conversation.total_tokens",
+		// Counters Loom exports or logs (F6 on #698).
+		"estimate_tokens", "target_tokens", "tokens_saved", "start_estimate_tokens", "end_estimate_tokens",
+		"est_history_tokens", "ceiling_tokens", "counted_tokens", "start_tokens", "largest_tool_result_tokens",
+		"tokens_available", "tokens_consumed", "tokens_last_minute",
 		"key", "keyword", "author", "url", "headers", "model",
 		// "api" and "key" only as parts of other words (Q3 on #698).
 		"rapid_key", "monkey_apis", "capital_key", "rapid_keyboard", "api_version"} {
@@ -461,5 +467,41 @@ func TestRedactOTelSpan_CredentialsInsideValues(t *testing.T) {
 	}
 	if RedactSpan(nil, PrivacyConfig{RedactCredentials: true}) != nil {
 		t.Error("RedactSpan(nil) must be nil")
+	}
+}
+
+// TestRedactTextAssignmentChainIsLinear covers F5 on #698: a long chain of
+// name=value pairs ("a=a=a=...") took time quadratic in its length on the
+// span-end path (16 KB took about 1.3 s). The test checks scaling rather than
+// a fixed time, so it holds under -race on slow CI hosts: four times the input
+// must take less than eight times as long (a quadratic scan takes about 16
+// times as long). Each size takes the fastest of three runs.
+func TestRedactTextAssignmentChainIsLinear(t *testing.T) {
+	fastest := func(in string) time.Duration {
+		best := time.Duration(math.MaxInt64)
+		for i := 0; i < 3; i++ {
+			start := time.Now()
+			RedactText(in)
+			if d := time.Since(start); d < best {
+				best = d
+			}
+		}
+		return best
+	}
+	const n = 4 << 10
+	for _, unit := range []string{"a=", "a: ", "a=b ", "x.y="} {
+		small := fastest(strings.Repeat(unit, n/len(unit)))
+		large := fastest(strings.Repeat(unit, 4*n/len(unit)))
+		if large > 8*small {
+			t.Errorf("RedactText on %q chains: %d bytes took %v, %d bytes took %v (more than 8x)",
+				unit, n, small, 4*n, large)
+		}
+	}
+	chain := strings.Repeat("x.y=", 4<<10) + "password=S3cr3tValue123"
+	if got := RedactText(chain); strings.Contains(got, "S3cr3tValue123") {
+		t.Error("credential at the end of a chain survived")
+	}
+	if got, want := redactCredentialString("a=a=password=S3cr3t1 b=c"), "a=a=password="+RedactedValue+" b=c"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
