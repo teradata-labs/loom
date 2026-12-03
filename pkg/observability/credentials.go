@@ -16,6 +16,7 @@ package observability
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"regexp"
 	"strings"
 	"unicode"
@@ -128,21 +129,38 @@ func isAPIKeyName(segments []string) bool {
 	return false
 }
 
+// tokenCounterContext are segments that make a "tokens" segment an LLM token
+// count ("max_tokens", "llm.tokens.input", "compaction.tokens_before"). A
+// "tokens" segment without one ("github_tokens", "bot_tokens") is a
+// credential.
+var tokenCounterContext = map[string]bool{ //nolint:gochecknoglobals
+	"max": true, "min": true, "input": true, "output": true, "total": true, "llm": true,
+	"prompt": true, "completion": true, "cache": true, "cached": true, "read": true, "write": true,
+	"creation": true, "reasoning": true, "thinking": true, "usage": true, "used": true,
+	"remaining": true, "conversation": true, "response": true, "request": true, "num": true,
+	"context": true, "before": true, "after": true, "per": true, "estimated": true,
+	"budget": true, "limit": true, "count": true,
+}
+
 // isTokenCounter reports whether a key containing "token" names an LLM token
-// count: a "tokens" segment ("max_tokens", "llm_tokens_input", "tokens") or a
-// "token" segment followed by a count word ("input_token_count"), with no
-// credential qualifier such as "access" and no other segment containing
-// "token". Everything else containing "token" ("token_value",
-// "access_token_value", "csrftoken", "next_page_token") is a credential.
+// count: a "tokens" segment with a counter context segment ("max_tokens",
+// "llm_tokens_input") or a "token" segment followed by a count word
+// ("input_token_count"), with no credential qualifier such as "access" and no
+// other segment containing "token". Everything else containing "token"
+// ("token_value", "github_tokens", "csrftoken", "next_page_token") is a
+// credential. A bare "tokens" key is handled by isCredentialPair.
 func isTokenCounter(segments []string) bool {
-	counter := false
+	counter, plural, context := false, false, false
 	for i, seg := range segments {
 		if tokenCredentialQualifiers[seg] {
 			return false
 		}
+		if tokenCounterContext[seg] {
+			context = true
+		}
 		switch {
 		case seg == "tokens":
-			counter = true
+			plural = true
 		case seg == "token":
 			if i+1 >= len(segments) || !tokenCountWords[segments[i+1]] {
 				return false
@@ -152,7 +170,54 @@ func isTokenCounter(segments []string) bool {
 			return false
 		}
 	}
-	return counter
+	return counter || (plural && context)
+}
+
+// isCredentialPair is isCredentialField with one value-aware exception: a key
+// that is exactly "tokens" (a token count in several Loom spans and events)
+// is kept when its value is a whole number, and treated as a credential
+// otherwise. value is a Go value or the matched text of a value in a string.
+func isCredentialPair(key string, value interface{}) bool {
+	if !isCredentialField(key) {
+		return false
+	}
+	return normalizeCredentialKey(key) != "tokens" || !isWholeNumber(value)
+}
+
+// isWholeNumber reports whether v is an integer, an integral finite float, or
+// the text of a non-negative integer (optionally in double quotes, or followed
+// by sentence punctuation as in "output tokens: 2048.").
+func isWholeNumber(v interface{}) bool {
+	switch n := v.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return true
+	case float32:
+		f := float64(n)
+		return f == math.Trunc(f) && !math.IsInf(f, 0)
+	case float64:
+		return n == math.Trunc(n) && !math.IsInf(n, 0)
+	case json.Number:
+		return isDigits(string(n))
+	case string:
+		if len(n) >= 2 && n[0] == '"' && n[len(n)-1] == '"' {
+			n = n[1 : len(n)-1]
+		}
+		return isDigits(strings.TrimRight(n, ".:)"))
+	default:
+		return false
+	}
+}
+
+func isDigits(s string) bool {
+	if s == "" || len(s) > 20 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeCredentialKey lower-cases name and turns separators and camelCase
@@ -216,9 +281,18 @@ var (
 	urlCredentialParamPattern = regexp.MustCompile(
 		`(?i)([?&](?:api_key|apikey|access_token|refresh_token|token|password|secret|key|auth|sig|signature)=)[^&#\s"'\\]+`)
 	// The password in URL userinfo: scheme://user:password@host. The user
-	// name is kept.
+	// name is kept. A raw password may contain '@', '/', '?' or '#', so the
+	// password runs to the last '@' before the host: after its first part,
+	// further "@part" runs are taken while they contain none of '/', '?' and
+	// '#'. "u:p@ss@host/db" redacts "p@ss"; "u:p@host/x?a=b@c" redacts "p".
+	// A port followed by "/@" in the path ("host:8080/@user") is redacted too.
 	urlUserinfoPasswordPattern = regexp.MustCompile(
-		`(\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/?#@"'\\]*:)([^\s/?#@"'\\]+)(@)`)
+		`(\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/?#@"'\\]*:)([^\s@"'\\]+(?:@[^\s@/?#"'\\]+)*)(@)`)
+	// A DSN without a scheme, in the two forms drivers print: user:password@tcp(host:port)/db
+	// (Go MySQL; also unix and udp) and user:password@host:port. The DSN must
+	// start the text or follow whitespace, '=', '(' or a quote.
+	dsnUserinfoPasswordPattern = regexp.MustCompile(
+		`(^|[\s=("'])([A-Za-z0-9_.\-]+:)([^\s@:"'\\]+(?:@[^\s@/?#:"'\\()]+)*)(@(?:tcp|unix|udp)\(|@[A-Za-z0-9.\-]+:[0-9]{1,5}\b)`)
 )
 
 // redactCredentialString applies the same bounded, fail-closed passes without
@@ -265,6 +339,7 @@ func redactCredentialStringOnce(s string) string {
 	s = jwtPrefixPattern.ReplaceAllString(s, RedactedValue)
 	s = urlCredentialParamPattern.ReplaceAllString(s, "${1}"+RedactedValue)
 	s = urlUserinfoPasswordPattern.ReplaceAllString(s, "${1}"+RedactedValue+"${3}")
+	s = dsnUserinfoPasswordPattern.ReplaceAllString(s, "${1}${2}"+RedactedValue+"${4}")
 	return redactUnterminatedCredentialValue(s)
 }
 
@@ -282,7 +357,7 @@ func redactCredentialAssignments(s string) string {
 			break
 		}
 		key := s[pos+loc[2] : pos+loc[3]]
-		if !isCredentialField(key) {
+		if !isCredentialPair(key, s[pos+loc[6]:pos+loc[7]]) {
 			// loc[6] is the value's start, after the name and separator, so
 			// the scan always advances.
 			pos += loc[6]
@@ -488,7 +563,7 @@ func redactPlainCredentialPairs(s string) string {
 		if value == RedactedValue || value == `"`+RedactedValue+`"` {
 			return m
 		}
-		if isCredentialField(key) {
+		if isCredentialPair(key, value) {
 			return `"` + key + `"` + sep + `"` + RedactedValue + `"`
 		}
 		if len(value) >= 2 && (value[0] == '{' || value[0] == '[') {
@@ -502,7 +577,7 @@ func redactPlainCredentialPairs(s string) string {
 		if value == RedactedValue || value == `"`+RedactedValue+`"` {
 			return m
 		}
-		if isCredentialField(key) {
+		if isCredentialPair(key, value) {
 			return key + `"` + sep + `"` + RedactedValue + `"`
 		}
 		return m
@@ -550,7 +625,7 @@ func redactCredentialStructure(v interface{}) (interface{}, bool) {
 		out := make(map[string]interface{}, len(val))
 		changed := false
 		for k, item := range val {
-			if isCredentialField(k) {
+			if isCredentialPair(k, item) {
 				out[k] = RedactedValue
 				changed = changed || item != RedactedValue
 				continue
@@ -565,7 +640,7 @@ func redactCredentialStructure(v interface{}) (interface{}, bool) {
 		changed := false
 		for k, item := range val {
 			switch {
-			case isCredentialField(k):
+			case isCredentialPair(k, item):
 				out[k] = RedactedValue
 				changed = changed || item != RedactedValue
 			default:
