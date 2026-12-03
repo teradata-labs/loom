@@ -27,14 +27,16 @@ Loom's OTLP/HTTP exporter (`observability.mode: otel`) can send traces to [Arize
 - A receiver test (`TestOTelTracerExportsToOTLPReceiver` in `pkg/observability/otel_test.go`) that checks the request path (the Phoenix path and a non-default one), the project header and the decoded span payload, and that `mode: none` sends nothing
 - Best-effort OTLP redaction and bounded redacted-preview helpers ([#643](https://github.com/teradata-labs/loom/issues/643)). Agent and LLM previews (`message.preview`, `response.preview`, `recall.query`) and the `llm.thinking` and `turn.llm_response` event content redact before truncating; `query.preview` and the workflow prompt attributes still truncate first ([#725](https://github.com/teradata-labs/loom/issues/725))
 
+⚠️ Partial:
+- OpenInference span kinds (`LLM`, `AGENT`, `TOOL`, `RETRIEVER`, `RERANKER`, else `CHAIN`), `input.value` / `output.value` from the previews, and cache-inclusive token counts on `llm.completion` spans ([#644](https://github.com/teradata-labs/loom/issues/644)). Covered by exporter tests; not yet checked against a live Phoenix.
+
 📋 Planned (Phoenix views that are not yet correct):
-- OpenInference span kinds and token counts, so Phoenix labels LLM, tool and agent spans ([#644](https://github.com/teradata-labs/loom/issues/644))
 - LLM and tool inputs and outputs in Phoenix's input/output panes ([#645](https://github.com/teradata-labs/loom/issues/645))
 - Exported OTel IDs on Loom spans and session grouping ([#646](https://github.com/teradata-labs/loom/issues/646))
 - One root span per turn, and the trace ID in `Weave` responses ([#647](https://github.com/teradata-labs/loom/issues/647))
 - A nested span tree for each turn ([#648](https://github.com/teradata-labs/loom/issues/648))
 
-Until those land, do not rely on Phoenix's span kinds, input/output panes, token counts or trace hierarchy for Loom spans. `WeaveResponse.trace_id` is not set, so this guide finds a turn by its session ID.
+Until those land, do not rely on Phoenix's input/output panes or trace hierarchy for Loom spans, and check span kinds and token counts against your provider's usage before you rely on them. `WeaveResponse.trace_id` is not set, so this guide finds a turn by its session ID.
 
 ## Prerequisites
 
