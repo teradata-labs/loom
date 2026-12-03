@@ -355,7 +355,7 @@ func (t *HawkTracer) redact(span *Span) *Span {
 			if allowed[key] {
 				continue
 			}
-			if isCredentialField(key) {
+			if isCredentialPair(key, value) {
 				delete(span.Attributes, key)
 			} else if text, ok := value.(string); ok {
 				span.Attributes[key] = redactCredentialString(text)
@@ -366,7 +366,7 @@ func (t *HawkTracer) redact(span *Span) *Span {
 				if allowed[key] {
 					continue
 				}
-				if isCredentialField(key) {
+				if isCredentialPair(key, value) {
 					delete(span.Events[i].Attributes, key)
 				} else if text, ok := value.(string); ok {
 					span.Events[i].Attributes[key] = redactCredentialString(text)
