@@ -49,14 +49,17 @@ func lookupPattern(t *testing.T, runID string) *loomv1.WorkflowPattern {
 // lookupRows is what the fixture's query returns: rows, and no signal word.
 const lookupRows = "id,total\n1,9.5\n2,20"
 
-// lookupTools scripts the fixture's tools. find-customer names the customer
-// and the region as run variables. query-orders does query. review-orders
-// stops on a word its route does not name for its first reviews calls, and
-// says "reviewed" after.
-func lookupTools(query toolFunc, stops int) *routeTools {
+// lookupFound is what the fixture's find-customer answers: the word of its
+// route, and the customer and the region as run variables.
+const lookupFound = `{"signal": "found", "vars": {"customer_id": "42", "region": "emea"}}`
+
+// lookupTools scripts the fixture's tools. find-customer answers found.
+// query-orders does query. review-orders stops on a word its route does not
+// name for its first reviews calls, and says "reviewed" after.
+func lookupTools(found string, query toolFunc, stops int) *routeTools {
 	reviews := 0
 	return newRouteTools(map[string]toolFunc{
-		"find-customer": says(`{"signal": "found", "vars": {"customer_id": "42", "region": "emea"}}`),
+		"find-customer": says(found),
 		"query-orders":  query,
 		"review-orders": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 			reviews++
@@ -77,7 +80,7 @@ func lookupTools(query toolFunc, stops int) *routeTools {
 // rows, so the variable was in the checkpoint.
 func TestLookupFixture_RowsTakeOkAndTheNextStateReadsThem(t *testing.T) {
 	t.Parallel()
-	tools := lookupTools(says(lookupRows), 1)
+	tools := lookupTools(lookupFound, says(lookupRows), 1)
 	_, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), lookupPattern(t, "lookup-ok"))
 
 	require.Len(t, tools.calls["query-orders"], 1, "the query ran once")
@@ -103,7 +106,7 @@ func TestLookupFixture_RowsTakeOkAndTheNextStateReadsThem(t *testing.T) {
 	assert.Equal(t, lookupRows, tools.calls["review-orders"][0][ParamMessage], "REVIEW is entered with the whole output")
 
 	// Another orchestrator, as a resume in another process.
-	later := lookupTools(func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+	later := lookupTools(lookupFound, func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 		return nil, errors.New("the query must not run again")
 	}, 0)
 	result, err := routeOrchestrator(t, later).ResumeWorkflow(context.Background(), lookupPattern(t, "lookup-ok"), ckpt, approve())
@@ -119,7 +122,7 @@ func TestLookupFixture_RowsTakeOkAndTheNextStateReadsThem(t *testing.T) {
 // fails, REPORT is entered with the error text, and no variable is written.
 func TestLookupFixture_AFailedQueryTakesError(t *testing.T) {
 	t.Parallel()
-	tools := lookupTools(func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+	tools := lookupTools(lookupFound, func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
 		return &shuttle.Result{Success: false, Error: &shuttle.Error{Code: "QUERY_FAILED", Message: "the warehouse is down"}}, nil
 	}, 0)
 	result, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), lookupPattern(t, "lookup-error"))
@@ -135,4 +138,24 @@ func TestLookupFixture_AFailedQueryTakesError(t *testing.T) {
 	assert.Equal(t, text, tools.calls["report-failure"][0]["reason"], "REPORT gets the error text")
 	assert.Empty(t, tools.calls["review-orders"], "REVIEW did not run")
 	assert.NotContains(t, varsOf(t, result.GetMetadata()["vars"]), "orders", "a failed call wrote no variable")
+}
+
+// TestLookupFixture_AMissingBindParameterStopsTheQuery: the fixture gives the
+// query its two bind parameters as bindings. When the run has no `region`,
+// the query is not called, and the state stops with the argument and the
+// variable in its error. It takes neither route. A `{region}` in a string
+// would have reached the query as that text.
+func TestLookupFixture_AMissingBindParameterStopsTheQuery(t *testing.T) {
+	t.Parallel()
+	tools := lookupTools(`{"signal": "found", "vars": {"customer_id": "42"}}`, says(lookupRows), 0)
+	_, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), lookupPattern(t, "lookup-no-region"))
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked, "the run parks at the query")
+	assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_ERROR, parked.Checkpoint.GetSuspendReason(), "the park is a step that could not run")
+	assert.Equal(t, []string{"LOOKUP"}, parked.Checkpoint.GetStatePath(), "the run stands at LOOKUP")
+	assert.Equal(t, `state "LOOKUP" tool "query-orders": argument args.params[1]: the run has no variable "region"`,
+		parked.Checkpoint.GetError(), "the error names the argument and the variable")
+	assert.Empty(t, tools.calls["query-orders"], "the query is not called")
+	assert.Empty(t, tools.calls["review-orders"], "the ok route did not run")
+	assert.Empty(t, tools.calls["report-failure"], "the error route did not run")
 }

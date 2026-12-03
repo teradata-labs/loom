@@ -22,9 +22,12 @@ spec:
         name: query-orders
         args:
           sql: "select id, total from orders where customer_id = ? and region = ?"
+          # Both bind parameters are bindings. A `{region}` in a string would
+          # stay as that text when the run has no such variable, and reach
+          # the query; a binding stops the state.
           params:
             - {$var: customer_id, $as: number}
-            - "{region}"
+            - {$var: region}
           limit: 50
         output_var: orders
         route_on: status

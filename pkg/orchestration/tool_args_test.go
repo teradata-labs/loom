@@ -80,6 +80,8 @@ func TestAToolsArgsReachTheToolWithTheirTypes(t *testing.T) {
 	args := map[string]interface{}{
 		"sql":      "select * from t where region = '{region}' at {loom_state}",
 		"greeting": "hello {name}",
+		// A placeholder the run cannot fill stays as it is written.
+		"unknown":  "for {nobody}",
 		"id":       bind("customer", workflowdef.ArgAsNumber),
 		"who":      bind("name", ""),
 		"who_text": bind("name", workflowdef.ArgAsString),
@@ -104,6 +106,7 @@ func TestAToolsArgsReachTheToolWithTheirTypes(t *testing.T) {
 	want := map[string]interface{}{
 		"sql":      "select * from t where region = 'emea' at CALL",
 		"greeting": "hello ada {customer} {loom_dir}",
+		"unknown":  "for {nobody}",
 		"id":       42.0,
 		"who":      "ada {customer} {loom_dir}",
 		"who_text": "ada {customer} {loom_dir}",

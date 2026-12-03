@@ -196,7 +196,7 @@ var machineFixtures = map[string]wantMachine{
 			"FIND": {tool: "find-customer"},
 			"LOOKUP": {tool: "query-orders", outputVar: "orders", status: true, args: map[string]interface{}{
 				"sql":    "select id, total from orders where customer_id = ? and region = ?",
-				"params": []interface{}{map[string]interface{}{"$var": "customer_id", "$as": "number"}, "{region}"},
+				"params": []interface{}{map[string]interface{}{"$var": "customer_id", "$as": "number"}, map[string]interface{}{"$var": "region"}},
 				"limit":  50.0,
 			}},
 			"REVIEW": {tool: "review-orders", args: map[string]interface{}{

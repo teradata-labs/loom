@@ -160,10 +160,12 @@ A machine with a tool state, hook or `next_tool` and no `ToolExecutor` is refuse
 
 | In `args` | What the tool receives |
 |-----------|------------------------|
-| A string | The string, interpolated as a `params` value is: `{name}` is replaced with a reserved name's or a run variable's value, in one reading. |
-| A mapping with the key `$var` (a binding) | The value of the run variable that `$var` names. A reserved name such as `loom_message` is allowed, and it wins over a run variable of the same name. The value is put in whole: it is not read for placeholders or for bindings. |
+| A string | The string, interpolated as a `params` value is: `{name}` is replaced with a reserved name's or a run variable's value, in one reading. A `{name}` that the run does not have stays as written, and the tool gets that text. |
+| A mapping with the key `$var` (a binding) | The value of the run variable that `$var` names. A reserved name such as `loom_message` is allowed, and it wins over a run variable of the same name. The value is put in whole: it is not read for placeholders or for bindings. A `$var` that the run does not have stops the state, and the tool is not called. |
 | A number, a boolean, null | The same value. Every number is a float64, as in JSON; a number beyond ±2^53 is refused in the definition. |
 | A list, any other mapping | The list or the mapping, with each value resolved by these rules. A key is never interpolated. |
+
+The two differ for a variable that the run does not have: a `{name}` in a string stays as written and reaches the tool, and a binding stops the state. Use a binding for a value that the tool must not get as a placeholder, such as a bind parameter of a query.
 
 `$as` gives the type of a binding's value:
 
@@ -351,7 +353,7 @@ The gate runs before this list, after the body. The word of a tool state with `r
 | `fork:<agent>` | A tool state's `vars`, or the starting variables | The conversation that agent's first turn copies |
 | `session:<agent>` | A tool state's `vars`, or the starting variables | The conversation that agent takes its turns in |
 
-A placeholder the run cannot fill stays as written, except in `agent_dir`. An agent state's `vars` cannot write a name that begins with `__`, `session:` or `fork:`, a reserved name, or a name the run was started with; such names are skipped. A tool state's `vars` cannot write a `__` name: it is dropped and logged at Warn. A tool state with `route_on: status` writes no `vars` at all: a tool that returns data cannot set a run variable by returning an object with a `vars` field. A tool state's `output_var` cannot name a `__` name, a reserved name or a `fork:` or `session:` name: the machine is refused before any state runs. A delegate state's output sets no variables.
+A placeholder the run cannot fill stays as written, except in `agent_dir`. A binding in `args` that the run cannot fill stops the state ([Typed Arguments (`args`)](#typed-arguments-args)). An agent state's `vars` cannot write a name that begins with `__`, `session:` or `fork:`, a reserved name, or a name the run was started with; such names are skipped. A tool state's `vars` cannot write a `__` name: it is dropped and logged at Warn. A tool state with `route_on: status` writes no `vars` at all: a tool that returns data cannot set a run variable by returning an object with a `vars` field. A tool state's `output_var` cannot name a `__` name, a reserved name or a `fork:` or `session:` name: the machine is refused before any state runs. A delegate state's output sets no variables.
 
 **The `__` rule.** Names that begin with `__` are the engine's notes (`__walk`, `__seat:<id>`, `__list:<state>`, `__outcomes:<state>`, `__budget:<state>`, `__records`, `__message`, and others). A run started with one is refused (`ErrEngineVariable`). On resume they come from the checkpoint only. Observers other than a record keeper get the variables without them. The result's `vars` metadata includes them.
 
