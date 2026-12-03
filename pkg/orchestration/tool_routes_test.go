@@ -17,6 +17,7 @@ package orchestration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -581,6 +582,44 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 		assert.Contains(t, run.GetOutput(), "the warehouse is down", "the output is the error text")
 		assert.Equal(t, "true", run.GetMetadata()[callFailedKey], "the result marks a failed call")
 	})
+}
+
+// The contract of a ToolExecutor, for a host's own: a tool it does not have
+// is read as a refusal only by its mark. An error that wraps
+// ErrNoAgentHasTool stops the state. An error with no mark, such as the one
+// shuttle.Executor.Execute returns ("tool not found: ..."), is read as a
+// tool that ran and failed, and a state that routes on its status takes its
+// `error` route for it.
+func TestAnExecutorsUnknownToolIsReadByItsMark(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantEnd string // "" when the run parks
+	}{
+		{name: "an error that wraps ErrNoAgentHasTool stops the state",
+			err: fmt.Errorf("%w: %q", ErrNoAgentHasTool, "query")},
+		{name: "an error with no mark takes the error route",
+			err: errors.New("tool not found: query (dynamic registration failed: no registry)"), wantEnd: "HANDLED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tools := newRouteTools(map[string]toolFunc{"query": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+				return nil, tc.err
+			}})
+			result, err := routeOrchestrator(t, tools).ExecutePattern(context.Background(), statusMachine("unknown-by-mark", okRoute, errorRoute))
+			if tc.wantEnd != "" {
+				require.NoError(t, err, "the run ends")
+				assert.Equal(t, tc.wantEnd, result.GetMetadata()["terminal_state"], "the call is read as a tool that ran and failed")
+				return
+			}
+			var parked *WorkflowSuspended
+			require.ErrorAs(t, err, &parked, "the run parks: the call is read as a refusal")
+			assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_ERROR, parked.Checkpoint.GetSuspendReason(), "the park is a step that could not run")
+			assert.Contains(t, parked.Checkpoint.GetError(), ErrNoAgentHasTool.Error(), "the park says why")
+			assert.Empty(t, tools.heard("see_error"), "the error route did not run")
+		})
+	}
 }
 
 // refusalOf tells a refusal from a failed call by the marks the hosts of this

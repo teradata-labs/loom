@@ -4,7 +4,7 @@
 
 **Status**: ⚠️ Partial. The engine walks, parks and resumes a machine, with tests, in `pkg/orchestration`. A parked run can be resumed only by `looms workflow resume`; `looms serve` and its scheduler keep no checkpoint. See [Limitations](#limitations).
 
-**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 86.3% for `pkg/orchestration` and 93.6% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`; `lookup.yaml` there has a tool state with `route_on: status`, `args` and `output_var`.
+**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 86.5% for `pkg/orchestration` and 93.8% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`; `lookup.yaml` there has a tool state with `route_on: status`, `args` and `output_var`.
 
 A `state-machine` workflow is a graph of named states. A run walks it: it runs a state, reads the signal the state ends with, looks the signal up in the state's `route` table, and goes to the state the route names. The same state may be visited any number of times. A move is a map lookup: it makes no LLM call. Models run only inside agent states.
 
@@ -27,6 +27,7 @@ The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`Work
 - [Run Variables](#run-variables)
 - [Bounds and Parks](#bounds-and-parks)
 - [What the Host Provides](#what-the-host-provides)
+  - [What a `ToolExecutor` Must Return](#what-a-toolexecutor-must-return)
   - [Checks Before Any State Runs](#checks-before-any-state-runs)
 - [Cost and Trace](#cost-and-trace)
 - [Example](#example)
@@ -262,7 +263,7 @@ The move counts as a transition, and the state costs nothing, as for any tool st
 | `args` that the engine cannot resolve | The engine did not call the tool ([Typed Arguments (`args`)](#typed-arguments-args)) | A step that could not run. |
 | An output too large for the state's `output_var` | The tool ran and succeeded; the engine did not keep the output ([Keeping the Output (`output_var`)](#keeping-the-output-output_var)) | A step that could not run. |
 
-The engine reads the two codes from the result, because `agent.Agent.ExecuteTool` and `shuttle.Executor` return these refusals as results. A tool whose own result has one of the two codes is taken as refused too. An embedder's `ToolExecutor` is read by the same marks: every other error and every other failed result is a failed call. A deadline or a cancellation of the tool's own, while the run's context is live, is a failed call.
+The engine reads the two codes from the result, because `agent.Agent.ExecuteTool` and `shuttle.Executor` return these refusals as results. A tool whose own result has one of the two codes is taken as refused too. An embedder's `ToolExecutor` is read by the same marks ([What a `ToolExecutor` Must Return](#what-a-toolexecutor-must-return)): every other error and every other failed result is a failed call. A deadline or a cancellation of the tool's own, while the run's context is live, is a failed call.
 
 ## Delegate States
 
@@ -402,6 +403,21 @@ A decision on a `COST_CAP` park that is not REJECT means that the run goes on, s
 | A `WorkflowResolver` | Delegate states that name a workflow | The delegate step cannot run ("this engine was given no way to find a workflow by name"): it escalates or parks with an error |
 | A `HITLHandler` (optional) | Inline gate decisions | Gates park |
 | A `CheckpointObserver` (optional) | Edge checkpoints | `checkpoint: true` does nothing |
+
+### What a `ToolExecutor` Must Return
+
+The repository's hosts give the engine `orchestration.AgentTools`, which keeps this contract. A host that gives its own `ToolExecutor` must keep it too. The engine reads what `Execute` returns to tell a tool that ran and failed from a call that was not made, and a tool state with `route_on: status` takes its `error` route only for the first ([Routing on Status](#routing-on-status-route_on-status)).
+
+| The call | What `Execute` must return | Read as |
+|----------|----------------------------|---------|
+| The tool ran and succeeded | A result with `Success: true`, or a nil result | Success |
+| The tool ran and failed | An error, or a result with `Success: false` | A failed call |
+| The executor does not have the tool | An error that wraps `orchestration.ErrNoAgentHasTool`. An executor can also have the method `HasTool(name string) bool` and answer `false`: the engine then refuses a machine that names the tool before any state runs, and reads any error of a call to it as a refusal | A refusal |
+| The call needs a person's approval | A result with `Success: false` and `Error.Code` `approval_required` (`agent.ToolApprovalRequiredCode`) | A refusal |
+| A permission or admission rule denied the call | A result with `Success: false` and `Error.Code` `permission_denied` | A refusal |
+| The call stopped because the context is done | Any error or failed result, returned when the context's `Err()` is not nil | A stopped run |
+
+An error or a failed result with none of these marks is a failed call. `shuttle.Executor.Execute` returns an error with no mark for a tool it cannot find (`tool not found: ...`), so a host that gives it to the engine as it is must wrap it: an unknown tool would otherwise take the `error` route of a status-routed state. A tool that the host's policy does not allow needs nothing from the executor: the engine's own guard refuses it (`ErrRemoteToolNotAllowed`).
 
 ### Checks Before Any State Runs
 

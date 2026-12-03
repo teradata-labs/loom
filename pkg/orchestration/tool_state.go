@@ -74,6 +74,35 @@ const SessionVarPrefix = workflowdef.SessionVarPrefix
 // of what is permitted. A second execution path would be invisible to the
 // permission chain, unsandboxed and unaudited — fine in a test, a hole in
 // production.
+//
+// What an executor returns decides how the engine reads a call that did not
+// succeed (refusalOf). It matters for a tool state that routes on its status
+// (route_on: status): a tool that ran and failed takes the state's `error`
+// route, and a call that was not made must not. An executor says that the
+// tool ran and failed with an error, or with a result whose Success is
+// false. It says that the call was not made in one of these ways, and the
+// engine reads no other:
+//
+//   - A tool it does not have: an error that wraps ErrNoAgentHasTool. An
+//     executor can also implement HasTool(name string) bool and answer false
+//     for the tool; the engine then refuses a machine that names the tool
+//     before any state runs, and reads any error of a call to it as a
+//     refusal.
+//   - A call that needs a person's approval: a result with Success false and
+//     Error.Code agent.ToolApprovalRequiredCode ("approval_required").
+//   - A call that a permission or admission rule denied: a result with
+//     Success false and Error.Code "permission_denied", the code that
+//     shuttle.Executor gives.
+//   - A call that stopped because ctx is done: any error or failed result,
+//     returned when ctx.Err() is not nil.
+//
+// An error or a failed result with none of these marks is a tool that ran
+// and failed. AgentTools, the executor of the hosts in this repository,
+// keeps this contract. shuttle.Executor.Execute does not keep the first
+// point: it returns an error with no mark for a tool it cannot find ("tool
+// not found: ..."), so a host that gives it to the engine as it is must wrap
+// it. A tool the host's policy does not allow needs nothing from the
+// executor: the engine's own guard refuses it (ErrRemoteToolNotAllowed).
 type ToolExecutor interface {
 	Execute(ctx context.Context, toolName string, params map[string]interface{}) (*shuttle.Result, error)
 }
