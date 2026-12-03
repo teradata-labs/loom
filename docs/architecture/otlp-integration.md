@@ -781,13 +781,15 @@ and `secretary`; the rule drops a value rather than risk exporting it. Any key
 containing `token` is a credential (`token_value`, `access_token_value`,
 `csrftoken`), as in Hawk's filter before #643, with one explicit exception: an
 LLM token count. A count is a key with a `tokens` segment and a counter
-segment such as `max`, `input`, `output`, `total`, `llm` or `usage`
-(`max_tokens`, `llm.tokens.input`), or a `token` segment followed by a count
+segment such as `max`, `input`, `output`, `total`, `llm`, `usage`, `estimate`,
+`target` or `saved` (`max_tokens`, `llm.tokens.input`, `estimate_tokens`,
+`tokens_saved`), or a `token` segment followed by a count
 word (`input_token_count`, `token_usage`), and no credential qualifier such as
 `access`, `refresh`, `session` or `api`. A plural key without counter context
 (`github_tokens`, `bot_tokens`) is a credential. A bare `tokens` key, which
 several Loom spans and events use for a count, is kept only when its value is
-a whole number and dropped otherwise. API keys are matched by segment: an
+a whole number and dropped otherwise; as an accepted trade-off, a secret made
+only of digits under a bare `tokens` key is exported as a count. API keys are matched by segment: an
 `api` segment followed later by `key`, or a segment ending in `apikey`, so
 `rapid_key` is not an API key. Opaque secrets under keys that are not
 credential-named may still not match any value pattern.
@@ -803,10 +805,17 @@ Value patterns include `name=value` and `name: value` pairs anywhere in text,
 including after an earlier `label:` clause (`auth failed: password=…`), and
 the password in URL userinfo (`postgres://user:…@host`, the user name is
 kept). The userinfo password runs to the last `@` before the host, so a raw
-`@`, `/` or `#` in the password is covered; as a consequence, a port followed
-by `/@` in a path (`host:8080/@user`) is redacted too. DSNs without a scheme
-are covered in two forms, `user:password@tcp(host:port)/db` (also `unix` and
-`udp`) and `user:password@host:port`.
+`@`, `/` or `#` in the password is covered. A port of at most five digits
+followed by `/`, `?` or `#` is read as host and port, not a password, so
+`https://host:8080/p?email=a@b.com` is kept whole; as a consequence, a
+password such as `8080/x` is not redacted. DSNs without a scheme are covered
+in two forms, `user:password@tcp(host:port)/db` (also `unix` and `udp`) and
+`user:password@host:port`; the password may contain `:` and `@`.
+
+The `name=value` scan is linear in the length of the text: it matches a value
+only after a credential name, so a chain such as `a=a=a=…` is not rescanned
+once per name. Before this, 16 KB of such a chain took about 1.3 s on the
+span-end path.
 
 `AllowedAttributes` bypasses both rules for the named span or event attribute.
 Resource attributes are outside this pass. `looms serve` enables both flags;

@@ -40,12 +40,14 @@ func FuzzRedactCredentialString(f *testing.F) {
 	f.Add("AWS key AKIAIOSFODNN7EXAMPLE and GitHub ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD")
 	f.Add("0AKIAIOSFODNN7EXAMPLE0")
 	f.Add("0000000 AKIA0000000000000000ghp_000000000000000000000000000000")
-	f.Add("auth failed: password=S3cr3tValue123 for x")             // #710
-	f.Add("error: connect: api_key=S3cr3tValue123")                 // #710
-	f.Add("dial postgres://user:hunter2xyz@db:5432/app: refused")   // URL userinfo
-	f.Add(`{"access_token_value":"opaque123","max_tokens":4096}`)   // token keys
-	f.Add(`{"github_tokens":"opaque123","tokens":1500}`)            // plural token keys
-	f.Add("https://u:p@ss@host/db and root:pa/ss@tcp(db:3306)/app") // userinfo edge cases
+	f.Add("auth failed: password=S3cr3tValue123 for x")                // #710
+	f.Add("error: connect: api_key=S3cr3tValue123")                    // #710
+	f.Add("dial postgres://user:hunter2xyz@db:5432/app: refused")      // URL userinfo
+	f.Add(`{"access_token_value":"opaque123","max_tokens":4096}`)      // token keys
+	f.Add(`{"github_tokens":"opaque123","tokens":1500}`)               // plural token keys
+	f.Add("https://u:p@ss@host/db and root:pa/ss@tcp(db:3306)/app")    // userinfo edge cases
+	f.Add(strings.Repeat("a=", 512) + "password=S3cr3tValue123")       // F5: assignment chain
+	f.Add("root:pa:ss@tcp(db:3306)/app https://host:8080/p?e=a@b.com") // F7, Q7
 
 	const (
 		plantedSk     = "sk-plantedFuzzSecret1234567890abcdef"
