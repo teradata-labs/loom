@@ -27,6 +27,7 @@
 package observability
 
 import (
+	"sync/atomic"
 	"time"
 )
 
@@ -97,6 +98,11 @@ type Span struct {
 	// notRecorded is set by tracers that drop their spans (NoOpTracer), so
 	// callers can skip building attributes nobody will read. See IsRecording.
 	notRecorded bool
+
+	// sessionID caches a string AttrSessionID set through SetAttribute, so a
+	// child span can inherit it in StartSpan without racing on a concurrent
+	// SetAttribute on the parent. A Span must not be copied by value.
+	sessionID atomic.Pointer[string]
 }
 
 // IsRecording reports whether the span came from a tracer that keeps spans. It
@@ -116,6 +122,11 @@ func (s *Span) SetAttribute(key string, value interface{}) {
 		s.Attributes = make(map[string]interface{})
 	}
 	s.Attributes[key] = value
+	if key == AttrSessionID {
+		if sid, ok := value.(string); ok {
+			s.sessionID.Store(&sid)
+		}
+	}
 }
 
 // AddEvent adds a timestamped event to the span.
