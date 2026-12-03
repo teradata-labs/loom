@@ -49,8 +49,9 @@ func TestToOTelAttrStringForms(t *testing.T) {
 		{"pointer Stringer", &attrTestPtrStringer{label: "y"}, "ptr-y"},
 		{"error and Stringer uses Error", attrTestErrorStringer{}, "error-text"},
 		{"time.Duration", 1500 * time.Millisecond, "1.5s"},
-		// time.Time is a Stringer but defines MarshalJSON; it keeps RFC 3339.
-		{"time.Time keeps its JSON form", when, `"2026-12-02T10:30:00Z"`},
+		// time.Time is a Stringer but defines MarshalJSON; it exports its
+		// RFC 3339 JSON string without the JSON quotes.
+		{"time.Time exports RFC 3339 unquoted", when, "2026-12-02T10:30:00Z"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -136,6 +137,25 @@ func TestRedactAttributeValueRedactsStringForm(t *testing.T) {
 				t.Fatalf("value %q still contains the email", s)
 			}
 		})
+	}
+}
+
+// TestToOTelAttrMarshalerMatchesRedactionPath checks that a JSON-string
+// Marshaler exports the same text with and without privacy redaction.
+func TestToOTelAttrMarshalerMatchesRedactionPath(t *testing.T) {
+	when := time.Date(2026, 12, 2, 10, 30, 0, 0, time.UTC)
+	plain, err := toOTelAttr("k", when)
+	if err != nil {
+		t.Fatalf("toOTelAttr error: %v", err)
+	}
+	redacted := RedactSpan(&Span{Attributes: map[string]interface{}{"k": when}},
+		PrivacyConfig{RedactCredentials: true, RedactPII: true})
+	viaRedaction, err := toOTelAttr("k", redacted.Attributes["k"])
+	if err != nil {
+		t.Fatalf("toOTelAttr after RedactSpan error: %v", err)
+	}
+	if plain.Value.AsString() != viaRedaction.Value.AsString() {
+		t.Fatalf("plain %q != redacted %q", plain.Value.AsString(), viaRedaction.Value.AsString())
 	}
 }
 
