@@ -28,7 +28,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -359,6 +358,13 @@ func redactOTelSpan(span *Span, cfg PrivacyConfig) *Span {
 		return span
 	}
 
+	allowed := make(map[string]bool, len(cfg.AllowedAttributes))
+	for _, k := range cfg.AllowedAttributes {
+		allowed[k] = true
+	}
+
+	// Deep-copy the span, leaving out the sessionID atomic pointer, then redact
+	// the copy. The session correlation span must not be copied by value.
 	redacted := Span{
 		TraceID:            span.TraceID,
 		SpanID:             span.SpanID,
@@ -370,26 +376,6 @@ func redactOTelSpan(span *Span, cfg PrivacyConfig) *Span {
 		Duration:           span.Duration,
 		Status:             span.Status,
 	}
-	redacted.Attributes = make(map[string]interface{}, len(span.Attributes))
-	for k, v := range span.Attributes {
-		redacted.Attributes[k] = v
-	}
-	redacted.Events = make([]Event, len(span.Events))
-	for i, event := range span.Events {
-		redacted.Events[i] = event
-		redacted.Events[i].Attributes = make(map[string]interface{}, len(event.Attributes))
-		for k, v := range event.Attributes {
-			redacted.Events[i].Attributes[k] = v
-		}
-	}
-	span = &redacted
-
-	allowed := make(map[string]bool, len(cfg.AllowedAttributes))
-	for _, k := range cfg.AllowedAttributes {
-		allowed[k] = true
-	}
-
-	redacted := *span
 	redacted.Attributes = redactAttributes(span.Attributes, cfg, allowed, "span")
 	redacted.Events = make([]Event, len(span.Events))
 	for i, event := range span.Events {

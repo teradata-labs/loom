@@ -1032,7 +1032,11 @@ message WeaveProgress {
   // 0; skip pulses.
   int32 tool_call_index = 24;
 
-  // Trace ID of the completed turn, including idempotent retries.
+  // Trace ID of the turn: the request's root span (server.StreamWeave), or
+  // the agent's turn span when the server has no tracer. Set on the terminal
+  // COMPLETED event and on the FAILED event sent before an error status;
+  // empty on intermediate events and when no tracer recorded the turn. A
+  // joiner of a de-duplicated request receives the original turn's ID.
   string trace_id = 25;
 }
 

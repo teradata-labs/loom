@@ -21,21 +21,25 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/teradata-labs/loom/pkg/agent"
 )
 
 // Every LLMCost the server builds from an agent response must carry the
-// estimate flag, or clients lose the asterisk on an estimated cost. The cost
-// messages are built inline in the Weave/StreamWeave handlers, so this is a
-// source check: each file's LLMCost literals and CostEstimated mappings must
-// pair one for one.
+// estimate flag, or clients lose the asterisk on an estimated cost. Weave and
+// StreamWeave build it with buildWeaveCostInfo (weave_telemetry.go); any
+// LLMCost literal left in a handler file must pair one for one with a
+// CostEstimated mapping.
 func TestLLMCost_CarriesCostEstimated(t *testing.T) {
-	for _, f := range []string{"server.go", "multi_agent.go"} {
+	cost := buildWeaveCostInfo("p", "m", &agent.Response{Usage: agent.Usage{CostUSD: 0.01, CostEstimated: true}})
+	require.True(t, cost.GetLlmCost().GetCostEstimated(), "buildWeaveCostInfo must carry CostEstimated")
+
+	mapping := regexp.MustCompile(`CostEstimated:\s+(resp\.Usage|usage)\.CostEstimated,`)
+	for _, f := range []string{"server.go", "multi_agent.go", "weave_telemetry.go"} {
 		src, err := os.ReadFile(f)
 		require.NoError(t, err)
 		text := string(src)
 		costs := strings.Count(text, "LlmCost: &loomv1.LLMCost{")
-		require.Positive(t, costs, f)
-		require.Equal(t, costs, len(regexp.MustCompile(`CostEstimated:\s+resp\.Usage\.CostEstimated,`).FindAllString(text, -1)),
+		require.Equal(t, costs, len(mapping.FindAllString(text, -1)),
 			"%s: every LLMCost built from a response must set CostEstimated", f)
 	}
 }

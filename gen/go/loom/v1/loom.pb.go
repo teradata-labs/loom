@@ -829,7 +829,11 @@ type WeaveProgress struct {
 	// tool_call_id, no tool_name, 0 bytes) carries index 0 without being call
 	// 0; skip pulses.
 	ToolCallIndex int32 `protobuf:"varint,24,opt,name=tool_call_index,json=toolCallIndex,proto3" json:"tool_call_index,omitempty"`
-	// Trace ID of the completed turn, including idempotent retries.
+	// Trace ID of the turn: the request's root span (server.StreamWeave), or
+	// the agent's turn span when the server has no tracer. Set on the terminal
+	// COMPLETED event and on the FAILED event sent before an error status;
+	// empty on intermediate events and when no tracer recorded the turn. A
+	// joiner of a de-duplicated request receives the original turn's ID.
 	TraceId       string `protobuf:"bytes,25,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
