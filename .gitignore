@@ -123,3 +123,11 @@ generate-weaver
 # Local operator overrides for the LongMemEval rig (may hold model, cluster,
 # or credential values). The generic .env rules do not match this name.
 lme.env.local
+
+# Craft Anything (investigation/build tool state, not project source)
+craft.json
+usage.json
+feed.json
+inbox/
+checks/
+investigation.cany/
