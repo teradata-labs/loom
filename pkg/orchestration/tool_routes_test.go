@@ -778,6 +778,61 @@ func TestAFailedHookOfAStatusRoutedStateGoesToTheManager(t *testing.T) {
 	assert.Contains(t, told[0], "the box is unreachable", "the manager is told what stopped the commit")
 }
 
+// A machine with a manager, a tool state that routes on its status, and a
+// gate on that state. The engine adds the manager's `escalate` route to the
+// state after the check of the definition, at the start and again at the
+// resume, so the check, which lets a status route have `ok` and `error`
+// only, accepts the machine both times. The run parks at the gate with the
+// answer the engine routes, and the approved walk takes `ok` or `error`. The
+// manager is not asked, and the tool does not run again.
+func TestAManagedStatusRoutedStateWithAGateParksAndResumes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		fails        int
+		wantEnd      string
+		wantReserved string
+		wantShown    string
+	}{
+		{name: "ok", wantEnd: "FIN", wantReserved: okRoute, wantShown: `{"signal":"done"}`},
+		{name: "error", fails: 99, wantEnd: "HANDLED", wantReserved: errorRoute, wantShown: `state "RUN" tool "bench" reported failure: the box is unreachable`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			model := &byStep{says: map[string][]string{"MANAGE": {"go on\n" + `{"signal":"run"}`}}}
+			bench := &failsUntil{fails: tc.fails}
+			orch := routeOrchestrator(t, bench)
+			orch.RegisterAgent("boss", machineAgent(t, "boss", machineStore(t), model))
+			pattern := func() *loomv1.WorkflowPattern {
+				p := commanded("boss")
+				p.WorkflowId = "managed-gate-" + tc.name
+				sm := p.GetStateMachine()
+				sm.States["HANDLED"] = &loomv1.WorkflowState{Terminal: true}
+				run := sm.States["RUN"]
+				run.GetTool().RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS
+				run.Route = map[string]*loomv1.Transition{okRoute: to("FIN"), errorRoute: to("HANDLED")}
+				run.HitlGate = &loomv1.HITLGate{PromptTemplate: "Go on? {{output}}"}
+				return p
+			}
+
+			_, err := orch.ExecutePattern(context.Background(), pattern())
+			var parked *WorkflowSuspended
+			require.ErrorAs(t, err, &parked, "the gate parks the run")
+			ckpt := parked.Checkpoint
+			require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_GATE, ckpt.GetSuspendReason(), "the park is the gate")
+			assert.Equal(t, []string{"RUN"}, ckpt.GetStatePath(), "the run stands at the tool state")
+			assert.Equal(t, tc.wantShown, ckpt.GetPendingGate().GetStageOutput(), "the gate shows the answer the engine routes")
+			assert.Equal(t, tc.wantReserved, resultOf(t, ckpt.GetAllResults(), "RUN").GetMetadata()[reservedRouteKey], "the record keeps the route the engine gave")
+
+			result, err := orch.ResumeWorkflow(context.Background(), pattern(), ckpt, approve())
+			require.NoError(t, err, "the approved walk ends: the machine passes the check again at the resume")
+			assert.Equal(t, tc.wantEnd, result.GetMetadata()["terminal_state"], "the approved walk takes the route the body took")
+			assert.Equal(t, 1, bench.runs, "the tool does not run again")
+			assert.Empty(t, model.told("MANAGE"), "the manager is not asked")
+		})
+	}
+}
+
 // A list that a delegate state walks rides on the signal object of a state's
 // reply, under the field the delegate state names (takeList). The output of
 // a state that routes on its status is data and is not read as a reply, so

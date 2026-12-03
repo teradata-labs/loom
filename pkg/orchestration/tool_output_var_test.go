@@ -269,6 +269,51 @@ func TestAnOutputVarIsInTheCheckpointOfAGate(t *testing.T) {
 	assert.Len(t, tools.calls["query"], 1, "the body does not run again")
 }
 
+// A REVISE at the state's gate leaves the output in the variable: the state
+// runs again, and the call it makes then can read what the call before it
+// returned. The new output replaces it when that call succeeds, and the
+// approved walk hands the new output on.
+func TestAGatesReviseLeavesTheOutputInTheOutputVar(t *testing.T) {
+	t.Parallel()
+	answers := []string{"the first rows", "the second rows"}
+	calls := 0
+	tools := newRouteTools(map[string]toolFunc{"query": func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+		calls++
+		return &shuttle.Result{Success: true, Data: answers[calls-1]}, nil
+	}})
+	orch := routeOrchestrator(t, tools)
+	pattern := func() *loomv1.WorkflowPattern {
+		p := keepsMachine(t, "revised-output-var", true, okRoute)
+		call := p.GetStateMachine().GetStates()["CALL"]
+		call.GetTool().Args = argsOf(t, map[string]interface{}{"before": "before: {rows}"})
+		call.HitlGate = &loomv1.HITLGate{PromptTemplate: "Go on? {{output}}"}
+		return p
+	}
+
+	_, err := orch.ExecutePattern(context.Background(), pattern())
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked, "the gate parks the run")
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_GATE, parked.Checkpoint.GetSuspendReason(), "the park is the gate")
+	assert.Equal(t, "the first rows", parked.Checkpoint.GetVars()["rows"], "the checkpoint has the first output")
+
+	_, err = orch.ResumeWorkflow(context.Background(), pattern(), parked.Checkpoint,
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: "ask again"})
+	var again *WorkflowSuspended
+	require.ErrorAs(t, err, &again, "the revised state runs again and parks at its gate")
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_GATE, again.Checkpoint.GetSuspendReason(), "the park is the gate")
+	require.Len(t, tools.calls["query"], 2, "the state ran twice")
+	assert.Equal(t, "before: {rows}", tools.calls["query"][0]["before"], "the first call ran before any output was kept")
+	assert.Equal(t, "before: the first rows", tools.calls["query"][1]["before"], "the REVISE left the first output in the variable")
+	assert.Equal(t, "the second rows", again.Checkpoint.GetVars()["rows"], "the second output replaces it")
+
+	result, err := orch.ResumeWorkflow(context.Background(), pattern(), again.Checkpoint, approve())
+	require.NoError(t, err, "the approved walk ends")
+	assert.Equal(t, "DONE", result.GetMetadata()["terminal_state"], "the approved walk takes ok")
+	require.Len(t, tools.calls["see_ok"], 1, "the state after CALL ran once")
+	assert.Equal(t, "the second rows", tools.calls["see_ok"][0]["rows"], "the next state reads the second output")
+	assert.Len(t, tools.calls["query"], 2, "the approved body does not run again")
+}
+
 // The state's span names the variable and the size of what was kept. For an
 // output one byte over the bound the tool's span has ended as a success, so
 // the state's span is the one that says why the state stopped: it records
