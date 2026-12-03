@@ -65,19 +65,26 @@ const (
 // argAsWords are the words ArgAsKey takes, in the order a refusal lists them.
 var argAsWords = []string{ArgAsString, ArgAsNumber, ArgAsBool, ArgAsJSON}
 
-// MaxExactInteger is the largest integer, as a magnitude, that a float64
-// holds exactly: 2^53. A tool's args hold every number as a float64
-// (google.protobuf.Struct), so a number beyond it is refused wherever args
-// are read (ArgNumberProblem): by the YAML loader, by the definition check,
-// and by the engine, which also refuses one that a binding reads from a
-// variable. wholeNumber has the same bound for the engine's own integer keys.
-const MaxExactInteger = 1 << 53
+// MaxExactInteger is the largest magnitude of a number of a tool's args:
+// 2^53 - 1 (9007199254740991), the largest integer that a float64 holds and
+// that no other integer rounds to. A tool's args hold every number as a
+// float64 (google.protobuf.Struct). The float64 2^53 can be what 2^53 + 1
+// was rounded to (9007199254740993.0 and 9007199254740993e0 both read as
+// 2^53), so a float64 of that size is not known to be the number that was
+// written. A number beyond the bound is refused wherever args are read
+// (ArgNumberProblem): by the YAML loader, by the definition check, and by
+// the engine, which also refuses one that a binding reads from a variable,
+// in any text. wholeNumber, for the engine's own integer keys, has its own
+// bound (2^53).
+const MaxExactInteger = 1<<53 - 1
 
 // ArgNumberProblem is what is wrong with a number that a tool's args hold, or
 // "" for a number a tool can be given. A number that is not finite is
 // refused: JSON has none. A number whose magnitude is above MaxExactInteger
 // is refused: every float64 of that size is a whole number, and the one that
-// args hold is in general not the one that was written. YAML and JSON read an
+// args hold may not be the one that was written. The check reads the number
+// after it became a float64, so the bound is the largest integer that no
+// other integer rounds to. YAML and JSON read an
 // integer too large for an int64 as a float64, so 100000000000000000001
 // arrives as 100000000000000000000, with nothing to say so. The refusal
 // shows the number that args hold.
@@ -497,5 +504,5 @@ func inexactArg(path, integer string) error {
 // be a literal such as 1e+20 as well as an integer that was too large for an
 // int64. digits is the value in digits.
 func inexactProblem(kind, digits string) string {
-	return fmt.Sprintf("the %s %s is beyond what a number holds exactly (2^53 = %d); write it as a string", kind, digits, int64(MaxExactInteger))
+	return fmt.Sprintf("the %s %s is beyond what a number holds exactly (2^53 - 1 = %d); write it as a string", kind, digits, int64(MaxExactInteger))
 }

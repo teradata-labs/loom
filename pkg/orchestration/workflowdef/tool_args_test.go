@@ -138,22 +138,31 @@ func TestToolArgsAreRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
 			want: prefix + `spec.states.DO.tool.args: must be a mapping, got the string "limit=5"`},
 		{name: "an integer a number cannot hold exactly",
 			spec: argsMachine(`{name: q, args: {id: 9007199254740993}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.id: the integer 9007199254740993 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.id: the integer 9007199254740993 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "a negative integer a number cannot hold exactly",
 			spec: argsMachine(`{name: q, args: {id: -9007199254740993}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.id: the integer -9007199254740993 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.id: the integer -9007199254740993 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "an unsigned integer beyond the int64 range",
 			spec: argsMachine(`{name: q, args: {ids: [1, 18446744073709551615]}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.ids[1]: the integer 18446744073709551615 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.ids[1]: the integer 18446744073709551615 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+		{name: "2^53, which 2^53 + 1 rounds to",
+			spec: argsMachine(`{name: q, args: {id: 9007199254740992}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.id: the integer 9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+		{name: "2^53 + 1 with a fraction part, which YAML reads as the float 2^53",
+			spec: argsMachine(`{name: q, args: {id: 9007199254740993.0}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.id: the number 9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+		{name: "2^53 + 1 with an exponent, which YAML reads as the float 2^53",
+			spec: argsMachine(`{name: q, args: {ids: [1, -9007199254740993e0]}}`, ""),
+			want: prefix + `spec.states.DO.tool.args.ids[1]: the number -9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "an integer too large for an int64, which YAML reads as a float",
 			spec: argsMachine(`{name: q, args: {id: 100000000000000000001}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.id: the number 100000000000000000000 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.id: the number 100000000000000000000 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "a negative integer one below the int64 range",
 			spec: argsMachine(`{name: q, args: {where: {id: -9223372036854775809}}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.where.id: the number -9223372036854775808 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.where.id: the number -9223372036854775808 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "a float beyond the exact range",
 			spec: argsMachine(`{name: q, args: {ids: [1, 1e+20]}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.ids[1]: the number 100000000000000000000 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.ids[1]: the number 100000000000000000000 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "not a number",
 			spec: argsMachine(`{name: q, args: {ratio: .nan}}`, ""),
 			want: prefix + `spec.states.DO.tool.args.ratio: must be a finite number, got NaN`},
@@ -256,15 +265,19 @@ func TestValidateStateMachineChecksAToolsArgs(t *testing.T) {
 			want: `state "DO" tool args: the top level of args is the tool's parameters and cannot be a variable binding; bind each argument`},
 		// A definition that came through JSON holds every number as a
 		// float64: the two integers below arrive as these values.
-		{name: "the largest exact integer", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": 9007199254740992.0, "least": -9007199254740992.0})}, nil, nil)},
+		{name: "the bound, 2^53 - 1", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": 9007199254740991.0, "least": -9007199254740991.0})}, nil, nil)},
+		{name: "2^53, which 2^53 + 1 rounds to", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": 9007199254740992.0})}, nil, nil),
+			want: `state "DO" tool args.id: the number 9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+		{name: "-2^53", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": -9007199254740992.0})}, nil, nil),
+			want: `state "DO" tool args.id: the number -9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "100000000000000000001", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": 100000000000000000001.0})}, nil, nil),
-			want: `state "DO" tool args.id: the number 100000000000000000000 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: `state "DO" tool args.id: the number 100000000000000000000 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "-9223372036854775809, deep in a list", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"ids": []interface{}{1.0, map[string]interface{}{"id": -9223372036854775809.0}}})}, nil, nil),
-			want: `state "DO" tool args.ids[1].id: the number -9223372036854775808 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: `state "DO" tool args.ids[1].id: the number -9223372036854775808 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "the next float above the exact range", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": 9007199254740994.0})}, nil, nil),
-			want: `state "DO" tool args.id: the number 9007199254740994 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: `state "DO" tool args.id: the number 9007199254740994 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "a number in a hook's args", sm: machine(&loomv1.ToolState{Tool: "q"}, &loomv1.ToolState{Tool: "h", Args: argsOfTool(t, map[string]interface{}{"n": -9007199254740994.0})}, nil),
-			want: `state "DO" signal "done" hook args.n: the number -9007199254740994 is beyond what a number holds exactly (2^53 = 9007199254740992); write it as a string`},
+			want: `state "DO" signal "done" hook args.n: the number -9007199254740994 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "not a number", sm: machine(&loomv1.ToolState{Tool: "q", Args: &structpb.Struct{Fields: map[string]*structpb.Value{"r": structpb.NewNumberValue(math.NaN())}}}, nil, nil),
 			want: `state "DO" tool args.r: must be a finite number, got NaN`},
 		{name: "infinity", sm: machine(&loomv1.ToolState{Tool: "q", Args: &structpb.Struct{Fields: map[string]*structpb.Value{"r": structpb.NewNumberValue(math.Inf(-1))}}}, nil, nil),
@@ -290,7 +303,7 @@ func TestValidateStateMachineChecksAToolsArgs(t *testing.T) {
 // binding is kept as its mapping for the engine to resolve.
 func TestToolArgsLoadWithTheirTypes(t *testing.T) {
 	t.Parallel()
-	spec := argsMachine(`{name: q, args: {text: "select {n}", count: 3, exact: 9007199254740992, least: -9007199254740992, ratio: 0.5, big: 9.007199254740992e+15, on: true, off: false, none: , `+
+	spec := argsMachine(`{name: q, args: {text: "select {n}", count: 3, exact: 9007199254740991, least: -9007199254740991, exact_fraction: 9007199254740991.0, exact_exponent: 9007199254740991e0, ratio: 0.5, big: 9.007199254740991e+15, on: true, off: false, none: , `+
 		`list: [a, 2, false, null, [x], {k: v}], nest: {any_key: {deeper: 1}, rout: kept}, id: {$var: customer, $as: number}, name: {$var: who}}}`,
 		`{next_state: FIN, hook: {name: h, args: {to: {$var: lead}}}}`)
 	pattern, err := LoadStateMachine(specOf(t, spec), refuseOther)
@@ -300,7 +313,7 @@ func TestToolArgsLoadWithTheirTypes(t *testing.T) {
 	assert.Empty(t, tool.GetParams(), "a tool with args has no params")
 
 	want := map[string]interface{}{
-		"text": "select {n}", "count": 3.0, "exact": 9007199254740992.0, "least": -9007199254740992.0, "ratio": 0.5, "big": 9007199254740992.0,
+		"text": "select {n}", "count": 3.0, "exact": 9007199254740991.0, "least": -9007199254740991.0, "exact_fraction": 9007199254740991.0, "exact_exponent": 9007199254740991.0, "ratio": 0.5, "big": 9007199254740991.0,
 		"on": true, "off": false, "none": nil,
 		"list": []interface{}{"a", 2.0, false, nil, []interface{}{"x"}, map[string]interface{}{"k": "v"}},
 		"nest": map[string]interface{}{"any_key": map[string]interface{}{"deeper": 1.0}, "rout": "kept"},

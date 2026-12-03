@@ -116,8 +116,8 @@ func wholeNumber(v interface{}) (int64, bool) {
 	case int64:
 		return n, true
 	case float64:
-		// Every whole float64 up to 2^53 is exact (MaxExactInteger).
-		if n != math.Trunc(n) || n < -MaxExactInteger || n > MaxExactInteger {
+		const exact = 1 << 53 // every whole float64 below 2^53 is exact
+		if n != math.Trunc(n) || n < -exact || n > exact {
 			return 0, false
 		}
 		return int64(n), true

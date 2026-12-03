@@ -117,7 +117,10 @@ type machineState struct {
 	// own, an escalation. leave sets it at every move. It is not last: a
 	// gate's REVISE can send the walk to another state with no move, and
 	// last then still names the state before. noteEmptyList reads it. It is
-	// not in a checkpoint: a resumed walk has made no move.
+	// not in a checkpoint: it serves one log line, and a checkpoint has no
+	// field for it. A walk that parked after such a move and before the
+	// state it entered ran (a transition bound) is resumed with no mark, so
+	// the line of that state is the Info line and not the warning.
 	statusRouteInto string
 
 	// Transitions taken so far.
@@ -1856,9 +1859,10 @@ const outputVarKey = "output_var"
 // error also says that the tool ran and succeeded and that running the state
 // again calls it again: a person who resumes the park, and a manager that
 // sends the walk back to the state, decide that with the text in front of
-// them. The engine has no way to take the state up after the call. metadata is the state's result metadata and
-// span the state's span: both get the name of the variable when the output
-// was kept.
+// them. The engine has no way to take the state up after the call.
+//
+// metadata is the state's result metadata and span the state's span: both
+// get the name of the variable when the output was kept.
 func (e *StateMachineExecutor) keepOutput(state *machineState, t *loomv1.ToolState, name, output string, metadata map[string]string, span *observability.Span) error {
 	variable := workflowdef.OutputVar(t)
 	if variable == "" {
@@ -1870,8 +1874,8 @@ func (e *StateMachineExecutor) keepOutput(state *machineState, t *loomv1.ToolSta
 			zap.String("state", name),
 			zap.String("tool", t.GetTool()),
 			zap.String("output_var", variable),
-			zap.Int("output_bytes", len(output)),
-			zap.Int("max_output_var_bytes", MaxOutputVarBytes))
+			zap.Int("output_var_bytes", len(output)),
+			zap.Int("output_var_max_bytes", MaxOutputVarBytes))
 		if span != nil {
 			span.SetAttribute("state.output_var", variable)
 			span.SetAttribute("state.output_var_bytes", len(output))

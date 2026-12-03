@@ -1102,6 +1102,56 @@ func TestAnEmptyListWarningIsForTheMoveThatEnteredTheState(t *testing.T) {
 	assert.NotContains(t, lines[1].ContextMap(), "reason", "the second line blames no tool state")
 }
 
+// The mark of a move by a status route is not in a checkpoint. A run that
+// parks on the transition bound after the move from a status-routed tool
+// state into a delegate state, and before that state runs, is resumed with
+// no mark: the delegate state then logs the Info line, with no state last
+// left, and not the warning. The warning is for a walk that made the move in
+// this process.
+func TestAnEmptyListAfterAResumeIsTheInfoLine(t *testing.T) {
+	t.Parallel()
+	child := wrap(&loomv1.StateMachinePattern{EntryState: "WORK", States: map[string]*loomv1.WorkflowState{
+		"WORK": {Body: actionState("work"), Route: map[string]*loomv1.Transition{"done": to("DONE")}},
+		"DONE": {Terminal: true},
+	}})
+	pattern := func() *loomv1.WorkflowPattern {
+		// One entry into FAN reaches the bound, so the run parks on the move
+		// CALL --ok--> FAN, before FAN runs.
+		p := wrap(&loomv1.StateMachinePattern{EntryState: "CALL", MaxTransitions: 1, LoopbackStates: []string{"FAN"},
+			States: map[string]*loomv1.WorkflowState{
+				"CALL": {Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "query", RouteOn: loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS}},
+					Route: map[string]*loomv1.Transition{okRoute: to("FAN")}},
+				"FAN": {Body: &loomv1.WorkflowState_Delegate{Delegate: &loomv1.DelegateState{Workflow: child, ItemsKey: "repos"}},
+					Route: map[string]*loomv1.Transition{"fanned": to("END")}},
+				"END": {Terminal: true},
+			}})
+		p.WorkflowId = "empty-list-resumed"
+		return p
+	}
+	core, logs := observer.New(zapcore.InfoLevel)
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zap.New(core),
+		Tracer: observability.NewNoOpTracer(), ToolExecutor: newRouteTools(map[string]toolFunc{"query": says("rows")})})
+
+	_, err := orch.ExecutePattern(context.Background(), pattern())
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked, "the run parks on the transition bound")
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_MAX_TRANSITIONS, parked.Checkpoint.GetSuspendReason(), "the park is the transition bound")
+	require.Equal(t, []string{"FAN"}, parked.Checkpoint.GetStatePath(), "the run stands at the delegate state, which has not run")
+	require.Empty(t, logs.FilterMessageSnippet("A delegate state has no list to walk").All(), "the delegate state has not run")
+
+	result, err := orch.ResumeWorkflow(context.Background(), pattern(), parked.Checkpoint, approve())
+	require.NoError(t, err, "the resumed run ends")
+	require.Equal(t, "END", result.GetMetadata()["terminal_state"], "the resumed run ends after the delegate state")
+	lines := logs.FilterMessageSnippet("A delegate state has no list to walk").All()
+	require.Len(t, lines, 1, "one line says that the delegate state had no list")
+	fields := lines[0].ContextMap()
+	assert.Equal(t, zapcore.InfoLevel, lines[0].Level, "after a resume the line is the Info line")
+	assert.Equal(t, "FAN", fields["state"], "the line names the delegate state")
+	assert.Equal(t, "", fields["last_state"], "a resumed walk has no state that it last left")
+	assert.NotContains(t, fields, "reason", "the line gives no reason")
+	assert.NotContains(t, fields, "entered_from", "the line names no tool state")
+}
+
 // A gate on a tool state that routes on its status is asked about the answer
 // the engine routes: the output of a call that succeeded, or the error text
 // of a call that failed. The park's record keeps the reserved route, so the

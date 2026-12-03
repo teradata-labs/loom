@@ -24,7 +24,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/observability"
@@ -440,9 +442,11 @@ func TestAnOutputVarIsOnTheStatesSpan(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tracer := observability.NewMockTracer()
-			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+			core, logs := observer.New(zapcore.ErrorLevel)
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zap.New(core),
 				Tracer: tracer, ToolExecutor: newRouteTools(map[string]toolFunc{"query": says(tc.output)})})
 			_, err := orch.ExecutePattern(context.Background(), keepsMachine(t, "span-output-var", true, okRoute, errorRoute))
+			refused := logs.FilterMessageSnippet("it was not stored").All()
 
 			states := tracer.GetSpansByName("state_machine.state.CALL")
 			require.Len(t, states, 1, "one span of the state")
@@ -454,6 +458,7 @@ func TestAnOutputVarIsOnTheStatesSpan(t *testing.T) {
 			assert.NotContains(t, calls[0].Attributes, "tool.call_failed", "the tool's span marks no failed call")
 
 			if !tc.wantLarge {
+				assert.Empty(t, refused, "an output that is kept logs no error")
 				require.NoError(t, err, "the run ends")
 				assert.Equal(t, len(tc.output), attrs["state.output_var_bytes"], "the span has the size of what was kept")
 				assert.NotContains(t, attrs, "state.output_var_max_bytes", "the bound is on the span of an output that was not kept")
@@ -469,6 +474,15 @@ func TestAnOutputVarIsOnTheStatesSpan(t *testing.T) {
 			assert.Equal(t, MaxOutputVarBytes+1, attrs["state.output_var_bytes"], "the state's span has the size of the output, under the name a kept output has")
 			assert.Equal(t, MaxOutputVarBytes, attrs["state.output_var_max_bytes"], "the state's span has the bound")
 			assert.NotContains(t, attrs, "state.output_bytes", "the size has one name")
+
+			// The Error line has the size and the bound under the span's names.
+			require.Len(t, refused, 1, "one Error line says that the output was not stored")
+			fields := refused[0].ContextMap()
+			assert.EqualValues(t, MaxOutputVarBytes+1, fields["output_var_bytes"], "the line has the size")
+			assert.EqualValues(t, MaxOutputVarBytes, fields["output_var_max_bytes"], "the line has the bound")
+			assert.Equal(t, "rows", fields["output_var"], "the line names the variable")
+			assert.NotContains(t, fields, "output_bytes", "the size has the span's name")
+			assert.NotContains(t, fields, "max_output_var_bytes", "the bound has the span's name")
 			assert.NotContains(t, attrs, "state.reserved_route", "the state took no route")
 		})
 	}

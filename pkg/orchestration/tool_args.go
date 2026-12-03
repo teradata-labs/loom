@@ -227,13 +227,15 @@ func exactNumbers(value interface{}) (interface{}, error) {
 // (workflowdef.ArgNumberProblem), whatever its text: an integer, a number
 // with a fraction (100000000000000000001.0) or with an exponent (1e20). A
 // literal 1e20 in args is refused, so the same text in a variable is refused
-// too. The error does not quote the number: it is a variable's value.
+// too. The bound is 2^53 - 1 for each text: 9007199254740993.0 reads as the
+// float64 2^53, which is refused because it is not known to be what was
+// written. The error does not quote the number: it is a variable's value.
 func exactNumber(n json.Number) (float64, error) {
 	literal := n.String()
 	if !strings.ContainsAny(literal, ".eE") {
 		integer, err := strconv.ParseInt(literal, 10, 64)
 		if err != nil || integer > workflowdef.MaxExactInteger || integer < -workflowdef.MaxExactInteger {
-			return 0, errors.New("it has an integer beyond what a number holds exactly (2^53)")
+			return 0, errors.New("it has an integer beyond what a number holds exactly (2^53 - 1)")
 		}
 		return float64(integer), nil
 	}
@@ -242,7 +244,7 @@ func exactNumber(n json.Number) (float64, error) {
 		return 0, errors.New("it has a number out of range")
 	}
 	if workflowdef.ArgNumberProblem(number) != "" {
-		return 0, errors.New("it has a number beyond what a number holds exactly (2^53)")
+		return 0, errors.New("it has a number beyond what a number holds exactly (2^53 - 1)")
 	}
 	return number, nil
 }
