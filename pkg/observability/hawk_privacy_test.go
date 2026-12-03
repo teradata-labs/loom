@@ -47,8 +47,9 @@ func TestHawkExportCredentialKeysAndTokenCounters(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tracer.Close() })
 
-	credentials := []string{"accessToken", "refreshToken", "SessionToken", "authToken", "XApiKey"}
-	counters := []string{"maxTokens", "inputTokenCount", "max_tokens", "token_value"}
+	credentials := []string{"accessToken", "refreshToken", "SessionToken", "authToken", "XApiKey",
+		"oauth_token_value", "access_token_value", "tokenValue", "token_value"}
+	counters := []string{"maxTokens", "inputTokenCount", "max_tokens"}
 	_, span := tracer.StartSpan(context.Background(), "hawk.privacy")
 	event := make(map[string]interface{})
 	for _, key := range credentials {
@@ -375,7 +376,9 @@ func TestHawkTracer_CredentialKeyPatterns(t *testing.T) {
 		// Should remove
 		{"password in key", "user_password_hash", true},
 		{"secret in key", "database_secret_key", true},
+		{"token in key", "oauth_token_value", true},
 		{"token suffix in key", "oauth_token", true},
+		{"token value", "token_value", true},
 		{"api key pattern", "stripe_api_key", true},
 
 		// Should keep
@@ -383,7 +386,7 @@ func TestHawkTracer_CredentialKeyPatterns(t *testing.T) {
 		{"database", "database_name", false},
 		{"service", "service_url", false},
 		{"metadata", "request_metadata", false},
-		{"token value", "token_value", false},
+		{"token counter", "max_tokens", false},
 	}
 
 	for _, tt := range tests {
