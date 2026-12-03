@@ -321,7 +321,9 @@ func TestSchemaLockKey(t *testing.T) {
 	}{
 		{name: "empty is private", path: "", wantOK: false},
 		{name: "memory is private", path: ":memory:", wantOK: false},
-		{name: "memory URI is private", path: "file:x?mode=memory&cache=shared", wantOK: false},
+		{name: "memory URI is private", path: "file:x?mode=memory", wantOK: false},
+		{name: "shared-cache memory URI is locked", path: "file:x?mode=memory&cache=shared", wantKey: "memory:x", wantOK: true},
+		{name: "shared-cache :memory: URI is locked", path: "file::memory:?cache=shared", wantKey: "memory::memory:", wantOK: true},
 		{name: "file URI memory is private", path: "file::memory:", wantOK: false},
 		{name: "relative path is made absolute", path: "x.db", wantKey: abs, wantOK: true},
 		{name: "dot prefix shares the key", path: "./x.db", wantKey: abs, wantOK: true},
@@ -353,4 +355,46 @@ func FuzzSchemaLockKey(f *testing.F) {
 			t.Fatalf("schemaLockKey(%q) = %q, want an absolute path", path, key)
 		}
 	})
+}
+
+// TestExecSchema_SharedCacheMemoryURI covers a shared-cache memory database,
+// which every connection in the process shares. Contention there returns
+// SQLITE_LOCKED, which isBusy does not retry, so ExecSchema must serialize
+// the callers with the in-process lock instead.
+func TestExecSchema_SharedCacheMemoryURI(t *testing.T) {
+	t.Parallel()
+	const uri = "file:sharedschema?mode=memory&cache=shared"
+	const script = `CREATE TABLE IF NOT EXISTS a (id INTEGER); CREATE INDEX IF NOT EXISTS a_id ON a(id);`
+	const callers = 32
+
+	// Keep one connection open so the shared database outlives each caller.
+	keep, err := sql.Open("sqlite3", uri)
+	require.NoError(t, err, "open the keep-alive handle")
+	t.Cleanup(func() { _ = keep.Close() })
+	require.NoError(t, keep.Ping(), "ping the keep-alive handle")
+
+	errs := make([]error, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			db, err := sql.Open("sqlite3", uri)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			defer func() { _ = db.Close() }()
+			<-start
+			errs[i] = ExecSchema(context.Background(), db, uri, script)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		assert.NoError(t, err, "caller %d must open the shared memory database", i)
+	}
+	assert.True(t, tableExists(t, keep, "a"), "the schema must exist in the shared database")
 }

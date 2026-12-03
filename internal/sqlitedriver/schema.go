@@ -54,15 +54,17 @@ import (
 //     it returns SQLITE_BUSY, and the BEGIN IMMEDIATE retry waits again.
 //   - Before that, a caller waits for every caller ahead of it on the same
 //     path, until ctx ends. Under a context with no deadline, the k-th caller
-//     in the queue fails after about 2k busy timeouts.
+//     queued behind the holder fails after about 2(k+1) busy timeouts.
 //
 // When the retry also fails, the returned error holds both errors. Every
 // retry writes one Warn line through zap.L() (the global logger that
-// `looms serve` installs), with the file path (no query string), whether the
+// `looms serve` installs; `looms eval` installs none, so the line is dropped
+// there), with the file path (no query string), whether the
 // retry succeeded, and both errors.
 //
 // ":memory:" and "" are private to each connection, so ExecSchema does not
-// lock them.
+// lock them. A memory URI with cache=shared is one database for every
+// connection in the process, so it is locked like a file.
 func ExecSchema(ctx context.Context, db *sql.DB, path, script string) error {
 	unlock, err := lockSchemaPath(ctx, path)
 	if err != nil {
@@ -189,21 +191,37 @@ func lockSchemaPath(ctx context.Context, path string) (func(), error) {
 // schemaLockKey maps a DSN path to the key of its schema lock. It drops any
 // query string and makes a plain file path absolute, so "x.db" and "./x.db"
 // share one lock. It returns false for databases that each connection holds
-// privately (":memory:", "", and URIs whose query has "mode=memory"), which
-// need no lock. Two different paths to one file (a symlink, for example) get
+// privately (":memory:", "", and memory URIs without cache=shared), which
+// need no lock. A shared-cache memory URI ("file:x?mode=memory&cache=shared",
+// "file::memory:?cache=shared") is one database for the whole process, and
+// its contention returns SQLITE_LOCKED, which isBusy does not retry, so it
+// gets a lock keyed "memory:<name>". Two different paths to one file (a symlink, for example) get
 // two locks; the transaction in ExecSchema still protects them.
 func schemaLockKey(path string) (string, bool) {
 	if path == "" || path == ":memory:" {
 		return "", false
 	}
 	p, query, _ := strings.Cut(path, "?")
+	var memory, shared bool
 	for _, kv := range strings.Split(query, "&") {
-		if kv == "mode=memory" {
-			return "", false
+		switch kv {
+		case "mode=memory":
+			memory = true
+		case "cache=shared":
+			shared = true
 		}
 	}
 	p = strings.TrimPrefix(p, "file:")
-	if p == "" || p == ":memory:" {
+	if p == ":memory:" {
+		memory = true
+	}
+	if memory {
+		if !shared {
+			return "", false
+		}
+		return "memory:" + p, true
+	}
+	if p == "" {
 		return "", false
 	}
 	if abs, err := filepath.Abs(p); err == nil {

@@ -600,10 +600,11 @@ the whole time:
 | Caller | Fails after about | Why |
 |---|---|---|
 | The caller that holds the in-process lock for the file | 2 × busy timeout (10 s for `evals.NewStore`) | A write-first script (a new file) waits once in the deferred attempt and once in the `BEGIN IMMEDIATE` retry. |
-| The k-th caller queued behind it in the same process | 2k × busy timeout | It first waits for every caller ahead of it. `evals.NewStore` uses a context with no deadline, so the queue wait has no other limit. |
+| The k-th caller queued behind it in the same process | 2(k+1) × busy timeout | It first waits for every caller ahead of it. `evals.NewStore` uses a context with no deadline, so the queue wait has no other limit. |
 
 When the retry also fails, the error holds both attempts. Every retry writes
-one Warn line through `zap.L()` (`logger=sqlitedriver`, message `schema
+one Warn line through `zap.L()`, which `looms serve` installs and `looms eval`
+does not, so under `looms eval` the line is dropped (`logger=sqlitedriver`, message `schema
 script busy; retried under BEGIN IMMEDIATE`) with the file path (no query
 string), `retry_succeeded`, `first_error` and `retry_error`.
 
