@@ -129,6 +129,7 @@ message WeaveProgress {
   bool is_tool_input_stream = 22;     // True while the model is still writing a tool call's arguments
   int64 tool_input_bytes = 23;        // Argument bytes received so far (when is_tool_input_stream)
   int32 tool_call_index = 24;         // The provider's stream index for the call (when is_tool_input_stream)
+  string trace_id = 25;               // Trace ID of the turn (terminal COMPLETED / FAILED events only)
 }
 ```
 
@@ -402,6 +403,49 @@ The provider's stream index for the tool call. OpenAI-compatible providers (Open
 A bare activity pulse (no `tool_call_id`, no `tool_name`, 0 bytes) carries index 0 without being call 0; clients should skip pulses before interpreting the index.
 
 
+#### trace_id
+
+**Type**: `string`
+**Required**: No (terminal events only)
+**Available since**: unreleased (after v1.4.0)
+
+Trace ID of the turn. Use it to look the turn up in the trace backend (`GetTrace`, Hawk, or an OTLP backend such as Phoenix). The unary `Weave` RPC returns the same ID in `WeaveResponse.trace_id`.
+
+**Events that carry it**:
+
+| Event | `trace_id` |
+|-------|------------|
+| `COMPLETED` (terminal success) | Set |
+| `COMPLETED` sent to a joiner of a de-duplicated request (same idempotency key) | The original turn's ID |
+| `FAILED` sent before the error status (multi-agent server) | Set |
+| Every intermediate event (token stream, tool, HITL, progress) | Empty |
+| A failure returned only as a gRPC status, with no `FAILED` event | No event, no ID |
+
+**Source of the ID**:
+- The server has a tracer: the ID of the request's root span, `server.StreamWeave` (`server.Weave` for the unary RPC). The root span starts before the session lookup, so the session load, the agent's turn span (`agent.chat_with_progress` / `agent.chat`) and the LLM and tool spans under it share the trace.
+- The server has no tracer but the agent has one: the ID of the agent's turn span.
+- Neither has a tracer: empty.
+
+**Format**: whatever the configured tracer assigns. Loom's tracers assign their own span IDs, so an OTLP backend can show a different ID for the same trace until the exported OTel IDs match Loom's (tracked separately).
+
+**Root span attributes** (`server.Weave` / `server.StreamWeave`):
+
+| Attribute | When |
+|-----------|------|
+| `query.length` | Always |
+| `session.id` | Once known (request value, or the generated ID) |
+| `agent.id` | Once the selected or session-owner agent is resolved; absent when resolution failed |
+| `usage.input_tokens`, `usage.output_tokens`, `usage.total_tokens`, `usage.cost_usd`, `usage.llm_calls` | Successful turn: totals of every provider call of the turn, each counted once |
+| `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | Successful turn, when the provider reported cached input |
+| `response.length` | Successful turn |
+| `rpc.grpc.status_code` | Always: `0` on success, else the gRPC code returned (for example `5` NotFound, `1` Canceled) |
+| `error.message` | On error; the span status is `ERROR` |
+
+A request rejected for an empty `query`, and a joiner of a de-duplicated request, start no root span.
+
+`cost` on the `COMPLETED` event is unchanged: it reports the final LLM call's usage, not the turn total.
+
+
 ## Execution Stages
 
 ### ExecutionStage Enum
@@ -515,6 +559,7 @@ enum ExecutionStage {
 - `partial_result` field populated with final result
 - `cost` field populated with cost information
 - `context_state` field populated with context window state
+- `trace_id` field populated with the turn's trace ID (see [trace_id](#trace_id))
 
 
 #### FAILED

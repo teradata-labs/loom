@@ -2362,8 +2362,22 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	})
 
 	a.recordConversationMetrics(sessionID, response, duration)
+	setResponseTraceID(response, span)
 
 	return response, nil
+}
+
+// setResponseTraceID records the turn span's trace ID in the response
+// metadata ("trace_id"), so a server with no tracer of its own can still
+// return the ID of the trace the turn produced.
+func setResponseTraceID(response *Response, span *observability.Span) {
+	if response == nil || span == nil || span.TraceID == "" {
+		return
+	}
+	if response.Metadata == nil {
+		response.Metadata = make(map[string]interface{})
+	}
+	response.Metadata["trace_id"] = span.TraceID
 }
 
 // recordConversationMetrics emits the six metrics that describe one completed
