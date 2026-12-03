@@ -43,6 +43,7 @@ func TestNewSQLiteBackend_Default(t *testing.T) {
 }
 
 func TestNewSQLiteBackend_NilConfig(t *testing.T) {
+	t.Setenv("LOOM_DATA_DIR", t.TempDir())
 	// nil config should use defaults - creates DB in default data dir
 	backend, err := NewSQLiteBackend(nil, nil)
 	require.NoError(t, err)
@@ -135,6 +136,7 @@ func TestNewStorageBackend_SQLite(t *testing.T) {
 }
 
 func TestNewStorageBackend_NilConfig(t *testing.T) {
+	t.Setenv("LOOM_DATA_DIR", t.TempDir())
 	backend, err := NewStorageBackend(context.Background(), nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, backend)
