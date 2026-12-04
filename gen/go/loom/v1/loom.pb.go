@@ -54,9 +54,12 @@ const (
 	ExecutionStage_EXECUTION_STAGE_COMPLETED         ExecutionStage = 7
 	ExecutionStage_EXECUTION_STAGE_FAILED            ExecutionStage = 8
 	// The agent folded its context during the turn: the settled past is now a
-	// summary. One message is sent for each fold that was applied, when it is
-	// applied; message gives its number in the turn and the estimated context
-	// size after it. The turn goes on with the next stage.
+	// summary. One message is sent for each fold the turn commits, when it
+	// commits: a fold the agent made at the start mark, or a relief pass after
+	// the provider refused a prompt as too long. message gives the fold's
+	// number in the turn and the estimated context size after it. The turn goes
+	// on with the next stage. A compaction the caller asks for (CompactSession)
+	// is not part of a turn and sends no message.
 	ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD ExecutionStage = 10
 )
 

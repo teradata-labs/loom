@@ -39,6 +39,14 @@ import (
 // foldingAgent uses, with the automatic fold on or off.
 func switchAgent(t *testing.T, model LLMProvider, disable bool, opts ...Option) *Agent {
 	t.Helper()
+	ag, _ := switchAgentStore(t, model, disable, opts...)
+	return ag
+}
+
+// switchAgentStore is switchAgent with the session store it runs on, for a
+// test that reads the stored rows.
+func switchAgentStore(t *testing.T, model LLMProvider, disable bool, opts ...Option) (*Agent, *SessionStore) {
+	t.Helper()
 	store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
 	require.NoError(t, err, "the session store did not open")
 	t.Cleanup(func() { _ = store.Close() })
@@ -58,7 +66,7 @@ func switchAgent(t *testing.T, model LLMProvider, disable bool, opts ...Option) 
 			return &shuttle.Result{Success: true, Data: "ok"}, nil
 		},
 	})
-	return ag
+	return ag, store
 }
 
 // growPastTheMark adds settled tool traffic to the session until its past is
@@ -121,11 +129,13 @@ func TestAutoFoldSwitch_AtTheMark(t *testing.T) {
 	}
 }
 
-// refusingModel answers its first answers calls and refuses every later call
-// as too long, as a provider does.
+// refusingModel answers its first answers calls and then refuses calls as too
+// long, as a provider does: every later call, or only the next limit calls
+// when limit is set.
 type refusingModel struct {
 	mu      sync.Mutex
 	answers int
+	limit   int
 	calls   int
 	refused int
 }
@@ -137,7 +147,7 @@ func (m *refusingModel) Chat(context.Context, []Message, []shuttle.Tool) (*LLMRe
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
-	if m.calls > m.answers {
+	if m.calls > m.answers && (m.limit == 0 || m.refused < m.limit) {
 		m.refused++
 		return nil, fmt.Errorf("API error (status 400): prompt is too long: %w", llm.ErrContextTooLong)
 	}

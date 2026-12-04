@@ -5818,7 +5818,7 @@
         "EXECUTION_STAGE_CONTEXT_FOLD"
       ],
       "default": "EXECUTION_STAGE_UNSPECIFIED",
-      "description": "ExecutionStage enum for tracking progress.\n\n - EXECUTION_STAGE_HUMAN_IN_THE_LOOP: Waiting for human response\n - EXECUTION_STAGE_CONTEXT_FOLD: The agent folded its context during the turn: the settled past is now a\nsummary. One message is sent for each fold that was applied, when it is\napplied; message gives its number in the turn and the estimated context\nsize after it. The turn goes on with the next stage."
+      "description": "ExecutionStage enum for tracking progress.\n\n - EXECUTION_STAGE_HUMAN_IN_THE_LOOP: Waiting for human response\n - EXECUTION_STAGE_CONTEXT_FOLD: The agent folded its context during the turn: the settled past is now a\nsummary. One message is sent for each fold the turn commits, when it\ncommits: a fold the agent made at the start mark, or a relief pass after\nthe provider refused a prompt as too long. message gives the fold's\nnumber in the turn and the estimated context size after it. The turn goes\non with the next stage. A compaction the caller asks for (CompactSession)\nis not part of a turn and sends no message."
     },
     "v1ForkJoinPattern": {
       "type": "object",

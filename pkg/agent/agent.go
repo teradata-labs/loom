@@ -3021,6 +3021,11 @@ func extractHITLInfo(input map[string]interface{}) *HITLRequestInfo {
 	return info
 }
 
+// synthesisStageProgress is the completion percentage of the synthesis stage
+// that ends a turn at its budget. A fold announced during that stage carries
+// the same figure, so a progress indicator does not move.
+const synthesisStageProgress int32 = 90
+
 // runConversationLoop executes the LLM-driven conversation loop.
 // This implements the core agent behavior: LLM generates tool calls,
 // we execute them, feed results back to LLM, repeat until completion.
@@ -3031,16 +3036,13 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 
 	session := ctx.Session()
 
-	// folds records the in-loop folds this turn committed; a turn that ends
-	// with a response reports them in Response.Metadata["auto_compaction"].
+	// folds records the folds this turn committed, by the in-loop fold or by a
+	// relief pass, and its unusable fold replies; a turn that ends with a
+	// response reports them in Response.Metadata[MetadataAutoCompaction].
 	var folds foldNotice
-	// foldRep counts what the in-loop fold did in this turn. A turn that ends
-	// with a response reports it in Response.Metadata[MetadataContextFold].
-	var foldRep foldReport
 	defer func() {
 		if retErr == nil {
 			folds.record(retResp)
-			foldRep.record(retResp)
 		}
 	}()
 
@@ -3248,7 +3250,6 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// With the automatic fold off (Config.DisableAutoFold) no fold arms.
 		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !a.autoFoldOff() && !foldPending && foldRetries < 2 && !foldRoundsExhausted(foldRoundsFailed, segMem.MaxFailedFoldRounds()) && !scriptedTurn(ctx) && segMem.NeedsFold() {
 			foldPending = true
-			foldRep.noteArmed()
 			armedAt := segMem.estimate()
 			folds.armed(armedAt)
 			zap.L().Info("inloopFold: armed",
@@ -3389,11 +3390,20 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 						zap.Int("target_tokens", target))
 					span.AddEvent("turn.relief_skipped", map[string]interface{}{"turn": turnCount, "reason": "auto_fold_disabled"})
 				} else {
-					_, estimate, target = segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
+					beforeRelief := segMem.estimate()
+					var shed bool
+					shed, estimate, target = segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
 					zap.L().Info("context too long: relief pass complete, resending once",
 						zap.String("session_id", session.ID),
 						zap.Int("estimate_tokens", estimate),
 						zap.Int("target_tokens", target))
+					// A relief pass that shed committed a fold: it is counted
+					// and announced like an in-loop fold.
+					if shed {
+						span.AddEvent("fold.relief_applied", map[string]interface{}{"turn": turnCount, "before_tokens": beforeRelief, "estimate_tokens": estimate})
+						folds.armed(beforeRelief)
+						folds.announce(ctx, 20+clampInt32(turnCount*10), estimate)
+					}
 					// Relief can deactivate a skill whose load pair was folded
 					// (HLD §4.5): its tools leave KERNEL. The resend is a recompile,
 					// so recompute BOTH messages and the advertised tool set.
@@ -3646,14 +3656,14 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 					if summary, okParse := parseFoldReply(llmResp.Content); okParse {
 						if applied, estimate := segMem.ApplyFoldReply(ctx, summary); applied {
 							foldRetries = 0
-							folds.applied(estimate)
+							// Counted and announced in one step, on the turn's
+							// own callback (ctx; callCtx is the quiet one of
+							// the fold call).
+							folds.announce(ctx, 20+clampInt32(turnCount*10), estimate)
 							zap.L().Info("inloopFold: applied",
 								zap.String("session_id", session.ID),
 								zap.Int("estimate_tokens", estimate))
 							span.AddEvent("fold.applied", map[string]interface{}{"turn": turnCount, "estimate_tokens": estimate})
-							// Tell the host now, on the turn's own callback
-							// (ctx; callCtx is the quiet one of the fold call).
-							emitProgress(ctx, StageContextFold, 20+clampInt32(turnCount*10), foldProgressMessage(foldRep.noteApplied(estimate), estimate), "")
 							messages = session.GetMessages()
 							tools = a.advertisedTools(session)
 							tools = recovery.activeTools(tools)
@@ -3668,7 +3678,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 					zap.Int("fold_retries", foldRetries),
 					zap.Bool("tool_calls", len(llmResp.ToolCalls) > 0))
 				span.AddEvent("fold.unusable", map[string]interface{}{"turn": turnCount, "fold_retries": foldRetries})
-				foldRep.noteUnusable()
+				folds.unusableReply()
 				if foldRetries >= 2 {
 					foldRoundsFailed++
 					if foldRoundsExhausted(foldRoundsFailed, segMem.MaxFailedFoldRounds()) {
@@ -3910,8 +3920,8 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 
 	// If we hit max turns/executions, make one final LLM call to synthesize results
 	// This ensures the agent provides meaningful output instead of a generic error message
-	emitProgress(ctx, StageSynthesis, 90, "Synthesizing tool execution results", "")
-	resp, err := a.synthesizeFinalResponse(ctx, session, span, memoryNote, turnCount, toolExecutionCount, allToolExecutions, turnUsage, turnCalls, unbilled)
+	emitProgress(ctx, StageSynthesis, synthesisStageProgress, "Synthesizing tool execution results", "")
+	resp, err := a.synthesizeFinalResponse(ctx, session, span, memoryNote, turnCount, toolExecutionCount, allToolExecutions, turnUsage, turnCalls, unbilled, &folds)
 	if err == nil {
 		unbilled = Usage{} // the final row carries it (synthesizeFinalResponse)
 	}
@@ -4441,8 +4451,9 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 // with unbilled: what the loop's calls cost that no row holds yet (a fold call
 // on the last pass). The returned Response holds it (rowUsage), so the final
 // row holds it, on the synthesis fallback too; Usage stays the synthesis
-// call's own.
-func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *observability.Span, memoryNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int, unbilled Usage) (*Response, error) {
+// call's own. folds is the turn's notice: a relief pass of this send that
+// sheds is counted in it and announced (foldNotice.announce); nil skips that.
+func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *observability.Span, memoryNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int, unbilled Usage, folds *foldNotice) (*Response, error) {
 	// Add a synthesis request to the conversation
 	// Include explicit format instructions since they may have been compressed in context
 	synthesisPrompt := "You must provide your final answer NOW with whatever information you have gathered so far. Summarize your findings: what actions were taken, what results were produced, and any remaining steps the user would need to complete manually. Be concise and actionable. You MUST respond with text — do not return an empty response."
@@ -4486,11 +4497,21 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 			zap.String("session_id", session.ID))
 	}
 	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil && !a.autoFoldOff() {
-		_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
+		beforeRelief := segMem.estimate()
+		shed, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
 		zap.L().Info("context too long at synthesis: relief pass complete, resending once",
 			zap.String("session_id", session.ID),
 			zap.Int("estimate_tokens", estimate),
 			zap.Int("target_tokens", target))
+		// A relief pass that shed committed a fold: the turn's notice counts
+		// it and the host is told, at the synthesis stage's own figure.
+		if shed && folds != nil {
+			if span != nil {
+				span.AddEvent("fold.relief_applied", map[string]interface{}{"turn": turnCount, "before_tokens": beforeRelief, "estimate_tokens": estimate, "at": "synthesis"})
+			}
+			folds.armed(beforeRelief)
+			folds.announce(ctx, synthesisStageProgress, estimate)
+		}
 		finalResp, err = sendSynthesis()
 	}
 	if err == nil {
