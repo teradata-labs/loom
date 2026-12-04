@@ -13,6 +13,7 @@
   - [Memory Storage](#memory-storage)
   - [SQLite Storage](#sqlite-storage)
   - [Auto-Selection Mode (Library API only)](#auto-selection-mode-library-api-only)
+  - [Keep eval_runs While Exporting over OTLP](#keep-eval_runs-while-exporting-over-otlp)
 - [Examples](#examples)
   - [Example 1: Development Setup](#example-1-development-setup)
   - [Example 2: Production Setup](#example-2-production-setup)
@@ -218,6 +219,41 @@ tracer, err := observability.NewAutoSelectTracer(&observability.AutoSelectConfig
 `LOOM_EMBEDDED_STORAGE`, `LOOM_EMBEDDED_SQLITE_PATH`) and defaults `Mode` to
 `auto` with `PreferEmbedded=true`.
 
+
+### Keep eval_runs While Exporting over OTLP
+
+✅ **Available.** `mode: otel` exports spans to an OTLP backend (Phoenix, Opik, Jaeger) and by default writes nothing locally. Set `otlp_record_eval_runs: true` to also write the `eval_runs`, `evals` and `eval_metrics` rows described in [Database Schema](#database-schema), so queries and judge workflows that read the SQLite file keep working:
+
+```yaml
+observability:
+  enabled: true
+  mode: otel
+  otlp_endpoint: "http://127.0.0.1:6006/v1/traces"
+  otlp_record_eval_runs: true
+  storage_type: sqlite        # required with otlp_record_eval_runs
+  sqlite_path: ./observability.db
+  flush_interval: 30s         # eval_metrics refresh (default 30s serve, 5s workflow)
+```
+
+Without `storage_type: sqlite` and `sqlite_path`, the server rejects the configuration:
+
+```
+observability.otlp_record_eval_runs requires observability.sqlite_path
+```
+
+What the rows contain:
+
+- The same rows `mode: embedded` writes, apart from the row `id` (the exported span ID), `eval_id` and timing columns.
+- Every span is recorded, including spans that `otlp_include_spans` keeps out of the export.
+- `session_id` is set only on rows whose span has a `session.id` attribute. Group rows into sessions by `session_id`, not by row order: a memory span that ends after its turn carries its own session ID.
+- One `evals` row (`loom-session-<unix-seconds>`) groups all spans of one server or workflow run, including concurrent sessions.
+
+> **Warning: the local file is not redacted.** Rows are written before export redaction. `configuration_json` can hold message and response previews, tool arguments and results, and other sensitive values, even when the OTLP export redacts them. You are responsible for:
+> - **Access**: restrict the file (and its `-wal` / `-shm` files) to the Loom service account and the people allowed to read raw agent content.
+> - **Retention**: Loom never deletes rows; rotate or delete the file according to your retention policy.
+> - **Deletion**: delete the file, or delete one run by its eval ID from `eval_runs`, `eval_metrics` and `evals` (`DELETE FROM eval_runs WHERE eval_id = '<eval_id>'`, and the same for the other two tables, keyed by `eval_id` and `id`).
+
+If a row cannot be written (for example, the disk is full), the server logs `failed to store eval run` and still exports the span.
 
 ## Examples
 

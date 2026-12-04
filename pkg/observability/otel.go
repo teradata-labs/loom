@@ -16,6 +16,7 @@ package observability
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -38,6 +39,7 @@ type OTelTracer struct {
 	tracer      oteltrace.Tracer
 	activeSpans sync.Map // loom SpanID (string) → oteltrace.Span
 	privacy     PrivacyConfig
+	recorder    *EvalRunRecorder // optional local eval_runs record (OTelConfig.Recorder)
 }
 
 // NewOTelTracer creates a tracer that exports via OTLP HTTP.
@@ -91,6 +93,7 @@ func NewOTelTracer(cfg OTelConfig) (*OTelTracer, error) {
 		provider: provider,
 		tracer:   provider.Tracer("loom"),
 		privacy:  cfg.Privacy,
+		recorder: cfg.Recorder,
 	}, nil
 }
 
@@ -159,6 +162,13 @@ func (t *OTelTracer) EndSpan(span *Span) {
 	}
 	otelSpan, _ := raw.(oteltrace.Span)
 
+	// Local record first, from the span as Loom recorded it: the same row
+	// mode: embedded writes (unredacted, Loom-native keys, unfiltered). A
+	// failed write is logged and the span is still exported.
+	if t.recorder != nil {
+		reportRecordError(t.recorder.logger, span, t.recorder.Record(span))
+	}
+
 	redacted := redactOTelSpan(span, t.privacy)
 
 	// Translate span attributes.
@@ -199,15 +209,27 @@ func (t *OTelTracer) RecordMetric(_ string, _ float64, _ map[string]string) {}
 // RecordEvent is a no-op. Point-in-time events should be attached to spans via span.AddEvent.
 func (t *OTelTracer) RecordEvent(_ context.Context, _ string, _ map[string]interface{}) {}
 
-// Flush forces immediate export of all buffered spans and blocks until done.
+// Flush forces immediate export of all buffered spans and blocks until done,
+// then updates the local recorder's eval_metrics when one is configured. The
+// recorder is flushed even when the export flush fails; both errors are
+// returned.
 func (t *OTelTracer) Flush(ctx context.Context) error {
-	return t.provider.ForceFlush(ctx)
+	err := t.provider.ForceFlush(ctx)
+	if t.recorder != nil {
+		err = errors.Join(err, t.recorder.Flush(ctx))
+	}
+	return err
 }
 
-// Shutdown gracefully drains buffered spans and stops the exporter.
+// Shutdown gracefully drains buffered spans and stops the exporter, then
+// closes the local recorder when one is configured.
 // Call this on server shutdown after Flush.
 func (t *OTelTracer) Shutdown(ctx context.Context) error {
-	return t.provider.Shutdown(ctx)
+	err := t.provider.Shutdown(ctx)
+	if t.recorder != nil {
+		err = errors.Join(err, t.recorder.Close())
+	}
+	return err
 }
 
 // buildOTelSpanContext constructs an OTel SpanContext from Loom UUID-based IDs.

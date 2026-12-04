@@ -14,11 +14,42 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"time"
 
 	"github.com/teradata-labs/loom/pkg/observability"
 	"go.uber.org/zap"
 )
+
+// Default eval_metrics flush intervals for embedded storage when
+// observability.flush_interval is unset or invalid.
+const (
+	serveEmbeddedFlushInterval    = 30 * time.Second
+	workflowEmbeddedFlushInterval = 5 * time.Second // shorter runs
+)
+
+// embeddedStorageConfig builds the embedded storage settings from obs:
+// storage_type (default memory), sqlite_path and flush_interval (default
+// defaultFlush when unset or unparsable).
+func embeddedStorageConfig(obs ObservabilityConfig, defaultFlush time.Duration, logger *zap.Logger) *observability.EmbeddedConfig {
+	storageType := obs.StorageType
+	if storageType == "" {
+		storageType = "memory"
+	}
+	flushInterval := defaultFlush
+	if obs.FlushInterval != "" {
+		if duration, err := time.ParseDuration(obs.FlushInterval); err == nil {
+			flushInterval = duration
+		}
+	}
+	return &observability.EmbeddedConfig{
+		StorageType:   storageType,
+		SQLitePath:    obs.SQLitePath,
+		FlushInterval: flushInterval,
+		Logger:        logger,
+	}
+}
 
 // applyOTLPEnvOverride inspects standard and Loom OTLP endpoint environment
 // variables when OTLP was selected in configuration, then overrides the
@@ -62,6 +93,44 @@ func firstConfiguredEnv(keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// newOTLPTracer builds the OTel tracer that looms serve and looms workflow
+// export through. serviceName is the default service.name (OTEL_SERVICE_NAME
+// wins). With otlp_record_eval_runs it also opens the embedded eval_runs
+// record, flushed every flush_interval (default defaultFlush), which the
+// tracer closes on Shutdown.
+func newOTLPTracer(obs ObservabilityConfig, serviceName, serviceVersion string, defaultFlush time.Duration, logger *zap.Logger) (*observability.OTelTracer, error) {
+	var recorder *observability.EvalRunRecorder
+	if obs.OTLPRecordEvalRuns {
+		var err error
+		recorder, err = observability.NewEvalRunRecorder(embeddedStorageConfig(obs, defaultFlush, logger), logger)
+		if err != nil {
+			return nil, fmt.Errorf("opening eval_runs record: %w", err)
+		}
+	}
+	tracer, err := observability.NewOTelTracer(observability.OTelConfig{
+		Endpoint:       obs.OTLPEndpoint,
+		Headers:        obs.OTLPHeaders,
+		Insecure:       obs.OTLPInsecure,
+		ServiceName:    otlpServiceName(serviceName),
+		ServiceVersion: serviceVersion,
+		Privacy: observability.PrivacyConfig{
+			RedactCredentials: true,
+			RedactPII:         true,
+		},
+		SpanFilter: observability.SpanFilterConfig{
+			IncludePrefixes: obs.OTLPIncludeSpans,
+		},
+		Recorder: recorder,
+	})
+	if err != nil {
+		if recorder != nil {
+			_ = recorder.Close()
+		}
+		return nil, err
+	}
+	return tracer, nil
 }
 
 func otlpServiceName(defaultName string) string {

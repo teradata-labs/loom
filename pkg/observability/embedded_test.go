@@ -35,7 +35,7 @@ func TestNewEmbeddedTracer_Memory(t *testing.T) {
 	}
 	defer func() { _ = tracer.Close() }()
 
-	if tracer.storage == nil {
+	if tracer.GetStorage() == nil {
 		t.Fatal("Expected storage to be initialized")
 	}
 }
@@ -237,11 +237,7 @@ func TestEmbeddedTracer_SetEvalID(t *testing.T) {
 	tracer.EndSpan(span)
 
 	// Verify eval ID was set
-	tracer.mu.RLock()
-	currentID := tracer.currentEvalID
-	tracer.mu.RUnlock()
-
-	if currentID != customEvalID {
+	if currentID := tracer.recorder.CurrentEvalID(); currentID != customEvalID {
 		t.Errorf("Expected eval ID %s, got %s", customEvalID, currentID)
 	}
 }
@@ -310,7 +306,7 @@ func TestNewEmbeddedHawkTracer_BackwardCompat(t *testing.T) {
 	}
 	defer func() { _ = tracer.Close() }()
 
-	if tracer.storage == nil {
+	if tracer.GetStorage() == nil {
 		t.Fatal("Expected storage to be initialized")
 	}
 }
