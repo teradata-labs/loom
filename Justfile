@@ -337,9 +337,11 @@ deps:
     go mod download
     go mod tidy
 
-# gosec version. Keep it equal to the securego/gosec action pinned in
-# .github/workflows/ci.yml and nightly.yml: different gosec versions report
-# different findings, so an unpinned local gosec can fail on code CI accepts.
+# gosec version, the single source for local and CI scans: the Security Scan
+# jobs in .github/workflows/ci.yml and nightly.yml read this line and run the
+# same `go run ...@v<version>` as `security` below. Different gosec versions
+# report different findings, so local and CI must run the same one. Keep the
+# `gosec_version := "x.y.z"` format; CI parses it with sed.
 gosec_version := "2.30.0"
 
 # Run security scanner (gosec at gosec_version through `go run`, not whatever
