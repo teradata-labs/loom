@@ -767,11 +767,13 @@ type WeaveProgress struct {
 	// progress event to its tool-started event
 	// by tool_call_id. On providers that deliver calls in order (Anthropic,
 	// Bedrock, Gemini, Ollama) the index matches position when nothing is
-	// dropped. A tool_call_id that is set is unique among the calls of its
-	// response on every provider: it is the provider's id, or, when Gemini or
-	// Ollama issues none, an id the client makes ("loomcall_" and 24 hex
-	// characters). Two parallel calls to the same tool therefore differ in
-	// tool_call_id and in this index. The index is still what orders the
+	// dropped. The Gemini client makes the tool_call_id of every call, and
+	// the Ollama client makes one for a call that Ollama returns without an
+	// id ("loomcall_" and 24 hex characters); a made id is not repeated. Every
+	// other tool_call_id is the provider's id, passed through unchecked, so
+	// it is as unique as the provider makes it. Two parallel calls to the
+	// same tool differ in this index on every provider, and in tool_call_id
+	// where the ids are unique. The index is still what orders the
 	// calls of a response, and what identifies a call whose id has not
 	// arrived yet (an OpenAI-compatible proxy can send arguments before the
 	// id). The agent's throttling keys on the same index, so events for
