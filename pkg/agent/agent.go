@@ -3388,7 +3388,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 						zap.String("session_id", session.ID),
 						zap.Int("estimate_tokens", estimate),
 						zap.Int("target_tokens", target))
-					span.AddEvent("turn.relief_skipped", map[string]interface{}{"turn": turnCount, "reason": "auto_fold_disabled"})
+					span.AddEvent("turn.relief_skipped", map[string]interface{}{"turn": turnCount, "reason": "auto_fold_disabled", "at": "loop"})
 				} else {
 					beforeRelief := segMem.estimate()
 					var shed bool
@@ -4495,6 +4495,10 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil && a.autoFoldOff() {
 		zap.L().Warn("context too long at synthesis: the automatic fold is off, no relief pass",
 			zap.String("session_id", session.ID))
+		// The same event the loop adds when it skips its relief pass.
+		if span != nil {
+			span.AddEvent("turn.relief_skipped", map[string]interface{}{"turn": turnCount, "reason": "auto_fold_disabled", "at": "synthesis"})
+		}
 	}
 	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil && !a.autoFoldOff() {
 		beforeRelief := segMem.estimate()

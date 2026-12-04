@@ -279,6 +279,54 @@ func TestFoldReport_AReliefPassIsCountedAndAnnounced(t *testing.T) {
 		assert.Equal(t, foldProgressMessage(1, folds[0].after), got[0].Message, "the relief pass's progress message")
 	})
 
+	t.Run("in the loop, on a turn in which no fold armed", func(t *testing.T) {
+		// The session is under the start mark, so no fold arms, and over the
+		// mark the relief pass uses, which the refusal lowers. The turn's first
+		// send is an ordinary one; the provider refuses it once. The relief
+		// pass is then the first fold of the turn, and tokens_before is the
+		// estimate in front of it: nothing else in the turn sets that figure.
+		model := &refusingModel{answers: 1, limit: 1}
+		tracer := &spanKeepingTracer{}
+		ag := switchAgent(t, model, false, WithTracer(tracer))
+		comp := &countingCompressor{}
+		ag.memory.SetCompressor(comp)
+		_, err := ag.Chat(ctx, "s-relief-under", "do the long job")
+		require.NoError(t, err, "the first turn failed")
+		growBetweenTheMarks(t, ag, "s-relief-under")
+
+		var mu sync.Mutex
+		var events []ProgressEvent
+		resp, err := ag.ChatWithProgress(ctx, "s-relief-under", "next", func(e ProgressEvent) {
+			mu.Lock()
+			defer mu.Unlock()
+			events = append(events, e)
+		})
+		require.NoError(t, err, "the turn failed after its relief pass")
+		require.Equal(t, "final answer", resp.Content, "the resend after the relief pass did not answer")
+		require.Equal(t, 1, model.refusals(), "the provider did not refuse once; the test does not reach the relief pass")
+		require.Empty(t, tracer.eventsNamed("fold.armed"), "a fold armed; the test must reach the relief pass with no armed estimate")
+		require.Positive(t, comp.calls, "the relief pass did not fold")
+		relief := tracer.eventsNamed("fold.relief_applied")
+		require.Len(t, relief, 1, "relief passes that shed")
+		before := relief[0].Attributes["before_tokens"].(int)
+		after := relief[0].Attributes["estimate_tokens"].(int)
+
+		notice, ok := resp.Metadata[MetadataAutoCompaction].(map[string]interface{})
+		require.True(t, ok, "the turn has no notice")
+		assert.Positive(t, notice["tokens_before"], "tokens_before of a turn whose first fold is a relief pass")
+		assert.Equal(t, before, notice["tokens_before"], "tokens_before is not the estimate in front of the relief pass")
+		assert.Equal(t, after, notice["tokens_after"], "tokens_after is not the estimate after the relief pass")
+		assert.Equal(t, before-after, notice["tokens_saved"], "tokens_saved")
+		assert.Positive(t, notice["tokens_saved"], "the relief pass saved nothing")
+		assert.Equal(t, wantNotice(committedFolds(tracer), 0), resp.Metadata[MetadataAutoCompaction], "the notice on the response")
+
+		mu.Lock()
+		defer mu.Unlock()
+		got := foldEvents(events)
+		require.Len(t, got, 1, "progress events with Stage StageContextFold")
+		assert.Equal(t, foldProgressMessage(1, after), got[0].Message, "the relief pass's progress message")
+	})
+
 	t.Run("on the synthesis send", func(t *testing.T) {
 		model := &budgetModel{}
 		tracer := &spanKeepingTracer{}

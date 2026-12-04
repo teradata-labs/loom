@@ -90,6 +90,39 @@ func growPastTheMark(t *testing.T, ag *Agent, sessionID string) *SegmentedMemory
 	return segMem
 }
 
+// growBetweenTheMarks adds settled tool traffic to the session until its
+// estimate is over the start mark a relief pass uses after a refusal (the
+// mark lowered by pressureRecoveryPenalty) and still under the start mark
+// itself, so no fold arms. It ends with an assistant row of text so that no
+// step is in flight, and returns the session's memory.
+func growBetweenTheMarks(t *testing.T, ag *Agent, sessionID string) *SegmentedMemory {
+	t.Helper()
+	ctx := context.Background()
+	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, sessionID, ag.config.Name, "")
+	segMem, ok := sess.SegmentedMem.(*SegmentedMemory)
+	require.True(t, ok, "the session has no segmented memory")
+	marks := func() (relief, start int) {
+		segMem.mu.Lock()
+		defer segMem.mu.Unlock()
+		return segMem.startMarkLocked(pressureRecoveryPenalty), segMem.startMarkLocked(0)
+	}
+	relief, start := marks()
+	require.Less(t, relief, start, "the refusal does not lower the start mark; the fixture has no room between the marks")
+	rows := strings.Repeat("id=12345 name=widget qty=7 status=open\n", 10)
+	for i := 0; segMem.estimate() < relief+(start-relief)/2; i++ {
+		require.Less(t, i, 500, "the session never reached the relief pass's start mark")
+		id := fmt.Sprintf("u%d", i)
+		ag.appendMessage(ctx, sess, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: id, Name: "step"}}}, false)
+		ag.appendMessage(ctx, sess, Message{Role: "tool", ToolUseID: id, Content: rows}, false)
+	}
+	ag.appendMessage(ctx, sess, Message{Role: "assistant", Content: "every table is read"}, false)
+	estimate := segMem.estimate()
+	require.GreaterOrEqual(t, estimate, relief, "the session is under the relief pass's start mark")
+	require.Less(t, estimate, start, "the session is over the start mark; a fold would arm")
+	require.False(t, segMem.NeedsFold(), "a fold would arm; the test does not reach the relief pass alone")
+	return segMem
+}
+
 // A session past the start mark arms a fold on its next call. With the switch
 // off it does not: no request the provider receives carries the fold ask, and
 // the summary stays as it was.
@@ -261,6 +294,7 @@ func TestAutoFoldSwitch_ARefusedPrompt(t *testing.T) {
 			}
 			require.Len(t, skipped, 1, "the skipped relief pass is not traced once")
 			assert.Equal(t, "auto_fold_disabled", skipped[0].Attributes["reason"], "reason of the skipped relief pass")
+			assert.Equal(t, "loop", skipped[0].Attributes["at"], "where the relief pass was skipped")
 			assert.Equal(t, 2, marked, "both turns of the session are traced as fold.auto_disabled")
 			assert.Zero(t, comp.calls, "the relief pass folded with the automatic fold off")
 			assert.Zero(t, segMem.summary.n, "a summary was written with the automatic fold off")
@@ -288,21 +322,28 @@ func TestAutoFoldSwitch_ARefusedSynthesis(t *testing.T) {
 			model := &synthesisRefusalLLM{mockToolCallingLLM: mockToolCallingLLM{alwaysCallTools: true}, refusals: 1}
 			patternCfg := DefaultPatternConfig()
 			patternCfg.UseLLMClassifier = false
+			tracer := &spanKeepingTracer{}
 			ag := NewAgent(&mockBackend{}, model, WithConfig(&Config{
 				MaxTurns:          3,
 				MaxToolExecutions: 50,
 				PatternConfig:     patternCfg,
 				DisableAutoFold:   tt.disable,
-			}))
+			}), WithTracer(tracer))
 			ag.RegisterTool(&mockCalculatorTool{})
 
 			resp, err := ag.Chat(context.Background(), "s-synth-switch", "keep calling tools")
 			require.NoError(t, err, "a refused synthesis failed the turn")
 			assert.Equal(t, tt.wantCalls, model.calls(), "synthesis calls")
+			// The trace names the skipped relief pass, as the loop's does.
+			skipped := tracer.eventsNamed("turn.relief_skipped")
 			if tt.wantContent != "" {
 				assert.Equal(t, tt.wantContent, resp.Content, "the resend's answer was not returned")
+				assert.Empty(t, skipped, "a relief pass that ran is traced as skipped")
 				return
 			}
+			require.Len(t, skipped, 1, "the skipped relief pass is not traced once")
+			assert.Equal(t, "auto_fold_disabled", skipped[0].Attributes["reason"], "reason of the skipped relief pass")
+			assert.Equal(t, "synthesis", skipped[0].Attributes["at"], "where the relief pass was skipped")
 			assert.NotEqual(t, "synthesized answer", resp.Content, "a resend answered with the automatic fold off")
 			assert.Contains(t, resp.Metadata, "synthesis_error", "the refusal is not reported on the response")
 		})
