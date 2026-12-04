@@ -22,8 +22,8 @@ const mintedToolCallIDRandomBytes = 12
 
 // NewToolCallID returns an id for a tool call whose provider gave none:
 // MintedToolCallIDPrefix and 24 lowercase hex characters from crypto/rand.
-// The Gemini client calls it for each such call, so that the agent, the
-// session store and the event log can tell two calls of one tool apart.
+// The Gemini and Ollama clients call it for each such call, so that the
+// agent, the session store and the event log can tell two calls apart.
 //
 // The id uses no counter and no session state. Two ids are equal only when
 // two 96-bit random values are equal, so an id made in a later turn, or by
