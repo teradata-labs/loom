@@ -61,6 +61,11 @@ type Server struct {
 	evalStore          *evals.Store                 // optional; nil means no persistence
 	judgeServer        *JudgeServer                 // optional; nil means use hardcoded judge
 
+	// tracer starts the server.Weave / server.StreamWeave root spans; nil
+	// means none. Guarded by tracerMu: SetTracer may run while turns do.
+	tracerMu sync.RWMutex
+	tracer   observability.Tracer
+
 	// allowTimeOverride accepts WeaveRequest.occurred_at (replay/import arrival
 	// times). Default false: client-supplied timestamps can poison temporal
 	// grounding, so honoring them is an explicit operator decision
@@ -98,6 +103,20 @@ func (s *Server) SetEvalStore(store *evals.Store) {
 	s.evalStore = store
 }
 
+// SetTracer configures the tracer for the Weave and StreamWeave root spans.
+// Safe to call while requests run.
+func (s *Server) SetTracer(tracer observability.Tracer) {
+	s.tracerMu.Lock()
+	defer s.tracerMu.Unlock()
+	s.tracer = tracer
+}
+
+func (s *Server) getTracer() observability.Tracer {
+	s.tracerMu.RLock()
+	defer s.tracerMu.RUnlock()
+	return s.tracer
+}
+
 // NewServer creates a new LoomService server.
 func NewServer(ag *agent.Agent, store agent.SessionStorage) *Server {
 	return &Server{
@@ -130,10 +149,17 @@ func (s *Server) SetActiveProviderName(name string) {
 }
 
 // Weave executes a user query using the agent.
-func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (*loomv1.WeaveResponse, error) {
+func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (_ *loomv1.WeaveResponse, weaveErr error) {
 	if req.Query == "" {
 		return nil, status.Error(codes.InvalidArgument, "query is required")
 	}
+
+	// Root span of the request's trace, started before any session work so
+	// the turn's spans share it. One defer ends it on every return.
+	weaveStart := time.Now()
+	tracer := s.getTracer()
+	ctx, span := startWeaveSpan(ctx, tracer, "server.Weave", req)
+	defer func() { endWeaveSpan(tracer, span, weaveErr) }()
 
 	// Replay/import support: validate occurred_at and thread it through the
 	// context so persisted rows anchor at the conversation's historical time.
@@ -153,13 +179,15 @@ func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (*loomv1.W
 	if sessionID == "" {
 		sessionID = GenerateSessionID()
 	}
+	agentID := s.agent.GetID()
+	setWeaveSpanRouting(span, sessionID, agentID)
 
 	// Slot scheduling: install this turn's SlotInfo (origin from the
 	// client's own report — gRPC metadata "loom-slot-origin"; a session that
 	// already has history classifies IN_FLIGHT from its first call).
 	// Installed on every turn-executing entry point, unary and streaming.
 	_, sessionResumed := s.agent.GetSession(sessionID)
-	ctx = installTurnSlotInfo(ctx, sessionResumed, sessionID, s.agent.GetID())
+	ctx = installTurnSlotInfo(ctx, sessionResumed, sessionID, agentID)
 
 	// Door admission (see enterTurnDoor): batch turns queue at the front
 	// door when the active ceiling is reached; interactive turns bypass.
@@ -179,6 +207,7 @@ func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (*loomv1.W
 	if err != nil {
 		return nil, wrapAgentError(err)
 	}
+	recordWeaveSpanUsage(span, resp)
 
 	// Build context state snapshot (after response, reflects post-conversation state)
 	var contextState *loomv1.ContextState
@@ -196,34 +225,29 @@ func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (*loomv1.W
 	return &loomv1.WeaveResponse{
 		Text:         resp.Content,
 		SessionId:    sessionID,
-		AgentId:      s.agent.GetID(),
+		TraceId:      resolveWeaveTraceID(span, resp),
+		AgentId:      agentID,
 		ContextState: contextState,
-		Cost: &loomv1.CostInfo{
-			LlmCost: &loomv1.LLMCost{
-				Provider:                 s.agent.GetLLMProviderName(),
-				Model:                    s.agent.GetLLMModel(),
-				InputTokens:              types.SafeInt32(resp.Usage.InputTokens),
-				OutputTokens:             types.SafeInt32(resp.Usage.OutputTokens),
-				CostUsd:                  resp.Usage.CostUSD,
-				CacheReadInputTokens:     types.SafeInt32(resp.Usage.CacheReadInputTokens),
-				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
-				CostEstimated:            resp.Usage.CostEstimated,
-			},
-			TotalCostUsd: resp.Usage.CostUSD,
-		},
+		Cost:         buildWeaveCostInfo(s.agent.GetLLMProviderName(), s.agent.GetLLMModel(), resp),
+		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
 	}, nil
 }
 
 // StreamWeave streams agent execution progress.
-func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService_StreamWeaveServer) error {
+func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService_StreamWeaveServer) (weaveErr error) {
 	// Validate query
 	if req.Query == "" {
 		return status.Error(codes.InvalidArgument, "query cannot be empty")
 	}
 
+	// Root span of the request's trace (see Weave).
+	tracer := s.getTracer()
+	ctx, span := startWeaveSpan(stream.Context(), tracer, "server.StreamWeave", req)
+	defer func() { endWeaveSpan(tracer, span, weaveErr) }()
+
 	// Replay/import support: validate occurred_at and thread it through the
 	// context used for the agent call (see applyOccurredAt).
-	ctx, err := applyOccurredAt(stream.Context(), req, s.allowTimeOverride)
+	ctx, err := applyOccurredAt(ctx, req, s.allowTimeOverride)
 	if err != nil {
 		return err
 	}
@@ -239,11 +263,13 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 	if sessionID == "" {
 		sessionID = GenerateSessionID()
 	}
+	agentID := s.agent.GetID()
+	setWeaveSpanRouting(span, sessionID, agentID)
 
 	// Slot scheduling: install this turn's SlotInfo (see Weave — every
 	// turn-executing entry point installs it).
 	_, sessionResumed := s.agent.GetSession(sessionID)
-	ctx = installTurnSlotInfo(ctx, sessionResumed, sessionID, s.agent.GetID())
+	ctx = installTurnSlotInfo(ctx, sessionResumed, sessionID, agentID)
 
 	// Door admission (see enterTurnDoor): batch turns queue at the front
 	// door when the active ceiling is reached; interactive turns bypass.
@@ -348,6 +374,7 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 
 	// Send final completion event with result and context state
 	resp := finalResult.resp
+	recordWeaveSpanUsage(span, resp)
 
 	// Build context state snapshot
 	var contextState *loomv1.ContextState
@@ -372,19 +399,8 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 		},
 		PartialContent: sanitizeUTF8(resp.Content),
 		ContextState:   contextState,
-		Cost: &loomv1.CostInfo{
-			TotalCostUsd: resp.Usage.CostUSD,
-			LlmCost: &loomv1.LLMCost{
-				Provider:                 s.agent.GetLLMProviderName(),
-				Model:                    s.agent.GetLLMModel(),
-				InputTokens:              types.SafeInt32(resp.Usage.InputTokens),
-				OutputTokens:             types.SafeInt32(resp.Usage.OutputTokens),
-				CostUsd:                  resp.Usage.CostUSD,
-				CacheReadInputTokens:     types.SafeInt32(resp.Usage.CacheReadInputTokens),
-				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
-				CostEstimated:            resp.Usage.CostEstimated,
-			},
-		},
+		Cost:           buildWeaveCostInfo(s.agent.GetLLMProviderName(), s.agent.GetLLMModel(), resp),
+		TraceId:        resolveWeaveTraceID(span, resp),
 	}
 
 	return stream.Send(completionProgress)
