@@ -3021,6 +3021,50 @@ func extractHITLInfo(input map[string]interface{}) *HITLRequestInfo {
 	return info
 }
 
+// The progress figures of the two stages a turn repeats. A turn's loop
+// alternates between them, so each has a band of its own inside 0-100 and
+// stays in it however long the turn runs: generation below the token-stream
+// figure (50), tool execution above it and below the synthesis stage.
+const (
+	generationProgressBase int32 = 20 // before the first pass
+	generationProgressStep int32 = 10 // for each loop pass
+	generationProgressMax  int32 = 40 // held from the second pass on
+	toolProgressBase       int32 = 50 // before the first tool execution
+	toolProgressStep       int32 = 5  // for each tool execution of the turn
+	toolProgressMax        int32 = 80 // held from the sixth execution on
+)
+
+// loopProgress is the progress figure of a stage on its n-th repeat within a
+// turn: base plus step for each repeat, held at max. It never goes down as n
+// grows and never leaves base..max, so a long turn cannot report a figure
+// over 100 (before, the loop added step with no bound: 140 at pass 12).
+// generationProgress and toolProgress are its two callers.
+func loopProgress(base, step, max int32, n int) int32 {
+	if n <= 0 || step <= 0 || max <= base {
+		return base
+	}
+	if n >= int((max-base)/step)+1 {
+		return max
+	}
+	return min(base+step*clampInt32(n), max)
+}
+
+// generationProgress is the progress figure of the LLM generation stage on
+// loop pass pass (from 1): 30, then 40 for every later pass. The loop sends it
+// with the pass's "Generating response" event, and a fold committed in that
+// pass carries the same figure (foldNotice.announce).
+func generationProgress(pass int) int32 {
+	return loopProgress(generationProgressBase, generationProgressStep, generationProgressMax, pass)
+}
+
+// toolProgress is the progress figure of the tool execution stage when the
+// turn has started executions tool calls: 50 plus 5 for each, held at 80.
+// prepareCall and commitToolRow send it with a call's started and completed
+// events.
+func toolProgress(executions int) int32 {
+	return loopProgress(toolProgressBase, toolProgressStep, toolProgressMax, executions)
+}
+
 // synthesisStageProgress is the completion percentage of the synthesis stage
 // that ends a turn at its budget. A fold announced during that stage carries
 // the same figure, so a progress indicator does not move.
@@ -3205,7 +3249,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		}
 
 		// Emit LLM generation progress
-		emitProgress(ctx, StageLLMGeneration, 20+clampInt32(turnCount*10), fmt.Sprintf("Generating response (turn %d)", turnCount), "")
+		emitProgress(ctx, StageLLMGeneration, generationProgress(turnCount), fmt.Sprintf("Generating response (turn %d)", turnCount), "")
 
 		// Re-derive the advertised tools for this provider call so a mid-turn
 		// registration (skill load, progressive disclosure) surfaces on the
@@ -3402,7 +3446,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 					if shed {
 						span.AddEvent("fold.relief_applied", map[string]interface{}{"turn": turnCount, "before_tokens": beforeRelief, "estimate_tokens": estimate})
 						folds.armed(beforeRelief)
-						folds.announce(ctx, 20+clampInt32(turnCount*10), estimate)
+						folds.announce(ctx, generationProgress(turnCount), estimate)
 					}
 					// Relief can deactivate a skill whose load pair was folded
 					// (HLD §4.5): its tools leave KERNEL. The resend is a recompile,
@@ -3659,7 +3703,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 							// Counted and announced in one step, on the turn's
 							// own callback (ctx; callCtx is the quiet one of
 							// the fold call).
-							folds.announce(ctx, 20+clampInt32(turnCount*10), estimate)
+							folds.announce(ctx, generationProgress(turnCount), estimate)
 							zap.L().Info("inloopFold: applied",
 								zap.String("session_id", session.ID),
 								zap.Int("estimate_tokens", estimate))
@@ -4128,7 +4172,7 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 		// would race the two triggers for the same turn's first mint.
 		a.maybeRecordImplicitTask(ctx, loomv1.ImplicitTaskTrigger_IMPLICIT_TASK_TRIGGER_TOOL_CALL)
 		// Emit tool-started progress event
-		emitToolStarted(ctx, 50+clampInt32(*st.toolExecutionCount*5), toolCall)
+		emitToolStarted(ctx, toolProgress(*st.toolExecutionCount), toolCall)
 	}
 
 	// Execute tool with tracing — always created
@@ -4328,7 +4372,7 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 	}
 
 	// Emit tool-completed progress event
-	emitToolCompleted(ctx, 50+clampInt32(*st.toolExecutionCount*5), toolCall, result, err)
+	emitToolCompleted(ctx, toolProgress(*st.toolExecutionCount), toolCall, result, err)
 
 	// Persist tool execution
 	if persistErr := a.memory.PersistToolExecution(ctx, session.ID, execution); persistErr != nil {

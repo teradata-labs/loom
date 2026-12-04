@@ -695,7 +695,11 @@ type WeaveProgress struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Current stage
 	Stage ExecutionStage `protobuf:"varint,1,opt,name=stage,proto3,enum=loom.v1.ExecutionStage" json:"stage,omitempty"`
-	// Progress percentage (0-100)
+	// Progress percentage (0-100). Each stage has its own figures inside that
+	// range, and a stage a turn repeats is held at the top of its band: LLM
+	// generation at 40 and tool execution at 80, however long the turn runs.
+	// The one value outside the range is -1, on the "Still executing" message a
+	// long tool call sends every 10 seconds: it means that no figure is known.
 	Progress int32 `protobuf:"varint,2,opt,name=progress,proto3" json:"progress,omitempty"`
 	// Current operation description
 	Message string `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`

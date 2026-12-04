@@ -172,6 +172,8 @@ func TestStreamWeave_SendsOneMessagePerAppliedFold(t *testing.T) {
 				var folds []string
 				for i, msg := range stream.messages {
 					assert.NotContains(t, msg.Message, foldSummaryForStream, "the fold's summary is in a message")
+					assert.GreaterOrEqual(t, msg.Progress, int32(0), "message %d (%s) has a progress under 0", i, msg.Stage)
+					assert.LessOrEqual(t, msg.Progress, int32(100), "message %d (%s) has a progress over 100", i, msg.Stage)
 					assert.NotContains(t, msg.PartialContent, foldSummaryForStream, "the fold's summary was streamed")
 					if msg.Stage != loomv1.ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD {
 						continue

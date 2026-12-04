@@ -10983,7 +10983,7 @@
         "progress": {
           "type": "integer",
           "format": "int32",
-          "title": "Progress percentage (0-100)"
+          "description": "Progress percentage (0-100). Each stage has its own figures inside that\nrange, and a stage a turn repeats is held at the top of its band: LLM\ngeneration at 40 and tool execution at 80, however long the turn runs.\nThe one value outside the range is -1, on the \"Still executing\" message a\nlong tool call sends every 10 seconds: it means that no figure is known."
         },
         "message": {
           "type": "string",

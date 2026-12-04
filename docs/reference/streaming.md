@@ -146,9 +146,9 @@ Current execution stage.
 
 **Type**: `int32`
 **Required**: Yes
-**Range**: `0` - `100`
+**Range**: `0` - `100`, or `-1`
 
-Progress percentage for current execution.
+Progress percentage for current execution. `-1` means that no figure is known: the `"Still executing <tool>... (<time> elapsed)"` message that a long tool call sends every 10 seconds carries it. Every other message is inside `0` - `100`.
 
 **Calculation**: See [Progress Calculation](#progress-calculation)
 
@@ -448,7 +448,7 @@ enum ExecutionStage {
 
 #### LLM_GENERATION
 
-**Progress**: `20%` + (turn x 10%)
+**Progress**: `20%` + (loop pass x 10%), held at `40%`: `30%` on the first pass of a turn and `40%` on every later pass. A message that streams tokens carries `50%`, and the message that ends a streamed reply (`"LLM response complete"`) carries `100%`
 **Description**: Calling LLM to generate response
 **Duration**: 500ms-5s (provider-dependent)
 
@@ -456,14 +456,14 @@ enum ExecutionStage {
 - `"Generating response (turn 1)"`
 - `"Generating response (turn 2)"`
 
-**Progress calculation**: Increases by 10% per conversation turn
+**Progress calculation**: Increases by 10% per loop pass of the turn, up to 40%. It does not go down within a turn and does not pass 40%, however many passes the turn takes (`generationProgress`, `pkg/agent/agent.go`)
 
 **Token streaming**: When `is_token_stream` is `true`, the event carries `partial_content` and `token_count` fields with incremental token delivery.
 
 
 #### TOOL_EXECUTION
 
-**Progress**: `50%` + (execution_count x 5%)
+**Progress**: `50%` + (execution_count x 5%), held at `80%`; `-1` on the `"Still executing"` message of a long call
 **Description**: Executing tools (SQL queries, API calls, etc.)
 **Duration**: Variable (query-dependent)
 
@@ -471,7 +471,7 @@ enum ExecutionStage {
 - `"Executing tool: execute_query"`
 - `"Executing tool: list_tables"`
 
-**Progress calculation**: Increases by 5% per tool execution
+**Progress calculation**: Increases by 5% per tool execution of the turn, up to 80% (`toolProgress`, `pkg/agent/agent.go`)
 
 **Fields**:
 - `tool_name` field populated with executing tool name
@@ -552,7 +552,7 @@ enum ExecutionStage {
 
 **Status**: ✅ Implemented (`pkg/server/stream_context_fold_test.go`, `pkg/agent/inloop_fold_report_test.go`)
 
-**Progress**: The figure of the stage the turn is in, so a progress indicator does not move: the value of the `LLM_GENERATION` message of the same loop pass (`20 + 10 × pass`), or `90` for a fold committed during the synthesis send that ends a turn at its budget
+**Progress**: The figure of the stage the turn is in, so a progress indicator does not move: the value of the `LLM_GENERATION` message of the same loop pass (`30` or `40`), or `90` for a fold committed during the synthesis send that ends a turn at its budget
 **Description**: The agent folded its context: the settled past is now a summary. The turn goes on
 **Duration**: N/A (one message, sent when the fold commits)
 
@@ -809,7 +809,7 @@ progress = base_progress + (iteration * increment)
 |-------|---------------|-----------|-----|
 | PATTERN_SELECTION | 10% | 0 | 10% |
 | SCHEMA_DISCOVERY | 15% | 0 | 15% |
-| LLM_GENERATION | 20% | 10% per turn | 40% |
+| LLM_GENERATION | 20% | 10% per loop pass | 40% |
 | TOOL_EXECUTION | 50% | 5% per tool | 80% |
 | GUARDRAIL_CHECK | 85% | 0 | 85% |
 | SELF_CORRECTION | 90% | 0 | 90% |
@@ -822,10 +822,11 @@ progress = base_progress + (iteration * increment)
 
 ```
 [10%]  PATTERN_SELECTION - Analyzing query
-[20%]  LLM_GENERATION - Turn 1
-[55%]  TOOL_EXECUTION - execute_query (tool 1)
-[30%]  LLM_GENERATION - Turn 2 (20% + 10%)
+[30%]  LLM_GENERATION - Pass 1 (20% + 10%)
+[55%]  TOOL_EXECUTION - execute_query (tool 1, 50% + 5%)
+[40%]  LLM_GENERATION - Pass 2 (20% + 20%)
 [60%]  TOOL_EXECUTION - list_tables (tool 2, 50% + 10%)
+[40%]  LLM_GENERATION - Pass 3 (held at 40%)
 [85%]  GUARDRAIL_CHECK - Validating
 [100%] COMPLETED - Success
 ```
