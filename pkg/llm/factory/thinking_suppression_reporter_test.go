@@ -37,9 +37,9 @@ import (
 // this test then fails on the assertion. Each wrapper is checked with an
 // inner client that answers "off" (budget form) and one that does not, so a
 // forwarder that returns a fixed value fails too. The Vercel AI Gateway
-// client is checked with both of its inner kinds: a Claude id (the anthropic
-// client) and a non-Claude id (the OpenAI-shaped client, whose reasoning
-// travels in the gateway's reasoning object, not in a thinking field).
+// client is checked with both of its inner kinds: an "anthropic/" id (the
+// anthropic client, the thinking field) and other ids (the OpenAI-shaped
+// client on the Chat surface, the reasoning object).
 // (HuggingFace wraps an unexported OpenAI-shaped client; its forwarders are
 // tested in its own package.)
 func TestWrappersForwardTheReportersOfTheClientTheyWrap(t *testing.T) {
@@ -124,9 +124,26 @@ func TestWrappersForwardTheReportersOfTheClientTheyWrap(t *testing.T) {
 			wantOff: false, wantForm: types.ThinkingFormNone,
 		},
 		{
-			name:    "vercel-ai-gateway, non-Claude id with a thinking level",
+			name:    "vercel-ai-gateway, non-Claude id the catalog does not know, with a thinking level",
 			build:   func(t *testing.T) types.LLMProvider { return gateway("openai/gpt-5-mini", "medium")(t) },
 			wantOff: false, wantForm: types.ThinkingFormNone,
+		},
+		{
+			name:    "vercel-ai-gateway, Chat surface, Claude-family id that does not take adaptive thinking",
+			build:   func(t *testing.T) types.LLMProvider { return gateway("vertex/claude-sonnet-4.5", "medium")(t) },
+			wantOff: true, wantForm: types.ThinkingFormReasoning,
+		},
+		{
+			name:    "vercel-ai-gateway, Chat surface, Claude-family id that takes adaptive thinking",
+			build:   func(t *testing.T) types.LLMProvider { return gateway("vertex/claude-opus-5", "medium")(t) },
+			wantOff: false, wantForm: types.ThinkingFormReasoning,
+		},
+		{
+			name: "instrumented around the gateway, Chat surface, Claude-family id that does not take adaptive thinking",
+			build: func(t *testing.T) types.LLMProvider {
+				return llm.NewInstrumentedProvider(gateway("vertex/claude-sonnet-4.5", "medium")(t), observability.NewNoOpTracer())
+			},
+			wantOff: true, wantForm: types.ThinkingFormReasoning,
 		},
 		{
 			name: "instrumented around the gateway, Claude id, budget form with thinking on",

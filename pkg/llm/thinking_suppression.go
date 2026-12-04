@@ -42,8 +42,9 @@ func ThinkingSuppressed(ctx context.Context) bool {
 // client's thinking off. form is the client's own request builder, read as
 // the thinking form (types.ThinkingForm*) that a request built with ctx
 // carries. The answer is true only when the unmarked request carries
-// types.ThinkingFormBudget and the marked request carries
-// types.ThinkingFormNone.
+// types.ThinkingFormBudget or types.ThinkingFormReasoning and the marked
+// request carries types.ThinkingFormNone. Those are the two forms a client
+// leaves out under the mark; an adaptive request is never changed by it.
 //
 // The anthropic, Bedrock SDK and openai clients answer
 // types.ThinkingSuppressionReporter.ThinkingOffWhenSuppressed through this
@@ -52,5 +53,9 @@ func ThinkingSuppressed(ctx context.Context) bool {
 // max_tokens too small for a valid budget, where no thinking was sent.
 func SuppressionTurnsThinkingOff(form func(context.Context) string) bool {
 	ctx := context.Background()
-	return form(ctx) == types.ThinkingFormBudget && form(ContextSuppressThinking(ctx)) == types.ThinkingFormNone
+	unmarked := form(ctx)
+	if unmarked != types.ThinkingFormBudget && unmarked != types.ThinkingFormReasoning {
+		return false
+	}
+	return form(ContextSuppressThinking(ctx)) == types.ThinkingFormNone
 }

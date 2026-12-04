@@ -24,18 +24,20 @@ import (
 	"github.com/teradata-labs/loom/pkg/types"
 )
 
-// wireThinkingForm names the thinking field of a recorded request body
-// (types.ThinkingForm*).
+// wireThinkingForm names what a recorded request body carries to make the
+// model think (types.ThinkingForm*): the thinking field of the Messages
+// surface, or the reasoning object of the Chat surface.
 func wireThinkingForm(body map[string]any) string {
-	thinking, ok := body["thinking"].(map[string]any)
-	switch {
-	case !ok:
-		return types.ThinkingFormNone
-	case thinking["type"] == "adaptive":
-		return types.ThinkingFormAdaptive
-	default:
+	if thinking, ok := body["thinking"].(map[string]any); ok {
+		if thinking["type"] == "adaptive" {
+			return types.ThinkingFormAdaptive
+		}
 		return types.ThinkingFormBudget
 	}
+	if _, ok := body["reasoning"].(map[string]any); ok {
+		return types.ThinkingFormReasoning
+	}
+	return types.ThinkingFormNone
 }
 
 // wireMaxTokens reads the output cap of a recorded request body, under the
@@ -56,10 +58,9 @@ func wireMaxTokens(body map[string]any) float64 {
 // step against the max_tokens figure, so a report that differs from the wire
 // is a wrong trace or a wrong fit.
 //
-// Not covered, because the report is wrong there: a Claude-family id of a
-// creator other than "anthropic" (for example "vertex/claude-sonnet-4.5")
-// goes to the Chat surface, where the mark removes the reasoning object while
-// the OpenAI-shaped client reports none and false. See Client.ThinkingForm.
+// A Claude-family id of a creator other than "anthropic" goes to the Chat
+// surface, where its thinking travels in the reasoning object. The mark
+// removes that object when the model does not take adaptive thinking.
 func TestClient_ReportsWhatItSends(t *testing.T) {
 	const sends = 64000
 	tests := []struct {
@@ -72,7 +73,10 @@ func TestClient_ReportsWhatItSends(t *testing.T) {
 		{name: "Claude id, budget form", model: "anthropic/claude-sonnet-4.5", thinkingLevel: "medium", wantForm: types.ThinkingFormBudget, wantOff: true},
 		{name: "Claude id, adaptive form", model: "anthropic/claude-opus-5", thinkingLevel: "medium", wantForm: types.ThinkingFormAdaptive, wantOff: false},
 		{name: "Claude id, thinking off", model: "anthropic/claude-sonnet-4.5", thinkingLevel: "", wantForm: types.ThinkingFormNone, wantOff: false},
-		{name: "non-Claude id with a thinking level", model: "openai/gpt-5-mini", thinkingLevel: "medium", wantForm: types.ThinkingFormNone, wantOff: false},
+		{name: "non-Claude id the catalog does not know, with a thinking level", model: "openai/gpt-5-mini", thinkingLevel: "medium", wantForm: types.ThinkingFormNone, wantOff: false},
+		{name: "Chat surface, Claude-family id that does not take adaptive thinking", model: "vertex/claude-sonnet-4.5", thinkingLevel: "medium", wantForm: types.ThinkingFormReasoning, wantOff: true},
+		{name: "Chat surface, Claude-family id that takes adaptive thinking", model: "vertex/claude-opus-5", thinkingLevel: "medium", wantForm: types.ThinkingFormReasoning, wantOff: false},
+		{name: "Chat surface, Claude-family id, thinking off", model: "vertex/claude-sonnet-4.5", thinkingLevel: "", wantForm: types.ThinkingFormNone, wantOff: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -93,11 +97,11 @@ func TestClient_ReportsWhatItSends(t *testing.T) {
 			assert.InDelta(t, wireMaxTokens(plain), float64(c.MaxTokens()), 0, "MaxTokens must be the output cap on the wire")
 			assert.Equal(t, sends, c.MaxTokens(), "a configured max_tokens is sent as it is")
 
-			assert.Equal(t, wireThinkingForm(plain), c.ThinkingForm(), "ThinkingForm must name the thinking field of the plain request")
+			assert.Equal(t, wireThinkingForm(plain), c.ThinkingForm(), "ThinkingForm must name what the plain request carries")
 			assert.Equal(t, tt.wantForm, c.ThinkingForm(), "the thinking form of this model and level")
 
-			wireOff := wireThinkingForm(plain) == types.ThinkingFormBudget && wireThinkingForm(marked) == types.ThinkingFormNone
-			assert.Equal(t, wireOff, c.ThinkingOffWhenSuppressed(), "ThinkingOffWhenSuppressed must say what the mark did to the thinking field")
+			wireOff := wireThinkingForm(plain) != types.ThinkingFormNone && wireThinkingForm(marked) == types.ThinkingFormNone
+			assert.Equal(t, wireOff, c.ThinkingOffWhenSuppressed(), "ThinkingOffWhenSuppressed must say what the mark did to the request")
 			assert.Equal(t, tt.wantOff, c.ThinkingOffWhenSuppressed(), "the suppression answer of this model and level")
 			if !c.ThinkingOffWhenSuppressed() {
 				assert.Equal(t, plain["thinking"], marked["thinking"], "a client that reports thinking_off=false must send the same thinking field with the mark")

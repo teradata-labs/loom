@@ -128,6 +128,12 @@ func TestEveryClientReportsTheMaxTokensItSends(t *testing.T) {
 			require.NoError(t, err, "the gateway client must build")
 			return c
 		}},
+		{name: "vercel-ai-gateway, Claude-family id of another creator (wraps the OpenAI-shaped client)", build: func(t *testing.T) types.LLMProvider {
+			c, err := vercelgateway.NewClient(vercelgateway.Config{
+				APIKey: "vck_test_not_a_real_key", Model: "vertex/claude-sonnet-4.5", ThinkingLevel: "medium", MaxTokens: sends})
+			require.NoError(t, err, "the gateway client must build")
+			return c
+		}},
 		{name: "instrumented wrapper", build: func(*testing.T) types.LLMProvider {
 			return llm.NewInstrumentedProvider(
 				anthropic.NewClient(anthropic.Config{APIKey: "k", Model: "claude-sonnet-4-5", MaxTokens: sends}),

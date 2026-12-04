@@ -4526,8 +4526,9 @@ func advertisedToolsBytes(tools []shuttle.Tool) int {
 // tool-calling assistant message with no block. The enabled+budget thinking
 // form refuses that message while thinking is on, which would end the turn
 // on the first send after the fold. Such a send goes out with thinking off
-// (llm.ContextSuppressThinking, which only that form reads; an adaptive model
-// accepts the message and keeps thinking). The next turn has thinking on
+// (llm.ContextSuppressThinking, which only that form reads, as a thinking
+// field or as the gateway's reasoning object for the same models; an adaptive
+// model accepts the message and keeps thinking). The next turn has thinking on
 // again. This is the same answer providerCtx gives a turn rebuilt from the
 // store; the trigger here is the fold, not a resume. Each marked send is
 // recorded on span (the loop span, which the synthesis send also gets) as
@@ -4544,9 +4545,10 @@ func (a *Agent) foldedTurnCtx(ctx Context, session *Session, messages []Message,
 		zap.String("session_id", session.ID))
 	if span != nil {
 		// The client says what it sends (types.ThinkingSuppressionReporter):
-		// "form" is the thinking field of the unmarked request, as its
-		// builder writes it, and thinking_off is true only when the mark
-		// removes an enabled+budget field. Both come from the one client
+		// "form" is the thinking field or reasoning object of the unmarked
+		// request, as its builder writes it, and thinking_off is true only
+		// when the mark removes an enabled+budget field or a reasoning
+		// object. Both come from the one client
 		// read here, so a SetLLMProvider in between cannot mix two clients
 		// in one event. A provider that does not report (Gemini, Ollama,
 		// Mistral and others never read the mark) is recorded as form

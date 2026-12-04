@@ -344,7 +344,10 @@ func (c *Client) MaxTokens() int {
 // not report it. The gateway passes the request context through, so the
 // inner client reads the llm.ContextSuppressThinking mark itself; the agent
 // asks here before it records a marked send, so the trace names what the
-// request carried.
+// request carried. True for a Claude id on the budget form (the mark removes
+// the thinking field) and for a Claude-family id of another creator on the
+// Chat surface that does not take adaptive thinking (the mark removes the
+// reasoning object).
 func (c *Client) ThinkingOffWhenSuppressed() bool {
 	if r, ok := c.inner.(types.ThinkingSuppressionReporter); ok {
 		return r.ThinkingOffWhenSuppressed()
@@ -354,15 +357,12 @@ func (c *Client) ThinkingOffWhenSuppressed() bool {
 
 // ThinkingForm forwards the inner client's thinking form
 // (types.ThinkingSuppressionReporter), or types.ThinkingFormUnknown when the
-// inner client does not report it.
-//
-// Both reports describe the thinking field only. An id on the Chat surface
-// sends its reasoning in the gateway's reasoning object, which the reports do
-// not describe, so it reports types.ThinkingFormNone and false. That is
-// exact for a non-Claude id, whose reasoning object the suppression mark does
-// not change. It is not exact for a Claude-family id of a creator other than
-// "anthropic" on the Chat surface: the mark removes that id's reasoning
-// object, and the report still says false.
+// inner client does not report it. An "anthropic/" id is on the Messages
+// surface and reports the thinking field it sends (none, adaptive or
+// budget). Every other id is on the Chat surface: it reports
+// types.ThinkingFormReasoning when the request carries the gateway's
+// reasoning object (a thinking level is set and the model reasons), and
+// types.ThinkingFormNone when it does not.
 func (c *Client) ThinkingForm() string {
 	if r, ok := c.inner.(types.ThinkingSuppressionReporter); ok {
 		return r.ThinkingForm()
