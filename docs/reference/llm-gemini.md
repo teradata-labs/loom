@@ -562,7 +562,7 @@ error reading stream: unexpected EOF
 
 3. **No URL-based images**: The Gemini REST API does not support URL-based image references. Images must be provided as base64-encoded data via `inlineData`.
 
-4. **Tool name sanitization**: Gemini has stricter tool name requirements than other providers. Loom sanitizes tool names before sending and reverses the mapping on response.
+4. **Tool name sanitization**: Gemini has stricter tool name requirements than other providers. Loom sanitizes tool names before sending and reverses the mapping on response. A function declaration, a function call in the history and the function response that answers it all carry the same sanitized name.
 
 5. **Empty message handling**: Messages with empty content or no parts are skipped to avoid the Gemini "at least one parts field" API error.
 

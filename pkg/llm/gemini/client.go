@@ -486,7 +486,9 @@ func convertMessages(messages []llmtypes.Message) []Content {
 				Parts: []Part{
 					{
 						FunctionResponse: &FunctionResponse{
-							Name: msg.ToolUseID, // Use tool ID as function name
+							// The tool ID is the function name. Send it as the
+							// call was sent: the API takes no colon in a name.
+							Name: llm.SanitizeToolName(msg.ToolUseID),
 							Response: map[string]interface{}{
 								"result": msg.Content,
 							},
