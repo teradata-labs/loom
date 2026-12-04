@@ -629,6 +629,8 @@ func (s *MultiAgentServer) findAgentBySession(sessionID, callerUserID string) (*
 // reporting existence and accessibility separately so callers can
 // distinguish does-not-exist (safe to create) from exists-but-foreign
 // (must not be resumed, re-created, or fallen through to another agent).
+// Weave, StreamWeave and sessionAgent (CompactSession, ResumeSession,
+// ResolveExecutionGap) call it before they select an agent.
 //
 // Sessions that live only in the store — after a restart, after memory
 // eviction, or not yet loaded by this process — count (round-3 finding 1):
@@ -636,44 +638,114 @@ func (s *MultiAgentServer) findAgentBySession(sessionID, callerUserID string) (*
 // in-memory session under a persisted id and squat it. The owner-scoped
 // load resumes the caller's own session; when it misses, an unscoped
 // existence probe distinguishes foreign (deny) from absent (safe to
-// create), and store errors fail closed as inaccessible.
-func (s *MultiAgentServer) findSessionOwner(ctx context.Context, sessionID, callerUserID string) (ag *agent.Agent, agentID string, exists, accessible bool) {
+// create).
+//
+// A non-nil err is the UNAVAILABLE status of errSessionStoreUnavailable: the
+// store could not say whose the session is, or the session is the caller's
+// own and the store cannot read it. (When the request's own context ended,
+// it is that context's CANCELLED or DEADLINE_EXCEEDED status.) The caller
+// returns it as it is, so the client retries and does not take the
+// conversation as gone. The status must never tell a caller whether another
+// user's session exists, so it is returned in two cases only:
+//
+//   - the store failed a query that does not depend on who owns the id (the
+//     ownership probe or the existence probe failed): every id, the caller's
+//     own, a foreign one and a missing one, gets the same answer;
+//   - the load failed and the store's ownership probe (sessionOwnershipProbe,
+//     a query scoped to the caller) says the row is the caller's own.
+//
+// A load that failed on a store with no ownership probe cannot be told from
+// a foreign session, so an existing row stays "foreign" there (NOT_FOUND, as
+// before), and a row that does not exist stays "safe to create".
+func (s *MultiAgentServer) findSessionOwner(ctx context.Context, sessionID, callerUserID string) (ag *agent.Agent, agentID string, exists, accessible bool, err error) {
 	s.mu.RLock()
 	for id, candidate := range s.agents {
 		if session, ok := candidate.GetSession(sessionID); ok {
 			ok := s.sessionAccessibleBy(callerUserID, session)
 			s.mu.RUnlock()
 			if !ok {
-				return nil, "", true, false
+				return nil, "", true, false, nil
 			}
-			return candidate, id, true, true
+			return candidate, id, true, true, nil
 		}
 	}
 	s.mu.RUnlock()
 
 	if s.sessionStore == nil {
-		return nil, "", false, false
+		return nil, "", false, false, nil
 	}
-	if stored, err := s.sessionStore.LoadSession(ctx, sessionID); err == nil && stored != nil {
+	stored, loadErr := s.sessionStore.LoadSession(ctx, sessionID)
+	if loadErr == nil && stored != nil {
 		// The load is owner-scoped, so a hit is the caller's own persisted
 		// session; route to its recorded agent when that agent is registered.
 		// Stored sessions record the agent's config name, so resolution goes
 		// through getAgent (GUID, registry, or name), never a raw map read.
 		if stored.AgentID == "" {
-			return nil, "", true, true // unbound session: caller's own, route by request
+			return nil, "", true, true, nil // unbound session: caller's own, route by request
 		}
 		ownerAg, resolvedID, aerr := s.getAgent(stored.AgentID)
 		if aerr != nil {
-			return nil, stored.AgentID, true, true // owned, but its agent is not registered
+			return nil, stored.AgentID, true, true, nil // owned, but its agent is not registered
 		}
-		return ownerAg, resolvedID, true, true
+		return ownerAg, resolvedID, true, true, nil
 	}
-	existsUnscoped, err := s.sessionStore.SessionExists(ctx, sessionID)
-	if err != nil || existsUnscoped {
-		// Foreign, or unverifiable (fail closed): never creatable.
-		return nil, "", true, false
+	if loadErr != nil && !errors.Is(loadErr, agent.ErrSessionNotFound) {
+		// The load failed for a reason other than "no such session for this
+		// caller". Ask the store, in a query scoped to the caller that reads
+		// no session data, whether the row is the caller's own.
+		if probe, ok := s.sessionStore.(sessionOwnershipProbe); ok {
+			owned, probeErr := probe.CallerOwnsSession(ctx, sessionID)
+			if probeErr != nil {
+				return nil, "", false, false, s.sessionStoreUnavailable(ctx, sessionID, "the store answered neither the load nor the ownership probe", errors.Join(loadErr, probeErr))
+			}
+			if owned {
+				return nil, "", false, false, s.sessionStoreUnavailable(ctx, sessionID, "the store cannot read the caller's own session", loadErr)
+			}
+		}
+		// Not the caller's own, or a store that cannot say: the existence
+		// probe decides, as it does for a load that missed.
 	}
-	return nil, "", false, false
+	existsUnscoped, existsErr := s.sessionStore.SessionExists(ctx, sessionID)
+	if existsErr != nil {
+		return nil, "", false, false, s.sessionStoreUnavailable(ctx, sessionID, "the store did not answer the existence probe", existsErr)
+	}
+	if existsUnscoped {
+		// Foreign. Or, on a store with no ownership probe, a row whose load
+		// failed and whose owner is unknown (fail closed): never creatable.
+		return nil, "", true, false, nil
+	}
+	return nil, "", false, false, nil
+}
+
+// errSessionStoreUnavailable is the one status findSessionOwner returns when
+// the session store cannot answer. The message is fixed and is the text of
+// agent.ErrSessionNotLoaded, the refusal the agent gives for the same
+// condition: it carries no store error and no session detail, so every case
+// reads the same to the caller.
+var errSessionStoreUnavailable = status.Error(codes.Unavailable, agent.ErrSessionNotLoaded.Error())
+
+// sessionStoreUnavailable logs why findSessionOwner could not resolve
+// sessionID, with the store's error, and returns the status for the caller
+// to return: errSessionStoreUnavailable, logged at error level. A store
+// query that failed because the request's own context ended is not a store
+// fault: it is logged as a warning and answered with the context's status
+// (CANCELLED or DEADLINE_EXCEEDED), which is the same for every session id.
+func (s *MultiAgentServer) sessionStoreUnavailable(ctx context.Context, sessionID, reason string, cause error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if s.logger != nil {
+			s.logger.Warn("session lookup stopped: the request context ended",
+				zap.String("session_id", sessionID),
+				zap.Error(ctxErr))
+		}
+		return status.FromContextError(ctxErr).Err()
+	}
+	if s.logger != nil {
+		s.logger.Error("session store unavailable: the session RPC is refused as UNAVAILABLE",
+			zap.String("session_id", sessionID),
+			zap.String("reason", reason),
+			zap.Error(cause))
+	}
+	return errSessionStoreUnavailable
 }
 
 // sessionAccessibleBy is the per-user isolation predicate shared by every
@@ -722,6 +794,12 @@ func (s *MultiAgentServer) selfOwnedAccessible(callerUserID string) bool {
 // interface is implemented outside this repo, so adding a method to it would
 // break those implementations. A store that does not implement this simply
 // keeps the fail-closed behaviour below.
+//
+// findSessionOwner uses it for a second question: after a load that failed,
+// is the unreadable row the caller's own? Only a store that answers it can
+// have such a session reported as UNAVAILABLE and not as NOT_FOUND. The
+// query must be scoped to the caller and must read no session data, so its
+// answer never depends on what another user's row holds.
 type sessionOwnershipProbe interface {
 	CallerOwnsSession(ctx context.Context, sessionID string) (bool, error)
 }
@@ -729,8 +807,12 @@ type sessionOwnershipProbe interface {
 // The postgres store is the reason this capability exists — it is the backend
 // that soft-deletes sessions. Asserting the match here means a signature drift
 // fails the build instead of silently reverting the type assertion to false and
-// locking owners out again.
-var _ sessionOwnershipProbe = (*postgres.SessionStore)(nil)
+// locking owners out again. The SQLite store implements it for
+// findSessionOwner.
+var (
+	_ sessionOwnershipProbe = (*postgres.SessionStore)(nil)
+	_ sessionOwnershipProbe = (*agent.SessionStore)(nil)
+)
 
 // authorizeSessionScope authorizes a session id that arrived in a REQUEST
 // rather than in the call context.
@@ -1058,7 +1140,10 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	// fall through to the explicit or default agent, which would resume a
 	// foreign session under whatever agent happens to hold it next.
 	if req.SessionId != "" {
-		ownerAg, ownerID, exists, accessible := s.findSessionOwner(ctx, req.SessionId, postgres.UserIDFromContext(ctx))
+		ownerAg, ownerID, exists, accessible, ownerErr := s.findSessionOwner(ctx, req.SessionId, postgres.UserIDFromContext(ctx))
+		if ownerErr != nil {
+			return nil, ownerErr
+		}
 		if exists {
 			if !accessible {
 				return nil, status.Error(codes.NotFound, "session not found")
@@ -1294,7 +1379,10 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	// selection — an inaccessible session is not-found, never a fallback to
 	// the explicit or default agent (see Weave).
 	if req.SessionId != "" {
-		ownerAg, ownerID, exists, accessible := s.findSessionOwner(stream.Context(), req.SessionId, postgres.UserIDFromContext(stream.Context()))
+		ownerAg, ownerID, exists, accessible, ownerErr := s.findSessionOwner(stream.Context(), req.SessionId, postgres.UserIDFromContext(stream.Context()))
+		if ownerErr != nil {
+			return ownerErr
+		}
 		if exists {
 			if !accessible {
 				return status.Error(codes.NotFound, "session not found")

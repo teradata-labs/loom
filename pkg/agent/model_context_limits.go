@@ -14,6 +14,8 @@
 package agent
 
 import (
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/catalog"
 )
 
@@ -167,8 +169,10 @@ func GetProviderDefaultLimits(provider string) ModelContextLimits {
 	case "azureopenai":
 		return ModelContextLimits{MaxContextTokens: 128000, ReservedOutputTokens: 12800}
 	case "vercel-ai-gateway", "vercel":
-		// Reached only when the gateway catalog (GET /v1/models, fetched at
-		// serve startup) does not list the model or could not be fetched.
+		// Used only by ResolveContextLimits, when the gateway catalog does
+		// not list the model. ResolveContextLimits has no production caller:
+		// an agent's fold budget comes from gatewayBudgetWindow, which keeps
+		// the memory default (defaultContextWindowTokens) on a catalog miss.
 		// The gateway fronts many families; 128K is the common floor of the
 		// current ones (Claude 200K+, GPT-5 400K, Gemini 1M).
 		return ModelContextLimits{MaxContextTokens: 128000, ReservedOutputTokens: 12800}
@@ -265,6 +269,148 @@ func modelWindow(provider, model string, servedWindow int) int {
 		return limits.MaxContextTokens
 	}
 	return 0
+}
+
+// budgetWindowSource names where gatewayBudgetWindow took the fold window
+// from. applyGatewayBudgetWindow logs it.
+type budgetWindowSource string
+
+const (
+	// budgetWindowConfigured: llm.max_context_tokens is set; it is used as is.
+	budgetWindowConfigured budgetWindowSource = "max_context_tokens"
+	// budgetWindowNotGateway: the provider is not the Vercel AI Gateway; the
+	// memory's default window applies, as before.
+	budgetWindowNotGateway budgetWindowSource = "not_gateway"
+	// budgetWindowServed: llm.max_model_context_tokens is set; the window the
+	// model is served with wins over the catalog listing.
+	budgetWindowServed budgetWindowSource = "max_model_context_tokens"
+	// budgetWindowCatalog: the gateway catalog (GET /v1/models) lists the
+	// model's context_window below the memory default.
+	budgetWindowCatalog budgetWindowSource = "gateway_catalog"
+	// budgetWindowCatalogNotSmaller: the catalog lists a window at or above
+	// the memory default; the default applies, as before.
+	budgetWindowCatalogNotSmaller budgetWindowSource = "gateway_catalog_not_smaller"
+	// budgetWindowCatalogMiss: no catalog entry for the model (the fetch
+	// failed, has not landed, or does not list it); the memory's default
+	// window applies, as before.
+	budgetWindowCatalogMiss budgetWindowSource = "catalog_miss"
+)
+
+// gatewayBudgetWindow returns the window the fold budgets against for an
+// agent whose LLM is the Vercel AI Gateway, and where it came from. The
+// gateway fronts models whose windows differ widely, so the memory's single
+// default (defaultContextWindowTokens) over-states a smaller model's window
+// and lets the conversation grow past it.
+//
+// The order is the one ProviderPromptCeiling uses for the provider's window,
+// with the operator's settings first:
+//
+//  1. configured (llm.max_context_tokens), when > 0;
+//  2. served (llm.max_model_context_tokens), when > 0;
+//  3. the catalog's ContextWindow for provider+model, only when it is below
+//     the memory default.
+//
+// The catalog step only lowers the budget. Many gateway models list a
+// window above 200K (Claude Sonnet 4.x and Gemini at 1M, GPT-5 at 400K), but
+// whether the gateway serves that window without a provider beta header is
+// not verified, and a larger budget makes long sessions send more input per
+// call. An operator who wants the larger window sets max_context_tokens.
+//
+// It returns window 0 when the provider is not the gateway, when the catalog
+// has no entry, or when the catalog's window is not below the default, so
+// the caller keeps today's default. gatewayBudgetLimits calls it, for NewAgent
+// (applyGatewayBudgetWindow) and for a runtime model switch
+// (Agent.switchLimitsLocked). Other providers are unchanged: their budget
+// default is a separate decision.
+//
+// listed is the catalog entry for the model, read from the catalog of the
+// endpoint the agent's own client talks to (gatewayCatalogEntry), nil when
+// there is none.
+func gatewayBudgetWindow(provider string, listed *loomv1.ModelInfo, configured, served int) (int, budgetWindowSource) {
+	if configured > 0 {
+		return configured, budgetWindowConfigured
+	}
+	if !llm.IsVercelAIGateway(provider) {
+		return 0, budgetWindowNotGateway
+	}
+	if served > 0 {
+		return served, budgetWindowServed
+	}
+	if listed == nil || listed.ContextWindow <= 0 {
+		return 0, budgetWindowCatalogMiss
+	}
+	if int(listed.ContextWindow) >= defaultContextWindowTokens {
+		return 0, budgetWindowCatalogNotSmaller
+	}
+	return int(listed.ContextWindow), budgetWindowCatalog
+}
+
+// gatewayBudgetLimits returns the window and the reply reservation that the
+// memory of an agent on provider+model budgets against, and where the window
+// came from (gatewayBudgetWindow has the order). It is the one rule for a
+// Vercel AI Gateway model. NewAgent calls it for the model the agent is built
+// on (applyGatewayBudgetWindow), and a runtime model switch calls it for the
+// model switched to (Agent.switchLimitsLocked), so an agent switched to a
+// gateway model budgets as a new agent on that model does.
+//
+// window is max_context_tokens (0 = not set). reserved is the reply
+// reservation as the agent's builder resolved it (RegistryAgentConfig, with
+// EffectiveOutputReservation; 0 = nothing known). served is
+// max_model_context_tokens, and maxTokens is the max_tokens the client
+// sends. listed is the model's entry in the catalog of the client's own
+// endpoint (gatewayCatalogEntry), nil when there is none.
+//
+// When the window is derived (the served window, or the catalog's when it is
+// below the default), the reservation is derived with it. The builder
+// resolved reserved with no window, so it holds no tenth-of-the-window
+// floor. The reservation is the one of a configured window with no reserve
+// set, and reserved is kept when it is larger (a configured
+// reserved_output_tokens, or the catalog max output). reserved does not say
+// whether the operator set it, so a configured reserve below a tenth of the
+// window is raised to that tenth; a configured window would keep it.
+//
+// In every other case window and reserved are returned as given: a
+// configured window is used as is, and with no window the memory's default
+// applies (normalizeContextLimits). The function reads no catalog and takes
+// no lock, so a caller may hold one.
+func gatewayBudgetLimits(provider, model string, listed *loomv1.ModelInfo, window, reserved, served, maxTokens int) (int, int, budgetWindowSource) {
+	derived, src := gatewayBudgetWindow(provider, listed, window, served)
+	if src != budgetWindowServed && src != budgetWindowCatalog {
+		return window, reserved, src
+	}
+	derivedReserve := EffectiveOutputReservation(provider, model, maxTokens, 0, derived)
+	if reserved > derivedReserve && reserved < derived {
+		derivedReserve = reserved
+	}
+	return derived, derivedReserve, src
+}
+
+// endpointCatalogProvider is implemented by an LLM client that reads the model
+// catalog of its own endpoint (vercelgateway.Client).
+type endpointCatalogProvider interface {
+	CatalogModel() *loomv1.ModelInfo
+}
+
+// gatewayCatalogEntry returns the catalog entry for the gateway model llmProvider
+// serves. A client that knows its endpoint answers from that endpoint's catalog
+// alone: two endpoints can list one model with different windows, and the
+// package-level catalog.Lookup answers from whichever registered first. Only an
+// LLM with no endpoint of its own falls back to the package-level lookup.
+func gatewayCatalogEntry(llmProvider LLMProvider, provider, model string) *loomv1.ModelInfo {
+	// Served and registry agents hold the client inside llm.InstrumentedProvider
+	// (and anything else that wraps it), so walk to the client before deciding
+	// it has no endpoint of its own.
+	for p := llmProvider; p != nil; {
+		if ec, ok := p.(endpointCatalogProvider); ok {
+			return ec.CatalogModel()
+		}
+		u, ok := p.(interface{ UnwrapProvider() LLMProvider })
+		if !ok {
+			break
+		}
+		p = u.UnwrapProvider()
+	}
+	return catalog.Lookup(llm.NormalizeProviderName(provider), model)
 }
 
 // ResolveContextLimits determines the context limits to use, with fallback precedence:

@@ -28,10 +28,11 @@ type ThinkingSuppressionReporter = types.ThinkingSuppressionReporter
 
 // Thinking forms re-exported from types (ThinkingSuppressionReporter.ThinkingForm).
 const (
-	ThinkingFormNone     = types.ThinkingFormNone
-	ThinkingFormAdaptive = types.ThinkingFormAdaptive
-	ThinkingFormBudget   = types.ThinkingFormBudget
-	ThinkingFormUnknown  = types.ThinkingFormUnknown
+	ThinkingFormNone      = types.ThinkingFormNone
+	ThinkingFormAdaptive  = types.ThinkingFormAdaptive
+	ThinkingFormBudget    = types.ThinkingFormBudget
+	ThinkingFormReasoning = types.ThinkingFormReasoning
+	ThinkingFormUnknown   = types.ThinkingFormUnknown
 )
 
 type TokenCallback = types.TokenCallback
