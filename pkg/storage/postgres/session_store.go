@@ -116,6 +116,50 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *agent.Session) 
 	return nil
 }
 
+// CreateSessionIfAbsent inserts session's row when no row has its id and
+// leaves an existing row unchanged (agent.SessionRowCreator). It reports
+// whether it inserted. Memory.ensurePendingSessionRow calls it before the
+// session lease and the turn's first message save, whose rows reference this
+// one. It runs under the caller's row-security context; the owner is the
+// authenticated caller.
+func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *agent.Session) (bool, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.create_session_if_absent")
+	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", session.ID)
+
+	created := false
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		contextJSON, err := json.Marshal(session.Context)
+		if err != nil {
+			return fmt.Errorf("failed to marshal session context: %w", err)
+		}
+		tag, err := tx.Exec(ctx, `
+		INSERT INTO sessions (id, agent_id, user_id, parent_session_id, context_json, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (id) DO NOTHING`,
+			session.ID,
+			nullableString(session.AgentID),
+			UserIDFromContext(ctx),
+			nullableString(session.ParentSessionID),
+			contextJSON,
+			session.CreatedAt,
+			session.UpdatedAt,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to create session: %w", err)
+		}
+		created = tag.RowsAffected() > 0
+		return nil
+	})
+	if err != nil {
+		span.RecordError(err)
+		return false, err
+	}
+	return created, nil
+}
+
+var _ agent.SessionRowCreator = (*SessionStore)(nil)
+
 // LoadSession retrieves a session and its messages from PostgreSQL.
 // Returns (nil, nil) if the session does not exist or has been soft-deleted.
 func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agent.Session, error) {

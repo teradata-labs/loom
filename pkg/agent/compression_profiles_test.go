@@ -415,7 +415,10 @@ func TestMaxFailedFoldRoundsIsSetFromTheAgentFile(t *testing.T) {
       workload_profile: balanced
 `+line), 0o600))
 		cfg, err := LoadAgentConfig(path)
-		require.NoError(t, err)
+		if err != nil {
+			// A refused value fails the load itself (E5/E6).
+			return CompressionProfile{}, err
+		}
 		return ResolveCompressionProfile(cfg.GetMemory().GetMemoryCompression())
 	}
 	for _, tc := range []struct {
@@ -436,5 +439,6 @@ func TestMaxFailedFoldRoundsIsSetFromTheAgentFile(t *testing.T) {
 	}
 	_, err := load(t, "      max_failed_fold_rounds: -1\n")
 	require.Error(t, err, "a negative cap was accepted")
+	assert.Contains(t, err.Error(), "memory_compression.max_failed_fold_rounds", "the load error names the key")
 	assert.Equal(t, 1, NewSegmentedMemory("ROM", 200000, 20000).MaxFailedFoldRounds(), "the default is 1")
 }

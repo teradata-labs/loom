@@ -922,10 +922,7 @@ func (a *Agent) extractLessonsAtEnd(ctx context.Context, sessionID string) {
 	extractCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lessonExtractionTimeout)
 	defer cancel()
 
-	llmProvider := a.llm
-	if a.compressorLLM != nil {
-		llmProvider = a.compressorLLM
-	}
+	llmProvider := a.compressorOrAgentLLM()
 	response, err := llmProvider.Chat(extractCtx, []types.Message{
 		{Role: "user", Content: a.lessonMiningPrompt(ctx, pairs, task)},
 	}, nil)

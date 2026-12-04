@@ -347,6 +347,7 @@ jobs:
           go test -tags fts5 -run=^$ -fuzz='^FuzzTokenCounter$' -fuzztime=30s ./pkg/agent
           go test -tags fts5 -run=^$ -fuzz='^FuzzCompressionProfile$' -fuzztime=30s ./pkg/agent
           go test -tags fts5 -run=^$ -fuzz='^FuzzConfigLoaderYAML$' -fuzztime=30s ./pkg/agent
+          go test -tags fts5 -run=^$ -fuzz='^FuzzValidateAgentConfigMemoryCompression$' -fuzztime=30s ./pkg/agent
 
           echo "✅ Agent package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
