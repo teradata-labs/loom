@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -346,7 +347,13 @@ func TestReadOnlyPathRendering(t *testing.T) {
 // was. The file names hold the characters that fileURI escapes.
 func TestReadOnlyPathOpensWithoutWriting(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"plain.db", "with space.db", "q?h#p%25.db"} {
+	// Windows refuses "?" in a file name, so the name there keeps the other
+	// characters that fileURI escapes.
+	names := []string{"plain.db", "with space.db", "q?h#p%25.db"}
+	if runtime.GOOS == "windows" {
+		names[2] = "h#p%25.db"
+	}
+	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
