@@ -495,7 +495,8 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	// implied by durable error/large-result records, so a restored session
 	// advertises the same tools and reports the same active skills as a live one.
 	if a.memory != nil {
-		a.memory.SetRestoreReFireHooks(a.resetSessionSkills, a.reFireSkillActivation)
+		a.memory.SetRestoreReFireHooks(a.reFireSkillActivation)
+		a.memory.SetRestoreSkillResetHook(a.resetSessionSkills)
 		a.memory.SetContextDebug(a.ctxDebug)
 	}
 
