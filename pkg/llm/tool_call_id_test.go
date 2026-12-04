@@ -55,6 +55,33 @@ func TestNewToolCallID(t *testing.T) {
 	}
 }
 
+// TestNewPrefixedToolCallID pins that the id is the caller's prefix and 24
+// lowercase hex characters, that two ids with one prefix differ, and that
+// only the minted prefix makes a minted id.
+func TestNewPrefixedToolCallID(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		prefix     string
+		wantForm   string
+		wantMinted bool
+	}{
+		{name: "the slash load prefix", prefix: "slash_", wantForm: `^slash_[0-9a-f]{24}$`},
+		{name: "the minted prefix", prefix: MintedToolCallIDPrefix, wantForm: `^loomcall_[0-9a-f]{24}$`, wantMinted: true},
+		{name: "no prefix", prefix: "", wantForm: `^[0-9a-f]{24}$`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			first, second := NewPrefixedToolCallID(tt.prefix), NewPrefixedToolCallID(tt.prefix)
+			assert.Regexp(t, regexp.MustCompile(tt.wantForm), first, "the id is the prefix and 24 hex characters")
+			assert.Len(t, first, len(tt.prefix)+24, "the random part has 24 characters")
+			assert.NotEqual(t, first, second, "two ids with one prefix differ")
+			assert.Equal(t, tt.wantMinted, IsMintedToolCallID(first), "IsMintedToolCallID(%q)", first)
+		})
+	}
+}
+
 // TestNewToolCallID_ConcurrentCallsDoNotCollide makes ids from many
 // goroutines, as provider clients shared across sessions do, and requires
 // every id to be different. It runs under -race.

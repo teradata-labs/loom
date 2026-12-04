@@ -28,11 +28,12 @@ import (
 // request. The Gemini client sends no call id at all.
 const MintedToolCallIDPrefix = "loomcall_"
 
-// mintedToolCallIDRandomBytes is the number of random bytes in a minted id.
-// 12 bytes (96 bits) keep the id at 33 characters. OpenAI refuses a tool call
-// id longer than 40 characters, and a session can move to another provider
-// that replays the id.
-const mintedToolCallIDRandomBytes = 12
+// toolCallIDRandomBytes is the number of random bytes in an id that loom
+// makes. 12 bytes (96 bits) are 24 hex characters, so a minted id has 33
+// characters. OpenAI's error text gives 40 characters as the longest tool
+// call id it accepts (not verified here with a live call), and a session can
+// move to another provider that replays the id.
+const toolCallIDRandomBytes = 12
 
 // NewToolCallID returns an id that loom makes for a tool call:
 // MintedToolCallIDPrefix and 24 lowercase hex characters from crypto/rand.
@@ -46,11 +47,26 @@ const mintedToolCallIDRandomBytes = 12
 // The characters are in [a-z0-9_], which the Anthropic and Bedrock id pattern
 // (^[a-zA-Z0-9_-]+$) accepts.
 func NewToolCallID() string {
-	var b [mintedToolCallIDRandomBytes]byte
+	return NewPrefixedToolCallID(MintedToolCallIDPrefix)
+}
+
+// NewPrefixedToolCallID returns prefix and 24 lowercase hex characters from
+// crypto/rand. NewToolCallID calls it with MintedToolCallIDPrefix. The agent
+// calls it with "slash_" for the tool call it writes when a slash command
+// loads a skill (pkg/agent/skill_slash_load.go): that id is not a minted id
+// in the sense of IsMintedToolCallID, and a provider client sends it back as
+// it is.
+//
+// The caller chooses a prefix of [a-zA-Z0-9_-] characters and of at most 16
+// characters, so that the id stays within 40 characters. The random part is
+// 96 bits: two ids with one prefix are equal only when two such values are
+// equal.
+func NewPrefixedToolCallID(prefix string) string {
+	var b [toolCallIDRandomBytes]byte
 	// crypto/rand.Read always fills b and never returns an error (Go 1.24+):
 	// it stops the process if the system source fails.
 	_, _ = rand.Read(b[:])
-	return MintedToolCallIDPrefix + hex.EncodeToString(b[:])
+	return prefix + hex.EncodeToString(b[:])
 }
 
 // IsMintedToolCallID reports whether id is one that NewToolCallID made. The
