@@ -221,17 +221,30 @@ All fields are optional. If `spec.llm` is omitted entirely, the agent inherits t
 **Runtime model switch.** `SwitchModel` (and a provider pool switch) changes the
 agent's client. Memory follows the new model in the same call:
 
-- the window is `max_context_tokens` (or the memory default, 200,000) capped at
-  the new model's listed window;
-- the reply reservation is 10% of that window, or the `max_tokens` the new
-  client sends when that is larger, or the model's catalog output limit when
-  the client does not report one (`reserved_output_tokens` is not applied to
-  another model);
+- for a model of any provider except `vercel-ai-gateway`, the window is
+  `max_context_tokens` (or the memory default, 200,000) capped at the new
+  model's listed window. The reply reservation is 10% of that window, or the
+  `max_tokens` the new client sends when that is larger, or the model's
+  catalog output limit when the client does not report one;
+- for a `vercel-ai-gateway` model, the window and the reply reservation are
+  those of a new agent on that model (the defaults in the table above):
+  `max_context_tokens` when set, used as is; else the window that the catalog
+  of the new client's own endpoint lists for the model, when it is below
+  200,000; else the default. A window that was derived for the first model
+  when the agent was built is not a setting, and it is not carried to the
+  next model. `max_model_context_tokens` is not applied;
+- `reserved_output_tokens` is not applied to another model;
 - the compressor the agent built on its own model is rebuilt on the new client.
   A dedicated `compressor_llm` stays as it is, and so does a compressor an
   embedder set on the memory;
 - a switch back to the configured `provider` and `model` restores the
-  configured limits and `max_model_context_tokens`.
+  configured limits and `max_model_context_tokens`. For a `vercel-ai-gateway`
+  agent with no `max_context_tokens`, it restores the window and reservation
+  derived when the agent was built.
+
+On the other providers a switched agent and a new agent can differ. A new
+agent with no `max_context_tokens` budgets against 200,000 on every model. An
+agent switched to a model listed below 200,000 budgets against the listing.
 
 The configured model is recognised by its `provider` and `model` names. Two
 endpoints with the same names (for example two vLLM servers with different
@@ -245,14 +258,17 @@ For an embedder: the limits are the ones set on the agent's `Memory` with
 embedder can also set them on the `Memory` alone and leave the `Config` at
 zero. A switch never erases them. A switch to the configured model restores
 that pair, also when the switch is to the same model. For another model, the
-window is that window capped at the model's listed window, and the
-reservation follows the rule above.
+window is that window capped at the model's listed window (for a
+`vercel-ai-gateway` model, that window as it is), and the reservation follows
+the rule above.
 
 The pair is always the setting for the configured model. `SetContextLimits`
 called while the agent is on another model stores the pair, and new sessions
 get what the switch derives from it (the capped window and that model's
 reservation), not the pair as it is. The next switch derives from the pair
-again. A `Memory` given to a new agent (`WithMemory`) after its earlier agent
+again. The same holds on a `vercel-ai-gateway` agent whose window was derived
+when it was built: the `Memory` keeps the pair that was set, and new sessions
+get what the gateway rule derives from it. A `Memory` given to a new agent (`WithMemory`) after its earlier agent
 switched models starts on the pair: `NewAgent` drops the earlier switch. It
 does so before it reads the gateway catalog window, so a new
 `vercel-ai-gateway` agent with no window set takes the window of its own model.

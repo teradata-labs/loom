@@ -197,13 +197,24 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	// the earlier agent's switch.
 	a.memory.forgetModelSwitch()
 
+	// The limits as the agent's builder resolved them from the agent's
+	// settings. The Memory keeps this pair as its owner's.
+	ownerWindow, ownerReserved := a.config.MaxContextTokens, a.config.ReservedOutputTokens
+
 	// A Vercel AI Gateway agent with no window configured budgets against
 	// the model's listed window, not the memory's default.
-	a.applyGatewayBudgetWindow()
+	a.baseLimits = a.applyGatewayBudgetWindow()
 
 	// Set context limits for memory (if configured)
-	if a.config.MaxContextTokens > 0 || a.config.ReservedOutputTokens > 0 {
-		a.memory.SetContextLimits(a.config.MaxContextTokens, a.config.ReservedOutputTokens)
+	if ownerWindow > 0 || ownerReserved > 0 {
+		a.memory.SetContextLimits(ownerWindow, ownerReserved)
+	}
+	// A window derived for the gateway model is that model's, not a setting:
+	// the Memory derives it from the owner's pair, as it does after a
+	// runtime model switch. A switch to another gateway model then starts
+	// from what the operator set, and a switch back derives this pair again.
+	if a.baseLimits != nil {
+		a.memory.setLimitsRule(a.baseLimits)
 	}
 
 	// K — the recent turns of either role a fold keeps (HLD §5.1, §9).
@@ -4961,17 +4972,22 @@ func (a *Agent) graphMemoryKey() string {
 
 // applyGatewayBudgetWindow sets config.MaxContextTokens, and the reply
 // reservation that follows from it, for an agent whose LLM is the Vercel AI
-// Gateway and whose llm.max_context_tokens is unset (gatewayBudgetWindow has
-// the order). NewAgent calls it once, before it hands the limits to memory.
+// Gateway and whose llm.max_context_tokens is unset (gatewayBudgetLimits has
+// the rule). NewAgent calls it once, before it hands the limits to memory.
 // The window then reaches the fold (SegmentedMemory) and the graph-memory
 // budget, as a configured max_context_tokens does.
+//
+// When it derives a window, it returns the rule that derives the same pair
+// from the limits the Memory's owner set: NewAgent gives the rule to the
+// Memory, and switchLimitsLocked returns it for a switch back to this model.
+// It returns nil when it derives nothing.
 //
 // When the catalog has no entry for the model, it logs a warning that names
 // the model and leaves the config alone, so the memory's default window
 // applies as before. Construction never fails here.
-func (a *Agent) applyGatewayBudgetWindow() {
+func (a *Agent) applyGatewayBudgetWindow() func(ownerWindow, ownerReserved int) (window, reserved int) {
 	if a.config.MaxContextTokens > 0 || a.llm == nil {
-		return
+		return nil
 	}
 	// A memory manager handed in with its own window (WithMemory) is not given
 	// a catalog window: it was set on purpose. (A config that sets only
@@ -4979,33 +4995,23 @@ func (a *Agent) applyGatewayBudgetWindow() {
 	// NewAgent, which resets the window to the default; that is unchanged from
 	// before the gateway budget.)
 	if a.memory != nil && a.memory.contextWindow() > 0 {
-		return
+		return nil
 	}
 	provider, model := a.llm.Name(), a.llm.Model()
 	var listed *loomv1.ModelInfo
 	if llm.IsVercelAIGateway(provider) {
 		listed = gatewayCatalogEntry(a.llm, provider, model)
 	}
-	window, src := gatewayBudgetWindow(provider, listed, a.config.MaxContextTokens, a.config.MaxModelContextTokens)
+	served, maxTokens := a.config.MaxModelContextTokens, a.config.MaxTokens
+	window, reserved, src := gatewayBudgetLimits(provider, model, listed, a.config.MaxContextTokens, a.config.ReservedOutputTokens, served, maxTokens)
 	switch src {
 	case budgetWindowServed, budgetWindowCatalog:
 		// WithConfig keeps the pointer it is given, so the caller may share
-		// this config with another agent. Write the derived window to a copy
+		// this config with another agent. Write the derived pair to a copy
 		// that only this agent holds.
 		cfg := *a.config
 		a.config = &cfg
 		a.config.MaxContextTokens = window
-		// The builder resolved ReservedOutputTokens with no window, so it
-		// holds no tenth-of-the-window floor. Derive the reservation as for a
-		// configured window with no reserve set, and keep the builder's value
-		// when it is larger (a configured reserved_output_tokens, or the
-		// catalog max output). The builder's value does not say whether the
-		// operator set it, so a configured reserve below a tenth of the window
-		// is raised to that tenth; a configured window would keep it.
-		reserved := EffectiveOutputReservation(provider, model, a.config.MaxTokens, 0, window)
-		if prev := a.config.ReservedOutputTokens; prev > reserved && prev < window {
-			reserved = prev
-		}
 		a.config.ReservedOutputTokens = reserved
 		zap.L().Info("vercel-ai-gateway: context window resolved",
 			zap.String("agent", a.config.Name),
@@ -5013,12 +5019,20 @@ func (a *Agent) applyGatewayBudgetWindow() {
 			zap.Int("max_context_tokens", window),
 			zap.Int("reserved_output_tokens", a.config.ReservedOutputTokens),
 			zap.String("source", string(src)))
+		// The catalog entry, the served window and max_tokens are those of
+		// this construction. The rule reads no agent state: the Memory
+		// calls it under its lock.
+		return func(ownerWindow, ownerReserved int) (int, int) {
+			w, r, _ := gatewayBudgetLimits(provider, model, listed, ownerWindow, ownerReserved, served, maxTokens)
+			return w, r
+		}
 	case budgetWindowCatalogMiss:
 		zap.L().Warn("vercel-ai-gateway: the model catalog has no context window for the model; budgeting against the default window (set llm.max_context_tokens to the model's window)",
 			zap.String("agent", a.config.Name),
 			zap.String("model", model),
 			zap.Int("default_window", defaultContextWindowTokens))
 	}
+	return nil
 }
 
 // graphMemoryTokenBudget returns the token budget for graph memory context injection.
@@ -5832,27 +5846,57 @@ func (a *Agent) servedWindowLocked(client LLMProvider) int {
 // Memory.applyModelUpdate calls the rule under the Memory's lock, so the
 // rule reads no agent state and takes no lock.
 //
-// For the client the agent was built with, the rule returns the owner's pair
-// unchanged, as at construction: a switch to the configured model never
-// changes what the owner set, and a zero stays "not set" (the memory applies
-// its defaults). For another client, the window is the owner's window (or
-// the memory default) capped at the window the model is listed with
-// (modelWindow), and the reservation is the construction rule
-// (EffectiveOutputReservation) with the max_tokens the client reports
-// (types.MaxTokensReporter); the owner's reservation was sized for the
-// configured model and is not applied to another one. The caller holds a.mu.
+// For the client the agent was built with, the rule is the one of
+// construction. That is the owner's pair unchanged: a switch to the
+// configured model never changes what the owner set, and a zero stays "not
+// set" (the memory applies its defaults). When NewAgent derived a window for
+// a Vercel AI Gateway model, it is the rule that derived it (baseLimits).
+//
+// For another client on the Vercel AI Gateway, the rule is the one of
+// construction too (gatewayBudgetLimits), on the catalog of the client's own
+// endpoint (gatewayCatalogEntry): the agent budgets as a new agent on that
+// model does. The reservation the rule starts from is the one the agent's
+// builder resolves for a new agent on the model (EffectiveOutputReservation
+// with the max_tokens the client reports, types.MaxTokensReporter).
+// max_model_context_tokens describes the configured server and is not
+// applied.
+//
+// For another client on any other provider, the window is the owner's window
+// (or the memory default) capped at the window the model is listed with
+// (modelWindow), and the reservation is EffectiveOutputReservation on that
+// window with the max_tokens the client reports. This is not what a new
+// agent on that model gets: with no max_context_tokens, NewAgent gives every
+// model of these providers the memory default.
+//
+// In both cases of another client, the owner's reservation was sized for
+// the configured model and is not applied. The caller holds a.mu.
 func (a *Agent) switchLimitsLocked(client LLMProvider) func(ownerWindow, ownerReserved int) (window, reserved int) {
-	if client == nil || a.isBaseClientLocked(client) {
-		return func(ownerWindow, ownerReserved int) (int, int) {
-			return ownerWindow, ownerReserved
+	identity := func(ownerWindow, ownerReserved int) (int, int) {
+		return ownerWindow, ownerReserved
+	}
+	if client == nil {
+		return identity
+	}
+	if a.isBaseClientLocked(client) {
+		if a.baseLimits != nil {
+			return a.baseLimits
 		}
+		return identity
 	}
 	provider, model := client.Name(), client.Model()
-	listed := modelWindow(provider, model, 0)
 	sends := 0
 	if r, ok := client.(types.MaxTokensReporter); ok {
 		sends = r.MaxTokens()
 	}
+	if llm.IsVercelAIGateway(provider) {
+		listed := gatewayCatalogEntry(client, provider, model)
+		return func(ownerWindow, _ int) (int, int) {
+			builder := EffectiveOutputReservation(provider, model, sends, 0, ownerWindow)
+			window, reserved, _ := gatewayBudgetLimits(provider, model, listed, ownerWindow, builder, 0, sends)
+			return window, reserved
+		}
+	}
+	listed := modelWindow(provider, model, 0)
 	return func(ownerWindow, _ int) (int, int) {
 		window := ownerWindow
 		if window <= 0 {

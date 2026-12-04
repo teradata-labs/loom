@@ -145,6 +145,12 @@ type Agent struct {
 	builtCompressor MemoryCompressor
 	baseProvider    string
 	baseModel       string
+	// baseLimits is the rule that derived the window and reply reservation
+	// of the client the agent was built with, when NewAgent derived them
+	// for a Vercel AI Gateway model (applyGatewayBudgetWindow); nil when
+	// the owner's limits apply as they are. A switch back to that client
+	// applies it again (switchLimitsLocked). Set once, in NewAgent.
+	baseLimits func(ownerWindow, ownerReserved int) (window, reserved int)
 	// baseCompressorProvider and baseCompressorModel name the dedicated
 	// compressor the agent was built with (empty without one):
 	// Config.CompressorMaxModelContextTokens describes that model only.

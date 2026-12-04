@@ -117,18 +117,21 @@ type Memory struct {
 	// Memory's owner set through SetContextLimits (NewAgent applies the agent
 	// Config's limits through it too). maxContextTokens and
 	// reservedOutputTokens are what sessions use: the owner's values, until a
-	// runtime model switch writes the values of another model
-	// (applyModelUpdate). The switch computes its values from these, so a
-	// switch never erases what the owner set, and a switch back restores it.
-	// Guarded by mu.
+	// limits rule derives the values of the agent's model from them. A
+	// runtime model switch sets one (applyModelUpdate), and NewAgent sets one
+	// when it derives the window of a Vercel AI Gateway model
+	// (setLimitsRule). The rule computes its values from these, so it never
+	// erases what the owner set, and a switch back restores it. Guarded by
+	// mu.
 	ownerMaxContextTokens     int
 	ownerReservedOutputTokens int
 
 	// limitsRule is the rule of the last runtime model switch
-	// (memoryModelUpdate.limits): it gives the window and reply reservation
-	// of the model the Memory is on now from the owner's pair.
-	// SetContextLimits applies it to a new pair, so limits set after a
-	// switch follow the model switched to. nil until a switch, and after
+	// (memoryModelUpdate.limits), or the one NewAgent set for a derived
+	// gateway window (setLimitsRule): it gives the window and reply
+	// reservation of the model the Memory is on now from the owner's pair.
+	// SetContextLimits applies it to a new pair, so limits set later follow
+	// the model the agent is on. nil when neither set one, and after
 	// forgetModelSwitch: the owner's pair then applies as it is. Guarded by
 	// mu, and called under it, so it takes no lock.
 	limitsRule func(ownerWindow, ownerReserved int) (window, reserved int)
@@ -332,12 +335,29 @@ func (m *Memory) SetContextLimits(maxContextTokens, reservedOutputTokens int) {
 	}
 }
 
-// forgetModelSwitch drops the limits rule of a runtime model switch and
-// gives new sessions the owner's limits again. NewAgent calls it: a new
-// agent runs on its configured client, so a Memory handed on from an agent
-// that switched models must not keep that switch's limits, and limits the
-// new agent sets must not pass through that switch's rule. It does nothing
-// on a Memory that no switch changed.
+// setLimitsRule sets rule as the Memory's limits rule and gives new sessions
+// what it derives from the owner's limits. NewAgent calls it when the window
+// of the agent's model is derived (a Vercel AI Gateway model with no
+// max_context_tokens, Agent.applyGatewayBudgetWindow): the owner's pair then
+// stays what the owner set, and limits set later pass through the rule, as
+// after a runtime model switch. Cached sessions keep their limits, as with
+// SetContextLimits. rule is called under the Memory's lock, so it must not
+// take a lock.
+func (m *Memory) setLimitsRule(rule func(ownerWindow, ownerReserved int) (window, reserved int)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.limitsRule = rule
+	m.maxContextTokens, m.reservedOutputTokens = rule(m.ownerMaxContextTokens, m.ownerReservedOutputTokens)
+	m.modelGen++
+}
+
+// forgetModelSwitch drops the limits rule (of a runtime model switch, or of
+// an earlier agent's derived gateway window) and gives new sessions the
+// owner's limits again. NewAgent calls it: a new agent runs on its
+// configured client, so a Memory handed on from an agent that switched
+// models must not keep that switch's limits, and limits the new agent sets
+// must not pass through an earlier agent's rule. It does nothing on a Memory
+// that has no rule.
 func (m *Memory) forgetModelSwitch() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
