@@ -1146,9 +1146,9 @@ func RegistryAgentConfig(config *loomv1.AgentConfig, skillsConfig *skills.Skills
 	if c := config.GetCompressorLlm(); c.GetProvider() != "" {
 		agentConfig.CompressorMaxModelContextTokens = int(c.GetMaxModelContextTokens())
 	}
-	// The fold switch is read here, not from the resolved compression profile:
-	// a profile that fails validation falls back to the defaults, and that
-	// must not turn the fold back on for an agent that turned it off.
+	// The fold switch is read here, from the agent's config, and not from the
+	// compression profile: a registry agent with no session store builds no
+	// profile, and the switch must reach its Config all the same.
 	agentConfig.DisableAutoFold = config.GetMemory().GetMemoryCompression().GetDisableAutoFold()
 	agentConfig.EnableSelfHealing = config.Metadata["_enable_self_healing"] != "false"
 	agentConfig.ToolChangeNote = config.Metadata["_tool_change_note"] == "true"

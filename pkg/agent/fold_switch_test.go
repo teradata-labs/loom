@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -125,6 +126,49 @@ func TestAutoFoldSwitch_AtTheMark(t *testing.T) {
 			assert.Equal(t, tt.wantFolds, asks, "requests that carry the fold ask")
 			assert.Equal(t, tt.wantFolds, model.folds, "fold replies the provider gave")
 			assert.Equal(t, tt.wantFolds, segMem.summary.n, "summary version after the turn")
+		})
+	}
+}
+
+// The failed-round cap (max_failed_fold_rounds) limits how often a fold is
+// asked for again after unusable replies. With the switch off no fold is
+// asked for, so the cap has nothing to count: whatever its value, the provider
+// gets no fold ask and the turn has no fold event in its trace.
+func TestAutoFoldSwitch_TheFailedRoundCapHasNoEffectWhenOff(t *testing.T) {
+	rounds := func(n int) *int { return &n }
+	tests := []struct {
+		name string
+		cap  *int
+	}{
+		{name: "cap not set (default 1)", cap: nil},
+		{name: "cap 0 (never stop)", cap: rounds(0)},
+		{name: "cap 3", cap: rounds(3)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			// A model that answers every fold ask with tool calls: with the
+			// switch on, each ask is an unusable reply the cap counts.
+			model := &foldingStream{toolFolds: 1 << 20}
+			profile := ProfileDefaults[loomv1.WorkloadProfile_WORKLOAD_PROFILE_BALANCED]
+			profile.MaxFailedFoldRounds = tt.cap
+			tracer := &spanKeepingTracer{}
+			ag := switchAgent(t, model, true, WithCompressionProfile(&profile), WithTracer(tracer))
+			_, err := ag.Chat(ctx, "s-cap", "do the long job")
+			require.NoError(t, err, "the first turn failed")
+			segMem := growPastTheMark(t, ag, "s-cap")
+			if tt.cap != nil {
+				require.Equal(t, *tt.cap, segMem.MaxFailedFoldRounds(), "the cap did not reach the session; the case does not test it")
+			}
+
+			resp, err := ag.Chat(ctx, "s-cap", "next")
+			require.NoError(t, err, "the turn past the mark failed")
+			assert.Equal(t, "final answer", resp.Content, "the turn did not end with the model's answer")
+			assert.NotContains(t, model.foldAt, true, "a fold was asked for with the switch off")
+			for _, name := range []string{"fold.armed", "fold.applied", "fold.unusable", "fold.disarmed", "fold.relief_applied"} {
+				assert.Empty(t, tracer.eventsNamed(name), "span event %s with the switch off", name)
+			}
+			assert.NotContains(t, resp.Metadata, MetadataAutoCompaction, "a turn with the switch off reports a compaction")
 		})
 	}
 }

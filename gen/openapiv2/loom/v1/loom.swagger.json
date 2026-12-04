@@ -7341,7 +7341,7 @@
         },
         "disableAutoFold": {
           "type": "boolean",
-          "description": "Turns the automatic fold off for this agent. The default, false, keeps it\non, so a config that does not set the field behaves as before.\n\nWhen true, loom does not fold on its own: the turn does not ask the model\nfor a fold when the estimate reaches critical_threshold_percent, and a\nprompt the provider refuses as too long gets no relief pass. The turn\nthen ends with the recoverable context_exhausted error, unless the step\nin flight has results: those are replaced with a note and sent once more.\n\nIt does not change the step check that keeps one step's results inside\nthe provider's window, a compaction the caller asks for (CompactSession),\nor how a session that already holds folds is loaded."
+          "description": "Turns the automatic fold off for this agent. The default, false, keeps it\non, so a config that does not set the field behaves as before.\n\nWhen true, loom does not fold on its own: the turn does not ask the model\nfor a fold when the estimate reaches critical_threshold_percent, and a\nprompt the provider refuses as too long gets no relief pass. The turn\nthen ends with the recoverable context_exhausted error, unless the step\nin flight has results: those are replaced with a note and sent once more.\nmax_failed_fold_rounds has no effect then: no fold is asked for.\n\nIt does not change the step check that keeps one step's results inside\nthe provider's window, a compaction the caller asks for (CompactSession),\nor how a session that already holds folds is loaded."
         }
       },
       "title": "MemoryCompressionConfig defines conversation history compression behavior"

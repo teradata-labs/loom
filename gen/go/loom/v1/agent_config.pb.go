@@ -1919,6 +1919,7 @@ type MemoryCompressionConfig struct {
 	// prompt the provider refuses as too long gets no relief pass. The turn
 	// then ends with the recoverable context_exhausted error, unless the step
 	// in flight has results: those are replaced with a note and sent once more.
+	// max_failed_fold_rounds has no effect then: no fold is asked for.
 	//
 	// It does not change the step check that keeps one step's results inside
 	// the provider's window, a compaction the caller asks for (CompactSession),

@@ -108,14 +108,23 @@ spec:
 }
 
 // The field keeps its value through the proto wire form, through protojson
-// (the gRPC gateway's form) and through a saved agent file.
+// (the gRPC gateway's form) and through a saved agent file. The saved file
+// carries the whole block, so the failed-round cap beside the switch keeps its
+// value and its presence too: unset stays unset, and 0 stays 0.
 func TestAutoFoldSwitch_RoundTrips(t *testing.T) {
-	for _, want := range []bool{false, true} {
-		name := "on"
-		if want {
-			name = "off"
-		}
-		t.Run(name, func(t *testing.T) {
+	tests := []struct {
+		name   string
+		want   bool
+		rounds *int32
+	}{
+		{name: "on", want: false},
+		{name: "off", want: true},
+		{name: "off, failed-round cap 0", want: true, rounds: proto.Int32(0)},
+		{name: "on, failed-round cap 3", want: false, rounds: proto.Int32(3)},
+	}
+	for _, tt := range tests {
+		want := tt.want
+		t.Run(tt.name, func(t *testing.T) {
 			config := createTestAgentConfig("round-trip")
 			config.Memory.MemoryCompression = &loomv1.MemoryCompressionConfig{
 				WorkloadProfile:          loomv1.WorkloadProfile_WORKLOAD_PROFILE_DATA_INTENSIVE,
@@ -126,6 +135,7 @@ func TestAutoFoldSwitch_RoundTrips(t *testing.T) {
 				ProtectedRecentTurns:     9,
 				BatchSizes:               &loomv1.MemoryCompressionBatchSizes{Normal: 2, Warning: 4, Critical: 6},
 				DisableAutoFold:          want,
+				MaxFailedFoldRounds:      tt.rounds,
 			}
 
 			wire, err := proto.Marshal(config)
@@ -146,8 +156,12 @@ func TestAutoFoldSwitch_RoundTrips(t *testing.T) {
 			require.NoError(t, SaveAgentConfig(config, path), "the agent file did not save")
 			loaded, err := LoadAgentConfig(path)
 			require.NoError(t, err, "the saved agent file did not load")
-			assert.True(t, proto.Equal(config.Memory.MemoryCompression, loaded.GetMemory().GetMemoryCompression()),
-				"memory_compression after a save and a load: want %v, got %v", config.Memory.MemoryCompression, loaded.GetMemory().GetMemoryCompression())
+			got := loaded.GetMemory().GetMemoryCompression()
+			require.NotNil(t, got, "the saved agent file has no memory_compression block")
+			assert.True(t, proto.Equal(config.Memory.MemoryCompression, got),
+				"memory_compression after a save and a load: want %v, got %v", config.Memory.MemoryCompression, got)
+			assert.Equal(t, tt.rounds != nil, got.MaxFailedFoldRounds != nil,
+				"whether max_failed_fold_rounds is set after a save and a load")
 		})
 	}
 
@@ -163,9 +177,8 @@ func TestAutoFoldSwitch_RoundTrips(t *testing.T) {
 
 // RegistryAgentConfig is the one builder of a registry agent's runtime Config
 // (registry, looms serve at cold start and on hot reload). It carries the
-// switch, and it does so when the rest of the block is not valid: a profile
-// that fails validation falls back to the defaults, which must not turn the
-// fold back on.
+// switch from the agent's config, beside the other keys of the block and
+// without them.
 func TestAutoFoldSwitch_RegistryAgentConfigCarriesIt(t *testing.T) {
 	tests := []struct {
 		name string
@@ -177,18 +190,16 @@ func TestAutoFoldSwitch_RegistryAgentConfigCarriesIt(t *testing.T) {
 		{name: "no memory_compression block", mem: true, want: false},
 		{name: "block without the switch", mem: true, mc: &loomv1.MemoryCompressionConfig{ProtectedRecentTurns: 8}, want: false},
 		{name: "switch set", mem: true, mc: &loomv1.MemoryCompressionConfig{DisableAutoFold: true}, want: true},
-		{name: "switch set beside thresholds that do not validate", mem: true,
-			mc: &loomv1.MemoryCompressionConfig{DisableAutoFold: true, WarningThresholdPercent: 90, CriticalThresholdPercent: 50}, want: true},
+		{name: "switch set beside the failed-round cap", mem: true,
+			mc: &loomv1.MemoryCompressionConfig{DisableAutoFold: true, MaxFailedFoldRounds: proto.Int32(3)}, want: true},
+		{name: "failed-round cap without the switch", mem: true,
+			mc: &loomv1.MemoryCompressionConfig{MaxFailedFoldRounds: proto.Int32(0)}, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			config := &loomv1.AgentConfig{Name: "switch"}
 			if tt.mem {
 				config.Memory = &loomv1.MemoryConfig{Type: "memory", MemoryCompression: tt.mc}
-			}
-			if tt.mc != nil && tt.mc.WarningThresholdPercent > tt.mc.CriticalThresholdPercent {
-				_, err := ResolveCompressionProfile(tt.mc)
-				require.Error(t, err, "the fixture's thresholds validate; the case does not test the fallback")
 			}
 			assert.Equal(t, tt.want, RegistryAgentConfig(config, nil).DisableAutoFold, "Config.DisableAutoFold")
 		})

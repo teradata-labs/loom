@@ -454,9 +454,11 @@ type Config struct {
 	// embedder sets it here. The conversation loop reads it (autoFoldOff):
 	// when true the loop does not arm the in-loop fold at the start mark and
 	// runs no relief pass after a provider refuses a prompt as too long, so
-	// that turn ends with the recoverable context_exhausted error. The step
-	// check (fitStepToWindow), a requested compaction (CompactSession) and the
-	// load of a session that already holds folds do not read it.
+	// that turn ends with the recoverable context_exhausted error. The
+	// failed-round cap (max_failed_fold_rounds) then has nothing to count.
+	// The step check (fitStepToWindow), a requested compaction
+	// (CompactSession) and the load of a session that already holds folds do
+	// not read it.
 	DisableAutoFold bool
 
 	// PatternConfig controls pattern injection (nil = use defaults)

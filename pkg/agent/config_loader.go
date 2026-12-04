@@ -1419,7 +1419,9 @@ func validateMemoryCompressionValues(mc *loomv1.MemoryCompressionConfig) error {
 // memoryCompressionProtoToYAML converts proto MemoryCompressionConfig for
 // SaveAgentConfig; nil in, nil out. Before this existed a saved agent file had
 // no memory_compression block, so an agent saved with the fold turned off
-// (disable_auto_fold) loaded with it on.
+// (disable_auto_fold), or with a failed-round cap (max_failed_fold_rounds),
+// loaded without it. max_failed_fold_rounds keeps its presence: unset is
+// written as no key, and an explicit 0 (never stop) as 0.
 func memoryCompressionProtoToYAML(p *loomv1.MemoryCompressionConfig) *MemoryCompressionConfigYAML {
 	if p == nil {
 		return nil
@@ -1431,6 +1433,10 @@ func memoryCompressionProtoToYAML(p *loomv1.MemoryCompressionConfig) *MemoryComp
 		CriticalThresholdPercent: int(p.GetCriticalThresholdPercent()),
 		ProtectedRecentTurns:     int(p.GetProtectedRecentTurns()),
 		DisableAutoFold:          p.GetDisableAutoFold(),
+	}
+	if p.MaxFailedFoldRounds != nil {
+		rounds := int(p.GetMaxFailedFoldRounds())
+		out.MaxFailedFoldRounds = &rounds
 	}
 	// The names parseMemoryCompressionConfig reads; unspecified stays empty.
 	switch p.GetWorkloadProfile() {
