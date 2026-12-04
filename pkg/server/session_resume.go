@@ -153,8 +153,15 @@ func (s *MultiAgentServer) ResolveExecutionGap(ctx context.Context, req *loomv1.
 
 // sessionAgent returns the agent that owns sessionID for the calling user,
 // and that agent's id, with the same routing and isolation rules as Weave.
+// CompactSession, ResumeSession and ResolveExecutionGap call it. A session
+// that is missing or another user's is NOT_FOUND, with no difference between
+// the two; a session store that cannot answer is UNAVAILABLE (see
+// findSessionOwner).
 func (s *MultiAgentServer) sessionAgent(ctx context.Context, sessionID string) (*agent.Agent, string, error) {
-	ag, agentID, exists, accessible := s.findSessionOwner(ctx, sessionID, postgres.UserIDFromContext(ctx))
+	ag, agentID, exists, accessible, err := s.findSessionOwner(ctx, sessionID, postgres.UserIDFromContext(ctx))
+	if err != nil {
+		return nil, "", err
+	}
 	if !exists || !accessible {
 		return nil, "", status.Error(codes.NotFound, "session not found")
 	}
@@ -181,6 +188,9 @@ func resumeStatus(err error) error {
 		errors.Is(err, agent.ErrBatchNotSaved),
 		errors.As(err, &parked):
 		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, agent.ErrSessionNotLoaded):
+		// The store could not load the session; retry once it answers.
+		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
