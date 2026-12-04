@@ -29,7 +29,6 @@ import (
 	"github.com/teradata-labs/loom/pkg/checkpoint"
 	"github.com/teradata-labs/loom/pkg/communication"
 	loomconfig "github.com/teradata-labs/loom/pkg/config"
-	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/llm/anthropic"
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
@@ -1067,16 +1066,15 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		mcpManager = mcpMgr.GetManager()
 	}
 
-	// The same storage backend `looms serve` uses: its session lease is the
-	// lock that keeps a workflow turn and a served turn on one session from
-	// running together, and its decision shadow store is where `loom decision
-	// report` reads. Without it turns run unlocked and shadow rows are not
-	// persisted, and both are said once.
-	var sessionLeases eventlog.SessionLeaseStore
+	// The same storage backend `looms serve` uses: its decision shadow store
+	// is where `loom decision report` reads, and with session_lease.enabled
+	// its session lease is the lock that keeps a workflow turn and a served
+	// turn on one session from running together. Without the backend shadow
+	// rows are not persisted, and that is said once.
 	storageConfig := config.BuildProtoStorageConfig()
 	storageBackend, sbErr := backend.NewStorageBackend(context.Background(), storageConfig, tracer)
 	if sbErr != nil {
-		logger.Warn("Storage backend unavailable; turns run unlocked and decision shadow rows will not be persisted", zap.Error(sbErr))
+		logger.Warn("Storage backend unavailable; decision shadow rows will not be persisted", zap.Error(sbErr))
 	} else {
 		rt.closers = append(rt.closers, func() { _ = storageBackend.Close() })
 		// Migrate as `looms serve` does: a schema behind this binary makes
@@ -1084,18 +1082,12 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		if mErr := storageBackend.Migrate(context.Background()); mErr != nil {
 			logger.Warn("Storage migration failed; decision shadow rows may not be persisted", zap.Error(mErr))
 		}
-		// The lease row references the session's row, so the lease holds
-		// only when the backend's database is the file the workflow's
-		// sessions are in.
-		if !sqliteBackendAt(storageConfig, dbPath) {
-			logger.Warn("Session lease unavailable; turns run unlocked: the storage backend is not the database the workflow's sessions are in",
-				zap.String("session_database", dbPath))
-		} else {
-			var leaseErr error
-			if sessionLeases, leaseErr = backend.SessionLeases(context.Background(), storageBackend); leaseErr != nil {
-				logger.Warn("Session lease unavailable; turns run unlocked. Run the storage migrations to hold one turn at a time per session", zap.Error(leaseErr))
-			}
-		}
+	}
+	// Opt-in (session_lease.enabled). Asked for and not to be had, the
+	// workflow still runs, unlocked, and says so.
+	sessionLeases, leaseErr := workflowLeaseStore(context.Background(), config, storageConfig, storageBackend, dbPath)
+	if leaseErr != nil {
+		logger.Warn("session_lease.enabled is set, but the session lease is not available; turns run unlocked", zap.Error(leaseErr))
 	}
 
 	registry, err := agent.NewRegistry(agent.RegistryConfig{
