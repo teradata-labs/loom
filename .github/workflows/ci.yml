@@ -675,11 +675,13 @@ jobs:
         run: go run ./cmd/generate-weaver
 
       - name: Pre-warm MCP filesystem server (npm cache)
-        # Same reason as the Linux job: the MCP conformance tests start
-        # `npx -y @modelcontextprotocol/server-*` under a 45s init timeout, and a
+        # Same reason as the Linux job: several MCP tests start
+        # `npx -y @modelcontextprotocol/server-*` under an init timeout, and a
         # cold download on the Windows runner can exceed it ("initialize failed:
-        # context deadline exceeded"). Install the packages once so the timed
-        # tests resolve them from the global npm bin; never hard-fails the job.
+        # context deadline exceeded"). Install the packages once so that
+        # `npx -y <package>` runs the global copy; never hard-fails the job.
+        # The conformance tests prepare with `npx --package`, which does not use
+        # the global copy: the next step serves them.
         shell: bash
         run: |
           for i in 1 2 3; do
