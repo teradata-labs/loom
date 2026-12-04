@@ -290,9 +290,9 @@ Note: The gRPC service exposes `Weave` and `StreamWeave` RPCs (defined in `proto
 | `max_turns_hit`, `max_exec_hit` | `bool` | The turn ended at its turn or tool budget |
 | `synthesized` | `bool` | The turn ended at its budget and the synthesis call answered |
 | `synthesis_error` | `string` | The turn ended at its budget and the synthesis call failed |
-| `context_fold` (`agent.MetadataContextFold`) | `map[string]interface{}` | A fold armed in the turn. Entries, all `int`: `folds_applied`, `folds_unusable`, `tokens_after` (the estimate after the last applied fold; `0` when none was applied). See [Memory Systems](memory-systems.md#the-automatic-fold-its-switch-and-its-notice) |
+| `auto_compaction` (`agent.MetadataAutoCompaction`) | `map[string]interface{}` | A fold committed in the turn. Seven entries: `tokens_before`, `tokens_after`, `tokens_saved`, `folds_applied`, `folds_unusable` (`int`), `turns_folded`, `tool_results_stubbed` (`bool`). See [Memory Systems](memory-systems.md#the-automatic-fold-its-switch-and-its-notice) |
 
-A turn's progress callback (`ChatWithProgress`) gets one `ProgressEvent` with `Stage` `StageContextFold` for each fold that is applied, when it is applied.
+A turn's progress callback (`ChatWithProgress`) gets one `ProgressEvent` with `Stage` `StageContextFold` for each fold the turn commits, when it commits.
 
 
 ### Memory Controller

@@ -934,34 +934,62 @@ and the message rows both reference the session row:
 
 ### The Automatic Fold: Its Switch and Its Notice
 
-**Status**: ✅ Implemented (`pkg/agent/fold_switch_test.go`, `pkg/agent/inloop_fold_report_test.go`, `pkg/server/stream_context_fold_test.go`)
+**Status**: ✅ Implemented (`pkg/agent/fold_switch_test.go`, `pkg/agent/inloop_fold_report_test.go`, `pkg/agent/inloop_fold_notice_test.go`, `pkg/server/stream_context_fold_test.go`)
 
-loom folds on its own in two places, both in `runConversationLoop` (`pkg/agent/agent.go`). At the start mark G, the next call carries the fold ask and its reply becomes the summary (the in-loop fold, `inloop_fold.go`). After a provider refuses a prompt as too long, one relief pass folds through the compressor (`SegmentedMemory.ReleasePressure`) and the prompt is sent once more; the synthesis send that ends a turn at its budget does the same.
+loom folds on its own at three places of a turn, all in `pkg/agent/agent.go`:
 
-**The switch.** `memory_compression.disable_auto_fold` (`Config.DisableAutoFold`, read by `Agent.autoFoldOff`) turns both off. The zero value keeps them on.
+1. **The in-loop fold** (`inloop_fold.go`). At the start mark G, the next call of `runConversationLoop` carries the fold ask and its reply becomes the summary. A reply that is not a usable summary (no JSON summary, or tool calls) is discarded and the fold is asked again once. After two such replies in a row (one failed round) the fold stays off for the rest of the turn (`memory_compression.max_failed_fold_rounds`, default 1, 0 = never; `SegmentedMemory.MaxFailedFoldRounds`, `fold.disarmed` span event). The next turn arms the fold again.
+2. **The relief pass in the loop.** After a provider refuses a prompt as too long, one pass folds through the compressor (`SegmentedMemory.ReleasePressure`) and the prompt is sent once more. It runs whether or not the fold is disarmed.
+3. **The relief pass of the synthesis send** that ends a turn at its budget (`synthesizeFinalResponse`), the same way.
+
+A fourth fold is not automatic: a compaction the caller asks for (`CompactSession`, below). `Compact` and `ReleasePressure` are the only callers of `foldBoundedLocked`, which is the only caller of `foldLocked`.
+
+**The switch.** `memory_compression.disable_auto_fold` (`Config.DisableAutoFold`, read by `Agent.autoFoldOff`) turns the three automatic folds off. The zero value keeps them on.
 
 | Place | Switch off |
 |---|---|
-| Start mark | No fold arms, so no request carries the fold ask |
+| Start mark | No fold arms, so no request carries the fold ask. `max_failed_fold_rounds` has no effect: no round can fail |
 | Provider refusal in the loop | No relief pass and no resend. A step in flight is replaced with its note and sent once more; otherwise the turn ends with `context_exhausted`, with the estimate and the release mark in its payload (`SegmentedMemory.pressureFigures`) |
 | Provider refusal at synthesis | No relief pass and no resend. The response is the budget message |
 
-The step check (`fitStepToWindow`), `CompactSession` and the session load do not read the switch. A turn with the switch off has `fold.auto_disabled` on its `agent.conversation_loop` span, and a skipped relief pass adds the `turn.relief_skipped` event with `reason: auto_fold_disabled`.
+The step check (`fitStepToWindow`), `CompactSession` and the session load do not read the switch. A turn with the switch off has `fold.auto_disabled` on its `agent.conversation_loop` span, and a skipped relief pass in the loop adds the `turn.relief_skipped` event with `reason: auto_fold_disabled`.
 
-`RegistryAgentConfig` reads the switch from the agent's proto config, not from the resolved `CompressionProfile`: a profile that fails validation falls back to the defaults, and that fallback must not turn the fold back on. An agent rebuilt by a hot reload has the new value.
+`RegistryAgentConfig` reads the switch from the agent's proto config, not from the `CompressionProfile`: a registry agent with no session store builds no profile. An agent rebuilt by a hot reload has the new value.
 
-**The notice.** The fold's reply is never stored, streamed or returned, so a host learns of a fold from two signals (`inloop_fold_report.go`):
+**The notice.** The fold's reply is never stored, streamed or returned, so a host learns of a fold from two signals. `foldNotice` (`inloop_fold.go`) holds the turn's figures, and `foldNotice.announce` is the one place a committed fold is counted and announced.
 
-- `Response.Metadata["context_fold"]` (`MetadataContextFold`), on a turn in which a fold armed: `folds_applied`, `folds_unusable` and `tokens_after`, all `int`. `tokens_after` is the estimate `ApplyFoldReply` returned for the last applied fold, the figure the `fold.applied` span event carries; it is `0` when no fold was applied. A turn in which no fold armed has no key. A turn that ends with an error returns no response, so it reports nothing here.
-- One `ProgressEvent` with `Stage` `StageContextFold` for each applied fold, sent when the fold is applied, on the turn's progress callback. `StreamWeave` sends it as `EXECUTION_STAGE_CONTEXT_FOLD`. An unusable reply sends no event.
+- `Response.Metadata["auto_compaction"]` (`MetadataAutoCompaction`), set only on a turn in which a fold committed, so its presence means "the context was compacted". Seven entries:
 
-Limits of the notice: the relief pass after a provider refusal is not counted and sends no event, and a turn without a progress callback gets the metadata only.
+  | Entry | Type | Meaning |
+  |---|---|---|
+  | `tokens_before` | `int` | The estimate when the first fold of the turn armed (before the relief pass, when that was the first) |
+  | `tokens_after` | `int` | The estimate after the last fold of the turn |
+  | `tokens_saved` | `int` | `tokens_before` less `tokens_after`, never below 0 |
+  | `turns_folded` | `bool` | Always `true` |
+  | `tool_results_stubbed` | `bool` | Always `false`: a fold stubs no tool result |
+  | `folds_applied` | `int` | Folds that committed in the turn |
+  | `folds_unusable` | `int` | Fold replies of the turn that were not a usable summary; each was a billed call |
 
-**What a fold call costs.** A fold call is a billed provider call with no row of its own. `Response.TurnUsage` and `Response.TurnLLMCalls` count it, applied or unusable. In the session's rows its cost rides on the next row the loop writes. ⚠️ Partial: when a fold call is the last loop pass before the turn budget, no later row is written by the loop and its cost is on no row; the turn totals still hold it.
+  The first five are the keys the nightly-20261117 end-of-turn compaction set. The `fold.armed` and `fold.applied` span events carry the same estimates (`estimate_tokens`), and a relief pass that sheds adds `fold.relief_applied` (`before_tokens`, `estimate_tokens`). A turn that ends on an error returns no response, so it reports nothing here.
+- One `ProgressEvent` with `Stage` `StageContextFold` for each committed fold, sent when it commits, on the turn's progress callback. `StreamWeave` sends it as `EXECUTION_STAGE_CONTEXT_FOLD`. A turn without a progress callback gets the metadata only.
+
+| Path | Commits a fold | Counted in `folds_applied` | Sends the event |
+|---|---|---|---|
+| In-loop fold reply that is applied | Yes | Yes | Yes |
+| In-loop fold reply that is unusable | No | No (counted in `folds_unusable`) | No |
+| Failed-round cap (`max_failed_fold_rounds`) reached | No: it stops the fold arming for the turn | No | No |
+| Relief pass in the loop that sheds | Yes (one pass counts once, whatever the number of ladder rungs) | Yes | Yes |
+| Relief pass of the synthesis send that sheds | Yes | Yes | Yes, with the synthesis stage's progress figure |
+| Relief pass that sheds nothing | No | No | No |
+| Requested compaction (`CompactSession`) | Yes, between turns | No: it is not part of a turn | No. It reports through `CompactResult` (`CompactSessionResponse`) and the `agent.compact_session` span |
+
+A turn whose fold replies were all unusable, and in which no relief pass shed, has no key: the `fold.unusable` and `fold.disarmed` span events say what happened.
+
+**What a fold call costs.** A fold call is a billed provider call with no row of its own. `Response.TurnUsage` and `Response.TurnLLMCalls` count it, applied or unusable. In the session's rows its cost rides on the next row the loop writes; when the fold call is the last loop pass before the turn budget, it rides on the synthesis row; when the turn ends on an error, it goes on the turn's last stored row (`billOnLastRow`).
 
 ### Manual Compaction and the Request-Size Log
 
-The in-loop fold and the step check (`fitStepToWindow`) keep every send inside the provider's window during a turn. A fold reply that is not a usable summary (no JSON summary, or tool calls) is discarded and the fold is asked again once. After two such replies in a row (one failed round) the fold stays off for the rest of the turn (`memory_compression.max_failed_fold_rounds`, default 1, 0 = never; `SegmentedMemory.MaxFailedFoldRounds`, `fold.disarmed` span event); the provider-refusal path (`ReleasePressure`) still sheds the context, and the next turn arms the fold again. A turn whose in-loop fold committed reports it on the response, in `Response.Metadata["auto_compaction"]` (`foldNotice`, `pkg/agent/inloop_fold.go`): `tokens_before` is the estimate when the first fold of the turn armed, `tokens_after` the estimate after the last fold, then `tokens_saved`, `turns_folded` (always true) and `tool_results_stubbed` (always false). The `fold.armed` and `fold.applied` span events carry the same estimates (`estimate_tokens`). A turn that ends on an error reports nothing. Two mechanisms sit beside them. Both are in `pkg/agent`.
+The in-loop fold and the step check (`fitStepToWindow`) keep every send inside the provider's window during a turn; the section above describes the fold, its switch and what a turn reports of it. Two mechanisms sit beside them. Both are in `pkg/agent`.
 
 **Request-size log.** Every provider call logs one `llm request: part sizes` line (`request_breakdown.go`). It gives byte-derived token figures for the system prompt, the summary (the user-role summary reminder row), tool schemas, history, tool calls, whole tool results, tool results bounded at arrival, skill bodies, other reminders and thinking blocks, next to the provider-reported prompt size. A result counts as bounded when it ends with a write-rule §4.1 tail (`pageableTailFormat`, or `truncationTailFormat` when the threshold is too small) whose first figure is the bytes in front of it. Sizes only, never content.
 

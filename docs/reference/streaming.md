@@ -550,13 +550,13 @@ enum ExecutionStage {
 
 #### CONTEXT_FOLD
 
-**Status**: ✅ Implemented (`pkg/server/stream_context_fold_test.go`)
+**Status**: ✅ Implemented (`pkg/server/stream_context_fold_test.go`, `pkg/agent/inloop_fold_report_test.go`)
 
-**Progress**: The value of the `LLM_GENERATION` message of the same loop pass (`20 + 10 × pass`), so a progress indicator does not move
+**Progress**: The figure of the stage the turn is in, so a progress indicator does not move: the value of the `LLM_GENERATION` message of the same loop pass (`20 + 10 × pass`), or `90` for a fold committed during the synthesis send that ends a turn at its budget
 **Description**: The agent folded its context: the settled past is now a summary. The turn goes on
-**Duration**: N/A (one message, sent when the fold is applied)
+**Duration**: N/A (one message, sent when the fold commits)
 
-**Message format**: `"Context folded (fold <n> of this turn, about <tokens> tokens after)"`, where `<n>` counts the folds applied in the turn from 1 and `<tokens>` is the estimated context size after the fold
+**Message format**: `"Context folded (fold <n> of this turn, about <tokens> tokens after)"`, where `<n>` counts the folds committed in the turn from 1 and `<tokens>` is the estimated context size after the fold
 
 **Message example**:
 - `"Context folded (fold 1 of this turn, about 9054 tokens after)"`
@@ -564,8 +564,9 @@ enum ExecutionStage {
 **Fields**: `stage`, `progress`, `message` and `timestamp` only. `partial_content` is empty: the fold's summary is never sent
 
 **Behavior**:
-- One message for each fold that is applied. A fold reply that cannot be used sends none
-- The relief pass after a provider refusal sends none
+- One message for each fold the turn commits: a fold the agent made at the start mark, or a relief pass after the provider refused a prompt as too long, when that pass shed
+- A fold reply that cannot be used sends none, and a relief pass that sheds nothing sends none
+- A compaction the caller asks for (`CompactSession`) is not part of a turn and sends none
 - An agent with `memory_compression.disable_auto_fold: true` sends none
 - A client that does not know the value reads it as an unknown stage and can skip it
 
@@ -815,7 +816,7 @@ progress = base_progress + (iteration * increment)
 | COMPLETED | 100% | 0 | 100% |
 | FAILED | 0% | 0 | 0% |
 | HUMAN_IN_THE_LOOP | Variable | 0 | Variable |
-| CONTEXT_FOLD | As the LLM_GENERATION message of the same loop pass | 0 | As LLM_GENERATION |
+| CONTEXT_FOLD | As the LLM_GENERATION message of the same loop pass; 90 during the synthesis send | 0 | As that stage |
 
 ### Example Timeline
 
