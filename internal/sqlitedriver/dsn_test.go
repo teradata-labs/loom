@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -280,4 +281,125 @@ func TestEncryptedDSNRoundTrip(t *testing.T) {
 				"a wrong key must be rejected; if it is not, the database is not encrypted")
 		})
 	}
+}
+
+// TestReadOnlyPathRendering checks the URI ReadOnlyPath renders for each
+// shape of path, the Windows shapes included (fileURI takes a path with
+// forward slashes, so they are checked on every platform).
+func TestReadOnlyPathRendering(t *testing.T) {
+	t.Parallel()
+	uris := []struct {
+		name      string
+		slashPath string
+		want      string
+	}{
+		{"absolute", "/var/lib/loom/loom.db", "file:///var/lib/loom/loom.db"},
+		{"relative", "data/loom.db", "file:data/loom.db"},
+		{"space is kept", "/tmp/my data/loom.db", "file:///tmp/my data/loom.db"},
+		{"URI metacharacters are escaped", "/tmp/a?b#c%d.db", "file:///tmp/a%3fb%23c%25d.db"},
+		{"windows drive", "C:/Users/me/loom.db", "file:///C:/Users/me/loom.db"},
+		{"windows UNC", "//server/share/loom.db", "file:////server/share/loom.db"},
+		{"colon that is no drive letter", "1:/loom.db", "file:1:/loom.db"},
+	}
+	for _, tc := range uris {
+		t.Run("fileURI/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, fileURI(tc.slashPath), "URI of %q", tc.slashPath)
+		})
+	}
+
+	paths := []struct {
+		name    string
+		path    string
+		want    string
+		wantErr string
+	}{
+		{name: "plain path", path: "/tmp/loom.db", want: "file:///tmp/loom.db?mode=ro"},
+		{name: "file URI without parameters", path: "file:/tmp/loom.db", want: "file:/tmp/loom.db?mode=ro"},
+		{name: "file URI with an empty query", path: "file:/tmp/loom.db?", want: "file:/tmp/loom.db?mode=ro"},
+		{name: "file URI keeps its parameters", path: "file:/tmp/loom.db?cache=shared", want: "file:/tmp/loom.db?cache=shared&mode=ro"},
+		{name: "file URI that is read-only already", path: "file:/tmp/loom.db?mode=ro", want: "file:/tmp/loom.db?mode=ro"},
+		{name: "file URI with a write mode", path: "file:/tmp/loom.db?mode=rwc", wantErr: "mode=rwc"},
+		{name: "file URI with two modes", path: "file:/tmp/loom.db?mode=ro&mode=rw", wantErr: "mode="},
+		{name: "in-memory URI", path: "file:x?mode=memory&cache=shared", wantErr: "mode=memory"},
+		{name: "empty path", path: "", wantErr: "path of a database file"},
+		{name: "in-memory database", path: ":memory:", wantErr: "path of a database file"},
+	}
+	for _, tc := range paths {
+		t.Run("ReadOnlyPath/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ReadOnlyPath(tc.path)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "ReadOnlyPath(%q) must refuse the path", tc.path)
+				assert.Empty(t, got, "a refused path must render nothing")
+				return
+			}
+			require.NoError(t, err, "ReadOnlyPath(%q)", tc.path)
+			assert.Equal(t, tc.want, got, "ReadOnlyPath(%q)", tc.path)
+		})
+	}
+}
+
+// TestReadOnlyPathOpensWithoutWriting opens databases through ReadOnlyPath
+// with the registered driver. The connection must read, must refuse a write,
+// must not create a missing file, and must leave the database file as it
+// was. The file names hold the characters that fileURI escapes.
+func TestReadOnlyPathOpensWithoutWriting(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"plain.db", "with space.db", "q?h#p%25.db"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, name)
+			opts := Options{BusyTimeoutMS: 5000, ForeignKeys: true}
+
+			// A plain DSN ends at the first "?", so the seed is written under
+			// a plain name and then renamed.
+			seedPath := filepath.Join(dir, "seed.db")
+			seed, err := sql.Open("sqlite3", DSN(seedPath, Options{BusyTimeoutMS: 5000, WAL: true}))
+			require.NoError(t, err)
+			_, err = seed.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t (v) VALUES ('kept')")
+			require.NoError(t, err, "the seed database must be written")
+			require.NoError(t, seed.Close())
+			require.NoError(t, os.Rename(seedPath, dbPath), "the seed must move to the name under test")
+			before, err := os.ReadFile(dbPath)
+			require.NoError(t, err)
+			require.NotEmpty(t, before, "the seed must hold the table")
+
+			roPath, err := ReadOnlyPath(dbPath)
+			require.NoError(t, err)
+			db, err := sql.Open("sqlite3", DSN(roPath, opts))
+			require.NoError(t, err)
+			db.SetMaxOpenConns(4)
+			for i, c := range pinConns(t, db, 4) {
+				var v string
+				require.NoError(t, c.QueryRowContext(context.Background(), "SELECT v FROM t").Scan(&v),
+					"conn %d must read through the read-only URI", i)
+				assert.Equal(t, "kept", v, "conn %d must read the seeded row", i)
+				_, err := c.ExecContext(context.Background(), "INSERT INTO t (v) VALUES ('new')")
+				require.Error(t, err, "conn %d must refuse a write", i)
+				assert.Contains(t, err.Error(), "readonly", "conn %d: the refusal must be SQLite's read-only error", i)
+				_, err = c.ExecContext(context.Background(), "CREATE TABLE u (id INTEGER)")
+				require.Error(t, err, "conn %d must refuse a schema change", i)
+			}
+			require.NoError(t, db.Close())
+
+			after, err := os.ReadFile(dbPath)
+			require.NoError(t, err)
+			assert.Equal(t, before, after, "a read-only connection must leave the database file byte-identical")
+		})
+	}
+
+	t.Run("missing file is not created", func(t *testing.T) {
+		t.Parallel()
+		dbPath := filepath.Join(t.TempDir(), "absent.db")
+		roPath, err := ReadOnlyPath(dbPath)
+		require.NoError(t, err)
+		db, err := sql.Open("sqlite3", DSN(roPath, Options{BusyTimeoutMS: 5000}))
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		require.Error(t, db.Ping(), "a read-only open of a missing file must fail")
+		_, statErr := os.Stat(dbPath)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "a read-only open must not create the file")
+	})
 }

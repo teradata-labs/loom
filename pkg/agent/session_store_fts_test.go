@@ -17,6 +17,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -1130,4 +1131,176 @@ func TestMessagesFTS_RebuildReordersEquallyScoredHits(t *testing.T) {
 			assert.Equal(t, tc.wantAfter[:1], afterTop, "the one hit a limited search returns after the rebuild")
 		})
 	}
+}
+
+// TestInspectMessagesFTS_AgreesWithTheUpgrade checks, for each shape of the
+// message search index, that InspectMessagesFTS says what ensureMessagesFTS
+// then does, and that the inspection changes nothing. The inspection runs on
+// a read-only connection (OpenDBReadOnly), as `looms upgrade --dry-run` runs
+// it, while the store has the database open.
+func TestInspectMessagesFTS_AgreesWithTheUpgrade(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		// setup puts the open database in the shape under test. It runs
+		// before the messages are saved.
+		setup string
+		// seed is false for a database with no messages.
+		seed bool
+		want MessagesFTSPlan
+	}{
+		{name: "current triggers", seed: true, want: MessagesFTSPlan{}},
+		{name: "old triggers and messages", setup: legacyMessagesFTSSchema, seed: true,
+			want: MessagesFTSPlan{Rebuild: true, Messages: 5}},
+		{name: "old triggers and no message", setup: legacyMessagesFTSSchema,
+			want: MessagesFTSPlan{Rebuild: true}},
+		{name: "first keyed triggers", setup: firstKeyedMessagesFTSTriggers, seed: true,
+			want: MessagesFTSPlan{ReplaceTriggers: true}},
+		{name: "no triggers", seed: true,
+			setup: "DROP TRIGGER messages_fts5_insert; DROP TRIGGER messages_fts5_update; DROP TRIGGER messages_fts5_delete;",
+			want:  MessagesFTSPlan{Rebuild: true, Messages: 5}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "fts.db")
+			store := openFTSStore(t, path)
+			if tc.seed && tc.setup != legacyMessagesFTSSchema {
+				// The index rows are written by keyed triggers.
+				seedFTSMessages(t, store)
+			}
+			if tc.setup != "" {
+				_, err := store.db.ExecContext(ctx, tc.setup)
+				require.NoError(t, err, "the shape under test must install")
+			}
+			if tc.seed && tc.setup == legacyMessagesFTSSchema {
+				// The index rows are written by the old triggers.
+				seedFTSMessages(t, store)
+			}
+			triggersBefore, rowsBefore := ftsTriggerTexts(t, store.db), ftsIndexRows(t, store.db)
+			fileBefore, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			ro, err := OpenDBReadOnly(DBConfig{Path: path})
+			require.NoError(t, err, "the database must open read-only while the store has it open")
+			plan, err := InspectMessagesFTS(ctx, ro)
+			require.NoError(t, err, "the inspection must run on a read-only connection")
+			_, writeErr := ro.ExecContext(ctx, "CREATE TABLE inspect_write_probe (id INTEGER)")
+			require.Error(t, writeErr, "the inspecting connection must not be able to write")
+			require.NoError(t, ro.Close())
+
+			assert.Equal(t, tc.want, plan, "what the inspection says the next open will do")
+			assert.Equal(t, triggersBefore, ftsTriggerTexts(t, store.db), "the inspection must not change the triggers")
+			assert.Equal(t, rowsBefore, ftsIndexRows(t, store.db), "the inspection must not change the index rows")
+			fileAfter, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, fileBefore, fileAfter, "the inspection must leave the database file byte-identical")
+
+			upgrade, err := store.ensureMessagesFTS(ctx)
+			require.NoError(t, err, "the upgrade must run")
+			assert.Equal(t, plan.Rebuild, upgrade.Rebuilt, "the inspection and the upgrade must agree on the rebuild")
+			assert.Equal(t, plan.ReplaceTriggers, upgrade.TriggersReplaced,
+				"the inspection and the upgrade must agree on a replacement of the triggers only")
+			assert.Equal(t, plan.Messages, upgrade.Rows, "the inspection must count the rows the rebuild writes")
+
+			after, err := InspectMessagesFTS(ctx, store.db)
+			require.NoError(t, err)
+			assert.Equal(t, MessagesFTSPlan{}, after, "nothing may be due after the upgrade")
+		})
+	}
+
+	t.Run("database with no messages table", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "bare.db")
+		raw, err := sql.Open("sqlite3", sqlitedriver.DSN(path, sqlitedriver.Options{BusyTimeoutMS: 5000}))
+		require.NoError(t, err)
+		_, err = raw.Exec("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+		require.NoError(t, err)
+		require.NoError(t, raw.Close())
+
+		ro, err := OpenDBReadOnly(DBConfig{Path: path})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ro.Close() })
+		plan, err := InspectMessagesFTS(context.Background(), ro)
+		require.NoError(t, err, "a database with no messages table must inspect without an error")
+		assert.Equal(t, MessagesFTSPlan{Rebuild: true}, plan,
+			"the store will install the index of such a database with no row to write")
+	})
+
+	t.Run("nil database", func(t *testing.T) {
+		t.Parallel()
+		_, err := InspectMessagesFTS(context.Background(), nil)
+		require.Error(t, err, "a nil database must be an error, not a panic")
+	})
+}
+
+// TestOpenDBReadOnly checks the read-only open of a plain and of an encrypted
+// database: it reads, it refuses a write, it needs the key OpenDB needs, and
+// it does not create a missing file.
+func TestOpenDBReadOnly(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		encrypted bool
+	}{
+		{name: "plain database"},
+		{name: "encrypted database", encrypted: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.encrypted && !sqlitedriver.EncryptionSupported {
+				t.Skip("SQLCipher requires CGO")
+			}
+			cfg := DBConfig{Path: filepath.Join(t.TempDir(), "ro.db")}
+			if tc.encrypted {
+				cfg.EncryptDatabase = true
+				cfg.EncryptionKey = "read-only-open-test-key"
+			}
+			seed, err := OpenDB(cfg)
+			require.NoError(t, err)
+			_, err = seed.Exec("CREATE TABLE t (v TEXT); INSERT INTO t (v) VALUES ('kept')")
+			require.NoError(t, err, "the seed must be written")
+			require.NoError(t, seed.Close())
+			before, err := os.ReadFile(cfg.Path)
+			require.NoError(t, err)
+
+			ro, err := OpenDBReadOnly(cfg)
+			require.NoError(t, err, "the database must open read-only")
+			var v string
+			require.NoError(t, ro.QueryRow("SELECT v FROM t").Scan(&v), "the read-only connection must read")
+			assert.Equal(t, "kept", v, "the read-only connection must read the seeded row")
+			_, err = ro.Exec("INSERT INTO t (v) VALUES ('new')")
+			require.Error(t, err, "the read-only connection must refuse a write")
+			assert.Contains(t, err.Error(), "readonly", "the refusal must be SQLite's read-only error")
+			require.NoError(t, ro.Close())
+
+			after, err := os.ReadFile(cfg.Path)
+			require.NoError(t, err)
+			assert.Equal(t, before, after, "the read-only open must leave the database file byte-identical")
+
+			if tc.encrypted {
+				_, err = OpenDBReadOnly(DBConfig{Path: cfg.Path})
+				require.Error(t, err, "an encrypted database must not open read-only without the key")
+				_, err = OpenDBReadOnly(DBConfig{Path: cfg.Path, EncryptDatabase: true, EncryptionKey: "another-key"})
+				require.Error(t, err, "an encrypted database must not open read-only with another key")
+			}
+		})
+	}
+
+	t.Run("missing file", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "absent.db")
+		_, err := OpenDBReadOnly(DBConfig{Path: path})
+		require.Error(t, err, "a read-only open of a missing file must fail")
+		_, statErr := os.Stat(path)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "a read-only open must not create the file")
+	})
+
+	t.Run("path that names no file", func(t *testing.T) {
+		t.Parallel()
+		_, err := OpenDBReadOnly(DBConfig{Path: ":memory:"})
+		require.Error(t, err, "an in-memory database has no file to open read-only")
+	})
 }

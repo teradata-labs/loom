@@ -230,6 +230,65 @@ func messagesFTSCurrent(ctx context.Context, q sqlQueryer) (bool, error) {
 	return messagesFTSTriggersCurrent(found), nil
 }
 
+// MessagesFTSPlan is what the session store will do to the message search
+// index of a database at its next open. InspectMessagesFTS returns it.
+type MessagesFTSPlan struct {
+	// Rebuild is true when the next open will replace the triggers, drop the
+	// index and fill it again from messages, with the write lock held.
+	Rebuild bool
+	// ReplaceTriggers is true when the next open will replace the triggers
+	// only: the index rows are keyed already.
+	ReplaceTriggers bool
+	// Messages is the number of rows the rebuild will index. It is 0 when
+	// Rebuild is false, and for a database that has no messages yet: the
+	// store prints no rebuild line for that one.
+	Messages int64
+}
+
+// InspectMessagesFTS reports what the next open of the session store will do
+// to the message search index of db, and changes nothing. It reads the three
+// trigger rows of sqlite_master and, when a rebuild is due, the number of
+// messages. db may be a read-only connection (OpenDBReadOnly).
+//
+// It decides with the functions ensureMessagesFTS decides with, in the same
+// order, so the two cannot disagree
+// (TestInspectMessagesFTS_AgreesWithTheUpgrade). backend.PreviewUpgrade calls
+// it for `looms upgrade --dry-run`.
+func InspectMessagesFTS(ctx context.Context, db *sql.DB) (MessagesFTSPlan, error) {
+	var plan MessagesFTSPlan
+	if db == nil {
+		return plan, errors.New("inspect the message search index: no database")
+	}
+
+	found, err := readMessagesFTSTriggers(ctx, db)
+	if err != nil {
+		return plan, err
+	}
+	if messagesFTSTriggersCurrent(found) {
+		return plan, nil
+	}
+	if messagesFTSTriggersKeyed(found) {
+		plan.ReplaceTriggers = true
+		return plan, nil
+	}
+	plan.Rebuild = true
+
+	// A database that no session store has opened has no messages table.
+	// The store creates it empty, so the rebuild will index nothing.
+	var tables int
+	if err := db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'").Scan(&tables); err != nil {
+		return plan, fmt.Errorf("failed to look for the messages table: %w", err)
+	}
+	if tables == 0 {
+		return plan, nil
+	}
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM messages").Scan(&plan.Messages); err != nil {
+		return plan, fmt.Errorf("failed to count the messages: %w", err)
+	}
+	return plan, nil
+}
+
 // messagesFTSTriggerCount returns how many of the three sync triggers exist,
 // with any definition. initSchema uses it after a failed upgrade: three means
 // the previous triggers are still in place and the index is still maintained.
