@@ -63,7 +63,7 @@ type HawkConfig struct {
 // PrivacyConfig controls what data is redacted before export.
 type PrivacyConfig struct {
 	// RedactCredentials drops attributes whose key names a credential (see
-	// isCredentialField) and redacts credentials found inside string values
+	// isCredentialPair) and redacts credentials found inside string values
 	// and event attributes.
 	RedactCredentials bool
 

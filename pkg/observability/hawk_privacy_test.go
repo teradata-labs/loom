@@ -50,6 +50,10 @@ func TestHawkExportCredentialKeysAndTokenCounters(t *testing.T) {
 	credentials := []string{"accessToken", "refreshToken", "SessionToken", "authToken", "XApiKey",
 		"oauth_token_value", "access_token_value", "tokenValue", "token_value"}
 	counters := []string{"maxTokens", "inputTokenCount", "max_tokens"}
+	// Counter names whose value is not a count. The exemption for a counter
+	// name used to look at the name alone; this test set the counters above
+	// to "opaque" and expected them to be exported.
+	counterSecrets := []string{"read_tokens", "write_tokens", "input_tokens", "token_count", "llm.tokens.input"}
 	_, span := tracer.StartSpan(context.Background(), "hawk.privacy")
 	event := make(map[string]interface{})
 	for _, key := range credentials {
@@ -57,6 +61,10 @@ func TestHawkExportCredentialKeysAndTokenCounters(t *testing.T) {
 		event[key] = "opaque"
 	}
 	for _, key := range counters {
+		span.SetAttribute(key, 4096)
+		event[key] = 4096
+	}
+	for _, key := range counterSecrets {
 		span.SetAttribute(key, "opaque")
 		event[key] = "opaque"
 	}
@@ -72,7 +80,10 @@ func TestHawkExportCredentialKeysAndTokenCounters(t *testing.T) {
 			assert.NotContains(t, attrs, key)
 		}
 		for _, key := range counters {
-			assert.Equal(t, "opaque", attrs[key], key)
+			assert.EqualValues(t, 4096, attrs[key], key)
+		}
+		for _, key := range counterSecrets {
+			assert.NotContains(t, attrs, key)
 		}
 	}
 }
@@ -386,7 +397,10 @@ func TestHawkTracer_CredentialKeyPatterns(t *testing.T) {
 		{"database", "database_name", false},
 		{"service", "service_url", false},
 		{"metadata", "request_metadata", false},
+		// A token counter is kept for a count and removed for anything
+		// else (see isCredentialPair).
 		{"token counter", "max_tokens", false},
+		{"token counter, not a count", "max_tokens", true},
 	}
 
 	for _, tt := range tests {
@@ -399,9 +413,13 @@ func TestHawkTracer_CredentialKeyPatterns(t *testing.T) {
 				},
 			}
 
+			var value interface{} = "some_value"
+			if tt.name == "token counter" {
+				value = 4096
+			}
 			span := &Span{
 				Attributes: map[string]interface{}{
-					tt.key: "some_value",
+					tt.key: value,
 				},
 			}
 
