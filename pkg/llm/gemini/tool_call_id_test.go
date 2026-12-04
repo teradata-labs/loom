@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/teradata-labs/loom/pkg/llm"
+	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/types"
 )
 
@@ -307,21 +309,138 @@ func TestConvertMessages_ToolResultsGoUnderTheirFunctionName(t *testing.T) {
 				{Kind: "response", Name: "rows"}, {Kind: "response", Name: "rows"}, {Kind: "response", Name: "srv_count"},
 			},
 		},
-		{
-			name: "no call with the id is in the history: the id stands for the name",
-			messages: []types.Message{
-				result("rows"), result("srv:count"),
-			},
-			want: []wirePart{
-				{Kind: "response", Name: "rows"}, {Kind: "response", Name: "srv_count"},
-			},
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			contents := convertMessages(tt.messages)
+			contents := convertMessages(tt.messages, nil)
 			assert.Equal(t, tt.want, wireParts(contents), "each call and each result carries its function name")
+		})
+	}
+}
+
+// TestConvertMessages_AResultWithNoCallInTheHistory pins what a tool result
+// is sent as when no call with its id is in the history. A message holds no
+// tool name of its own, so the id is the only source of one.
+//
+// A session stored before calls had their own ids holds the tool name as the
+// id. Such an id is the name of a function this request declares; the result
+// goes back as a function response under that name, as before. Any other id
+// (one the client made, one of another provider, none) names no function. A
+// function response needs a function name, and the id would be a name that
+// no declaration and no call in the request carries. The result then goes
+// back as text in a user turn, with its content whole.
+func TestConvertMessages_AResultWithNoCallInTheHistory(t *testing.T) {
+	t.Parallel()
+	declared := map[string]string{"rows": "rows", "srv_count": "srv:count"}
+	type sent struct {
+		Role, FunctionName, Text string
+	}
+	tests := []struct {
+		name     string
+		id       string
+		declared map[string]string
+		want     sent
+	}{
+		{name: "old-style name id of a declared function", id: "rows", declared: declared, want: sent{Role: "function", FunctionName: "rows"}},
+		{name: "old-style MCP name id of a declared function", id: "srv:count", declared: declared, want: sent{Role: "function", FunctionName: "srv_count"}},
+		{name: "name of a function this request does not declare", id: "gone", declared: declared, want: sent{Role: "user", Text: "Tool result: done"}},
+		{name: "old-style name id, the request declares no function", id: "rows", declared: nil, want: sent{Role: "user", Text: "Tool result: done"}},
+		{name: "an id the client made", id: llm.MintedToolCallIDPrefix + "000000000000000000000001", declared: declared, want: sent{Role: "user", Text: "Tool result: done"}},
+		{name: "an Anthropic id", id: "toolu_01A09q90qw90lq917835lq9", declared: declared, want: sent{Role: "user", Text: "Tool result: done"}},
+		{name: "no id", id: "", declared: declared, want: sent{Role: "user", Text: "Tool result: done"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			contents := convertMessages([]types.Message{
+				{Role: "user", Content: "go"},
+				{Role: "tool", ToolUseID: tt.id, Content: "done"},
+			}, tt.declared)
+			require.Len(t, contents, 2, "the user turn and the tool result are both sent")
+			require.Len(t, contents[1].Parts, 1, "the tool result is one part")
+			part := contents[1].Parts[0]
+			got := sent{Role: contents[1].Role, Text: part.Text}
+			if part.FunctionResponse != nil {
+				got.FunctionName = part.FunctionResponse.Name
+				assert.Equal(t, map[string]interface{}{"result": "done"}, part.FunctionResponse.Response, "the result content is whole")
+			}
+			assert.Equal(t, tt.want, got, "the result goes back under a declared function name, or as text")
+
+			wire, err := json.Marshal(GenerateContentRequest{Contents: contents})
+			require.NoError(t, err, "the request marshals")
+			parts, err := FunctionPartsOnTheWire(wire)
+			require.NoError(t, err, "the request parses")
+			for i, p := range parts {
+				name, _ := p["name"].(string)
+				assert.Contains(t, declared, name, "function part %d carries a name that is no declared function: %s", i, wire)
+			}
+			if tt.want.FunctionName == "" && tt.id != "" {
+				assert.NotContains(t, string(wire), tt.id, "the id is nowhere in the request: %s", wire)
+			}
+		})
+	}
+}
+
+// TestClient_AResultWithNoCallUsesTheFunctionsOfItsRequest pins, on both
+// paths, that the client hands the functions it declares in a request to the
+// message conversion of that same request: an old-style result with no call
+// in the history goes back under the declared function name, and a result
+// whose id is a made one goes back as text.
+func TestClient_AResultWithNoCallUsesTheFunctionsOfItsRequest(t *testing.T) {
+	t.Parallel()
+	tool := &mockShuttleTool{
+		name:        "srv:count",
+		description: "Count the rows",
+		schema:      &shuttle.JSONSchema{Type: "object", Properties: map[string]*shuttle.JSONSchema{"q": {Type: "string"}}},
+	}
+	for _, streaming := range []bool{false, true} {
+		name := "unary"
+		if streaming {
+			name = "streaming"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bodies := make(chan []byte, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("the request body cannot be read: %v", err)
+				}
+				bodies <- body
+				if strings.Contains(r.URL.Path, ":streamGenerateContent") {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+			}))
+			t.Cleanup(server.Close)
+			client := NewClient(Config{APIKey: "test-key", Model: "gemini-3-flash-preview"})
+			client.httpClient.Transport = &mockTransport{baseURL: server.URL, original: http.DefaultTransport}
+
+			messages := []types.Message{
+				{Role: "user", Content: "go"},
+				{Role: "tool", ToolUseID: "srv:count", Content: "three"},
+				{Role: "tool", ToolUseID: llm.MintedToolCallIDPrefix + "000000000000000000000001", Content: "four"},
+			}
+			var err error
+			if streaming {
+				_, err = client.ChatStream(context.Background(), messages, []shuttle.Tool{tool}, nil)
+			} else {
+				_, err = client.Chat(context.Background(), messages, []shuttle.Tool{tool})
+			}
+			require.NoError(t, err, "the scripted request succeeds")
+
+			var req GenerateContentRequest
+			require.NoError(t, json.Unmarshal(<-bodies, &req), "the request parses")
+			require.Len(t, req.Contents, 3, "the user turn and both results are sent")
+			require.NotNil(t, req.Contents[1].Parts[0].FunctionResponse, "the old-style result is a function response")
+			assert.Equal(t, "srv_count", req.Contents[1].Parts[0].FunctionResponse.Name, "the old-style result goes back under the declared function name")
+			assert.Nil(t, req.Contents[2].Parts[0].FunctionResponse, "the result with a made id is no function response")
+			assert.Equal(t, "user", req.Contents[2].Role, "the result with a made id is sent in a user turn")
+			assert.Equal(t, "Tool result: four", req.Contents[2].Parts[0].Text, "the result with a made id is sent as text, whole")
 		})
 	}
 }
@@ -356,7 +475,7 @@ func TestConvertMessages_NoCallIDIsSentToGemini(t *testing.T) {
 					{ID: tt.id, Name: tt.toolName, Input: map[string]interface{}{"q": "1"}, ThoughtSignature: "sig"},
 				}},
 				{Role: "tool", ToolUseID: tt.id, Content: "done"},
-			})
+			}, nil)
 			wire, err := json.Marshal(GenerateContentRequest{Contents: contents})
 			require.NoError(t, err, "the request marshals")
 
@@ -425,7 +544,7 @@ func TestConvertMessages_ToolResultNameIsSanitized(t *testing.T) {
 				{Role: "user", Content: "go"},
 				{Role: "assistant", ToolCalls: []types.ToolCall{{ID: tt.toolName, Name: tt.toolName, Input: map[string]interface{}{"q": "1"}}}},
 				{Role: "tool", ToolUseID: tt.toolName, Content: "done"},
-			})
+			}, nil)
 			calls, responses := functionParts(t, contents)
 			require.Len(t, calls, 1, "the conversation has one function call")
 			require.Len(t, responses, 1, "the conversation has one function response")

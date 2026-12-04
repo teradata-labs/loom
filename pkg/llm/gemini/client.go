@@ -26,6 +26,8 @@ import (
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/catalog"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
@@ -113,9 +115,6 @@ func (c *Client) Model() string {
 
 // Chat sends a conversation to Google Gemini and returns the response.
 func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
-	// Convert messages to Gemini format
-	contents := convertMessages(messages)
-
 	// Convert tools to Gemini format
 	var functionDeclarations []FunctionDeclaration
 	nameMap := make(map[string]string) // per request: the client is shared across sessions
@@ -126,6 +125,10 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 			return nil, err
 		}
 	}
+
+	// Convert messages to Gemini format. The declared functions come first:
+	// convertMessages needs them for a tool result whose call is gone.
+	contents := convertMessages(messages, nameMap)
 
 	// Build request
 	req := &GenerateContentRequest{
@@ -408,15 +411,28 @@ func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
 
 // Conversion helpers
 
+// orphanToolResultPrefix starts the text that carries a tool result with no
+// function name (see convertMessages). The Ollama client labels a tool result
+// it sends as text the same way.
+const orphanToolResultPrefix = "Tool result: "
+
 // convertMessages converts the conversation to Gemini contents. Chat and
 // ChatStream call it for every request.
 //
 // A tool result goes back as a function response under the name of the
-// function its call named. The result row holds only the tool use id, so the
-// walk records each assistant row's calls by id and a later tool row looks
-// its call up. A tool row whose id names no call in the history falls back to
-// the id as the name: a session stored before calls had their own ids holds
-// the tool name there.
+// function its call named. The result row holds only the tool use id (a
+// message has no tool name of its own), so the walk records each assistant
+// row's calls by id and a later tool row looks its call up.
+//
+// A tool row whose id names no call in the history is sent in one of two
+// ways. A session stored before calls had their own ids holds the tool name
+// as the id: when the id, sanitized, is a function in declared (this
+// request's function declarations, sanitized name to tool name, from
+// convertTools), the result goes back as a function response under it, as
+// before. Otherwise nothing names the function, and the result goes back as
+// text in a user turn (orphanToolResultPrefix and the content). Before calls
+// had their own ids the client sent the id as the function name in every
+// case; with a made id that would be a name of no declared function.
 //
 // No call id is sent, on a function call or on a function response, whatever
 // its origin (this client, another provider). The id is the key of the name
@@ -424,7 +440,7 @@ func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
 // began on another provider holds that provider's ids, and whether Gemini
 // accepts an id it did not issue is not verified; a refusal would fail every
 // later request of the session.
-func convertMessages(messages []llmtypes.Message) []Content {
+func convertMessages(messages []llmtypes.Message, declared map[string]string) []Content {
 	var contents []Content
 	// callNames is the declared (sanitized) function name of the call each
 	// tool use id names so far in the walk. A later assistant row replaces an
@@ -526,9 +542,28 @@ func convertMessages(messages []llmtypes.Message) []Content {
 			name, found := callNames[msg.ToolUseID]
 			if !found {
 				// No call with this id is in the history. In a session stored
-				// before calls had their own ids, the id is the tool name.
-				// Send it as a call is sent: the API takes no colon in a name.
-				name = llm.SanitizeToolName(msg.ToolUseID)
+				// before calls had their own ids, the id is the tool name;
+				// it is one when, sanitized as a call's name is, it names a
+				// function this request declares.
+				if oldStyle := llm.SanitizeToolName(msg.ToolUseID); oldStyle != "" {
+					if _, isDeclared := declared[oldStyle]; isDeclared {
+						name, found = oldStyle, true
+					}
+				}
+			}
+			if !found {
+				// Nothing names the function: the message holds no tool name,
+				// and the id is one the client made, one of another provider,
+				// or empty. A function response under the id would carry a
+				// name that no declaration and no call of this request has.
+				// Send the result as text, whole, so the model still has it.
+				zap.L().Warn("gemini: a tool result names no call in the history and no declared function; sending it as text",
+					zap.String("tool_use_id", msg.ToolUseID))
+				contents = append(contents, Content{
+					Role:  "user",
+					Parts: []Part{{Text: orphanToolResultPrefix + msg.Content}},
+				})
+				continue
 			}
 			contents = append(contents, Content{
 				Role: "function", // Gemini uses "function" for tool results
@@ -715,8 +750,9 @@ func geminiSchemaFormat(schemaType, format string) string {
 func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	tools []shuttle.Tool, tokenCallback llmtypes.TokenCallback) (*llmtypes.LLMResponse, error) {
 
-	// 1. Build request body (reuse existing message and tool conversion)
-	contents := convertMessages(messages)
+	// 1. Build request body (reuse existing message and tool conversion).
+	// The declared functions come first: convertMessages needs them for a
+	// tool result whose call is gone.
 	var functionDeclarations []FunctionDeclaration
 	nameMap := make(map[string]string) // per request: the client is shared across sessions
 	if len(tools) > 0 {
@@ -726,6 +762,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			return nil, err
 		}
 	}
+	contents := convertMessages(messages, nameMap)
 
 	req := &GenerateContentRequest{
 		Contents: contents,
