@@ -995,3 +995,139 @@ func TestMessagesFTS_FailedUpgradeThenMigrate(t *testing.T) {
 	require.NoError(t, migrator.MigrateUp(ctx), "Migrate must succeed after the upgrade")
 	assertFTSTriggersKeyed(t, again.db)
 }
+
+// ftsScores returns the BM25 score of each index row that matches term, in
+// rowid order.
+func ftsScores(t *testing.T, db *sql.DB, term string) []float64 {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(),
+		"SELECT bm25(messages_fts5) FROM messages_fts5 WHERE content MATCH ? ORDER BY rowid", term)
+	require.NoError(t, err, "scores for %q", term)
+	defer func() { _ = rows.Close() }()
+	scores := []float64{}
+	for rows.Next() {
+		var score float64
+		require.NoError(t, rows.Scan(&score))
+		scores = append(scores, score)
+	}
+	require.NoError(t, rows.Err())
+	return scores
+}
+
+// TestMessagesFTS_RebuildReordersEquallyScoredHits pins the sentence in
+// CHANGELOG.md and docs/architecture/memory-systems.md about search order:
+// the rebuild keeps the set of hits, and it can change the order of hits
+// with equal scores, in any database in which a message was updated on the
+// old triggers. No backfill and no stale index row is needed for that.
+//
+// Two messages have the same BM25 score for the term (the same number of
+// tokens, the term once in each). On the old triggers the first one is
+// updated the way a fold or a task attribution updates it (the statements of
+// MarkMessagesFolded and of the task attribution in session_timeline.go),
+// which moves its index row to a new rowid, behind the row of the second
+// message. FTS5 returns equal scores in rowid order, so the search returns
+// the second message first, and a search with LIMIT 1 returns only the
+// second. After the rebuild rowid = id, the first message is first again,
+// and LIMIT 1 returns the first.
+//
+// The case with no update is the control: there the order is the same before
+// and after the rebuild, so the update is what changes it.
+func TestMessagesFTS_RebuildReordersEquallyScoredHits(t *testing.T) {
+	t.Parallel()
+	const (
+		alpha = "quartz ledger alpha"
+		beta  = "quartz ledger beta"
+	)
+	cases := []struct {
+		name string
+		// update runs on the old triggers with the id of the first message.
+		update     string
+		wantBefore []string
+		wantAfter  []string
+	}{
+		{
+			name:       "no message updated on the old triggers",
+			wantBefore: []string{alpha, beta},
+			wantAfter:  []string{alpha, beta},
+		},
+		{
+			name:       "fold on the old triggers",
+			update:     "UPDATE messages SET folded = 1 WHERE id = ?",
+			wantBefore: []string{beta, alpha},
+			wantAfter:  []string{alpha, beta},
+		},
+		{
+			name:       "task attribution on the old triggers",
+			update:     "UPDATE messages SET task_id = 'task-1' WHERE id = ?",
+			wantBefore: []string{beta, alpha},
+			wantAfter:  []string{alpha, beta},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			const sessionID = "fts-tie-session"
+			path := filepath.Join(t.TempDir(), "fts.db")
+
+			search := func(store *SessionStore, limit int) []string {
+				t.Helper()
+				msgs, err := store.SearchMessages(ctx, sessionID, "ledger", limit)
+				require.NoError(t, err, "SearchMessages must run")
+				out := make([]string, 0, len(msgs))
+				for _, m := range msgs {
+					out = append(out, m.Content)
+				}
+				return out
+			}
+
+			// A database as an earlier build left it: the old triggers, and
+			// every index row written through them. No backfill ran and no
+			// index row is stale.
+			legacy, err := NewSessionStoreWithConfig(DBConfig{Path: path}, observability.NewNoOpTracer())
+			require.NoError(t, err, "the session store must open")
+			t.Cleanup(func() { _ = legacy.Close() })
+			_, err = legacy.db.ExecContext(ctx, legacyMessagesFTSSchema)
+			require.NoError(t, err, "the legacy index and triggers must install")
+			require.NoError(t, legacy.SaveSession(ctx, &Session{
+				ID:        sessionID,
+				Context:   map[string]interface{}{},
+				CreatedAt: time.Now(),
+				UpdatedAt: time.Now(),
+			}), "the session must save")
+			first := &Message{Role: "user", Content: alpha, Timestamp: time.Now()}
+			require.NoError(t, legacy.SaveMessage(ctx, sessionID, first, true), "the first message must save")
+			second := &Message{Role: "assistant", Content: beta, Timestamp: time.Now()}
+			require.NoError(t, legacy.SaveMessage(ctx, sessionID, second, false), "the second message must save")
+			if tc.update != "" {
+				_, err = legacy.db.ExecContext(ctx, tc.update, first.ID)
+				require.NoError(t, err, "the update on the old triggers must run")
+			}
+			require.Equal(t, 2, ftsCount(t, legacy.db, "SELECT COUNT(*) FROM messages_fts5"),
+				"the legacy index must hold one row for each message: no stale row")
+			scores := ftsScores(t, legacy.db, "ledger")
+			require.Len(t, scores, 2, "both messages must match the term")
+			require.Equal(t, scores[0], scores[1], "the two messages must have the same score, or the test is not about ties")
+
+			before := search(legacy, 2)
+			beforeTop := search(legacy, 1)
+			require.NoError(t, legacy.Close(), "the legacy database must close")
+
+			// The open by the current code rebuilds the index.
+			store := openFTSStore(t, path)
+			assertFTSTriggersKeyed(t, store.db)
+			assertFTSKeyed(t, store.db)
+			scores = ftsScores(t, store.db, "ledger")
+			require.Len(t, scores, 2, "both messages must match the term after the rebuild")
+			require.Equal(t, scores[0], scores[1], "the two messages must have the same score after the rebuild")
+			after := search(store, 2)
+			afterTop := search(store, 1)
+
+			assert.ElementsMatch(t, before, after, "the rebuild must not change which messages a search finds")
+			assert.Equal(t, tc.wantBefore, before, "order of the equally scored hits on the old triggers")
+			assert.Equal(t, tc.wantAfter, after, "order of the equally scored hits after the rebuild")
+			assert.Equal(t, tc.wantBefore[:1], beforeTop, "the one hit a limited search returns on the old triggers")
+			assert.Equal(t, tc.wantAfter[:1], afterTop, "the one hit a limited search returns after the rebuild")
+		})
+	}
+}

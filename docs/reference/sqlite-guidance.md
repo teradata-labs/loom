@@ -318,6 +318,7 @@ CREATE INDEX idx_artifacts_session ON artifacts(session_id);
 - **The write lock.** The store holds the write lock of the database file for the whole rebuild. Other processes that write to the same file wait, and a writer that has waited for its busy timeout (5 s) fails with `database is locked`. Start the new build while no other process writes to the file.
 - **No setting and no progress.** No setting postpones or skips the rebuild. The start prints nothing until the rebuild is done.
 - **If it fails** (the disk is full, or another process holds the write lock for more than 5 s): the earlier triggers and index stay, the server starts, and it logs `message search index upgrade failed` (also `WARNING: message search index upgrade failed (non-fatal): ...` on stderr). Search works. Folds and other updates and deletes of messages stay slow in a large database. The next start tries again.
+- **Search results.** A search finds the same messages after the rebuild. Hits with equal scores can come back in a different order, and a search with a limit can return a different one of several equally scored messages. This applies to every database in which a message was updated (a fold, a task attribution, a tool-result rewrite) before the rebuild; the cause is in `docs/architecture/memory-systems.md`.
 - **Later starts** read three rows of `sqlite_master` and do not rebuild.
 - **A database that only the migrator opens** (`loom decision replay` on a file that no build with the keyed index has opened) keeps the earlier triggers until a session store opens it.
 
