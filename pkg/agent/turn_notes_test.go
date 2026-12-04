@@ -471,17 +471,19 @@ func TestTurnNotes_ToolBudgetReminderOncePerTurnInLoop(t *testing.T) {
 	assert.Equal(t, 1, rows)
 }
 
-// TestTransientTail_CountedInReliefEstimate (review Q1, agent level): the
-// caller tail is sampled once per provider call and made pending for the
-// relief pass before the send, and pinning at the send clears it — the tail
-// counts once as pending, then as a compiled message. Since fn now runs once
+// TestTransientTail_NothingPendingAcrossSends (review round 8, Q10 — was
+// CountedInReliefEstimate, a name this test never earned): the caller tail
+// is sampled once per provider call and made pending for the relief pass
+// before the send, and pinning at the send clears it. Since fn now runs once
 // per provider call, before SetTransientTail, it observes an empty pending
-// tail on every call: nothing is left pending across sends. The
-// estimate-counts-the-pending-tail property itself is pinned at unit level
-// (TestPinTurnNotes_PendingTailSkipsPinnedNotes,
-// TestPinTurnNotes_TailOncePerValuePerTurn) and for the shared SetTransientTail
-// seam by TestTurnNotes_ReliefCountsRecallNoteBeforeFirstSend.
-func TestTransientTail_CountedInReliefEstimate(t *testing.T) {
+// tail on every call. The estimate-counts-the-pending-tail property is
+// proved by TestTransientTail_TailPushesReliefOverTheMark — dropping the
+// tail from the loop's SetTransientTail fails both its subtests while this
+// test still passes — and pinned at unit level by
+// TestPinTurnNotes_PendingTailSkipsPinnedNotes,
+// TestPinTurnNotes_TailOncePerValuePerTurn and, for the shared
+// SetTransientTail seam, TestTurnNotes_ReliefCountsRecallNoteBeforeFirstSend.
+func TestTransientTail_NothingPendingAcrossSends(t *testing.T) {
 	sid := "tail_relief"
 	var seg *SegmentedMemory
 	var pendingAtFn []string
@@ -739,4 +741,61 @@ func TestPinTurnNotes_ResendWithChangedTailPinsNewNote(t *testing.T) {
 	// Another resend with unchanged text sends nothing again.
 	sm.PinTurnNotes(TurnReminder{Text: "tail two"})
 	assert.Len(t, notes(), 2, "an unchanged resend is deduped by text")
+}
+
+// TestTransientTail_ResendReusesTheSampledValue (review round 8, Q9): the
+// loop samples fn once per iteration and the context-too-long resend pins
+// the sampled value again — a pin without a new row always repeats the
+// value already on the request. That is what makes the X-then-Y-then-X
+// chain the same-arrivals dedupe trims (PinTurnNotes called directly with
+// no new row between pins) unreachable from the loop: a changed value only
+// ever arrives with a new row in between, where the dedupe admits it
+// (TestPinTurnNotes_TailOncePerValuePerTurn). Re-sampling fn on the resend
+// fails this test: the resend would pin a second, different note.
+func TestTransientTail_ResendReusesTheSampledValue(t *testing.T) {
+	ctx := context.Background()
+	sm := NewSegmentedMemory("ROM", 200000, 20000)
+	sm.AddMessage(ctx, Message{Role: "user", Content: "q1", Turn: 1})
+
+	fnCalls := 0
+	llm := &tailReliefLLM{toolCalls: 1, refuseOnce: true}
+	ag := reliefSeamAgent(t, llm, "s-tail-resend", sm,
+		WithTransientTail(func(context.Context) string {
+			fnCalls++
+			return fmt.Sprintf("tail sample #%d", fnCalls)
+		}))
+	ag.config.MaxTurns = 1
+	ag.RegisterTool(namedStubTool{name: "probe"})
+
+	_, err := ag.Chat(context.Background(), "s-tail-resend", "go")
+	require.NoError(t, err)
+
+	// One sample per iteration: the refused send and its resend share the
+	// second sample; the resend did not call fn again.
+	assert.Equal(t, 2, fnCalls,
+		"fn runs once per provider call; the resend reuses the sampled value")
+
+	llm.mu.Lock()
+	defer llm.mu.Unlock()
+	var asks [][]llmtypes.Message
+	for _, call := range llm.calls {
+		if promptHas(call, "You must provide your final answer NOW") {
+			asks = append(asks, call)
+		}
+	}
+	require.Len(t, asks, 2, "the refused synthesis send is followed by one resend")
+
+	tailNotes := func(msgs []llmtypes.Message) []string {
+		var out []string
+		for _, m := range msgs {
+			if IsSystemReminder(m) && strings.Contains(m.Content, "tail sample #") {
+				out = append(out, m.Content)
+			}
+		}
+		return out
+	}
+	first, resend := tailNotes(asks[0]), tailNotes(asks[1])
+	require.NotEmpty(t, first, "the refused send carries the tail note")
+	assert.Equal(t, first, resend,
+		"the resend pins the same sampled value: no new note, no changed value")
 }
