@@ -1999,15 +1999,12 @@ func hasTextBlock(blocks []ContentBlock) bool {
 
 // maxPreviewLen is the maximum number of runes recorded in span preview attributes
 // to avoid bloating OTLP traces with large message bodies.
-const maxPreviewLen = 200
+const maxPreviewLen = observability.DefaultMaxContentLength
 
-// truncatePreview returns up to maxPreviewLen runes of s, appending "…" when truncated.
+// truncatePreview redacts credentials and PII before bounding s to maxPreviewLen
+// runes, so sensitive values crossing the truncation edge do not leak fragments.
 func truncatePreview(s string) string {
-	runes := []rune(s)
-	if len(runes) <= maxPreviewLen {
-		return s
-	}
-	return string(runes[:maxPreviewLen]) + "…"
+	return observability.RedactPreview(s)
 }
 
 // chat runs the full conversation lifecycle — span setup, user-message

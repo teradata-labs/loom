@@ -809,8 +809,10 @@ The shipped entry points do not turn Hawk redaction on. `looms serve` and
 `NewAutoSelectTracer` in service mode without `AutoSelectConfig.Privacy`
 build `HawkConfig` with no `PrivacyConfig`, so `RedactCredentials` and
 `RedactPII` are both false and Hawk export from these binaries is not
-redacted. The Hawk behaviour described above applies only to code that sets
-`HawkConfig.Privacy` itself.
+redacted (reconciling older architecture docs and deciding whether shipped
+Hawk entry points should enable `PrivacyConfig` is tracked in
+[#716](https://github.com/teradata-labs/loom/issues/716)). The Hawk behaviour
+described above applies only to code that sets `HawkConfig.Privacy` itself.
 
 Value patterns include `name=value` and `name: value` pairs anywhere in text,
 including after an earlier `label:` clause (`auth failed: password=…`), and
@@ -829,6 +831,8 @@ once per name. Before this, 16 KB of such a chain took about 1.3 s on the
 span-end path.
 
 `AllowedAttributes` bypasses both rules for the named span or event attribute.
+It is currently programmatic-only; exposing an allow-list key in `looms.yaml`
+is tracked in [#717](https://github.com/teradata-labs/loom/issues/717).
 Resource attributes are outside this pass. `looms serve` enables both flags;
 auto-selection enables both when its privacy setting is omitted. A directly
 constructed `OTelConfig` uses its supplied flags, whose zero values are false.
@@ -846,8 +850,13 @@ it returns `[REDACTED]` for the whole input. Bounding the window limits preview
 work independently of the remaining document length. An unfinished recognized
 credential value at the window edge is conservatively removed.
 
-Callers must explicitly use these helpers; existing agent and LLM preview
-callers currently truncate before export instead. The planned input/output
+The `pkg/agent` (`message.preview`, `response.preview`, `recall.query`) and
+`pkg/llm` (`message.preview`, `response.preview`, and the `llm.thinking` event
+`content`) preview call sites use `RedactPreview` before truncating so values
+crossing the 200-rune edge are not cut into unredacted fragments and
+`llm.thinking` event content stays bounded (`llm.thinking.length` records the
+full byte length). Other record-time truncation sites (such as
+`turn.llm_response`) still truncate before export; the planned input/output
 instrumentation in [#645](https://github.com/teradata-labs/loom/issues/645)
 will use the helpers. Export-time redaction does not rewrite the local
 `eval_runs` record or automatically protect other stores. `GetTrace` does not
