@@ -581,6 +581,20 @@ message MemoryCompressionConfig {
   // alike; the fold summarises everything before them. It is also the top rung
   // of the pressure ladder. 0 means the default, 16.
   int32 protected_recent_turns = 7;
+
+  // Turns the automatic fold off for this agent. The default, false, keeps it
+  // on, so a config that does not set the field behaves as before.
+  //
+  // When true, loom does not fold on its own: the turn does not ask the model
+  // for a fold when the estimate reaches critical_threshold_percent, and a
+  // prompt the provider refuses as too long gets no relief pass. The turn
+  // then ends with the recoverable context_exhausted error, unless the step
+  // in flight has results: those are replaced with a note and sent once more.
+  //
+  // It does not change the step check that keeps one step's results inside
+  // the provider's window, a compaction the caller asks for (CompactSession),
+  // or how a session that already holds folds is loaded.
+  bool disable_auto_fold = 9;
 }
 
 // BehaviorConfig defines agent behavior constraints

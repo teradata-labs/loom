@@ -53,21 +53,27 @@ const (
 	ExecutionStage_EXECUTION_STAGE_SELF_CORRECTION   ExecutionStage = 6
 	ExecutionStage_EXECUTION_STAGE_COMPLETED         ExecutionStage = 7
 	ExecutionStage_EXECUTION_STAGE_FAILED            ExecutionStage = 8
+	// The agent folded its context during the turn: the settled past is now a
+	// summary. One message is sent for each fold that was applied, when it is
+	// applied; message gives its number in the turn and the estimated context
+	// size after it. The turn goes on with the next stage.
+	ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD ExecutionStage = 10
 )
 
 // Enum value maps for ExecutionStage.
 var (
 	ExecutionStage_name = map[int32]string{
-		0: "EXECUTION_STAGE_UNSPECIFIED",
-		1: "EXECUTION_STAGE_PATTERN_SELECTION",
-		2: "EXECUTION_STAGE_SCHEMA_DISCOVERY",
-		3: "EXECUTION_STAGE_LLM_GENERATION",
-		4: "EXECUTION_STAGE_TOOL_EXECUTION",
-		9: "EXECUTION_STAGE_HUMAN_IN_THE_LOOP",
-		5: "EXECUTION_STAGE_GUARDRAIL_CHECK",
-		6: "EXECUTION_STAGE_SELF_CORRECTION",
-		7: "EXECUTION_STAGE_COMPLETED",
-		8: "EXECUTION_STAGE_FAILED",
+		0:  "EXECUTION_STAGE_UNSPECIFIED",
+		1:  "EXECUTION_STAGE_PATTERN_SELECTION",
+		2:  "EXECUTION_STAGE_SCHEMA_DISCOVERY",
+		3:  "EXECUTION_STAGE_LLM_GENERATION",
+		4:  "EXECUTION_STAGE_TOOL_EXECUTION",
+		9:  "EXECUTION_STAGE_HUMAN_IN_THE_LOOP",
+		5:  "EXECUTION_STAGE_GUARDRAIL_CHECK",
+		6:  "EXECUTION_STAGE_SELF_CORRECTION",
+		7:  "EXECUTION_STAGE_COMPLETED",
+		8:  "EXECUTION_STAGE_FAILED",
+		10: "EXECUTION_STAGE_CONTEXT_FOLD",
 	}
 	ExecutionStage_value = map[string]int32{
 		"EXECUTION_STAGE_UNSPECIFIED":       0,
@@ -80,6 +86,7 @@ var (
 		"EXECUTION_STAGE_SELF_CORRECTION":   6,
 		"EXECUTION_STAGE_COMPLETED":         7,
 		"EXECUTION_STAGE_FAILED":            8,
+		"EXECUTION_STAGE_CONTEXT_FOLD":      10,
 	}
 )
 
@@ -12642,7 +12649,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\vtotal_users\x18\x04 \x01(\x05R\n" +
 	"totalUsers\x12$\n" +
 	"\x0etotal_cost_usd\x18\x05 \x01(\x01R\ftotalCostUsd\x12!\n" +
-	"\ftotal_tokens\x18\x06 \x01(\x03R\vtotalTokens*\xf2\x02\n" +
+	"\ftotal_tokens\x18\x06 \x01(\x03R\vtotalTokens*\x94\x03\n" +
 	"\x0eExecutionStage\x12\x1f\n" +
 	"\x1bEXECUTION_STAGE_UNSPECIFIED\x10\x00\x12%\n" +
 	"!EXECUTION_STAGE_PATTERN_SELECTION\x10\x01\x12$\n" +
@@ -12653,7 +12660,9 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x1fEXECUTION_STAGE_GUARDRAIL_CHECK\x10\x05\x12#\n" +
 	"\x1fEXECUTION_STAGE_SELF_CORRECTION\x10\x06\x12\x1d\n" +
 	"\x19EXECUTION_STAGE_COMPLETED\x10\a\x12\x1a\n" +
-	"\x16EXECUTION_STAGE_FAILED\x10\b*\x8a\x01\n" +
+	"\x16EXECUTION_STAGE_FAILED\x10\b\x12 \n" +
+	"\x1cEXECUTION_STAGE_CONTEXT_FOLD\x10\n" +
+	"*\x8a\x01\n" +
 	"\x0fStorageLocation\x12 \n" +
 	"\x1cSTORAGE_LOCATION_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17STORAGE_LOCATION_MEMORY\x10\x01\x12\x19\n" +

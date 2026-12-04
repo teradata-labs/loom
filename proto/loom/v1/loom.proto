@@ -1037,6 +1037,11 @@ enum ExecutionStage {
   EXECUTION_STAGE_SELF_CORRECTION = 6;
   EXECUTION_STAGE_COMPLETED = 7;
   EXECUTION_STAGE_FAILED = 8;
+  // The agent folded its context during the turn: the settled past is now a
+  // summary. One message is sent for each fold that was applied, when it is
+  // applied; message gives its number in the turn and the estimated context
+  // size after it. The turn goes on with the next stage.
+  EXECUTION_STAGE_CONTEXT_FOLD = 10;
 }
 
 // ExecutionResult contains domain-specific execution results.

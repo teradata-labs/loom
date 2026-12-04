@@ -5813,10 +5813,11 @@
         "EXECUTION_STAGE_GUARDRAIL_CHECK",
         "EXECUTION_STAGE_SELF_CORRECTION",
         "EXECUTION_STAGE_COMPLETED",
-        "EXECUTION_STAGE_FAILED"
+        "EXECUTION_STAGE_FAILED",
+        "EXECUTION_STAGE_CONTEXT_FOLD"
       ],
       "default": "EXECUTION_STAGE_UNSPECIFIED",
-      "description": "ExecutionStage enum for tracking progress.\n\n - EXECUTION_STAGE_HUMAN_IN_THE_LOOP: Waiting for human response"
+      "description": "ExecutionStage enum for tracking progress.\n\n - EXECUTION_STAGE_HUMAN_IN_THE_LOOP: Waiting for human response\n - EXECUTION_STAGE_CONTEXT_FOLD: The agent folded its context during the turn: the settled past is now a\nsummary. One message is sent for each fold that was applied, when it is\napplied; message gives its number in the turn and the estimated context\nsize after it. The turn goes on with the next stage."
     },
     "v1ForkJoinPattern": {
       "type": "object",
@@ -7331,6 +7332,10 @@
           "type": "integer",
           "format": "int32",
           "description": "Recent turns a fold keeps, counting user messages and assistant steps\nalike; the fold summarises everything before them. It is also the top rung\nof the pressure ladder. 0 means the default, 16."
+        },
+        "disableAutoFold": {
+          "type": "boolean",
+          "description": "Turns the automatic fold off for this agent. The default, false, keeps it\non, so a config that does not set the field behaves as before.\n\nWhen true, loom does not fold on its own: the turn does not ask the model\nfor a fold when the estimate reaches critical_threshold_percent, and a\nprompt the provider refuses as too long gets no relief pass. The turn\nthen ends with the recoverable context_exhausted error, unless the step\nin flight has results: those are replaced with a note and sent once more.\n\nIt does not change the step check that keeps one step's results inside\nthe provider's window, a compaction the caller asks for (CompactSession),\nor how a session that already holds folds is loaded."
         }
       },
       "title": "MemoryCompressionConfig defines conversation history compression behavior"

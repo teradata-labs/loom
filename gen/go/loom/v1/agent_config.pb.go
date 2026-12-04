@@ -1902,8 +1902,21 @@ type MemoryCompressionConfig struct {
 	// alike; the fold summarises everything before them. It is also the top rung
 	// of the pressure ladder. 0 means the default, 16.
 	ProtectedRecentTurns int32 `protobuf:"varint,7,opt,name=protected_recent_turns,json=protectedRecentTurns,proto3" json:"protected_recent_turns,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Turns the automatic fold off for this agent. The default, false, keeps it
+	// on, so a config that does not set the field behaves as before.
+	//
+	// When true, loom does not fold on its own: the turn does not ask the model
+	// for a fold when the estimate reaches critical_threshold_percent, and a
+	// prompt the provider refuses as too long gets no relief pass. The turn
+	// then ends with the recoverable context_exhausted error, unless the step
+	// in flight has results: those are replaced with a note and sent once more.
+	//
+	// It does not change the step check that keeps one step's results inside
+	// the provider's window, a compaction the caller asks for (CompactSession),
+	// or how a session that already holds folds is loaded.
+	DisableAutoFold bool `protobuf:"varint,9,opt,name=disable_auto_fold,json=disableAutoFold,proto3" json:"disable_auto_fold,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *MemoryCompressionConfig) Reset() {
@@ -1983,6 +1996,13 @@ func (x *MemoryCompressionConfig) GetProtectedRecentTurns() int32 {
 		return x.ProtectedRecentTurns
 	}
 	return 0
+}
+
+func (x *MemoryCompressionConfig) GetDisableAutoFold() bool {
+	if x != nil {
+		return x.DisableAutoFold
+	}
+	return false
 }
 
 // BehaviorConfig defines agent behavior constraints
@@ -2693,7 +2713,7 @@ const file_loom_v1_agent_config_proto_rawDesc = "" +
 	"\x1bMemoryCompressionBatchSizes\x12\x16\n" +
 	"\x06normal\x18\x01 \x01(\x05R\x06normal\x12\x18\n" +
 	"\awarning\x18\x02 \x01(\x05R\awarning\x12\x1a\n" +
-	"\bcritical\x18\x03 \x01(\x05R\bcritical\"\xa5\x03\n" +
+	"\bcritical\x18\x03 \x01(\x05R\bcritical\"\xd1\x03\n" +
 	"\x17MemoryCompressionConfig\x12C\n" +
 	"\x10workload_profile\x18\x01 \x01(\x0e2\x18.loom.v1.WorkloadProfileR\x0fworkloadProfile\x12&\n" +
 	"\x0fmax_l1_messages\x18\x02 \x01(\x05R\rmaxL1Messages\x12&\n" +
@@ -2702,7 +2722,8 @@ const file_loom_v1_agent_config_proto_rawDesc = "" +
 	"\x1acritical_threshold_percent\x18\x05 \x01(\x05R\x18criticalThresholdPercent\x12E\n" +
 	"\vbatch_sizes\x18\x06 \x01(\v2$.loom.v1.MemoryCompressionBatchSizesR\n" +
 	"batchSizes\x124\n" +
-	"\x16protected_recent_turns\x18\a \x01(\x05R\x14protectedRecentTurns\"\xf7\x02\n" +
+	"\x16protected_recent_turns\x18\a \x01(\x05R\x14protectedRecentTurns\x12*\n" +
+	"\x11disable_auto_fold\x18\t \x01(\bR\x0fdisableAutoFold\"\xf7\x02\n" +
 	"\x0eBehaviorConfig\x12%\n" +
 	"\x0emax_iterations\x18\x01 \x01(\x05R\rmaxIterations\x12'\n" +
 	"\x0ftimeout_seconds\x18\x02 \x01(\x05R\x0etimeoutSeconds\x120\n" +
