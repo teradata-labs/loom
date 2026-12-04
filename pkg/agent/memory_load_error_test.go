@@ -386,6 +386,49 @@ func TestReloadPendingSession_ASlowRetryDoesNotStallOtherSessions(t *testing.T) 
 	assert.Same(t, standIn, <-done, "a retry that fails keeps the stand-in")
 }
 
+// A retry whose probe fails returns what is cached when the probe comes back,
+// not the stand-in it saw before the probe. While this caller's probe waits
+// on a slow store, the store recovers and a second caller's retry replaces
+// the stand-in with the stored session. This caller must get that session: a
+// turn on the stand-in would be refused with ErrSessionNotLoaded although the
+// session is loaded.
+func TestReloadPendingSession_AFailedProbeReturnsTheSessionAnotherCallerRecovered(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "the SQLite store must open")
+	t.Cleanup(func() { _ = sqlite.Close() })
+	require.NoError(t, sqlite.SaveSession(ctx, &Session{ID: "s-slow", AgentID: "a", Context: map[string]interface{}{}}),
+		"the stored session must save")
+	require.NoError(t, sqlite.SaveMessage(ctx, "s-slow", &Message{Role: "user", Content: "the stored question"}, true),
+		"the stored message must save")
+	store := &blockingLoadStore{SessionStore: sqlite, slowID: "s-slow", entered: make(chan struct{}, 1), release: make(chan struct{})}
+	mem := NewMemoryWithStore(store)
+
+	// The first load fails at once, so the session becomes a stand-in.
+	store.down.Store(true)
+	go func() { <-store.entered; store.release <- struct{}{} }()
+	standIn := mem.GetOrCreateSession(ctx, "s-slow")
+	require.True(t, mem.isLoadPlaceholder(standIn), "a session whose load failed is a stand-in")
+
+	// This caller's probe enters the store while it is down, and waits.
+	slow := make(chan *Session)
+	go func() { slow <- mem.ReloadPendingSession(ctx, "s-slow", "") }()
+	<-store.entered
+
+	// The store recovers. A second caller's retry loads the stored session.
+	store.down.Store(false)
+	recovered := mem.ReloadPendingSession(ctx, "s-slow", "")
+	require.NotSame(t, standIn, recovered, "the second caller's retry must replace the stand-in")
+	require.False(t, mem.isLoadPlaceholder(recovered), "the recovered session is not a stand-in")
+	require.Len(t, recovered.Messages, 1, "the recovered session has the stored message")
+
+	// The first caller's probe now fails. It must return what is cached.
+	close(store.release)
+	got := <-slow
+	assert.Same(t, recovered, got, "the caller whose probe failed must get the session the other caller recovered")
+	assert.False(t, mem.isLoadPlaceholder(got), "a turn on a stand-in would be refused with ErrSessionNotLoaded")
+}
+
 // outageStore fails both LoadSession and SessionExists while down, as a store
 // that cannot be reached does; otherwise it is the store it wraps.
 type outageStore struct {
