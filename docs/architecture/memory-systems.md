@@ -27,6 +27,7 @@ Architecture of Loom's 5-layer segmented memory system with profile-based adapti
   - [Adaptive Compression](#adaptive-compression)
   - [Memory Eviction](#memory-eviction)
   - [Session Restore](#session-restore)
+  - [The Automatic Fold: Its Switch and Its Notice](#the-automatic-fold-its-switch-and-its-notice)
   - [Compaction on Request and the Request-size Log](#compaction-on-request-and-the-request-size-log)
 - [Data Structures](#data-structures)
 - [Algorithms](#algorithms)
@@ -881,6 +882,33 @@ Restoring a session rebuilds two things: the messages, and the runtime state tho
 
 Re-firing a skill load re-activates and re-registers only. It does not re-inject the skill body: the body is already in the replayed messages, at whatever position and compaction state it had reached.
 
+
+### The Automatic Fold: Its Switch and Its Notice
+
+**Status**: ✅ Implemented (`pkg/agent/fold_switch_test.go`, `pkg/agent/inloop_fold_report_test.go`, `pkg/server/stream_context_fold_test.go`)
+
+loom folds on its own in two places, both in `runConversationLoop` (`pkg/agent/agent.go`). At the start mark G, the next call carries the fold ask and its reply becomes the summary (the in-loop fold, `inloop_fold.go`). After a provider refuses a prompt as too long, one relief pass folds through the compressor (`SegmentedMemory.ReleasePressure`) and the prompt is sent once more; the synthesis send that ends a turn at its budget does the same.
+
+**The switch.** `memory_compression.disable_auto_fold` (`Config.DisableAutoFold`, read by `Agent.autoFoldOff`) turns both off. The zero value keeps them on.
+
+| Place | Switch off |
+|---|---|
+| Start mark | No fold arms, so no request carries the fold ask |
+| Provider refusal in the loop | No relief pass and no resend. A step in flight is replaced with its note and sent once more; otherwise the turn ends with `context_exhausted`, with the estimate and the release mark in its payload (`SegmentedMemory.pressureFigures`) |
+| Provider refusal at synthesis | No relief pass and no resend. The response is the budget message |
+
+The step check (`fitStepToWindow`), `CompactSession` and the session load do not read the switch. A turn with the switch off has `fold.auto_disabled` on its `agent.conversation_loop` span, and a skipped relief pass adds the `turn.relief_skipped` event with `reason: auto_fold_disabled`.
+
+`RegistryAgentConfig` reads the switch from the agent's proto config, not from the resolved `CompressionProfile`: a profile that fails validation falls back to the defaults, and that fallback must not turn the fold back on. An agent rebuilt by a hot reload has the new value.
+
+**The notice.** The fold's reply is never stored, streamed or returned, so a host learns of a fold from two signals (`inloop_fold_report.go`):
+
+- `Response.Metadata["context_fold"]` (`MetadataContextFold`), on a turn in which a fold armed: `folds_applied`, `folds_unusable` and `tokens_after`, all `int`. `tokens_after` is the estimate `ApplyFoldReply` returned for the last applied fold, the figure the `fold.applied` span event carries; it is `0` when no fold was applied. A turn in which no fold armed has no key. A turn that ends with an error returns no response, so it reports nothing here.
+- One `ProgressEvent` with `Stage` `StageContextFold` for each applied fold, sent when the fold is applied, on the turn's progress callback. `StreamWeave` sends it as `EXECUTION_STAGE_CONTEXT_FOLD`. An unusable reply sends no event.
+
+Limits of the notice: the relief pass after a provider refusal is not counted and sends no event, and a turn without a progress callback gets the metadata only.
+
+**What a fold call costs.** A fold call is a billed provider call with no row of its own. `Response.TurnUsage` and `Response.TurnLLMCalls` count it, applied or unusable. In the session's rows its cost rides on the next row the loop writes. ⚠️ Partial: when a fold call is the last loop pass before the turn budget, no later row is written by the loop and its cost is on no row; the turn totals still hold it.
 
 ### Compaction on Request and the Request-size Log
 

@@ -278,6 +278,22 @@ func (a *Agent) ChatWithProgress(ctx context.Context, sessionID string, userMess
 
 Note: The gRPC service exposes `Weave` and `StreamWeave` RPCs (defined in `proto/loom/v1/loom.proto`), which the server layer translates to `Agent.Chat` and `Agent.ChatWithProgress` respectively.
 
+**`Response.Metadata` keys** (for a Go embedder; set in `runConversationLoop` and `synthesizeFinalResponse`, `pkg/agent/agent.go`). `Weave` and `StreamWeave` do not send this map.
+
+| Key | Type | Set when |
+|---|---|---|
+| `turns` | `int` | Always: loop passes of the turn, plus one when a synthesis call answered |
+| `tool_executions` | `int` | Always |
+| `stop_reason` | `string` | The turn ended with the model's answer |
+| `empty_retried` | `bool` | The turn ended with the model's answer |
+| `hygiene_policy`, `hygiene_violations_found`, `hygiene_by_kind`, `hygiene_resolved`, `hygiene_hitl_spawned`, `hygiene_fallthrough` | see `pkg/skills/hygiene` | The turn ended with the model's answer and the end-of-turn skill hygiene check returned an outcome (`hygiene_fallthrough` only when it names a reason) |
+| `max_turns_hit`, `max_exec_hit` | `bool` | The turn ended at its turn or tool budget |
+| `synthesized` | `bool` | The turn ended at its budget and the synthesis call answered |
+| `synthesis_error` | `string` | The turn ended at its budget and the synthesis call failed |
+| `context_fold` (`agent.MetadataContextFold`) | `map[string]interface{}` | A fold armed in the turn. Entries, all `int`: `folds_applied`, `folds_unusable`, `tokens_after` (the estimate after the last applied fold; `0` when none was applied). See [Memory Systems](memory-systems.md#the-automatic-fold-its-switch-and-its-notice) |
+
+A turn's progress callback (`ChatWithProgress`) gets one `ProgressEvent` with `Stage` `StageContextFold` for each fold that is applied, when it is applied.
+
 
 ### Memory Controller
 

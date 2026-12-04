@@ -418,6 +418,7 @@ enum ExecutionStage {
   EXECUTION_STAGE_SELF_CORRECTION = 6;
   EXECUTION_STAGE_COMPLETED = 7;
   EXECUTION_STAGE_FAILED = 8;
+  EXECUTION_STAGE_CONTEXT_FOLD = 10;
 }
 ```
 
@@ -545,6 +546,28 @@ enum ExecutionStage {
 - `hitl_request` field populated with `HITLRequestInfo` containing the question, request type, priority, timeout, and options
 
 **Behavior**: Stream pauses until human responds via `AnswerClarificationQuestion` RPC or the request times out
+
+
+#### CONTEXT_FOLD
+
+**Status**: ✅ Implemented (`pkg/server/stream_context_fold_test.go`)
+
+**Progress**: The value of the `LLM_GENERATION` message of the same loop pass (`20 + 10 × pass`), so a progress indicator does not move
+**Description**: The agent folded its context: the settled past is now a summary. The turn goes on
+**Duration**: N/A (one message, sent when the fold is applied)
+
+**Message format**: `"Context folded (fold <n> of this turn, about <tokens> tokens after)"`, where `<n>` counts the folds applied in the turn from 1 and `<tokens>` is the estimated context size after the fold
+
+**Message example**:
+- `"Context folded (fold 1 of this turn, about 9054 tokens after)"`
+
+**Fields**: `stage`, `progress`, `message` and `timestamp` only. `partial_content` is empty: the fold's summary is never sent
+
+**Behavior**:
+- One message for each fold that is applied. A fold reply that cannot be used sends none
+- The relief pass after a provider refusal sends none
+- An agent with `memory_compression.disable_auto_fold: true` sends none
+- A client that does not know the value reads it as an unknown stage and can skip it
 
 
 ## gRPC Implementation
@@ -792,6 +815,7 @@ progress = base_progress + (iteration * increment)
 | COMPLETED | 100% | 0 | 100% |
 | FAILED | 0% | 0 | 0% |
 | HUMAN_IN_THE_LOOP | Variable | 0 | Variable |
+| CONTEXT_FOLD | As the LLM_GENERATION message of the same loop pass | 0 | As LLM_GENERATION |
 
 ### Example Timeline
 
