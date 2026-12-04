@@ -14,8 +14,10 @@ type redeliveryKeyCtxKey struct{}
 // with the same key, Chat reuses that row instead of appending the prompt a
 // second time. Anything else appends as usual: a call without a key, a
 // different key, or a session whose failed attempt already wrote rows after
-// its user row. The key is held only in memory, so a session reloaded from
-// the store after a restart appends again.
+// its user row. A key built from a batch's message IDs changes when another
+// message joins the batch between attempts, so that batch is stored again. The
+// key is held only in memory, so a session reloaded from the store after a
+// restart appends again.
 //
 // An empty key leaves the context unchanged.
 func WithRedeliveryKey(ctx context.Context, key string) context.Context {

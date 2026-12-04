@@ -2790,7 +2790,12 @@ func (s *MultiAgentServer) settleSubAgentBatch(ctx context.Context, agentID stri
 			zap.Error(chatErr))
 
 	default:
-		s.requeueSubAgentBatch(settleCtx, agentID, messageIDs)
+		requeued := s.requeueSubAgentBatch(settleCtx, agentID, messageIDs)
+		s.logger.Warn("Sub-agent turn failed; requeued messages for retry",
+			zap.String("agent", agentID),
+			zap.Int("count", requeued),
+			zap.Int("lost", len(messageIDs)-requeued),
+			zap.Error(chatErr))
 	}
 }
 
