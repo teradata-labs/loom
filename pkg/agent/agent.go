@@ -841,7 +841,14 @@ func WithEventLog(store eventlog.EventLogStore) Option {
 // note: a note holds the cross-turn message breakpoint at the turn's first
 // note, and settled-turn thinking blocks written after a note are not
 // replayed once the turn settles (the note is gone), so the settled-turn
-// thinking replay stays off for every turn of such a session. The
+// thinking replay stays off for every turn of such a session. That
+// breakpoint is the cross-turn cache cost: each turn's first provider call
+// re-bills the previous turn's post-user traffic (tool output, replies) as
+// fresh input — a cost that does not shrink with the tail. And "never
+// stored" covers the tail message, not what the model writes from it: the
+// in-loop fold call carries the turn's pinned notes, and its reply becomes
+// the stored summary, so a summary may restate tail content (see
+// docs/reference/transient-tail.md). The
 // ReleasePressure relief estimate counts the tail while it is pending
 // (SetTransientTail) and, once pinned, as a compiled message; the recovery
 // resend carries it again: keep it small.
@@ -2998,6 +3005,12 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		var tail string
 		if a.transientTail != nil {
 			tail = strings.TrimSpace(a.transientTail(ctx))
+			// The tail rides every send of the turn and relief cannot shed
+			// it, so an oversized one fails the turn before anything is
+			// sent: no provider call, no relief, history untouched.
+			if err := a.checkTransientTail(ctx, session, tail); err != nil {
+				return nil, err
+			}
 		}
 		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
 			a.setAdvertisedTools(segMem, tools)
@@ -3175,6 +3188,12 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		}
 		if err != nil && errors.Is(err, llm.ErrContextTooLong) {
 			if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
+				// The tail is the one input relief can never shed; when it
+				// alone already exceeds the mark relief sheds to, the pass
+				// is hopeless — keep every row and fail the turn.
+				if rerr := a.tailBlocksRelief(ctx, session, segMem, tail); rerr != nil {
+					return nil, rerr
+				}
 				_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
 				zap.L().Info("context too long: relief pass complete, resending once",
 					zap.String("session_id", session.ID),
@@ -4215,6 +4234,12 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, memoryNot
 	var tail string
 	if a.transientTail != nil {
 		tail = strings.TrimSpace(a.transientTail(ctx))
+		// The same size budget as a loop send: the synthesis call is the
+		// turn's largest, and a tail over the budget fails the turn before
+		// this send is made (checkTransientTail).
+		if err := a.checkTransientTail(ctx, session, tail); err != nil {
+			return nil, err
+		}
 	}
 	segMem, _ := session.SegmentedMem.(*SegmentedMemory)
 	if segMem != nil {
@@ -4247,6 +4272,12 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, memoryNot
 	}
 	finalResp, err := a.chatWithRetry(ctx, synthesisMessages(), nil)
 	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil {
+		// Same rule as the loop's refusal: when the tail alone exceeds the
+		// mark relief sheds to, the pass is hopeless — keep every row and
+		// fail the turn.
+		if rerr := a.tailBlocksRelief(ctx, session, segMem, tail); rerr != nil {
+			return nil, rerr
+		}
 		_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
 		zap.L().Info("context too long at synthesis: relief pass complete, resending once",
 			zap.String("session_id", session.ID),
@@ -4706,7 +4737,7 @@ func withSystemReminder(msgs []Message, notes ...string) []Message {
 // session holds the current turn's pinned reminders until the next turn, so a
 // reader that shows the conversation leaves these rows out.
 func IsSystemReminder(m Message) bool {
-	return m.Role == "user" && strings.HasPrefix(m.Content, "<system-reminder>\n")
+	return m.Role == "user" && strings.HasPrefix(m.Content, types.SystemReminderPrefix)
 }
 
 // systemReminderContent is the content of the message withSystemReminder

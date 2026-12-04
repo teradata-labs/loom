@@ -1491,6 +1491,52 @@ func (sm *SegmentedMemory) SetTransientTail(reminders ...TurnReminder) {
 	sm.transientTail = systemReminderContent(reminderTexts(pending)...)
 }
 
+// transientTailBudgetBytes returns the bytes the caller-tail size budget must
+// cover at the sample check: every tail value pinned so far this turn, plus
+// the sampled text when it is not already the turn's latest pinned tail (an
+// unchanged value adds no note — TurnReminder.Tail — so it would be counted
+// twice otherwise).
+func (sm *SegmentedMemory) transientTailBudgetBytes(sample string) int {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	notes := sm.turnNotesLocked(sm.currentTurnLocked())
+	for i := len(notes) - 1; i >= 0; i-- {
+		for _, k := range notes[i].keys {
+			if strings.HasPrefix(k, "tail:") {
+				if sample == strings.TrimPrefix(k, "tail:") {
+					return sm.turnTailPinnedBytes // already pinned: no new bytes
+				}
+				break
+			}
+		}
+	}
+	return sm.turnTailPinnedBytes + len(sample)
+}
+
+// tailTokens returns the token count the estimate itself gives s — how the
+// relief accounting counts a tail (accurateTokensLocked's pending-tail term).
+func (sm *SegmentedMemory) tailTokens(s string) int {
+	if s == "" {
+		return 0
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	tc := sm.tokenCounter
+	if tc == nil {
+		tc = GetTokenCounter()
+	}
+	return sm.msgTokensLocked(tc, &Message{Role: "user", Content: s})
+}
+
+// reliefTargetTokens returns the mark the recovery pass sheds to (the LWM at
+// the recovery penalty) — the target a pending tail must be measured against
+// when deciding whether relief can ever make room for it.
+func (sm *SegmentedMemory) reliefTargetTokens(penalty int) int {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.releaseMarkLocked(penalty)
+}
+
 // turnNote is one reminder message sent on a provider call of turn (PinTurnNotes).
 type turnNote struct {
 	turn    int64
@@ -1526,6 +1572,10 @@ func (sm *SegmentedMemory) PinTurnNotes(reminders ...TurnReminder) []TurnReminde
 	sm.transientTail = ""
 	t := sm.currentTurnLocked()
 	sm.turnNotes = sm.turnNotesLocked(t)
+	if len(sm.turnNotes) == 0 {
+		// First pin of the turn: the caller-tail byte counter restarts.
+		sm.turnTailPinnedBytes = 0
+	}
 	fresh := sm.unsentRemindersLocked(t, reminders)
 	if len(fresh) == 0 {
 		return nil
@@ -1539,6 +1589,12 @@ func (sm *SegmentedMemory) PinTurnNotes(reminders ...TurnReminder) []TurnReminde
 	keys := make([]string, len(fresh))
 	for i, r := range fresh {
 		keys[i] = r.key()
+		if r.Tail {
+			// Counted against the agent's tail size budget
+			// (transientTailBudgetBytes): a turn whose tail changes every
+			// call accumulates note by note until the budget stops it.
+			sm.turnTailPinnedBytes += len(r.Text)
+		}
 	}
 	sm.turnNotes = append(sm.turnNotes, turnNote{
 		turn:     t,

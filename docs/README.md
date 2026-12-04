@@ -149,6 +149,7 @@ API specifications and command documentation.
 - **[Backend Interface](reference/backend.md)** - Implementing ExecutionBackend
 - **[Prompt Hot-Reload](reference/prompt-hot-reload.md)** - Dynamic prompt updates
 - **[Self-Correction](reference/self-correction.md)** - Error recovery mechanisms
+- **[Transient Tail](reference/transient-tail.md)** - `WithTransientTail`: caller live state on every provider call, never stored
 - **[SQLite Guidance](reference/sqlite-guidance.md)** - Database best practices
 - **[Workflow Iterative](reference/workflow-iterative.md)** - Iterative workflow patterns
 - **[Capability Leveling](reference/workflow-leveling.md)** - Escalate failed stage output up a ladder of stronger models
