@@ -797,6 +797,17 @@ func (sm *SegmentedMemory) releaseMarkLocked(penalty int) int {
 	return applyPenalty(release, penalty) * sm.usableLocked() / 100
 }
 
+// pressureFigures returns what ReleasePressure reports after a pass, the
+// estimate and the release mark lowered by penalty, without shedding
+// anything. The conversation loop calls it when the automatic fold is off
+// (Config.DisableAutoFold) and the provider refuses a prompt as too long, so
+// the context_exhausted error carries the same two figures as with the fold on.
+func (sm *SegmentedMemory) pressureFigures(penalty int) (estimate, target int) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.estimateLocked(), sm.releaseMarkLocked(penalty)
+}
+
 // --- releasePressure (HLD §5.2) ----------------------------------------------
 
 // ReleasePressure is the pressure ladder, run once after the provider refuses a

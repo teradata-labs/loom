@@ -2805,6 +2805,11 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 
 	session := ctx.Session()
 
+	// A trace of a turn that did not fold says why: the switch is off.
+	if a.autoFoldOff() {
+		span.SetAttribute("fold.auto_disabled", true)
+	}
+
 	// Freeze the base always-advertised set before any skill-required or
 	// progressive-disclosure registration can scope a tool to a session, so a
 	// base tool a skill later requires is never mistaken for session-scoped.
@@ -2990,7 +2995,8 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		// A prompt the provider still refuses as too long is answered where the
 		// refusal happens: one relief pass and one resend, then the step's
 		// results replaced and one more.
-		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldPending && foldRetries < 2 && !scriptedTurn(ctx) && segMem.NeedsFold() {
+		// With the automatic fold off (Config.DisableAutoFold) no fold arms.
+		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !a.autoFoldOff() && !foldPending && foldRetries < 2 && !scriptedTurn(ctx) && segMem.NeedsFold() {
 			foldPending = true
 			zap.L().Info("inloopFold: armed",
 				zap.String("session_id", session.ID),
@@ -3125,28 +3131,44 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		}
 		if err != nil && errors.Is(err, llm.ErrContextTooLong) {
 			if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
-				_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
-				zap.L().Info("context too long: relief pass complete, resending once",
-					zap.String("session_id", session.ID),
-					zap.Int("estimate_tokens", estimate),
-					zap.Int("target_tokens", target))
-				// Relief can deactivate a skill whose load pair was folded
-				// (HLD §4.5): its tools leave KERNEL. The resend is a recompile,
-				// so recompute BOTH messages and the advertised tool set.
-				messages = session.GetMessages()
-				tools = a.advertisedTools(session)
-				tools = recovery.activeTools(tools)
-				if segMem2, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem2 != nil {
-					a.setAdvertisedTools(segMem2, tools)
-				}
-				// Same logical step: a resend after ErrContextTooLong is the
-				// same LLM call with a shorter context, so it reuses the
-				// intent already recorded at thisStep (re-recording it with
-				// the new message count would conflict) and records only
-				// the result.
-				llmResp, err = sendChat(tools)
-				if err == nil {
-					a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+				var estimate, target int
+				if a.autoFoldOff() {
+					// The relief pass is a fold, so with the automatic fold off
+					// it does not run, and the same context is not sent again:
+					// nothing has shortened it. A step in flight is still
+					// replaced below; otherwise the turn ends with
+					// context_exhausted, the error a refusal ended with before
+					// the in-loop fold existed.
+					estimate, target = segMem.pressureFigures(pressureRecoveryPenalty)
+					zap.L().Warn("context too long: the automatic fold is off, no relief pass",
+						zap.String("session_id", session.ID),
+						zap.Int("estimate_tokens", estimate),
+						zap.Int("target_tokens", target))
+					span.AddEvent("turn.relief_skipped", map[string]interface{}{"turn": turnCount, "reason": "auto_fold_disabled"})
+				} else {
+					_, estimate, target = segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
+					zap.L().Info("context too long: relief pass complete, resending once",
+						zap.String("session_id", session.ID),
+						zap.Int("estimate_tokens", estimate),
+						zap.Int("target_tokens", target))
+					// Relief can deactivate a skill whose load pair was folded
+					// (HLD §4.5): its tools leave KERNEL. The resend is a recompile,
+					// so recompute BOTH messages and the advertised tool set.
+					messages = session.GetMessages()
+					tools = a.advertisedTools(session)
+					tools = recovery.activeTools(tools)
+					if segMem2, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem2 != nil {
+						a.setAdvertisedTools(segMem2, tools)
+					}
+					// Same logical step: a resend after ErrContextTooLong is the
+					// same LLM call with a shorter context, so it reuses the
+					// intent already recorded at thisStep (re-recording it with
+					// the new message count would conflict) and records only
+					// the result.
+					llmResp, err = sendChat(tools)
+					if err == nil {
+						a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+					}
 				}
 				// Still refused, and the step in flight has results: they are
 				// what does not fit, and no relief may remove them. They are
@@ -3172,7 +3194,11 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 					}
 				}
 				if err != nil && errors.Is(err, llm.ErrContextTooLong) {
-					zap.L().Error("context too long after relief: turn ends",
+					endMsg := "context too long after relief: turn ends"
+					if a.autoFoldOff() {
+						endMsg = "context too long and the automatic fold is off: turn ends"
+					}
+					zap.L().Error(endMsg,
 						zap.String("session_id", session.ID),
 						zap.Int("estimate_tokens", estimate),
 						zap.Int("target_tokens", target),
@@ -4164,7 +4190,13 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, memoryNot
 		return withSystemReminder(session.GetMessages(), memoryNote)
 	}
 	finalResp, err := a.chatWithRetry(ctx, synthesisMessages(), nil)
-	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil {
+	// With the automatic fold off there is no relief pass here either: the
+	// refusal falls through to the guidance message below.
+	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil && a.autoFoldOff() {
+		zap.L().Warn("context too long at synthesis: the automatic fold is off, no relief pass",
+			zap.String("session_id", session.ID))
+	}
+	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil && !a.autoFoldOff() {
 		_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
 		zap.L().Info("context too long at synthesis: relief pass complete, resending once",
 			zap.String("session_id", session.ID),
@@ -4266,6 +4298,16 @@ func advertisedToolsBytes(tools []shuttle.Tool) int {
 		}
 	}
 	return bytes
+}
+
+// autoFoldOff reports whether this agent's Config turns the automatic fold off
+// (Config.DisableAutoFold; memory_compression.disable_auto_fold for a registry
+// agent). The conversation loop asks it where the in-loop fold would arm and
+// where a provider refusal would run the relief pass, and
+// synthesizeFinalResponse asks it for its own relief pass. Nothing else reads
+// the switch: fitStepToWindow, CompactSession and the session load do not.
+func (a *Agent) autoFoldOff() bool {
+	return a.config != nil && a.config.DisableAutoFold
 }
 
 // fitStepToWindow keeps the step in flight inside the provider's window.

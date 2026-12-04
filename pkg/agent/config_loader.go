@@ -571,6 +571,9 @@ type MemoryCompressionConfigYAML struct {
 	CriticalThresholdPercent int                              `yaml:"critical_threshold_percent"`
 	ProtectedRecentTurns     int                              `yaml:"protected_recent_turns"`
 	BatchSizes               *MemoryCompressionBatchSizesYAML `yaml:"batch_sizes"`
+	// DisableAutoFold turns the automatic fold off (proto disable_auto_fold).
+	// Absent or false keeps it on.
+	DisableAutoFold bool `yaml:"disable_auto_fold"`
 }
 
 // MemoryCompressionBatchSizesYAML represents compression batch sizes in YAML
@@ -1233,6 +1236,7 @@ func parseMemoryCompressionConfig(yaml *MemoryCompressionConfigYAML) *loomv1.Mem
 		WarningThresholdPercent:  warningThreshold,
 		CriticalThresholdPercent: criticalThreshold,
 		ProtectedRecentTurns:     protectedTurns,
+		DisableAutoFold:          yaml.DisableAutoFold,
 	}
 
 	// Parse workload profile string to enum
@@ -1273,6 +1277,41 @@ func parseMemoryCompressionConfig(yaml *MemoryCompressionConfigYAML) *loomv1.Mem
 	}
 
 	return config
+}
+
+// memoryCompressionProtoToYAML converts proto MemoryCompressionConfig for
+// SaveAgentConfig; nil in, nil out. Before this existed a saved agent file had
+// no memory_compression block, so an agent saved with the fold turned off
+// (disable_auto_fold) loaded with it on.
+func memoryCompressionProtoToYAML(p *loomv1.MemoryCompressionConfig) *MemoryCompressionConfigYAML {
+	if p == nil {
+		return nil
+	}
+	out := &MemoryCompressionConfigYAML{
+		MaxL1Messages:            int(p.GetMaxL1Messages()),
+		MinL1Messages:            int(p.GetMinL1Messages()),
+		WarningThresholdPercent:  int(p.GetWarningThresholdPercent()),
+		CriticalThresholdPercent: int(p.GetCriticalThresholdPercent()),
+		ProtectedRecentTurns:     int(p.GetProtectedRecentTurns()),
+		DisableAutoFold:          p.GetDisableAutoFold(),
+	}
+	// The names parseMemoryCompressionConfig reads; unspecified stays empty.
+	switch p.GetWorkloadProfile() {
+	case loomv1.WorkloadProfile_WORKLOAD_PROFILE_DATA_INTENSIVE:
+		out.WorkloadProfile = "data_intensive"
+	case loomv1.WorkloadProfile_WORKLOAD_PROFILE_CONVERSATIONAL:
+		out.WorkloadProfile = "conversational"
+	case loomv1.WorkloadProfile_WORKLOAD_PROFILE_BALANCED:
+		out.WorkloadProfile = "balanced"
+	}
+	if b := p.GetBatchSizes(); b != nil {
+		out.BatchSizes = &MemoryCompressionBatchSizesYAML{
+			Normal:   int(b.GetNormal()),
+			Warning:  int(b.GetWarning()),
+			Critical: int(b.GetCritical()),
+		}
+	}
+	return out
 }
 
 // DefaultGraphMemoryConfig returns a GraphMemoryConfig with sane defaults.
@@ -1759,6 +1798,7 @@ func protoToYAML(config *loomv1.AgentConfig) *AgentConfigYAML {
 			DSN:        config.Memory.Dsn,
 			MaxHistory: int(config.Memory.MaxHistory),
 		}
+		yaml.Agent.Memory.MemoryCompression = memoryCompressionProtoToYAML(config.Memory.MemoryCompression)
 		if config.Memory.GraphMemory != nil {
 			enabled := config.Memory.GraphMemory.Enabled
 			enableExtraction := config.Memory.GraphMemory.EnableExtraction

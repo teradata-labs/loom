@@ -1,0 +1,380 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package agent
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/llm"
+	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/shuttle"
+)
+
+// The automatic fold switch (Config.DisableAutoFold,
+// memory_compression.disable_auto_fold). Each test runs the same session with
+// the switch on (the default) and off, so the "on" rows pin that the switch
+// changes nothing when it is not set.
+
+// switchAgent is an agent over a session store with the small window
+// foldingAgent uses, with the automatic fold on or off.
+func switchAgent(t *testing.T, model LLMProvider, disable bool, opts ...Option) *Agent {
+	t.Helper()
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "the session store did not open")
+	t.Cleanup(func() { _ = store.Close() })
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	cfg.MaxContextTokens = 12000
+	cfg.ReservedOutputTokens = 2000
+	cfg.MaxIterations = 100
+	cfg.MaxTurns = 200
+	cfg.MaxToolExecutions = 100
+	cfg.DisableAutoFold = disable
+	ag := NewAgent(&mockBackend{}, model, append([]Option{WithConfig(cfg), WithMemory(NewMemoryWithStore(store))}, opts...)...)
+	ag.RegisterTool(&shuttle.MockTool{
+		MockName: "step",
+		MockExecute: func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+			return &shuttle.Result{Success: true, Data: "ok"}, nil
+		},
+	})
+	return ag
+}
+
+// growPastTheMark adds settled tool traffic to the session until its past is
+// over the start mark, and ends it with an assistant row of text so that no
+// step is in flight. It returns the session's memory.
+func growPastTheMark(t *testing.T, ag *Agent, sessionID string) *SegmentedMemory {
+	t.Helper()
+	ctx := context.Background()
+	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, sessionID, ag.config.Name, "")
+	rows := strings.Repeat("id=12345 name=widget qty=7 status=open\n", 60)
+	for i := 0; i < 40; i++ {
+		id := fmt.Sprintf("r%d", i)
+		ag.appendMessage(ctx, sess, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: id, Name: "step"}}}, false)
+		ag.appendMessage(ctx, sess, Message{Role: "tool", ToolUseID: id, Content: rows}, false)
+	}
+	ag.appendMessage(ctx, sess, Message{Role: "assistant", Content: "every table is read"}, false)
+	segMem, ok := sess.SegmentedMem.(*SegmentedMemory)
+	require.True(t, ok, "the session has no segmented memory")
+	require.True(t, segMem.NeedsFold(), "the session is not past the start mark; the test does not reach the fold")
+	return segMem
+}
+
+// A session past the start mark arms a fold on its next call. With the switch
+// off it does not: no request the provider receives carries the fold ask, and
+// the summary stays as it was.
+func TestAutoFoldSwitch_AtTheMark(t *testing.T) {
+	tests := []struct {
+		name      string
+		disable   bool
+		wantFolds int
+	}{
+		{name: "on (default): the next call is a fold call", disable: false, wantFolds: 1},
+		{name: "off: no fold is armed", disable: true, wantFolds: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := &foldingStream{}
+			ag := switchAgent(t, model, tt.disable)
+			_, err := ag.Chat(ctx, "s-mark", "do the long job")
+			require.NoError(t, err, "the first turn failed")
+			segMem := growPastTheMark(t, ag, "s-mark")
+
+			resp, err := ag.Chat(ctx, "s-mark", "next")
+			require.NoError(t, err, "the turn past the mark failed")
+			assert.Equal(t, "final answer", resp.Content, "the turn did not end with the model's answer")
+
+			asks := 0
+			for _, sent := range model.sent {
+				for _, m := range sent {
+					if strings.Contains(m.Content, "Context maintenance: summarise the work so far") {
+						asks++
+					}
+				}
+			}
+			assert.Equal(t, tt.wantFolds, asks, "requests that carry the fold ask")
+			assert.Equal(t, tt.wantFolds, model.folds, "fold replies the provider gave")
+			assert.Equal(t, tt.wantFolds, segMem.summary.n, "summary version after the turn")
+		})
+	}
+}
+
+// refusingModel answers its first answers calls and refuses every later call
+// as too long, as a provider does.
+type refusingModel struct {
+	mu      sync.Mutex
+	answers int
+	calls   int
+	refused int
+}
+
+func (m *refusingModel) Name() string  { return "refusing" }
+func (m *refusingModel) Model() string { return "refusing-model" }
+
+func (m *refusingModel) Chat(context.Context, []Message, []shuttle.Tool) (*LLMResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	if m.calls > m.answers {
+		m.refused++
+		return nil, fmt.Errorf("API error (status 400): prompt is too long: %w", llm.ErrContextTooLong)
+	}
+	return &LLMResponse{Content: "final answer", StopReason: "end_turn", Usage: Usage{InputTokens: 100, OutputTokens: 10}}, nil
+}
+
+func (m *refusingModel) refusals() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.refused
+}
+
+// A prompt the provider refuses as too long gets one relief pass and one
+// resend. With the switch off it gets neither: the provider is called once,
+// the compressor that the relief pass folds with is never called, and the turn
+// ends with the same recoverable context_exhausted error.
+func TestAutoFoldSwitch_ARefusedPrompt(t *testing.T) {
+	tests := []struct {
+		name         string
+		disable      bool
+		wantRefusals int
+		wantRelief   bool
+	}{
+		{name: "on (default): one relief pass and one resend", disable: false, wantRefusals: 2, wantRelief: true},
+		{name: "off: no relief pass and no resend", disable: true, wantRefusals: 1, wantRelief: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := &refusingModel{answers: 1}
+			tracer := &spanKeepingTracer{}
+			ag := switchAgent(t, model, tt.disable, WithTracer(tracer))
+			comp := &countingCompressor{}
+			ag.memory.SetCompressor(comp)
+			_, err := ag.Chat(ctx, "s-refused", "do the long job")
+			require.NoError(t, err, "the first turn failed")
+			segMem := growPastTheMark(t, ag, "s-refused")
+
+			_, err = ag.Chat(ctx, "s-refused", "next")
+			require.Error(t, err, "a refused prompt did not end the turn")
+			var rec *RecoverableError
+			require.ErrorAs(t, err, &rec, "the refusal is not the recoverable error a host handles")
+			assert.Equal(t, "context_exhausted", rec.ErrorType, "error type of a refused prompt")
+			assert.ErrorIs(t, err, llm.ErrContextTooLong, "the provider's refusal is not the cause")
+			assert.False(t, rec.Retryable, "context_exhausted carries no recovery action")
+			assert.Contains(t, rec.RecoveryPayload, "estimate", "the error does not carry the estimate")
+			assert.Contains(t, rec.RecoveryPayload, "target", "the error does not carry the target")
+
+			assert.Equal(t, tt.wantRefusals, model.refusals(), "provider calls of the refused turn")
+			// The trace says why a turn did not fold: the loop span carries
+			// the switch, and the refusal names the skipped relief pass.
+			skipped := tracer.eventsNamed("turn.relief_skipped")
+			marked := 0
+			tracer.mu.Lock()
+			for _, sp := range tracer.spans {
+				if sp.Name == "agent.conversation_loop" && sp.Attributes["fold.auto_disabled"] == true {
+					marked++
+				}
+			}
+			tracer.mu.Unlock()
+			if tt.wantRelief {
+				assert.Positive(t, comp.calls, "the relief pass did not fold")
+				assert.Positive(t, segMem.summary.n, "the relief pass wrote no summary")
+				assert.Empty(t, skipped, "a relief pass that ran is traced as skipped")
+				assert.Zero(t, marked, "a turn with the fold on is traced as fold.auto_disabled")
+				return
+			}
+			require.Len(t, skipped, 1, "the skipped relief pass is not traced once")
+			assert.Equal(t, "auto_fold_disabled", skipped[0].Attributes["reason"], "reason of the skipped relief pass")
+			assert.Equal(t, 2, marked, "both turns of the session are traced as fold.auto_disabled")
+			assert.Zero(t, comp.calls, "the relief pass folded with the automatic fold off")
+			assert.Zero(t, segMem.summary.n, "a summary was written with the automatic fold off")
+			assert.Positive(t, rec.RecoveryPayload["estimate"], "the estimate of the refused context")
+			assert.Positive(t, rec.RecoveryPayload["target"], "the release mark of the refused context")
+		})
+	}
+}
+
+// The synthesis send that ends a turn at its budget gets the same relief pass
+// on a refusal. With the switch off it is not sent again, and the turn answers
+// with the budget message as it does when the resend is refused too.
+func TestAutoFoldSwitch_ARefusedSynthesis(t *testing.T) {
+	tests := []struct {
+		name        string
+		disable     bool
+		wantCalls   int
+		wantContent string
+	}{
+		{name: "on (default): relief pass and one resend", disable: false, wantCalls: 2, wantContent: "synthesized answer"},
+		{name: "off: no resend", disable: true, wantCalls: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model := &synthesisRefusalLLM{mockToolCallingLLM: mockToolCallingLLM{alwaysCallTools: true}, refusals: 1}
+			patternCfg := DefaultPatternConfig()
+			patternCfg.UseLLMClassifier = false
+			ag := NewAgent(&mockBackend{}, model, WithConfig(&Config{
+				MaxTurns:          3,
+				MaxToolExecutions: 50,
+				PatternConfig:     patternCfg,
+				DisableAutoFold:   tt.disable,
+			}))
+			ag.RegisterTool(&mockCalculatorTool{})
+
+			resp, err := ag.Chat(context.Background(), "s-synth-switch", "keep calling tools")
+			require.NoError(t, err, "a refused synthesis failed the turn")
+			assert.Equal(t, tt.wantCalls, model.calls(), "synthesis calls")
+			if tt.wantContent != "" {
+				assert.Equal(t, tt.wantContent, resp.Content, "the resend's answer was not returned")
+				return
+			}
+			assert.NotEqual(t, "synthesized answer", resp.Content, "a resend answered with the automatic fold off")
+			assert.Contains(t, resp.Metadata, "synthesis_error", "the refusal is not reported on the response")
+		})
+	}
+}
+
+// The step check is not a fold, so the switch does not change it. A step that
+// returns more than the window holds is replaced with a note before the send;
+// a step the count said fits, and the provider then refuses, is replaced after
+// the refusal. Off, that second case skips the relief pass and its resend,
+// which is one provider call fewer.
+func TestAutoFoldSwitch_TheStepIsStillFitted(t *testing.T) {
+	prose := strings.Repeat("The quarterly report shows revenue growth across every region, led by the western offices. ", 66)
+	tests := []struct {
+		name        string
+		fanOut      int
+		resultBytes int
+		prose       bool
+		disable     bool
+		wantCalls   int
+		wantNotes   int
+	}{
+		{name: "before the send, on (default)", fanOut: 40, resultBytes: 4000, disable: false, wantCalls: 2, wantNotes: 40},
+		{name: "before the send, off", fanOut: 40, resultBytes: 4000, disable: true, wantCalls: 2, wantNotes: 40},
+		{name: "after a refusal, on (default)", fanOut: 10, prose: true, disable: false, wantCalls: 4, wantNotes: 10},
+		{name: "after a refusal, off", fanOut: 10, prose: true, disable: true, wantCalls: 3, wantNotes: 10},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model := &windowedModel{limit: 19000, fanOut: tt.fanOut}
+			ag, store := windowedAgent(t, model, tt.resultBytes)
+			ag.config.DisableAutoFold = tt.disable
+			if tt.prose {
+				ag.RegisterTool(&shuttle.MockTool{
+					MockName: "rows",
+					MockExecute: func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+						return &shuttle.Result{Success: true, Data: prose}, nil
+					},
+				})
+			}
+
+			resp, err := ag.Chat(context.Background(), "s-step-switch", "read every table")
+			require.NoError(t, err, "a step too large to send ended the turn")
+			assert.Equal(t, "narrowed and done", resp.Content, "the model did not answer after the note")
+			assert.True(t, model.told, "the model was never told its step was too large")
+			assert.Equal(t, tt.wantCalls, model.calls, "provider calls")
+
+			msgs, err := store.LoadMessages(context.Background(), "s-step-switch")
+			require.NoError(t, err, "the stored rows did not load")
+			notes := 0
+			for _, m := range msgs {
+				if m.Role == "tool" && strings.Contains(m.Content, "together too large for the context") {
+					notes++
+				}
+			}
+			assert.Equal(t, tt.wantNotes, notes, "stored results replaced with the note")
+		})
+	}
+}
+
+// A compaction the caller asks for is not automatic, so the switch does not
+// stop it: CompactSession folds the older turns either way.
+func TestAutoFoldSwitch_ARequestedCompactionStillFolds(t *testing.T) {
+	tests := []struct {
+		name    string
+		disable bool
+	}{
+		{name: "on (default)", disable: false},
+		{name: "off", disable: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := toolTurnMemory(t, 200000, 20000, 6)
+			comp := &countingCompressor{}
+			sm.SetCompressor(comp)
+			ag := reliefSeamAgent(t, &capturingLLM{}, "s-compact-switch", sm)
+			ag.config.DisableAutoFold = tt.disable
+
+			res, err := ag.CompactSession(context.Background(), "s-compact-switch", CompactOptions{KeepTurns: 2})
+			require.NoError(t, err, "the requested compaction failed")
+			assert.True(t, res.Compacted, "the requested compaction changed nothing")
+			assert.True(t, res.TurnsFolded, "the requested compaction did not fold")
+			assert.Equal(t, 1, comp.calls, "summary calls of the requested compaction")
+			assert.Equal(t, 1, res.SummaryVersion, "summary version after the compaction")
+			assert.Less(t, res.TokensAfter, res.TokensBefore, "the compaction did not shorten the context")
+		})
+	}
+}
+
+// A session that already holds a fold is loaded by the same rule whatever the
+// switch says: the calls whose results are folded are dropped, and the loaded
+// context is the one the fold left in memory.
+func TestAutoFoldSwitch_ASessionWithFoldsLoadsTheSame(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "s.db")
+	ag, _ := storedAgent(t, db, &talkingCaller{})
+	for i := 1; i <= 6; i++ {
+		_, err := ag.Chat(ctx, "s-fold-switch", fmt.Sprintf("question %d", i))
+		require.NoError(t, err, "turn %d failed", i)
+	}
+	sess, ok := ag.GetSession("s-fold-switch")
+	require.True(t, ok, "the session is not in memory")
+	live := sess.SegmentedMem.(*SegmentedMemory)
+	live.SetProtectedRecentTurns(6)
+	applied, _ := live.ApplyFoldReply(ctx, "the work so far")
+	require.True(t, applied, "the fold did not commit")
+	want := contextShape(live.GetMessagesForLLM())
+	require.Contains(t, strings.Join(want, "\n"), "assistant|||let me check", "the fixture has no kept row that lost its call")
+
+	tests := []struct {
+		name    string
+		disable bool
+	}{
+		{name: "on (default)", disable: false},
+		{name: "off", disable: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loader, _ := storedAgent(t, db, &talkingCaller{})
+			loader.config.DisableAutoFold = tt.disable
+			sm, ok := loader.memory.GetOrCreateSessionWithAgent(ctx, "s-fold-switch", loader.config.Name, "").SegmentedMem.(*SegmentedMemory)
+			require.True(t, ok, "the loaded session has no segmented memory")
+			got := contextShape(sm.GetMessagesForLLM())
+			assert.Equal(t, want, got, "the loaded session compiles a different context")
+			assert.NotContains(t, strings.Join(got, "\n"), syntheticFailedResult, "a folded result is reported as a call that did not complete")
+			assert.Equal(t, 1, sm.summary.n, "the loaded session lost its summary")
+		})
+	}
+}

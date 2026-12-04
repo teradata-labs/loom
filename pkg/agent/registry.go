@@ -675,7 +675,8 @@ func WithServerMaxTokens(config *loomv1.AgentConfig, serverMaxTokens int) *loomv
 // RegistryAgentConfig builds the runtime Config of a registry agent:
 // DefaultConfig (LLM retry, self-healing, iteration limit), the behavior
 // limits and pattern config when the config has a behavior block, LLM context
-// limits, the agent's self-healing switch and its skills config (from
+// limits, the fold switch (memory_compression.disable_auto_fold), the agent's
+// self-healing switch and its skills config (from
 // skillsConfig or resolved from config). WithConfig replaces the whole Config,
 // so a bare literal here would turn LLM retries off for every agent built with
 // a behavior block.
@@ -730,6 +731,10 @@ func RegistryAgentConfig(config *loomv1.AgentConfig, skillsConfig *skills.Skills
 		agentConfig.MaxModelContextTokens = int(config.Llm.MaxModelContextTokens)
 		agentConfig.MaxTokens = int(config.Llm.MaxTokens)
 	}
+	// The fold switch is read here, not from the resolved compression profile:
+	// a profile that fails validation falls back to the defaults, and that
+	// must not turn the fold back on for an agent that turned it off.
+	agentConfig.DisableAutoFold = config.GetMemory().GetMemoryCompression().GetDisableAutoFold()
 	agentConfig.EnableSelfHealing = config.Metadata["_enable_self_healing"] != "false"
 	agentConfig.ToolChangeNote = config.Metadata["_tool_change_note"] == "true"
 	ApplyMetadataBehavior(agentConfig, config.Metadata)
