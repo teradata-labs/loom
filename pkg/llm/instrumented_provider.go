@@ -185,7 +185,7 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 	if resp.Thinking != "" {
 		span.SetAttribute("llm.thinking.length", len(resp.Thinking))
 		span.AddEvent("llm.thinking", map[string]interface{}{
-			"content": resp.Thinking,
+			"content": truncatePreview(resp.Thinking),
 		})
 	}
 
@@ -432,7 +432,7 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	if resp.Thinking != "" {
 		span.SetAttribute("llm.thinking.length", len(resp.Thinking))
 		span.AddEvent("llm.thinking", map[string]interface{}{
-			"content": resp.Thinking,
+			"content": truncatePreview(resp.Thinking),
 		})
 	}
 
@@ -505,15 +505,13 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	return resp, nil
 }
 
-const maxPreviewRunes = 200
+const maxPreviewRunes = observability.DefaultMaxContentLength
 
-// truncatePreview bounds content exported to observability backends.
+// truncatePreview redacts credentials and PII before bounding content exported
+// to observability backends, so sensitive values crossing the truncation edge
+// do not leak fragments.
 func truncatePreview(content string) string {
-	runes := []rune(content)
-	if len(runes) <= maxPreviewRunes {
-		return content
-	}
-	return string(runes[:maxPreviewRunes]) + "…"
+	return observability.RedactPreview(content)
 }
 
 // lastUserMessagePreview returns a bounded preview of the last user message.
