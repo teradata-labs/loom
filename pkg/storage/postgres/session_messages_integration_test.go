@@ -48,7 +48,8 @@ func TestMessages_RoundTrip_ContextCompilationColumns(t *testing.T) {
 	save(agent.Message{Role: "user", Content: "q1"}, true)
 	save(agent.Message{Role: "assistant", ToolCalls: []agent.ToolCall{{ID: "c1", Name: "query"}},
 		CostUSD: 0.5, InputTokens: 10, OutputTokens: 20, CacheReadTokens: 30, CacheCreateTokens: 7,
-		CacheCreate1hTokens: 4, CacheCreate5mTokens: 3, ThinkingTokens: 12, Model: "claude-opus-5-5", Effort: "high"}, false)
+		CacheCreate1hTokens: 4, CacheCreate5mTokens: 3, ThinkingTokens: 12, Model: "claude-opus-5-5", Effort: "high",
+		Thinking: "the table is small, one query is enough", StopReason: "tool_use"}, false)
 	save(agent.Message{Role: "tool", ToolUseID: "c1", Content: "42 rows"}, false)
 	save(agent.Message{Role: "user", Content: "q2"}, true)
 
@@ -72,6 +73,16 @@ func TestMessages_RoundTrip_ContextCompilationColumns(t *testing.T) {
 	require.Equal(t, 3, billed.CacheCreate5mTokens)
 	require.Equal(t, 12, billed.ThinkingTokens)
 	require.Equal(t, 7, billed.CacheCreateTokens)
+
+	// The thinking text comes back with the message. The stop reason is
+	// stored for whoever reads the table; no load returns it, as in the
+	// SQLite store.
+	require.Equal(t, "the table is small, one query is enough", billed.Thinking)
+	require.Empty(t, msgs[0].Thinking, "a row with no thinking reads back empty")
+	var stopReason string
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT stop_reason FROM messages WHERE id = $1`, billedSeq(t, billed)).Scan(&stopReason))
+	require.Equal(t, "tool_use", stopReason)
 
 	// Relief roundtrip: fold the first user row.
 	firstSeq, err := strconv.ParseInt(msgs[0].ID, 10, 64)
@@ -138,4 +149,12 @@ func TestMessages_CrossAgentReadsFilterFolded(t *testing.T) {
 	for _, m := range fromParent {
 		require.NotEqual(t, "folded-away", m.Content, "LoadMessagesFromParentSession must not return folded rows")
 	}
+}
+
+// billedSeq is a loaded message's row id.
+func billedSeq(t *testing.T, msg agent.Message) int64 {
+	t.Helper()
+	seq, err := strconv.ParseInt(msg.ID, 10, 64)
+	require.NoError(t, err)
+	return seq
 }
