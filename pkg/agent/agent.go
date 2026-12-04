@@ -6008,6 +6008,12 @@ func triggerNames(trs []loomv1.ImplicitTaskTrigger) []string {
 // implement Rewinder.
 var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 
+// ErrRewindWithoutLease is RewindSession on an agent with no session lease
+// store (WithSessionLeases, or the one WithEventLog brings). Nothing then
+// keeps a rewind and a running turn apart, so the rewind is refused before it
+// removes anything.
+var ErrRewindWithoutLease = errors.New("rewind needs a session lease store: without one a running turn is not kept out")
+
 // RewindSession undoes the last n turns of a conversation and reports how many
 // turns it actually removed, which is fewer than asked when the session is
 // shorter than that.
@@ -6024,6 +6030,11 @@ var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 // that would write its result back on top of the rewind. It counts as a
 // turn, so every other agent object holding the session reloads it.
 //
+// The lease is what makes that true, so an agent with no session lease store
+// cannot rewind: the call returns ErrRewindWithoutLease and removes nothing.
+// Without the lease a turn running in the session would write its rows on
+// top of the rewound history, under the turn number the rewind freed.
+//
 // A parked request of an undone turn is closed after the turns are removed.
 // If the request store fails then, the rewind has still happened and is
 // reported as done; the failure is logged, and the request stops holding the
@@ -6035,6 +6046,9 @@ func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) 
 	store, ok := a.memory.GetStore().(Rewinder)
 	if !ok {
 		return 0, ErrRewindUnsupported
+	}
+	if a.leaseStore() == nil {
+		return 0, ErrRewindWithoutLease
 	}
 	// A session with no row has no history to undo, and must get none from
 	// this: the lease row would reference a session that does not exist.
