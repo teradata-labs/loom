@@ -52,14 +52,20 @@ observability:
 storage:
   backend: sqlite
   sqlite:
+    # Relative to the directory looms starts in. The guide starts looms from a
+    # fresh directory (with LOOM_DATA_DIR set to it) so a test run does not
+    # share sessions with existing data.
     path: ./loom-phoenix-dev.db
 
 logging:
   level: info
 
 # Restrictive tool policy: no tool is offered to the model. --yolo,
-# LOOM_YOLO=true and LOOM_TOOLS_PERMISSIONS_* variables override these values;
-# check the "Tool permissions configuration" line in the startup log.
+# --require-approval, LOOM_YOLO=true and LOOM_TOOLS_PERMISSIONS_* variables
+# override these values; check the "Tool permissions configuration" line in
+# the startup log. Any LOOM_<SECTION>_<KEY> variable (for example
+# LOOM_SERVER_HOST) and the --host/--port/--http-port/--observability flags
+# override the rest of this file: the guide clears them before a run.
 tools:
   permissions:
     yolo: false
