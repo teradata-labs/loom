@@ -523,13 +523,57 @@ CREATE VIRTUAL TABLE messages_fts5 USING fts5(
     tokenize='porter unicode61'     -- Porter stemming + Unicode
 );
 
--- Automatic sync triggers keep FTS5 current
+-- Sync triggers keep FTS5 current. Each index row is keyed by the id of its
+-- message (rowid = messages.id). The insert trigger first removes a stale
+-- row at that rowid, so such a row cannot fail the save of a message.
 CREATE TRIGGER messages_fts5_insert AFTER INSERT ON messages
 BEGIN
-    INSERT INTO messages_fts5(message_id, session_id, role, content, timestamp)
-    VALUES (NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+    DELETE FROM messages_fts5 WHERE rowid = NEW.id;
+    INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+    VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+END;
+
+-- Runs only when a column the index row holds is in the SET list.
+CREATE TRIGGER messages_fts5_update AFTER UPDATE OF id, session_id, role, content, timestamp ON messages
+BEGIN
+    DELETE FROM messages_fts5 WHERE rowid = OLD.id;
+    INSERT INTO messages_fts5(rowid, message_id, session_id, role, content, timestamp)
+    VALUES (NEW.id, NEW.id, NEW.session_id, NEW.role, NEW.content, NEW.timestamp);
+END;
+
+CREATE TRIGGER messages_fts5_delete AFTER DELETE ON messages
+BEGIN
+    DELETE FROM messages_fts5 WHERE rowid = OLD.id;
 END;
 ```
+
+**Index rows are keyed by message id** (✅ Implemented). `message_id` is an `UNINDEXED` column, so FTS5 can find a row by it only by reading every index row. A lookup by `rowid` is a primary-key lookup. The triggers therefore write each row at `rowid = messages.id` and delete by `rowid`, and the cost of one updated or deleted message does not grow with the index. The update trigger names the indexed columns, so an update of `folded`, `task_id` or a cost column does not touch the index. The search queries still join on `message_id`.
+
+Measured on a file database of 40,000 messages of about 1 KB each (Apple M4 Pro, no race detector): a fold of 1,000 messages took 14.0 s with the earlier triggers (`DELETE ... WHERE message_id = OLD.id`, no column list) and 17 ms with these.
+
+**The session store is the one owner of the shape of this index** (`pkg/agent/session_store_fts.go`). Every statement that writes a `messages` row or reads `messages_fts5` is a method of `SessionStore`, and every `SessionStore` is made by `NewSessionStoreWithConfig`, which runs the upgrade below. The SQLite migrator has no migration for it. Migration `000001` still creates the earlier triggers on a database that the migrator makes first; the session store replaces them when it first opens that database.
+
+On every open the store reads the three triggers from `sqlite_master` (three rows, no index row) and compares them with the definitions above:
+- **They are the definitions above**: no work.
+- **They are an earlier form of the keyed triggers**: the store replaces the triggers and leaves the index rows as they are (measured: 1.7 ms for 40,000 messages).
+- **Anything else** (a database written before the keyed index, or one the migrator made): the store takes the write lock, drops the triggers and the index table, creates the table, writes one row for each message with `rowid = id` and creates the triggers. This is one transaction.
+
+`InspectMessagesFTS` (same file) reads the same three rows and decides with the same functions, and changes nothing. `looms upgrade --dry-run` calls it on a read-only connection and prints when a rebuild is due; see `docs/reference/sqlite-guidance.md`.
+
+**Search results after the rebuild.** A search finds the same messages. Hits with equal BM25 scores can come back in a different order, and a search with a limit can return a different one of several equally scored messages. `SearchMessages` and `SearchMessagesByAgent` sort by `bm25(messages_fts5)` only and apply a `LIMIT`; SQLite returns hits with equal scores in the order of their index rows (observed; SQL does not promise an order for equal sort keys).
+- **Any database in which a message was updated on the earlier triggers.** Each update of a message (a fold, a task attribution, a tool-result rewrite) deleted its index row and wrote it again at a new rowid, behind the rows of later messages. The rebuild puts each row at `rowid = messages.id`. No backfill and no stale row is needed for the order to change (`TestMessagesFTS_RebuildReordersEquallyScoredHits`).
+- **A database whose index was filled by the earlier backfill, or holds stale rows.** The scores can change too. The earlier backfill wrote no row for a message with no content, and the rebuilt index has one row for each message; BM25 scores depend on the number and the length of the rows.
+
+**Cost of the rebuild.** Measured: 3.0 s for 40,000 messages of about 1 KB each (Apple M4 Pro); the file was 143.6 MB before and 143.8 MB after. Only that size was measured; the time grows with the number and the size of the messages. The store holds the write lock of the database file for the whole rebuild. Another process that writes to the file waits, and fails with `database is locked` when it has waited for its busy timeout (5 s in Loom's stores).
+
+**A failed upgrade** (the disk is full, or another process holds the write lock for more than 5 s) rolls back. On a database that still has its three earlier triggers, the earlier triggers and index stay, the store opens, and it logs a warning (`message search index upgrade failed`, also on stderr). Search works. Updates and deletes of messages keep the earlier cost, so folds stay slow in a large database. The next open tries again. `looms serve` then runs its storage migrations as usual: none of them touches this index. On a database that has no complete set of triggers the store does not open, because nothing would maintain the index.
+
+**Limits.**
+- No setting postpones or skips the rebuild, and the open shows no progress: one line (`Message search index rebuilt once, keyed by message id (N messages, T)`) is printed when it is done.
+- The upgrade under concurrent opens is tested with several connection pools in one process, not with several operating-system processes.
+- A database that only the migrator opens (`loom decision replay` on a file that no build with the keyed index has opened) keeps the earlier triggers until a session store opens it. They are correct, only slow.
+
+**Limitation**: the other FTS5 indexes (`artifacts_fts5`, `graph_entities_fts`, `graph_memories_fts`, `tasks_fts`) still delete by an `UNINDEXED` id column. Their ids are text, so they cannot be keyed by `rowid` the same way.
 
 **Reranking Prompt**:
 ```
