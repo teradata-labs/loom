@@ -31,12 +31,8 @@ import (
 	"github.com/teradata-labs/loom/pkg/types"
 )
 
-// mintedID is the form of an id the client makes when the API gives none.
+// mintedID is the form of an id the client makes.
 var mintedID = regexp.MustCompile(`^loomcall_[0-9a-f]{24}$`)
-
-// minted stands in a table for "an id the client made": the exact value is
-// random, so the test checks its form.
-const minted = "<minted>"
 
 // newScriptedClient returns a client whose every request is answered with the
 // given parts (JSON): in one generateContent response, or in one SSE chunk per
@@ -74,16 +70,16 @@ var chatModes = []struct {
 }
 
 // TestToolCallIDs_EachCallOfAResponseHasItsOwnID pins that two calls of one
-// tool in one response get different ids, on both paths: the id the API
-// issued when it issued a usable one, and a minted id otherwise. The id is
-// never the tool name. On the streaming path the progress event of a call
-// carries the id of that call.
+// tool in one response get different ids, on both paths, and that the client
+// makes every id: it does not use the optional functionCall.id of the API,
+// whatever that field holds. The id is never the tool name. On the streaming
+// path the progress event of a call carries the id of that call.
 func TestToolCallIDs_EachCallOfAResponseHasItsOwnID(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name  string
-		parts []string
-		want  []string
+		name   string
+		parts  []string
+		apiIDs []string // the ids in the response: none of them is a call id
 	}{
 		{
 			name: "the API gives no id",
@@ -91,7 +87,6 @@ func TestToolCallIDs_EachCallOfAResponseHasItsOwnID(t *testing.T) {
 				`{"functionCall":{"name":"files","args":{"path":"a"}}}`,
 				`{"functionCall":{"name":"files","args":{"path":"b"}}}`,
 			},
-			want: []string{minted, minted},
 		},
 		{
 			name: "the API gives an id for each call",
@@ -99,7 +94,7 @@ func TestToolCallIDs_EachCallOfAResponseHasItsOwnID(t *testing.T) {
 				`{"functionCall":{"id":"fc-1","name":"files","args":{"path":"a"}}}`,
 				`{"functionCall":{"id":"fc-2","name":"files","args":{"path":"b"}}}`,
 			},
-			want: []string{"fc-1", "fc-2"},
+			apiIDs: []string{"fc-1", "fc-2"},
 		},
 		{
 			name: "the API gives an id for one call only",
@@ -107,7 +102,7 @@ func TestToolCallIDs_EachCallOfAResponseHasItsOwnID(t *testing.T) {
 				`{"functionCall":{"id":"fc-1","name":"files","args":{"path":"a"}}}`,
 				`{"functionCall":{"name":"files","args":{"path":"b"}}}`,
 			},
-			want: []string{"fc-1", minted},
+			apiIDs: []string{"fc-1"},
 		},
 		{
 			name: "the API gives an empty id",
@@ -115,7 +110,6 @@ func TestToolCallIDs_EachCallOfAResponseHasItsOwnID(t *testing.T) {
 				`{"functionCall":{"id":"","name":"files","args":{"path":"a"}}}`,
 				`{"functionCall":{"id":"","name":"files","args":{"path":"b"}}}`,
 			},
-			want: []string{minted, minted},
 		},
 		{
 			name: "the API repeats an id in one response",
@@ -123,7 +117,18 @@ func TestToolCallIDs_EachCallOfAResponseHasItsOwnID(t *testing.T) {
 				`{"functionCall":{"id":"fc-1","name":"files","args":{"path":"a"}}}`,
 				`{"functionCall":{"id":"fc-1","name":"files","args":{"path":"b"}}}`,
 			},
-			want: []string{"fc-1", minted},
+			apiIDs: []string{"fc-1"},
+		},
+		{
+			name: "the API gives ids that no other provider accepts",
+			parts: []string{
+				`{"functionCall":{"id":"function-call:0 with spaces and more than forty characters in it","name":"files","args":{"path":"a"}}}`,
+				`{"functionCall":{"id":"function-call:1 with spaces and more than forty characters in it","name":"files","args":{"path":"b"}}}`,
+			},
+			apiIDs: []string{
+				"function-call:0 with spaces and more than forty characters in it",
+				"function-call:1 with spaces and more than forty characters in it",
+			},
 		},
 	}
 	for _, tt := range tests {
@@ -136,20 +141,17 @@ func TestToolCallIDs_EachCallOfAResponseHasItsOwnID(t *testing.T) {
 
 				resp, err := mode.chat(ctx, client)
 				require.NoError(t, err, "the scripted request succeeds")
-				require.Len(t, resp.ToolCalls, len(tt.want), "every function call part is a tool call")
+				require.Len(t, resp.ToolCalls, len(tt.parts), "every function call part is a tool call")
 
 				seen := make(map[string]bool)
 				for i, tc := range resp.ToolCalls {
 					assert.Equal(t, "files", tc.Name, "call %d keeps its tool name", i)
 					assert.NotEqual(t, tc.Name, tc.ID, "call %d: the id is not the tool name", i)
+					assert.NotContains(t, tt.apiIDs, tc.ID, "call %d: the id is not the one the API gave", i)
+					assert.Regexp(t, mintedID, tc.ID, "call %d: the client makes the id", i)
+					assert.True(t, llm.IsMintedToolCallID(tc.ID), "call %d: a made id is recognized as one", i)
 					assert.False(t, seen[tc.ID], "call %d: id %q is already the id of an earlier call", i, tc.ID)
 					seen[tc.ID] = true
-					if tt.want[i] == minted {
-						assert.Regexp(t, mintedID, tc.ID, "call %d: the client makes the id", i)
-						assert.True(t, llm.IsMintedToolCallID(tc.ID), "call %d: a made id is recognized as one", i)
-					} else {
-						assert.Equal(t, tt.want[i], tc.ID, "call %d: the id the API issued is kept", i)
-					}
 				}
 				assert.Equal(t, "a", resp.ToolCalls[0].Input["path"], "the calls keep their order")
 				assert.Equal(t, "b", resp.ToolCalls[1].Input["path"], "the calls keep their order")
@@ -167,30 +169,42 @@ func TestToolCallIDs_EachCallOfAResponseHasItsOwnID(t *testing.T) {
 	}
 }
 
-// TestToolCallIDs_DifferAcrossResponses pins that an id the client makes does
-// not come back in a later response. A turn holds many responses, and the
-// agent keys a turn's results by this id. The ids have no counter: a client
-// in another process that resumes the session makes ids the same way.
+// TestToolCallIDs_DifferAcrossResponses pins that an id does not come back in
+// a later response, also when the API gives the same id in each response (a
+// per-response counter). A turn holds many responses, and the agent keys a
+// turn's results by this id. The ids have no counter: a client in another
+// process that resumes the session makes ids the same way.
 func TestToolCallIDs_DifferAcrossResponses(t *testing.T) {
 	t.Parallel()
-	parts := []string{`{"functionCall":{"name":"files","args":{"path":"a"}}}`}
-	seen := make(map[string]bool)
-	// Two clients stand for two processes; each answers on both paths, twice.
-	for c := 0; c < 2; c++ {
-		client := newScriptedClient(t, parts)
-		for round := 0; round < 2; round++ {
-			for _, mode := range chatModes {
-				resp, err := mode.chat(context.Background(), client)
-				require.NoError(t, err, "the scripted request succeeds")
-				require.Len(t, resp.ToolCalls, 1, "the response has one call")
-				id := resp.ToolCalls[0].ID
-				assert.Regexp(t, mintedID, id, "the client makes the id")
-				assert.False(t, seen[id], "id %q was already given to an earlier call", id)
-				seen[id] = true
-			}
-		}
+	tests := []struct {
+		name string
+		part string
+	}{
+		{name: "the API gives no id", part: `{"functionCall":{"name":"files","args":{"path":"a"}}}`},
+		{name: "the API gives the same id in every response", part: `{"functionCall":{"id":"function-call-0","name":"files","args":{"path":"a"}}}`},
 	}
-	assert.Len(t, seen, 8, "eight calls have eight ids")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			seen := make(map[string]bool)
+			// Two clients stand for two processes; each answers on both paths, twice.
+			for c := 0; c < 2; c++ {
+				client := newScriptedClient(t, []string{tt.part})
+				for round := 0; round < 2; round++ {
+					for _, mode := range chatModes {
+						resp, err := mode.chat(context.Background(), client)
+						require.NoError(t, err, "the scripted request succeeds")
+						require.Len(t, resp.ToolCalls, 1, "the response has one call")
+						id := resp.ToolCalls[0].ID
+						assert.Regexp(t, mintedID, id, "the client makes the id")
+						assert.False(t, seen[id], "id %q was already given to an earlier call", id)
+						seen[id] = true
+					}
+				}
+			}
+			assert.Len(t, seen, 8, "eight calls have eight ids")
+		})
+	}
 }
 
 // wirePart is what one function call or function response sends.
@@ -259,23 +273,12 @@ func TestConvertMessages_ToolResultsGoUnderTheirFunctionName(t *testing.T) {
 			},
 		},
 		{
-			name: "API ids, results out of call order",
+			name: "an id of another provider that a later turn uses again names the nearest call before the result",
 			messages: []types.Message{
-				{Role: "assistant", ToolCalls: []types.ToolCall{call("fc-1", "rows"), call("fc-2", "srv:count")}},
-				result("fc-2"), result("fc-1"),
-			},
-			want: []wirePart{
-				{Kind: "call", Name: "rows"}, {Kind: "call", Name: "srv_count"},
-				{Kind: "response", Name: "srv_count"}, {Kind: "response", Name: "rows"},
-			},
-		},
-		{
-			name: "an API id that a later turn uses again names the nearest call before the result",
-			messages: []types.Message{
-				{Role: "assistant", ToolCalls: []types.ToolCall{call("fc-1", "rows")}},
-				result("fc-1"),
-				{Role: "assistant", ToolCalls: []types.ToolCall{call("fc-1", "count")}},
-				result("fc-1"),
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("call_0", "rows")}},
+				result("call_0"),
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("call_0", "count")}},
+				result("call_0"),
 			},
 			want: []wirePart{
 				{Kind: "call", Name: "rows"}, {Kind: "response", Name: "rows"},
@@ -325,9 +328,9 @@ func TestConvertMessages_ToolResultsGoUnderTheirFunctionName(t *testing.T) {
 
 // TestConvertMessages_NoCallIDIsSentToGemini pins that a request carries no
 // "id" key on any function call or function response part, whatever id the
-// history holds for the call: one the API issued, one the client made, one
-// another provider issued (a session that began there), or the tool name of
-// a session stored before calls had their own ids. loom never sent an id to
+// history holds for the call: one the client made, one another provider
+// issued (a session that began there), or the tool name of a session stored
+// before calls had their own ids. loom never sent an id to
 // Gemini; no live call could show that Gemini accepts an id it did not
 // issue, and a refusal would fail every later request of the session. The
 // assertions read the marshalled request, as the API does.
@@ -338,7 +341,6 @@ func TestConvertMessages_NoCallIDIsSentToGemini(t *testing.T) {
 		id       string
 		toolName string
 	}{
-		{name: "an id the API issued", id: "fc-1", toolName: "rows"},
 		{name: "an id the client made", id: llm.MintedToolCallIDPrefix + "000000000000000000000001", toolName: "rows"},
 		{name: "an Anthropic id", id: "toolu_01A09q90qw90lq917835lq9", toolName: "rows"},
 		{name: "an OpenAI id", id: "call_abc123", toolName: "srv:rows"},

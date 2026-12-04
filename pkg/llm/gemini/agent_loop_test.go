@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -151,8 +152,9 @@ var pageTailID = regexp.MustCompile(`query_tool_result tool_use_id=(\S+) \(offse
 // second result for the first.
 //
 // The second request also pins the round trip: each result goes back under
-// the function name its call was sent under. No request carries a call id,
-// whether the API issued the id or the client made it.
+// the function name its call was sent under. No request carries a call id.
+// The call ids inside the session are the ones the client made, also when
+// the API gives an id of its own.
 func TestAgentLoop_AReferenceToTheFirstOfTwoResultsReturnsTheFirst(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -160,7 +162,7 @@ func TestAgentLoop_AReferenceToTheFirstOfTwoResultsReturnsTheFirst(t *testing.T)
 		streaming bool
 		toolName  string
 		wireName  string
-		apiIDs    []string // empty: the API issues no call id
+		apiIDs    []string // the ids the API gives; empty: it gives none
 	}{
 		{name: "unary, the API gives no id", toolName: "rows", wireName: "rows"},
 		{name: "streaming, the API gives no id", streaming: true, toolName: "rows", wireName: "rows"},
@@ -261,8 +263,9 @@ func TestAgentLoop_AReferenceToTheFirstOfTwoResultsReturnsTheFirst(t *testing.T)
 			firstID, secondID := batch.ToolCalls[0].ID, batch.ToolCalls[1].ID
 			require.NotEqual(t, firstID, secondID, "the two calls have different ids")
 			require.NotEqual(t, tt.toolName, firstID, "a call id is not the tool name")
-			if len(tt.apiIDs) > 0 {
-				assert.Equal(t, tt.apiIDs, []string{firstID, secondID}, "the ids the API issued are the call ids inside the session")
+			for i, id := range []string{firstID, secondID} {
+				assert.True(t, llm.IsMintedToolCallID(id), "call %d: the client made the id %q", i, id)
+				assert.NotContains(t, tt.apiIDs, id, "call %d: the id is not the one the API gave", i)
 			}
 			first, err := ag.InTurnPayloadByToolUseID("s-ref", firstID)
 			require.NoError(t, err, "the first call id names a result of this turn")

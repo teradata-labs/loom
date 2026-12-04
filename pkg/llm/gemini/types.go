@@ -52,11 +52,6 @@ type InlineData struct {
 
 // FunctionCall represents a function call request from the model.
 type FunctionCall struct {
-	// ID is the call id the API issued, read from a response. The API field
-	// is optional: a response can carry none, and the client then makes the
-	// id itself (llm.NewToolCallID). convertMessages never sets it, so a
-	// request carries no id (see convertMessages for the reason).
-	ID   string                 `json:"id,omitempty"`
 	Name string                 `json:"name"`
 	Args map[string]interface{} `json:"args"`
 }

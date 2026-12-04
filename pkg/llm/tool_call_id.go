@@ -20,8 +20,9 @@ import (
 	"strings"
 )
 
-// MintedToolCallIDPrefix starts every tool call id that loom made itself
-// because the provider's response carried none. A provider client that sends
+// MintedToolCallIDPrefix starts every tool call id that loom made itself:
+// for every Gemini call, and for an Ollama call whose response carried no id.
+// A provider client that sends
 // call ids back (Ollama) tests an id with IsMintedToolCallID first: the
 // provider did not issue a minted id, so the client leaves it out of the
 // request. The Gemini client sends no call id at all.
@@ -33,10 +34,11 @@ const MintedToolCallIDPrefix = "loomcall_"
 // that replays the id.
 const mintedToolCallIDRandomBytes = 12
 
-// NewToolCallID returns an id for a tool call whose provider gave none:
+// NewToolCallID returns an id that loom makes for a tool call:
 // MintedToolCallIDPrefix and 24 lowercase hex characters from crypto/rand.
-// The Gemini and Ollama clients call it for each such call, so that the
-// agent, the session store and the event log can tell two calls apart.
+// The Gemini client calls it for every call, and the Ollama client for a call
+// that Ollama returned with no id, so that the agent, the session store and
+// the event log can tell two calls apart.
 //
 // The id uses no counter and no session state. Two ids are equal only when
 // two 96-bit random values are equal, so an id made in a later turn, or by

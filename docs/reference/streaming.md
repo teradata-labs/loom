@@ -373,7 +373,7 @@ True while the model is still writing a tool call's arguments, before `is_tool_s
 
 All streaming providers report the call identity: OpenAI-compatible (OpenAI, Azure OpenAI, LiteLLM, Mistral, HuggingFace), Anthropic and Bedrock's Claude path stream it per argument delta; Ollama and Gemini deliver each tool call complete in one chunk and report it once with the full size.
 
-Every Gemini call has its own `tool_call_id`: the id the Gemini API issued for the function call, or, when the API issued none, an id the client makes (`loomcall_` and 24 hex characters). Two parallel calls to the same tool therefore differ in `tool_call_id` and in `tool_call_index` (the provider's stream index for the call, which the agent's throttling keys on). Before this, `tool_call_id` repeated the function name and only the index told such calls apart.
+Every Gemini call has its own `tool_call_id`, which the client makes (`loomcall_` and 24 hex characters); the optional id of the Gemini API is not used. Two parallel calls to the same tool therefore differ in `tool_call_id` and in `tool_call_index` (the provider's stream index for the call, which the agent's throttling keys on). Before this, `tool_call_id` repeated the function name and only the index told such calls apart.
 
 The first event for a call, and the event that first supplies its name or id, are sent immediately. Later events are throttled to about one per second per call.
 
