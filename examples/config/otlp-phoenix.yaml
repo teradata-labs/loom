@@ -56,7 +56,6 @@ storage:
 
 logging:
   level: info
-  format: text
 
 # Restrictive tool policy: no tool is offered to the model. --yolo,
 # LOOM_YOLO=true and LOOM_TOOLS_PERMISSIONS_* variables override these values;

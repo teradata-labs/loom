@@ -60,6 +60,13 @@ $env:PHOENIX_HOST = "127.0.0.1"
 phoenix serve
 ```
 
+pip (Bash):
+
+```bash
+python3 -m pip install arize-phoenix==20.22.0
+PHOENIX_HOST=127.0.0.1 phoenix serve
+```
+
 Read [Security Notes](#security-notes) about port 4317 before using the pip install.
 
 ### 2. Create a no-tool agent
@@ -89,9 +96,19 @@ Remove-Item Env:LOOM_YOLO, Env:OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, Env:OTEL_EXPO
 looms serve --config examples\config\otlp-phoenix.yaml
 ```
 
+In Bash:
+
+```bash
+unset LOOM_YOLO LOOM_OTLP_ENDPOINT LOOM_OTLP_HEADERS
+for name in ${!LOOM_TOOLS_PERMISSIONS_@} ${!OTEL_EXPORTER_OTLP_@}; do
+  unset "$name"
+done
+looms serve --config examples/config/otlp-phoenix.yaml
+```
+
 To use another project name without editing the file, copy it and change `otlp_headers.x-project-name`.
 
-In the startup log, confirm the effective tool policy and the export endpoint. The `Tool permissions configuration` line must show `yolo` false, `require_approval` true and `allowed_tools` 0, and the `Observability enabled with OTLP export` line must show `http://127.0.0.1:6006/v1/traces`.
+In the JSON startup log, confirm the effective tool policy and the export endpoint. The `Tool permissions configuration` line must show `yolo` false, `require_approval` true and `allowed_tools` 0, and the `Observability enabled with OTLP export` line must show `http://127.0.0.1:6006/v1/traces`.
 
 ### 4. Send one turn with synthetic input
 
@@ -103,6 +120,18 @@ $body = @{ query = "Say hello."; sessionId = $session; agentId = "phoenix-smoke"
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:5006/v1/weave -ContentType application/json -Body $body
 $session
 ```
+
+In Bash:
+
+```bash
+session="phoenix-smoke-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:8])')"
+curl -fsS -X POST http://127.0.0.1:5006/v1/weave \
+  -H 'Content-Type: application/json' \
+  -d "{\"query\":\"Say hello.\",\"sessionId\":\"$session\",\"agentId\":\"phoenix-smoke\"}"
+printf '\n%s\n' "$session"
+```
+
+The response's `contextState.toolsLoaded` lists registered tools, not the tools offered to the model; check the startup log for the effective policy.
 
 Spans are batched and sent within about 5 seconds, and on shutdown.
 
@@ -142,11 +171,11 @@ Expected output: `1 server.Weave span(s) for phoenix-smoke-<id>`.
 
 ## Security Notes
 
-**Verify the effective tool policy before running.** `yolo: false` in the file is not sufficient: `--yolo`, `LOOM_YOLO=true` (or `1`) and `LOOM_TOOLS_PERMISSIONS_*` environment variables override it. Unset them, do not pass `--yolo`, and check the `Tool permissions configuration` log line shows `"yolo": false` and `"require_approval": true`.
+**Verify the effective tool policy before running.** `yolo: false` in the file is not sufficient: `--yolo`, `LOOM_YOLO=true` (or `1`) and `LOOM_TOOLS_PERMISSIONS_*` environment variables override it. Unset them, do not pass `--yolo`, and check the `Tool permissions configuration` log line shows `"yolo":false` and `"require_approval":true`.
 
 **Plaintext HTTP on loopback only.** `otlp_insecure: true` with an `http://` endpoint sends traces unencrypted. Keep it on `127.0.0.1`. For a remote Phoenix use an `https://` endpoint and `otlp_insecure: false`. The example also binds Loom's own gRPC and HTTP servers to `127.0.0.1`.
 
-**Traces can contain sensitive data.** Exported spans can hold prompts, responses, tool arguments and results, and error messages. With `mode: otel`, `looms serve` drops credential-named attributes and masks email, phone, SSN and card-number patterns in string attributes, but that is not a privacy guarantee: other values, including span status messages, are exported as they are. Full redaction and content bounds are planned in [#643](https://github.com/teradata-labs/loom/issues/643). Use synthetic input and inspect what Phoenix stored before sending real data.
+**Traces can contain sensitive data.** Exported spans can hold prompts, responses, tool arguments and results, and error messages. With `mode: otel`, `looms serve` drops credential-named span attributes and masks email, phone, SSN and card-number patterns in string attributes. It does not specifically redact credentials inside prompt, response or tool content; those credentials can be exported unmasked. This is not a privacy guarantee: other values, including span status messages, are exported as they are. Full redaction and content bounds are planned in [#643](https://github.com/teradata-labs/loom/issues/643). Use synthetic input and inspect what Phoenix stored before sending real data.
 
 **Phoenix's OTLP/gRPC port 4317.** Phoenix also runs an OTLP/gRPC receiver on port 4317. With Docker, it is not reachable from outside the container unless you publish it (`-p`); the command above publishes only 6006, on `127.0.0.1`. With pip, `PHOENIX_HOST` moves only the HTTP listener: in the [verification record](#verification-record) run, 6006 was on `127.0.0.1` and 4317 on `::` (every interface). Check the bind after starting Phoenix:
 
@@ -155,7 +184,7 @@ Get-NetTCPConnection -State Listen -LocalPort 4317, 6006 | Select-Object LocalAd
 ```
 
 ```bash
-ss -ltnp | grep -E ':(4317|6006)\b'
+lsof -nP -iTCP:4317 -iTCP:6006 -sTCP:LISTEN
 ```
 
 If 4317 is bound to `0.0.0.0` or `::`, block inbound TCP 4317 with the host firewall (Windows, from an elevated prompt: `New-NetFirewallRule -DisplayName "Block Phoenix OTLP gRPC" -Direction Inbound -Protocol TCP -LocalPort 4317 -Action Block`), or use Docker instead. Stop Phoenix when you are done.
