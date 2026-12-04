@@ -596,13 +596,21 @@ func WithMemory(memory *Memory) Option {
 // Session.AddMessage holds the session lock and SegmentedMemory.AddMessage
 // holds the memory lock; it must not call back into the session or the
 // memory — that deadlocks. Label values are opaque: nothing in the agent
-// interprets them. When a compaction summary replaces labelled messages,
+// interprets them. Labels are applied by segmented memory and appear on the
+// compiled context (GetMessages/GetMessagesForLLM with segmented memory);
+// Session.Messages, FindMessage and a session without segmented memory carry
+// none. When a compaction summary replaces labelled messages,
 // their labels ride the summary message joined by WithLabelJoin. The
 // summary's labels survive a restore only on session stores that implement
 // the optional agent.LabeledFoldStorage interface; on a plain store the fold
 // logs and spans the loss (labels_persisted=false). Row labels themselves are
 // never persisted: on a restore the labeler runs again, so a caller-set
 // Labels map does not survive unless a deterministic labeler recomputes it.
+// Restart-stable labels are guaranteed only for a labeler reading Role,
+// Content, ToolCalls and ToolUseID: TaskID, SessionContext and sub-second
+// Timestamp differ between a live row and the row a restore returns (and
+// between stores), so a labeler reading them can label the same message
+// differently after a restart.
 func WithMessageLabeler(fn func(msg *Message) map[string]string) Option {
 	return func(a *Agent) {
 		a.messageLabeler = fn
@@ -615,7 +623,8 @@ func WithMessageLabeler(fn func(msg *Message) map[string]string) Option {
 // present in either map, every distinct value is kept, sorted and
 // comma-joined — each value's comma and backslash escaped (`\,`, `\\`) in the
 // output, so a value containing a comma survives the fold intact (the stored
-// summary value decodes back to its distinct values). A join must not modify
+// summary value decodes back to its distinct values; agent.SplitJoinedLabel
+// is the decoder). A join must not modify
 // its inputs: the fold clones the live summary's labels before the first
 // call, but a join that mutates the message maps it receives, or stores and
 // later mutates its own result, corrupts state the summary shares by

@@ -154,6 +154,10 @@ func (sm *SegmentedMemory) compilePrefixLocked(msgs []Message, t int64, fingerpr
 			seen++
 		}
 		r := sm.renderLocked(m, t)
+		// Cloned: the compiled row must not alias the live row's Labels — a
+		// reader that mutates one (Session.GetMessages / GetMessagesForLLM)
+		// would change live state, and the next fold would persist the edit.
+		r.Labels = maps.Clone(r.Labels)
 		if prefix != nil && m.Role == "assistant" && len(m.ThinkingBlocks) > 0 && r.ThinkingBlocks == nil &&
 			sm.thinkingPrefixMatchesLocked(m, prefix) {
 			// A settled turn keeps its thinking blocks while everything before
@@ -1590,7 +1594,7 @@ func (sm *SegmentedMemory) SetMessageLabeler(fn func(*Message) map[string]string
 // messages. Nil restores the default (per key, every distinct value sorted
 // and escape-comma-joined: backslash and comma escaped, so a consumer decodes
 // a joined value by splitting on unescaped commas and unescaping each part —
-// decodeLabelParts). A join must not modify its inputs.
+// SplitJoinedLabel). A join must not modify its inputs.
 func (sm *SegmentedMemory) SetLabelJoin(fn func(a, b map[string]string) map[string]string) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -1682,6 +1686,16 @@ func decodeLabelParts(v string) []string {
 		}
 	}
 	return append(parts, cur.String())
+}
+
+// SplitJoinedLabel decodes one joined label value the default label join
+// (WithLabelJoin) wrote, back into the distinct values it holds: split on
+// unescaped commas, then unescape each part (a part's `\,` is a comma, `\\`
+// a backslash). A plain value without backslashes or commas round-trips to
+// itself. Consumers of a stored summary's label values call this instead of
+// splitting on "," — a raw split mangles every value that contains a comma.
+func SplitJoinedLabel(v string) []string {
+	return decodeLabelParts(v)
 }
 
 // reportFoldLabelsDropped makes a plain store's dropped summary labels

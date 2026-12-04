@@ -231,14 +231,19 @@ func TestMessageLabels_DefaultJoinKeepsOpaqueValues(t *testing.T) {
 	require.Equal(t, out["p"], again["p"])
 }
 
-// labelCommaRow labels two prose rows with comma-containing values — the
-// values the default join must never split.
+// labelCommaRow labels the prose rows with comma-containing values — the
+// values the default join must never split. Analysis 9 arrives only after the
+// restore (the live fixture stops at analysis 4), so the post-restore fold
+// must union a new comma value with the decoded persisted ones.
 func labelCommaRow(m *Message) map[string]string {
 	if m.Role == "assistant" && strings.HasPrefix(m.Content, "analysis 0 ") {
 		return map[string]string{"owner": "Smith, John"}
 	}
 	if m.Role == "assistant" && strings.HasPrefix(m.Content, "analysis 1 ") {
 		return map[string]string{"owner": "Doe, Jane"}
+	}
+	if m.Role == "assistant" && strings.HasPrefix(m.Content, "analysis 9 ") {
+		return map[string]string{"owner": "Roe, Rick"}
 	}
 	return nil
 }
@@ -285,8 +290,9 @@ func TestMessageLabels_FoldRestoreFoldKeepsCommaValue(t *testing.T) {
 
 	shed2, _, _ := fresh.ReleasePressure(ctx, 0)
 	require.True(t, shed2, "the post-restore pressure must shed via fold")
-	require.Equal(t, "Doe\\, Jane,Smith\\, John", summaryMessageOf(t, fresh).Labels["owner"],
-		"the comma values survive the post-restore fold with no split duplicates")
+	require.Equal(t, "Doe\\, Jane,Roe\\, Rick,Smith\\, John", summaryMessageOf(t, fresh).Labels["owner"],
+		"the post-restore fold unions the new comma value with the decoded persisted ones — "+
+			"not a clone of the restored labels: the join ran over them")
 }
 
 // Memory.SetMessageLabeler fans out onto sessions that already exist: rows
@@ -371,6 +377,39 @@ func TestMessageLabels_DefaultJoinDoesNotAliasFoldedRows(t *testing.T) {
 	sm.summary.labels["probe"] = "x"
 	require.NotContains(t, folded, "probe",
 		"the summary's labels must be a fresh map, not the folded row's")
+}
+
+// A compiled row's Labels must not alias the live row's map: Session.GetMessages
+// and GetMessagesForLLM hand out the compiled rows, so a reader that mutates one
+// would otherwise change live state, and the next fold would persist the edit —
+// the same corruption the summary row's clone prevents. Dropping the clone in
+// compilePrefixLocked's emit turns this red.
+func TestMessageLabels_CompiledRowsDoNotAliasLiveLabels(t *testing.T) {
+	sm := labeledFoldFixture(t, nil)
+	ctx := context.Background()
+
+	compiled := sm.GetMessagesForLLM()
+	labelled := 0
+	for i := range compiled {
+		if len(compiled[i].Labels) > 0 {
+			labelled++
+			compiled[i].Labels["probe"] = "MUTATED-BY-READER"
+		}
+	}
+	require.Greater(t, labelled, 0, "the fixture must hand out labelled rows")
+
+	for _, m := range sm.GetMessages() {
+		require.NotContains(t, m.Labels, "probe",
+			"a compiled row's Labels must not alias the live row's map")
+	}
+
+	shed, _, _ := sm.ReleasePressure(ctx, 0)
+	require.True(t, shed, "pressure must shed via fold")
+	summary := summaryMessageOf(t, sm)
+	require.NotContains(t, summary.Labels, "probe",
+		"a reader's edit of a compiled row must not reach the persisted summary")
+	require.Equal(t, "t0,t1,t2,t3,t4", summary.Labels["tier"],
+		"the fold still joins the rows' real labels")
 }
 
 // failFoldStore fails every fold persist, modelling a store outage mid-fold.
