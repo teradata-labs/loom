@@ -19,7 +19,6 @@ import (
 	"math"
 	"reflect"
 	"regexp"
-	"strconv"
 	"strings"
 	"unicode"
 )
@@ -344,8 +343,8 @@ func decodeJSONKey(raw string) string {
 			continue
 		}
 		if j+5 <= len(raw) && raw[j] == 'u' {
-			if r, err := strconv.ParseUint(raw[j+1:j+5], 16, 32); err == nil {
-				b.WriteRune(rune(r))
+			if r, ok := hexRune(raw[j+1 : j+5]); ok {
+				b.WriteRune(r)
 				i = j + 5
 				continue
 			}
@@ -354,6 +353,28 @@ func decodeJSONKey(raw string) string {
 		i = j
 	}
 	return b.String()
+}
+
+// hexRune returns the code point written as hex digits in s. The digits are
+// accumulated in a rune: parsing them as a wider integer and narrowing the
+// result is an unchecked conversion (gosec G115), although four hex digits
+// always fit.
+func hexRune(s string) (rune, bool) {
+	var r rune
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			r = r<<4 | rune(c-'0')
+		case c >= 'a' && c <= 'f':
+			r = r<<4 | rune(c-'a'+10)
+		case c >= 'A' && c <= 'F':
+			r = r<<4 | rune(c-'A'+10)
+		default:
+			return 0, false
+		}
+	}
+	return r, true
 }
 
 var (
