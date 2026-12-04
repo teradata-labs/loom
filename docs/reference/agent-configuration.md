@@ -768,7 +768,7 @@ looms validate dir $LOOM_DATA_DIR/agents
 For `kind: Agent` and for the legacy `agent:` layout, `looms validate` runs the
 same loader and `ValidateAgentConfig` as the server.
 
-The check does not cover two cases:
+The check does not cover three cases:
 
 - An agent whose file loads can still be skipped at start, when its LLM
   client cannot be built and its provider allows no fallback. The server
@@ -781,6 +781,32 @@ The check does not cover two cases:
   agents` or `Invalid workflow agent config`, with `stored_config_dropped`).
   A workflow that references an agent file fails with that file, which the
   check of `agents` reports.
+- An agent that has no file (created over the API with
+  `CreateAgentFromConfig`, `POST /v1/agents`). `looms validate` reads files,
+  and the config of such an agent is only in the registry database. When the
+  `memory_compression` block of that stored config does not resolve (for
+  example a `critical_threshold_percent` that is not above
+  `warning_threshold_percent`), the server skips the agent at start and does
+  not serve it. The server log at start is where this shows: one error line,
+  `Invalid memory_compression block; skipping agent`, with the agent's name
+  and the error.
+
+  No loom command lists the stored agents with their block. To find such
+  agents before the upgrade, read the registry database. It is the SQLite
+  file that `database.path` names (this page calls it `agents.db`; under
+  `looms serve` the default is `$LOOM_DATA_DIR/loom.db`):
+
+  ```bash
+  sqlite3 -readonly "$LOOM_DATA_DIR/loom.db" \
+    "SELECT name, json_extract(config_json, '$.memory.memory_compression')
+     FROM agents
+     WHERE json_extract(config_json, '$.memory.memory_compression') IS NOT NULL"
+  ```
+
+  The answer has every stored agent that has a block. Check the blocks of
+  the agents that have no file under `$LOOM_DATA_DIR/agents`. On a running
+  server, `GET /v1/agents/{id}` (`GetAgent`) returns one agent's block as
+  `config.memory.memoryCompression`.
 
 ---
 
