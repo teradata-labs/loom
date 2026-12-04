@@ -184,7 +184,7 @@ func sqliteFixture(t *testing.T) storeFixture {
 // postgresFixture is a Postgres store on TEST_POSTGRES_URL (CI sets it; a
 // local run without one skips). A row is made unreadable with a NULL
 // total_cost_usd, which the load scans into a float64. The store connects as
-// the test container's superuser, for which SessionExists sees every row.
+// the test container's superuser.
 func postgresFixture(t *testing.T) storeFixture {
 	t.Helper()
 	dsn := os.Getenv("TEST_POSTGRES_URL")
