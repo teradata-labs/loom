@@ -1321,7 +1321,11 @@ to `SessionStore.CallerOwnsSession`, an owner-scoped existence check that ignore
 still returns unfiltered. It is exposed as an optional capability
 (`sessionOwnershipProbe`) rather than a `SessionStorage` method, because that
 interface is implemented outside this repo; a store without it keeps the
-fail-closed behaviour.
+fail-closed behaviour. The SQLite store implements it too. It has no soft
+delete, so for it the check matters only for a session whose row cannot be
+read: the owner keeps the session-filtered view, and `Weave`, `StreamWeave`,
+`CompactSession`, `ResumeSession` and `ResolveExecutionGap` answer the owner
+`UNAVAILABLE` and not `NOT_FOUND` (`MultiAgentServer.findSessionOwner`).
 
 Only the Postgres store needs this, and so only it implements the capability.
 SQLite hard-deletes sessions and its `artifacts.session_id` foreign key is

@@ -800,31 +800,39 @@ func mergeSystemMessages(msgs []ChatMessage) []ChatMessage {
 // ThinkingOffWhenSuppressed reports whether a request marked by
 // llm.ContextSuppressThinking goes out with thinking off
 // (types.ThinkingSuppressionReporter). The agent asks it before it records a
-// marked send. The answer comes from thinkingParam, the builder of the
-// request's thinking field (llm.SuppressionTurnsThinkingOff): true only when
-// the unmarked request carries enabled+budget thinking and the mark removes
-// it. Only a Claude model on the gateway path can get that form.
+// marked send. The answer comes from thinkingParam and reasoningParam, the
+// builders of the request's thinking field and reasoning object
+// (llm.SuppressionTurnsThinkingOff): true only when the unmarked request
+// carries enabled+budget thinking or the reasoning object and the mark
+// removes it. Only a Claude-family model that does not take adaptive
+// thinking gets that: the thinking field on the litellm path, the reasoning
+// object on the Vercel AI Gateway Chat surface.
 func (c *Client) ThinkingOffWhenSuppressed() bool {
 	return llm.SuppressionTurnsThinkingOff(c.thinkingForm)
 }
 
 // ThinkingForm returns the thinking form an unmarked request carries
-// (types.ThinkingSuppressionReporter), read from thinkingParam. The agent
-// records it on the llm.thinking_suppressed event.
+// (types.ThinkingSuppressionReporter), read from thinkingParam and
+// reasoningParam. The agent records it on the llm.thinking_suppressed event.
 func (c *Client) ThinkingForm() string {
 	return c.thinkingForm(context.Background())
 }
 
-// thinkingForm names the thinking field that thinkingParam builds for ctx
-// (types.ThinkingForm*). ThinkingOffWhenSuppressed and ThinkingForm call it.
+// thinkingForm names what a request built with ctx carries to make the model
+// think (types.ThinkingForm*): the thinking field that thinkingParam builds,
+// or the reasoning object that reasoningParam builds. A client sends at most
+// one of the two (Config.ReasoningObject selects which builder can answer).
+// ThinkingOffWhenSuppressed and ThinkingForm call it.
 func (c *Client) thinkingForm(ctx context.Context) string {
 	switch t := c.thinkingParam(ctx); {
-	case t == nil:
-		return llmtypes.ThinkingFormNone
-	case t["type"] == "adaptive":
+	case t != nil && t["type"] == "adaptive":
 		return llmtypes.ThinkingFormAdaptive
-	default:
+	case t != nil:
 		return llmtypes.ThinkingFormBudget
+	case c.reasoningParam(ctx) != nil:
+		return llmtypes.ThinkingFormReasoning
+	default:
+		return llmtypes.ThinkingFormNone
 	}
 }
 

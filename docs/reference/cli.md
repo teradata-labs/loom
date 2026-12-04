@@ -1193,6 +1193,17 @@ With custom timeout:
 loom chat --thread sql-agent --timeout 10m "run a long analysis"
 ```
 
+**With `--session`**, the server resolves the session for the caller before it
+runs the turn (`Weave` and `StreamWeave`):
+
+| Session | Result |
+|---------|--------|
+| The caller's own | The turn runs on the stored history |
+| An id the session store does not have | A new session starts under that id |
+| Another user's | gRPC `NOT_FOUND` (`session not found`), whether its stored row can be read or not |
+| The caller's own, and the session store cannot load it | gRPC `UNAVAILABLE`. No turn runs and nothing is stored. Retry: the next call after the store can read the session runs on the stored history |
+| Any id, and the session store answers nothing (an outage) | gRPC `UNAVAILABLE`, the same for every id |
+
 
 ### loom agents
 
@@ -1297,7 +1308,8 @@ log. See the [Crash Resume guide](../guides/crash-resume.md).
 | Execution gap | The call's tool, call ID, step and position, and the `resolve-gap` commands | 1 |
 | Refused (gRPC `FAILED_PRECONDITION`) | The turn was not recorded, its batch was not saved, the execution log is off, or a human decision is pending | 1 |
 | Busy (gRPC `ABORTED`) | Another process holds the session's lease (a live turn or another resume) | 1 |
-| Not found (gRPC `NOT_FOUND`) | No such session for the caller | 1 |
+| Unavailable (gRPC `UNAVAILABLE`) | The session store cannot load the caller's own session, or answers nothing; nothing ran. Retry once the store answers | 1 |
+| Not found (gRPC `NOT_FOUND`) | No such session for the caller: the id is missing or another user's, with no difference between the two | 1 |
 
 #### loom sessions resolve-gap
 
@@ -1315,7 +1327,10 @@ loom sessions resolve-gap sess_abc123def456 --outcome succeeded --result '{"rows
 loom sessions resolve-gap sess_abc123def456 --outcome failed
 ```
 
-Exits 1 with gRPC `FAILED_PRECONDITION` when the session has no execution gap.
+Exits 1 with gRPC `FAILED_PRECONDITION` when the session has no execution gap,
+with gRPC `NOT_FOUND` when the session is missing or another user's, and with
+gRPC `UNAVAILABLE` when the session store cannot load the caller's own session
+or answers nothing (retry once the store answers).
 
 #### loom sessions compact
 
@@ -1337,8 +1352,8 @@ summary nothing is folded and the command fails. See
 | Nothing older than the kept turns | `Nothing to compact: ...` | 0 |
 | Busy (gRPC `ABORTED`) | A turn or another compaction is running on the session | 1 |
 | Refused (gRPC `FAILED_PRECONDITION`) | The session waits for a human decision | 1 |
-| Unavailable (gRPC `UNAVAILABLE`) | No summary could be produced, the result could not be saved, or the store cannot load the session yet; history is unchanged | 1 |
-| Not found (gRPC `NOT_FOUND`) | No such session for the caller | 1 |
+| Unavailable (gRPC `UNAVAILABLE`) | No summary could be produced, the result could not be saved, the session store cannot load the caller's own session, or the session store answers nothing; history is unchanged | 1 |
+| Not found (gRPC `NOT_FOUND`) | No such session for the caller: the id is missing or another user's, with no difference between the two | 1 |
 
 ```bash
 loom sessions compact sess_abc123def456 --focus "keep the final SQL and the open approvals"

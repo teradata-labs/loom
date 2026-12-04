@@ -177,6 +177,21 @@ func (s *SessionStore) ownsSession(ctx context.Context, sessionID string) (bool,
 	return true, nil
 }
 
+// CallerOwnsSession reports whether the context identity owns a session row
+// with this id. The server asks it after a LoadSession that failed
+// (MultiAgentServer.findSessionOwner), to tell the caller's own unreadable
+// session, which is retried, from a session that is missing or another
+// user's, which is not found. The query is scoped to the caller and reads no
+// session data (ownsSession), so the answer never depends on what another
+// user's row holds, and a true result is proof of the caller's own ownership.
+func (s *SessionStore) CallerOwnsSession(ctx context.Context, sessionID string) (bool, error) {
+	owned, err := s.ownsSession(ctx, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("session ownership check: %w", err)
+	}
+	return owned, nil
+}
+
 // requireOwnedSession is ownsSession for write paths: the not-owned case is
 // an error naming the session as not found (never revealing foreign
 // existence).
