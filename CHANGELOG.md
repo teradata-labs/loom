@@ -167,6 +167,8 @@ Implemented, unit-tested, and live-tested on 2026-11-16 (Claude Haiku 4.5 on the
 #### LLM transport
 - **The Bedrock Anthropic-SDK client sends a tool schema with no `type` as `object`**, as the raw-HTTP path already did; the top level of a tool's input is an object.
 
+- **Azure OpenAI returns an error when a successful HTTP response contains no choices.** This prevents empty model replies from being reported as successful answers; when Azure includes `prompt_filter_results`, the error indicates that the prompt may have been filtered.
+
 #### Orchestration: workflow cost counts whole agent turns and the executor's own calls
 - **`WorkflowResult.cost` now counts every call of each agent turn, not only the final call.** Each `AgentResult.cost` takes its tokens and USD from `agent.Response.TurnUsage` (the sum of the turn's calls: tool-loop iterations, empty-response and hygiene retries, final synthesis) instead of `Response.Usage` (the final call). `agent.Response` gains `TurnLLMCalls`, the number of calls `TurnUsage` sums; a scripted replay turn (`WithScriptedResponse`) counts 0. `AgentExecutionCost` gains `llm_calls = 7` (additive). `WorkflowCost.llm_calls` is now a count of calls, not of results; a result from a producer that predates `llm_calls` counts as one call.
 - **The calls an executor makes itself are added to the totals:** the fork-join and parallel LLM merge, pipeline stage validation, the swarm judge and the judge and vote retries, the conditional classifier and its retries, and pipeline and iterative stage attempts that a retry replaced or dropped.
