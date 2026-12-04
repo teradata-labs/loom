@@ -838,7 +838,7 @@ The switch does not change these:
 
 **Hot reload.** The registry rebuilds the agent when its file is reloaded (`Registry.ReloadAgent`), and the rebuilt agent has the new value. `looms serve` builds its agents' config with the same `RegistryAgentConfig`. A turn in flight ends with the value it started with.
 
-**Downgrade.** A loom older than this change does not know the key and ignores it without a word: the agent file loader is not strict, and proto3 drops an unknown field. After a rollback to such a build the fold is on again, and a newer client that sends the field to an older server gets an agent with the fold on. To check a running agent, look for the `fold.armed` span event on the `agent.conversation_loop` span or the `inloopFold: armed` log line: either one means the fold is on.
+**Downgrade.** A loom older than this change does not know the key and ignores it without a word: the agent file loader is not strict, and proto3 drops an unknown field. After a rollback to such a build the fold is on again, and a newer client that sends the field to an older server over gRPC gets an agent with the fold on. Over the HTTP gateway an older server refuses such a request with `unknown field` and creates or reloads no agent, because the gateway decodes JSON strictly. To check a running agent, look for the `fold.armed` span event on the `agent.conversation_loop` span or the `inloopFold: armed` log line: either one means the fold is on.
 
 **Limits.**
 
