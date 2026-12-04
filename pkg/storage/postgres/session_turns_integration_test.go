@@ -26,7 +26,9 @@ import (
 )
 
 // A session's turns are counted on its row, for its owner: a session with no
-// row has had none, and counting a turn it does not have is not an error.
+// row has had none, and a count that finds no row to move says so
+// (agent.ErrTurnNotCounted), for a session that does not exist and for one
+// another owner holds.
 func TestSessionTurns_CountedOnTheRow(t *testing.T) {
 	pool := testPool(t)
 	store := testSessionStore(t, pool)
@@ -48,10 +50,16 @@ func TestSessionTurns_CountedOnTheRow(t *testing.T) {
 	turns, err = store.Turns(ctx, uniqueID("no-row"))
 	require.NoError(t, err)
 	require.EqualValues(t, 0, turns, "a session with no row has turns")
-	require.NoError(t, store.CountTurn(ctx, uniqueID("no-row")))
+	require.ErrorIs(t, store.CountTurn(ctx, uniqueID("no-row")), agent.ErrTurnNotCounted,
+		"a count that matched no row must be reported")
 
 	other := ContextWithUserID(context.Background(), uniqueID("someone-else"))
 	turns, err = store.Turns(other, sessionID)
 	require.NoError(t, err)
 	require.EqualValues(t, 0, turns, "another owner read the session's turns")
+	require.ErrorIs(t, store.CountTurn(other, sessionID), agent.ErrTurnNotCounted,
+		"another owner's count must not move the session's turns")
+	turns, err = store.Turns(ctx, sessionID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, turns, "another owner counted a turn on the session")
 }

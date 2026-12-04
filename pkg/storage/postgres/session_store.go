@@ -1382,10 +1382,16 @@ func (s *SessionStore) Turns(ctx context.Context, sessionID string) (int64, erro
 // CountTurn counts one more turn for the session.
 func (s *SessionStore) CountTurn(ctx context.Context, sessionID string) error {
 	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
+		tag, err := tx.Exec(ctx,
 			`UPDATE sessions SET turns = turns + 1 WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
 			sessionID, UserIDFromContext(ctx))
-		return err
+		if err != nil {
+			return fmt.Errorf("count the turn of session %s: %w", sessionID, err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("session %s: %w", sessionID, agent.ErrTurnNotCounted)
+		}
+		return nil
 	})
 }
 
