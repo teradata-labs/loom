@@ -109,28 +109,33 @@ type CheckpointStoreProvider interface {
 	CheckpointStore() checkpoint.CheckpointStore
 }
 
-// EventLogProvider is an optional interface that StorageBackend implementations
-// may satisfy to provide the durable, tool-call-granularity execution log
-// (issue #229). Only backends with the execution_events migration applied
-// implement this.
-// SessionLeases is the session lease store of sb when its database has the
-// execution log's tables: the lock that lets one turn at a time run in a
-// session, held whether or not events are recorded. It probes the lease table
-// once; a backend without an execution log, or a database the migrations have
-// not reached, returns nil and the reason, and the caller runs turns unlocked
-// and says so.
-func SessionLeases(ctx context.Context, sb StorageBackend) (eventlog.SessionLeaseStore, error) {
+// SessionLeases is the execution log store of sb, which is also its session
+// lease store, when its database has the execution log's tables. The lease is
+// the lock that lets one turn at a time run in a session; it can be held
+// whether or not events are recorded. A backend without an execution log, or
+// a database the migrations have not reached, returns nil and the reason.
+//
+// The lease table is probed once, through eventlog.SessionLeaseInspector. A
+// store that does not implement the inspector cannot be probed and is
+// returned as it is.
+func SessionLeases(ctx context.Context, sb StorageBackend) (eventlog.EventLogStore, error) {
 	elp, ok := sb.(EventLogProvider)
 	if !ok || elp.EventLogStore() == nil {
 		return nil, fmt.Errorf("the storage backend has no execution log")
 	}
 	store := elp.EventLogStore()
-	if _, _, err := store.SessionLeaseHolder(ctx, ""); err != nil {
-		return nil, fmt.Errorf("the execution log's lease table is not available: %w", err)
+	if inspector, ok := store.(eventlog.SessionLeaseInspector); ok {
+		if _, _, err := inspector.SessionLeaseHolder(ctx, ""); err != nil {
+			return nil, fmt.Errorf("the execution log's lease table is not available: %w", err)
+		}
 	}
 	return store, nil
 }
 
+// EventLogProvider is an optional interface that StorageBackend implementations
+// may satisfy to provide the durable, tool-call-granularity execution log
+// (issue #229). Only backends with the execution_events migration applied
+// implement this.
 type EventLogProvider interface {
 	// EventLogStore returns the event log store, or nil if not available.
 	EventLogStore() eventlog.EventLogStore

@@ -85,7 +85,14 @@ type SessionLeaseStore interface {
 	// ReleaseSessionLease removes holder's lease. A lease held by someone
 	// else, or no lease, is a no-op.
 	ReleaseSessionLease(ctx context.Context, sessionID, holder string) error
+}
 
+// SessionLeaseInspector is an optional capability of a SessionLeaseStore: it
+// says who holds a session's lease. It is not part of SessionLeaseStore or
+// EventLogStore, so a store written against those interfaces before this one
+// existed still satisfies them. Callers type-assert for it; the SQLite and
+// Postgres stores implement it.
+type SessionLeaseInspector interface {
 	// SessionLeaseHolder is who holds sessionID's lease now and how long it
 	// has left by the database clock, or "" when nobody does or the lease has
 	// expired. Called with no session, it only reports whether the lease

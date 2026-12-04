@@ -1706,7 +1706,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		if leaseErr != nil {
 			logger.Fatal("execution_log.enabled is set, but the execution log is not available", zap.Error(leaseErr))
 		}
-		executionLog = sessionLeases.(eventlog.EventLogStore)
+		executionLog = sessionLeases
 		logger.Info("Execution log enabled: agents record write-ahead events for crash resume")
 	} else if leaseErr != nil {
 		logger.Warn("Session lease unavailable; turns run unlocked. Run the storage migrations to hold one turn at a time per session", zap.Error(leaseErr))

@@ -45,10 +45,6 @@ func (f *fakeEventLogStore) ReleaseSessionLease(ctx context.Context, sessionID, 
 	return nil
 }
 
-func (f *fakeEventLogStore) SessionLeaseHolder(ctx context.Context, sessionID string) (string, time.Duration, error) {
-	return "", 0, nil
-}
-
 func (f *fakeEventLogStore) PruneResolvedStep(ctx context.Context, sessionID string, stepIndex int) error {
 	return nil
 }
@@ -57,6 +53,8 @@ func (f *fakeEventLogStore) PruneStepsBefore(ctx context.Context, sessionID stri
 	return nil
 }
 
+// The fake has no SessionLeaseHolder: a store written against EventLogStore
+// before SessionLeaseInspector existed still satisfies it.
 var _ EventLogStore = (*fakeEventLogStore)(nil)
 
 // The lease must outlive several renewal intervals (TTL/3) so one slow
