@@ -26,6 +26,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/observability"
 )
 
 func TestQueueEnqueueDequeue(t *testing.T) {
@@ -515,6 +516,43 @@ func TestQueueValidation(t *testing.T) {
 	// Empty agent ID for dequeue
 	_, err = queue.Dequeue(ctx, "")
 	assert.Error(t, err)
+}
+
+// Release and Requeue have their own span names, so a release, which does not
+// count an attempt, is not reported as a requeue (#533 review F10).
+func TestQueueReleaseAndRequeueSpanNames(t *testing.T) {
+	tracer := observability.NewMockTracer()
+	queue, err := NewMessageQueue(":memory:", tracer, zaptest.NewLogger(t))
+	require.NoError(t, err)
+	defer func() { _ = queue.Close() }()
+	ctx := context.Background()
+
+	require.NoError(t, queue.Enqueue(ctx, &QueueMessage{
+		ToAgent: "agent1", FromAgent: "agent0", MessageType: "test",
+		Payload: &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("x")}},
+	}))
+
+	dequeued, err := queue.Dequeue(ctx, "agent1")
+	require.NoError(t, err)
+	require.NotNil(t, dequeued)
+	tracer.Reset()
+	require.NoError(t, queue.Release(ctx, dequeued.ID))
+	assert.Equal(t, []string{SpanQueueRelease}, spanNames(tracer))
+
+	dequeued, err = queue.Dequeue(ctx, "agent1")
+	require.NoError(t, err)
+	require.NotNil(t, dequeued)
+	tracer.Reset()
+	require.NoError(t, queue.Requeue(ctx, dequeued.ID))
+	assert.Equal(t, []string{SpanQueueRequeue}, spanNames(tracer))
+}
+
+func spanNames(tracer *observability.MockTracer) []string {
+	var names []string
+	for _, span := range tracer.GetSpans() {
+		names = append(names, span.Name)
+	}
+	return names
 }
 
 // Release returns a message to pending without spending one of its retries,

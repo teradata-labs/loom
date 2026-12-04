@@ -38,6 +38,7 @@ const (
 	SpanQueueDequeue        = "queue.dequeue"
 	SpanQueueAck            = "queue.ack"
 	SpanQueueRequeue        = "queue.requeue"
+	SpanQueueRelease        = "queue.release"
 	SpanQueuePersist        = "queue.persist"
 	SpanQueueRecover        = "queue.recover"
 	SpanQueueSendAndReceive = "queue.send_and_receive"
@@ -551,7 +552,7 @@ func (q *MessageQueue) Release(ctx context.Context, messageID string) error {
 
 	var span *observability.Span
 	if q.tracer != nil {
-		ctx, span = q.tracer.StartSpan(ctx, SpanQueueRequeue)
+		ctx, span = q.tracer.StartSpan(ctx, SpanQueueRelease)
 		defer q.tracer.EndSpan(span)
 		span.SetAttribute("message_id", messageID)
 		span.SetAttribute("attempt_counted", false)
