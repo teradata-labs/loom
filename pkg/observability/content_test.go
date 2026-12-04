@@ -224,6 +224,55 @@ func TestRedactUnterminatedCredentialValue(t *testing.T) {
 	}
 }
 
+// TestRedactWindowBeforeProducerTruncation covers the producers that keep
+// their own length limit (turn.llm_response keeps 500 and 2000 bytes and a
+// "..." marker). Each case first shows the defect as a control: cutting at the
+// limit and redacting afterwards, as the exporter does, leaves the head of the
+// value, because the fragment matches no pattern. Redacting the window first
+// and cutting afterwards leaves nothing.
+func TestRedactWindowBeforeProducerTruncation(t *testing.T) {
+	const limit = 500
+	cut := func(s string) string {
+		if len(s) <= limit {
+			return s
+		}
+		return s[:limit] + "..."
+	}
+	pad := strings.Repeat("a", limit-10)
+	for name, tc := range map[string]struct{ value, fragment string }{
+		"card number":   {"4111 1111 1111 1111", "4111"},
+		"email address": {"jane.doe@example.com", "jane.doe"},
+		"API key":       {"sk-ant-api03-abcdefghijklmnop1234567890", "sk-ant-"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := pad + " " + tc.value + " trailing text"
+			if early := RedactText(cut(in)); !strings.Contains(early, tc.fragment) {
+				t.Fatalf("control: truncating first should leave %q, got %q", tc.fragment, early)
+			}
+			got := cut(RedactWindow(in))
+			if strings.Contains(got, tc.fragment) {
+				t.Errorf("fragment %q survived redact-then-truncate: %q", tc.fragment, got)
+			}
+			if !strings.HasPrefix(got, pad) || !strings.HasSuffix(got, "...") || len(got) != limit+3 {
+				t.Errorf("limit or marker changed: %d bytes, ends %q", len(got), got[len(got)-12:])
+			}
+		})
+	}
+	// Text without a credential keeps the producer's exact output.
+	plain := strings.Repeat("plain words ", 100)
+	if got, want := cut(RedactWindow(plain)), cut(plain); got != want {
+		t.Errorf("plain text changed: %q", got)
+	}
+	if got := RedactWindow("status=200 done"); got != "status=200 done" {
+		t.Errorf("short text changed: %q", got)
+	}
+	// The cost is bounded: only the window is redacted and returned.
+	long := strings.Repeat("x", 3*RedactionWindowRunes)
+	if got := RedactWindow(long); len(got) != RedactionWindowRunes {
+		t.Errorf("RedactWindow returned %d bytes, want the %d-rune window", len(got), RedactionWindowRunes)
+	}
+}
+
 func BenchmarkRedactPreview_1MBJSON(b *testing.B) {
 	in := largeJSONResult(12_000)
 	b.SetBytes(int64(len(in)))

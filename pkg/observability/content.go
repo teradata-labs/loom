@@ -54,6 +54,26 @@ func RedactPreviewWhole(s string) (preview string, whole bool) {
 	return redactPreviewWhole(s, RedactText)
 }
 
+// RedactWindow removes credentials and PII from the first RedactionWindowRunes
+// runes of s and returns that redacted text; the rest of s is dropped. It is
+// the redaction step of RedactPreview, for a producer of span content that
+// has its own length limit and truncation marker:
+//
+//	truncate(observability.RedactWindow(s), limit)
+//
+// The order is the point. A producer that truncates first and leaves
+// redaction to the exporter exports the head of any credential, card number
+// or email address that crosses its cut: the fragment left no longer matches
+// a pattern. Redacting here keeps each field's limit and marker as they are
+// and changes only the order.
+//
+// The limit applied afterwards should stay well below RedactionWindowRunes; a
+// larger limit is capped by the window.
+func RedactWindow(s string) string {
+	window, _ := runePrefix(s, RedactionWindowRunes)
+	return RedactText(window)
+}
+
 func redactPreviewWhole(s string, redact func(string) string) (preview string, whole bool) {
 	window, cut := runePrefix(s, RedactionWindowRunes)
 	redacted := redact(window)

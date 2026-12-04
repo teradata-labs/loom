@@ -16,11 +16,9 @@ package observability
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Secrets planted in the cases below. None may survive redaction.
@@ -187,7 +185,11 @@ func TestRedactCredentialString_ReencodedDocumentKeepsNumbers(t *testing.T) {
 	}
 }
 
-func TestIsCredentialField(t *testing.T) {
+// TestClassifyCredentialKey checks the three kinds of field name and, for each
+// name, the decision isCredentialPair makes from it: a credential name removes
+// any value, a token-counter name keeps a count and removes anything else, and
+// a plain name removes nothing.
+func TestClassifyCredentialKey(t *testing.T) {
 	for _, k := range []string{"password", "Authorization", "X-API-Key", "api_key", "apiKey", "Set-Cookie", "cookie",
 		"client_secret", "access_token", "next_page_token", "token", "aws_secret_access_key", "auth", "privateKey_x",
 		"db.password", "SECRET_VALUE", "accessToken", "refreshToken", "SessionToken", "authToken", "XApiKey",
@@ -196,11 +198,15 @@ func TestIsCredentialField(t *testing.T) {
 		"token_value", "tokenValue", "oauth_token_value", "access_token_value", "csrftoken", "access_tokens",
 		"x_amz_security_token", "token_type",
 		// A plural token segment without counter context (F3 on #698).
-		"github_tokens", "bot_tokens", "personal_tokens", "tokens",
+		"github_tokens", "bot_tokens", "personal_tokens",
 		// API keys by segment.
 		"stripe_api_key", "openaiApiKey", "api_auth_key", "googleapikey", "APIKey"} {
-		if !isCredentialField(k) {
+		if classifyCredentialKey(k) != keyCredential {
 			t.Errorf("%q should name a credential", k)
+		}
+		// A count does not make a credential name safe.
+		if !isCredentialPair(k, 4096) || !isCredentialPair(k, "opaque") {
+			t.Errorf("%q must be removed whatever its value", k)
 		}
 	}
 	for _, k := range []string{"max_tokens", "total_tokens", "token_count", "maxTokens", "inputTokenCount",
@@ -210,12 +216,39 @@ func TestIsCredentialField(t *testing.T) {
 		"estimate_tokens", "target_tokens", "tokens_saved", "start_estimate_tokens", "end_estimate_tokens",
 		"est_history_tokens", "ceiling_tokens", "counted_tokens", "start_tokens", "largest_tool_result_tokens",
 		"tokens_available", "tokens_consumed", "tokens_last_minute",
-		"key", "keyword", "author", "url", "headers", "model",
+		// The keys named in the independent review of be024048, and the bare
+		// "tokens" key (see TestBareTokensKeyKeepsCounts).
+		"read_tokens", "write_tokens", "input_tokens", "tokens"} {
+		if classifyCredentialKey(k) != keyTokenCounter {
+			t.Errorf("%q should name a token counter", k)
+		}
+		// The value types Loom's producers record under these names.
+		for _, count := range []interface{}{4096, int64(4096), uint32(7), float64(4096), json.Number("4096"), "4096"} {
+			if isCredentialPair(k, count) {
+				t.Errorf("%s=%#v is a count and must be kept", k, count)
+			}
+		}
+		// The name does not make these values safe.
+		for _, other := range []interface{}{"opaqueSecretValue", "sk-live", "", 1.5, true, nil,
+			map[string]interface{}{"v": "opaque"}, []interface{}{"opaque"}, []string{"opaque"}} {
+			if !isCredentialPair(k, other) {
+				t.Errorf("%s=%#v is not a count and must be removed", k, other)
+			}
+		}
+	}
+	for _, k := range []string{"key", "keyword", "author", "url", "headers", "model",
 		// "api" and "key" only as parts of other words (Q3 on #698).
 		"rapid_key", "monkey_apis", "capital_key", "rapid_keyboard", "api_version"} {
-		if isCredentialField(k) {
+		if classifyCredentialKey(k) != keyPlain {
 			t.Errorf("%q should not name a credential", k)
 		}
+		if isCredentialPair(k, "opaque") {
+			t.Errorf("%q must not be removed", k)
+		}
+	}
+	type tokenCount int
+	if isCredentialPair("max_tokens", tokenCount(5)) {
+		t.Error("a named integer type is a count and must be kept")
 	}
 }
 
@@ -372,8 +405,11 @@ func TestRedactSpanCredentialKeysAndPrivacyFlags(t *testing.T) {
 	for _, key := range credentials {
 		attrs[key] = "opaque-value"
 	}
+	// A counter is kept for a count. This fixture used the string "counter"
+	// until the exemption became value-aware: a counter name with a
+	// non-numeric value is now removed (see TestTokenCounterExemptionNeedsCount).
 	for _, key := range counters {
-		attrs[key] = "counter"
+		attrs[key] = 4096
 	}
 	attrs["allowed"] = "password=allowed-secret user@example.com"
 	attrs["content"] = `password=hunter2 contact user@example.com`
@@ -396,7 +432,7 @@ func TestRedactSpanCredentialKeysAndPrivacyFlags(t *testing.T) {
 			}
 		}
 		for _, key := range counters {
-			if values[key] != "counter" {
+			if values[key] != 4096 {
 				t.Errorf("counter %q was changed: %v", key, values[key])
 			}
 		}
@@ -473,29 +509,12 @@ func TestRedactOTelSpan_CredentialsInsideValues(t *testing.T) {
 // TestRedactTextAssignmentChainIsLinear covers F5 on #698: a long chain of
 // name=value pairs ("a=a=a=...") took time quadratic in its length on the
 // span-end path (16 KB took about 1.3 s). The test checks scaling rather than
-// a fixed time, so it holds under -race on slow CI hosts: four times the input
-// must take less than eight times as long (a quadratic scan takes about 16
-// times as long). Each size takes the fastest of three runs.
+// a fixed time; see assertRedactTextLinear for the sizes it compares and why.
 func TestRedactTextAssignmentChainIsLinear(t *testing.T) {
-	fastest := func(in string) time.Duration {
-		best := time.Duration(math.MaxInt64)
-		for i := 0; i < 3; i++ {
-			start := time.Now()
-			RedactText(in)
-			if d := time.Since(start); d < best {
-				best = d
-			}
-		}
-		return best
-	}
-	const n = 4 << 10
 	for _, unit := range []string{"a=", "a: ", "a=b ", "x.y="} {
-		small := fastest(strings.Repeat(unit, n/len(unit)))
-		large := fastest(strings.Repeat(unit, 4*n/len(unit)))
-		if large > 8*small {
-			t.Errorf("RedactText on %q chains: %d bytes took %v, %d bytes took %v (more than 8x)",
-				unit, n, small, 4*n, large)
-		}
+		assertRedactTextLinear(t, fmt.Sprintf("%q chains", unit), func(n int) string {
+			return strings.Repeat(unit, n/len(unit))
+		})
 	}
 	chain := strings.Repeat("x.y=", 4<<10) + "password=S3cr3tValue123"
 	if got := RedactText(chain); strings.Contains(got, "S3cr3tValue123") {

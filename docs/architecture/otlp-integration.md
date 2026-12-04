@@ -789,10 +789,20 @@ segment such as `max`, `input`, `output`, `total`, `llm`, `usage`, `estimate`,
 `tokens_saved`), or a `token` segment followed by a count
 word (`input_token_count`, `token_usage`), and no credential qualifier such as
 `access`, `refresh`, `session` or `api`. A plural key without counter context
-(`github_tokens`, `bot_tokens`) is a credential. A bare `tokens` key, which
-several Loom spans and events use for a count, is kept only when its value is
-a whole number and dropped otherwise; as an accepted trade-off, a secret made
-only of digits under a bare `tokens` key is exported as a count. API keys are matched by segment: an
+(`github_tokens`, `bot_tokens`) is a credential.
+
+The exception needs a count as the value. A token-count name, or a bare
+`tokens` key (which several Loom spans and events use for a count), is kept
+only when its value is a whole number: an integer, or a string of digits,
+which is what Loom's producers record under these names. Any other value
+under such a name is dropped: a string, a fraction, a boolean, null, an
+object or an array. A name that reads as a metric says nothing about its
+value, so `{"max_tokens":"<secret>"}` is redacted. The same decision is used
+for OTLP span and event attributes, nested values, JSON in text and
+`name=value` text, and by Hawk, for attribute keys and string values, when
+`RedactCredentials` is on. As an
+accepted trade-off, a secret made only of digits under a count name is
+exported as a count. API keys are matched by segment: an
 `api` segment followed later by `key`, or a segment ending in `apikey`, so
 `rapid_key` is not an API key. Opaque secrets under keys that are not
 credential-named may still not match any value pattern.
@@ -825,10 +835,22 @@ password such as `8080/x` is not redacted. DSNs without a scheme are covered
 in two forms, `user:password@tcp(host:port)/db` (also `unix` and `udp`) and
 `user:password@host:port`; the password may contain `:` and `@`.
 
+JSON keys in text are read as the decoder reads them in a complete document.
+The text patterns accept a key written with `\uXXXX` or `\/` escapes and
+decode it before it is classified, and they accept keys that contain a space,
+`/` or `:`, which the key rule folds to `_`. `{"pass\u0077ord":"x"}` and
+`{"api key":"x"}` are therefore redacted when the JSON is embedded in text,
+escaped inside a string, or cut by the preview window, as they are when the
+value is a complete JSON document. A number or literal under a credential key
+in escaped JSON is redacted too. Keys that use other escapes, or that are not
+quoted, are matched by their literal characters only.
+
 The `name=value` scan is linear in the length of the text: it matches a value
 only after a credential name, so a chain such as `a=a=a=…` is not rescanned
 once per name. Before this, 16 KB of such a chain took about 1.3 s on the
-span-end path.
+span-end path. The closing parentheses kept after an unquoted credential
+value (`connect(password=…)`) are taken as one slice; building them one at a
+time made `password=x` followed by 100,000 `)` allocate about 10 GB.
 
 `AllowedAttributes` bypasses both rules for the named span or event attribute.
 It is currently programmatic-only; exposing an allow-list key in `looms.yaml`
@@ -855,10 +877,30 @@ The `pkg/agent` (`message.preview`, `response.preview`, `recall.query`) and
 `content`) preview call sites use `RedactPreview` before truncating so values
 crossing the 200-rune edge are not cut into unredacted fragments and
 `llm.thinking` event content stays bounded (`llm.thinking.length` records the
-full byte length). Other record-time truncation sites (such as
-`turn.llm_response`) still truncate before export; the planned input/output
-instrumentation in [#645](https://github.com/teradata-labs/loom/issues/645)
-will use the helpers. Export-time redaction does not rewrite the local
+full byte length). The `turn.llm_response` event keeps its own limits
+(`response_preview` 500 bytes, `thinking` 2,000 bytes, `...` marker) and
+redacts first with `RedactWindow`, which is the redaction step of
+`RedactPreview` without the truncation: it redacts the first 4,096 runes and
+returns them, and the caller truncates the result. A producer that truncates
+first exports the head of a credential, card number or email address that
+crosses its cut, because the exporter cannot recognize the fragment.
+Record-time redaction happens before the span reaches a tracer, so these
+previews are redacted for every tracer, including Hawk and the embedded
+tracer, whatever their privacy settings.
+
+Two producers still truncate before export and can leave such a fragment:
+`query.preview` in `pkg/fabric` (500 bytes) and the workflow prompt
+attributes in `pkg/orchestration` (`pipeline.initial_prompt`,
+`fork_join.prompt`, `swarm.question`, `conditional.condition_prompt`, 100
+bytes). Redacting them at record time would also change what the Hawk and
+embedded tracers store, so they are not changed here. The planned
+input/output instrumentation in
+[#645](https://github.com/teradata-labs/loom/issues/645) will use the helpers.
+
+Redaction runs every credential and PII pattern over the window, so the
+agent and LLM call sites build no preview for a span that is not exported:
+`Span.IsRecording()` is false for spans from `NoOpTracer`, which is the
+tracer when tracing is off. Export-time redaction does not rewrite the local
 `eval_runs` record or automatically protect other stores. `GetTrace` does not
 yet have the owner access check tracked in
 [#601](https://github.com/teradata-labs/loom/issues/601); redaction is not a

@@ -17,7 +17,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -88,25 +90,46 @@ var tokenCountWords = map[string]bool{ //nolint:gochecknoglobals
 	"total": true, "used": true, "estimate": true, "estimated": true,
 }
 
-// isCredentialField is shared by structured values and span/event keys. Any
-// key containing "token" is a credential unless isTokenCounter recognizes it
-// as an LLM token count; this is the explicit exception to the substring rule.
-func isCredentialField(name string) bool {
+// credentialKeyKind is what a field name says about its value.
+type credentialKeyKind int
+
+const (
+	// keyPlain names no credential; the value is cleaned by pattern only.
+	keyPlain credentialKeyKind = iota
+	// keyCredential names a credential; the value is removed whatever it is.
+	keyCredential
+	// keyTokenCounter names an LLM token count ("max_tokens"). The name alone
+	// does not make the value safe: see isCredentialPair.
+	keyTokenCounter
+)
+
+// classifyCredentialKey is shared by structured values, span/event keys and
+// the text patterns. Any key containing "token" is a credential unless
+// isTokenCounter recognizes it as an LLM token count (or it is exactly
+// "tokens"); those are keyTokenCounter, the one exception to the substring
+// rule, and the exception holds only for a whole-number value.
+func classifyCredentialKey(name string) credentialKeyKind {
 	k := normalizeCredentialKey(name)
 	if credentialValueKeys[k] {
-		return true
+		return keyCredential
 	}
 	if strings.Contains(k, "password") || strings.Contains(k, "passwd") ||
 		strings.Contains(k, "secret") || strings.Contains(k, "authorization") ||
 		strings.Contains(k, "cookie") || strings.Contains(k, "private_key") || strings.Contains(k, "privatekey") ||
 		strings.Contains(k, "access_key") || strings.Contains(k, "accesskey") {
-		return true
+		return keyCredential
 	}
 	segments := strings.FieldsFunc(k, func(r rune) bool { return r == '_' })
 	if isAPIKeyName(segments) {
-		return true
+		return keyCredential
 	}
-	return strings.Contains(k, "token") && !isTokenCounter(segments)
+	if !strings.Contains(k, "token") {
+		return keyPlain
+	}
+	if k == "tokens" || isTokenCounter(segments) {
+		return keyTokenCounter
+	}
+	return keyCredential
 }
 
 // isAPIKeyName reports an API key name by segment, not by substring, so
@@ -150,7 +173,7 @@ var tokenCounterContext = map[string]bool{ //nolint:gochecknoglobals
 // ("input_token_count"), with no credential qualifier such as "access" and no
 // other segment containing "token". Everything else containing "token"
 // ("token_value", "github_tokens", "csrftoken", "next_page_token") is a
-// credential. A bare "tokens" key is handled by isCredentialPair.
+// credential. A bare "tokens" key is handled by classifyCredentialKey.
 func isTokenCounter(segments []string) bool {
 	counter, plural, context := false, false, false
 	for i, seg := range segments {
@@ -175,15 +198,37 @@ func isTokenCounter(segments []string) bool {
 	return counter || (plural && context)
 }
 
-// isCredentialPair is isCredentialField with one value-aware exception: a key
-// that is exactly "tokens" (a token count in several Loom spans and events)
-// is kept when its value is a whole number, and treated as a credential
-// otherwise. value is a Go value or the matched text of a value in a string.
+// isCredentialPair reports whether the value of key must be removed. It is the
+// one decision every path uses (OTLP and Hawk span and event attributes,
+// decoded JSON at any depth, and the text patterns), so a field is treated the
+// same wherever it appears. value is a Go value or the matched text of a value
+// in a string.
+//
+// A token-counter name is exempt only when its value is a whole number, which
+// is what Loom's producers record under these names (int fields of the usage
+// structs, or fmt.Sprintf("%d") of them). A name that reads as a metric says
+// nothing about the value: {"max_tokens":"<opaque secret>"} was exported
+// unchanged when the exemption looked at the name alone. Any other value under
+// a counter name (a string, a fraction, a bool, null, an object or an array)
+// is removed.
+//
+// Limit: a numeric credential under a counter name, such as a numeric PIN in
+// "max_tokens", cannot be told apart from a count and is kept.
 func isCredentialPair(key string, value interface{}) bool {
-	if !isCredentialField(key) {
+	switch classifyCredentialKey(key) {
+	case keyCredential:
+		return true
+	case keyTokenCounter:
+		return !isWholeNumber(value)
+	default:
 		return false
 	}
-	return normalizeCredentialKey(key) != "tokens" || !isWholeNumber(value)
+}
+
+// isCredentialTextPair is isCredentialPair for a key as written in JSON text,
+// which may spell its characters with escapes (see jsonKey).
+func isCredentialTextPair(rawKey string, value interface{}) bool {
+	return isCredentialPair(decodeJSONKey(rawKey), value)
 }
 
 // isWholeNumber reports whether v is an integer, an integral finite float, or
@@ -206,7 +251,15 @@ func isWholeNumber(v interface{}) bool {
 		}
 		return isDigits(strings.TrimRight(n, ".:)"))
 	default:
-		return false
+		// Named integer types (type TokenCount int) are counts too; the type
+		// switch above matches only the predeclared types.
+		switch rv := reflect.ValueOf(v); rv.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			return true
+		default:
+			return false
+		}
 	}
 }
 
@@ -242,20 +295,84 @@ func normalizeCredentialKey(name string) string {
 	return normalized.String()
 }
 
+// A JSON object key as the text patterns read it. The structural path decodes
+// keys with encoding/json, so {"pass\u0077ord":"x"} and {"api key":"x"} name a
+// credential there. The patterns used to accept name characters only, so the
+// same field was redacted in a complete document and exported when the
+// document was embedded in text, escaped inside a string, or cut by a preview
+// window. Both paths now read the same spellings: a key character is a name
+// character, a separator that normalizeCredentialKey folds to '_' (space, '/',
+// ':'), or part of a JSON escape of either (\uXXXX, \/). decodeJSONKey
+// resolves the escapes before the key is classified, so the decision is made
+// on the name the key means, not on how it is written.
+//
+// One lexeme and one decoder are used by every pattern, in place of a
+// pattern per spelling. Decoding the whole text first was rejected: it would
+// rewrite exported content that holds no credential.
+//
+// The lexeme admits a backslash anywhere but in the last position and leaves
+// the meaning of each escape to decodeJSONKey. Spelling the escapes out in the
+// pattern (an alternation repeated 64 times) made full-value redaction about
+// 20% slower (BenchmarkRedactSpan_FullValue), and that pass runs
+// synchronously when a span ends. The last character is not a backslash
+// because a backslash before the closing quote escapes the quote. In JSON
+// escaped inside a string the backslash of an escape is itself escaped, so
+// the same lexeme serves both; a backslash that starts no escape stays in the
+// key as it is.
+const jsonKey = `[A-Za-z0-9_.\- /:\\]{0,63}[A-Za-z0-9_.\- /:]`
+
+// decodeJSONKey resolves the \uXXXX and \/ escapes of a key matched by
+// jsonKey, with any number of leading backslashes.
+func decodeJSONKey(raw string) string {
+	if !strings.Contains(raw, `\`) {
+		return raw
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw); {
+		if raw[i] != '\\' {
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(raw) && raw[j] == '\\' {
+			j++
+		}
+		if j < len(raw) && raw[j] == '/' {
+			b.WriteByte('/')
+			i = j + 1
+			continue
+		}
+		if j+5 <= len(raw) && raw[j] == 'u' {
+			if r, err := strconv.ParseUint(raw[j+1:j+5], 16, 32); err == nil {
+				b.WriteRune(rune(r))
+				i = j + 5
+				continue
+			}
+		}
+		b.WriteString(raw[i:j])
+		i = j
+	}
+	return b.String()
+}
+
 var (
 	// "key": value in plain JSON text. The value is a JSON string (escapes
 	// honoured), an array or object without nesting, a number or a literal.
 	plainCredentialPairPattern = regexp.MustCompile(
-		`"([A-Za-z0-9_.\-]{1,64})"(\s*:\s*)("(?:[^"\\]|\\.)*"|\[[^\[\]]*\]|\{[^{}]*\}|-?[0-9][0-9.eE+\-]*|true|false|null)`)
+		`"(` + jsonKey + `)"(\s*:\s*)("(?:[^"\\]|\\.)*"|\[[^\[\]]*\]|\{[^{}]*\}|-?[0-9][0-9.eE+\-]*|true|false|null)`)
 	// key": "value" — a JSON string pair whose opening quote was consumed by an
-	// earlier unclosed quote in surrounding text.
+	// earlier unclosed quote in surrounding text. Separators are not accepted
+	// here: without the opening quote, a space would take in the preceding
+	// prose as part of the key. The key may start with an escape.
 	unbalancedCredentialPairPattern = regexp.MustCompile(
-		`\b([A-Za-z][A-Za-z0-9_.\-]{0,63})"(\s*:\s*)("(?:[^"\\]|\\.)*")`)
-	// \"key\":\"value\" — JSON escaped inside a JSON string (for example a
-	// tool result carried in an LLM span's input). One or more backslashes
-	// precede each quote.
+		`(\\*\b[A-Za-z](?:[A-Za-z0-9_.\-\\]{0,62}[A-Za-z0-9_.\-])?)"(\s*:\s*)("(?:[^"\\]|\\.)*")`)
+	// \"key\":value — JSON escaped inside a JSON string (for example a tool
+	// result carried in an LLM span's input). One or more backslashes precede
+	// each quote. The value is an escaped string, a number or a literal;
+	// objects and arrays are handled by redactCredentialContainers.
 	escapedCredentialPairPattern = regexp.MustCompile(
-		`(\\+)"([A-Za-z0-9_.\-]{1,64})\\+"(\s*:\s*)\\+"(?:[^"\\]|\\[^"])*\\+"`)
+		`(\\+)"(` + jsonKey + `)\\+"(\s*:\s*)(?:\\+"((?:[^"\\]|\\[^"])*)\\+"|(-?[0-9][0-9.eE+\-]*|true|false|null))`)
 	// Header lines: "Authorization: Bearer x", "Cookie: a=b" (not JSON).
 	credentialHeaderPattern = regexp.MustCompile(
 		`(?im)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token)([ \t]*:[ \t]*)[^\r\n"]+`)
@@ -324,7 +441,11 @@ func redactCredentialStringOnce(s string) string {
 	s = redactPlainCredentialPairs(s)
 	s = escapedCredentialPairPattern.ReplaceAllStringFunc(s, func(m string) string {
 		sub := escapedCredentialPairPattern.FindStringSubmatch(m)
-		if !isCredentialField(sub[2]) {
+		value := sub[4] // the string content, or
+		if sub[5] != "" {
+			value = sub[5] // the number or literal
+		}
+		if !isCredentialTextPair(sub[2], value) {
 			return m
 		}
 		q := sub[1] + `"`
@@ -382,7 +503,11 @@ func redactCredentialAssignments(s string) string {
 		// The separator is never empty, so the scan always advances.
 		valStart := pos + loc[1]
 		pos = valStart
-		if !isCredentialField(key) {
+		// Read the value only after a name that can make it a credential. A
+		// counter name is one of them: its value is read once and is either a
+		// number (short, with no names inside) or redacted and skipped, so
+		// the scan stays linear.
+		if classifyCredentialKey(key) == keyPlain {
 			continue
 		}
 		v := credentialAssignmentValuePattern.FindStringIndex(s[valStart:])
@@ -412,15 +537,36 @@ func redactAssignmentValue(key, sep, val string) string {
 		q := val[:1]
 		return key + sep + q + RedactedValue + q
 	}
-	suffix := ""
-	openParens := strings.Count(val, "(")
-	closeParens := strings.Count(val, ")")
-	for closeParens > openParens && strings.HasSuffix(val, ")") {
-		val = val[:len(val)-1]
-		suffix += ")"
-		closeParens--
+	// The kept suffix is the trailing ')' run, at most as long as the excess
+	// of ')' over '('. It is sliced from val, not built one ')' at a time:
+	// appending per parenthesis copied the suffix on every step, which was
+	// quadratic in time and allocation ("password=x" followed by 100,000 ')'
+	// allocated about 10 GB), and this runs synchronously in EndSpan.
+	excess := strings.Count(val, ")") - strings.Count(val, "(")
+	trailing := len(val) - len(strings.TrimRight(val, ")"))
+	keep := max(0, min(excess, trailing))
+	return key + sep + RedactedValue + val[len(val)-keep:]
+}
+
+// openerKey returns the key of a credentialValueOpenerPattern match and
+// whether it was written as a quoted JSON key (and so may carry escapes).
+func openerKey(s string, m []int) (key string, quoted bool) {
+	if m[4] >= 0 {
+		return s[m[4]:m[5]], true
 	}
-	return key + sep + RedactedValue + suffix
+	if m[6] >= 0 {
+		return s[m[6]:m[7]], false
+	}
+	return "", false
+}
+
+// openerKeyKind classifies the key of a credentialValueOpenerPattern match.
+func openerKeyKind(s string, m []int) credentialKeyKind {
+	key, quoted := openerKey(s, m)
+	if quoted {
+		key = decodeJSONKey(key)
+	}
+	return classifyCredentialKey(key)
 }
 
 // credentialValueOpenerPattern matches a credential-shaped key followed by the
@@ -428,7 +574,7 @@ func redactAssignmentValue(key, sep, val string) string {
 // "key": [ or {, and key=" / key: ' assignments. The value itself is not
 // matched; redactUnterminatedCredentialValue checks whether it is closed.
 var credentialValueOpenerPattern = regexp.MustCompile( //nolint:gochecknoglobals
-	`(?:(\\*)"([A-Za-z0-9_.\-]{1,64})\\*"|\b([A-Za-z][A-Za-z0-9_.\-]{0,63}))([ \t]*[:=][ \t]*)(\\*"|'|\[|\{)`)
+	`(?:(\\*)"(` + jsonKey + `)\\*"|\b([A-Za-z][A-Za-z0-9_.\-]{0,63}))([ \t]*[:=][ \t]*)(\\*"|'|\[|\{)`)
 
 // redactCredentialContainers handles nested objects and arrays even when the
 // surrounding text is not a complete JSON document. An unfinished value is
@@ -445,13 +591,10 @@ func redactCredentialContainers(s string) string {
 		if opener != "{" && opener != "[" {
 			continue
 		}
-		key := ""
-		if m[4] >= 0 {
-			key = s[m[4]:m[5]]
-		} else if m[6] >= 0 {
-			key = s[m[6]:m[7]]
-		}
-		if !isCredentialField(key) {
+		// An object or array is never a token count, so a counter name is
+		// treated as a credential name here, as isCredentialPair does for a
+		// decoded map or slice.
+		if openerKeyKind(s, m) == keyPlain {
 			continue
 		}
 		end, closed := containerEnd(s[m[11]:], opener[0])
@@ -521,18 +664,16 @@ func containerEnd(rest string, opener byte) (int, bool) {
 // on is replaced by RedactedValue. The earliest such key wins.
 func redactUnterminatedCredentialValue(s string) string {
 	for _, m := range credentialValueOpenerPattern.FindAllStringSubmatchIndex(s, -1) {
-		key := ""
-		switch {
-		case m[4] >= 0:
-			key = s[m[4]:m[5]]
-		case m[6] >= 0:
-			key = s[m[6]:m[7]]
-		}
-		if !isCredentialField(key) {
+		kind := openerKeyKind(s, m)
+		if kind == keyPlain {
 			continue
 		}
 		opener := s[m[10]:m[11]]
 		if valueClosed(s[m[11]:], opener) {
+			continue
+		}
+		// A count cut inside its quotes ("max_tokens":"409) is still a count.
+		if kind == keyTokenCounter && opener != "[" && opener != "{" && isWholeNumber(s[m[11]:]) {
 			continue
 		}
 		if s[m[11]:] == RedactedValue {
@@ -592,7 +733,7 @@ func redactPlainCredentialPairs(s string) string {
 		if value == RedactedValue || value == `"`+RedactedValue+`"` {
 			return m
 		}
-		if isCredentialPair(key, value) {
+		if isCredentialTextPair(key, value) {
 			return `"` + key + `"` + sep + `"` + RedactedValue + `"`
 		}
 		if len(value) >= 2 && (value[0] == '{' || value[0] == '[') {
@@ -606,7 +747,7 @@ func redactPlainCredentialPairs(s string) string {
 		if value == RedactedValue || value == `"`+RedactedValue+`"` {
 			return m
 		}
-		if isCredentialPair(key, value) {
+		if isCredentialTextPair(key, value) {
 			return key + `"` + sep + `"` + RedactedValue + `"`
 		}
 		return m
