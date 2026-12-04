@@ -163,6 +163,13 @@ func (m *Memory) SetContextLimits(maxContextTokens, reservedOutputTokens int) {
 	}
 }
 
+// contextWindow returns the window set for new sessions, 0 when none is set.
+func (m *Memory) contextWindow() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.maxContextTokens
+}
+
 // SetCompressionProfile sets the compression profile for new sessions.
 // This controls compression behavior (thresholds, batch sizes) for memory management.
 // If profile is nil, balanced profile defaults will be used.

@@ -230,6 +230,38 @@ func (s *CatalogSource) List(_ context.Context) map[string][]*loomv1.ModelInfo {
 // Len returns the number of models in the current snapshot.
 func (s *CatalogSource) Len() int { return len(*s.snap.Load()) }
 
+// endpointCatalogs maps a normalised gateway endpoint to the catalog source
+// RegisterCatalog built for it, so a Client can read the catalog of its own
+// endpoint. The package-level catalog.Lookup consults every registered
+// endpoint in registration order and answers from the first that lists the
+// model, which is wrong for a model two endpoints list with different windows.
+var endpointCatalogs sync.Map // string -> *CatalogSource
+
+// EndpointCatalogModel returns the entry for modelID in the catalog fetched
+// from endpoint (normalised as for the client; empty = DefaultEndpoint), or
+// nil when that endpoint has no registered catalog or does not list the
+// model. A model id with a variant tag the catalog does not list falls back
+// to its base id, as catalog.Lookup does.
+func EndpointCatalogModel(endpoint, modelID string) *loomv1.ModelInfo {
+	base, err := NormalizeEndpoint(endpoint)
+	if err != nil {
+		return nil
+	}
+	v, ok := endpointCatalogs.Load(base)
+	if !ok {
+		return nil
+	}
+	src := v.(*CatalogSource)
+	ctx := context.Background()
+	if info := src.Lookup(ctx, CatalogProvider, modelID); info != nil {
+		return info
+	}
+	if b := catalog.BaseModelID(modelID); b != modelID {
+		return src.Lookup(ctx, CatalogProvider, b)
+	}
+	return nil
+}
+
 // RegisterCatalog fetches the gateway catalog once, registers it with
 // catalog.RegisterNamed (one name per endpoint) ahead of the base catalog, and
 // refreshes it every interval (<= 0 = DefaultCatalogRefresh) until ctx ends.
@@ -251,6 +283,7 @@ func RegisterCatalog(ctx context.Context, endpoint string, interval time.Duratio
 	// One named source per endpoint, so a second gateway endpoint (a
 	// regional host) adds its catalog instead of replacing the first.
 	catalog.RegisterNamed(CatalogProvider+"|"+src.endpoint, src)
+	endpointCatalogs.Store(src.endpoint, src)
 	n, firstErr := src.Refresh(ctx)
 	if firstErr == nil {
 		logger.Info("vercel-ai-gateway: catalog loaded", zap.Int("models", n), zap.String("endpoint", src.endpoint))

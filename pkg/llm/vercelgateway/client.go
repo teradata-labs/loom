@@ -50,6 +50,7 @@ import (
 	"strings"
 	"time"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/anthropic"
 	"github.com/teradata-labs/loom/pkg/llm/openai"
@@ -328,6 +329,15 @@ func (c *Client) Model() string { return c.model }
 
 // BaseURL returns the gateway base URL in use.
 func (c *Client) BaseURL() string { return c.baseURL }
+
+// CatalogModel returns the entry for this client's model in the catalog of
+// this client's own endpoint, or nil when that endpoint's catalog is not
+// registered (the first fetch has not landed, or failed) or does not list the
+// model. Unlike catalog.Lookup it never answers from another endpoint's
+// catalog.
+func (c *Client) CatalogModel() *loomv1.ModelInfo {
+	return EndpointCatalogModel(c.baseURL, c.model)
+}
 
 // Surface returns the API surface this model is sent on: SurfaceMessages for
 // Claude ids, SurfaceChat for every other id.
