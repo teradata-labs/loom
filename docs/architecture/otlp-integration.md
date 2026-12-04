@@ -766,7 +766,10 @@ as JSON. A value whose JSON form is a string, such as a `time.Time`, exports
 as that string without JSON quotes (`2026-12-02T10:30:00Z`), with or without
 redaction. Before #643 these values exported as their `%v` text (for
 `time.Time`, `2026-12-02 10:30:00 +0000 UTC`), so consumers that parse that
-format need to change. Attributes containing nonempty
+format need to change. A `[]string` value exports as an OTLP string array;
+before #643 it was one `%v` string (`"[file_read graph_memory]"`), so
+queries on `loom.llm.tools.names` and `loom.llm.tool_calls.names` change.
+Attributes containing nonempty
 byte slices or byte arrays that may be serialized are omitted when privacy is
 enabled, since encoding them first could hide credentials in base64 or numeric
 data; `json.RawMessage` is inspected as JSON instead. Attributes that cannot
@@ -800,6 +803,14 @@ in the status message; before #643 it only dropped credential-named span
 attributes and left values and event attributes unchanged. Hawk queries or
 dashboards that match on such values may see `[REDACTED]` where they saw the
 original text. Hawk does not apply the OTLP nested-value pass.
+
+The shipped entry points do not turn Hawk redaction on. `looms serve` and
+`looms workflow` with `mode: service`, the HITL command, and
+`NewAutoSelectTracer` in service mode without `AutoSelectConfig.Privacy`
+build `HawkConfig` with no `PrivacyConfig`, so `RedactCredentials` and
+`RedactPII` are both false and Hawk export from these binaries is not
+redacted. The Hawk behaviour described above applies only to code that sets
+`HawkConfig.Privacy` itself.
 
 Value patterns include `name=value` and `name: value` pairs anywhere in text,
 including after an earlier `label:` clause (`auth failed: password=…`), and

@@ -89,6 +89,37 @@ func TestToOTelAttrCompositeStillJSON(t *testing.T) {
 	}
 }
 
+// TestToOTelAttrStringSliceIsArray pins the documented format change: a
+// []string exports as an OTLP string array, not one "%v" string.
+func TestToOTelAttrStringSliceIsArray(t *testing.T) {
+	attr, err := toOTelAttr("llm.tools.names", []string{"file_read", "graph_memory"})
+	if err != nil {
+		t.Fatalf("toOTelAttr([]string) error: %v", err)
+	}
+	if attr.Value.Type() != attribute.STRINGSLICE {
+		t.Fatalf("type = %v, want STRINGSLICE", attr.Value.Type())
+	}
+	got := attr.Value.AsStringSlice()
+	if len(got) != 2 || got[0] != "file_read" || got[1] != "graph_memory" {
+		t.Fatalf("value = %q, want [file_read graph_memory]", got)
+	}
+}
+
+func TestRedactAttributeValueStringSliceElements(t *testing.T) {
+	cfg := PrivacyConfig{RedactCredentials: true}
+	got, err := redactAttributeValue([]string{"ok", "password=hunter2"}, cfg)
+	if err != nil {
+		t.Fatalf("redactAttributeValue error: %v", err)
+	}
+	out, ok := got.([]string)
+	if !ok || len(out) != 2 {
+		t.Fatalf("got %#v, want []string of 2", got)
+	}
+	if out[0] != "ok" || strings.Contains(out[1], "hunter2") {
+		t.Fatalf("got %q, want first kept and password redacted", out)
+	}
+}
+
 func TestRedactAttributeValueStringForms(t *testing.T) {
 	cfg := PrivacyConfig{RedactCredentials: true, RedactPII: true}
 	tests := []struct {
