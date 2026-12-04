@@ -1805,13 +1805,8 @@ func ValidateAgentConfig(config *loomv1.AgentConfig) error {
 	// so the memory_compression block is checked again: a negative value or
 	// a block that does not resolve fails the config instead of falling
 	// back to the defaults.
-	if mc := config.GetMemory().GetMemoryCompression(); mc != nil {
-		if err := validateMemoryCompressionValues(mc); err != nil {
-			return err
-		}
-		if _, err := ResolveCompressionProfile(mc); err != nil {
-			return fmt.Errorf("memory_compression: %w", err)
-		}
+	if err := validateMemoryCompressionBlock(config.GetMemory().GetMemoryCompression()); err != nil {
+		return err
 	}
 
 	// LLM config is optional - agents inherit server's LLM provider if not specified
@@ -1881,8 +1876,33 @@ func ValidateAgentConfig(config *loomv1.AgentConfig) error {
 	return nil
 }
 
-// SaveAgentConfig saves an agent configuration to a YAML file
+// validateMemoryCompressionBlock is the check of a proto memory_compression
+// block: no negative value (validateMemoryCompressionValues) and a block that
+// resolves to a valid profile (ResolveCompressionProfile). A nil block passes.
+// ValidateAgentConfig calls it for every config that is loaded, and
+// SaveAgentConfig calls it before it writes, so the two cannot disagree: a
+// file that SaveAgentConfig writes is a file LoadAgentConfig accepts.
+func validateMemoryCompressionBlock(mc *loomv1.MemoryCompressionConfig) error {
+	if mc == nil {
+		return nil
+	}
+	if err := validateMemoryCompressionValues(mc); err != nil {
+		return err
+	}
+	if _, err := ResolveCompressionProfile(mc); err != nil {
+		return fmt.Errorf("memory_compression: %w", err)
+	}
+	return nil
+}
+
+// SaveAgentConfig saves an agent configuration to a YAML file. It writes the
+// memory_compression block, so it first checks that block with the function
+// the loader uses (validateMemoryCompressionBlock): a block LoadAgentConfig
+// would refuse is an error here, and nothing is written.
 func SaveAgentConfig(config *loomv1.AgentConfig, path string) error {
+	if err := validateMemoryCompressionBlock(config.GetMemory().GetMemoryCompression()); err != nil {
+		return fmt.Errorf("agent config not saved: %w", err)
+	}
 	yamlConfig := protoToYAML(config)
 
 	data, err := yaml.Marshal(yamlConfig)

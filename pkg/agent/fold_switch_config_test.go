@@ -175,6 +175,70 @@ func TestAutoFoldSwitch_RoundTrips(t *testing.T) {
 	})
 }
 
+// SaveAgentConfig writes the memory_compression block, and LoadAgentConfig
+// refuses a block that does not validate. The two use one check, so they
+// agree in both directions: a block the loader accepts is saved and loads
+// again, and a block the loader refuses is not saved and no file is written
+// or changed.
+func TestSaveAgentConfig_ChecksTheBlockAsTheLoaderDoes(t *testing.T) {
+	tests := []struct {
+		name    string
+		mc      *loomv1.MemoryCompressionConfig
+		wantErr string // "" = the block is valid
+	}{
+		{name: "no block", mc: nil},
+		{name: "empty block", mc: &loomv1.MemoryCompressionConfig{}},
+		{name: "switch off with valid thresholds", mc: &loomv1.MemoryCompressionConfig{DisableAutoFold: true, WarningThresholdPercent: 50, CriticalThresholdPercent: 80}},
+		{name: "critical under warning", mc: &loomv1.MemoryCompressionConfig{DisableAutoFold: true, WarningThresholdPercent: 90, CriticalThresholdPercent: 50},
+			wantErr: "critical_threshold_percent"},
+		{name: "negative protected_recent_turns", mc: &loomv1.MemoryCompressionConfig{ProtectedRecentTurns: -1},
+			wantErr: "protected_recent_turns"},
+		{name: "negative max_failed_fold_rounds", mc: &loomv1.MemoryCompressionConfig{MaxFailedFoldRounds: proto.Int32(-2)},
+			wantErr: "max_failed_fold_rounds"},
+		{name: "min_l1_messages over its limit", mc: &loomv1.MemoryCompressionConfig{MinL1Messages: 21},
+			wantErr: "min_l1_messages"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := createTestAgentConfig("checked")
+			config.Memory.MemoryCompression = tt.mc
+			loaderErr := ValidateAgentConfig(config)
+
+			// A file that already holds a valid config: a refused save must
+			// leave it as it is.
+			path := filepath.Join(t.TempDir(), "checked.yaml")
+			require.NoError(t, SaveAgentConfig(createTestAgentConfig("checked"), path), "the first save failed")
+			before, err := os.ReadFile(path)
+			require.NoError(t, err, "the saved file is not readable")
+
+			saveErr := SaveAgentConfig(config, path)
+			after, err := os.ReadFile(path)
+			require.NoError(t, err, "the file is gone after the save")
+
+			if tt.wantErr == "" {
+				require.NoError(t, loaderErr, "the loader refuses a block the test calls valid")
+				require.NoError(t, saveErr, "a block the loader accepts was not saved")
+				loaded, err := LoadAgentConfig(path)
+				require.NoError(t, err, "a file SaveAgentConfig wrote does not load")
+				assert.True(t, proto.Equal(tt.mc, loaded.GetMemory().GetMemoryCompression()),
+					"memory_compression after a save and a load: want %v, got %v", tt.mc, loaded.GetMemory().GetMemoryCompression())
+				return
+			}
+			require.ErrorContains(t, loaderErr, tt.wantErr, "the loader accepts a block the test calls invalid")
+			require.Error(t, saveErr, "a block the loader refuses was saved")
+			assert.ErrorContains(t, saveErr, tt.wantErr, "the save error does not name the key")
+			assert.ErrorContains(t, saveErr, loaderErr.Error(), "the save error is not the loader's")
+			assert.Equal(t, string(before), string(after), "a refused save changed the file")
+
+			// A refused save writes no new file either.
+			fresh := filepath.Join(t.TempDir(), "fresh.yaml")
+			require.Error(t, SaveAgentConfig(config, fresh), "a block the loader refuses was saved to a new file")
+			_, statErr := os.Stat(fresh)
+			assert.ErrorIs(t, statErr, os.ErrNotExist, "a refused save left a file behind")
+		})
+	}
+}
+
 // RegistryAgentConfig is the one builder of a registry agent's runtime Config
 // (registry, looms serve at cold start and on hot reload). It carries the
 // switch from the agent's config, beside the other keys of the block and
