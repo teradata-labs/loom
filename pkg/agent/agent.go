@@ -191,7 +191,10 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	})
 
 	// This agent runs on its configured client: a Memory handed on from an
-	// agent that switched models must not keep that switch's limits.
+	// agent that switched models must not keep that switch's limits. This
+	// runs before applyGatewayBudgetWindow, which skips a Memory that has a
+	// window: it must read the window the Memory's owner set, not the one of
+	// the earlier agent's switch.
 	a.memory.forgetModelSwitch()
 
 	// A Vercel AI Gateway agent with no window configured budgets against

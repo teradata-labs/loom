@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/llm"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"go.uber.org/zap"
@@ -1497,6 +1498,88 @@ func TestNewAgent_AMemoryHandedOnAfterASwitchTakesTheOwnersLimits(t *testing.T) 
 			w, r := sessionLimits(t, mem.GetOrCreateSession(ctx, "under the new agent"))
 			assert.Equal(t, tt.wantWindow, w, "the window must be the owner's, not the one of the earlier agent's switch")
 			assert.Equal(t, tt.wantReserved, r, "the reservation must be the owner's, not the one of the earlier agent's switch")
+		})
+	}
+}
+
+// A Memory handed on to a new agent after its earlier agent switched models
+// gives the new agent the window and reply reservation of the new agent's own
+// model: the same pair a new agent on that client gets with a new Memory.
+// NewAgent drops the earlier switch (forgetModelSwitch) before it reads the
+// Memory for the gateway window (applyGatewayBudgetWindow), which skips a
+// Memory that has a window. In the other order the window of the earlier
+// agent's switch made it skip, and a gateway agent on a model its endpoint
+// lists at 64000 budgeted against the 200000 default.
+func TestNewAgent_AMemoryHandedOnAfterASwitchTakesTheWindowOfTheNewAgentsModel(t *testing.T) {
+	registerBudgetCatalog(t) // the package catalog lists budgetTestSmallModel at 128000
+	small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+	listed := modelWindow(small.provider, small.model, 0)
+	require.Greater(t, listed, 0, "precondition: the model the first agent switches to is listed")
+	require.Less(t, listed, defaultContextWindowTokens, "precondition: its window is below the memory default")
+
+	gateway := func(model string, entry *loomv1.ModelInfo) func() LLMProvider {
+		return func() LLMProvider {
+			return &endpointLLM{namedLLM: namedLLM{provider: llm.ProviderVercelAIGateway, model: model}, entry: entry}
+		}
+	}
+	tests := []struct {
+		name string
+		// client builds the new agent's client; it is called twice, so the
+		// handed-on Memory and the new Memory get clients that are equal.
+		client     func() LLMProvider
+		wantWindow int
+	}{
+		{
+			name:       "gateway model its endpoint lists below the default",
+			client:     gateway(budgetTestSmallModel, &loomv1.ModelInfo{ContextWindow: 64_000}),
+			wantWindow: 64_000,
+		},
+		{
+			name:       "gateway model its endpoint lists above the default",
+			client:     gateway(budgetTestLargeModel, &loomv1.ModelInfo{ContextWindow: budgetTestLargeWindow}),
+			wantWindow: defaultContextWindowTokens,
+		},
+		{
+			name:       "gateway model its endpoint does not list",
+			client:     gateway(budgetTestUnknownModel, nil),
+			wantWindow: defaultContextWindowTokens,
+		},
+		{
+			name: "model of another provider",
+			client: func() LLMProvider {
+				return &switchClient{provider: "anthropic", model: "claude-switch-other", sends: 8000}
+			},
+			wantWindow: defaultContextWindowTokens,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			newConfig := func() *Config {
+				cfg := DefaultConfig()
+				cfg.PatternConfig = DefaultPatternConfig()
+				cfg.PatternConfig.UseLLMClassifier = false
+				return cfg
+			}
+
+			// What a new agent on this client gets with a new Memory.
+			fresh := NewAgent(&mockBackend{}, tt.client(), WithConfig(newConfig()), WithMemory(NewMemory()))
+			freshWindow, freshReserved := sessionLimits(t, fresh.memory.GetOrCreateSession(ctx, "new memory"))
+			require.Equal(t, tt.wantWindow, freshWindow, "precondition: the window of a new agent on this model")
+
+			// A Memory whose first agent switched to a model with a smaller
+			// window, and so holds that switch's window.
+			mem := NewMemory()
+			first := NewAgent(&mockBackend{}, &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000},
+				WithConfig(newConfig()), WithMemory(mem))
+			first.SetLLMProvider(small)
+			w, _ := sessionLimits(t, mem.GetOrCreateSession(ctx, "on the first agent's small model"))
+			require.Equal(t, listed, w, "precondition: the Memory holds the window of the first agent's switch")
+
+			NewAgent(&mockBackend{}, tt.client(), WithConfig(newConfig()), WithMemory(mem))
+			w, r := sessionLimits(t, mem.GetOrCreateSession(ctx, "under the new agent"))
+			assert.Equal(t, freshWindow, w, "the window must be that of the new agent's model, not the one of the earlier agent's switch")
+			assert.Equal(t, freshReserved, r, "the reservation must be that of the new agent's model")
 		})
 	}
 }
