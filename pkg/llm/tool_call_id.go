@@ -9,9 +9,10 @@ import (
 )
 
 // MintedToolCallIDPrefix starts every tool call id that loom made itself
-// because the provider's response carried none. A provider client tests an id
-// with IsMintedToolCallID before it sends the id back: the provider did not
-// issue a minted id, so the client leaves it out of the request.
+// because the provider's response carried none. A provider client that sends
+// call ids back (Ollama) tests an id with IsMintedToolCallID first: the
+// provider did not issue a minted id, so the client leaves it out of the
+// request. The Gemini client sends no call id at all.
 const MintedToolCallIDPrefix = "loomcall_"
 
 // mintedToolCallIDRandomBytes is the number of random bytes in a minted id.
@@ -38,9 +39,9 @@ func NewToolCallID() string {
 	return MintedToolCallIDPrefix + hex.EncodeToString(b[:])
 }
 
-// IsMintedToolCallID reports whether id is one that NewToolCallID made. A
-// provider client calls it when it converts the history for a request, to
-// send back only the ids the provider issued.
+// IsMintedToolCallID reports whether id is one that NewToolCallID made. The
+// Ollama client calls it when it converts the history for a request, to send
+// back only the ids Ollama issued.
 func IsMintedToolCallID(id string) bool {
 	return strings.HasPrefix(id, MintedToolCallIDPrefix)
 }

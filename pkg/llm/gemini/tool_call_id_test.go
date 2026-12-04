@@ -184,15 +184,30 @@ func TestToolCallIDs_DifferAcrossResponses(t *testing.T) {
 // wirePart is what one function call or function response sends.
 type wirePart struct {
 	Kind string // "call" or "response"
-	ID   string
 	Name string
+}
+
+// wireParts returns the function call and function response parts of a
+// converted conversation, in order.
+func wireParts(contents []Content) []wirePart {
+	var got []wirePart
+	for _, c := range contents {
+		for _, p := range c.Parts {
+			if p.FunctionCall != nil {
+				got = append(got, wirePart{Kind: "call", Name: p.FunctionCall.Name})
+			}
+			if p.FunctionResponse != nil {
+				got = append(got, wirePart{Kind: "response", Name: p.FunctionResponse.Name})
+			}
+		}
+	}
+	return got
 }
 
 // TestConvertMessages_ToolResultsGoUnderTheirFunctionName pins the round
 // trip. A tool result is sent under the name of the function its call named,
-// found by the tool use id, and sanitized as the call is. An id the API
-// issued goes back on the call and on its result. An id the client made, and
-// the id of a session stored before this change (the tool name), are not sent.
+// found by the tool use id, and sanitized as the call is. The id is the key
+// of that lookup only: whatever its origin, it is not sent.
 func TestConvertMessages_ToolResultsGoUnderTheirFunctionName(t *testing.T) {
 	t.Parallel()
 	const m1, m2, m3 = llm.MintedToolCallIDPrefix + "000000000000000000000001",
@@ -208,7 +223,6 @@ func TestConvertMessages_ToolResultsGoUnderTheirFunctionName(t *testing.T) {
 		name     string
 		messages []types.Message
 		want     []wirePart
-		wantIDs  int // "id" keys in the request JSON
 	}{
 		{
 			name: "made ids: two calls of one tool and one of another, results out of call order",
@@ -233,16 +247,15 @@ func TestConvertMessages_ToolResultsGoUnderTheirFunctionName(t *testing.T) {
 			},
 		},
 		{
-			name: "API ids go back on the call and on its result",
+			name: "API ids, results out of call order",
 			messages: []types.Message{
-				{Role: "assistant", ToolCalls: []types.ToolCall{call("fc-1", "rows"), call("fc-2", "srv:rows")}},
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("fc-1", "rows"), call("fc-2", "srv:count")}},
 				result("fc-2"), result("fc-1"),
 			},
 			want: []wirePart{
-				{Kind: "call", ID: "fc-1", Name: "rows"}, {Kind: "call", ID: "fc-2", Name: "srv_rows"},
-				{Kind: "response", ID: "fc-2", Name: "srv_rows"}, {Kind: "response", ID: "fc-1", Name: "rows"},
+				{Kind: "call", Name: "rows"}, {Kind: "call", Name: "srv_count"},
+				{Kind: "response", Name: "srv_count"}, {Kind: "response", Name: "rows"},
 			},
-			wantIDs: 4,
 		},
 		{
 			name: "an API id that a later turn uses again names the nearest call before the result",
@@ -253,10 +266,20 @@ func TestConvertMessages_ToolResultsGoUnderTheirFunctionName(t *testing.T) {
 				result("fc-1"),
 			},
 			want: []wirePart{
-				{Kind: "call", ID: "fc-1", Name: "rows"}, {Kind: "response", ID: "fc-1", Name: "rows"},
-				{Kind: "call", ID: "fc-1", Name: "count"}, {Kind: "response", ID: "fc-1", Name: "count"},
+				{Kind: "call", Name: "rows"}, {Kind: "response", Name: "rows"},
+				{Kind: "call", Name: "count"}, {Kind: "response", Name: "count"},
 			},
-			wantIDs: 4,
+		},
+		{
+			name: "ids of another provider, results out of call order",
+			messages: []types.Message{
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("toolu_01A09q90qw90lq917835lq9", "rows"), call("call_abc123", "srv:count")}},
+				result("call_abc123"), result("toolu_01A09q90qw90lq917835lq9"),
+			},
+			want: []wirePart{
+				{Kind: "call", Name: "rows"}, {Kind: "call", Name: "srv_count"},
+				{Kind: "response", Name: "srv_count"}, {Kind: "response", Name: "rows"},
+			},
 		},
 		{
 			name: "stored old-style session: the id is the tool name",
@@ -283,24 +306,64 @@ func TestConvertMessages_ToolResultsGoUnderTheirFunctionName(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			contents := convertMessages(tt.messages)
+			assert.Equal(t, tt.want, wireParts(contents), "each call and each result carries its function name")
+		})
+	}
+}
 
-			var got []wirePart
-			for _, c := range contents {
-				for _, p := range c.Parts {
-					if p.FunctionCall != nil {
-						got = append(got, wirePart{Kind: "call", ID: p.FunctionCall.ID, Name: p.FunctionCall.Name})
-					}
-					if p.FunctionResponse != nil {
-						got = append(got, wirePart{Kind: "response", ID: p.FunctionResponse.ID, Name: p.FunctionResponse.Name})
-					}
-				}
-			}
-			assert.Equal(t, tt.want, got, "each call and each result carries its function name and its API id")
-
+// TestConvertMessages_NoCallIDIsSentToGemini pins that a request carries no
+// "id" key on any function call or function response part, whatever id the
+// history holds for the call: one the API issued, one the client made, one
+// another provider issued (a session that began there), or the tool name of
+// a session stored before calls had their own ids. loom never sent an id to
+// Gemini; no live call could show that Gemini accepts an id it did not
+// issue, and a refusal would fail every later request of the session. The
+// assertions read the marshalled request, as the API does.
+func TestConvertMessages_NoCallIDIsSentToGemini(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		id       string
+		toolName string
+	}{
+		{name: "an id the API issued", id: "fc-1", toolName: "rows"},
+		{name: "an id the client made", id: llm.MintedToolCallIDPrefix + "000000000000000000000001", toolName: "rows"},
+		{name: "an Anthropic id", id: "toolu_01A09q90qw90lq917835lq9", toolName: "rows"},
+		{name: "an OpenAI id", id: "call_abc123", toolName: "srv:rows"},
+		{name: "an old-style name id", id: "rows", toolName: "rows"},
+		{name: "an old-style MCP name id", id: "srv:rows", toolName: "srv:rows"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			contents := convertMessages([]types.Message{
+				{Role: "user", Content: "go"},
+				{Role: "assistant", ToolCalls: []types.ToolCall{
+					{ID: tt.id, Name: tt.toolName, Input: map[string]interface{}{"q": "1"}, ThoughtSignature: "sig"},
+				}},
+				{Role: "tool", ToolUseID: tt.id, Content: "done"},
+			})
 			wire, err := json.Marshal(GenerateContentRequest{Contents: contents})
 			require.NoError(t, err, "the request marshals")
-			assert.NotContains(t, string(wire), llm.MintedToolCallIDPrefix, "an id the client made is not sent")
-			assert.Equal(t, tt.wantIDs, strings.Count(string(wire), `"id":`), "only API ids are sent: %s", wire)
+
+			parts, err := FunctionPartsOnTheWire(wire)
+			require.NoError(t, err, "the request parses")
+			require.Len(t, parts, 2, "the request has one function call and one function response: %s", wire)
+			wantName := llm.SanitizeToolName(tt.toolName)
+			for i, part := range parts {
+				assert.NotContains(t, part, "id", "function part %d carries an id key: %s", i, wire)
+				assert.Equal(t, wantName, part["name"], "function part %d carries the function name", i)
+			}
+			if tt.id != wantName {
+				assert.NotContains(t, string(wire), tt.id, "the id is nowhere in the request: %s", wire)
+			}
+			// The exact bytes: what the client sent for this history before
+			// calls had their own ids, with the result under the call's name.
+			want := fmt.Sprintf(`{"contents":[{"role":"user","parts":[{"text":"go"}]},`+
+				`{"role":"model","parts":[{"functionCall":{"name":%q,"args":{"q":"1"}},"thoughtSignature":"sig"}]},`+
+				`{"role":"function","parts":[{"functionResponse":{"name":%q,"response":{"result":"done"}}}]}],`+
+				`"generationConfig":{}}`, wantName, wantName)
+			assert.Equal(t, want, string(wire), "the request bytes do not depend on the call id")
 		})
 	}
 }

@@ -334,11 +334,11 @@ func (c *Client) convertResponse(resp *GenerateContentResponse, nameMap map[stri
 // holds the ids already given out for that response.
 //
 // The API field functionCall.id is optional. When the API issued an id, the
-// call keeps it, and convertMessages sends it back on the call and on its
-// result. When the API issued none, or issued one twice in the response, the
-// call gets a minted id (llm.NewToolCallID). The id is never the tool name:
-// the agent keys a turn's results, the fold and a parked approval by this id,
-// and two calls of one tool must not share it.
+// call keeps it inside loom. When the API issued none, or issued one twice in
+// the response, the call gets a minted id (llm.NewToolCallID). The id is
+// never the tool name: the agent keys a turn's results, the fold and a parked
+// approval by this id, and two calls of one tool must not share it. Either
+// kind of id stays inside loom: convertMessages sends none.
 func toolCallID(call *FunctionCall, seen map[string]bool) string {
 	id := call.ID
 	if id != "" && seen[id] {
@@ -352,26 +352,6 @@ func toolCallID(call *FunctionCall, seen map[string]bool) string {
 	}
 	seen[id] = true
 	return id
-}
-
-// sentCall is how one stored tool call goes back to the API.
-type sentCall struct {
-	// name is the function name as declared: the tool name, sanitized.
-	name string
-	// id is the id the API issued for the call. It is empty for an id the
-	// client made and for the id of an old stored session (the tool name).
-	id string
-}
-
-// sentCallOf returns how convertMessages sends a stored tool call. Only an id
-// the API issued is sent: the API did not issue a minted id, and a session
-// stored before calls had their own ids holds the tool name as the id.
-func sentCallOf(tc llmtypes.ToolCall) sentCall {
-	sent := sentCall{name: llm.SanitizeToolName(tc.Name)}
-	if tc.ID != tc.Name && !llm.IsMintedToolCallID(tc.ID) {
-		sent.id = tc.ID
-	}
-	return sent
 }
 
 // calculateCost estimates the cost in USD based on token usage.
@@ -449,12 +429,20 @@ func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
 // its call up. A tool row whose id names no call in the history falls back to
 // the id as the name: a session stored before calls had their own ids holds
 // the tool name there.
+//
+// No call id is sent, on a function call or on a function response, whatever
+// its origin (the API, the client, another provider). The id is the key of
+// the name lookup and nothing else. loom never sent an id to Gemini. A
+// session that began on another provider holds that provider's ids, and
+// whether Gemini accepts an id it did not issue is not verified; a refusal
+// would fail every later request of the session.
 func convertMessages(messages []llmtypes.Message) []Content {
 	var contents []Content
-	// calls is the call each tool use id names so far in the walk. A later
-	// assistant row replaces an earlier entry, so an id that comes back in a
-	// later turn names the nearest call before the result.
-	calls := make(map[string]sentCall)
+	// callNames is the declared (sanitized) function name of the call each
+	// tool use id names so far in the walk. A later assistant row replaces an
+	// earlier entry, so an id that comes back in a later turn names the
+	// nearest call before the result.
+	callNames := make(map[string]string)
 
 	for _, msg := range messages {
 		switch msg.Role {
@@ -523,14 +511,13 @@ func convertMessages(messages []llmtypes.Message) []Content {
 
 			// Add tool calls as function call parts
 			for _, tc := range msg.ToolCalls {
-				sent := sentCallOf(tc)
+				name := llm.SanitizeToolName(tc.Name)
 				if tc.ID != "" {
-					calls[tc.ID] = sent
+					callNames[tc.ID] = name
 				}
 				parts = append(parts, Part{
 					FunctionCall: &FunctionCall{
-						ID:   sent.id,
-						Name: sent.name,
+						Name: name,
 						Args: tc.Input,
 					},
 					ThoughtSignature: tc.ThoughtSignature, // Echo back verbatim for Gemini 3+
@@ -546,22 +533,21 @@ func convertMessages(messages []llmtypes.Message) []Content {
 			})
 
 		case "tool":
-			// Tool results as function response, under the name and the API
-			// id of the call the tool use id names.
-			sent, found := calls[msg.ToolUseID]
+			// Tool results as function response, under the name of the call
+			// the tool use id names.
+			name, found := callNames[msg.ToolUseID]
 			if !found {
 				// No call with this id is in the history. In a session stored
 				// before calls had their own ids, the id is the tool name.
 				// Send it as a call is sent: the API takes no colon in a name.
-				sent = sentCall{name: llm.SanitizeToolName(msg.ToolUseID)}
+				name = llm.SanitizeToolName(msg.ToolUseID)
 			}
 			contents = append(contents, Content{
 				Role: "function", // Gemini uses "function" for tool results
 				Parts: []Part{
 					{
 						FunctionResponse: &FunctionResponse{
-							ID:   sent.id,
-							Name: sent.name,
+							Name: name,
 							Response: map[string]interface{}{
 								"result": msg.Content,
 							},

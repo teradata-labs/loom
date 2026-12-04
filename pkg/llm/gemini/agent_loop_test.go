@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -18,7 +19,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/teradata-labs/loom/pkg/agent"
-	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -34,19 +34,27 @@ type scriptedGemini struct {
 
 	mu       sync.Mutex
 	requests []gemini.GenerateContentRequest
+	bodies   [][]byte // the raw body of each request, as the API receives it
 }
 
 const scriptedUsage = `"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"totalTokenCount":110}`
 
 func (s *scriptedGemini) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		s.t.Errorf("the request body cannot be read: %v", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	var req gemini.GenerateContentRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		s.t.Errorf("the request body is not a GenerateContentRequest: %v", err)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	s.mu.Lock()
 	s.requests = append(s.requests, req)
+	s.bodies = append(s.bodies, body)
 	n := len(s.requests)
 	s.mu.Unlock()
 
@@ -69,6 +77,13 @@ func (s *scriptedGemini) request(n int) gemini.GenerateContentRequest {
 	defer s.mu.Unlock()
 	require.GreaterOrEqual(s.t, len(s.requests), n, "the agent sent fewer than %d requests", n)
 	return s.requests[n-1]
+}
+
+// allBodies returns the raw body of every recorded request.
+func (s *scriptedGemini) allBodies() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][]byte(nil), s.bodies...)
 }
 
 // functionResponses returns the function responses of a request, in order.
@@ -124,8 +139,8 @@ var pageTailID = regexp.MustCompile(`query_tool_result tool_use_id=(\S+) \(offse
 // second result for the first.
 //
 // The second request also pins the round trip: each result goes back under
-// the function name its call was sent under, with the API id when the API
-// issued one.
+// the function name its call was sent under. No request carries a call id,
+// whether the API issued the id or the client made it.
 func TestAgentLoop_AReferenceToTheFirstOfTwoResultsReturnsTheFirst(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -202,17 +217,20 @@ func TestAgentLoop_AReferenceToTheFirstOfTwoResultsReturnsTheFirst(t *testing.T)
 			for i, which := range []string{"first", "second"} {
 				assert.Equal(t, tt.wireName, sent[i].Name, "result %d goes back under the sanitized function name", i)
 				assert.Contains(t, resultText(sent[i]), which+" row", "result %d is the %s result", i, which)
-				if len(tt.apiIDs) > 0 {
-					assert.Equal(t, tt.apiIDs[i], sent[i].ID, "result %d carries the id the API issued for its call", i)
-				} else {
-					assert.Empty(t, sent[i].ID, "result %d carries no id: the API issued none", i)
+			}
+			// No request of the turn carries a call id on a function part.
+			functionParts := 0
+			for n, body := range script.allBodies() {
+				parts, err := gemini.FunctionPartsOnTheWire(body)
+				require.NoError(t, err, "request %d parses", n+1)
+				for i, part := range parts {
+					assert.NotContains(t, part, "id", "request %d, function part %d carries an id key", n+1, i)
 				}
+				functionParts += len(parts)
 			}
-			wire, err := json.Marshal(script.request(2).Contents[1:])
-			require.NoError(t, err, "the request marshals")
-			if len(tt.apiIDs) == 0 {
-				assert.NotContains(t, string(wire), `"id":"`+llm.MintedToolCallIDPrefix, "an id the client made is not sent as a call id")
-			}
+			// Request 2: two calls, two results. Request 3: those four, the
+			// page call and the page.
+			assert.Equal(t, 4+6, functionParts, "the requests of the turn carry the function parts of both steps")
 
 			// The reference: the page the model asked for by the first
 			// result's id holds the first result.
@@ -231,6 +249,9 @@ func TestAgentLoop_AReferenceToTheFirstOfTwoResultsReturnsTheFirst(t *testing.T)
 			firstID, secondID := batch.ToolCalls[0].ID, batch.ToolCalls[1].ID
 			require.NotEqual(t, firstID, secondID, "the two calls have different ids")
 			require.NotEqual(t, tt.toolName, firstID, "a call id is not the tool name")
+			if len(tt.apiIDs) > 0 {
+				assert.Equal(t, tt.apiIDs, []string{firstID, secondID}, "the ids the API issued are the call ids inside the session")
+			}
 			first, err := ag.InTurnPayloadByToolUseID("s-ref", firstID)
 			require.NoError(t, err, "the first call id names a result of this turn")
 			assert.True(t, strings.Contains(first, "first row") && !strings.Contains(first, "second row"), "the first call id returns the first result, got %.60q", first)
