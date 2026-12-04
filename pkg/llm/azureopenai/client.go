@@ -260,6 +260,12 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 	if err != nil {
 		return nil, fmt.Errorf("API call failed: %w", err)
 	}
+	if len(resp.Choices) == 0 {
+		if len(resp.PromptFilterResults) > 0 {
+			return nil, fmt.Errorf("azure OpenAI response had no choices; prompt_filter_results indicate the prompt may have been filtered")
+		}
+		return nil, fmt.Errorf("azure OpenAI response had no choices")
+	}
 
 	// Convert response with tool name reverse mapping
 	return c.convertResponse(resp, nameMap), nil
@@ -403,14 +409,14 @@ func (c *Client) convertResponse(resp *openai.ChatCompletionResponse, nameMap ma
 			CostUSD:      c.calculateCost(resp.Usage.PromptTokens, resp.Usage.CompletionTokens),
 		},
 		Metadata: map[string]interface{}{
-			"model":         resp.Model,
-			"deployment":    c.deploymentID,
-			"finish_reason": resp.Choices[0].FinishReason,
+			"model":      resp.Model,
+			"deployment": c.deploymentID,
 		},
 	}
 
 	if len(resp.Choices) > 0 {
 		choice := resp.Choices[0]
+		llmResp.Metadata["finish_reason"] = choice.FinishReason
 
 		// Map finish_reason to stop_reason
 		switch choice.FinishReason {
