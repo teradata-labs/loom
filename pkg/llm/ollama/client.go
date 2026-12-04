@@ -521,12 +521,13 @@ func (c *Client) convertMessages(messages []llmtypes.Message, native bool) []oll
 	var apiMessages []ollamaMessage
 	// Tool call ID → name sent to the model, so each result can name its tool.
 	toolNames := make(map[string]string)
-	// Names of the latest assistant message's calls not yet answered by a
-	// result without an ID. Ollama before v0.12.10 returns tool calls with no
-	// ID. ChatStream now gives such a call a minted ID; a session stored
-	// before that holds calls and results with no ID, and such results are
-	// paired with the calls by position.
-	var pending []string
+	// The latest assistant message's calls with no ID that no result has
+	// answered yet. Ollama before v0.12.10 returns tool calls with no ID.
+	// ChatStream now gives such a call a minted ID; a session stored before
+	// that holds calls and results with no ID, and such results are paired
+	// with those calls by position (llm.EmptyIDCalls). A call that has an ID
+	// is not paired this way: its result names it.
+	var pending llm.EmptyIDCalls
 
 	for _, msg := range messages {
 		switch msg.Role {
@@ -573,13 +574,14 @@ func (c *Client) convertMessages(messages []llmtypes.Message, native bool) []oll
 			// Echo the model's own tool calls. Without them the history shows
 			// tool results nobody asked for, and the model repeats the call.
 			if native {
-				pending = pending[:0]
+				pending.Reset()
 				for _, tc := range msg.ToolCalls {
 					name := llm.SanitizeToolName(tc.Name)
 					if tc.ID != "" {
 						toolNames[tc.ID] = name
+					} else {
+						pending.Add(name)
 					}
-					pending = append(pending, name)
 					args := tc.Input
 					if args == nil {
 						args = map[string]interface{}{}
@@ -599,8 +601,8 @@ func (c *Client) convertMessages(messages []llmtypes.Message, native bool) []oll
 				// alongside a following user-role sidecar (no consecutive
 				// same-role messages).
 				name := toolNames[msg.ToolUseID]
-				if msg.ToolUseID == "" && len(pending) > 0 {
-					name, pending = pending[0], pending[1:]
+				if msg.ToolUseID == "" {
+					name, _ = pending.Next()
 				}
 				apiMessages = append(apiMessages, ollamaMessage{
 					Role:       "tool",
