@@ -143,6 +143,7 @@ func TestProcessSpawnedAgentMessages_FailedChatSendsErrorReply(t *testing.T) {
 	reply := replyTo(senderCh, "msg-1")
 	require.NotNil(t, reply, "the sender must be told the message was not processed")
 	assert.Equal(t, spawnedOutcomeFailed, reply.GetMetadata()["error"])
+	assert.Equal(t, "true", reply.GetMetadata()[spawnedErrorReplyMetadataKey])
 	assert.Equal(t, "spawned-worker", reply.GetFromAgent())
 	assert.Contains(t, string(reply.GetPayload().GetValue()), "msg-1")
 	assert.NotContains(t, string(reply.GetPayload().GetValue()), "LLM unavailable",
@@ -261,6 +262,80 @@ func TestProcessSpawnedAgentMessages_ErrorRepliesDoNotLoop(t *testing.T) {
 		break
 	}
 	assert.Equal(t, 2, errorReplies, "the sender gets one error reply per worker")
+}
+
+// A caller's own "error" metadata key does not make a message an error reply:
+// only the reserved marker does, so the message is still run and answered.
+func TestProcessSpawnedAgentMessages_UserErrorKeyIsProcessed(t *testing.T) {
+	stores := newResumeStores(t)
+	llm := &injectionLLM{}
+	ag := stores.agent(llm, nil)
+	srv := setupBroadcastTestServer(t, map[string]*agent.Agent{}, nil)
+	ctx := context.Background()
+	const topic = "user-error-key"
+
+	_, err := srv.messageBus.Subscribe(ctx, "spawned-worker", topic, nil, 10)
+	require.NoError(t, err)
+	senderSub, err := srv.messageBus.Subscribe(ctx, "sender", topic, nil, 10)
+	require.NoError(t, err)
+	_, _, err = srv.messageBus.Publish(ctx, topic, &loomv1.BusMessage{
+		Id:        "msg-1",
+		Topic:     topic,
+		FromAgent: "sender",
+		Payload:   &loomv1.MessagePayload{Data: &loomv1.MessagePayload_Value{Value: []byte("step 2 report")}},
+		Metadata:  map[string]string{"error": "step 2 timed out"},
+		Timestamp: time.Now().UnixMilli(),
+	})
+	require.NoError(t, err)
+
+	spawned := &spawnedAgentContext{subAgentID: "spawned-worker", subSessionID: "spawned-worker-session", agent: ag}
+	srv.processSpawnedAgentMessages(ctx, spawned)
+
+	assert.Equal(t, 1, llm.saw("step 2 report"), "the message must be run")
+	reply := replyTo(senderSub.Channel, "msg-1")
+	require.NotNil(t, reply)
+	assert.Equal(t, "ok", string(reply.GetPayload().GetValue()))
+}
+
+// When every LLM slot stays taken, the wait for one is bounded and the sender
+// gets a not_delivered error reply instead of silence.
+func TestProcessSpawnedAgentMessages_SaturatedSlotsSendNotDelivered(t *testing.T) {
+	srv := setupBroadcastTestServer(t, map[string]*agent.Agent{}, nil)
+	srv.logger = zap.NewNop()
+	orig := spawnedSlotTimeout
+	spawnedSlotTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { spawnedSlotTimeout = orig })
+
+	sem := srv.llmSemaphore
+	require.Positive(t, cap(sem))
+	for range cap(sem) {
+		sem <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for range cap(sem) {
+			<-sem
+		}
+	})
+
+	llm := &recoveringLLM{}
+	spawned, senderCh := spawnedAgentOnTopic(t, srv, agent.NewAgent(&mockBackend{}, llm), "saturated-topic")
+
+	done := make(chan struct{})
+	go func() {
+		srv.processSpawnedAgentMessages(context.Background(), spawned)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the spawned agent must not wait for a slot without limit")
+	}
+
+	assert.Zero(t, llm.callCount(), "no turn runs without a slot")
+	reply := replyTo(senderCh, "msg-1")
+	require.NotNil(t, reply)
+	assert.Equal(t, spawnedOutcomeNotDelivered, reply.GetMetadata()["error"])
+	assert.Equal(t, "true", reply.GetMetadata()[spawnedErrorReplyMetadataKey])
 }
 
 // The turn timeout starts once the session is free and Chat runs, so waiting

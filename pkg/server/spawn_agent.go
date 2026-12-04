@@ -641,8 +641,10 @@ func (s *MultiAgentServer) processSpawnedAgentMessages(ctx context.Context, spaw
 		// An error reply is not a prompt. Running it would make every other
 		// spawned agent on the topic answer it, and when the LLM is down
 		// those turns fail too and publish error replies of their own, so a
-		// single failure would loop between the agents.
-		if msg.GetMetadata()[spawnedErrorMetadataKey] != "" {
+		// single failure would loop between the agents. Only the reserved
+		// marker counts: callers set free-form metadata, and a message with
+		// an ordinary "error" key is a prompt like any other.
+		if isSpawnedErrorReply(msg) {
 			logger.Debug("Spawned agent skipped an error reply",
 				zap.String("agent", spawned.subAgentID),
 				zap.String("from", msg.FromAgent),
@@ -737,10 +739,28 @@ func (s *MultiAgentServer) processSpawnedAgentMessages(ctx context.Context, spaw
 // them does not count against the turn.
 const spawnedChatTimeout = 2 * time.Minute
 
-// spawnedErrorMetadataKey marks an error reply. Its value is the outcome
-// (failed or not_delivered). Spawned agents do not run such messages as
-// prompts.
+// spawnedSlotTimeout bounds the wait for an LLM concurrency slot, as at the
+// other injection sites. Spawned-agent turns share llm.concurrency_limit with
+// coordinator and sub-agent turns; when the slots stay taken, the message is
+// answered with a not_delivered error reply instead of waiting in silence.
+// A variable so tests can shorten it.
+var spawnedSlotTimeout = 30 * time.Second
+
+// spawnedErrorMetadataKey carries an error reply's outcome (failed or
+// not_delivered).
 const spawnedErrorMetadataKey = "error"
+
+// spawnedErrorReplyMetadataKey marks a message as an error reply, with the
+// value "true". Spawned agents do not run such messages as prompts. The key is
+// reserved so that no caller's own metadata sets it by accident.
+const spawnedErrorReplyMetadataKey = "loom.error_reply"
+
+// isSpawnedErrorReply reports whether msg is an error reply from a spawned
+// agent: it carries the reserved marker and replies to a message.
+func isSpawnedErrorReply(msg *loomv1.BusMessage) bool {
+	md := msg.GetMetadata()
+	return md[spawnedErrorReplyMetadataKey] != "" && md["in_reply_to"] != ""
+}
 
 // Outcomes of one bus message handed to a spawned agent, recorded on the
 // spawned_agent.message span and in the logs.
@@ -763,7 +783,7 @@ const (
 //
 // Bus messages are not persisted, so a message that still fails is answered
 // with an error reply to the sender (in_reply_to the message, metadata
-// "error") instead of being dropped silently (#532). A turn parked for a human
+// "error" and "loom.error_reply") instead of being dropped silently (#532). A turn parked for a human
 // decision is not a failure and gets no error reply; nothing publishes its
 // result to the bus if it is resumed later.
 func (s *MultiAgentServer) chatSpawnedAgent(
@@ -787,12 +807,14 @@ func (s *MultiAgentServer) chatSpawnedAgent(
 		defer tracer.EndSpan(span)
 	}
 
-	resp, err := s.chatInjectedTimed(ctx, ctx, spawnedChatTimeout, spawned.agent, spawned.subSessionID, content, 0)
+	resp, err := s.chatInjectedTimed(ctx, ctx, spawnedChatTimeout, spawned.agent, spawned.subSessionID, content, spawnedSlotTimeout)
 
 	outcome := spawnedChatOutcome(ctx, err)
 	if span != nil {
 		span.SetAttribute("spawned_agent.outcome", outcome)
-		if err != nil {
+		// Parked and cancelled turns are expected outcomes, logged at INFO;
+		// only a turn that failed or never ran is a span error.
+		if outcome == spawnedOutcomeFailed || outcome == spawnedOutcomeNotDelivered {
 			span.RecordError(err)
 		}
 	}
@@ -854,18 +876,26 @@ func (s *MultiAgentServer) publishSpawnedErrorReply(ctx context.Context, spawned
 			},
 		},
 		Metadata: map[string]string{
-			"in_reply_to":           msg.Id,
-			spawnedErrorMetadataKey: outcome,
+			"in_reply_to":                msg.Id,
+			spawnedErrorMetadataKey:      outcome,
+			spawnedErrorReplyMetadataKey: "true",
 		},
 		Timestamp: time.Now().UnixMilli(),
 	}
-	delivered, _, err := s.messageBus.Publish(ctx, msg.Topic, reply)
+	delivered, dropped, err := s.messageBus.Publish(ctx, msg.Topic, reply)
 	if err != nil {
 		logger.Error("Spawned agent failed to publish error reply; message is lost",
 			zap.String("agent", spawned.subAgentID),
 			zap.String("message_id", msg.Id),
 			zap.Error(err))
 		return
+	}
+	if delivered == 0 || dropped > 0 {
+		logger.Warn("Spawned agent error reply did not reach every subscriber",
+			zap.String("agent", spawned.subAgentID),
+			zap.String("message_id", msg.Id),
+			zap.Int("delivered", delivered),
+			zap.Int("dropped", dropped))
 	}
 	// Same visibility in the parent session as a successful reply.
 	s.emitPubSubEvent(spawned.parentSessionID, &PubSubEvent{
