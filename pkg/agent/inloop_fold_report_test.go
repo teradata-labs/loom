@@ -65,7 +65,9 @@ func TestFoldReport_TheResponseAndTheProgressStream(t *testing.T) {
 		{name: "one fold", steps: 11, wantKey: true, wantApplied: 1},
 		{name: "two folds", steps: 12, wantKey: true, wantApplied: 2},
 		{name: "one unusable reply, then two folds", steps: 12, toolFolds: 1, wantKey: true, wantApplied: 2, wantUnusable: 1},
-		{name: "a fold armed and no reply was usable", steps: 12, toolFolds: 100, wantKey: true, wantApplied: 0, wantUnusable: 4},
+		// Two unusable replies are one failed round, and after one failed round
+		// the fold stays off for the turn (max_failed_fold_rounds, default 1).
+		{name: "a fold armed and no reply was usable", steps: 12, toolFolds: 100, wantKey: true, wantApplied: 0, wantUnusable: 2},
 	}
 	modes := []struct {
 		name     string
