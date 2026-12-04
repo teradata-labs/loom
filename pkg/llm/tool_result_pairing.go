@@ -16,8 +16,8 @@ package llm
 
 // EmptyIDCalls pairs tool results that carry no tool use id with the tool
 // calls that carry none, by position. A provider client that converts a
-// history for a request uses one per conversion (the Ollama client does):
-// a result can name its call only by id, and some stored
+// history for a request uses one per conversion (the Ollama and Gemini
+// clients do): a result can name its call only by id, and some stored
 // sessions hold calls and results with no id at all (Ollama before v0.12.10
 // returns none; the Azure OpenAI client keeps an incomplete call with none).
 //

@@ -382,6 +382,100 @@ func TestConvertMessages_AResultWithNoCallInTheHistory(t *testing.T) {
 	}
 }
 
+// TestConvertMessages_AResultWithNoIDPairsWithACallWithNoID pins how a
+// session that holds calls with an empty id goes to Gemini (a session that
+// began on an Ollama before v0.12.10, or an incomplete Azure OpenAI call, and
+// then moved here). A result with an empty id answers the next call with an
+// empty id of the nearest assistant row before it that no result has
+// answered, in order (llm.EmptyIDCalls, the rule of the Ollama client), and
+// goes back as a function response under that call's name. A call that has
+// an id is not paired this way. A result with no call left goes as text.
+func TestConvertMessages_AResultWithNoIDPairsWithACallWithNoID(t *testing.T) {
+	t.Parallel()
+	call := func(id, name string) types.ToolCall {
+		return types.ToolCall{ID: id, Name: name, Input: map[string]interface{}{"q": "1"}}
+	}
+	result := func(id, content string) types.Message {
+		return types.Message{Role: "tool", ToolUseID: id, Content: content}
+	}
+	// A function response is written "name=content", a text part as it is.
+	tests := []struct {
+		name     string
+		messages []types.Message
+		want     []string
+	}{
+		{
+			name: "two calls of two tools and their two results",
+			messages: []types.Message{
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("", "get_weather"), call("", "srv:get_time")}},
+				result("", "sunny"), result("", "noon"),
+			},
+			want: []string{"get_weather=sunny", "srv_get_time=noon"},
+		},
+		{
+			name: "a third result has no call left",
+			messages: []types.Message{
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("", "get_weather"), call("", "get_time")}},
+				result("", "sunny"), result("", "noon"), result("", "extra"),
+			},
+			want: []string{"get_weather=sunny", "get_time=noon", "Tool result: extra"},
+		},
+		{
+			name: "two calls of one tool",
+			messages: []types.Message{
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("", "rows"), call("", "rows")}},
+				result("", "first"), result("", "second"),
+			},
+			want: []string{"rows=first", "rows=second"},
+		},
+		{
+			name: "a call with an id is not paired with a result with no id",
+			messages: []types.Message{
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("call_1", "get_weather")}},
+				result("", "stray"), result("call_1", "sunny"),
+			},
+			want: []string{"Tool result: stray", "get_weather=sunny"},
+		},
+		{
+			name: "a batch with both kinds of call, the result with no id first",
+			messages: []types.Message{
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("call_1", "get_weather"), call("", "get_time")}},
+				result("", "noon"), result("call_1", "sunny"),
+			},
+			want: []string{"get_time=noon", "get_weather=sunny"},
+		},
+		{
+			name: "a later assistant row ends the pairing with the calls before it",
+			messages: []types.Message{
+				{Role: "assistant", ToolCalls: []types.ToolCall{call("", "get_weather"), call("", "get_time")}},
+				result("", "sunny"),
+				{Role: "assistant", Content: "one more thing"},
+				result("", "late"),
+			},
+			want: []string{"get_weather=sunny", "Tool result: late"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			contents := convertMessages(tt.messages, nil)
+			var got []string
+			for _, c := range contents {
+				for _, p := range c.Parts {
+					switch {
+					case p.FunctionResponse != nil:
+						require.Equal(t, "function", c.Role, "a function response sits in a function turn")
+						got = append(got, fmt.Sprintf("%s=%v", p.FunctionResponse.Name, p.FunctionResponse.Response["result"]))
+					case c.Role == "user" && p.Text != "":
+						got = append(got, p.Text)
+					}
+				}
+			}
+			assert.Equal(t, tt.want, got, "each result goes back under the call it answers, or as text")
+		})
+	}
+}
+
 // TestClient_AResultWithNoCallUsesTheFunctionsOfItsRequest pins, on both
 // paths, that the client hands the functions it declares in a request to the
 // message conversion of that same request: an old-style result with no call

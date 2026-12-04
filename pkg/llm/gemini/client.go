@@ -424,8 +424,14 @@ const orphanToolResultPrefix = "Tool result: "
 // message has no tool name of its own), so the walk records each assistant
 // row's calls by id and a later tool row looks its call up.
 //
-// A tool row whose id names no call in the history is sent in one of two
-// ways. A session stored before calls had their own ids holds the tool name
+// A tool row with an empty id answers the next call with an empty id of the
+// nearest assistant row before it that no result has answered, in order
+// (llm.EmptyIDCalls). A session that began on another provider can hold such
+// rows.
+//
+// A tool row whose id names no call in the history, or an empty-id row with
+// no call left, is sent in one of two ways. A session stored before calls
+// had their own ids holds the tool name
 // as the id: when the id, sanitized, is a function in declared (this
 // request's function declarations, sanitized name to tool name, from
 // convertTools), the result goes back as a function response under it, as
@@ -447,6 +453,13 @@ func convertMessages(messages []llmtypes.Message, declared map[string]string) []
 	// earlier entry, so an id that comes back in a later turn names the
 	// nearest call before the result.
 	callNames := make(map[string]string)
+	// emptyIDCalls holds the calls with an empty id of the nearest assistant
+	// row that no result has answered yet. A session that began on a
+	// provider whose calls can have no id (an Ollama before v0.12.10, an
+	// incomplete Azure OpenAI call) holds such calls and results; a result
+	// with an empty id answers them in order, by the rule the Ollama client
+	// uses.
+	var emptyIDCalls llm.EmptyIDCalls
 
 	for _, msg := range messages {
 		switch msg.Role {
@@ -508,6 +521,7 @@ func convertMessages(messages []llmtypes.Message, declared map[string]string) []
 
 		case "assistant":
 			var parts []Part
+			emptyIDCalls.Reset()
 
 			if msg.Content != "" {
 				parts = append(parts, Part{Text: msg.Content})
@@ -518,6 +532,8 @@ func convertMessages(messages []llmtypes.Message, declared map[string]string) []
 				name := llm.SanitizeToolName(tc.Name)
 				if tc.ID != "" {
 					callNames[tc.ID] = name
+				} else {
+					emptyIDCalls.Add(name)
 				}
 				parts = append(parts, Part{
 					FunctionCall: &FunctionCall{
@@ -540,6 +556,11 @@ func convertMessages(messages []llmtypes.Message, declared map[string]string) []
 			// Tool results as function response, under the name of the call
 			// the tool use id names.
 			name, found := callNames[msg.ToolUseID]
+			if !found && msg.ToolUseID == "" {
+				// A result with no id answers the next call with no id of
+				// the assistant row before it.
+				name, found = emptyIDCalls.Next()
+			}
 			if !found {
 				// No call with this id is in the history. In a session stored
 				// before calls had their own ids, the id is the tool name;
@@ -554,7 +575,8 @@ func convertMessages(messages []llmtypes.Message, declared map[string]string) []
 			if !found {
 				// Nothing names the function: the message holds no tool name,
 				// and the id is one the client made, one of another provider,
-				// or empty. A function response under the id would carry a
+				// or empty with no call left. A function response under the
+				// id would carry a
 				// name that no declaration and no call of this request has.
 				// Send the result as text, whole, so the model still has it.
 				zap.L().Warn("gemini: a tool result names no call in the history and no declared function; sending it as text",
