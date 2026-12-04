@@ -23,6 +23,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/anthropic"
 	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
+	"github.com/teradata-labs/loom/pkg/llm/vercelgateway"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 )
@@ -35,11 +36,24 @@ import (
 // type assertion, so a wrapper that loses a forwarding method still compiles;
 // this test then fails on the assertion. Each wrapper is checked with an
 // inner client that answers "off" (budget form) and one that does not, so a
-// forwarder that returns a fixed value fails too. (HuggingFace wraps an
-// unexported OpenAI-shaped client; its forwarders are tested in its own
-// package.)
+// forwarder that returns a fixed value fails too. The Vercel AI Gateway
+// client is checked with both of its inner kinds: an "anthropic/" id (the
+// anthropic client, the thinking field) and other ids (the OpenAI-shaped
+// client on the Chat surface, the reasoning object).
+// (HuggingFace wraps an unexported OpenAI-shaped client; its forwarders are
+// tested in its own package.)
 func TestWrappersForwardTheReportersOfTheClientTheyWrap(t *testing.T) {
 	clearMantleEnv(t)
+	clearGatewayEnv(t)
+	gateway := func(model, thinkingLevel string) func(t *testing.T) *vercelgateway.Client {
+		return func(t *testing.T) *vercelgateway.Client {
+			t.Helper()
+			c, err := vercelgateway.NewClient(vercelgateway.Config{
+				APIKey: "vck_test_not_a_real_key", Model: model, ThinkingLevel: thinkingLevel, MaxTokens: 64000})
+			require.NoError(t, err, "the gateway client must build")
+			return c
+		}
+	}
 	const sends = 64000
 	tests := []struct {
 		name     string
@@ -93,6 +107,50 @@ func TestWrappersForwardTheReportersOfTheClientTheyWrap(t *testing.T) {
 				return c
 			},
 			wantOff: false, wantForm: types.ThinkingFormNone,
+		},
+		{
+			name:    "vercel-ai-gateway, Claude id, budget form with thinking on",
+			build:   func(t *testing.T) types.LLMProvider { return gateway("anthropic/claude-sonnet-4.5", "medium")(t) },
+			wantOff: true, wantForm: types.ThinkingFormBudget,
+		},
+		{
+			name:    "vercel-ai-gateway, Claude id, adaptive form",
+			build:   func(t *testing.T) types.LLMProvider { return gateway("anthropic/claude-opus-5", "medium")(t) },
+			wantOff: false, wantForm: types.ThinkingFormAdaptive,
+		},
+		{
+			name:    "vercel-ai-gateway, Claude id, thinking off",
+			build:   func(t *testing.T) types.LLMProvider { return gateway("anthropic/claude-sonnet-4.5", "")(t) },
+			wantOff: false, wantForm: types.ThinkingFormNone,
+		},
+		{
+			name:    "vercel-ai-gateway, non-Claude id the catalog does not know, with a thinking level",
+			build:   func(t *testing.T) types.LLMProvider { return gateway("openai/gpt-5-mini", "medium")(t) },
+			wantOff: false, wantForm: types.ThinkingFormNone,
+		},
+		{
+			name:    "vercel-ai-gateway, Chat surface, Claude-family id that does not take adaptive thinking",
+			build:   func(t *testing.T) types.LLMProvider { return gateway("vertex/claude-sonnet-4.5", "medium")(t) },
+			wantOff: true, wantForm: types.ThinkingFormReasoning,
+		},
+		{
+			name:    "vercel-ai-gateway, Chat surface, Claude-family id that takes adaptive thinking",
+			build:   func(t *testing.T) types.LLMProvider { return gateway("vertex/claude-opus-5", "medium")(t) },
+			wantOff: false, wantForm: types.ThinkingFormReasoning,
+		},
+		{
+			name: "instrumented around the gateway, Chat surface, Claude-family id that does not take adaptive thinking",
+			build: func(t *testing.T) types.LLMProvider {
+				return llm.NewInstrumentedProvider(gateway("vertex/claude-sonnet-4.5", "medium")(t), observability.NewNoOpTracer())
+			},
+			wantOff: true, wantForm: types.ThinkingFormReasoning,
+		},
+		{
+			name: "instrumented around the gateway, Claude id, budget form with thinking on",
+			build: func(t *testing.T) types.LLMProvider {
+				return llm.NewInstrumentedProvider(gateway("anthropic/claude-sonnet-4.5", "medium")(t), observability.NewNoOpTracer())
+			},
+			wantOff: true, wantForm: types.ThinkingFormBudget,
 		},
 	}
 	for _, tt := range tests {

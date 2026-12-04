@@ -32,6 +32,18 @@ type SessionStorage interface {
 	// ErrSessionNotFound; the agent's reload (Memory.GetOrCreateSession)
 	// then starts the session empty. Any other error is logged at error
 	// level, and the session also starts empty in memory.
+	//
+	// The owner filter must be part of the query, before any row is read
+	// into a Session: a row of another user must never be what makes the
+	// load fail. The server (server.MultiAgentServer) answers UNAVAILABLE for
+	// a load that failed only when the store also implements
+	//
+	//	CallerOwnsSession(ctx context.Context, sessionID string) (bool, error)
+	//
+	// and that query, scoped to the caller and reading no session data, says
+	// the row is the caller's own. loom's SQLite and Postgres stores
+	// implement it. Without it, a session whose load failed and whose row
+	// exists is answered NOT_FOUND, as another user's session is.
 	LoadSession(ctx context.Context, sessionID string) (*Session, error)
 	ListSessions(ctx context.Context) ([]string, error)
 	DeleteSession(ctx context.Context, sessionID string) error
@@ -43,6 +55,9 @@ type SessionStorage interface {
 	// (safe to create) — an owner-scoped read cannot tell those apart, and
 	// treating foreign as absent would let a caller squat another user's
 	// session id with a fresh session under their own identity.
+	//
+	// An error must not depend on who owns the id: the server answers
+	// UNAVAILABLE for every id while SessionExists fails.
 	SessionExists(ctx context.Context, sessionID string) (bool, error)
 
 	// Messages
