@@ -636,6 +636,7 @@ Under `spec.memory.memory_compression`.
 | `batch_sizes.normal` | `int` | profile-dependent | Messages per batch (normal) |
 | `batch_sizes.warning` | `int` | profile-dependent | Messages per batch (warning) |
 | `batch_sizes.critical` | `int` | profile-dependent | Messages per batch (critical) |
+| `disable_auto_fold` | `bool` | `false` | Turns the automatic fold off. See [Turning the automatic fold off](#turning-the-automatic-fold-off) |
 
 **Workload profiles**:
 
@@ -807,6 +808,44 @@ The check does not cover three cases:
   the agents that have no file under `$LOOM_DATA_DIR/agents`. On a running
   server, `GET /v1/agents/{id}` (`GetAgent`) returns one agent's block as
   `config.memory.memoryCompression`.
+
+#### Turning the automatic fold off
+
+**Status**: ✅ Implemented (`pkg/agent/fold_switch_test.go`, `pkg/agent/fold_switch_config_test.go`)
+
+`disable_auto_fold` is a `bool`. The default is `false`: the fold is on, and an agent file that does not set the key behaves as before. A Go embedder sets `agent.Config.DisableAutoFold`; `agent.RegistryAgentConfig` sets it from this key.
+
+```yaml
+spec:
+  memory:
+    memory_compression:
+      disable_auto_fold: true
+```
+
+| Where loom folds on its own | `disable_auto_fold: false` (default) | `disable_auto_fold: true` |
+|---|---|---|
+| The estimate reaches `critical_threshold_percent` of the usable window | The next call is a fold call; its reply becomes the summary. `max_failed_fold_rounds` limits how often it is asked again | No fold call is made, so `max_failed_fold_rounds` has no effect. The context grows |
+| The provider refuses a prompt as too long | One relief pass (a fold through the compressor) and one resend | No relief pass and no resend. The turn ends with the recoverable `context_exhausted` error |
+| The provider refuses the synthesis send that ends a turn at its budget | One relief pass and one resend | No relief pass and no resend. The response is the budget message, with `synthesis_error` in its metadata |
+
+The switch does not change these:
+
+- **The step check.** A step whose results together do not fit the provider's window is replaced with a note before the send. After a refusal, a step in flight is replaced with the same note and sent once more; with the switch on, that happens after the relief pass.
+- **A compaction the caller asks for.** `CompactSession` (`loom sessions compact`, `Agent.CompactSession`) folds as before.
+- **The load of a session that holds folds.** The reload drops the calls whose results are folded, as before. Turning the switch on or off does not change what a stored session sends.
+
+`context_exhausted` is an `*agent.RecoverableError` with `ErrorType` `context_exhausted`. Its cause is `llm.ErrContextTooLong`, and its payload has `estimate` and `target` (tokens). A host that gets it can ask for a compaction of the session (`CompactSession`, which the switch does not stop), or start a new session.
+
+**Hot reload.** The registry rebuilds the agent when its file is reloaded (`Registry.ReloadAgent`), and the rebuilt agent has the new value. `looms serve` builds its agents' config with the same `RegistryAgentConfig`. A turn in flight ends with the value it started with.
+
+**Downgrade.** A loom older than this change does not know the key and ignores it without a word: the agent file loader is not strict, and proto3 drops an unknown field. After a rollback to such a build the fold is on again, and a newer client that sends the field to an older server over gRPC gets an agent with the fold on. Over the HTTP gateway an older server refuses such a request with `unknown field` and creates or reloads no agent, because the gateway decodes JSON strictly. To check a running agent, look for the `fold.armed` span event on the `agent.conversation_loop` span or the `inloopFold: armed` log line: either one means the fold is on.
+
+**Limits.**
+
+- With the switch off nothing shortens the settled context during a turn, so it can pass the provider's window. From then on the step check replaces the results of every step with the note (the model no longer reads its tool results), and a refusal by the provider ends the turn.
+- The switch is one key of the `memory_compression` block, so the load errors above apply: a bad value in another key of the block fails the agent config, and the agent is not built with the fold on.
+
+**What a turn reports of its folds** (switch on): `Response.Metadata["auto_compaction"]` and the `CONTEXT_FOLD` progress stage. See [Memory Systems](../architecture/memory-systems.md#the-automatic-fold-its-switch-and-its-notice) for the seven entries of the key and for which fold is counted.
 
 ---
 

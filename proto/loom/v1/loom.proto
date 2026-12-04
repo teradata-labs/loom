@@ -877,7 +877,11 @@ message WeaveProgress {
   // Current stage
   ExecutionStage stage = 1;
 
-  // Progress percentage (0-100)
+  // Progress percentage (0-100). Each stage has its own figures inside that
+  // range, and a stage a turn repeats is held at the top of its band: LLM
+  // generation at 40 and tool execution at 80, however long the turn runs.
+  // The one value outside the range is -1, on the "Still executing" message a
+  // long tool call sends every 10 seconds: it means that no figure is known.
   int32 progress = 2;
 
   // Current operation description
@@ -1054,6 +1058,14 @@ enum ExecutionStage {
   EXECUTION_STAGE_SELF_CORRECTION = 6;
   EXECUTION_STAGE_COMPLETED = 7;
   EXECUTION_STAGE_FAILED = 8;
+  // The agent folded its context during the turn: the settled past is now a
+  // summary. One message is sent for each fold the turn commits, when it
+  // commits: a fold the agent made at the start mark, or a relief pass after
+  // the provider refused a prompt as too long. message gives the fold's
+  // number in the turn and the estimated context size after it. The turn goes
+  // on with the next stage. A compaction the caller asks for (CompactSession)
+  // is not part of a turn and sends no message.
+  EXECUTION_STAGE_CONTEXT_FOLD = 10;
 }
 
 // ExecutionResult contains domain-specific execution results.
