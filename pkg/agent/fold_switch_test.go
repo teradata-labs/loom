@@ -194,8 +194,17 @@ func TestAutoFoldSwitch_TheFailedRoundCapHasNoEffectWhenOff(t *testing.T) {
 				require.Equal(t, *tt.cap, segMem.MaxFailedFoldRounds(), "the cap did not reach the session; the case does not test it")
 			}
 
-			resp, err := ag.Chat(ctx, "s-cap", "next")
+			var mu sync.Mutex
+			var events []ProgressEvent
+			resp, err := ag.ChatWithProgress(ctx, "s-cap", "next", func(e ProgressEvent) {
+				mu.Lock()
+				defer mu.Unlock()
+				events = append(events, e)
+			})
 			require.NoError(t, err, "the turn past the mark failed")
+			mu.Lock()
+			assert.Empty(t, foldEvents(events), "a fold was announced with the switch off")
+			mu.Unlock()
 			assert.Equal(t, "final answer", resp.Content, "the turn did not end with the model's answer")
 			assert.NotContains(t, model.foldAt, true, "a fold was asked for with the switch off")
 			for _, name := range []string{"fold.armed", "fold.applied", "fold.unusable", "fold.disarmed", "fold.relief_applied"} {

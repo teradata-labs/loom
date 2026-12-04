@@ -952,7 +952,7 @@ A fourth fold is not automatic: a compaction the caller asks for (`CompactSessio
 | Provider refusal in the loop | No relief pass and no resend. A step in flight is replaced with its note and sent once more; otherwise the turn ends with `context_exhausted`, with the estimate and the release mark in its payload (`SegmentedMemory.pressureFigures`) |
 | Provider refusal at synthesis | No relief pass and no resend. The response is the budget message |
 
-The step check (`fitStepToWindow`), `CompactSession` and the session load do not read the switch. A turn with the switch off has `fold.auto_disabled` on its `agent.conversation_loop` span, and a skipped relief pass in the loop adds the `turn.relief_skipped` event with `reason: auto_fold_disabled`.
+The step check (`fitStepToWindow`), `CompactSession` and the session load do not read the switch. A turn with the switch off has `fold.auto_disabled` on its `agent.conversation_loop` span, and a skipped relief pass adds the `turn.relief_skipped` event with `reason: auto_fold_disabled` and `at: loop` or `at: synthesis`.
 
 `RegistryAgentConfig` reads the switch from the agent's proto config, not from the `CompressionProfile`: a registry agent with no session store builds no profile. An agent rebuilt by a hot reload has the new value.
 
@@ -978,7 +978,7 @@ The step check (`fitStepToWindow`), `CompactSession` and the session load do not
 | In-loop fold reply that is applied | Yes | Yes | Yes |
 | In-loop fold reply that is unusable | No | No (counted in `folds_unusable`) | No |
 | Failed-round cap (`max_failed_fold_rounds`) reached | No: it stops the fold arming for the turn | No | No |
-| Relief pass in the loop that sheds | Yes (one pass counts once, whatever the number of ladder rungs) | Yes | Yes |
+| Relief pass in the loop that sheds | Yes (one pass counts once) | Yes | Yes |
 | Relief pass of the synthesis send that sheds | Yes | Yes | Yes, with the synthesis stage's progress figure |
 | Relief pass that sheds nothing | No | No | No |
 | Requested compaction (`CompactSession`) | Yes, between turns | No: it is not part of a turn | No. It reports through `CompactResult` (`CompactSessionResponse`) and the `agent.compact_session` span |

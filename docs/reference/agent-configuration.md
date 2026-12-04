@@ -838,6 +838,8 @@ The switch does not change these:
 
 **Hot reload.** The registry rebuilds the agent when its file is reloaded (`Registry.ReloadAgent`), and the rebuilt agent has the new value. `looms serve` builds its agents' config with the same `RegistryAgentConfig`. A turn in flight ends with the value it started with.
 
+**Downgrade.** A loom older than this change does not know the key and ignores it without a word: the agent file loader is not strict, and proto3 drops an unknown field. After a rollback to such a build the fold is on again, and a newer client that sends the field to an older server gets an agent with the fold on. To check a running agent, look for the `fold.armed` span event on the `agent.conversation_loop` span or the `inloopFold: armed` log line: either one means the fold is on.
+
 **Limits.**
 
 - With the switch off nothing shortens the settled context during a turn, so it can pass the provider's window. From then on the step check replaces the results of every step with the note (the model no longer reads its tool results), and a refusal by the provider ends the turn.

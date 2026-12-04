@@ -568,7 +568,7 @@ enum ExecutionStage {
 - A fold reply that cannot be used sends none, and a relief pass that sheds nothing sends none
 - A compaction the caller asks for (`CompactSession`) is not part of a turn and sends none
 - An agent with `memory_compression.disable_auto_fold: true` sends none
-- A client that does not know the value reads it as an unknown stage and can skip it
+- A client built before the stage existed reads the value as an unknown stage. It can skip the message. An older TUI shows the message line, and an older `loom chat --stream` prints only `[Progress: N%]` for it
 
 
 ## gRPC Implementation
