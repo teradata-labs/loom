@@ -201,6 +201,7 @@ func TestFormatStageName(t *testing.T) {
 		{loomv1.ExecutionStage_EXECUTION_STAGE_GUARDRAIL_CHECK, "Checking guardrails"},
 		{loomv1.ExecutionStage_EXECUTION_STAGE_SELF_CORRECTION, "Self-correcting"},
 		{loomv1.ExecutionStage_EXECUTION_STAGE_FAILED, "Failed"},
+		{loomv1.ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD, ""}, // The message says it
 		{loomv1.ExecutionStage_EXECUTION_STAGE_UNSPECIFIED, ""},
 		{loomv1.ExecutionStage_EXECUTION_STAGE_COMPLETED, ""},
 	}

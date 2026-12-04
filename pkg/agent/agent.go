@@ -2798,12 +2798,21 @@ func extractHITLInfo(input map[string]interface{}) *HITLRequestInfo {
 // runConversationLoop executes the LLM-driven conversation loop.
 // This implements the core agent behavior: LLM generates tool calls,
 // we execute them, feed results back to LLM, repeat until completion.
-func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
+func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr error) {
 	// Start trace span — always created; NoOpTracer handles disabled case
 	_, span := ctx.Tracer().StartSpan(ctx, "agent.conversation_loop")
 	defer ctx.Tracer().EndSpan(span)
 
 	session := ctx.Session()
+
+	// folds counts what the in-loop fold did in this turn. A turn that ends
+	// with a response reports it in Response.Metadata[MetadataContextFold].
+	var folds foldReport
+	defer func() {
+		if retErr == nil {
+			folds.record(retResp)
+		}
+	}()
 
 	// A trace of a turn that did not fold says why: the switch is off.
 	if a.autoFoldOff() {
@@ -2998,6 +3007,7 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		// With the automatic fold off (Config.DisableAutoFold) no fold arms.
 		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !a.autoFoldOff() && !foldPending && foldRetries < 2 && !scriptedTurn(ctx) && segMem.NeedsFold() {
 			foldPending = true
+			folds.noteArmed()
 			zap.L().Info("inloopFold: armed",
 				zap.String("session_id", session.ID),
 				zap.Int("attempt", foldRetries+1))
@@ -3406,6 +3416,9 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 								zap.String("session_id", session.ID),
 								zap.Int("estimate_tokens", estimate))
 							span.AddEvent("fold.applied", map[string]interface{}{"turn": turnCount, "estimate_tokens": estimate})
+							// Tell the host now, on the turn's own callback
+							// (ctx; callCtx is the quiet one of the fold call).
+							emitProgress(ctx, StageContextFold, 20+clampInt32(turnCount*10), foldProgressMessage(folds.noteApplied(estimate), estimate), "")
 							messages = session.GetMessages()
 							tools = a.advertisedTools(session)
 							tools = recovery.activeTools(tools)
@@ -3420,6 +3433,7 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 					zap.Int("fold_retries", foldRetries),
 					zap.Bool("tool_calls", len(llmResp.ToolCalls) > 0))
 				span.AddEvent("fold.unusable", map[string]interface{}{"turn": turnCount, "fold_retries": foldRetries})
+				folds.noteUnusable()
 				continue
 			}
 		} else {

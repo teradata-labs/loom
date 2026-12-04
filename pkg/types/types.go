@@ -532,6 +532,10 @@ const (
 	StageSelfCorrection   ExecutionStage = "self_correction"
 	StageCompleted        ExecutionStage = "completed"
 	StageFailed           ExecutionStage = "failed"
+	// StageContextFold reports that the agent folded its context during the
+	// turn. The conversation loop sends one event with this stage for each
+	// fold that is applied, when it is applied. The turn goes on after it.
+	StageContextFold ExecutionStage = "context_fold"
 )
 
 // HITLRequestInfo carries information about a HITL request during streaming.

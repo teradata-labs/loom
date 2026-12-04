@@ -206,6 +206,10 @@ func streamChat(ctx context.Context, c *client.Client, message string) error {
 			case loomv1.ExecutionStage_EXECUTION_STAGE_SELF_CORRECTION:
 				fmt.Fprintf(os.Stderr, "[Self-Correction: %s]\n", progress.Message)
 
+			case loomv1.ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD:
+				// The agent folded its context; the message has the figures.
+				fmt.Fprintf(os.Stderr, "[%s]\n", progress.Message)
+
 			case loomv1.ExecutionStage_EXECUTION_STAGE_FAILED:
 				// Error occurred
 				fmt.Fprintf(os.Stderr, "[Failed: %s]\n", progress.Message)

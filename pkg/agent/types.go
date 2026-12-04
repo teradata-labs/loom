@@ -590,6 +590,7 @@ const (
 	StageSelfCorrection   = types.StageSelfCorrection
 	StageCompleted        = types.StageCompleted
 	StageFailed           = types.StageFailed
+	StageContextFold      = types.StageContextFold
 )
 
 // agentContext implements Context
