@@ -160,7 +160,7 @@ Implemented, unit-tested, and live-tested on 2026-11-16 (Claude Haiku 4.5 on the
 
 #### A stored message keeps its thinking text and its stop reason
 - **`messages.thinking_content`** holds the thinking text of the reply a message was made from, and comes back as `Message.Thinking` when a session is loaded. It is kept for reading a session back and is never sent to a provider. An empty reply's thinking is stored on the retry row that follows it.
-- **`messages.stop_reason`** holds why the provider ended that reply (`Message.StopReason`), on the assistant row of a tool-call step, the turn's last assistant row and the empty-response retry row. It is stored for whoever reads the table; no load returns it.
+- **`messages.stop_reason`** holds why the provider ended that reply (`Message.StopReason`), on the assistant row of a tool-call step, the turn's last assistant row and the empty-response retry row. It comes back as `Message.StopReason` when a session is loaded, and is never sent to a provider.
 - **Both stores.** SQLite adds the columns on open; Postgres adds them in migration `000031_message_thinking`. Existing rows read as empty.
 
 ### Fixed

@@ -82,8 +82,9 @@ func TestAnAnswerIsStoredWithItsThinking(t *testing.T) {
 	}
 }
 
-// Every read of a message returns its thinking: the session's own messages, a
-// span of them, an agent's, a parent session's, and both searches.
+// Every read of a message returns its thinking and its stop reason: the
+// session's own messages, a span of them, an agent's, a parent session's, and
+// both searches.
 func TestEveryReadOfAMessageReturnsItsThinking(t *testing.T) {
 	store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
 	if err != nil {
@@ -101,7 +102,8 @@ func TestEveryReadOfAMessageReturnsItsThinking(t *testing.T) {
 		}
 	}
 	const want = "the zebra question has one answer"
-	msg := Message{Role: "assistant", Content: "zebra", Thinking: want, AgentID: "coord",
+	const wantStop = "max_tokens"
+	msg := Message{Role: "assistant", Content: "zebra", Thinking: want, StopReason: wantStop, AgentID: "coord",
 		SessionContext: types.SessionContextShared, Timestamp: now}
 	if err := store.SaveMessage(ctx, "parent", &msg, true); err != nil {
 		t.Fatal(err)
@@ -131,11 +133,15 @@ func TestEveryReadOfAMessageReturnsItsThinking(t *testing.T) {
 		if got[0].Thinking != want {
 			t.Errorf("%s returned thinking %q; want %q", name, got[0].Thinking, want)
 		}
+		if got[0].StopReason != wantStop {
+			t.Errorf("%s returned stop reason %q; want %q", name, got[0].StopReason, wantStop)
+		}
 	}
 }
 
-// A store written before thinking was kept gains the column when it is
-// opened: its messages read back with no thinking, and a new one keeps its.
+// A store written before thinking and the stop reason were kept gains both
+// columns when it is opened: its messages read back with neither, and a new
+// one keeps its.
 func TestAnOlderStoreGainsTheThinkingColumn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.db")
 	ctx := context.Background()
@@ -151,10 +157,12 @@ func TestAnOlderStoreGainsTheThinkingColumn(t *testing.T) {
 	if err := store.SaveMessage(ctx, "old-s", &Message{Role: "assistant", Content: "before", Timestamp: now}, true); err != nil {
 		t.Fatal(err)
 	}
-	// The store as it was before the column: the bundled SQLite cannot drop
-	// a column, so it is renamed out of the way.
-	if _, err := store.db.Exec(`ALTER TABLE messages RENAME COLUMN thinking_content TO was_thinking_content`); err != nil {
-		t.Fatal(err)
+	// The store as it was before the columns: the bundled SQLite cannot drop
+	// a column, so each is renamed out of the way.
+	for _, column := range []string{"thinking_content", "stop_reason"} {
+		if _, err := store.db.Exec(`ALTER TABLE messages RENAME COLUMN ` + column + ` TO was_` + column); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -165,7 +173,7 @@ func TestAnOlderStoreGainsTheThinkingColumn(t *testing.T) {
 		t.Fatalf("opening the older store: %v", err)
 	}
 	defer func() { _ = store.Close() }()
-	if err := store.SaveMessage(ctx, "old-s", &Message{Role: "assistant", Content: "after", Thinking: "kept", Timestamp: now.Add(time.Second)}, true); err != nil {
+	if err := store.SaveMessage(ctx, "old-s", &Message{Role: "assistant", Content: "after", Thinking: "kept", StopReason: "end_turn", Timestamp: now.Add(time.Second)}, true); err != nil {
 		t.Fatal(err)
 	}
 	msgs, err := store.LoadMessages(ctx, "old-s")
@@ -173,11 +181,16 @@ func TestAnOlderStoreGainsTheThinkingColumn(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := map[string]string{}
+	stops := map[string]string{}
 	for _, m := range msgs {
 		got[m.Content] = m.Thinking
+		stops[m.Content] = m.StopReason
 	}
 	if len(msgs) != 2 || got["before"] != "" || got["after"] != "kept" {
 		t.Errorf("read back %v; want before with no thinking and after with %q", got, "kept")
+	}
+	if stops["before"] != "" || stops["after"] != "end_turn" {
+		t.Errorf("read back stop reasons %v; want before with none and after with end_turn", stops)
 	}
 }
 
@@ -228,6 +241,22 @@ func TestTheThinkingOfAReplyWithNoWordsIsStored(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("the %s row was stored with thinking %q; want %q", role, got, want)
+		}
+	}
+	msgs, err := store.LoadMessages(context.Background(), "silent-s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		switch m.Role {
+		case roleEmptyResponseRetry, "assistant":
+			if m.StopReason != "end_turn" {
+				t.Errorf("the %s row was read back with stop reason %q; want end_turn", m.Role, m.StopReason)
+			}
+		default:
+			if m.StopReason != "" {
+				t.Errorf("a %s row was read back with stop reason %q; want none", m.Role, m.StopReason)
+			}
 		}
 	}
 }
