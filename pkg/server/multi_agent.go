@@ -2743,13 +2743,19 @@ func subAgentRedeliveryKey(messageIDs []string) string {
 //
 // The settle calls run on a context detached from cancellation so they still
 // reach the store when the worker is stopping.
-func (s *MultiAgentServer) settleSubAgentBatch(ctx context.Context, agentID string, messageIDs []string, chatErr error) {
+//
+// It returns the error the worker should count as a failed batch: nil when
+// the turn succeeded or parked for a human decision, since a parked turn is
+// not a failure and must not trigger the failure backoff; chatErr otherwise.
+func (s *MultiAgentServer) settleSubAgentBatch(ctx context.Context, agentID string, messageIDs []string, chatErr error) error {
 	settleCtx := turnIdentityContext(ctx)
 	var turnParked *agent.TurnParkedError
 	var sessionParked *agent.SessionParkedError
+	failure := chatErr
 
 	switch {
 	case chatErr == nil || errors.As(chatErr, &turnParked):
+		failure = nil
 		for _, msgID := range messageIDs {
 			if ackErr := s.messageQueue.Acknowledge(settleCtx, msgID); ackErr != nil {
 				s.logger.Warn("Failed to acknowledge message",
@@ -2797,6 +2803,7 @@ func (s *MultiAgentServer) settleSubAgentBatch(ctx context.Context, agentID stri
 			zap.Int("lost", len(messageIDs)-requeued),
 			zap.Error(chatErr))
 	}
+	return failure
 }
 
 // requeueSubAgentBatch requeues each message, logging any message that is
@@ -2915,8 +2922,8 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 					// retry after a failed turn reuses the user row that turn stored
 					// instead of appending the batch again (see agent.WithRedeliveryKey).
 					chatCtx := agent.WithRedeliveryKey(ctx, subAgentRedeliveryKey(messageIDs))
-					err = s.chatInjected(ctx, chatCtx, ag, sessionID, allMessages, 0)
-					s.settleSubAgentBatch(ctx, agentID, messageIDs, err)
+					chatErr := s.chatInjected(ctx, chatCtx, ag, sessionID, allMessages, 0)
+					err = s.settleSubAgentBatch(ctx, agentID, messageIDs, chatErr)
 				} else {
 					s.logger.Debug("No queue messages to process",
 						zap.String("agent", agentID))

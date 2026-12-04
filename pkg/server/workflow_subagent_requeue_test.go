@@ -223,16 +223,19 @@ func assertStatus(t *testing.T, srv *MultiAgentServer, msgID string, want commun
 func TestSettleSubAgentBatch(t *testing.T) {
 	t.Run("success acknowledges", func(t *testing.T) {
 		srv, _, id := settleFixture(t)
-		srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, nil)
+		assert.NoError(t, srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, nil))
 		assertStatus(t, srv, id, communication.QueueMessageStatusAcked, 1)
 	})
 
 	// The parked turn consumed the batch and finishes through ResumeChat;
 	// redelivering would inject it twice (#533 review Q2).
+	// It is not a failure either, so the worker must not back off or count
+	// it in consecutiveFailures (#533 review F9).
 	t.Run("parked turn acknowledges", func(t *testing.T) {
 		srv, _, id := settleFixture(t)
 		err := fmt.Errorf("chat: %w", &agent.TurnParkedError{RequestID: "hr-1"})
-		srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, err)
+		assert.NoError(t, srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, err),
+			"a parked turn must not count as a failed batch")
 		assertStatus(t, srv, id, communication.QueueMessageStatusAcked, 1)
 	})
 
@@ -240,7 +243,7 @@ func TestSettleSubAgentBatch(t *testing.T) {
 	// deliverable however many times that happens (#533 review Q2).
 	t.Run("session parked releases without spending a retry", func(t *testing.T) {
 		srv, _, id := settleFixture(t)
-		srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, &agent.SessionParkedError{RequestID: "hr-1"})
+		assert.Error(t, srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, &agent.SessionParkedError{RequestID: "hr-1"}))
 		assertStatus(t, srv, id, communication.QueueMessageStatusPending, 0)
 	})
 
@@ -250,7 +253,7 @@ func TestSettleSubAgentBatch(t *testing.T) {
 		srv, _, id := settleFixture(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		srv.settleSubAgentBatch(ctx, "wf:worker", []string{id}, context.Canceled)
+		assert.Error(t, srv.settleSubAgentBatch(ctx, "wf:worker", []string{id}, context.Canceled))
 		assertStatus(t, srv, id, communication.QueueMessageStatusPending, 0)
 	})
 
@@ -261,7 +264,7 @@ func TestSettleSubAgentBatch(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		err := fmt.Errorf("%w: %w", errInjectNotDelivered, context.Canceled)
-		srv.settleSubAgentBatch(ctx, "wf:worker", []string{id}, err)
+		assert.Error(t, srv.settleSubAgentBatch(ctx, "wf:worker", []string{id}, err))
 		assertStatus(t, srv, id, communication.QueueMessageStatusPending, 0)
 	})
 
@@ -269,7 +272,7 @@ func TestSettleSubAgentBatch(t *testing.T) {
 	t.Run("not delivered requeues once", func(t *testing.T) {
 		srv, logs, id := settleFixture(t)
 		err := fmt.Errorf("%w: %w", errInjectNotDelivered, agent.ErrSessionBusy)
-		srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, err)
+		assert.Error(t, srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, err))
 		assertStatus(t, srv, id, communication.QueueMessageStatusPending, 1)
 		assert.Empty(t, logs.FilterLevelExact(zap.ErrorLevel).All())
 		assert.Len(t, logs.FilterMessage("Sub-agent session unavailable; left messages for redelivery").All(), 1)
@@ -277,7 +280,7 @@ func TestSettleSubAgentBatch(t *testing.T) {
 
 	t.Run("chat error requeues", func(t *testing.T) {
 		srv, logs, id := settleFixture(t)
-		srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, errors.New("LLM unavailable"))
+		assert.Error(t, srv.settleSubAgentBatch(context.Background(), "wf:worker", []string{id}, errors.New("LLM unavailable")))
 		assertStatus(t, srv, id, communication.QueueMessageStatusPending, 1)
 		assert.Empty(t, logs.FilterLevelExact(zap.ErrorLevel).All())
 	})
