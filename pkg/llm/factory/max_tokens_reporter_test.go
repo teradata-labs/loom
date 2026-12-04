@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,18 +35,30 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/mistral"
 	"github.com/teradata-labs/loom/pkg/llm/ollama"
 	"github.com/teradata-labs/loom/pkg/llm/openai"
+	"github.com/teradata-labs/loom/pkg/llm/vercelgateway"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 )
 
-// Every client loom ships reports the max_tokens it was built with
-// (types.MaxTokensReporter), and the wrappers forward the figure of the
-// client they wrap. The agent fits a step in flight against that figure, so a
-// client that did not report it would be fitted against the agent's config,
-// which is not the client's on a pool entry or after a model switch.
+// Every type in pkg/llm that implements types.LLMProvider reports the
+// max_tokens it was built with (types.MaxTokensReporter), and each wrapper
+// forwards the figure of the client it wraps. The one exception is the
+// load-test provider, which providerInventory names with its reason. The
+// agent fits a step in flight against that figure, so a client that did not
+// report it would be fitted against the agent's config, which is not the
+// client's on a pool entry or after a model switch.
+//
+// "Every" is checked, not assumed: the test fails when a type that
+// providerInventory lists without a max_tokens exception has no case here,
+// and TestEveryProviderTypeImplementsTheReportersOrIsAStatedException fails
+// when a provider type in the source of pkg/llm is not in that inventory.
+// Each case is built with one configured figure; that the figure is the one
+// on the wire is checked by TestTheReportedMaxTokensIsTheOneOnTheWire for
+// the anthropic and OpenAI-shaped clients only.
 func TestEveryClientReportsTheMaxTokensItSends(t *testing.T) {
 	const sends = 3210
 	clearMantleEnv(t)
+	clearGatewayEnv(t)
 	tests := []struct {
 		name  string
 		build func(t *testing.T) types.LLMProvider
@@ -103,19 +116,47 @@ func TestEveryClientReportsTheMaxTokensItSends(t *testing.T) {
 			require.NoError(t, err, "the Mantle client must build")
 			return c
 		}},
+		{name: "vercel-ai-gateway, Claude id (wraps the anthropic client)", build: func(t *testing.T) types.LLMProvider {
+			c, err := vercelgateway.NewClient(vercelgateway.Config{
+				APIKey: "vck_test_not_a_real_key", Model: "anthropic/claude-sonnet-4.5", MaxTokens: sends})
+			require.NoError(t, err, "the gateway client must build")
+			return c
+		}},
+		{name: "vercel-ai-gateway, non-Claude id (wraps the OpenAI-shaped client)", build: func(t *testing.T) types.LLMProvider {
+			c, err := vercelgateway.NewClient(vercelgateway.Config{
+				APIKey: "vck_test_not_a_real_key", Model: "openai/gpt-5-mini", MaxTokens: sends})
+			require.NoError(t, err, "the gateway client must build")
+			return c
+		}},
 		{name: "instrumented wrapper", build: func(*testing.T) types.LLMProvider {
 			return llm.NewInstrumentedProvider(
 				anthropic.NewClient(anthropic.Config{APIKey: "k", Model: "claude-sonnet-4-5", MaxTokens: sends}),
 				observability.NewNoOpTracer())
 		}},
+		{name: "instrumented wrapper around the gateway", build: func(t *testing.T) types.LLMProvider {
+			c, err := vercelgateway.NewClient(vercelgateway.Config{
+				APIKey: "vck_test_not_a_real_key", Model: "anthropic/claude-sonnet-4.5", MaxTokens: sends})
+			require.NoError(t, err, "the gateway client must build")
+			return llm.NewInstrumentedProvider(c, observability.NewNoOpTracer())
+		}},
 	}
+	covered := map[string]bool{}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := tt.build(t)
+			covered[providerTypeName(reflect.TypeOf(client))] = true
 			reporter, ok := client.(types.MaxTokensReporter)
 			require.True(t, ok, "the client must implement types.MaxTokensReporter")
 			assert.Equal(t, sends, reporter.MaxTokens(), "the client must report the max_tokens it was built with")
 		})
+	}
+	for _, p := range providerInventory {
+		name := providerTypeName(p.typ)
+		if p.noMaxTokens != "" {
+			assert.False(t, covered[name], "%s has a case here and a stated max_tokens exception: remove one", name)
+			continue
+		}
+		assert.True(t, covered[name], "%s is a provider type with no case in this test: add one that builds it", name)
 	}
 }
 

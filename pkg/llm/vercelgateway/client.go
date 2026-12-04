@@ -327,6 +327,49 @@ func (c *Client) Name() string { return ProviderName }
 // Model returns the configured gateway model id.
 func (c *Client) Model() string { return c.model }
 
+// MaxTokens returns the max_tokens the inner client sends on each request
+// (types.MaxTokensReporter), or 0 when the inner client does not report it.
+// The agent reads it to fit a step in flight against the prompt the gateway
+// accepts, also when the agent was moved onto this client by a provider pool
+// entry or a runtime model switch.
+func (c *Client) MaxTokens() int {
+	if r, ok := c.inner.(types.MaxTokensReporter); ok {
+		return r.MaxTokens()
+	}
+	return 0
+}
+
+// ThinkingOffWhenSuppressed forwards the inner client's answer
+// (types.ThinkingSuppressionReporter), or false when the inner client does
+// not report it. The gateway passes the request context through, so the
+// inner client reads the llm.ContextSuppressThinking mark itself; the agent
+// asks here before it records a marked send, so the trace names what the
+// request carried.
+func (c *Client) ThinkingOffWhenSuppressed() bool {
+	if r, ok := c.inner.(types.ThinkingSuppressionReporter); ok {
+		return r.ThinkingOffWhenSuppressed()
+	}
+	return false
+}
+
+// ThinkingForm forwards the inner client's thinking form
+// (types.ThinkingSuppressionReporter), or types.ThinkingFormUnknown when the
+// inner client does not report it.
+//
+// Both reports describe the thinking field only. An id on the Chat surface
+// sends its reasoning in the gateway's reasoning object, which the reports do
+// not describe, so it reports types.ThinkingFormNone and false. That is
+// exact for a non-Claude id, whose reasoning object the suppression mark does
+// not change. It is not exact for a Claude-family id of a creator other than
+// "anthropic" on the Chat surface: the mark removes that id's reasoning
+// object, and the report still says false.
+func (c *Client) ThinkingForm() string {
+	if r, ok := c.inner.(types.ThinkingSuppressionReporter); ok {
+		return r.ThinkingForm()
+	}
+	return types.ThinkingFormUnknown
+}
+
 // BaseURL returns the gateway base URL in use.
 func (c *Client) BaseURL() string { return c.baseURL }
 
