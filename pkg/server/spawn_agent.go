@@ -7,12 +7,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/metaagent"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle/builtin"
 	"go.uber.org/zap"
 )
@@ -623,11 +625,30 @@ func (s *MultiAgentServer) processSpawnedAgentMessages(ctx context.Context, spaw
 		zap.Int("message_count", len(messages)))
 
 	// Process each message
-	for _, busMsg := range messages {
+	for i, busMsg := range messages {
+		// A stopping agent must not start another turn (#540).
+		if ctx.Err() != nil {
+			logSpawnedBatchDropped(logger, spawned, messages[i:])
+			return
+		}
 		msg := busMsg.msg
 
 		// Skip messages from self
 		if msg.FromAgent == spawned.subAgentID {
+			continue
+		}
+
+		// An error reply is not a prompt. Running it would make every other
+		// spawned agent on the topic answer it, and when the LLM is down
+		// those turns fail too and publish error replies of their own, so a
+		// single failure would loop between the agents. Only the reserved
+		// marker counts: callers set free-form metadata, and a message with
+		// an ordinary "error" key is a prompt like any other.
+		if isSpawnedErrorReply(msg) {
+			logger.Debug("Spawned agent skipped an error reply",
+				zap.String("agent", spawned.subAgentID),
+				zap.String("from", msg.FromAgent),
+				zap.String("message_id", msg.Id))
 			continue
 		}
 
@@ -656,15 +677,14 @@ func (s *MultiAgentServer) processSpawnedAgentMessages(ctx context.Context, spaw
 			zap.String("agent", spawned.subAgentID),
 			zap.String("session", spawned.subSessionID))
 
-		chatCtx, chatCancel := context.WithTimeout(ctx, 2*time.Minute)
-		resp, err := spawned.agent.Chat(chatCtx, spawned.subSessionID, content)
-		chatCancel()
-
+		resp, err := s.chatSpawnedAgent(ctx, spawned, msg, content, logger)
 		if err != nil {
-			logger.Warn("Spawned agent failed to process message",
-				zap.String("agent", spawned.subAgentID),
-				zap.String("from", msg.FromAgent),
-				zap.Error(err))
+			if ctx.Err() != nil {
+				// The spawned agent is stopping; the rest of the batch would
+				// only fail the same way (#540).
+				logSpawnedBatchDropped(logger, spawned, messages[i+1:])
+				return
+			}
 			continue
 		}
 
@@ -712,6 +732,197 @@ func (s *MultiAgentServer) processSpawnedAgentMessages(ctx context.Context, spaw
 			Timestamp: time.Now(),
 		})
 	}
+}
+
+// spawnedChatTimeout bounds one spawned-agent turn for a bus message. It
+// starts once the session and an LLM slot are held, so time spent waiting for
+// them does not count against the turn.
+const spawnedChatTimeout = 2 * time.Minute
+
+// spawnedSlotTimeout bounds the wait for an LLM concurrency slot, as at the
+// other injection sites. Spawned-agent turns share llm.concurrency_limit with
+// coordinator and sub-agent turns; when the slots stay taken, the message is
+// answered with a not_delivered error reply instead of waiting in silence.
+// A variable so tests can shorten it.
+var spawnedSlotTimeout = 30 * time.Second
+
+// spawnedErrorMetadataKey carries an error reply's outcome (failed or
+// not_delivered).
+const spawnedErrorMetadataKey = "error"
+
+// spawnedErrorReplyMetadataKey marks a message as an error reply, with the
+// value "true". Spawned agents do not run such messages as prompts. The key is
+// reserved so that no caller's own metadata sets it by accident.
+const spawnedErrorReplyMetadataKey = "loom.error_reply"
+
+// isSpawnedErrorReply reports whether msg is an error reply from a spawned
+// agent: it carries the reserved marker and replies to a message.
+func isSpawnedErrorReply(msg *loomv1.BusMessage) bool {
+	md := msg.GetMetadata()
+	return md[spawnedErrorReplyMetadataKey] != "" && md["in_reply_to"] != ""
+}
+
+// Outcomes of one bus message handed to a spawned agent, recorded on the
+// spawned_agent.message span and in the logs.
+const (
+	spawnedOutcomeReplied      = "replied"
+	spawnedOutcomeParked       = "parked"
+	spawnedOutcomeNotDelivered = "not_delivered"
+	spawnedOutcomeFailed       = "failed"
+	spawnedOutcomeCancelled    = "cancelled"
+)
+
+// chatSpawnedAgent runs the spawned agent's turn for one bus message.
+//
+// It does not add a retry layer of its own: the agent already retries a
+// failing LLM call, and the rate limiter retries 429 and 5xx responses. The one
+// failure those layers cannot absorb, a busy session, is waited out by
+// chatInjectedResponse, which offers the prompt again only while Chat refuses
+// it before touching the conversation. A turn is therefore never run twice, so
+// the user message is stored once and tools are not run again.
+//
+// Bus messages are not persisted, so a message that still fails is answered
+// with an error reply to the sender (in_reply_to the message, metadata
+// "error" and "loom.error_reply") instead of being dropped silently (#532). A turn parked for a human
+// decision is not a failure and gets no error reply; nothing publishes its
+// result to the bus if it is resumed later.
+func (s *MultiAgentServer) chatSpawnedAgent(
+	ctx context.Context,
+	spawned *spawnedAgentContext,
+	msg *loomv1.BusMessage,
+	content string,
+	logger *zap.Logger,
+) (*agent.Response, error) {
+	s.mu.RLock()
+	tracer := s.tracer
+	s.mu.RUnlock()
+	var span *observability.Span
+	if tracer != nil {
+		ctx, span = tracer.StartSpan(ctx, "spawned_agent.message",
+			observability.WithAttribute("agent.id", spawned.subAgentID),
+			observability.WithAttribute(observability.AttrSessionID, spawned.subSessionID),
+			observability.WithAttribute("message.id", msg.Id),
+			observability.WithAttribute("message.from", msg.FromAgent),
+		)
+		defer tracer.EndSpan(span)
+	}
+
+	resp, err := s.chatInjectedTimed(ctx, ctx, spawnedChatTimeout, spawned.agent, spawned.subSessionID, content, spawnedSlotTimeout)
+
+	outcome := spawnedChatOutcome(ctx, err)
+	if span != nil {
+		span.SetAttribute("spawned_agent.outcome", outcome)
+		// Parked and cancelled turns are expected outcomes, logged at INFO;
+		// only a turn that failed or never ran is a span error.
+		if outcome == spawnedOutcomeFailed || outcome == spawnedOutcomeNotDelivered {
+			span.RecordError(err)
+		}
+	}
+
+	fields := []zap.Field{
+		zap.String("agent", spawned.subAgentID),
+		zap.String("from", msg.FromAgent),
+		zap.String("message_id", msg.Id),
+		zap.String("outcome", outcome),
+		zap.Error(err),
+	}
+	switch outcome {
+	case spawnedOutcomeReplied:
+		return resp, nil
+	case spawnedOutcomeParked:
+		logger.Info("Spawned agent turn parked for a human decision; no reply is sent", fields...)
+	case spawnedOutcomeCancelled:
+		logger.Info("Spawned agent stopped before finishing the message", fields...)
+	default:
+		logger.Error("Spawned agent could not process message; sending an error reply", fields...)
+		s.publishSpawnedErrorReply(ctx, spawned, msg, outcome, logger)
+	}
+	return nil, err
+}
+
+// spawnedChatOutcome classifies the result of a spawned-agent turn.
+func spawnedChatOutcome(ctx context.Context, err error) string {
+	var turnParked *agent.TurnParkedError
+	var sessionParked *agent.SessionParkedError
+	switch {
+	case err == nil:
+		return spawnedOutcomeReplied
+	case errors.As(err, &turnParked):
+		return spawnedOutcomeParked
+	case ctx.Err() != nil:
+		return spawnedOutcomeCancelled
+	case injectNotDelivered(err), errors.As(err, &sessionParked):
+		// A parked session refuses the prompt before it reaches the
+		// conversation, like a session that stayed busy.
+		return spawnedOutcomeNotDelivered
+	default:
+		return spawnedOutcomeFailed
+	}
+}
+
+// publishSpawnedErrorReply tells the sender its message was not processed.
+// The payload names the outcome but not the error text, which can carry
+// provider details and goes to every subscriber of the topic; the error is in
+// the server log under the message ID.
+func (s *MultiAgentServer) publishSpawnedErrorReply(ctx context.Context, spawned *spawnedAgentContext, msg *loomv1.BusMessage, outcome string, logger *zap.Logger) {
+	content := fmt.Sprintf("[ERROR] %s could not process message %s (%s)", spawned.subAgentID, msg.Id, outcome)
+	reply := &loomv1.BusMessage{
+		Id:        fmt.Sprintf("%s-error-%d", msg.Id, time.Now().UnixNano()),
+		Topic:     msg.Topic,
+		FromAgent: spawned.subAgentID,
+		Payload: &loomv1.MessagePayload{
+			Data: &loomv1.MessagePayload_Value{
+				Value: []byte(content),
+			},
+		},
+		Metadata: map[string]string{
+			"in_reply_to":                msg.Id,
+			spawnedErrorMetadataKey:      outcome,
+			spawnedErrorReplyMetadataKey: "true",
+		},
+		Timestamp: time.Now().UnixMilli(),
+	}
+	delivered, dropped, err := s.messageBus.Publish(ctx, msg.Topic, reply)
+	if err != nil {
+		logger.Error("Spawned agent failed to publish error reply; message is lost",
+			zap.String("agent", spawned.subAgentID),
+			zap.String("message_id", msg.Id),
+			zap.Error(err))
+		return
+	}
+	if delivered == 0 || dropped > 0 {
+		logger.Warn("Spawned agent error reply did not reach every subscriber",
+			zap.String("agent", spawned.subAgentID),
+			zap.String("message_id", msg.Id),
+			zap.Int("delivered", delivered),
+			zap.Int("dropped", dropped))
+	}
+	// Same visibility in the parent session as a successful reply.
+	s.emitPubSubEvent(spawned.parentSessionID, &PubSubEvent{
+		Type:      "agent_message",
+		Topic:     msg.Topic,
+		FromAgent: spawned.subAgentID,
+		ToAgents:  delivered,
+		Content:   content,
+		Timestamp: time.Now(),
+	})
+}
+
+// logSpawnedBatchDropped records the messages a stopping spawned agent leaves
+// unprocessed. Bus messages are not persisted, so they are gone after this.
+func logSpawnedBatchDropped(logger *zap.Logger, spawned *spawnedAgentContext, rest []*BusMessage) {
+	ids := make([]string, 0, len(rest))
+	for _, m := range rest {
+		if m.msg.FromAgent != spawned.subAgentID {
+			ids = append(ids, m.msg.Id)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	logger.Info("Spawned agent stopped; unprocessed messages dropped",
+		zap.String("agent", spawned.subAgentID),
+		zap.Strings("message_ids", ids))
 }
 
 // BusMessage wraps a bus message with its topic for processing
