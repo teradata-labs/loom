@@ -223,12 +223,15 @@ jobs:
           # that own the lines, which a per-package profile cannot do. It is
           # named rather than ./test/..., which would also pull in the
           # loadtest scalability routes.
+          #
+          # test/sessionlease holds the session lease on the real stores; this
+          # is the job that runs it under -race.
           set -euo pipefail
           go test -tags fts5 -race -v -timeout=10m \
             -coverprofile=coverage.out \
             -covermode=atomic \
             -coverpkg=./pkg/...,./internal/...,./cmd/... \
-            ./pkg/... ./internal/... ./cmd/... ./test/context-optimiser/ \
+            ./pkg/... ./internal/... ./cmd/... ./test/context-optimiser/ ./test/sessionlease/ \
             | tee test-output.log
 
       - name: Run example tests
