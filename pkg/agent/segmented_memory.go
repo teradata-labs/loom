@@ -222,6 +222,12 @@ type MemoryCompressor interface {
 	IsEnabled() bool
 }
 
+// defaultContextWindowTokens is the window a session's memory budgets
+// against when no window is configured (the Claude Sonnet 4.5 window). A
+// Vercel AI Gateway agent can take a smaller window from the catalog; see
+// gatewayBudgetWindow.
+const defaultContextWindowTokens = 200000
+
 // NewSegmentedMemory creates a new segmented memory instance with ROM content.
 // If maxContextTokens or reservedOutputTokens are 0, defaults to Claude Sonnet 4.5 values (200K/20K)
 func NewSegmentedMemory(romContent string, maxContextTokens, reservedOutputTokens int) *SegmentedMemory {
@@ -279,10 +285,6 @@ func (sm *SegmentedMemory) SetCompressor(compressor MemoryCompressor) {
 	sm.summaryHeading = heading
 	sm.summaryCaveat = caveat
 }
-
-// defaultContextWindowTokens is the window a memory budgets against when
-// none is configured (max_context_tokens unset).
-const defaultContextWindowTokens = 200000
 
 // normalizeContextLimits applies the memory's defaults to a window and a
 // reply reservation: an unset window is defaultContextWindowTokens, an unset

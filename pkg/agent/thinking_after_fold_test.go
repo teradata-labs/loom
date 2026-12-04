@@ -53,6 +53,11 @@ type thinkingProvider struct {
 	// sendsNoThinking makes the fake report the "none" form: an adaptive
 	// model name on a client whose request carries no thinking field.
 	sendsNoThinking bool
+	// reasoningObject makes a budgetForm fake report the "reasoning" form:
+	// the same model reached on a gateway whose request carries a reasoning
+	// object in place of the thinking field. The mark removes it as it
+	// removes the budget field.
+	reasoningObject bool
 	steps           int
 
 	taken int
@@ -104,6 +109,9 @@ func (p *thinkingProvider) ThinkingOffWhenSuppressed() bool { return p.budgetFor
 func (p *thinkingProvider) ThinkingForm() string {
 	if p.sendsNoThinking {
 		return llmtypes.ThinkingFormNone
+	}
+	if p.budgetForm && p.reasoningObject {
+		return llmtypes.ThinkingFormReasoning
 	}
 	if p.budgetForm {
 		return llmtypes.ThinkingFormBudget
@@ -194,17 +202,19 @@ func TestThinkingBinding_ATurnThatFoldsIsAcceptedByTheProvider(t *testing.T) {
 		name            string
 		budgetForm      bool
 		sendsNoThinking bool
+		reasoningObject bool
 		gemini          bool
 		wantForm        string
 	}{
 		{name: "adaptive form: the binding is checked", budgetForm: false, wantForm: "adaptive"},
 		{name: "enabled+budget form: a tool-calling message needs its block", budgetForm: true, wantForm: "budget"},
+		{name: "the same form sent as a gateway reasoning object", budgetForm: true, reasoningObject: true, wantForm: "reasoning"},
 		{name: "a provider that never reads the mark", gemini: true, wantForm: "unknown"},
 		{name: "an adaptive model name whose client sends no thinking", sendsNoThinking: true, wantForm: "none"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			model := &thinkingProvider{budgetForm: tt.budgetForm, sendsNoThinking: tt.sendsNoThinking, steps: 24}
+			model := &thinkingProvider{budgetForm: tt.budgetForm, sendsNoThinking: tt.sendsNoThinking, reasoningObject: tt.reasoningObject, steps: 24}
 			var provider LLMProvider = model
 			if tt.gemini {
 				provider = geminiProvider{fake: model}

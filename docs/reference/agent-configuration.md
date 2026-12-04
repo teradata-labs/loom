@@ -214,24 +214,37 @@ All fields are optional. If `spec.llm` is omitted entirely, the agent inherits t
 | `stop_sequences` | `[]string` | `[]` | Stop generation sequences |
 | `top_p` | `float64` | `0.0` | Nucleus sampling (0.0 - 1.0) |
 | `top_k` | `int` | `0` | Top-k sampling |
-| `max_context_tokens` | `int` | the model's window | The window loom budgets against: the fold keeps the settled conversation under the profile's threshold of it. May sit below the model's window to bound cost |
-| `reserved_output_tokens` | `int` | 10% of context | Tokens reserved for model output |
+| `max_context_tokens` | `int` | 200000; on `vercel-ai-gateway`, `max_model_context_tokens` when set, else the gateway catalog's window for the model when it is below 200000 | The window loom budgets against: the fold keeps the settled conversation under the profile's threshold of it. May sit below the model's window to bound cost |
+| `reserved_output_tokens` | `int` | 10% of context, or `max_tokens` when larger; with `max_tokens` unset, the catalog's max output for the model when larger | Tokens reserved for model output |
 | `max_model_context_tokens` | `int` | the model's listed window | The window the model is served with, when below its listed one (vLLM `--max-model-len`, TGI `--max-total-tokens`, Ollama `num_ctx`). A step in flight is fitted to it before the send. It describes this `provider` and `model` only: after a runtime model switch to another model it does not apply |
 
 **Runtime model switch.** `SwitchModel` (and a provider pool switch) changes the
 agent's client. Memory follows the new model in the same call:
 
-- the window is `max_context_tokens` (or the memory default, 200,000) capped at
-  the new model's listed window;
-- the reply reservation is 10% of that window, or the `max_tokens` the new
-  client sends when that is larger, or the model's catalog output limit when
-  the client does not report one (`reserved_output_tokens` is not applied to
-  another model);
+- for a model of any provider except `vercel-ai-gateway`, the window is
+  `max_context_tokens` (or the memory default, 200,000) capped at the new
+  model's listed window. The reply reservation is 10% of that window, or the
+  `max_tokens` the new client sends when that is larger, or the model's
+  catalog output limit when the client does not report one;
+- for a `vercel-ai-gateway` model, the window and the reply reservation are
+  those of a new agent on that model (the defaults in the table above):
+  `max_context_tokens` when set, used as is; else the window that the catalog
+  of the new client's own endpoint lists for the model, when it is below
+  200,000; else the default. A window that was derived for the first model
+  when the agent was built is not a setting, and it is not carried to the
+  next model. `max_model_context_tokens` is not applied;
+- `reserved_output_tokens` is not applied to another model;
 - the compressor the agent built on its own model is rebuilt on the new client.
   A dedicated `compressor_llm` stays as it is, and so does a compressor an
   embedder set on the memory;
 - a switch back to the configured `provider` and `model` restores the
-  configured limits and `max_model_context_tokens`.
+  configured limits and `max_model_context_tokens`. For a `vercel-ai-gateway`
+  agent with no `max_context_tokens`, it restores the window and reservation
+  derived when the agent was built.
+
+On the other providers a switched agent and a new agent can differ. A new
+agent with no `max_context_tokens` budgets against 200,000 on every model. An
+agent switched to a model listed below 200,000 budgets against the listing.
 
 The configured model is recognised by its `provider` and `model` names. Two
 endpoints with the same names (for example two vLLM servers with different
@@ -245,15 +258,20 @@ For an embedder: the limits are the ones set on the agent's `Memory` with
 embedder can also set them on the `Memory` alone and leave the `Config` at
 zero. A switch never erases them. A switch to the configured model restores
 that pair, also when the switch is to the same model. For another model, the
-window is that window capped at the model's listed window, and the
-reservation follows the rule above.
+window is that window capped at the model's listed window (for a
+`vercel-ai-gateway` model, that window as it is), and the reservation follows
+the rule above.
 
 The pair is always the setting for the configured model. `SetContextLimits`
 called while the agent is on another model stores the pair, and new sessions
 get what the switch derives from it (the capped window and that model's
 reservation), not the pair as it is. The next switch derives from the pair
-again. A `Memory` given to a new agent (`WithMemory`) after its earlier agent
-switched models starts on the pair: `NewAgent` drops the earlier switch.
+again. The same holds on a `vercel-ai-gateway` agent whose window was derived
+when it was built: the `Memory` keeps the pair that was set, and new sessions
+get what the gateway rule derives from it. A `Memory` given to a new agent (`WithMemory`) after its earlier agent
+switched models starts on the pair: `NewAgent` drops the earlier switch. It
+does so before it reads the gateway catalog window, so a new
+`vercel-ai-gateway` agent with no window set takes the window of its own model.
 
 Cached sessions and new sessions take the new values. Each session changes in
 one step, so a fold sees the old values or the new ones, never a mix. A turn in
@@ -750,7 +768,7 @@ looms validate dir $LOOM_DATA_DIR/agents
 For `kind: Agent` and for the legacy `agent:` layout, `looms validate` runs the
 same loader and `ValidateAgentConfig` as the server.
 
-The check does not cover two cases:
+The check does not cover three cases:
 
 - An agent whose file loads can still be skipped at start, when its LLM
   client cannot be built and its provider allows no fallback. The server
@@ -763,6 +781,32 @@ The check does not cover two cases:
   agents` or `Invalid workflow agent config`, with `stored_config_dropped`).
   A workflow that references an agent file fails with that file, which the
   check of `agents` reports.
+- An agent that has no file (created over the API with
+  `CreateAgentFromConfig`, `POST /v1/agents`). `looms validate` reads files,
+  and the config of such an agent is only in the registry database. When the
+  `memory_compression` block of that stored config does not resolve (for
+  example a `critical_threshold_percent` that is not above
+  `warning_threshold_percent`), the server skips the agent at start and does
+  not serve it. The server log at start is where this shows: one error line,
+  `Invalid memory_compression block; skipping agent`, with the agent's name
+  and the error.
+
+  No loom command lists the stored agents with their block. To find such
+  agents before the upgrade, read the registry database. It is the SQLite
+  file that `database.path` names (this page calls it `agents.db`; under
+  `looms serve` the default is `$LOOM_DATA_DIR/loom.db`):
+
+  ```bash
+  sqlite3 -readonly "$LOOM_DATA_DIR/loom.db" \
+    "SELECT name, json_extract(config_json, '$.memory.memory_compression')
+     FROM agents
+     WHERE json_extract(config_json, '$.memory.memory_compression') IS NOT NULL"
+  ```
+
+  The answer has every stored agent that has a block. Check the blocks of
+  the agents that have no file under `$LOOM_DATA_DIR/agents`. On a running
+  server, `GET /v1/agents/{id}` (`GetAgent`) returns one agent's block as
+  `config.memory.memoryCompression`.
 
 ---
 

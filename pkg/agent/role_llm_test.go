@@ -22,7 +22,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/llm"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -1499,6 +1501,306 @@ func TestNewAgent_AMemoryHandedOnAfterASwitchTakesTheOwnersLimits(t *testing.T) 
 			assert.Equal(t, tt.wantReserved, r, "the reservation must be the owner's, not the one of the earlier agent's switch")
 		})
 	}
+}
+
+// A Memory handed on to a new agent after its earlier agent switched models
+// gives the new agent the window and reply reservation of the new agent's own
+// model: the same pair a new agent on that client gets with a new Memory.
+// NewAgent drops the earlier switch (forgetModelSwitch) before it reads the
+// Memory for the gateway window (applyGatewayBudgetWindow), which skips a
+// Memory that has a window. In the other order the window of the earlier
+// agent's switch made it skip, and a gateway agent on a model its endpoint
+// lists at 64000 budgeted against the 200000 default.
+func TestNewAgent_AMemoryHandedOnAfterASwitchTakesTheWindowOfTheNewAgentsModel(t *testing.T) {
+	registerBudgetCatalog(t) // the package catalog lists budgetTestSmallModel at 128000
+	small := &switchClient{provider: "ollama", model: "mistral:7b", sends: 4000}
+	listed := modelWindow(small.provider, small.model, 0)
+	require.Greater(t, listed, 0, "precondition: the model the first agent switches to is listed")
+	require.Less(t, listed, defaultContextWindowTokens, "precondition: its window is below the memory default")
+
+	gateway := func(model string, entry *loomv1.ModelInfo) func() LLMProvider {
+		return func() LLMProvider {
+			return &endpointLLM{namedLLM: namedLLM{provider: llm.ProviderVercelAIGateway, model: model}, entry: entry}
+		}
+	}
+	tests := []struct {
+		name string
+		// client builds the new agent's client; it is called twice, so the
+		// handed-on Memory and the new Memory get clients that are equal.
+		client     func() LLMProvider
+		wantWindow int
+	}{
+		{
+			name:       "gateway model its endpoint lists below the default",
+			client:     gateway(budgetTestSmallModel, &loomv1.ModelInfo{ContextWindow: 64_000}),
+			wantWindow: 64_000,
+		},
+		{
+			name:       "gateway model its endpoint lists above the default",
+			client:     gateway(budgetTestLargeModel, &loomv1.ModelInfo{ContextWindow: budgetTestLargeWindow}),
+			wantWindow: defaultContextWindowTokens,
+		},
+		{
+			name:       "gateway model its endpoint does not list",
+			client:     gateway(budgetTestUnknownModel, nil),
+			wantWindow: defaultContextWindowTokens,
+		},
+		{
+			name: "model of another provider",
+			client: func() LLMProvider {
+				return &switchClient{provider: "anthropic", model: "claude-switch-other", sends: 8000}
+			},
+			wantWindow: defaultContextWindowTokens,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			newConfig := func() *Config {
+				cfg := DefaultConfig()
+				cfg.PatternConfig = DefaultPatternConfig()
+				cfg.PatternConfig.UseLLMClassifier = false
+				return cfg
+			}
+
+			// What a new agent on this client gets with a new Memory.
+			fresh := NewAgent(&mockBackend{}, tt.client(), WithConfig(newConfig()), WithMemory(NewMemory()))
+			freshWindow, freshReserved := sessionLimits(t, fresh.memory.GetOrCreateSession(ctx, "new memory"))
+			require.Equal(t, tt.wantWindow, freshWindow, "precondition: the window of a new agent on this model")
+
+			// A Memory whose first agent switched to a model with a smaller
+			// window, and so holds that switch's window.
+			mem := NewMemory()
+			first := NewAgent(&mockBackend{}, &switchClient{provider: "anthropic", model: "claude-switch-base", sends: 8000},
+				WithConfig(newConfig()), WithMemory(mem))
+			first.SetLLMProvider(small)
+			w, _ := sessionLimits(t, mem.GetOrCreateSession(ctx, "on the first agent's small model"))
+			require.Equal(t, listed, w, "precondition: the Memory holds the window of the first agent's switch")
+
+			NewAgent(&mockBackend{}, tt.client(), WithConfig(newConfig()), WithMemory(mem))
+			w, r := sessionLimits(t, mem.GetOrCreateSession(ctx, "under the new agent"))
+			assert.Equal(t, freshWindow, w, "the window must be that of the new agent's model, not the one of the earlier agent's switch")
+			assert.Equal(t, freshReserved, r, "the reservation must be that of the new agent's model")
+		})
+	}
+}
+
+// endpointSwitchClient is a switchClient on the Vercel AI Gateway that reads
+// the catalog of its own endpoint, as vercelgateway.Client does.
+type endpointSwitchClient struct {
+	switchClient
+	entry *loomv1.ModelInfo
+}
+
+func (c *endpointSwitchClient) CatalogModel() *loomv1.ModelInfo { return c.entry }
+
+// registryBuiltAgent builds an agent on client as the registry does: the
+// runtime Config comes from RegistryAgentConfig, with the client's provider,
+// model and max_tokens and maxContextTokens as llm.max_context_tokens.
+func registryBuiltAgent(t *testing.T, client LLMProvider, maxTokens, maxContextTokens int) *Agent {
+	t.Helper()
+	cfg := RegistryAgentConfig(&loomv1.AgentConfig{
+		Name: "switch-window-agent",
+		Llm: &loomv1.LLMConfig{
+			Provider:         client.Name(),
+			Model:            client.Model(),
+			MaxTokens:        int32(maxTokens),        // #nosec G115 -- a test figure
+			MaxContextTokens: int32(maxContextTokens), // #nosec G115 -- a test figure
+		},
+	}, nil)
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	return NewAgent(&mockBackend{}, client, WithConfig(cfg), WithMemory(NewMemory()))
+}
+
+// One rule gives the window and the reply reservation of a Vercel AI Gateway
+// model at construction and at a runtime switch (gatewayBudgetLimits): an
+// agent switched to model M budgets as a new agent built on M does, and a
+// switch back restores the pair of construction. The switch used to read the
+// package catalog (modelWindow), which answers from whichever endpoint
+// registered first, and to cap a window NewAgent had derived for the first
+// model as if the operator had set it.
+//
+// The rows on another provider hold only for a model that nothing lists
+// below the default and a client that reports no max_tokens. For a model
+// listed below the default, a switch caps the window at the listing and a
+// new agent gets the default; that difference is not decided here.
+func TestModelSwitch_AGatewayModelBudgetsAsANewAgentOnItDoes(t *testing.T) {
+	// The package catalog lists budgetTestSmallModel at 128000. The clients
+	// below answer from their own endpoint, so that figure must never show.
+	registerBudgetCatalog(t)
+
+	type target struct {
+		name string
+		// client builds a client of the model; it is called once for the new
+		// agent and once for the agent that switches.
+		client     func() LLMProvider
+		maxTokens  int
+		wantWindow int
+	}
+	gateway := func(model string, entry *loomv1.ModelInfo, maxTokens int) func() LLMProvider {
+		return func() LLMProvider {
+			return &endpointSwitchClient{
+				switchClient: switchClient{provider: llm.ProviderVercelAIGateway, model: model, sends: maxTokens},
+				entry:        entry,
+			}
+		}
+	}
+	instrumented := func(inner func() LLMProvider) func() LLMProvider {
+		return func() LLMProvider { return llm.NewInstrumentedProvider(inner(), observability.NewNoOpTracer()) }
+	}
+	targets := []target{
+		{
+			name:       "gateway model the endpoint lists with a smaller window",
+			client:     gateway(budgetTestSmallModel, &loomv1.ModelInfo{ContextWindow: 64_000}, 0),
+			wantWindow: 64_000,
+		},
+		{
+			name:       "gateway model the endpoint lists with a smaller window, max_tokens set",
+			client:     gateway(budgetTestSmallModel, &loomv1.ModelInfo{ContextWindow: 64_000}, 4096),
+			maxTokens:  4096,
+			wantWindow: 64_000,
+		},
+		{
+			name:       "gateway model the endpoint lists with a smaller window, instrumented client",
+			client:     instrumented(gateway(budgetTestSmallModel, &loomv1.ModelInfo{ContextWindow: 64_000}, 4096)),
+			maxTokens:  4096,
+			wantWindow: 64_000,
+		},
+		{
+			name:       "gateway model the endpoint lists with a larger window",
+			client:     gateway(budgetTestLargeModel, &loomv1.ModelInfo{ContextWindow: budgetTestLargeWindow}, 0),
+			wantWindow: defaultContextWindowTokens,
+		},
+		{
+			name:       "gateway model the endpoint lists with a larger window, max_tokens set",
+			client:     gateway(budgetTestLargeModel, &loomv1.ModelInfo{ContextWindow: budgetTestLargeWindow}, 4096),
+			maxTokens:  4096,
+			wantWindow: defaultContextWindowTokens,
+		},
+		{
+			// The package catalog lists this model at 128000 for another
+			// endpoint; this endpoint does not list it.
+			name:       "gateway model the endpoint does not list",
+			client:     gateway(budgetTestSmallModel, nil, 0),
+			wantWindow: defaultContextWindowTokens,
+		},
+		{
+			name: "model of another provider that nothing lists below the default",
+			client: func() LLMProvider {
+				return &switchClient{provider: "anthropic", model: "claude-switch-other"}
+			},
+			wantWindow: defaultContextWindowTokens,
+		},
+	}
+	bases := []struct {
+		name   string
+		client func() LLMProvider
+		// maxContextTokens is llm.max_context_tokens of both agents.
+		maxContextTokens int
+		// wantWindow, when set, is the window on every target: a configured
+		// window is used as is, at construction and at a switch.
+		wantWindow int
+	}{
+		{
+			name: "from a model of another provider",
+			client: func() LLMProvider {
+				return &switchClient{provider: "anthropic", model: "claude-switch-base"}
+			},
+		},
+		{
+			// NewAgent derives 128000 for this model. It is not a setting:
+			// the switch must not treat it as max_context_tokens.
+			name:   "from a gateway model with a derived window",
+			client: gateway(budgetTestSmallModel+"-base", &loomv1.ModelInfo{ContextWindow: 128_000}, 0),
+		},
+		{
+			name:             "from a gateway model, max_context_tokens set",
+			client:           gateway(budgetTestSmallModel+"-base", &loomv1.ModelInfo{ContextWindow: 128_000}, 0),
+			maxContextTokens: 150_000,
+			wantWindow:       150_000,
+		},
+	}
+	for _, base := range bases {
+		for _, tt := range targets {
+			t.Run(base.name+"/"+tt.name, func(t *testing.T) {
+				ctx := context.Background()
+				wantWindow := tt.wantWindow
+				if base.wantWindow > 0 {
+					wantWindow = base.wantWindow
+				}
+
+				fresh := registryBuiltAgent(t, tt.client(), tt.maxTokens, base.maxContextTokens)
+				freshWindow, freshReserved := sessionLimits(t, fresh.memory.GetOrCreateSession(ctx, "new agent"))
+				require.Equal(t, wantWindow, freshWindow, "precondition: the window of a new agent on the model")
+
+				ag := registryBuiltAgent(t, base.client(), 0, base.maxContextTokens)
+				cached := ag.memory.GetOrCreateSession(ctx, "cached")
+				baseWindow, baseReserved := sessionLimits(t, cached)
+
+				ag.SetLLMProvider(tt.client())
+				for _, s := range []*Session{cached, ag.memory.GetOrCreateSession(ctx, "new after the switch")} {
+					w, r := sessionLimits(t, s)
+					assert.Equal(t, freshWindow, w, "session %s: the window after the switch must be that of a new agent on the model", s.ID)
+					assert.Equal(t, freshReserved, r, "session %s: the reservation after the switch must be that of a new agent on the model", s.ID)
+				}
+
+				ag.SetLLMProvider(base.client())
+				for _, s := range []*Session{cached, ag.memory.GetOrCreateSession(ctx, "new after the switch back")} {
+					w, r := sessionLimits(t, s)
+					assert.Equal(t, baseWindow, w, "session %s: a switch back must restore the window of construction", s.ID)
+					assert.Equal(t, baseReserved, r, "session %s: a switch back must restore the reservation of construction", s.ID)
+				}
+			})
+		}
+	}
+}
+
+// The Memory of a gateway agent whose window NewAgent derived keeps, as its
+// owner's limits, what the owner set: nothing at construction, and later
+// the pair given to Memory.SetContextLimits. That pair is used as it is on
+// the configured model and on another gateway model (a configured window is
+// used as is), and a switch back restores it.
+func TestModelSwitch_LimitsSetOnTheMemoryOfAGatewayAgentAreTheOwners(t *testing.T) {
+	registerBudgetCatalog(t)
+	ctx := context.Background()
+	base := &endpointSwitchClient{
+		switchClient: switchClient{provider: llm.ProviderVercelAIGateway, model: budgetTestSmallModel + "-base"},
+		entry:        &loomv1.ModelInfo{ContextWindow: 128_000},
+	}
+	other := &endpointSwitchClient{
+		switchClient: switchClient{provider: llm.ProviderVercelAIGateway, model: budgetTestSmallModel},
+		entry:        &loomv1.ModelInfo{ContextWindow: 64_000},
+	}
+	ag := registryBuiltAgent(t, base, 0, 0)
+	limits := func(step string) (int, int) {
+		return sessionLimits(t, ag.memory.GetOrCreateSession(ctx, step))
+	}
+
+	w, r := limits("construction")
+	require.Equal(t, 128_000, w, "precondition: NewAgent derived the catalog window")
+	require.Equal(t, 12_800, r, "precondition: the reservation of the derived window")
+	ag.memory.mu.RLock()
+	ownerWindow := ag.memory.ownerMaxContextTokens
+	ag.memory.mu.RUnlock()
+	assert.Zero(t, ownerWindow, "the derived window must not become the owner's window")
+
+	ag.memory.SetContextLimits(100_000, 9_000)
+	w, r = limits("limits set on the Memory")
+	assert.Equal(t, 100_000, w, "a window set on the Memory is used as it is")
+	assert.Equal(t, 9_000, r, "a reservation set on the Memory is used as it is")
+
+	fresh := registryBuiltAgent(t, &endpointSwitchClient{switchClient: switchClient{provider: other.provider, model: other.model}, entry: other.entry}, 0, 100_000)
+	_, freshReserved := sessionLimits(t, fresh.memory.GetOrCreateSession(ctx, "new agent with this window"))
+	ag.SetLLMProvider(other)
+	w, r = limits("on another gateway model")
+	assert.Equal(t, 100_000, w, "the owner's window is used as it is on another gateway model")
+	assert.Equal(t, freshReserved, r, "the reservation is that of a new agent on the model with this window")
+
+	ag.SetLLMProvider(base)
+	w, r = limits("back on the configured model")
+	assert.Equal(t, 100_000, w, "a switch back restores the window that was set")
+	assert.Equal(t, 9_000, r, "a switch back restores the reservation that was set")
 }
 
 // Each switch of the agent's model writes one line, on the Memory's logger,
