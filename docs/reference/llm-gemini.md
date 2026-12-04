@@ -225,6 +225,7 @@ Images are supported via base64-encoded inline data. When a message includes `Co
 
 Tools registered with the agent are converted to Gemini `FunctionDeclaration` objects. The provider handles:
 - Tool name sanitization (Gemini has stricter naming rules than other providers) and reverse mapping on response
+- One ID per tool call: the ID the API issued for the function call, or one the client makes when the API issued none (see [Limitations and Notes](#limitations-and-notes), item 7)
 - Schema conversion including nested properties, arrays with items, and enum values
 - Empty type defaults: properties with empty `type` default to `"string"`; properties with sub-`properties` default to `"object"`; properties with `items` default to `"array"`. An untyped tool root defaults to `"object"`. Only each `anyOf` branch node skips inference, so empty or constraint-only branch nodes do not become string constraints. Properties and items below that node resume normal recursive fill-in, including nullable object/array descendants.
 - Conservative format annotations: STRING retains only `enum` and `date-time`, INTEGER retains `int32` and `int64`, and NUMBER retains `float` and `double`. Other values, including STRING `uri` and `text`, are omitted recursively without changing the source schema. This is not a claim of live acceptance of every retained keyword combination.
@@ -568,7 +569,7 @@ error reading stream: unexpected EOF
 
 6. **ThoughtSignature round-trip**: Gemini 3+ models return an opaque `thoughtSignature` that must be echoed back verbatim. Loom handles this automatically; however, if you are constructing message history manually, you must preserve `ToolCall.ThoughtSignature` values.
 
-7. **No call IDs**: Gemini does not provide function call IDs in its response. The reversed tool name is used as the call ID.
+7. **Call IDs**: Every tool call has its own ID. The Gemini API field `functionCall.id` is optional. When the API issues an ID, Loom keeps it as `ToolCall.ID` and sends it back on the function call in the history and on the function response that answers it (`functionResponse.id`). When the API issues none, or issues the same one twice in a response, the client makes the ID: `loomcall_` and 24 lowercase hex characters from `crypto/rand` (`llm.NewToolCallID`). A made ID has no counter, so it does not repeat in a later turn or after a resume in another process. A made ID is never sent to the API. A function response is sent under the sanitized name of the function its call named, which the client finds by the tool use ID. Sessions stored before this change hold the tool name as the ID of every call; they still convert: a tool result whose ID names no call, or names a call whose ID equals its name, is sent under that name, sanitized, with no ID. In such a stored session two calls of one tool still share an ID. Not verified against the live API: whether current models populate `functionCall.id`.
 
 8. **Shared rate limiter**: Clients on the same model with the same rate-limit values share one limiter. Differing values on the same model are honored separately (their combined rate can exceed the quota; a warning is logged).
 

@@ -52,12 +52,19 @@ type InlineData struct {
 
 // FunctionCall represents a function call request from the model.
 type FunctionCall struct {
+	// ID is the call id the API issued. The API field is optional: a response
+	// can carry none, and the client then makes the id itself
+	// (llm.NewToolCallID). In a request, only an id the API issued is sent.
+	ID   string                 `json:"id,omitempty"`
 	Name string                 `json:"name"`
 	Args map[string]interface{} `json:"args"`
 }
 
 // FunctionResponse represents a function execution result.
 type FunctionResponse struct {
+	// ID is the id of the function call this result answers, when the API
+	// issued one for that call. It is omitted for a call id the client made.
+	ID       string                 `json:"id,omitempty"`
 	Name     string                 `json:"name"`
 	Response map[string]interface{} `json:"response"`
 }
