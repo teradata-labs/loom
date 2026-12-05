@@ -327,6 +327,11 @@ The session's last turn already has its reply.
 The configured storage backend has no execution log support. Use the SQLite
 or Postgres backend.
 
+### Server exits with `execution_log.unknown_outcome must be "stop" or "fail"`
+
+The config sets `execution_log.unknown_outcome` to something other than
+`stop` (the default) or `fail`. Fix the value and start the server again.
+
 ## Next Steps
 
 - [CLI reference: loom sessions](../reference/cli.md#loom-sessions)
