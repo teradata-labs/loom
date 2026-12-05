@@ -121,6 +121,17 @@ func TestChatStreamWithoutUsageChunk(t *testing.T) {
 	assert.Nil(t, resp.Metadata[llm.MetadataCostEstimated])
 }
 
+func TestChatStreamReportedZeros(t *testing.T) {
+	body := "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\n" +
+		"data: [DONE]\n\n"
+	c := azureClient(t, "text/event-stream", body, "gpt-4o")
+	resp, err := c.ChatStream(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil, func(string) {})
+	require.NoError(t, err)
+	assert.Equal(t, llm.UsageProvenance{Input: rep, Output: rep, Total: rep}, llm.UsageProvenanceFrom(resp.Metadata))
+	assert.Nil(t, resp.Metadata[llm.MetadataCostUnpriced])
+}
+
 func TestChatStreamWithUsageChunk(t *testing.T) {
 	body := "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n" +
 		"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}\n\n" +

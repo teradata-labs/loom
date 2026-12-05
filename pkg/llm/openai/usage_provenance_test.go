@@ -191,6 +191,15 @@ func TestChatStreamUsageProvenance(t *testing.T) {
 		{"no usage chunk: chunk count estimated", "",
 			llm.UsageProvenance{Input: unrep, Output: est, Total: est, CacheRead: unrep},
 			llmtypes.Usage{OutputTokens: 3, TotalTokens: 3}, true},
+		{"input missing in the usage chunk", `{"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":0}}`,
+			llm.UsageProvenance{Input: unrep, Output: rep, Total: rep, CacheRead: rep},
+			llmtypes.Usage{OutputTokens: 20, TotalTokens: 120, RateLimitTokens: 120}, true},
+		{"output missing in the usage chunk", `{"prompt_tokens":100,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":0}}`,
+			llm.UsageProvenance{Input: rep, Output: unrep, Total: rep, CacheRead: rep},
+			llmtypes.Usage{InputTokens: 100, TotalTokens: 120, RateLimitTokens: 120}, true},
+		{"cache read missing in the usage chunk", `{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}`,
+			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep},
+			llmtypes.Usage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120, RateLimitTokens: 120}, true},
 		{"usage chunk without total: fallback estimate", `{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}`,
 			llm.UsageProvenance{Input: rep, Output: est, Total: est, CacheRead: rep},
 			llmtypes.Usage{InputTokens: 100, OutputTokens: 3, TotalTokens: 3, RateLimitTokens: 120}, true},
@@ -219,6 +228,20 @@ func TestChatStreamUsageProvenance(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A usage chunk that reports zeros, with no streamed text: the chunk-count
+// fallback puts no count in, so the zeros stay reported.
+func TestChatStreamReportedZeros(t *testing.T) {
+	body := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n" +
+		"data: [DONE]\n\n"
+	srv := serve(t, "text/event-stream", body)
+	c := NewClient(Config{APIKey: "k", Model: "gpt-4o", Endpoint: srv.URL})
+	resp, err := c.ChatStream(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil, func(string) {})
+	require.NoError(t, err)
+	assert.Equal(t, llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep}, llm.UsageProvenanceFrom(resp.Metadata))
+	assert.Nil(t, resp.Metadata[llm.MetadataCostUnpriced])
 }
 
 func TestConvertResponseBuiltInCodeDeclaresNothing(t *testing.T) {

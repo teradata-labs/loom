@@ -60,6 +60,7 @@ func TestCostProvenanceUsesHuggingFaceRates(t *testing.T) {
 			assert.Equal(t, tt.wantUnpriced, resp.Metadata[llm.MetadataCostUnpriced] == true)
 			assert.Equal(t, tt.wantEstimated, resp.Metadata[llm.MetadataCostEstimated] == true)
 			assert.InDelta(t, c.calculateCost(fullPromptTokens(resp.Usage), resp.Usage.OutputTokens), resp.Usage.CostUSD, 1e-15)
+			assert.Equal(t, llm.UsageUndeclared, llm.UsageProvenanceFrom(resp.Metadata).CacheRead, "no cache counter declared")
 		})
 	}
 }

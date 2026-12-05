@@ -167,6 +167,16 @@ func (u *UsageMetadata) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// reportsOnlyZeros reports whether the object has at least one usage field
+// and every usage field it has is 0.
+func (u UsageMetadata) reportsOnlyZeros() bool {
+	if len(u.fields) == 0 {
+		return false
+	}
+	return u.PromptTokenCount == 0 && u.CandidatesTokenCount == 0 &&
+		u.TotalTokenCount == 0 && u.CachedContentTokenCount == 0
+}
+
 // Provenance says which usage counters the provider reported. Each counter
 // follows its own field: InputTokens and TotalTokens are promptTokenCount and
 // totalTokenCount less the cached tokens. The Gemini API omits a count of 0

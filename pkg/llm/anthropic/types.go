@@ -257,14 +257,22 @@ func (u *Usage) UnmarshalJSON(data []byte) error {
 
 // merge records the fields of another usage object of the same stream: a
 // counter is reported when any event of the stream carried its field.
-func (u *Usage) merge(other *Usage) {
+// Fields named in skip are not recorded (the stream takes their value from
+// other events).
+func (u *Usage) merge(other *Usage, skip ...string) {
 	if other == nil || len(other.fields) == 0 {
 		return
 	}
 	if u.fields == nil {
 		u.fields = make(map[string]bool, len(other.fields))
 	}
+next:
 	for k := range other.fields {
+		for _, s := range skip {
+			if k == s {
+				continue next
+			}
+		}
 		u.fields[k] = true
 	}
 }
