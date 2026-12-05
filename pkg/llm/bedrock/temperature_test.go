@@ -27,23 +27,42 @@ import (
 // A temperature is sent only when one was configured. The OpenAI GPT models on
 // Bedrock refuse any request that carries the field ("This model doesn't
 // support the temperature field"), so a client that fills one in cannot reach
-// them. These tests hold the rule on each of the three request shapes.
+// them, and neither can one that passes on a configured value: they are sent
+// none, whatever is configured. These tests hold the rule on each of the
+// three request shapes.
 
 const (
 	temperatureTestGPT    = "us.openai.gpt-5.4"
+	temperatureTestGPTOSS = "openai.gpt-oss-120b-1:0"
+	temperatureTestNova   = "us.amazon.nova-pro-v1:0"
 	temperatureTestClaude = "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
 )
 
 // Converse: every non-Anthropic model.
 func TestConverseSendsATemperatureOnlyWhenSet(t *testing.T) {
-	unset := (&Client{modelID: temperatureTestGPT, maxTokens: 32000}).inferenceConfig()
-	assert.Nil(t, unset.Temperature, "no temperature configured, none sent")
-	assert.Equal(t, int32(32000), aws.ToInt32(unset.MaxTokens), "max tokens ride either way")
+	for _, model := range []string{temperatureTestNova, temperatureTestGPTOSS} {
+		unset := (&Client{modelID: model, maxTokens: 32000}).inferenceConfig()
+		assert.Nil(t, unset.Temperature, "%s: no temperature configured, none sent", model)
+		assert.Equal(t, int32(32000), aws.ToInt32(unset.MaxTokens), "max tokens ride either way")
 
-	set := (&Client{modelID: temperatureTestGPT, maxTokens: 32000, temperature: 0.7}).inferenceConfig()
-	require.NotNil(t, set.Temperature, "a configured temperature is sent")
-	assert.InDelta(t, 0.7, float64(*set.Temperature), 1e-6)
-	assert.Equal(t, int32(32000), aws.ToInt32(set.MaxTokens))
+		set := (&Client{modelID: model, maxTokens: 32000, temperature: 0.7}).inferenceConfig()
+		require.NotNil(t, set.Temperature, "%s: a configured temperature is sent", model)
+		assert.InDelta(t, 0.7, float64(*set.Temperature), 1e-6)
+		assert.Equal(t, int32(32000), aws.ToInt32(set.MaxTokens))
+	}
+}
+
+// An OpenAI GPT model refuses the field, so it is sent none even when one is
+// configured: the server's llm.temperature and the provider factory default
+// to 1.0, and that value reaches the client as a configured one.
+func TestConverseSendsAGPTModelNoTemperature(t *testing.T) {
+	for _, model := range []string{temperatureTestGPT, "openai.gpt-5.4", "US.OpenAI.GPT-5.5"} {
+		for _, temperature := range []float64{0, 0.7, 1.0} {
+			cfg := (&Client{modelID: model, maxTokens: 32000, temperature: temperature}).inferenceConfig()
+			assert.Nil(t, cfg.Temperature, "%s configured with %v was sent a temperature", model, temperature)
+			assert.Equal(t, int32(32000), aws.ToInt32(cfg.MaxTokens), "max tokens ride either way")
+		}
+	}
 }
 
 // InvokeModel with the Anthropic Messages payload.

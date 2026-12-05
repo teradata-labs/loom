@@ -471,7 +471,7 @@ AWS session token for temporary credentials (STS).
 
 Sampling temperature for creativity control.
 
-The Bedrock client itself fills in no temperature: `bedrock.Config.Temperature` left at 0 sends none and the model's own default applies. The server's `llm.temperature` and the provider factory default to 1.0, so an agent under `looms serve` sends 1.0 unless that is set to 0. `AgentBuilder.WithBedrockLLM`, the `looms workflow` fallback client, and an agent whose own `llm` block names Bedrock without a temperature (when `looms workflow` or an embedder's registry builds it) send none. A configured value is left out for Claude when thinking is on. The OpenAI GPT models on Bedrock refuse any request that carries a temperature.
+The Bedrock client itself fills in no temperature: `bedrock.Config.Temperature` left at 0 sends none and the model's own default applies. The server's `llm.temperature` and the provider factory default to 1.0, and both read 0 as unset, so an agent under `looms serve` is always handed a temperature: 1.0 unless another value is set. `AgentBuilder.WithBedrockLLM`, the `looms workflow` fallback client, and an agent whose own `llm` block names Bedrock without a temperature (when `looms workflow` or an embedder's registry builds it) send none. A configured value is left out for Claude when thinking is on. The OpenAI GPT models on Bedrock (`us.openai.gpt-5.4` and later) refuse any request that carries a temperature, so the client sends them none whatever is configured, under `looms serve` too; the open-weight `gpt-oss` models are sent a configured value as every other model is.
 
 **Temperature guide**:
 - **0.0-0.3**: Deterministic, focused responses
