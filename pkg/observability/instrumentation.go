@@ -163,6 +163,13 @@ const (
 	AttrLLMTemperature = "llm.temperature"
 	AttrLLMMaxTokens   = "llm.max_tokens" // #nosec G101 -- not a credential, just attribute name
 
+	// AttrLLMUsageEstimateTotal is the span attribute under which
+	// InstrumentedProvider records a total token figure the client estimated
+	// instead of the provider reporting it (llm.SpanUsageEstimatePrefix +
+	// "total"; pkg/llm keeps the two equal by test). It is not a token count:
+	// exporters map it to none.
+	AttrLLMUsageEstimateTotal = "llm.usage_estimate.total"
+
 	// Streaming attributes
 	AttrLLMStreaming  = "llm.streaming"
 	AttrLLMTTFT       = "llm.ttft_ms"

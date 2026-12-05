@@ -13,7 +13,11 @@
 // limitations under the License.
 package openai
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/teradata-labs/loom/pkg/llm"
+)
 
 // OpenAI API types for chat completions
 // Reference: https://platform.openai.com/docs/api-reference/chat
@@ -133,6 +137,32 @@ type ChatCompletionResponse struct {
 	Choices []ChatCompletionChoice `json:"choices"`
 	Usage   ChatCompletionUsage    `json:"usage"`
 	Error   *OpenAIError           `json:"error,omitempty"`
+
+	// decoded is set when the response was decoded from JSON, so that a
+	// missing "usage" member reads as unreported usage rather than as a
+	// response built in code.
+	decoded bool
+}
+
+// UnmarshalJSON decodes a response and records that it came from JSON.
+func (r *ChatCompletionResponse) UnmarshalJSON(data []byte) error {
+	type plain ChatCompletionResponse
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*r = ChatCompletionResponse(p)
+	r.decoded = true
+	return nil
+}
+
+// UsageProvenance says which usage counters the response reported. A
+// response built in code (not decoded) declares nothing.
+func (r *ChatCompletionResponse) UsageProvenance() llm.UsageProvenance {
+	if !r.decoded {
+		return llm.UsageProvenance{}
+	}
+	return r.Usage.Provenance()
 }
 
 // ChatCompletionChoice represents a completion choice.
@@ -155,6 +185,51 @@ type ChatCompletionUsage struct {
 	PromptTokensDetails      *struct {
 		CachedTokens int `json:"cached_tokens,omitempty"`
 	} `json:"prompt_tokens_details,omitempty"`
+
+	// fields and detailFields are the non-null members of the decoded usage
+	// object and of its prompt_tokens_details; nil when the usage object was
+	// absent or built in code.
+	fields       map[string]bool
+	detailFields map[string]bool
+}
+
+// UnmarshalJSON decodes the usage object and records which of its fields the
+// provider sent, so a field that is absent is not mistaken for a reported 0.
+func (u *ChatCompletionUsage) UnmarshalJSON(data []byte) error {
+	type plain ChatCompletionUsage
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*u = ChatCompletionUsage(p)
+	u.fields = llm.JSONFields(data)
+	var details struct {
+		Raw json.RawMessage `json:"prompt_tokens_details"`
+	}
+	if err := json.Unmarshal(data, &details); err == nil {
+		u.detailFields = llm.JSONFields(details.Raw)
+	}
+	return nil
+}
+
+// Provenance says which usage counters the provider reported, from the
+// fields of the decoded usage object (all unreported when it was absent).
+// Usage.InputTokens and TotalTokens are the provider's prompt_tokens and
+// total_tokens less the cache buckets, so each follows its own field; a cache
+// read is reported through either field the gateways use. Cache writes are not
+// part of the OpenAI usage schema (litellm adds cache_creation_input_tokens
+// for Anthropic upstreams), so an absent cache-write field declares nothing.
+func (u ChatCompletionUsage) Provenance() llm.UsageProvenance {
+	p := llm.UsageProvenance{
+		Input:     llm.PresenceSource(u.fields["prompt_tokens"]),
+		Output:    llm.PresenceSource(u.fields["completion_tokens"]),
+		Total:     llm.PresenceSource(u.fields["total_tokens"]),
+		CacheRead: llm.PresenceSource(u.fields["cache_read_input_tokens"] || u.detailFields["cached_tokens"]),
+	}
+	if u.fields["cache_creation_input_tokens"] {
+		p.CacheWrite = llm.UsageReported
+	}
+	return p
 }
 
 // CacheRead returns the prompt-cache read tokens from whichever field the

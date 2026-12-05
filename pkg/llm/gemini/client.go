@@ -159,7 +159,26 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 	}
 
 	// Convert response
-	return c.convertResponse(resp, nameMap), nil
+	out := c.convertResponse(resp, nameMap)
+	prov := resp.UsageProvenance()
+	out.Metadata = prov.Apply(out.Metadata)
+	out.Metadata = c.markCost(prov, out.Metadata)
+	return out, nil
+}
+
+// markCost sets the cost provenance flags for the CostUSD calculateCost
+// computed (see llm.MarkCostProvenance); it never changes CostUSD. The cost
+// prices the raw promptTokenCount and the output, not the cache split, so
+// those two counters decide whether it was computed from unreported usage.
+func (c *Client) markCost(prov llm.UsageProvenance, md map[string]interface{}) map[string]interface{} {
+	if !prov.Declared() {
+		return md
+	}
+	rate := llm.CostRatePublished
+	if _, _, known := c.rates(); !known {
+		rate = llm.CostRateSubstitute
+	}
+	return llm.MarkCostProvenance(md, rate, prov.Missing(llm.UsageInput, llm.UsageOutput))
 }
 
 // callAPI makes the HTTP request to Gemini's API.
@@ -373,42 +392,51 @@ func newToolCallID() string {
 // - Output: $0.40
 //
 // Note: Prices may vary. Check https://ai.google.dev/pricing for current rates.
-func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
+// rates returns the per-million input/output rates calculateCost uses, and
+// whether they are known for this model rather than the 2.5 Flash default.
+func (c *Client) rates() (inputCostPerM, outputCostPerM float64, known bool) {
 	// The catalog (pkg/llm/catalog) is the source of truth for pricing. Fall back
 	// to the provider-local rates below only for model ids it does not list.
 	inputCostPerM, outputCostPerM, ok := catalog.LookupPricing("gemini", c.model)
-	if !ok {
-		switch c.model {
-		case "gemini-3-pro-preview", "gemini-3-pro":
-			// Use mid-range pricing (average of ≤200k and >200k tiers)
-			inputCostPerM = 3.00
-			outputCostPerM = 15.00
-
-		case "gemini-3-flash-preview", "gemini-3-flash":
-			// Free during preview
-			inputCostPerM = 0.0
-			outputCostPerM = 0.0
-
-		case "gemini-2.5-pro":
-			// Use mid-range pricing
-			inputCostPerM = 1.875
-			outputCostPerM = 12.50
-
-		case "gemini-2.5-flash":
-			inputCostPerM = 0.30
-			outputCostPerM = 2.50
-
-		case "gemini-2.5-flash-lite":
-			inputCostPerM = 0.10
-			outputCostPerM = 0.40
-
-		default:
-			// Default to 2.5 Flash pricing for unknown models
-			inputCostPerM = 0.30
-			outputCostPerM = 2.50
-		}
+	if ok {
+		return inputCostPerM, outputCostPerM, true
 	}
+	known = true
+	switch c.model {
+	case "gemini-3-pro-preview", "gemini-3-pro":
+		// Use mid-range pricing (average of ≤200k and >200k tiers)
+		inputCostPerM = 3.00
+		outputCostPerM = 15.00
 
+	case "gemini-3-flash-preview", "gemini-3-flash":
+		// Free during preview
+		inputCostPerM = 0.0
+		outputCostPerM = 0.0
+
+	case "gemini-2.5-pro":
+		// Use mid-range pricing
+		inputCostPerM = 1.875
+		outputCostPerM = 12.50
+
+	case "gemini-2.5-flash":
+		inputCostPerM = 0.30
+		outputCostPerM = 2.50
+
+	case "gemini-2.5-flash-lite":
+		inputCostPerM = 0.10
+		outputCostPerM = 0.40
+
+	default:
+		// Default to 2.5 Flash pricing for unknown models
+		inputCostPerM = 0.30
+		outputCostPerM = 2.50
+		known = false
+	}
+	return inputCostPerM, outputCostPerM, known
+}
+
+func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
+	inputCostPerM, outputCostPerM, _ := c.rates()
 	inputCost := float64(inputTokens) * inputCostPerM / 1_000_000
 	outputCost := float64(outputTokens) * outputCostPerM / 1_000_000
 	return inputCost + outputCost
@@ -855,6 +883,9 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	usage := llmtypes.Usage{}
 	// Raw promptTokenCount / totalTokenCount (cache-inclusive) from the last usage chunk.
 	var promptTokens, rawTotalTokens int
+	// Usage provenance of the stream: every counter unreported until a chunk
+	// with usage is applied, then that chunk's fields.
+	streamProv := UsageMetadata{}.Provenance()
 	var finishReason string
 	tokenCount := 0
 	var toolCalls []llmtypes.ToolCall
@@ -948,6 +979,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			usage.RateLimitTokens = chunk.UsageMetadata.MeteredTokens()
 			// Track Gemini implicit cache hits for observability
 			usage.CacheReadInputTokens = chunk.UsageMetadata.CachedContentTokenCount
+			streamProv = chunk.UsageMetadata.Provenance()
 		}
 
 		// Check context cancellation
@@ -969,6 +1001,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	if rawTotalTokens == 0 {
 		usage.OutputTokens = tokenCount
 		usage.TotalTokens = tokenCount
+		// The chunk count is the client estimate, not a token count the
+		// provider reported: the values stay (cost and capacity accounting
+		// read them), and the provenance says what they are.
+		streamProv.Output = llm.UsageEstimated
+		streamProv.Total = llm.UsageEstimated
 	}
 	// Cost and the rate limiter take the raw promptTokenCount: calculateCost is
 	// cache-blind, and Gemini cached tokens still count against rate limits.
@@ -1003,11 +1040,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		StopReason: stopReason,
 		Usage:      usage,
 		ToolCalls:  toolCalls,
-		Metadata: map[string]interface{}{
+		Metadata: c.markCost(streamProv, streamProv.Apply(map[string]interface{}{
 			"provider":  "gemini",
 			"model":     c.model,
 			"streaming": true,
-		},
+		})),
 	}, nil
 }
 
