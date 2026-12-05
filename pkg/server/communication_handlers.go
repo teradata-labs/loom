@@ -108,6 +108,12 @@ func (s *MultiAgentServer) Publish(ctx context.Context, req *loomv1.PublishReque
 		return nil, status.Error(codes.InvalidArgument, "message.from_agent cannot be empty")
 	}
 
+	// The error-reply marker belongs to the spawned-agent loop. A client that
+	// could set it would make spawned agents skip its prompts or forge a reply.
+	if _, reserved := req.Message.GetMetadata()[communication.ErrorReplyMetadataKey]; reserved {
+		return nil, status.Errorf(codes.InvalidArgument, "message.metadata key %q is reserved", communication.ErrorReplyMetadataKey)
+	}
+
 	// Set topic and timestamp if not set
 	if req.Message.Topic == "" {
 		req.Message.Topic = req.Topic

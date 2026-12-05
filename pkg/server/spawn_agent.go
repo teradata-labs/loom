@@ -13,6 +13,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/communication"
 	"github.com/teradata-labs/loom/pkg/metaagent"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle/builtin"
@@ -753,7 +754,7 @@ const spawnedErrorMetadataKey = "error"
 // spawnedErrorReplyMetadataKey marks a message as an error reply, with the
 // value "true". Spawned agents do not run such messages as prompts. The key is
 // reserved so that no caller's own metadata sets it by accident.
-const spawnedErrorReplyMetadataKey = "loom.error_reply"
+const spawnedErrorReplyMetadataKey = communication.ErrorReplyMetadataKey
 
 // isSpawnedErrorReply reports whether msg is an error reply from a spawned
 // agent: it carries the reserved marker and replies to a message.
