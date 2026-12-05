@@ -18,6 +18,7 @@ Architecture for exporting Loom traces via OpenTelemetry Protocol (OTLP), enabli
 - [Components](#components)
   - [OTelTracer](#oteltracer)
   - [Attribute Translation Layer](#attribute-translation-layer)
+  - [Usage and Cost Provenance](#usage-and-cost-provenance)
   - [OTelConfig](#otelconfig)
   - [Auto-Select Extension](#auto-select-extension)
 - [Key Interactions](#key-interactions)
@@ -284,6 +285,91 @@ default        → SpanKindInternal
 ```
 
 **Rationale**: Span kind affects how backends display latency and error rates. LLM and backend calls are modelled as client calls because they initiate outbound I/O with measurable latency.
+
+### Usage and Cost Provenance
+
+**Responsibility**: Record on each `llm.completion` span how every usage counter and the cost were obtained, so that a value the provider never sent is not recorded, or exported, as an exact count or a known cost.
+
+**Files**: `pkg/llm/usage_provenance.go` (types and rules), each provider client under `pkg/llm` (what its response contained), `pkg/llm/instrumented_provider.go` (`recordUsage`), `pkg/observability/embedded.go` (embedded-store fallback).
+
+**Design problem**: `types.Usage` holds plain integers and a float. A response with no usage, a stream that ends without a usage chunk, and a response that reports `0` all produce the same `types.Usage`. Before provenance, `InstrumentedProvider` copied those numbers onto every span, so the exporter mapped them to `gen_ai.usage.*` as exact values. The exporter cannot repair this: it receives the same numbers in every case.
+
+```
+┌──────────────────────────┐   types.Usage (unchanged values)   ┌────────────────────────┐
+│  Provider client         │───────────────────────────────────▶│ Usage consumers        │
+│  (pkg/llm/<provider>)    │                                    │ (turn/session totals,  │
+│                          │   LLMResponse.Metadata             │  budgets, scheduler,   │
+│  decodes the response,   │   llm.usage_reported.<counter>     │  storage, quotas)      │
+│  records which usage     │   llm.usage_unreported.<counter>   └────────────────────────┘
+│  fields were present     │   llm.usage_estimated.<counter>
+│                          │   llm.cost_unpriced / _estimated
+└────────────┬─────────────┘
+             │
+             ▼
+┌──────────────────────────┐   span attributes
+│  InstrumentedProvider    │   reported   → llm.tokens.<counter> = value (0 included)
+│  recordUsage()           │   unreported → llm.usage_unreported.<counter> = true
+│                          │   estimated  → + llm.usage_estimated.<counter> = true
+│                          │                + llm.usage_estimate.<counter> = value
+│                          │   undeclared → previous behaviour
+└────────────┬─────────────┘
+             │
+     ┌───────┴──────────────────────────────┐
+     ▼                                      ▼
+┌──────────────────────────┐   ┌──────────────────────────┐
+│  OTLP exporter           │   │  Embedded store          │
+│  absent counter →        │   │  token_count from        │
+│  no gen_ai.usage.*       │   │  llm.tokens.total, else  │
+│  flags → loom.llm.*      │   │  llm.usage_estimate.total│
+└──────────────────────────┘   └──────────────────────────┘
+```
+
+**Usage counters**: input, output, total, cache read, cache write. Each maps to one `types.Usage` field and one `llm.tokens.*` attribute. For each counter a client declares one source:
+
+| Source | Meaning | Span |
+|---|---|---|
+| Reported | The decoded response contained the counter's field. A field present with `0` is reported. | `llm.tokens.<counter>` with the value |
+| Unreported | The provider defines the counter; the response did not contain it (absent or `null`). | no `llm.tokens.<counter>`; `llm.usage_unreported.<counter> = true` |
+| Estimated | The client computed the value itself (the stream chunk-count fallback of the OpenAI-compatible, Azure OpenAI, Gemini and Anthropic clients). | as unreported, plus `llm.usage_estimated.<counter> = true` and `llm.usage_estimate.<counter>` = the value |
+| Undeclared | The client says nothing: its provider does not define the counter, or the provider is not a loom client (a test double, a third-party `LLMProvider`). | as before provenance: input, output and total always; cache buckets when non-zero |
+
+**Invariants**:
+
+1. **Presence comes from structure, never from value.** A client decides reported/unreported from the members of the decoded JSON object (`llm.JSONFields`), from nil pointers (Bedrock Converse `TokenUsage`) or from the SDK's field metadata (`respjson.Field.Valid` in the Anthropic SDK). No code path treats `0` as missing.
+2. **`types.Usage` is unchanged.** For every response, tokens, cache buckets, `RateLimitTokens`, `CostUSD` and `CostEstimated` are what the client returned before provenance. The chunk-count estimate stays in `OutputTokens` and `TotalTokens`, and the cost computed from it stays in `CostUSD`. Provenance adds metadata keys only.
+3. **A total is reported only when the provider sent it, or when every component it is computed from was reported.** A sum with an estimated part is estimated (it carries the estimate); otherwise a sum with an unreported part is unreported.
+4. **Cache-token semantics are unchanged.** Each client splits the prompt between `InputTokens` and the cache buckets as before (see the `types.Usage` comment). A client with no cache parsing (Azure OpenAI, Ollama) declares nothing about the cache buckets.
+5. **No provenance key contains `token`, `secret`, `password` or `key`.** Span credential redaction treats keys containing `token` as possible credentials; the provenance and estimate keys are kept whatever their value.
+
+**Cost provenance**: a client marks a `CostUSD` it computed from usage with the existing flags (`llm.cost_unpriced`, `llm.cost_estimated`, #668), through `llm.MarkCostProvenance`:
+
+| Situation | `llm.cost_unpriced` | `llm.cost_estimated` | `CostUSD` |
+|---|---|---|---|
+| Published rate, every counter the formula uses reported | – | – | computed |
+| Substitute rate (Anthropic Sonnet 4 card for an unknown model, Azure and OpenAI gpt-4o guess, Gemini 2.5 Flash, Mistral large, HuggingFace 1/1, ReportUnpriced creator median) | true | true | computed |
+| No rate (uncatalogued Bedrock model, ReportUnpriced with no priced catalog model) | true | – | 0 ("unknown") |
+| A counter the formula uses is unreported or estimated | true | – | computed, unchanged |
+| Free local model (Ollama) | – | – | 0 (known) |
+| Cost reported by the provider or gateway | – | – | reported |
+
+The counters "the formula uses" differ by client: the OpenAI-compatible, Anthropic and Bedrock formulas price the cache buckets separately, so an unreported cache counter makes their cost unknown; the Azure OpenAI, Gemini, Mistral and HuggingFace formulas price the whole prompt and the output, so only those two counters count.
+
+**Trade-offs**:
+
+- **Metadata flags instead of presence in `types.Usage`.** Pointer fields or a presence bitmask in `types.Usage` would be exact, but every client and every consumer of `types.Usage` would change, and every summation would need a rule for unknown parts. Flags in `LLMResponse.Metadata` reach the span, which is where the problem is, and leave the consumers unchanged.
+- **The estimate stays in `types.Usage`.** Removing the chunk count from `OutputTokens` would make the computed cost `0`, so budgets and session totals would count the call as free. Keeping it, and keeping it off the span as a token count, prevents both errors.
+- **Strict presence on optional fields.** OpenAI's `prompt_tokens_details`, Gemini's `cachedContentTokenCount` (omitted when zero) and the Converse cache members are optional in their APIs. An absent optional field is still unreported, because loom does not infer a value from absence. A consequence: a client whose cost formula prices the cache buckets marks its cost unpriced when the response carries no cache figure (for example a Converse model without prompt caching, or an OpenAI-compatible server that sends no `prompt_tokens_details`).
+- **Undeclared counters keep the old behaviour.** A provider that does not declare provenance is recorded as before, so test doubles and third-party providers are not affected.
+
+**Compatibility limits**:
+
+- A reader of span attributes that treats an absent counter as `0` sees the same value as before for a response without usage. A response with partial usage loses its total (the total is unreported), so such a reader sees `0` where it saw the sum of the reported parts.
+- The embedded store keeps its stored token count: when `llm.tokens.total` is absent it reads `llm.usage_estimate.total`, so a chunk-count stream stores the estimate as before. Its `token_count` column is `NOT NULL` and still stores `0` for a span without usage, as before.
+- Keeping `types.Usage` unchanged prevents new cost regressions. It does not change how budget and quota consumers treat an unknown cost already on `main` (an unpriced Bedrock call has `CostUSD = 0`); what a budget does with a flagged cost is tracked in #235.
+- The `llm.call.completed` and `stream.completed` span events follow the same rule: an unreported or estimated count is left out of the event. The token metrics (`llm.tokens.input`, `llm.tokens.output`, cache metrics) and `llm.streaming.throughput` still read `types.Usage`: they are summed by metric consumers, and changing them would change those sums.
+- Agent-level usage (the `conversation_loop` events and the `conversation.*` totals) sums `types.Usage` and does not read provenance.
+- The legacy Bedrock `InvokeModelWithResponseStream` path (`chatStreamDisabled`) and the Converse stream path are disabled; the Converse "stream" falls back to `Chat`, which declares provenance.
+
 
 
 ### OTelConfig
