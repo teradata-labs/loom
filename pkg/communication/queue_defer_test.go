@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
+
+	"github.com/teradata-labs/loom/pkg/observability"
 )
 
 // A deferred message goes back to pending without the delivery counting
@@ -65,4 +67,26 @@ func TestADeferredMessageDoesNotOutliveItsExpiry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, again, "a message deferred past its expiry is not delivered")
 	assert.Equal(t, QueueMessageStatusExpired, msg.Status)
+}
+
+// A deferral is traced as a requeue is: one queue.defer span that names the
+// message and the delivery count it goes back to pending with.
+func TestADeferredMessageIsTraced(t *testing.T) {
+	tracer := observability.NewMockTracer()
+	queue, err := NewMessageQueue(":memory:", tracer, zaptest.NewLogger(t))
+	require.NoError(t, err)
+	defer func() { _ = queue.Close() }()
+	ctx := context.Background()
+
+	require.NoError(t, queue.Enqueue(ctx, &QueueMessage{ToAgent: "agent1", FromAgent: "agent0", MessageType: "test"}))
+	msg, err := queue.Dequeue(ctx, "agent1")
+	require.NoError(t, err)
+	require.NotNil(t, msg)
+	require.NoError(t, queue.Defer(ctx, msg.ID))
+
+	spans := tracer.GetSpansByName(SpanQueueDefer)
+	require.Len(t, spans, 1, "a deferral opens one %s span", SpanQueueDefer)
+	assert.Equal(t, msg.ID, spans[0].Attributes["message_id"])
+	assert.Equal(t, int32(0), spans[0].Attributes["dequeue_count"])
+	assert.False(t, spans[0].EndTime.IsZero(), "the span is ended")
 }
