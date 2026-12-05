@@ -358,6 +358,9 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 		out.Usage.CostUSD = facts.CostUSD
 	}
 	out.Metadata = facts.Apply(out.Metadata)
+	prov := resp.UsageProvenance()
+	out.Metadata = prov.Apply(out.Metadata)
+	out.Metadata = c.markCost(out.Usage, facts.CostUSD, prov, out.Metadata)
 	return out, nil
 }
 
@@ -706,26 +709,54 @@ func (c *Client) convertResponse(resp *MessagesResponse, nameMap map[string]stri
 	return llmResp
 }
 
+// pricingProvider is the catalog namespace the client prices under. A Client
+// built without NewClient has no catalogProvider; it prices under the default
+// namespace, as NewClient would set it.
+func (c *Client) pricingProvider() string {
+	if c.catalogProvider == "" {
+		return DefaultCatalogProvider
+	}
+	return c.catalogProvider
+}
+
+// rates returns the per-million input/output rates for a prompt of
+// promptTokens, and whether they are known rather than the Sonnet 4 rate used
+// for an unrecognised model. The catalog (pkg/llm/catalog) is the source of
+// truth: catalog.RequestPricing resolves the catalog (under the pricing
+// provider, "anthropic" unless the client fronts a gateway such as Bedrock
+// Mantle), then the Claude family fallback, and the published long-context
+// card. The three Anthropic input buckets are additive; together they are the
+// prompt.
+func (c *Client) rates(promptTokens int) (inputPricePerM, outputPricePerM float64, known bool) {
+	inputPricePerM, outputPricePerM, known = catalog.RequestPricing(c.pricingProvider(), c.model, promptTokens)
+	if !known {
+		inputPricePerM, outputPricePerM = 3.0, 15.0
+	}
+	return inputPricePerM, outputPricePerM, known
+}
+
+// markCost sets the cost provenance flags for a CostUSD computed from usage
+// (see llm.MarkCostProvenance); it never changes CostUSD. A gateway-reported
+// cost gets no flag, and neither does a response whose usage provenance is
+// undeclared.
+func (c *Client) markCost(u llmtypes.Usage, reportedCostUSD float64, prov llm.UsageProvenance, md map[string]interface{}) map[string]interface{} {
+	if reportedCostUSD > 0 || !prov.Declared() {
+		return md
+	}
+	rate := llm.CostRatePublished
+	if _, _, known := c.rates(u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens); !known {
+		rate = llm.CostRateSubstitute
+	}
+	return llm.MarkCostProvenance(md, rate,
+		prov.Missing(llm.UsageInput, llm.UsageOutput, llm.UsageCacheRead, llm.UsageCacheWrite))
+}
+
 // calculateCost estimates the cost in USD based on token usage.
 // Pricing varies by model family. Cache pricing derives from input price:
 // cache_write = 1.25x input, cache_read = catalog.ClaudeCacheReadMultiplier.
 func (c *Client) calculateCost(inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens int) float64 {
-	// The catalog (pkg/llm/catalog) is the source of truth for the
-	// per-million-token rates; catalog.RequestPricing resolves the catalog
-	// (under c.catalogProvider, "anthropic" unless the client fronts a gateway
-	// such as Bedrock Mantle), then the Claude family fallback, and the
-	// published long-context card. Anything unrecognised gets the Sonnet 4
-	// rate. Anthropic's three input buckets are additive; together they are
-	// the prompt. A Client built without NewClient has no catalogProvider;
-	// it prices under the default namespace, as NewClient would set it.
-	provider := c.catalogProvider
-	if provider == "" {
-		provider = DefaultCatalogProvider
-	}
-	inputPricePerM, outputPricePerM, ok := catalog.RequestPricing(provider, c.model, inputTokens+cacheReadTokens+cacheCreationTokens)
-	if !ok {
-		inputPricePerM, outputPricePerM = 3.0, 15.0
-	}
+	provider := c.pricingProvider()
+	inputPricePerM, outputPricePerM, _ := c.rates(inputTokens + cacheReadTokens + cacheCreationTokens)
 
 	inputCost := float64(inputTokens) * inputPricePerM / 1_000_000
 	outputCost := float64(outputTokens) * outputPricePerM / 1_000_000
@@ -862,6 +893,8 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// 3. Process Server-Sent Events (SSE) stream
 	var contentBuffer strings.Builder
 	usage := llmtypes.Usage{}
+	// seen collects which usage fields any event of the stream carried.
+	var seen Usage
 	var stopReason string
 	tokenCount := 0
 	var toolCalls []llmtypes.ToolCall
@@ -1003,6 +1036,9 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			case "message_start":
 				// Initial event: capture input tokens and cache token counts
 				if event.Message != nil {
+					// The output count is taken from message_delta and
+					// message_stop, so its presence is too.
+					seen.merge(&event.Message.Usage, "output_tokens")
 					usage.InputTokens = event.Message.Usage.InputTokens
 					usage.CacheReadInputTokens = event.Message.Usage.CacheReadInputTokens
 					usage.CacheCreationInputTokens = event.Message.Usage.CacheCreationInputTokens
@@ -1013,6 +1049,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 					stopReason = event.Delta.StopReason
 				}
 				if event.Usage != nil {
+					seen.merge(event.Usage)
 					usage.OutputTokens = event.Usage.OutputTokens
 					// message_delta usage is cumulative. A gateway (Vercel AI
 					// Gateway) sends message_start with input_tokens 0 and the
@@ -1030,6 +1067,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				}
 				if pm := event.ProviderMetadata; pm != nil && pm.Anthropic != nil && pm.Anthropic.Usage != nil {
 					u := pm.Anthropic.Usage
+					seen.merge(u)
 					if usage.InputTokens == 0 && u.InputTokens > 0 {
 						usage.InputTokens = u.InputTokens
 					}
@@ -1044,6 +1082,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			case "message_stop":
 				// Final event — usage may be updated here with cache tokens too
 				if event.Usage != nil {
+					seen.merge(event.Usage)
 					if event.Usage.InputTokens > 0 {
 						usage.InputTokens = event.Usage.InputTokens
 					}
@@ -1076,10 +1115,16 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	}
 
 	// 4. Build final response
+	streamProv := seen.Provenance()
 	if usage.OutputTokens == 0 {
 		usage.OutputTokens = tokenCount
+		if tokenCount > 0 {
+			// The chunk count is the client estimate, not a reported count.
+			streamProv.Output = llm.UsageEstimated
+		}
 	}
 	usage.TotalTokens = usage.InputTokens + usage.OutputTokens
+	streamProv.Total = llm.SumSource(streamProv.Input, streamProv.Output)
 	usage.CostUSD = c.calculateCost(usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens)
 	if streamFacts.CostUSD > 0 {
 		usage.CostUSD = streamFacts.CostUSD
@@ -1110,11 +1155,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		ToolCalls:      toolCalls,
 		Thinking:       thinkingText,
 		ThinkingBlocks: thinkingBlocks,
-		Metadata: streamFacts.Apply(map[string]interface{}{
+		Metadata: c.markCost(usage, streamFacts.CostUSD, streamProv, streamProv.Apply(streamFacts.Apply(map[string]interface{}{
 			"model":       c.model,
 			"stop_reason": stopReason,
 			"streaming":   true,
-		}),
+		}))),
 	}, nil
 }
 

@@ -24,10 +24,28 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	bedrocktypes "github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+	"github.com/teradata-labs/loom/pkg/llm"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/types"
 )
+
+// converseProvenance is the usage provenance of a Converse response: each
+// counter follows its own optional member of TokenUsage (a nil pointer is a
+// member the response did not contain). The total is the AWS totalTokens,
+// passed through. No usage at all leaves every counter unreported.
+func converseProvenance(u *bedrocktypes.TokenUsage) llm.UsageProvenance {
+	if u == nil {
+		u = &bedrocktypes.TokenUsage{}
+	}
+	return llm.UsageProvenance{
+		Input:      llm.PresenceSource(u.InputTokens != nil),
+		Output:     llm.PresenceSource(u.OutputTokens != nil),
+		Total:      llm.PresenceSource(u.TotalTokens != nil),
+		CacheRead:  llm.PresenceSource(u.CacheReadInputTokens != nil),
+		CacheWrite: llm.PresenceSource(u.CacheWriteInputTokens != nil),
+	}
+}
 
 // ChatConverse implements non-streaming using AWS Bedrock Converse API.
 // This is the modern, unified API that properly handles tool use.
@@ -192,6 +210,7 @@ func (c *Client) ChatConverse(ctx context.Context, messages []llmtypes.Message, 
 	}
 
 	// Build response
+	prov := converseProvenance(output.Usage)
 	response := &llmtypes.LLMResponse{
 		Content:    contentText,
 		Thinking:   thinkingText,
@@ -204,6 +223,8 @@ func (c *Client) ChatConverse(ctx context.Context, messages []llmtypes.Message, 
 			"latency_ms":  time.Since(startTime).Milliseconds(),
 		},
 	}
+	response.Metadata = prov.Apply(response.Metadata)
+	response.Metadata = markBedrockCost(c.modelID, promptTokens(usage), prov, response.Metadata)
 
 	// Record token usage for rate limiter metrics
 	if c.rateLimiter != nil {

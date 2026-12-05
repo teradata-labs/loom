@@ -146,22 +146,12 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 	}
 
 	// Capture usage metrics
-	span.SetAttribute("llm.tokens.input", resp.Usage.InputTokens)
-	span.SetAttribute("llm.tokens.output", resp.Usage.OutputTokens)
-	span.SetAttribute("llm.tokens.total", resp.Usage.TotalTokens)
+	recordUsage(span, resp.Usage, resp.Metadata)
 	span.SetAttribute("llm.cost.usd", resp.Usage.CostUSD)
 	span.SetAttribute("llm.stop_reason", resp.StopReason)
 	span.SetAttribute("llm.duration_ms", duration.Milliseconds())
 
 	setGatewayAttributes(span, resp.Metadata)
-
-	// Capture cache token metrics for observability
-	if resp.Usage.CacheReadInputTokens > 0 {
-		span.SetAttribute("llm.tokens.cache_read", resp.Usage.CacheReadInputTokens)
-	}
-	if resp.Usage.CacheCreationInputTokens > 0 {
-		span.SetAttribute("llm.tokens.cache_write", resp.Usage.CacheCreationInputTokens)
-	}
 
 	// Capture tool calls if present
 	if len(resp.ToolCalls) > 0 {
@@ -190,16 +180,12 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 	}
 
 	// Record success event
-	span.AddEvent("llm.call.completed", map[string]interface{}{
-		"duration_ms":           duration.Milliseconds(),
-		"input_tokens":          resp.Usage.InputTokens,
-		"output_tokens":         resp.Usage.OutputTokens,
-		"cache_read_tokens":     resp.Usage.CacheReadInputTokens,
-		"cache_creation_tokens": resp.Usage.CacheCreationInputTokens,
-		"cost_usd":              resp.Usage.CostUSD,
-		"stop_reason":           resp.StopReason,
-		"tool_calls":            len(resp.ToolCalls),
-	})
+	span.AddEvent("llm.call.completed", addUsageEventCounts(map[string]interface{}{
+		"duration_ms": duration.Milliseconds(),
+		"cost_usd":    resp.Usage.CostUSD,
+		"stop_reason": resp.StopReason,
+		"tool_calls":  len(resp.ToolCalls),
+	}, resp.Usage, resp.Metadata))
 
 	// Emit metrics
 	p.tracer.RecordMetric(observability.MetricLLMCalls, 1, map[string]string{
@@ -368,9 +354,7 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	}
 
 	// Capture usage metrics
-	span.SetAttribute("llm.tokens.input", resp.Usage.InputTokens)
-	span.SetAttribute("llm.tokens.output", resp.Usage.OutputTokens)
-	span.SetAttribute("llm.tokens.total", resp.Usage.TotalTokens)
+	recordUsage(span, resp.Usage, resp.Metadata)
 	span.SetAttribute("llm.cost.usd", resp.Usage.CostUSD)
 	span.SetAttribute("llm.stop_reason", resp.StopReason)
 	span.SetAttribute("llm.duration_ms", duration.Milliseconds())
@@ -389,14 +373,6 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	}
 
 	setGatewayAttributes(span, resp.Metadata)
-
-	// Capture cache token metrics for observability
-	if resp.Usage.CacheReadInputTokens > 0 {
-		span.SetAttribute("llm.tokens.cache_read", resp.Usage.CacheReadInputTokens)
-	}
-	if resp.Usage.CacheCreationInputTokens > 0 {
-		span.SetAttribute("llm.tokens.cache_write", resp.Usage.CacheCreationInputTokens)
-	}
 
 	// Calculate throughput (tokens per second)
 	if duration.Seconds() > 0 {
@@ -437,18 +413,14 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	}
 
 	// Record success event
-	span.AddEvent("stream.completed", map[string]interface{}{
-		"duration_ms":           duration.Milliseconds(),
-		"ttft_ms":               ttft.Milliseconds(),
-		"input_tokens":          resp.Usage.InputTokens,
-		"output_tokens":         resp.Usage.OutputTokens,
-		"cache_read_tokens":     resp.Usage.CacheReadInputTokens,
-		"cache_creation_tokens": resp.Usage.CacheCreationInputTokens,
-		"cost_usd":              resp.Usage.CostUSD,
-		"stop_reason":           resp.StopReason,
-		"tool_calls":            len(resp.ToolCalls),
-		"chunks":                tokenCount,
-	})
+	span.AddEvent("stream.completed", addUsageEventCounts(map[string]interface{}{
+		"duration_ms": duration.Milliseconds(),
+		"ttft_ms":     ttft.Milliseconds(),
+		"cost_usd":    resp.Usage.CostUSD,
+		"stop_reason": resp.StopReason,
+		"tool_calls":  len(resp.ToolCalls),
+		"chunks":      tokenCount,
+	}, resp.Usage, resp.Metadata))
 
 	// Emit standard LLM metrics (same as non-streaming)
 	p.tracer.RecordMetric(observability.MetricLLMCalls, 1, map[string]string{
@@ -569,6 +541,99 @@ func (p *InstrumentedProvider) UnwrapProvider() llmtypes.LLMProvider {
 // reports for the span (llm.ResponseFacts attributes): which upstream served
 // the call, the generation id, whether a fallback was used.
 const gatewayAttributePrefix = "gateway."
+
+// usageSpanKeys are the llm.tokens.* span attributes of the usage counters.
+var usageSpanKeys = map[UsageCounter]string{ //nolint:gochecknoglobals // read-only mapping
+	UsageInput:      "llm.tokens.input",
+	UsageOutput:     "llm.tokens.output",
+	UsageTotal:      "llm.tokens.total",
+	UsageCacheRead:  "llm.tokens.cache_read",
+	UsageCacheWrite: "llm.tokens.cache_write",
+}
+
+// usageValue returns the types.Usage field of one counter.
+func usageValue(u llmtypes.Usage, c UsageCounter) int {
+	switch c {
+	case UsageInput:
+		return u.InputTokens
+	case UsageOutput:
+		return u.OutputTokens
+	case UsageTotal:
+		return u.TotalTokens
+	case UsageCacheRead:
+		return u.CacheReadInputTokens
+	case UsageCacheWrite:
+		return u.CacheCreationInputTokens
+	}
+	return 0
+}
+
+// recordUsage records a response's usage counters on its span, following the
+// usage provenance the client wrote into the response metadata:
+//
+//   - reported: the counter is recorded, 0 included;
+//   - unreported: the counter is left off the span and its
+//     llm.usage_unreported.<counter> flag is set, so a value the provider never
+//     sent is not recorded as a count;
+//   - estimated: as unreported, plus the llm.usage_estimated.<counter> flag
+//     and the client's value under llm.usage_estimate.<counter>, which no
+//     exporter maps to a token count;
+//   - undeclared (a client that says nothing): recorded as before usage
+//     provenance existed: input, output and total always, the cache buckets
+//     when non-zero.
+//
+// It reads types.Usage and never changes it.
+func recordUsage(span *observability.Span, u llmtypes.Usage, md map[string]interface{}) {
+	p := UsageProvenanceFrom(md)
+	for _, c := range UsageCounters {
+		v := usageValue(u, c)
+		switch p.Source(c) {
+		case UsageReported:
+			span.SetAttribute(usageSpanKeys[c], v)
+		case UsageUnreported:
+			span.SetAttribute(MetadataUsageUnreportedPrefix+string(c), true)
+		case UsageEstimated:
+			span.SetAttribute(MetadataUsageUnreportedPrefix+string(c), true)
+			span.SetAttribute(MetadataUsageEstimatedPrefix+string(c), true)
+			span.SetAttribute(SpanUsageEstimatePrefix+string(c), v)
+		default:
+			if c == UsageCacheRead || c == UsageCacheWrite {
+				if v > 0 {
+					span.SetAttribute(usageSpanKeys[c], v)
+				}
+				continue
+			}
+			span.SetAttribute(usageSpanKeys[c], v)
+		}
+	}
+}
+
+// usageEventKeys are the token-count attributes of the completion span events.
+var usageEventKeys = []struct { //nolint:gochecknoglobals // read-only mapping
+	counter UsageCounter
+	key     string
+}{
+	{UsageInput, "input_tokens"},
+	{UsageOutput, "output_tokens"},
+	{UsageCacheRead, "cache_read_tokens"},
+	{UsageCacheWrite, "cache_creation_tokens"},
+}
+
+// addUsageEventCounts adds the token counts of a completion span event
+// (llm.call.completed, stream.completed) to attrs, under the same rule as
+// recordUsage: a counter the provider did not report, or that the client
+// estimated, is left out, so the event does not carry it as a token count.
+// An undeclared counter is added as before.
+func addUsageEventCounts(attrs map[string]interface{}, u llmtypes.Usage, md map[string]interface{}) map[string]interface{} {
+	p := UsageProvenanceFrom(md)
+	for _, e := range usageEventKeys {
+		if p.Missing(e.counter) {
+			continue
+		}
+		attrs[e.key] = usageValue(u, e.counter)
+	}
+	return attrs
+}
 
 // setGatewayAttributes copies gateway routing metadata and the unpriced flag
 // from a response onto its span. Only string and bool values are copied: the
