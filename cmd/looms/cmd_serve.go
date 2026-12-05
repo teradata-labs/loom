@@ -38,7 +38,6 @@ import (
 	"github.com/teradata-labs/loom/pkg/decision"
 	"github.com/teradata-labs/loom/pkg/embedding"
 	"github.com/teradata-labs/loom/pkg/evals"
-	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/fabric"
 	fabricfactory "github.com/teradata-labs/loom/pkg/fabric/factory"
 	"github.com/teradata-labs/loom/pkg/llm"
@@ -1695,14 +1694,18 @@ func runServe(cmd *cobra.Command, args []string) {
 	// below records it, so `loom sessions resume` can finish a turn a crash
 	// interrupted. Enabled on a backend without support is a startup error,
 	// not a silent no-op: resume would then refuse every turn.
-	var executionLog eventlog.EventLogStore
-	if config.ExecutionLog.Enabled {
-		elp, ok := storageBackend.(backend.EventLogProvider)
-		if !ok || elp.EventLogStore() == nil {
-			logger.Fatal("execution_log.enabled is set, but the storage backend does not provide an execution log")
-		}
-		executionLog = elp.EventLogStore()
+	// The session lease (opt-in, session_lease.enabled) is the log's lock: one
+	// turn at a time per session. The log holds it whenever it records. With
+	// neither setting on, no lease is attached and turns run unlocked. A
+	// setting that is on with no lease table behind it is a startup error.
+	sessionLeases, executionLog, leaseErr := serveLeaseStores(context.Background(), config, storageBackend)
+	if leaseErr != nil {
+		logger.Fatal(leaseErr.Error())
+	}
+	if executionLog != nil {
 		logger.Info("Execution log enabled: agents record write-ahead events for crash resume")
+	} else if sessionLeases != nil {
+		logger.Info("Session lease enabled: one turn at a time runs in a session")
 	}
 
 	// Extract graph memory store if available (optional interface)
@@ -2285,6 +2288,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		LuaScripts:        luaRT.scriptsRegistryOptions(),
 		IdentityResolver:  postgres.UserIDFromContext,
 		EventLogStore:     executionLog,
+		SessionLeaseStore: sessionLeases,
 	})
 	if err != nil {
 		logger.Warn("Failed to create agent registry", zap.Error(err))
@@ -2463,7 +2467,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// deployment. A nil chain leaves tool execution a pass-through.
 				agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 				agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-				agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+				agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithSessionLeases(sessionLeases))
 
 				// Determine LLM provider for this agent
 				// If agent has specific LLM config, use it; otherwise use server default
@@ -3722,7 +3726,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			// deployment. A nil chain leaves tool execution a pass-through.
 			agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 			agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-			agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+			agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithSessionLeases(sessionLeases))
 
 			// The agent's own llm and role LLMs, resolved exactly as on the
 			// cold-start path. This used to rebuild every reloaded agent on the
