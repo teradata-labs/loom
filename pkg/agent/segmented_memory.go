@@ -115,6 +115,13 @@ type SegmentedMemory struct {
 	// and has not pinned yet (SetTransientTail), counted by the estimate.
 	transientTail string
 
+	// turnTailPinnedBytes is the byte length of the caller tails
+	// (TurnReminder.Tail) pinned so far this turn. The agent's tail size
+	// budget covers pinned bytes plus the sampled value, so a turn whose tail
+	// changes every call cannot accumulate past the window fraction
+	// (checkTransientTail). Reset when a turn's first note is pinned.
+	turnTailPinnedBytes int
+
 	// turnNotes are the reminders sent on this turn's provider calls
 	// (PinTurnNotes). Compile emits each at the position it was sent from,
 	// for the rest of its turn, so a later call of the turn never removes
