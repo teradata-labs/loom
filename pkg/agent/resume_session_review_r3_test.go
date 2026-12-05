@@ -20,6 +20,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/teradata-labs/loom/pkg/eventlog"
@@ -48,11 +49,21 @@ func TestReview590R3_RefusedResumeAddsNoReplayedRow(t *testing.T) {
 	p1, _ := json.Marshal(LLMResponse{ToolCalls: []llmtypes.ToolCall{{ID: "c2", Name: "crashy", Input: map[string]interface{}{"n": float64(2)}}}})
 	recordLLMResponse(t, recorder, id, 1, turn, p1)
 	before, _ := store.ListMessagesBySeqRange(ctx, id, 1, math.MaxInt64)
-	fresh := newEventLogAgent(t, &scriptedLLM{}, store, recorder, &crashingTool{})
+	// The resuming agent carries a recording tracer: the refusal must leave no
+	// replayed_llm_response event behind either.
+	tracer := &spanKeepingTracer{}
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	fresh := NewAgent(&mockBackend{}, &scriptedLLM{},
+		WithConfig(cfg), WithEventLog(recorder), WithMemory(NewMemoryWithStore(store)), WithTracer(tracer))
+	fresh.tools.Register(&crashingTool{})
 	_, err := fresh.ResumeSession(ctx, id)
 	require.ErrorIs(t, err, ErrBatchNotSaved)
 	after, _ := store.ListMessagesBySeqRange(ctx, id, 1, math.MaxInt64)
 	require.Len(t, after, len(before), "a refused resume added a replayed assistant row")
+	assert.Empty(t, tracer.eventsNamed("resume_session.replayed_llm_response"),
+		"a refused resume traced a replayed response it never used")
 }
 
 // An llm_call_intent recorded before answered_turn existed carries no turn:
