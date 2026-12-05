@@ -299,6 +299,9 @@ func (c *SDKClient) Chat(ctx context.Context, messages []llmtypes.Message, tools
 
 	// Convert response to our format
 	llmResp := c.convertResponseFromSDK(message, toolNameMap)
+	prov := sdkUsageProvenance(message.Usage)
+	llmResp.Metadata = prov.Apply(llmResp.Metadata)
+	llmResp.Metadata = markBedrockCost(c.modelID, promptTokens(llmResp.Usage), prov, llmResp.Metadata)
 
 	// Record token usage for rate limiter metrics
 	if c.rateLimiter != nil {
@@ -680,6 +683,18 @@ func (c *SDKClient) convertResponseFromSDK(message *anthropic.Message, toolNameM
 	return llmResp
 }
 
+// promptTokens is the whole prompt of a usage: input plus the cache buckets.
+func promptTokens(u llmtypes.Usage) int {
+	return u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+}
+
+// sdkUsageProvenance is the usage provenance of an SDK message: the SDK
+// records which JSON fields were present and non-null (respjson.Field.Valid).
+func sdkUsageProvenance(u anthropic.Usage) llm.UsageProvenance {
+	return anthropicShapedProvenance(u.JSON.InputTokens.Valid(), u.JSON.OutputTokens.Valid(),
+		u.JSON.CacheReadInputTokens.Valid(), u.JSON.CacheCreationInputTokens.Valid())
+}
+
 // calculateCost estimates cost for Bedrock Claude models; see bedrockClaudeCost.
 func (c *SDKClient) calculateCost(inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens int) float64 {
 	return bedrockClaudeCost(c.modelID, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens)
@@ -753,6 +768,11 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	var contentBuffer strings.Builder
 	var toolCalls []llmtypes.ToolCall
 	var usage llmtypes.Usage
+	// startUsage is the message_start usage; outputReported is set when a
+	// message_delta carried an output count. Together they give the usage
+	// provenance of the stream.
+	var startUsage anthropic.Usage
+	outputReported := false
 	var stopReason string
 	var messageID string
 
@@ -778,6 +798,7 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			usage.CacheCreationInputTokens = int(event.Message.Usage.CacheCreationInputTokens)
 			usage.CacheCreation1hInputTokens = int(event.Message.Usage.CacheCreation.Ephemeral1hInputTokens)
 			usage.CacheCreation5mInputTokens = int(event.Message.Usage.CacheCreation.Ephemeral5mInputTokens)
+			startUsage = event.Message.Usage
 
 		case "content_block_start":
 			if event.ContentBlock.Type == "thinking" || event.ContentBlock.Type == "redacted_thinking" {
@@ -875,6 +896,9 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			if event.Usage.OutputTokens > 0 {
 				usage.OutputTokens = int(event.Usage.OutputTokens)
 			}
+			if event.Usage.JSON.OutputTokens.Valid() {
+				outputReported = true
+			}
 			if event.Usage.OutputTokensDetails.ThinkingTokens > 0 {
 				usage.ThinkingTokens = int(event.Usage.OutputTokensDetails.ThinkingTokens)
 			}
@@ -896,6 +920,10 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// Build final response
 	usage.Effort = c.effort()
 	usage.TotalTokens = usage.InputTokens + usage.OutputTokens
+	// Input and cache counts come from message_start, the output count from
+	// message_delta, as the values above.
+	streamProv := anthropicShapedProvenance(startUsage.JSON.InputTokens.Valid(), outputReported,
+		startUsage.JSON.CacheReadInputTokens.Valid(), startUsage.JSON.CacheCreationInputTokens.Valid())
 	usage.CostUSD = c.calculateCost(usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens)
 
 	// Record token usage for rate limiter metrics
@@ -923,12 +951,12 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		ToolCalls:      toolCalls,
 		Thinking:       thinkingText,
 		ThinkingBlocks: thinkingBlocks,
-		Metadata: map[string]interface{}{
+		Metadata: markBedrockCost(c.modelID, promptTokens(usage), streamProv, streamProv.Apply(map[string]interface{}{
 			"model":       c.modelID,
 			"stop_reason": stopReason,
 			"message_id":  messageID,
 			"streaming":   true,
-		},
+		})),
 	}, nil
 }
 

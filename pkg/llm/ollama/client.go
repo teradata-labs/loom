@@ -865,6 +865,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	}
 
 	// 4. Build final response
+	prov := lastResponse.usageProvenance()
 	return &llmtypes.LLMResponse{
 		Content:    contentBuffer.String(),
 		ToolCalls:  toolCalls,
@@ -875,14 +876,16 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			TotalTokens:  lastResponse.PromptEvalCount + lastResponse.EvalCount,
 			CostUSD:      0, // Ollama is free (local)
 		},
-		Metadata: map[string]interface{}{
+		// A local model has no charge: CostUSD 0 is a known zero, so it
+		// gets no cost flag even when a count is unreported.
+		Metadata: llm.MarkCostProvenance(prov.Apply(map[string]interface{}{
 			"model":            lastResponse.Model,
 			"eval_duration":    lastResponse.EvalDuration,
 			"native_tools":     toolMode.native,
 			"tool_mode":        string(c.toolMode),
 			"tool_mode_source": toolMode.source,
 			"streaming":        true,
-		},
+		}), llm.CostRateFree, prov.Missing(llm.UsageInput, llm.UsageOutput)),
 	}, nil
 }
 
@@ -1003,6 +1006,37 @@ type chatResponse struct {
 	PromptEvalCount int           `json:"prompt_eval_count"`
 	EvalCount       int           `json:"eval_count"`
 	EvalDuration    int64         `json:"eval_duration"`
+
+	// fields are the non-null members of the decoded chunk; nil for a chunk
+	// built in code, and for the zero value kept when no final chunk arrived.
+	fields map[string]bool
+}
+
+// UnmarshalJSON decodes a chunk and records which of its fields the server
+// sent, so an absent count is not mistaken for a reported 0. Ollama leaves
+// prompt_eval_count out, for one, when the whole prompt came from its cache.
+func (r *chatResponse) UnmarshalJSON(data []byte) error {
+	type plain chatResponse
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*r = chatResponse(p)
+	r.fields = llm.JSONFields(data)
+	return nil
+}
+
+// usageProvenance says which usage counters the final chunk reported:
+// prompt_eval_count is the input, eval_count the output, and loom computes
+// the total as their sum. Ollama has no cache counters. With no final chunk
+// every counter is unreported.
+func (r chatResponse) usageProvenance() llm.UsageProvenance {
+	p := llm.UsageProvenance{
+		Input:  llm.PresenceSource(r.fields["prompt_eval_count"]),
+		Output: llm.PresenceSource(r.fields["eval_count"]),
+	}
+	p.Total = llm.SumSource(p.Input, p.Output)
+	return p
 }
 
 // Ensure Client implements LLMProvider interface.

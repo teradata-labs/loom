@@ -40,6 +40,13 @@ import (
 
 const plainChatResponse = `{"id":"gen_01","object":"chat.completion","created":1,"model":"vendor/model-x","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100}}`
 
+// pricedChatResponse is plainChatResponse with every usage counter the
+// OpenAI schema defines, cache read included. Cost-provenance tests use it to
+// test the rate alone: a cost computed from an unreported counter is flagged
+// unpriced whatever the rate.
+var pricedChatResponse = strings.Replace(plainChatResponse, `"total_tokens":1100}`,
+	`"total_tokens":1100,"prompt_tokens_details":{"cached_tokens":0}}`, 1)
+
 type capturedBodies struct {
 	mu     sync.Mutex
 	bodies [][]byte
@@ -219,13 +226,15 @@ func TestReportUnpriced(t *testing.T) {
 		wantZero     bool
 	}{
 		{name: "unknown model, report on", model: "vendor/unknown-model", report: true, wantUnpriced: true, wantZero: true},
-		{name: "unknown model, report off uses gpt-4o guess", model: "vendor/unknown-model", report: false},
+		// The gpt-4o guess is a substitute rate: the cost stays, flagged
+		// unpriced and estimated.
+		{name: "unknown model, report off uses gpt-4o guess", model: "vendor/unknown-model", report: false, wantUnpriced: true},
 		{name: "claude family is priced", model: "anthropic/claude-sonnet-4.5", report: true},
 		{name: "gateway cost reported", model: "vendor/unknown-model", report: true, header: "0.25"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resp := strings.Replace(plainChatResponse, "vendor/model-x", tt.model, 1)
+			resp := strings.Replace(pricedChatResponse, "vendor/model-x", tt.model, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				if tt.header != "" {
 					w.Header().Set(providerCostHeader, tt.header)
@@ -279,7 +288,7 @@ func TestReportUnpriced_EstimatesFromCreatorMedian(t *testing.T) {
 	t.Cleanup(func() { catalog.RegisterNamed(ns, nil) })
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, strings.Replace(plainChatResponse, "vendor/model-x", "vendor/new", 1))
+		_, _ = io.WriteString(w, strings.Replace(pricedChatResponse, "vendor/model-x", "vendor/new", 1))
 	}))
 	defer srv.Close()
 	c := NewClient(Config{APIKey: "k", Model: "vendor/new", Endpoint: srv.URL, CatalogProvider: ns, ReportUnpriced: true})

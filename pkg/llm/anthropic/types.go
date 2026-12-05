@@ -13,7 +13,11 @@
 // limitations under the License.
 package anthropic
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/teradata-labs/loom/pkg/llm"
+)
 
 // CacheControl marks a content block for prompt caching.
 // When set to {"type": "ephemeral"}, the block is cached for ~5 minutes.
@@ -65,6 +69,32 @@ type MessagesResponse struct {
 	Model      string         `json:"model"`
 	StopReason string         `json:"stop_reason"`
 	Usage      Usage          `json:"usage"`
+
+	// decoded is set when the response was decoded from JSON, so that a
+	// missing "usage" member reads as unreported usage rather than as a
+	// response built in code.
+	decoded bool
+}
+
+// UnmarshalJSON decodes a response and records that it came from JSON.
+func (r *MessagesResponse) UnmarshalJSON(data []byte) error {
+	type plain MessagesResponse
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*r = MessagesResponse(p)
+	r.decoded = true
+	return nil
+}
+
+// UsageProvenance says which usage counters the response reported. A
+// response built in code (not decoded) declares nothing.
+func (r *MessagesResponse) UsageProvenance() llm.UsageProvenance {
+	if !r.decoded {
+		return llm.UsageProvenance{}
+	}
+	return r.Usage.Provenance()
 }
 
 // Message represents a single message in the conversation.
@@ -206,6 +236,51 @@ type Usage struct {
 	OutputTokens             int `json:"output_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens,omitempty"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+
+	// fields are the non-null members of the decoded usage object; nil when
+	// the object was absent or built in code.
+	fields map[string]bool
+}
+
+// UnmarshalJSON decodes the usage object and records which of its fields the
+// provider sent, so a field that is absent is not mistaken for a reported 0.
+func (u *Usage) UnmarshalJSON(data []byte) error {
+	type plain Usage
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*u = Usage(p)
+	u.fields = llm.JSONFields(data)
+	return nil
+}
+
+// merge records the fields of another usage object of the same stream: a
+// counter is reported when any event of the stream carried its field.
+func (u *Usage) merge(other *Usage) {
+	if other == nil || len(other.fields) == 0 {
+		return
+	}
+	if u.fields == nil {
+		u.fields = make(map[string]bool, len(other.fields))
+	}
+	for k := range other.fields {
+		u.fields[k] = true
+	}
+}
+
+// Provenance says which usage counters the provider reported. Anthropic
+// buckets are disjoint and loom computes the total as input plus output, so
+// the total is reported only when both are.
+func (u Usage) Provenance() llm.UsageProvenance {
+	p := llm.UsageProvenance{
+		Input:      llm.PresenceSource(u.fields["input_tokens"]),
+		Output:     llm.PresenceSource(u.fields["output_tokens"]),
+		CacheRead:  llm.PresenceSource(u.fields["cache_read_input_tokens"]),
+		CacheWrite: llm.PresenceSource(u.fields["cache_creation_input_tokens"]),
+	}
+	p.Total = llm.SumSource(p.Input, p.Output)
+	return p
 }
 
 // StreamStartMessage is the message object in a message_start SSE event.
