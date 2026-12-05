@@ -42,6 +42,14 @@ func (o *Orchestrator) ResumeWorkflow(ctx context.Context, pattern *loomv1.Workf
 		return nil, fmt.Errorf("resume: a gate decision (approve, revise, or reject) is required")
 	}
 
+	// Track the resumed run on the board the suspended run created, as
+	// ExecutePattern does for a fresh run. Without this the stage tasks of
+	// every run that paused for review were never updated again.
+	if o.taskManager != nil && ctx.Value(taskTrackingKey{}) == nil {
+		tracked := NewTaskTrackedOrchestrator(o, o.taskManager, o.tracer, o.logger)
+		return tracked.ResumeWorkflow(ctx, pattern, ckpt, decision)
+	}
+
 	if decision.Action == loomv1.GateAction_GATE_ACTION_REJECT {
 		o.logger.Info("Workflow rejected at HITL gate",
 			zap.String("workflow_id", ckpt.WorkflowId),

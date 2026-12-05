@@ -1,0 +1,384 @@
+// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+package orchestration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
+
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/task"
+	"github.com/teradata-labs/loom/pkg/taskctx"
+)
+
+// A run is a task.
+//
+// A tracked run is ONE task on a board — the root — and its stages are that
+// task's subtasks (Task.ParentID = root). The root is where a person looks:
+// its status is the run's status, and it is the only row that ever reads
+// BLOCKED, while the run waits at a review for them. Stages never read BLOCKED:
+// a stage waiting for an earlier one is OPEN, and the stage being reviewed
+// stays IN_PROGRESS.
+//
+// A gated run is two (or more) calls: ExecutePattern runs up to the gate and
+// returns *WorkflowSuspended; ResumeWorkflow carries on after a person decides.
+// Only the first call used to be tracked. The resume went straight to the
+// executors, so the run's tasks were never updated again: every run that paused
+// for review left its first stage IN_PROGRESS and the rest waiting, for good.
+//
+// The board follows the run through the gate now:
+//
+//   - Suspended: stages that finished before the gate are DONE, the gated stage
+//     stays IN_PROGRESS (noted as waiting for review), later stages stay OPEN,
+//     and the root is BLOCKED.
+//   - Approved: the root is IN_PROGRESS again, the gated stage is DONE with the
+//     output the reviewer approved, and the run records the rest as
+//     ExecutePattern would.
+//   - Sent back for changes: the root is IN_PROGRESS while the stage reruns.
+//   - Rejected: the root and every stage that did not finish are CANCELLED.
+
+// awaitingReviewNote is the note left on the root and the gated stage while a
+// run waits at a review.
+const awaitingReviewNote = "Waiting for your review"
+
+// stageParentKey carries the root task id to createStage while a board is built.
+type stageParentKey struct{}
+
+// RunTaskInfo is how a host names the task a run appears as on a board. Loom
+// knows the run only by its workflow id; the host knows what a person calls it
+// and how to open it (a run id, a definition id, a display name).
+type RunTaskInfo struct {
+	// Title replaces the default "<pattern> workflow" title. Empty keeps it.
+	Title string
+	// Metadata is merged into the root task's metadata. It cannot replace the
+	// keys Loom itself relies on (the root marker, pattern type, board name,
+	// workflow id).
+	Metadata map[string]string
+}
+
+type runTaskInfoKey struct{}
+
+// WithRunTaskInfo attaches how the run's root task should be titled and
+// labelled. Read when the board is created, so pass it to ExecutePattern.
+func WithRunTaskInfo(ctx context.Context, info RunTaskInfo) context.Context {
+	return context.WithValue(ctx, runTaskInfoKey{}, info)
+}
+
+func runTaskInfoFrom(ctx context.Context) RunTaskInfo {
+	info, _ := ctx.Value(runTaskInfoKey{}).(RunTaskInfo)
+	return info
+}
+
+// rootWorkflowIDMetadataKey records the run's workflow id on the root task, so
+// a reader holding the task can find the run (and a host that uses its run id
+// as the workflow id can open it).
+const rootWorkflowIDMetadataKey = "workflow_id"
+
+// runTitle is the root task's title: the host's, else "<pattern> workflow".
+func runTitle(ctx context.Context, patternType string) string {
+	if title := runTaskInfoFrom(ctx).Title; title != "" {
+		return title
+	}
+	return fmt.Sprintf("%s workflow", patternType)
+}
+
+// runMetadata builds the root task's metadata: the host's keys first, then
+// Loom's own on top, so a host key can never shadow one Loom reads back.
+func runMetadata(ctx context.Context, own map[string]string, workflowID string) map[string]string {
+	md := map[string]string{}
+	for k, v := range runTaskInfoFrom(ctx).Metadata {
+		md[k] = v
+	}
+	for k, v := range own {
+		md[k] = v
+	}
+	if workflowID != "" {
+		md[rootWorkflowIDMetadataKey] = workflowID
+	}
+	return md
+}
+
+// createStage creates one of the run's stage rows as a subtask of the root.
+func (t *TaskTrackedOrchestrator) createStage(ctx context.Context, tk *task.Task) (*task.Task, error) {
+	if parent, ok := ctx.Value(stageParentKey{}).(string); ok && tk.ParentID == "" {
+		tk.ParentID = parent
+	}
+	if tk.CreatedVia == "" {
+		tk.CreatedVia = taskctx.CreatedViaWorkflow
+	}
+	return t.manager.CreateTask(ctx, tk)
+}
+
+// settleRun records how a run ended on its stages and its root.
+//
+// The root goes FIRST when the run did not succeed. Stages are subtasks, and
+// the task manager closes a parent as DONE the moment its last child becomes
+// terminal — so cancelling the stages first would have marked a failed or
+// rejected run as completed before closeRootTask could say otherwise. On
+// success the order is the old one, so the root closes only once its stages
+// carry their outputs.
+func (t *TaskTrackedOrchestrator) settleRun(
+	ctx context.Context, boardID string, stageTasks []*task.Task, result *loomv1.WorkflowResult, execErr error,
+) {
+	if execErr != nil || result == nil {
+		t.closeRootTask(ctx, boardID, result, execErr)
+		t.recordResults(ctx, stageTasks, result, execErr)
+		return
+	}
+	t.recordResults(ctx, stageTasks, result, execErr)
+	t.closeRootTask(ctx, boardID, result, execErr)
+}
+
+// setRootWaiting moves the run's root between waiting on a person (BLOCKED,
+// noted) and working (IN_PROGRESS).
+func (t *TaskTrackedOrchestrator) setRootWaiting(ctx context.Context, boardID string, waiting bool) {
+	root := t.findRootTask(ctx, boardID)
+	if root == nil || task.IsTerminal(root.Status) {
+		return
+	}
+	want := loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS
+	notes := root.Notes
+	if waiting {
+		want = loomv1.TaskStatus_TASK_STATUS_BLOCKED
+		notes = awaitingReviewNote
+	} else if notes == awaitingReviewNote {
+		// The person answered: the note would outlive the wait otherwise, and
+		// a finished run read "Waiting for your review".
+		notes = ""
+	}
+	if notes != root.Notes {
+		root.Notes = notes
+		if _, err := t.manager.UpdateTask(ctx, root, nil); err != nil {
+			t.logger.Warn("task tracking: could not update the review note on the run's task",
+				zap.String("task_id", root.ID), zap.Error(err))
+		}
+	}
+	if root.Status == want {
+		return
+	}
+	if _, err := t.manager.TransitionTask(ctx, root.ID, want); err != nil {
+		t.logger.Warn("task tracking: could not update the run's task status",
+			zap.String("task_id", root.ID), zap.Bool("waiting", waiting), zap.Error(err))
+	}
+}
+
+// withWorkflowID returns the pattern with a workflow id, generating one the
+// same way the executors would when the caller gave none. The pattern is
+// cloned rather than edited: it belongs to the caller.
+func (t *TaskTrackedOrchestrator) withWorkflowID(pattern *loomv1.WorkflowPattern, patternType string) *loomv1.WorkflowPattern {
+	if pattern == nil || pattern.GetWorkflowId() != "" {
+		return pattern
+	}
+	pinned, ok := proto.Clone(pattern).(*loomv1.WorkflowPattern)
+	if !ok {
+		return pattern
+	}
+	pinned.WorkflowId = t.inner.resolveWorkflowID(patternType, pattern)
+	return pinned
+}
+
+// findBoardByWorkflowID returns the board a run with this workflow id created,
+// or "" when there is none (a run started before boards recorded the id, or one
+// whose board could not be created).
+func (t *TaskTrackedOrchestrator) findBoardByWorkflowID(ctx context.Context, workflowID string) string {
+	if workflowID == "" {
+		return ""
+	}
+	boards, err := t.manager.ListBoards(ctx)
+	if err != nil {
+		t.logger.Warn("task tracking: could not list boards to resume", zap.Error(err))
+		return ""
+	}
+	for _, b := range boards {
+		if b.WorkflowID == workflowID && b.Metadata["created_by"] == "task_tracked_orchestrator" {
+			return b.ID
+		}
+	}
+	return ""
+}
+
+// gatedResult reports whether an agent result belongs to the stage the
+// checkpoint is waiting on. Matched by the producer's task_index when it has
+// one (an agent can appear in several stages), else by agent id.
+func gatedResult(res *loomv1.AgentResult, gate *loomv1.HITLGateRequest) bool {
+	if gate == nil {
+		return false
+	}
+	if idx, err := strconv.Atoi(res.GetMetadata()["task_index"]); err == nil {
+		return int32(idx) == gate.GetStageNumber()-1
+	}
+	return res.GetAgentId() == gate.GetStageAgentId()
+}
+
+// gatedStageRow returns the stage row the checkpoint is waiting on, or nil.
+func gatedStageRow(stageTasks []*task.Task, gate *loomv1.HITLGateRequest) *task.Task {
+	if gate == nil {
+		return nil
+	}
+	want := int(gate.GetStageNumber()) - 1
+	for _, tk := range stageTasks {
+		if isStageTask(tk) && stageIndexOf(tk) == want && tk.Metadata[agentIDMetadataKey] == gate.GetStageAgentId() {
+			return tk
+		}
+	}
+	return nil
+}
+
+// recordSuspension settles the board when a run stops at a review gate.
+func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID string, stageTasks []*task.Task, ckpt *loomv1.WorkflowCheckpoint) {
+	if ckpt == nil {
+		return
+	}
+	t.setRootWaiting(ctx, boardID, true)
+	if len(stageTasks) == 0 {
+		return
+	}
+	gate := ckpt.GetPendingGate()
+
+	finished := make([]*loomv1.AgentResult, 0, len(ckpt.GetAllResults()))
+	for _, res := range ckpt.GetAllResults() {
+		if !gatedResult(res, gate) {
+			finished = append(finished, res)
+		}
+	}
+	t.recordResults(ctx, stageTasks, &loomv1.WorkflowResult{AgentResults: finished}, nil)
+
+	// The gated stage reads IN_PROGRESS: it ran, its output is waiting on the
+	// reviewer, and the root already says so. Only the root reads BLOCKED.
+	// Claimed here because only the stages ready at the start of a run are
+	// claimed then, so a later gated stage is still OPEN.
+	if row := gatedStageRow(stageTasks, gate); row != nil && !task.IsTerminal(row.Status) {
+		if row.Status == loomv1.TaskStatus_TASK_STATUS_OPEN {
+			if claimed, err := t.manager.ClaimTask(ctx, row.ID, "workflow:"+ckpt.GetPatternType(), "workflow-executor"); err == nil && claimed != nil {
+				row = claimed
+			} else if err != nil {
+				t.logger.Warn("task tracking: could not mark the gated stage in progress",
+					zap.String("task_id", row.ID), zap.Error(err))
+			}
+		}
+		row.Notes = awaitingReviewNote
+		if _, err := t.manager.UpdateTask(ctx, row, nil); err != nil {
+			t.logger.Warn("task tracking: could not note the review on the gated stage",
+				zap.String("task_id", row.ID), zap.Error(err))
+		}
+	}
+}
+
+// ResumeWorkflow wraps the inner orchestrator's ResumeWorkflow with the same
+// task tracking ExecutePattern has, on the board the suspended run created.
+// With no such board the resume runs untracked, exactly as before.
+func (t *TaskTrackedOrchestrator) ResumeWorkflow(
+	ctx context.Context,
+	pattern *loomv1.WorkflowPattern,
+	ckpt *loomv1.WorkflowCheckpoint,
+	decision *loomv1.GateDecision,
+) (*loomv1.WorkflowResult, error) {
+	ctx, span := t.tracer.StartSpan(ctx, "task_tracked.resume_workflow")
+	defer t.tracer.EndSpan(span)
+
+	boardID := t.findBoardByWorkflowID(ctx, ckpt.GetWorkflowId())
+	if boardID == "" {
+		return t.inner.ResumeWorkflow(ctx, pattern, ckpt, decision)
+	}
+	stageTasks, err := t.loadStageTasks(ctx, boardID)
+	if err != nil {
+		t.logger.Warn("task tracking: could not load the suspended run's tasks; resuming untracked",
+			zap.String("board_id", boardID), zap.Error(err))
+		return t.inner.ResumeWorkflow(ctx, pattern, ckpt, decision)
+	}
+
+	gate := ckpt.GetPendingGate()
+	if decision.GetAction() != loomv1.GateAction_GATE_ACTION_REJECT {
+		// The person answered; the run is working again.
+		t.setRootWaiting(ctx, boardID, false)
+	}
+	if decision.GetAction() == loomv1.GateAction_GATE_ACTION_APPROVE {
+		// The reviewer accepted the gated stage's output: it is done, and the
+		// stage after it is the one about to run. After a revision the
+		// checkpoint holds every attempt; the last one is what was approved.
+		var approved *loomv1.AgentResult
+		for _, res := range ckpt.GetAllResults() {
+			if gatedResult(res, gate) {
+				approved = res
+			}
+		}
+		if approved != nil {
+			t.recordResults(ctx, stageTasks, &loomv1.WorkflowResult{AgentResults: []*loomv1.AgentResult{approved}}, nil)
+		}
+	}
+
+	if stageTasks, err = t.loadStageTasks(ctx, boardID); err == nil {
+		t.markStagesInProgress(ctx, stageTasks, GetPatternType(pattern))
+	}
+	if root := t.findRootTask(ctx, boardID); root != nil {
+		ctx = taskctx.ContextWithAttribution(ctx, taskctx.Attribution{
+			TaskID:  root.ID,
+			BoardID: root.BoardID,
+			AgentID: root.OwnerAgentID,
+		})
+	}
+
+	result, runErr := t.inner.ResumeWorkflow(context.WithValue(ctx, taskTrackingKey{}, true), pattern, ckpt, decision)
+
+	// Settle against fresh rows: the steps above changed statuses.
+	if fresh, err := t.loadStageTasks(ctx, boardID); err == nil {
+		stageTasks = fresh
+	}
+
+	var suspended *WorkflowSuspended
+	if errors.As(runErr, &suspended) {
+		t.recordSuspension(ctx, boardID, stageTasks, suspended.Checkpoint)
+		return result, runErr
+	}
+
+	var rejected *GateRejected
+	if errors.As(runErr, &rejected) {
+		// Root first: cancelling the last open stage would otherwise auto-close
+		// the root as DONE (see settleRun).
+		t.closeRootTask(ctx, boardID, nil, runErr)
+		t.cancelUnfinishedStages(ctx, stageTasks, rejectionReason(rejected))
+		return result, runErr
+	}
+
+	t.settleRun(ctx, boardID, stageTasks, result, runErr)
+	return result, runErr
+}
+
+// loadStageTasks lists a board's stage rows, root excluded.
+func (t *TaskTrackedOrchestrator) loadStageTasks(ctx context.Context, boardID string) ([]*task.Task, error) {
+	all, err := t.listAllBoardTasks(ctx, boardID)
+	if err != nil {
+		return nil, err
+	}
+	return excludeWorkflowRootTask(all), nil
+}
+
+// cancelUnfinishedStages cancels every stage that will now never run. After a
+// rejection nothing executes, so an OPEN or BLOCKED stage would otherwise read
+// as pending work forever.
+func (t *TaskTrackedOrchestrator) cancelUnfinishedStages(ctx context.Context, stageTasks []*task.Task, reason string) {
+	for _, tk := range stageTasks {
+		if !isStageTask(tk) || task.IsTerminal(tk.Status) {
+			continue
+		}
+		if _, err := t.manager.CancelTask(ctx, tk.ID, reason); err != nil {
+			t.logger.Warn("task tracking: could not cancel a stage after rejection",
+				zap.String("task_id", tk.ID), zap.Error(err))
+		}
+	}
+}
+
+func rejectionReason(r *GateRejected) string {
+	if r.Feedback == "" {
+		return "rejected at review"
+	}
+	return fmt.Sprintf("rejected at review: %s", r.Feedback)
+}

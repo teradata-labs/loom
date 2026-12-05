@@ -109,8 +109,12 @@ func TestTaskTrackedResume_RootTaskExcludedFromStageMapping(t *testing.T) {
 	// may be recorded on it, and it must be closed by closeRootTask rather than
 	// by a stage result it swallowed.
 	require.Empty(t, rootAfter.Notes, "stage output leaked into the workflow root task")
-	require.Equal(t, "workflow completed", rootAfter.CloseReason,
-		"root task was closed by a stage result instead of by closeRootTask")
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, rootAfter.Status)
+	// Stages are the root's subtasks, so the task manager may close the root
+	// itself when the last one finishes; closeRootTask closes it otherwise.
+	// What may never happen is a stage RESULT closing it ("completed by agent …").
+	require.Contains(t, []string{"workflow completed", "auto-completed: all 3 child tasks are done"}, rootAfter.CloseReason,
+		"root task was closed by a stage result instead of by the run")
 
 	// Stage 1 completed in the earlier run, so recordResults skips it and its
 	// slot in the mapping consumes result 0.
@@ -212,7 +216,13 @@ func TestTaskTrackedResume_ForkJoinRunsDoNotAdoptACompletedBoard(t *testing.T) {
 	require.Equal(t, 4, tasks1, "2 forks + merge + root")
 
 	// After a successful run, nothing on that board may read as resumable.
-	boardID, _ := tracked.findResumableBoard(ctx, GetPatternType(forkJoinPattern()))
+	// Asked as the same workflow would ask: the board records its run's id, and a
+	// lookup with any other id skips it, which would pass this check vacuously.
+	run1Boards, err := mgr.ListBoards(ctx)
+	require.NoError(t, err)
+	require.Len(t, run1Boards, 1)
+	require.NotEmpty(t, run1Boards[0].WorkflowID, "the board must record its run's workflow id")
+	boardID, _ := tracked.findResumableBoard(ctx, GetPatternType(forkJoinPattern()), run1Boards[0].WorkflowID)
 	require.Empty(t, boardID, "a completed fork_join board must not read as resumable — the merge row held it open")
 
 	// The mapping did not hand a fork's output to the merge row.
@@ -269,7 +279,7 @@ func TestTaskTrackedResume_StructuralRowsDoNotHoldSwarmOrConditionalOpen(t *test
 				require.NoError(t, err, name)
 			}
 		}
-		boardID, _ := tracked.findResumableBoard(ctx, GetPatternType(pattern))
+		boardID, _ := tracked.findResumableBoard(ctx, GetPatternType(pattern), pattern.GetWorkflowId())
 		require.Empty(t, boardID,
 			"%s: open structural rows must not make a completed board resumable", name)
 	}

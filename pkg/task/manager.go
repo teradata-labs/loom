@@ -561,6 +561,46 @@ func (m *Manager) AddDependency(ctx context.Context, dep *TaskDependency) error 
 	return nil
 }
 
+// AddSequenceDependency records a BLOCKS edge (fromTask runs after toTask)
+// WITHOUT moving fromTask to BLOCKED.
+//
+// AddDependency's auto-block is right for a task that waits on something
+// outside the run — a person, another agent's deliverable. It is wrong for the
+// ordering between a workflow's own stages: stage 2 of a pipeline is not
+// blocked by stage 1, it is simply next. Boards treat BLOCKED as "needs
+// someone", so marking every later stage BLOCKED told the reader that a
+// running pipeline was stuck. The edge itself is identical, so the dependency
+// graph, the ready front and cycle detection all still see the order.
+func (m *Manager) AddSequenceDependency(ctx context.Context, dep *TaskDependency) error {
+	ctx, span := m.tracer.StartSpan(ctx, "task_manager.add_sequence_dependency")
+	defer m.tracer.EndSpan(span)
+
+	if err := m.detectCycle(ctx, dep.FromTaskID, dep.ToTaskID); err != nil {
+		return err
+	}
+	return m.store.AddDependency(ctx, dep)
+}
+
+// IsReady reports whether every BLOCKS dependency of the task has finished.
+// A task with no BLOCKS dependencies is ready. A dependency that cannot be read
+// counts as unfinished, so an unknown state never starts work early.
+func (m *Manager) IsReady(ctx context.Context, taskID string) bool {
+	deps, err := m.store.GetDependencies(ctx, taskID)
+	if err != nil {
+		return false
+	}
+	for _, dep := range deps {
+		if dep.Type != loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS {
+			continue
+		}
+		blocker, err := m.store.GetTask(ctx, dep.ToTaskID)
+		if err != nil || !IsTerminal(blocker.Status) {
+			return false
+		}
+	}
+	return true
+}
+
 // RemoveDependency removes a dependency edge and checks if the dependent task
 // should be unblocked (transitioned from BLOCKED back to OPEN).
 func (m *Manager) RemoveDependency(ctx context.Context, fromTaskID, toTaskID string) error {
