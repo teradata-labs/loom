@@ -30,6 +30,9 @@ import (
 // how many turns the session has had, so an object whose copy is from fewer
 // turns ago — another object or process took one since — drops it and loads
 // fresh. A store without the counter runs with copies trusted as they are.
+//
+// The count belongs to the lease. An agent with no lease store neither reads
+// nor moves it, and never drops a copy (holdSessionLease).
 
 // TurnCounter is a session store that counts a session's turns.
 type TurnCounter interface {
@@ -75,7 +78,8 @@ func (a *Agent) beginTurnCount(ctx context.Context, sessionID string) int64 {
 }
 
 // endTurnCount counts the turn as it ends and records the count this object's
-// copy of the session is current as of. holdSessionLease's release calls it.
+// copy of the session is current as of. holdSessionLease's release calls it,
+// with the lease still held.
 // began is the count the session had before this write: the count
 // beginTurnCount read, plus one when the turn was also counted at the lease
 // take. ownTake says that the take's count landed.
@@ -92,9 +96,9 @@ func (a *Agent) beginTurnCount(ctx context.Context, sessionID string) int64 {
 // runs before then moves the stored count past began, so the copy is still
 // dropped when it is stale.
 //
-// Neither count landed, or there is no lease store and the end count is the
-// only one: nothing is recorded, and the stored count did not move. A copy
-// the object held before the turn keeps the count it had, so it is kept. A
+// Neither count landed: nothing is recorded, and the stored count did not
+// move. A copy the object held before the turn keeps the count it had, so it
+// is kept. A
 // copy that beginTurnCount dropped as stale and the turn loaded again has no
 // recorded count: the object's next turn loads the session again, without
 // the rows of this turn that the store refused.

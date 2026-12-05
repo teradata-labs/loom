@@ -87,9 +87,9 @@ func storedTurnCount(t *testing.T, store *SessionStore, sessionID string) int64 
 // then in this object's memory only; the store never has it, and nothing
 // stores it later.
 //
-// Without a session lease store the turn is counted at its end only, so the
-// count the store holds is the count this object saw: its copy is kept, and
-// the next turn still shows the model the reply.
+// Without a session lease store the turn is not counted and no copy is ever
+// dropped: the copy is kept, and the next turn still shows the model the
+// reply.
 //
 // With a session lease store the count also moved when the lease was taken,
 // and that write landed before the outage. The object then records the count
@@ -116,7 +116,9 @@ func TestTurnCount_AnOutageThatBeginsDuringATurnKeepsTheObjectsOwnCopy(t *testin
 		// object's.
 		turnsAtEnd int64
 	}{
-		{name: "no session lease store", leased: false, keepsCopy: true, turnsAfterOutage: 1, turnsAtEnd: 2},
+		// With no lease store the turn is not counted at all, and the copy is
+		// never dropped.
+		{name: "no session lease store", leased: false, keepsCopy: true, turnsAfterOutage: 0, turnsAtEnd: 0},
 		{name: "session lease store attached", leased: true, keepsCopy: true, turnsAfterOutage: 3, turnsAtEnd: 5},
 		{name: "session lease store attached, another object ran a turn in between", leased: true, otherTurn: true,
 			keepsCopy: false, turnsAfterOutage: 3, turnsAtEnd: 7},
@@ -183,7 +185,7 @@ func TestTurnCount_AnOutageThatBeginsDuringATurnKeepsTheObjectsOwnCopy(t *testin
 			assert.Equal(t, append(stored, "three", "reply to three"), storedContents(t, store, "s1"),
 				"the store never gets the refused reply")
 			assert.Equal(t, tc.turnsAtEnd, storedTurnCount(t, store, "s1"),
-				"every turn after the outage must be counted as usual: at the take and at the release with a lease store, at the end without one")
+				"every turn after the outage must be counted as usual: at the take and at the release with a lease store, not at all without one")
 		})
 	}
 }

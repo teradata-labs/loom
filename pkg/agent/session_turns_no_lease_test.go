@@ -22,15 +22,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// With no session lease store attached nothing keeps two turns of one session
-// apart, and each turn is counted once, at its end. Two turns that overlap
-// both began at the same count, so the second to end records a count one
-// behind the store's. The next turn to begin then reads this object's copy as
-// stale and drops it — while another turn may still be running on it.
+// With no session lease store attached a turn takes no lock and is not
+// counted: the store is read and written for it exactly as it was before the
+// lease and the count existed. The session's count stays where it is, and the
+// object's copy of the session is never dropped — not when turns overlap on
+// it, and not when another object has run a turn in the session since.
 //
-// What must hold through that: no turn fails, every turn's rows reach the
-// store, and the turn after them is shown all of them. Run under -race, it
-// also says the drop under a running turn is no data race.
+// What must hold through overlapping turns: no turn fails, every turn's rows
+// reach the store, and the turn after them is shown all of them. Run under
+// -race, it also says turns that share one copy are no data race.
 func TestOverlappingTurnsWithNoSessionLease(t *testing.T) {
 	store := turnStore(t)
 	llm := &gatedLLM{}
@@ -51,31 +51,24 @@ func TestOverlappingTurnsWithNoSessionLease(t *testing.T) {
 
 	_, err := a.Chat(ctx, s, "one")
 	require.NoError(t, err)
-	require.Equal(t, int64(1), storedTurnCount(t, store, s), "a turn with no lease is counted once, at its end")
+	require.Equal(t, int64(0), storedTurnCount(t, store, s), "a turn with no lease moved the session's turn count")
+	copyOfOne, ok := a.memory.GetSession(s)
+	require.True(t, ok)
 
-	// Two turns overlap: both began at count 1.
+	// Three turns overlap, each beginning while another still runs.
 	releaseTwo, doneTwo := held("two")
 	releaseThree, doneThree := held("three")
 	releaseTwo()
 	require.NoError(t, <-doneTwo)
-
-	// A third begins while "three" still runs, then "three" ends: the store
-	// says 3 and this object's copy says 2.
 	releaseFour, doneFour := held("four")
 	releaseThree()
 	require.NoError(t, <-doneThree)
-	require.Equal(t, int64(3), storedTurnCount(t, store, s))
-	require.True(t, a.memory.staleCopy(s, 3), "the overlap did not leave this object's count behind the store's")
-
-	// The next turn to begin drops the copy "four" is running on.
-	running, _ := a.memory.GetSession(s)
 	releaseFive, doneFive := held("five")
-	reloaded, ok := a.memory.GetSession(s)
+	running, ok := a.memory.GetSession(s)
 	require.True(t, ok)
-	require.NotSame(t, running, reloaded, "the stale copy was not dropped under the running turn")
-
+	require.Same(t, copyOfOne, running, "the object's copy was dropped under a running turn")
 	releaseFour()
-	require.NoError(t, <-doneFour, "the turn whose copy was dropped under it failed")
+	require.NoError(t, <-doneFour)
 	releaseFive()
 	require.NoError(t, <-doneFive)
 
@@ -89,5 +82,33 @@ func TestOverlappingTurnsWithNoSessionLease(t *testing.T) {
 		require.Contains(t, shown, "reply to "+turn, "the turn after the overlap was not shown the reply of turn %q", turn)
 	}
 	require.Contains(t, inStore, "reply to six")
-	require.Equal(t, int64(6), storedTurnCount(t, store, s), "a turn was counted twice, or not at all")
+	require.Equal(t, int64(0), storedTurnCount(t, store, s), "a turn with no lease moved the session's turn count")
+}
+
+// An object with no lease store keeps its copy of a session when another
+// object has run a turn in it, as it did before the count existed: nothing
+// tells it the copy is behind. The lease is what makes two objects on one
+// session safe (session_turns_test.go).
+func TestNoSessionLease_AnotherObjectsTurnDoesNotDropTheCopy(t *testing.T) {
+	store := turnStore(t)
+	llmA, llmB := &gatedLLM{}, &gatedLLM{}
+	a := NewAgent(nil, llmA, WithName("manager"), WithMemory(NewMemoryWithStore(store)))
+	b := NewAgent(nil, llmB, WithName("manager"), WithMemory(NewMemoryWithStore(store)))
+	ctx := context.Background()
+	const s = "s1"
+
+	_, err := a.Chat(ctx, s, "one")
+	require.NoError(t, err)
+	before, ok := a.memory.GetSession(s)
+	require.True(t, ok)
+
+	_, err = b.Chat(ctx, s, "two")
+	require.NoError(t, err)
+	_, err = a.Chat(ctx, s, "three")
+	require.NoError(t, err)
+
+	after, ok := a.memory.GetSession(s)
+	require.True(t, ok)
+	require.Same(t, before, after, "the copy was dropped with no lease store attached")
+	require.Equal(t, int64(0), storedTurnCount(t, store, s), "a turn with no lease moved the session's turn count")
 }
