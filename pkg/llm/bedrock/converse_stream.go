@@ -245,6 +245,7 @@ func (c *Client) convertToolsToConverse(ctx context.Context, tools []shuttle.Too
 
 		if schemaMap != nil {
 			// Build JSON schema document
+			c.fitToolSchema(schemaMap)
 
 			// Debug: Log the schema map before converting to document
 			if os.Getenv("LOOM_DEBUG_BEDROCK") == "1" {
