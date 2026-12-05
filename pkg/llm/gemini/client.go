@@ -886,6 +886,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// Usage provenance of the stream: every counter unreported until a chunk
 	// with usage is applied, then that chunk's fields.
 	streamProv := UsageMetadata{}.Provenance()
+	usageApplied := false
 	var finishReason string
 	tokenCount := 0
 	var toolCalls []llmtypes.ToolCall
@@ -980,6 +981,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			// Track Gemini implicit cache hits for observability
 			usage.CacheReadInputTokens = chunk.UsageMetadata.CachedContentTokenCount
 			streamProv = chunk.UsageMetadata.Provenance()
+			usageApplied = true
+		} else if !usageApplied && chunk.UsageMetadata.reportsOnlyZeros() {
+			// Not applied above, but every count it carries is 0, which is
+			// what types.Usage holds: those counters were reported.
+			streamProv = chunk.UsageMetadata.Provenance()
 		}
 
 		// Check context cancellation
@@ -1004,8 +1010,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		// The chunk count is the client estimate, not a token count the
 		// provider reported: the values stay (cost and capacity accounting
 		// read them), and the provenance says what they are.
-		streamProv.Output = llm.UsageEstimated
-		streamProv.Total = llm.UsageEstimated
+		if tokenCount > 0 {
+			streamProv.Output = llm.UsageEstimated
+			streamProv.Total = llm.UsageEstimated
+		}
 	}
 	// Cost and the rate limiter take the raw promptTokenCount: calculateCost is
 	// cache-blind, and Gemini cached tokens still count against rate limits.

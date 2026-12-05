@@ -980,8 +980,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		// The chunk count is the client estimate, not a token count the
 		// provider reported: the values stay (cost and capacity accounting
 		// read them), and the provenance says what they are.
-		streamProv.Output = llm.UsageEstimated
-		streamProv.Total = llm.UsageEstimated
+		if tokenCount > 0 {
+			streamProv.Output = llm.UsageEstimated
+			streamProv.Total = llm.UsageEstimated
+		}
 	}
 	usage.CostUSD = c.calculateCost(usage.InputTokens, usage.OutputTokens)
 

@@ -31,6 +31,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/teradata-labs/loom/pkg/llm"
+	"github.com/teradata-labs/loom/pkg/llm/ollama"
 	"github.com/teradata-labs/loom/pkg/llm/openai"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/observability"
@@ -227,4 +228,64 @@ func TestUsageProvenanceEmbeddedStoreTotals(t *testing.T) {
 			assert.Equal(t, tt.want, metrics.TotalTokens)
 		})
 	}
+}
+
+// Partial usage: Ollama leaves prompt_eval_count out when the whole prompt
+// came from its cache. The total is then the client's sum of the reported
+// part: it is not exported as a token count, and the embedded store keeps
+// the count it stored before usage provenance (eval_count).
+func TestUsageProvenancePartialUsage(t *testing.T) {
+	ollamaServer := func(t *testing.T) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/show" {
+				_, _ = io.WriteString(w, `{"template":"{{ if .Tools }}tools{{ end }}{{ .Prompt }}"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"model":"llama3.1","message":{"role":"assistant","content":"hi"},"done":false}`+"\n"+
+				`{"model":"llama3.1","message":{"role":"assistant","content":""},"done":true,"eval_count":5}`+"\n")
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	msgs := []llmtypes.Message{{Role: "user", Content: "hi"}}
+
+	t.Run("embedded store", func(t *testing.T) {
+		tracer, err := observability.NewEmbeddedTracer(&observability.EmbeddedConfig{StorageType: "memory"})
+		require.NoError(t, err)
+		defer func() { _ = tracer.Close() }()
+		ctx := context.Background()
+		store := tracer.GetStorage()
+		require.NoError(t, store.CreateEval(ctx, &obsstorage.Eval{ID: "p738", Name: "p738", Suite: "test", Status: "running"}))
+		tracer.SetEvalID("p738")
+		ip := llm.NewInstrumentedProvider(ollama.NewClient(ollama.Config{Endpoint: ollamaServer(t).URL, Model: "llama3.1"}), tracer)
+		_, err = ip.Chat(ctx, msgs, nil)
+		require.NoError(t, err)
+		metrics, err := store.CalculateEvalMetrics(ctx, "p738")
+		require.NoError(t, err)
+		assert.Equal(t, int64(5), metrics.TotalTokens, "the count stored before usage provenance")
+	})
+
+	t.Run("OTLP export", func(t *testing.T) {
+		collector := &otlpCollector{spans: map[string]map[string]*commonpb.AnyValue{}}
+		endpoint := httptest.NewServer(collector)
+		defer endpoint.Close()
+		tracer, err := observability.NewOTelTracer(observability.OTelConfig{
+			Endpoint: endpoint.URL + "/v1/traces", Insecure: true, ServiceName: "loom-test",
+			Timeout: 5 * time.Second, FlushInterval: 10 * time.Millisecond, MaxBatchSize: 16,
+		})
+		require.NoError(t, err)
+		ip := llm.NewInstrumentedProvider(ollama.NewClient(ollama.Config{Endpoint: ollamaServer(t).URL, Model: "llama3.1"}), tracer)
+		_, err = ip.Chat(context.Background(), msgs, nil)
+		require.NoError(t, err)
+		require.NoError(t, tracer.Shutdown(context.Background()))
+		attrs := collector.span(observability.SpanLLMCompletion)
+		require.NotNil(t, attrs)
+		assert.Equal(t, int64(5), attrs["gen_ai.usage.output_tokens"].GetIntValue(), "the reported part is exported")
+		assert.NotContains(t, attrs, "gen_ai.usage.input_tokens")
+		assert.NotContains(t, attrs, "gen_ai.usage.total_tokens", "a partial sum is not exported as a token count")
+		assert.True(t, attrs["loom.llm.usage_unreported.input"].GetBoolValue())
+		assert.True(t, attrs["loom.llm.usage_estimated.total"].GetBoolValue())
+		assert.Equal(t, int64(5), attrs["loom.llm.usage_estimate.total"].GetIntValue())
+		assert.NotContains(t, attrs, "loom.llm.cost_unpriced", "a local model is free")
+	})
 }

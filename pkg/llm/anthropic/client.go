@@ -1076,7 +1076,9 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			case "message_start":
 				// Initial event: capture input tokens and cache token counts
 				if event.Message != nil {
-					seen.merge(&event.Message.Usage)
+					// The output count is taken from message_delta and
+					// message_stop, so its presence is too.
+					seen.merge(&event.Message.Usage, "output_tokens")
 					usage.InputTokens = event.Message.Usage.InputTokens
 					usage.CacheReadInputTokens = event.Message.Usage.CacheReadInputTokens
 					usage.CacheCreationInputTokens = event.Message.Usage.CacheCreationInputTokens

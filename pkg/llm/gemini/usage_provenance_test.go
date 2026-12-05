@@ -125,6 +125,17 @@ func TestChatStreamUsageProvenance(t *testing.T) {
 		assert.InDelta(t, c.calculateCost(0, 2), resp.Usage.CostUSD, 1e-15)
 		assert.Equal(t, true, resp.Metadata[llm.MetadataCostUnpriced])
 	})
+	t.Run("reported zeros", func(t *testing.T) {
+		c := geminiClient(t, "text/event-stream",
+			"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\",\"index\":0}],"+
+				"\"usageMetadata\":{\"promptTokenCount\":0,\"candidatesTokenCount\":0,\"totalTokenCount\":0,\"cachedContentTokenCount\":0}}\n\n",
+			"gemini-2.5-flash")
+		resp, err := c.ChatStream(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil, func(string) {})
+		require.NoError(t, err)
+		assert.Equal(t, llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep}, llm.UsageProvenanceFrom(resp.Metadata))
+		assert.Equal(t, 0, resp.Usage.TotalTokens)
+		assert.Nil(t, resp.Metadata[llm.MetadataCostUnpriced])
+	})
 	t.Run("usage on the last chunk", func(t *testing.T) {
 		c := geminiClient(t, "text/event-stream",
 			chunk("a", "")+chunk("b", `{"promptTokenCount":9,"candidatesTokenCount":4,"totalTokenCount":13}`), "gemini-2.5-flash")

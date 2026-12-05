@@ -123,25 +123,39 @@ func (p UsageProvenance) Missing(counters ...UsageCounter) bool {
 }
 
 // SumSource is the source of a figure the client computes as the sum of
-// other counters: reported when every part was reported; estimated when a
-// part was estimated (the sum then carries the estimate); otherwise
-// unreported when a part was not reported. Undeclared parts make the sum
-// undeclared.
+// other counters:
+//
+//   - reported when every part was reported;
+//   - unreported when no part was reported (the sum is 0 and means nothing);
+//   - estimated otherwise: a part was estimated, or some parts were reported
+//     and others were not. The sum is then a count the client computed, not
+//     one the provider reported; it stays in types.Usage, and on the span it
+//     goes under the estimate key, never as a token count.
+//
+// Undeclared parts make the sum undeclared.
 func SumSource(parts ...UsageSource) UsageSource {
-	out := UsageReported
+	reported, unreported, estimated := 0, 0, 0
 	for _, s := range parts {
 		switch s {
 		case UsageUndeclared:
 			return UsageUndeclared
-		case UsageEstimated:
-			out = UsageEstimated
+		case UsageReported:
+			reported++
 		case UsageUnreported:
-			if out != UsageEstimated {
-				out = UsageUnreported
-			}
+			unreported++
+		case UsageEstimated:
+			estimated++
 		}
 	}
-	return out
+	switch {
+	case estimated > 0:
+		return UsageEstimated
+	case unreported == 0:
+		return UsageReported
+	case reported == 0:
+		return UsageUnreported
+	}
+	return UsageEstimated
 }
 
 // PresenceSource maps "the response contained the field" to a UsageSource.

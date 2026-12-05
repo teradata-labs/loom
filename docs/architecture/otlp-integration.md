@@ -330,14 +330,14 @@ default        → SpanKindInternal
 |---|---|---|
 | Reported | The decoded response contained the counter's field. A field present with `0` is reported. | `llm.tokens.<counter>` with the value |
 | Unreported | The provider defines the counter; the response did not contain it (absent or `null`). | no `llm.tokens.<counter>`; `llm.usage_unreported.<counter> = true` |
-| Estimated | The client computed the value itself (the stream chunk-count fallback of the OpenAI-compatible, Azure OpenAI, Gemini and Anthropic clients). | as unreported, plus `llm.usage_estimated.<counter> = true` and `llm.usage_estimate.<counter>` = the value |
+| Estimated | The client computed the value itself: the stream chunk-count fallback of the OpenAI-compatible, Azure OpenAI, Gemini and Anthropic clients, or a total the client sums over parts some of which were not reported. | as unreported, plus `llm.usage_estimated.<counter> = true` and `llm.usage_estimate.<counter>` = the value |
 | Undeclared | The client says nothing: its provider does not define the counter, or the provider is not a loom client (a test double, a third-party `LLMProvider`). | as before provenance: input, output and total always; cache buckets when non-zero |
 
 **Invariants**:
 
-1. **Presence comes from structure, never from value.** A client decides reported/unreported from the members of the decoded JSON object (`llm.JSONFields`), from nil pointers (Bedrock Converse `TokenUsage`) or from the SDK's field metadata (`respjson.Field.Valid` in the Anthropic SDK). No code path treats `0` as missing.
+1. **Presence comes from structure, never from value.** A client decides reported/unreported from the members of the decoded JSON object (`llm.JSONFields`), from nil pointers (Bedrock Converse `TokenUsage`) or from the SDK's field metadata (`respjson.Field.Valid` in the Anthropic SDK). The stream chunk-count fallbacks that predate provenance still fire on a zero or missing total, because they set `types.Usage` values, which stay as they were (invariant 2). When a fallback puts a chunk count in, that counter is marked estimated; when it puts nothing in (no streamed text), the counter keeps the source its field gave it, so a reported zero stays reported.
 2. **`types.Usage` is unchanged.** For every response, tokens, cache buckets, `RateLimitTokens`, `CostUSD` and `CostEstimated` are what the client returned before provenance. The chunk-count estimate stays in `OutputTokens` and `TotalTokens`, and the cost computed from it stays in `CostUSD`. Provenance adds metadata keys only.
-3. **A total is reported only when the provider sent it, or when every component it is computed from was reported.** A sum with an estimated part is estimated (it carries the estimate); otherwise a sum with an unreported part is unreported.
+3. **A total is reported only when the provider sent it, or when every component it is computed from was reported.** A client-computed sum is unreported when no part was reported, and estimated otherwise (a part was estimated, or some parts were not reported): the sum is a count the client computed, so it goes under the estimate key.
 4. **Cache-token semantics are unchanged.** Each client splits the prompt between `InputTokens` and the cache buckets as before (see the `types.Usage` comment). A client with no cache parsing (Azure OpenAI, Ollama) declares nothing about the cache buckets.
 5. **No provenance key contains `token`, `secret`, `password` or `key`.** Span credential redaction treats keys containing `token` as possible credentials; the provenance and estimate keys are kept whatever their value.
 
@@ -352,7 +352,7 @@ default        → SpanKindInternal
 | Free local model (Ollama) | – | – | 0 (known) |
 | Cost reported by the provider or gateway | – | – | reported |
 
-The counters "the formula uses" differ by client: the OpenAI-compatible, Anthropic and Bedrock formulas price the cache buckets separately, so an unreported cache counter makes their cost unknown; the Azure OpenAI, Gemini, Mistral and HuggingFace formulas price the whole prompt and the output, so only those two counters count.
+Mistral and HuggingFace declare no cache counter: their APIs define none. The counters "the formula uses" differ by client: the OpenAI-compatible, Anthropic and Bedrock formulas price the cache buckets separately, so an unreported cache counter makes their cost unknown; the Azure OpenAI, Gemini, Mistral and HuggingFace formulas price the whole prompt and the output, so only those two counters count.
 
 **Trade-offs**:
 
@@ -363,8 +363,8 @@ The counters "the formula uses" differ by client: the OpenAI-compatible, Anthrop
 
 **Compatibility limits**:
 
-- A reader of span attributes that treats an absent counter as `0` sees the same value as before for a response without usage. A response with partial usage loses its total (the total is unreported), so such a reader sees `0` where it saw the sum of the reported parts.
-- The embedded store keeps its stored token count: when `llm.tokens.total` is absent it reads `llm.usage_estimate.total`, so a chunk-count stream stores the estimate as before. Its `token_count` column is `NOT NULL` and still stores `0` for a span without usage, as before.
+- A reader of span attributes that treats an absent counter as `0` sees the same value as before for a response without usage. For partial usage, a client-computed total moves from `llm.tokens.total` to `llm.usage_estimate.total`, so such a reader sees `0` there unless it reads the estimate key (the embedded store does).
+- The embedded store keeps its stored token count: when `llm.tokens.total` is absent it reads `llm.usage_estimate.total`, so a chunk-count stream and a client-computed total over partial usage store the figure they stored before. Its `token_count` column is `NOT NULL` and still stores `0` for a span without usage, as before.
 - Keeping `types.Usage` unchanged prevents new cost regressions. It does not change how budget and quota consumers treat an unknown cost already on `main` (an unpriced Bedrock call has `CostUSD = 0`); what a budget does with a flagged cost is tracked in #235.
 - The `llm.call.completed` and `stream.completed` span events follow the same rule: an unreported or estimated count is left out of the event. The token metrics (`llm.tokens.input`, `llm.tokens.output`, cache metrics) and `llm.streaming.throughput` still read `types.Usage`: they are summed by metric consumers, and changing them would change those sums.
 - Agent-level usage (the `conversation_loop` events and the `conversation.*` totals) sums `types.Usage` and does not read provenance.

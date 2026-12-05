@@ -37,6 +37,7 @@ import (
 const (
 	rep   = llm.UsageReported
 	unrep = llm.UsageUnreported
+	est   = llm.UsageEstimated
 )
 
 // pricedModel is a catalogued Bedrock Claude model; unpricedModel is not.
@@ -88,13 +89,13 @@ func TestInvokeModelUsageProvenance(t *testing.T) {
 		{"cache reported", pricedModel, `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":30}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: rep}, false},
 		{"input missing", pricedModel, `{"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
-			llm.UsageProvenance{Input: unrep, Output: rep, Total: unrep, CacheRead: rep, CacheWrite: rep}, true},
+			llm.UsageProvenance{Input: unrep, Output: rep, Total: est, CacheRead: rep, CacheWrite: rep}, true},
 		{"cache read missing", pricedModel, `{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: rep}, true},
 		{"all zero", pricedModel, `{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: rep}, false},
 		{"output missing", pricedModel, `{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
-			llm.UsageProvenance{Input: rep, Output: unrep, Total: unrep, CacheRead: rep, CacheWrite: rep}, true},
+			llm.UsageProvenance{Input: rep, Output: unrep, Total: est, CacheRead: rep, CacheWrite: rep}, true},
 		{"cache write missing", pricedModel, `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: unrep}, true},
 		{"uncatalogued model has no rate", unpricedModel, `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
@@ -193,6 +194,26 @@ func TestConverseUsageProvenance(t *testing.T) {
 	}
 }
 
+func TestUncataloguedModelHasNoRate(t *testing.T) {
+	t.Run("converse", func(t *testing.T) {
+		srv := stubServer(t, "application/json", converseBody(`{"inputTokens":10,"outputTokens":20,"totalTokens":30,"cacheReadInputTokens":0,"cacheWriteInputTokens":0}`))
+		c := &Client{client: runtimeClient(srv), modelID: unpricedModel, maxTokens: 64, temperature: 1.0, useConverse: true}
+		resp, err := c.Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, true, resp.Metadata[llm.MetadataCostUnpriced])
+		assert.Nil(t, resp.Metadata[llm.MetadataCostEstimated])
+		assert.Equal(t, 0.0, resp.Usage.CostUSD)
+	})
+	t.Run("sdk", func(t *testing.T) {
+		srv := stubServer(t, "application/json", invokeBody(`{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`))
+		resp, err := sdkClient(srv, unpricedModel).Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, true, resp.Metadata[llm.MetadataCostUnpriced])
+		assert.Nil(t, resp.Metadata[llm.MetadataCostEstimated])
+		assert.Equal(t, 0.0, resp.Usage.CostUSD)
+	})
+}
+
 func sdkClient(srv *httptest.Server, model string) *SDKClient {
 	return &SDKClient{
 		client:  anthropic.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("test-key")),
@@ -212,9 +233,9 @@ func TestSDKChatUsageProvenance(t *testing.T) {
 		{"cache fields null", `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: unrep}, true},
 		{"input missing", `{"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
-			llm.UsageProvenance{Input: unrep, Output: rep, Total: unrep, CacheRead: rep, CacheWrite: rep}, true},
+			llm.UsageProvenance{Input: unrep, Output: rep, Total: est, CacheRead: rep, CacheWrite: rep}, true},
 		{"output missing", `{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
-			llm.UsageProvenance{Input: rep, Output: unrep, Total: unrep, CacheRead: rep, CacheWrite: rep}, true},
+			llm.UsageProvenance{Input: rep, Output: unrep, Total: est, CacheRead: rep, CacheWrite: rep}, true},
 		{"no usage", "",
 			llm.UsageProvenance{Input: unrep, Output: unrep, Total: unrep, CacheRead: unrep, CacheWrite: unrep}, true},
 		{"all zero", `{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
@@ -258,7 +279,7 @@ func TestSDKChatStreamUsageProvenance(t *testing.T) {
 			`{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`, `{}`))
 		resp, err := sdkClient(srv, pricedModel).ChatStream(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil, nil)
 		require.NoError(t, err)
-		assert.Equal(t, llm.UsageProvenance{Input: rep, Output: unrep, Total: unrep, CacheRead: rep, CacheWrite: rep},
+		assert.Equal(t, llm.UsageProvenance{Input: rep, Output: unrep, Total: llm.UsageEstimated, CacheRead: rep, CacheWrite: rep},
 			llm.UsageProvenanceFrom(resp.Metadata))
 		assert.Equal(t, 0, resp.Usage.OutputTokens, "types.Usage is unchanged: no output count, no estimate")
 		assert.Equal(t, true, resp.Metadata[llm.MetadataCostUnpriced])

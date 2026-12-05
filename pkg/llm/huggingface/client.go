@@ -150,6 +150,15 @@ func (c *Client) markCost(md map[string]interface{}) map[string]interface{} {
 	if !prov.Declared() {
 		return md
 	}
+	// The provider API defines no cache counters: one the response does not
+	// carry is not declared, rather than flagged unreported.
+	if prov.CacheRead == llm.UsageUnreported {
+		prov.CacheRead = llm.UsageUndeclared
+	}
+	if prov.CacheWrite == llm.UsageUnreported {
+		prov.CacheWrite = llm.UsageUndeclared
+	}
+	md = prov.Apply(md)
 	delete(md, llm.MetadataCostUnpriced)
 	delete(md, llm.MetadataCostEstimated)
 	rate := llm.CostRatePublished

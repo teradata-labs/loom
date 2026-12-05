@@ -72,6 +72,9 @@ func TestCostProvenanceUsesMistralRates(t *testing.T) {
 			assert.Equal(t, tt.wantEstimated, resp.Metadata[llm.MetadataCostEstimated] == true)
 			assert.InDelta(t, c.calculateCost(fullPromptTokens(resp.Usage), resp.Usage.OutputTokens), resp.Usage.CostUSD, 1e-15,
 				"the cost is the Mistral rate on the same figures, as before")
+			prov := llm.UsageProvenanceFrom(resp.Metadata)
+			assert.Equal(t, llm.UsageUndeclared, prov.CacheRead, "the Mistral API defines no cache counter")
+			assert.Equal(t, llm.UsageUndeclared, prov.CacheWrite)
 		})
 	}
 }

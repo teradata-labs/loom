@@ -49,7 +49,8 @@ func TestJSONFields(t *testing.T) {
 
 func TestSumSource(t *testing.T) {
 	assert.Equal(t, UsageReported, SumSource(UsageReported, UsageReported))
-	assert.Equal(t, UsageUnreported, SumSource(UsageReported, UsageUnreported))
+	assert.Equal(t, UsageUnreported, SumSource(UsageUnreported, UsageUnreported), "no reported part: the sum means nothing")
+	assert.Equal(t, UsageEstimated, SumSource(UsageReported, UsageUnreported), "partial parts: the client computed the sum")
 	assert.Equal(t, UsageEstimated, SumSource(UsageUnreported, UsageEstimated), "a sum that carries an estimate is an estimate")
 	assert.Equal(t, UsageEstimated, SumSource(UsageEstimated, UsageUnreported))
 	assert.Equal(t, UsageUndeclared, SumSource(UsageReported, UsageUndeclared))
