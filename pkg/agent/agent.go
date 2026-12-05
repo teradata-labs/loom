@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -5620,11 +5621,19 @@ func (a *Agent) SetCommunicationPolicy(policy *communication.PolicyManager) {
 	a.commPolicy = policy
 }
 
-// truncateString truncates a string to maxLen characters with ellipsis.
-// Used for span attributes to avoid huge trace payloads.
+// truncateString truncates a string to at most maxLen bytes with ellipsis.
+// The cut backs up to a rune boundary so a multibyte character is never split:
+// invalid UTF-8 in a span attribute makes the OTLP/protobuf exporter reject the
+// whole batch. Used for span attributes to avoid huge trace payloads.
 func truncateString(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
+	}
+	if maxLen < 0 {
+		maxLen = 0
+	}
+	for maxLen > 0 && !utf8.RuneStart(s[maxLen]) {
+		maxLen--
 	}
 	return s[:maxLen] + "..."
 }
