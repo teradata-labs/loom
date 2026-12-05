@@ -91,6 +91,11 @@ const (
 	SessionContextShared SessionContext = "shared"
 )
 
+// SystemReminderPrefix opens every harness reminder message (the agent's
+// withSystemReminder and PinTurnNotes renderings): a user-role message the
+// model treats as harness state, not as something the user wrote.
+const SystemReminderPrefix = "<system-reminder>\n"
+
 // Message represents a single message in the conversation.
 type Message struct {
 	// ID is the unique message identifier (from database)
