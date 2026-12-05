@@ -178,10 +178,20 @@ type Message struct {
 
 	// Labels carries per-message labels assigned when the message entered a
 	// session's context (agent.WithMessageLabeler); label values are opaque —
-	// nothing in the agent interprets them. A compaction summary that replaces
-	// labelled messages carries their join (agent.WithLabelJoin) instead.
-	// In-memory only: never persisted; on a restore the labeler runs again as
-	// each row re-enters the context.
+	// nothing in the agent interprets them. Labels are applied by segmented
+	// memory and appear on the compiled context (GetMessages/GetMessagesForLLM
+	// with segmented memory); Session.Messages, FindMessage and a session
+	// without segmented memory carry none. A compaction summary that replaces
+	// labelled messages carries their join (agent.WithLabelJoin) instead. Row
+	// labels are never persisted: a restore brings rows back unlabelled and
+	// the labeler runs again as each re-enters the context, so labels set by a
+	// caller rather than the labeler are lost on restore unless a
+	// deterministic labeler recomputes them. Restart-stable labels are
+	// guaranteed only for labelers reading Role, Content, ToolCalls and
+	// ToolUseID; TaskID, SessionContext and sub-second Timestamp differ
+	// between live and restored rows and between stores. The summary's joined
+	// labels ARE persisted in the fold snapshot, on stores implementing the
+	// optional agent.LabeledFoldStorage interface (agent.WithMessageLabeler).
 	Labels map[string]string
 
 	// Timestamp when the message was created

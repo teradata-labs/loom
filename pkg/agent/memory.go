@@ -584,12 +584,14 @@ func (m *Memory) reFireOnRestore(sessionID string, messages []Message,
 }
 
 // loadSummary installs the newest 'fold' summary version from the snapshot
-// table (HLD §4.6, §8).
+// table (HLD §4.6, §8): rows are {"n","text","labels"} JSON under
+// snapshot_type='fold'; the renderer reads max(n). Snapshots written before
+// the labels key existed unmarshal with a nil Labels — the pre-labels load.
 func (m *Memory) loadSummary(ctx context.Context, store SessionStorage, sessionID string, segMem *SegmentedMemory) {
 	if store == nil || segMem == nil {
 		return
 	}
-	n, text, err := newestFold(ctx, store, sessionID)
+	n, text, labels, err := newestFold(ctx, store, sessionID)
 	if err != nil {
 		m.logger.Warn("Failed to load summary versions",
 			zap.String("session_id", sessionID),
@@ -597,32 +599,35 @@ func (m *Memory) loadSummary(ctx context.Context, store SessionStorage, sessionI
 		return
 	}
 	if n > 0 {
-		segMem.setSummary(n, text)
+		segMem.setSummary(n, text, labels)
 	}
 }
 
-// newestFold is a session's newest summary version: rows are {"n","text"}
+// newestFold is a session's newest summary version: rows are {"n","text","labels"}
 // JSON under snapshot_type='fold', and the newest is max(n). n is 0 when the
-// session never folded.
-func newestFold(ctx context.Context, store SessionStorage, sessionID string) (int, string, error) {
+// session never folded. Snapshots written before the labels key existed
+// unmarshal with a nil Labels — the pre-labels load.
+func newestFold(ctx context.Context, store SessionStorage, sessionID string) (int, string, map[string]string, error) {
 	snapshots, err := store.LoadMemorySnapshots(ctx, sessionID, "fold", 0)
 	if err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
 	bestN, bestText := 0, ""
+	var bestLabels map[string]string
 	for _, snap := range snapshots {
 		var v struct {
-			N    int    `json:"n"`
-			Text string `json:"text"`
+			N      int               `json:"n"`
+			Text   string            `json:"text"`
+			Labels map[string]string `json:"labels"`
 		}
 		if err := json.Unmarshal([]byte(snap.Content), &v); err != nil {
 			continue
 		}
 		if v.N > bestN {
-			bestN, bestText = v.N, v.Text
+			bestN, bestText, bestLabels = v.N, v.Text, v.Labels
 		}
 	}
-	return bestN, bestText, nil
+	return bestN, bestText, bestLabels, nil
 }
 
 // SetProtectedRecentTurns configures K (config ProtectedRecentTurns) — the

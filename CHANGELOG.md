@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Per-message labels survive compaction and restore
+- **`WithMessageLabeler`** attaches an opaque key/value label to every message entering a session's context — at arrival and on the restore replay after a restart. Pre-labelled messages pass through untouched; the labeler must not call back into the session or memory (it runs under the session and memory locks). Labels ride the compiled context rows `Session.GetMessages` returns.
+- **`WithLabelJoin`** joins the replaced messages' labels onto a fold's summary message. The default join keeps every distinct value per key (nothing is dropped, so a security label always survives), sorted and escape-comma-joined (`\,`, `\\`); `agent.SplitJoinedLabel` decodes a stored summary value back into its distinct values. A custom join must not modify its inputs.
+- **`LabeledFoldStorage`**, an optional `SessionStorage` capability found by type assertion, persists the summary's joined labels: the built-in SQLite and Postgres stores implement it and a restore brings the labels back. A store without it still folds, and logs a warning plus a `memory.fold_labels_dropped` span (`labels_persisted=false`) — the loss is visible, not silent. `FoldMessages` keeps its signature, so out-of-tree stores compile unchanged.
+- **`types.Message.Labels`** carries the labels. Row labels are never persisted: on a restore the labeler runs again, so a caller-set label survives only if a deterministic labeler recomputes it.
+- Guide: `docs/guides/message-labels.md`.
+
 #### Agent turn: tool results bounded at arrival, in-loop fold, per-call accounting
 - **Every billed message carries what it cost.** `model`, `effort`, input/output, cache-create split by TTL (1h/5m), cache-read and thinking tokens, on the assistant row the LLM call produced (migration 000030).
 - **In-loop fold.** When the estimate reaches G, the next call sends the settled context with one transient fold ask; the agent answers with the summary, on its own warm cache, and the harness performs the collapse. The reply is never streamed, its cost rides on the next row, and fold calls are left out of the estimate's calibration. A first-turn fold never removes the user's request. The ask is `memory.fold` in the prompt registry.
