@@ -561,6 +561,7 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 	// an optimization, and a fresh model call is always correct.
 	var intentMeta struct {
 		AnsweredTurn *int64 `json:"answered_turn"`
+		Model        string `json:"model"`
 	}
 	if intentAtHighest == nil || json.Unmarshal(intentAtHighest.Payload, &intentMeta) != nil ||
 		intentMeta.AnsweredTurn == nil || *intentMeta.AnsweredTurn != msgs[len(msgs)-1].Turn {
@@ -597,15 +598,28 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 		}
 	}
 	return Message{
-		Role:           "assistant",
-		Content:        resp.Content,
-		ToolCalls:      resp.ToolCalls,
-		Thinking:       resp.Thinking,
-		ThinkingBlocks: resp.ThinkingBlocks,
-		AgentID:        a.GetID(),
-		TokenCount:     resp.Usage.TotalTokens,
-		CostUSD:        resp.Usage.CostUSD,
-		Timestamp:      time.Now(),
+		Role:                "assistant",
+		Content:             resp.Content,
+		ToolCalls:           resp.ToolCalls,
+		Thinking:            resp.Thinking,
+		ThinkingBlocks:      resp.ThinkingBlocks,
+		AgentID:             a.GetID(),
+		TokenCount:          resp.Usage.TotalTokens,
+		CostUSD:             resp.Usage.CostUSD,
+		InputTokens:         resp.Usage.InputTokens,
+		OutputTokens:        resp.Usage.OutputTokens,
+		CacheReadTokens:     resp.Usage.CacheReadInputTokens,
+		CacheCreateTokens:   resp.Usage.CacheCreationInputTokens,
+		CacheCreate1hTokens: resp.Usage.CacheCreation1hInputTokens,
+		CacheCreate5mTokens: resp.Usage.CacheCreation5mInputTokens,
+		ThinkingTokens:      resp.Usage.ThinkingTokens,
+		Effort:              resp.Usage.Effort,
+		// The row is billed to the model that answered, recorded in the
+		// intent — not the resuming agent's model, which may have changed
+		// between crash and resume. Setting it here also keeps appendMessage
+		// from filling in the resuming agent's model.
+		Model:     intentMeta.Model,
+		Timestamp: time.Now(),
 	}, true
 }
 

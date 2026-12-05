@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/teradata-labs/loom/pkg/eventlog"
@@ -88,6 +90,65 @@ func TestResumeSession_RecordedResponseIsReplayedNotRequestedAgain(t *testing.T)
 	// A second resume has nothing left to do.
 	_, err = ag.ResumeSession(ctx, "s-replay")
 	require.ErrorIs(t, err, ErrNothingParked)
+}
+
+// The replayed assistant row carries the recorded call's billing breakdown and
+// the model that answered it — read back from the store, not the in-memory
+// copy — so a resumed session's per-call accounting matches a call the loop
+// made itself.
+func TestResumeSession_ReplayedRowCarriesTheRecordedBilling(t *testing.T) {
+	recorder := &recordingEventLog{}
+	sessions := newSQLiteSessions(t)
+	tool := &crashingTool{}
+	llm := &scriptedLLM{}
+	ag := newEventLogAgent(t, llm, sessions, recorder, tool)
+
+	ctx := context.Background()
+	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, "s-replay-billing", ag.config.Name, "")
+	ag.appendMessage(ctx, sess, Message{Role: "user", Content: "run crashy"}, true)
+	payload, err := json.Marshal(LLMResponse{
+		Content:   "running it",
+		ToolCalls: []llmtypes.ToolCall{{ID: "c1", Name: "crashy", Input: map[string]interface{}{"n": 1}}},
+		Usage: Usage{
+			TotalTokens:                100,
+			CostUSD:                    0.5,
+			InputTokens:                90,
+			OutputTokens:               10,
+			CacheReadInputTokens:       7,
+			CacheCreationInputTokens:   3,
+			CacheCreation1hInputTokens: 1,
+			CacheCreation5mInputTokens: 2,
+			ThinkingTokens:             4,
+			Effort:                     "high",
+		},
+	})
+	require.NoError(t, err)
+	recordLLMResponse(t, recorder, "s-replay-billing", 0, lastMessageTurn(sess), payload)
+
+	_, err = ag.ResumeSession(ctx, "s-replay-billing")
+	require.NoError(t, err)
+
+	rows, err := sessions.ListMessagesBySeqRange(ctx, "s-replay-billing", 1, math.MaxInt64)
+	require.NoError(t, err)
+	var replayed Message
+	var found bool
+	for i := range rows {
+		if rows[i].Role == "assistant" && len(rows[i].ToolCalls) > 0 {
+			replayed = rows[i]
+			found = true
+			break
+		}
+	}
+	require.True(t, found, "the replayed assistant row must be stored")
+	assert.Equal(t, 90, replayed.InputTokens, "the stored row carries the recorded input tokens")
+	assert.Equal(t, 10, replayed.OutputTokens, "the stored row carries the recorded output tokens")
+	assert.Equal(t, 7, replayed.CacheReadTokens)
+	assert.Equal(t, 3, replayed.CacheCreateTokens)
+	assert.Equal(t, 1, replayed.CacheCreate1hTokens)
+	assert.Equal(t, 2, replayed.CacheCreate5mTokens)
+	assert.Equal(t, 4, replayed.ThinkingTokens)
+	assert.Equal(t, "high", replayed.Effort)
+	assert.Equal(t, "test", replayed.Model, "the row names the model that answered, from the recorded intent")
 }
 
 // The batch was saved normally: resume must not add a second copy of it.
