@@ -70,6 +70,27 @@ func TestGetTraceForeignTraceIsNotFound(t *testing.T) {
 	assert.NotEmpty(t, got.GetSpans())
 }
 
+// TestGetTraceForeignErrorTraceIsNotFound covers the Weave error path: a
+// turn whose agent call fails still records its server.Weave span, owned by
+// the caller.
+func TestGetTraceForeignErrorTraceIsNotFound(t *testing.T) {
+	ag := createTestAgentWithLLM(&mockLLMProvider{shouldError: true, errorMsg: "llm unavailable"})
+	srv := NewMultiAgentServer(map[string]*agent.Agent{"agent-1": ag}, nil)
+	tracer := observability.NewMockTracer()
+	srv.SetTracer(tracer)
+
+	_, err := srv.Weave(ctxFor("user-a"), &loomv1.WeaveRequest{Query: "hello"})
+	require.Error(t, err, "the turn was expected to fail")
+	span := tracer.GetSpanByName("server.Weave")
+	require.NotNil(t, span, "the failed turn recorded no server.Weave span")
+	require.Equal(t, observability.StatusError, span.Status.Code, "the span is not the error-path span")
+
+	_, err = srv.GetTrace(ctxFor("user-b"), &loomv1.GetTraceRequest{TraceId: span.TraceID})
+	assert.Equal(t, codes.NotFound, status.Code(err), "user-b read user-a's error trace")
+	_, err = srv.GetTrace(ctxFor("user-a"), &loomv1.GetTraceRequest{TraceId: span.TraceID})
+	require.NoError(t, err, "the owner lost access to their error trace")
+}
+
 // TestResumeSessionTraceIsOwned covers the second producer: the
 // server.ResumeSession span is owned by the caller that resumed the session.
 func TestResumeSessionTraceIsOwned(t *testing.T) {
