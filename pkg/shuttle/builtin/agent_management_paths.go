@@ -190,11 +190,16 @@ func (f configFile) write(content []byte) error {
 // writeOn is write with the rule of the operating system goos. write calls
 // it with runtime.GOOS; a test calls it with "windows" on another host.
 //
-// The write goes through an os.Root opened on dir, so it cannot make or
-// change a file outside dir, whatever is at the path when the write
-// happens. If a symbolic link is put there after configWriteFile, the root
-// follows it only when it is a relative link that stays in dir. It refuses
-// a link that leaves dir and every absolute link, and the write fails.
+// The write goes through an os.Root opened on dir, so a symbolic link at
+// the path cannot take it outside dir, whatever link is there when the
+// write happens. If a symbolic link is put there after configWriteFile,
+// the root follows it only when it is a relative link that stays in dir.
+// It refuses a link that leaves dir and every absolute link, and the write
+// fails.
+//
+// Limit: a hard link is not a link the root or configWriteFile can see. A
+// file in dir that is a hard link to a file elsewhere is that file under a
+// second name, and the write changes it.
 //
 // The root is opened for one write and then closed. dir is not from the
 // caller, and the caller of write has made it. dir itself may be a link, so
