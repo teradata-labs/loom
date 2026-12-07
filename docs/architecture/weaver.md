@@ -276,7 +276,7 @@ Limits:
 - An agent file in a subfolder of `agents/` cannot be addressed by name (`team/foo` is refused). The agent registry still loads it.
 - On NTFS a `:` in a file name addresses a named data stream of the file before the `:`. This is older than the name rule, and the name rule does not change it.
 - On Windows, `os.Root` refuses a file name with `:`, and every workflow-template agent name has one. A write action writes such a file without the folder handle there. For that file the checks before the write are the only containment.
-- The folder handle is on the folder that the folder path leads to when the write starts. It does not cover a change to the folder path itself, which needs write access to the parent folder.
+- The folder handle is on the folder that the folder path leads to when the write starts. It does not cover a change to the folder path itself: a folder or a link anywhere on that path that is replaced before the write starts. That needs write access to the folder that holds the replaced entry.
 - A hard link is not covered by the checks or by the folder handle. A file in the folder that is a hard link to a file elsewhere is that file under a second name, and a write changes it. Making one needs write access to the folder.
 - `read`, `delete` and the checks that an agent exists do not use the folder handle. `read` follows a link in the folder, also to a file outside it, as the agent registry does. `delete` removes the entry at the path.
 - The folder handle needs read permission on the folder. A folder the server can write to but cannot read is refused with `WRITE_ERROR`.
