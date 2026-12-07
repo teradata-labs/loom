@@ -53,6 +53,13 @@ type AgentManagementTool struct {
 	// closure that calls Registry.ReloadAllSkillRouters so weaver-
 	// authored skills become routable without a server restart.
 	skillWriteHook SkillWriteHook
+
+	// beforeWrite, when not nil, runs in a write action after every check
+	// and immediately before the write, with the path of the file. A test
+	// sets it to change the folder in that window. Nothing else sets it,
+	// and there is no option for it, so outside a test it is nil and the
+	// write actions do not call it.
+	beforeWrite func(path string)
 }
 
 // K8sStyleAgentConfig represents the K8s-style agent YAML format.
@@ -945,10 +952,11 @@ func (t *AgentManagementTool) writeAgentFile(name, yamlContent string, isUpdate 
 	// Construct file path: name must be one plain file name in dir, and
 	// not a link to a file outside dir. The check is before MkdirAll, so a
 	// refused name makes no folder.
-	filePath, perr := configWritePath(dir, name)
+	file, perr := configWriteFile(dir, name)
 	if perr != nil {
 		return invalidConfigName(perr, start), nil
 	}
+	filePath := file.path
 
 	// Ensure directory exists
 	// nosec G301 - Directory permissions 0750 (owner: rwx, group: r-x, other: none)
@@ -991,8 +999,13 @@ func (t *AgentManagementTool) writeAgentFile(name, yamlContent string, isUpdate 
 		}, nil
 	}
 
-	// Write file
-	if err := os.WriteFile(filePath, []byte(yamlContent), 0600); err != nil {
+	// Write the file (0600 = owner: rw only) through an os.Root on dir
+	// (configFile.write), so the write cannot leave dir if the file was
+	// changed after the checks.
+	if t.beforeWrite != nil {
+		t.beforeWrite(filePath)
+	}
+	if err := file.write([]byte(yamlContent)); err != nil {
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{
@@ -1048,10 +1061,11 @@ func (t *AgentManagementTool) writeWorkflowFile(name, yamlContent string, isUpda
 	// Construct file path: name must be one plain file name in dir, and
 	// not a link to a file outside dir. The check is before MkdirAll, so a
 	// refused name makes no folder.
-	filePath, perr := configWritePath(dir, name)
+	file, perr := configWriteFile(dir, name)
 	if perr != nil {
 		return invalidConfigName(perr, start), nil
 	}
+	filePath := file.path
 
 	// Ensure directory exists
 	// nosec G301 - Directory permissions 0750 (owner: rwx, group: r-x, other: none)
@@ -1086,8 +1100,13 @@ func (t *AgentManagementTool) writeWorkflowFile(name, yamlContent string, isUpda
 		}, nil
 	}
 
-	// Write file
-	if err := os.WriteFile(filePath, []byte(yamlContent), 0600); err != nil {
+	// Write the file (0600 = owner: rw only) through an os.Root on dir
+	// (configFile.write), so the write cannot leave dir if the file was
+	// changed after the checks.
+	if t.beforeWrite != nil {
+		t.beforeWrite(filePath)
+	}
+	if err := file.write([]byte(yamlContent)); err != nil {
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{

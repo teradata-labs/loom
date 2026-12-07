@@ -259,7 +259,7 @@ if agentID != "weaver" && agentID != "guide" {
 
 The full action enum is defined in the tool's input schema in `pkg/shuttle/builtin/agent_management.go`.
 
-**Name rule** (`configPath` and `configWritePath` in `pkg/shuttle/builtin/agent_management_paths.go`):
+**Name rule** (`configPath` and `configWriteFile` in `pkg/shuttle/builtin/agent_management_paths.go`):
 
 Each action that takes a name builds one file path from it: `$LOOM_DATA_DIR/<agents|workflows|skills>/<name>.yaml`. The rule applies to the `name` parameter, to `metadata.name` in a `config`, to `workflow_name`, to each value of `agent_name_overrides`, and to each agent a workflow names.
 
@@ -267,6 +267,7 @@ Each action that takes a name builds one file path from it: `$LOOM_DATA_DIR/<age
 - A `:` is accepted between parts that are not empty, because the workflow-template agents are named `<template>:<role>`. A part must not be `.` or `..`. On Windows a part must not be a reserved device name (`CON`, `NUL`, `COM1`, ...).
 - A name can end with `.yaml` or `.yml`. If it does not, `.yaml` is added.
 - The write actions (`create_*`, `update_*`, `apply_preset`, `apply_template`) also refuse a file in the folder that is a symbolic link to a file outside the folder, or a link that cannot be resolved. `read`, `delete` and the checks that an agent exists work on a linked file, as the agent registry does. `delete` removes the link, not the file it leads to. The folder itself can be a link.
+- After these checks, a write action writes through a handle on the folder (`os.Root`, in `configFile.write`). If the file is changed after the checks, the write still cannot make or change a file outside the folder. A symbolic link that is put at the path in that time and leaves the folder makes the write fail with `WRITE_ERROR`. A relative link that stays in the folder is followed. An absolute link put there in that time is refused, also when it leads into the folder. The handle is on the folder that the folder path leads to when the write starts. The content of the file is replaced in place, as before; there is no temporary file.
 - The name is checked before any write and before the folder is made, so a refused call writes nothing. `apply_template` checks `workflow_name` and each agent name before it writes the first agent.
 - A workflow that names an agent with a refused name gets `INVALID_PARAMS`. A plain name with no agent file gets `INVALID_AGENT_REFERENCE` (`AGENT_NOT_FOUND` when the name is in `agent_ids`).
 
@@ -274,6 +275,10 @@ Limits:
 
 - An agent file in a subfolder of `agents/` cannot be addressed by name (`team/foo` is refused). The agent registry still loads it.
 - On NTFS a `:` in a file name addresses a named data stream of the file before the `:`. This is older than the name rule, and the name rule does not change it.
+- On Windows, `os.Root` refuses a file name with `:`, and every workflow-template agent name has one. A write action writes such a file without the folder handle there. For that file the checks before the write are the only containment.
+- `read`, `delete` and the checks that an agent exists do not use the folder handle. `read` follows a link in the folder, also to a file outside it, as the agent registry does. `delete` removes the entry at the path.
+- The folder handle needs read permission on the folder. A folder the server can write to but cannot read is refused with `WRITE_ERROR`.
+- The file actions are confined to the three folders. This is not a sandbox: the weaver's own config lists `shell_execute`, and an agent that has `shell_execute` can reach the file system without `agent_management`.
 
 **Unsupported Actions** (return `INVALID_ACTION`):
 - `create` (with type/name/content) -- use `create_agent`, `create_workflow`, or `create_skill`

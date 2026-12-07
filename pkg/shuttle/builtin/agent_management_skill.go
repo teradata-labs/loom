@@ -168,10 +168,11 @@ func (t *AgentManagementTool) writeSkillFile(name, yamlContent string, isUpdate 
 	// Construct file path: name must be one plain file name in dir, and
 	// not a link to a file outside dir. The check is before MkdirAll, so a
 	// refused name makes no folder.
-	filePath, perr := configWritePath(dir, name)
+	file, perr := configWriteFile(dir, name)
 	if perr != nil {
 		return invalidConfigName(perr, start), nil
 	}
+	filePath := file.path
 
 	// Ensure directory exists
 	// nosec G301 - Directory permissions 0750 (owner: rwx, group: r-x, other: none)
@@ -214,8 +215,13 @@ func (t *AgentManagementTool) writeSkillFile(name, yamlContent string, isUpdate 
 		}, nil
 	}
 
-	// Write file (0600 = owner: rw only)
-	if err := os.WriteFile(filePath, []byte(yamlContent), 0600); err != nil {
+	// Write the file (0600 = owner: rw only) through an os.Root on dir
+	// (configFile.write), so the write cannot leave dir if the file was
+	// changed after the checks.
+	if t.beforeWrite != nil {
+		t.beforeWrite(filePath)
+	}
+	if err := file.write([]byte(yamlContent)); err != nil {
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{
