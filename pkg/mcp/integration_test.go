@@ -26,6 +26,7 @@ package mcp_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -41,11 +42,9 @@ import (
 
 // skipIfNoNPX skips the test if npx is not available
 func skipIfNoNPX(t *testing.T) {
-	if _, err := os.Stat("/usr/local/bin/npx"); os.IsNotExist(err) {
-		// Try common locations
-		if _, err := os.Stat("/usr/bin/npx"); os.IsNotExist(err) {
-			t.Skip("npx not found - skipping integration test (install Node.js and npm)")
-		}
+	t.Helper()
+	if _, err := exec.LookPath("npx"); err != nil {
+		t.Skip("npx not found - skipping integration test (install Node.js and npm)")
 	}
 }
 
