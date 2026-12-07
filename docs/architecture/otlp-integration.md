@@ -858,10 +858,16 @@ value (`connect(password=…)`) are taken as one slice; building them one at a
 time made `password=x` followed by 100,000 `)` allocate about 10 GB.
 
 `AllowedAttributes` bypasses both rules of the export-time pass for the named
-span or event attribute. Record-time previews are already redacted when they
-are written, so allow-listing a preview key does not export it unredacted
+span or event attribute. The record-time previews Loom writes are already
+redacted when they are written, so allow-listing one of their keys
+(`message.preview`, `response.preview`, `recall.query`, the `llm.thinking`
+content and the `turn.llm_response` fields) does not export it unredacted
 (making record-time redaction follow `PrivacyConfig` is tracked in
-[#721](https://github.com/teradata-labs/loom/issues/721)).
+[#721](https://github.com/teradata-labs/loom/issues/721)). `query.preview`,
+the workflow prompt attributes and any attribute an embedder sets directly are
+not redacted at record time, so allow-listing them exports them as written
+(redacting the first two at record time is tracked in
+[#725](https://github.com/teradata-labs/loom/issues/725)).
 It is currently programmatic-only; exposing an allow-list key in `looms.yaml`
 is tracked in [#717](https://github.com/teradata-labs/loom/issues/717).
 Resource attributes are outside this pass. `looms serve` enables both flags;
@@ -907,9 +913,9 @@ input/output instrumentation in
 [#645](https://github.com/teradata-labs/loom/issues/645) will use the helpers.
 
 Redaction runs every credential and PII pattern over the window, so the
-agent and LLM call sites build no preview for a span that is not exported:
-`Span.IsRecording()` is false for spans from `NoOpTracer`, which is the
-tracer when tracing is off. Export-time redaction does not rewrite the local
+agent and LLM call sites build no preview for a span from a tracer that
+drops spans: `Span.IsRecording()` is false only for nil spans and spans from
+`NoOpTracer`, which is the tracer when tracing is off. Export-time redaction does not rewrite the local
 `eval_runs` record or automatically protect other stores. `GetTrace` does not
 yet have the owner access check tracked in
 [#601](https://github.com/teradata-labs/loom/issues/601); redaction is not a
