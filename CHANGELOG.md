@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Weave request root spans and returned trace IDs
+- **`server.Weave` and `server.StreamWeave` root spans on both servers.** The multi-agent server starts the root span before the session lookup, so `session_store.load_session` and the turn's spans share its trace (it started after the lookup before, and `StreamWeave` had none); the single-agent `Server` gets the same spans and a `SetTracer` that is safe to call while turns run (`MultiAgentServer.SetTracer` passes the tracer on). The root records `session.id`, the selected or owner `agent.id`, `query.length`, the turn's `usage.*` totals and `usage.llm_calls`, and `rpc.grpc.status_code`. Every return, early rejections and cancellations included, ends it once, with error status on failure.
+- **`WeaveResponse.trace_id` is set, and `WeaveProgress.trace_id` (field 25) is new.** Set on a successful unary response, on the terminal `COMPLETED` event, and on the multi-agent `FAILED` event; a joiner of a de-duplicated request receives the original turn's ID. Without a server tracer, the agent's turn span ID is returned. The ID is Loom's span trace ID; it matches the ID an OTLP backend shows only once exported OTel IDs follow Loom's (separate change). See `docs/reference/streaming.md`.
+- **`WeaveResponse.metadata` is filled**: `llm_calls` (the provider calls the turn's usage sums), `tool_executions`, `pattern_name`, `total_duration_ms`. `CostInfo` still reports the final call's usage.
+
 #### Agent turn: tool results bounded at arrival, in-loop fold, per-call accounting
 - **Every billed message carries what it cost.** `model`, `effort`, input/output, cache-create split by TTL (1h/5m), cache-read and thinking tokens, on the assistant row the LLM call produced (migration 000030).
 - **In-loop fold.** When the estimate reaches G, the next call sends the settled context with one transient fold ask; the agent answers with the summary, on its own warm cache, and the harness performs the collapse. The reply is never streamed, its cost rides on the next row, and fold calls are left out of the estimate's calibration. A first-turn fold never removes the user's request. The ask is `memory.fold` in the prompt registry.
