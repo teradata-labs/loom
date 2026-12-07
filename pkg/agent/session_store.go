@@ -1764,8 +1764,8 @@ func (s *SessionStore) FoldMessages(ctx context.Context, sessionID string, seqs 
 		return fmt.Errorf("failed to insert fold snapshot: %w", err)
 	}
 
-	if len(seqs) > 0 {
-		query, args := seqUpdateQuery("UPDATE messages SET folded = 1 WHERE session_id = ? AND id IN", sessionID, seqs)
+	for _, chunk := range seqChunks(seqs, maxSeqsPerStatement) {
+		query, args := seqUpdateQuery("UPDATE messages SET folded = 1 WHERE session_id = ? AND id IN", sessionID, chunk)
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 			span.RecordError(err)
 			return fmt.Errorf("failed to set folded flags: %w", err)
@@ -1783,7 +1783,7 @@ func (s *SessionStore) FoldMessages(ctx context.Context, sessionID string, seqs 
 var _ ResultRewriter = (*SessionStore)(nil)
 
 // RewriteToolResults implements ResultRewriter: the given tool rows of an owned
-// session take content, in one statement.
+// session take content, in one transaction (chunked id lists).
 func (s *SessionStore) RewriteToolResults(ctx context.Context, sessionID string, seqs []int64, content string) error {
 	ctx, span := s.tracer.StartSpan(ctx, "session_store.rewrite_tool_results")
 	defer s.tracer.EndSpan(span)
@@ -1796,14 +1796,32 @@ func (s *SessionStore) RewriteToolResults(ctx context.Context, sessionID string,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	query, args := seqUpdateQuery("UPDATE messages SET content = ?, tool_result_json = NULL WHERE role = 'tool' AND session_id = ? AND id IN", sessionID, seqs)
-	args = append([]interface{}{content}, args...)
-	res, err := s.db.ExecContext(ctx, query, args...)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		span.RecordError(err)
-		return fmt.Errorf("failed to rewrite tool results: %w", err)
+		return fmt.Errorf("failed to begin rewrite transaction: %w", err)
 	}
-	if n, raErr := res.RowsAffected(); raErr == nil && n == 0 {
+	defer func() { _ = tx.Rollback() }()
+	var rewritten int64
+	for _, chunk := range seqChunks(seqs, maxSeqsPerStatement) {
+		query, args := seqUpdateQuery("UPDATE messages SET content = ?, tool_result_json = NULL WHERE role = 'tool' AND session_id = ? AND id IN", sessionID, chunk)
+		args = append([]interface{}{content}, args...)
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			span.RecordError(err)
+			return fmt.Errorf("failed to rewrite tool results: %w", err)
+		}
+		if n, raErr := res.RowsAffected(); raErr == nil {
+			rewritten += n
+		} else {
+			rewritten = -1
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		return fmt.Errorf("failed to commit rewrite transaction: %w", err)
+	}
+	if rewritten == 0 {
 		return fmt.Errorf("%w: session %s, %d rows named", ErrNoToolResultsRewritten, sessionID, len(seqs))
 	}
 	return nil
@@ -1836,6 +1854,23 @@ func (s *SessionStore) AddRowUsage(ctx context.Context, sessionID string, seq in
 		return fmt.Errorf("add usage: row %d of session %s not found", seq, sessionID)
 	}
 	return nil
+}
+
+// maxSeqsPerStatement caps the ids in one "IN (...)" list, well under SQLite's
+// bound-variable limit (999 on older builds, 32766 since 3.32).
+const maxSeqsPerStatement = 500
+
+// seqChunks splits seqs into consecutive slices of at most size ids.
+func seqChunks(seqs []int64, size int) [][]int64 {
+	var chunks [][]int64
+	for len(seqs) > size {
+		chunks = append(chunks, seqs[:size])
+		seqs = seqs[size:]
+	}
+	if len(seqs) > 0 {
+		chunks = append(chunks, seqs)
+	}
+	return chunks
 }
 
 // seqUpdateQuery builds "prefix (?, ?, …)" with sessionID + seqs as args.
