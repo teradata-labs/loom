@@ -65,7 +65,9 @@ func TestSchemaObjectsMatchDDL(t *testing.T) {
 }
 
 // TestNewStore_SchemaInit covers the three states a database file can be in
-// when a store opens it.
+// when a store opens it. It counts write transactions. The last row shows
+// that a complete file is not written; that the store also takes no write
+// lock on it is the subject of TestNewStore_ExistingSchemaTakesNoWriteLock.
 func TestNewStore_SchemaInit(t *testing.T) {
 	tests := []struct {
 		name string
