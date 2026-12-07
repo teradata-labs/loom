@@ -111,8 +111,9 @@ func execWeaver(t *testing.T, tool *AgentManagementTool, action string, params m
 
 // A write action checks the name and the file, and then writes. A local
 // process that can write to the folder can put a symbolic link at the path
-// after the checks. The write must not leave the folder, whatever is at the
-// path when the write happens.
+// after the checks. The write must not follow such a link out of the
+// folder. (A hard link is a limit the write does not cover; see
+// configFile.writeOn.)
 //
 // Each case passes every check with no link at the path. The link is put
 // there by beforeWrite, immediately before the write. A link that leaves the

@@ -1000,8 +1000,9 @@ func (t *AgentManagementTool) writeAgentFile(name, yamlContent string, isUpdate 
 	}
 
 	// Write the file (0600 = owner: rw only) through an os.Root on dir
-	// (configFile.write), so the write cannot leave dir if the file was
-	// changed after the checks.
+	// (configFile.write), so a symbolic link put at the path after the
+	// checks cannot take the write out of dir. configFile.writeOn states
+	// the limits.
 	if t.beforeWrite != nil {
 		t.beforeWrite(filePath)
 	}
@@ -1101,8 +1102,9 @@ func (t *AgentManagementTool) writeWorkflowFile(name, yamlContent string, isUpda
 	}
 
 	// Write the file (0600 = owner: rw only) through an os.Root on dir
-	// (configFile.write), so the write cannot leave dir if the file was
-	// changed after the checks.
+	// (configFile.write), so a symbolic link put at the path after the
+	// checks cannot take the write out of dir. configFile.writeOn states
+	// the limits.
 	if t.beforeWrite != nil {
 		t.beforeWrite(filePath)
 	}
