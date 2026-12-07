@@ -1123,7 +1123,7 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	defer func() {
 		if span != nil {
 			endWeaveSpan(tracer, span, weaveErr)
-			s.RecordTraceSpan(span)
+			s.RecordTraceSpanContext(ctx, span)
 		}
 	}()
 
@@ -1349,7 +1349,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	defer func() {
 		if span != nil {
 			endWeaveSpan(tracer, span, weaveErr)
-			s.RecordTraceSpan(span)
+			s.RecordTraceSpanContext(ctx, span)
 		}
 	}()
 
