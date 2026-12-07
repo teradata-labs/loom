@@ -25,7 +25,7 @@ Loom's OTLP/HTTP exporter (`observability.mode: otel`) can send traces to [Arize
 - Export to a local Phoenix with `otlp_endpoint: http://127.0.0.1:6006/v1/traces`
 - Project routing through `otlp_headers.x-project-name`
 - A receiver test (`TestOTelTracerExportsToOTLPReceiver` in `pkg/observability/otel_test.go`) that checks the request path (the Phoenix path and a non-default one), the project header and the decoded span payload, and that `mode: none` sends nothing
-- Best-effort OTLP redaction and bounded redacted-preview helpers ([#643](https://github.com/teradata-labs/loom/issues/643)); existing agent and LLM preview call sites have not yet switched to those helpers
+- Best-effort OTLP redaction and bounded redacted-preview helpers ([#643](https://github.com/teradata-labs/loom/issues/643)). Agent and LLM previews (`message.preview`, `response.preview`, `recall.query`) and the `llm.thinking` and `turn.llm_response` event content redact before truncating; `query.preview` and the workflow prompt attributes still truncate first ([#725](https://github.com/teradata-labs/loom/issues/725))
 
 📋 Planned (Phoenix views that are not yet correct):
 - OpenInference span kinds and token counts, so Phoenix labels LLM, tool and agent spans ([#644](https://github.com/teradata-labs/loom/issues/644))
