@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -220,7 +221,11 @@ func TestIntentFailure_TracedAsFailedCall(t *testing.T) {
 			require.NotNil(t, failed, "read_b has a tool span")
 			assert.Equal(t, observability.StatusError, failed.Status.Code)
 			assert.Equal(t, "event_log_intent_failed", failed.Attributes["error.code"])
-			assert.Equal(t, "false", failed.Attributes["success"])
+			assert.Equal(t, false, failed.Attributes["success"], "success is a bool")
+			assert.Equal(t, "execute_tool", failed.Attributes["gen_ai.operation.name"])
+			out, _ := failed.Attributes["output.value"].(string)
+			assert.True(t, strings.HasPrefix(out, "error: event_log_intent_failed: "),
+				"the intent-failure settlement exports its structured error, got %q", out)
 			if parallel {
 				assert.Equal(t, true, failed.Attributes["dispatch.parallel"])
 				assert.Equal(t, 2, failed.Attributes["dispatch.group_size"])
