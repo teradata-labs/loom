@@ -15,29 +15,67 @@ package observability
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	oteltrace "go.opentelemetry.io/otel/trace"
+	"go.uber.org/zap"
 )
+
+// rootTraceIDOverrideKey carries a validated ContextWithTraceID override from
+// OTelTracer.StartSpan to loomIDGenerator for a root span.
+type rootTraceIDOverrideKey struct{}
+
+// loomIDGenerator is an sdktrace.IDGenerator that honors a valid 32-hex
+// ContextWithTraceID override on a root span without installing a synthetic
+// remote parent SpanContext. The SDK calls NewIDs only for spans without a
+// valid parent, so the override never splits a child from its parent's trace.
+type loomIDGenerator struct{}
+
+func (loomIDGenerator) NewIDs(ctx context.Context) (oteltrace.TraceID, oteltrace.SpanID) {
+	var tid oteltrace.TraceID
+	if override, ok := ctx.Value(rootTraceIDOverrideKey{}).(oteltrace.TraceID); ok && override.IsValid() {
+		tid = override
+	} else {
+		_, _ = rand.Read(tid[:])
+		if !tid.IsValid() {
+			tid[0] = 1
+		}
+	}
+	return tid, newRandomSpanID()
+}
+
+func (loomIDGenerator) NewSpanID(_ context.Context, _ oteltrace.TraceID) oteltrace.SpanID {
+	return newRandomSpanID()
+}
+
+func newRandomSpanID() oteltrace.SpanID {
+	var sid oteltrace.SpanID
+	_, _ = rand.Read(sid[:])
+	if !sid.IsValid() {
+		sid[0] = 1
+	}
+	return sid
+}
 
 // OTelTracer exports Loom spans to any OTLP HTTP endpoint.
 // It bridges Loom's internal span model to the OTel SDK, translating
 // attributes to GenAI semantic conventions on export.
 type OTelTracer struct {
-	provider    *sdktrace.TracerProvider
-	tracer      oteltrace.Tracer
-	activeSpans sync.Map // loom SpanID (string) → oteltrace.Span
-	privacy     PrivacyConfig
+	provider            *sdktrace.TracerProvider
+	tracer              oteltrace.Tracer
+	activeSpans         sync.Map // loom SpanID (string) → oteltrace.Span
+	privacy             PrivacyConfig
+	invalidOverrideOnce sync.Once
 }
 
 // NewOTelTracer creates a tracer that exports via OTLP HTTP.
@@ -85,6 +123,7 @@ func NewOTelTracer(cfg OTelConfig) (*OTelTracer, error) {
 		sdktrace.WithSpanProcessor(processor),
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithIDGenerator(loomIDGenerator{}),
 	)
 
 	return &OTelTracer{
@@ -97,14 +136,8 @@ func NewOTelTracer(cfg OTelConfig) (*OTelTracer, error) {
 // StartSpan creates a Loom span and a paired OTel span.
 // The Loom span is placed in the returned context for downstream context propagation.
 func (t *OTelTracer) StartSpan(ctx context.Context, name string, opts ...SpanOption) (context.Context, *Span) {
-	// Build Loom span — same logic as NoOpTracer to preserve context propagation.
-	traceID := uuid.New().String()
-	if override := traceIDFromContextOverride(ctx); override != "" {
-		traceID = override
-	}
+	// TraceID and SpanID are set from the exported OTel span below.
 	loomSpan := &Span{
-		TraceID:    traceID,
-		SpanID:     uuid.New().String(),
 		Name:       name,
 		StartTime:  time.Now(),
 		Attributes: make(map[string]interface{}),
@@ -113,11 +146,13 @@ func (t *OTelTracer) StartSpan(ctx context.Context, name string, opts ...SpanOpt
 		opt(loomSpan)
 	}
 
-	// Link to parent Loom span if present.
+	// Link to parent Loom span if present; otherwise honor a valid 32-hex
+	// ContextWithTraceID override, or record an invalid one on the root span.
 	otelCtx := ctx
 	if parent := SpanFromContext(ctx); parent != nil {
 		loomSpan.TraceID = parent.TraceID
 		loomSpan.ParentID = parent.SpanID
+		inheritParentSessionID(loomSpan, parent)
 		if len(parent.ResourceAttributes) > 0 && len(loomSpan.ResourceAttributes) == 0 {
 			loomSpan.ResourceAttributes = make(map[string]string, len(parent.ResourceAttributes))
 			for k, v := range parent.ResourceAttributes {
@@ -133,15 +168,55 @@ func (t *OTelTracer) StartSpan(ctx context.Context, name string, opts ...SpanOpt
 		} else if psc, ok := buildOTelSpanContext(parent.TraceID, parent.SpanID); ok {
 			otelCtx = oteltrace.ContextWithRemoteSpanContext(ctx, psc)
 		}
+	} else if override := traceIDFromContextOverride(ctx); override != "" {
+		if tid, err := oteltrace.TraceIDFromHex(strings.ToLower(override)); err == nil && tid.IsValid() {
+			// Drop any SDK span already in ctx so the SDK starts a true root
+			// and asks loomIDGenerator for its IDs.
+			otelCtx = oteltrace.ContextWithSpanContext(ctx, oteltrace.SpanContext{})
+			otelCtx = context.WithValue(otelCtx, rootTraceIDOverrideKey{}, tid)
+		} else {
+			t.invalidOverrideOnce.Do(func() {
+				zap.L().Debug("OTelTracer ignoring invalid ContextWithTraceID override; recording in loom.trace_id_override",
+					zap.String("trace_id_override", override))
+			})
+			loomSpan.SetAttribute("loom.trace_id_override", override)
+		}
 	}
 
 	otelCtx, otelSpan := t.tracer.Start(otelCtx, name,
 		oteltrace.WithTimestamp(loomSpan.StartTime),
 		oteltrace.WithSpanKind(spanKindFor(name)),
 	)
+
+	// Adopt the exported IDs so TraceIDFromContext, response trace IDs and
+	// late children (spans started after their parent ended, which take the
+	// buildOTelSpanContext path above) all name the trace the backend stores.
+	sc := otelSpan.SpanContext()
+	loomSpan.TraceID = sc.TraceID().String()
+	loomSpan.SpanID = sc.SpanID().String()
 	t.activeSpans.Store(loomSpan.SpanID, otelSpan)
 
 	return ContextWithSpan(otelCtx, loomSpan), loomSpan
+}
+
+// inheritParentSessionID copies the parent's session.id onto child when the
+// child has none. It reads the parent's atomically cached value (see
+// Span.SetAttribute), so it does not race with a concurrent SetAttribute on
+// the parent. A session.id set on the parent after the child started does not
+// reach the child.
+func inheritParentSessionID(child, parent *Span) {
+	if child == nil || parent == nil {
+		return
+	}
+	if child.sessionID.Load() != nil {
+		return
+	}
+	if _, has := child.Attributes[AttrSessionID]; has {
+		return
+	}
+	if sid := parent.sessionID.Load(); sid != nil && *sid != "" {
+		child.SetAttribute(AttrSessionID, *sid)
+	}
 }
 
 // EndSpan completes the span: calculates duration, applies privacy redaction,
@@ -210,11 +285,16 @@ func (t *OTelTracer) Shutdown(ctx context.Context) error {
 	return t.provider.Shutdown(ctx)
 }
 
-// buildOTelSpanContext constructs an OTel SpanContext from Loom UUID-based IDs.
+// buildOTelSpanContext constructs an OTel SpanContext from a parent span's
+// Loom IDs. StartSpan uses it only for a parent that is not active in this
+// tracer (one started by another tracer, or ended before the child started);
+// a parent that is active is linked through its live SDK span instead.
 //
-// Loom uses UUID strings (e.g. "550e8400-e29b-41d4-a716-446655440000").
-// A UUID stripped of dashes yields 32 hex chars = 16 bytes, exactly an OTel TraceID.
-// The SpanID uses the first 16 hex chars of the UUID = 8 bytes.
+// It accepts both ID forms a parent can carry: the 32-hex trace ID and 16-hex
+// span ID that OTelTracer adopts from the SDK, and the dashed UUIDs of the
+// other tracers (e.g. "550e8400-e29b-41d4-a716-446655440000"), which yield 32
+// hex chars once the dashes are removed. The span ID uses the first 16 hex
+// chars.
 func buildOTelSpanContext(loomTraceID, loomSpanID string) (oteltrace.SpanContext, bool) {
 	tHex := strings.ReplaceAll(loomTraceID, "-", "")
 	sHex := strings.ReplaceAll(loomSpanID, "-", "")
@@ -253,7 +333,17 @@ func redactOTelSpan(span *Span, cfg PrivacyConfig) *Span {
 		return span
 	}
 
-	redacted := *span
+	redacted := Span{
+		TraceID:            span.TraceID,
+		SpanID:             span.SpanID,
+		ParentID:           span.ParentID,
+		Name:               span.Name,
+		ResourceAttributes: span.ResourceAttributes,
+		StartTime:          span.StartTime,
+		EndTime:            span.EndTime,
+		Duration:           span.Duration,
+		Status:             span.Status,
+	}
 	redacted.Attributes = make(map[string]interface{}, len(span.Attributes))
 	for k, v := range span.Attributes {
 		redacted.Attributes[k] = v
