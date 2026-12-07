@@ -814,15 +814,20 @@ attributes and left values and event attributes unchanged. Hawk queries or
 dashboards that match on such values may see `[REDACTED]` where they saw the
 original text. Hawk does not apply the OTLP nested-value pass.
 
-The shipped entry points do not turn Hawk redaction on. `looms serve` and
+The shipped entry points do not turn Hawk's export pass on. `looms serve` and
 `looms workflow` with `mode: service`, the HITL command, and
 `NewAutoSelectTracer` in service mode without `AutoSelectConfig.Privacy`
 build `HawkConfig` with no `PrivacyConfig`, so `RedactCredentials` and
-`RedactPII` are both false and Hawk export from these binaries is not
-redacted (reconciling older architecture docs and deciding whether shipped
-Hawk entry points should enable `PrivacyConfig` is tracked in
-[#716](https://github.com/teradata-labs/loom/issues/716)). The Hawk behaviour
-described above applies only to code that sets `HawkConfig.Privacy` itself.
+`RedactPII` are both false and Hawk's export pass does not run (reconciling
+older architecture docs and deciding whether shipped Hawk entry points should
+enable `PrivacyConfig` is tracked in
+[#716](https://github.com/teradata-labs/loom/issues/716)). The record-time
+fields (`message.preview`, `response.preview`, `recall.query`, the
+`llm.thinking` event `content`, and `turn.llm_response` `response_preview`
+and `thinking`) are redacted before any tracer sees them, Hawk included.
+Every other attribute and the status message go to Hawk from these binaries
+unredacted, as on `main`. The Hawk export behaviour described above applies
+only to code that sets `HawkConfig.Privacy` itself.
 
 Value patterns include `name=value` and `name: value` pairs anywhere in text,
 including after an earlier `label:` clause (`auth failed: password=…`), and
@@ -852,7 +857,11 @@ span-end path. The closing parentheses kept after an unquoted credential
 value (`connect(password=…)`) are taken as one slice; building them one at a
 time made `password=x` followed by 100,000 `)` allocate about 10 GB.
 
-`AllowedAttributes` bypasses both rules for the named span or event attribute.
+`AllowedAttributes` bypasses both rules of the export-time pass for the named
+span or event attribute. Record-time previews are already redacted when they
+are written, so allow-listing a preview key does not export it unredacted
+(making record-time redaction follow `PrivacyConfig` is tracked in
+[#721](https://github.com/teradata-labs/loom/issues/721)).
 It is currently programmatic-only; exposing an allow-list key in `looms.yaml`
 is tracked in [#717](https://github.com/teradata-labs/loom/issues/717).
 Resource attributes are outside this pass. `looms serve` enables both flags;

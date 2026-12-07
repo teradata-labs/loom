@@ -99,11 +99,13 @@ type Span struct {
 	notRecorded bool
 }
 
-// IsRecording reports whether the tracer that made the span exports it. It is
-// false for a nil span and for spans from NoOpTracer. Use it to skip work that
-// only feeds exported attributes, such as the redacted content previews on LLM
-// and agent spans. A span that is also kept elsewhere (the server records its
-// Weave spans for GetTrace whatever the tracer) must not be gated on it.
+// IsRecording reports whether the span came from a tracer that keeps spans. It
+// is false only for nil spans and spans from NoOpTracer; a span that a later
+// filter drops (otlp_include_spans) or that a tracer stores rather than
+// exports still reports true. Use it to skip work that only feeds span
+// attributes, such as the redacted content previews on LLM and agent spans. A
+// span that is also kept elsewhere (the server records its Weave spans for
+// GetTrace whatever the tracer) must not be gated on it.
 func (s *Span) IsRecording() bool {
 	return s != nil && !s.notRecorded
 }
