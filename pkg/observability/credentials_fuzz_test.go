@@ -71,9 +71,11 @@ func FuzzRedactCredentialString(f *testing.F) {
 	f.Add(`{"credentials":[`)
 
 	const (
-		plantedSk      = "sk-plantedFuzzSecret1234567890abcdef"
-		plantedTvly    = "tvly-plantedFuzzSecret1234567890abcd"
-		plantedAKIA    = "AKIAIOSFODNN7EXAMPLE"
+		plantedSk   = "sk-plantedFuzzSecret1234567890abcdef"
+		plantedTvly = "tvly-plantedFuzzSecret1234567890abcd"
+		// Not the AWS documentation example key: seeds and corpus entries
+		// spell that one out, and the input guard below would skip them.
+		plantedAKIA    = "AKIAPLANTEDFUZZKEY12"
 		plantedBearer  = "plantedBearerToken1234567890"
 		plantedJSON    = "plantedJsonApiKey9876543210"
 		plantedEscaped = "plantedEscapedKeyValue9876543210"
