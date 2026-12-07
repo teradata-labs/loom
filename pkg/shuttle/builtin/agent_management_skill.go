@@ -9,8 +9,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/teradata-labs/loom/pkg/config"
@@ -167,6 +165,14 @@ func (t *AgentManagementTool) writeSkillFile(name, yamlContent string, isUpdate 
 	// Determine target directory
 	dir := config.GetLoomSubDir("skills")
 
+	// Construct file path: name must be one plain file name in dir, and
+	// not a link to a file outside dir. The check is before MkdirAll, so a
+	// refused name makes no folder.
+	filePath, perr := configWritePath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
+	}
+
 	// Ensure directory exists
 	// nosec G301 - Directory permissions 0750 (owner: rwx, group: r-x, other: none)
 	if err := os.MkdirAll(dir, 0750); err != nil {
@@ -179,13 +185,6 @@ func (t *AgentManagementTool) writeSkillFile(name, yamlContent string, isUpdate 
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
 	}
-
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
-	}
-	filePath := filepath.Join(dir, filename)
 
 	// Check if file exists (for create vs update)
 	_, err := os.Stat(filePath)

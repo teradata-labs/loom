@@ -16,6 +16,7 @@ package manager
 import (
 	"context"
 	"os"
+	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -302,10 +303,9 @@ func TestManager_Start_AlreadyStarted(t *testing.T) {
 
 // Integration test - requires npx
 func skipIfNoNPX(t *testing.T) {
-	if _, err := os.Stat("/usr/local/bin/npx"); os.IsNotExist(err) {
-		if _, err := os.Stat("/usr/bin/npx"); os.IsNotExist(err) {
-			t.Skip("npx not found - skipping integration test")
-		}
+	t.Helper()
+	if _, err := exec.LookPath("npx"); err != nil {
+		t.Skip("npx not found - skipping integration test")
 	}
 }
 
