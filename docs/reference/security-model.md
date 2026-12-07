@@ -197,6 +197,16 @@ turning off graph-memory extraction (`enable_extraction: false`) for it.
 `fleet_lesson_sharing`** (it is off by default), and should strip or ignore
 tool-supplied metadata keys at the adapter boundary.
 
+The same asymmetry applies to the caller-supplied transient tail
+(`WithTransientTail`): the tail rides a `<system-reminder>` message the model
+treats as harness state, so anything an embedding application puts in it
+carries that authority for the rest of the turn. Never forward untrusted data
+through it — tool output and user-supplied text belong in tool results, where
+the model reads them as data rather than as harness guidance. "For the rest
+of the turn" also covers what the model writes from it: the in-loop fold call
+carries the turn's pinned notes, and its reply becomes the stored summary, so
+a summary can restate tail content (see `docs/reference/transient-tail.md`).
+
 
 ## PostgreSQL Row-Level Security (RLS)
 

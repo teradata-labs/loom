@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,10 +36,14 @@ import (
 )
 
 // summaryState is L2 — the session summary: ONE cumulative text, persisted as
-// version rows; the newest version is the summary (HLD §2, §5.4).
+// version rows; the newest version is the summary (HLD §2, §5.4). labels is
+// the join (labelJoin, default per WithLabelJoin's doc) of the labels of every
+// message the summary replaced; it rides the summary message the compile
+// emits, and the fold snapshot restores it after a restart.
 type summaryState struct {
-	n    int
-	text string
+	n      int
+	text   string
+	labels map[string]string
 }
 
 // summaryRowPrefix opens the compiled summary row; the trigger's estimate
@@ -115,9 +120,13 @@ func (sm *SegmentedMemory) compilePrefixLocked(msgs []Message, t int64, fingerpr
 	// lastStable/till-NOW markers like any other row, and a fold invalidates
 	// from HERE down — ROM and the tool schemas stay cached across folds.
 	if sm.summary.text != "" {
+		// The replaced messages' labels ride the summary message (WithMessageLabeler).
 		push(Message{Role: "user",
 			Content: summaryRowPrefix + sm.summary.text +
-				"\n\nExact values quoted in this summary (expected outputs, literals, paths, interfaces) are unverified — the summary may restate them imprecisely. Before relying on one, read it from its source.\n</system-reminder>"})
+				"\n\nExact values quoted in this summary (expected outputs, literals, paths, interfaces) are unverified — the summary may restate them imprecisely. Before relying on one, read it from its source.\n</system-reminder>",
+			// Cloned: the compiled row must not alias the live summary's map
+			// — a reader that mutates it would corrupt the summary itself.
+			Labels: maps.Clone(sm.summary.labels)})
 	}
 
 	// Render cases + pair atomicity. Track the message cache breakpoint: the
@@ -146,6 +155,10 @@ func (sm *SegmentedMemory) compilePrefixLocked(msgs []Message, t int64, fingerpr
 			seen++
 		}
 		r := sm.renderLocked(m, t)
+		// Cloned: the compiled row must not alias the live row's Labels — a
+		// reader that mutates one (Session.GetMessages / GetMessagesForLLM)
+		// would change live state, and the next fold would persist the edit.
+		r.Labels = maps.Clone(r.Labels)
 		if prefix != nil && m.Role == "assistant" && len(m.ThinkingBlocks) > 0 && r.ThinkingBlocks == nil &&
 			sm.thinkingPrefixMatchesLocked(m, prefix) {
 			// A settled turn keeps its thinking blocks while everything before
@@ -1130,11 +1143,29 @@ func (sm *SegmentedMemory) foldLocked(ctx context.Context, b int64) bool {
 
 	n1 := sm.summary.n + 1
 
+	// The replaced messages' labels ride the summary (WithMessageLabeler):
+	// joined over the region in context order, on top of the summary's own
+	// labels, so a label survives every fold that drops its message. The join
+	// persists in the fold snapshot, so a restored summary carries its labels
+	// too.
+	joined := sm.joinLabelsLocked(sm.summary.labels, region)
+
 	// One transaction: the version insert and the region's folded flags
 	// (§5.4.6). A failed insert fails the step — never a fold that evaporates
-	// on reload.
+	// on reload. The summary's labels ride the snapshot only on stores that
+	// implement the optional LabeledFoldStorage interface (WithMessageLabeler);
+	// on a plain store the loss is logged and spanned, never silent.
 	if sm.sessionStore != nil && sm.sessionID != "" {
-		if err := sm.sessionStore.FoldMessages(ctx, sm.sessionID, seqs, n1, newText); err != nil {
+		var err error
+		if lbs, ok := sm.sessionStore.(LabeledFoldStorage); ok {
+			err = lbs.FoldMessagesWithLabels(ctx, sm.sessionID, seqs, n1, newText, joined)
+		} else {
+			err = sm.sessionStore.FoldMessages(ctx, sm.sessionID, seqs, n1, newText)
+			if err == nil && len(joined) > 0 {
+				sm.reportFoldLabelsDropped(ctx, "releasePressure", n1, joined)
+			}
+		}
+		if err != nil {
 			zap.L().Error("releasePressure: fold persist failed",
 				zap.String("session_id", sm.sessionID),
 				zap.Int64("boundary_turn", b),
@@ -1158,7 +1189,7 @@ func (sm *SegmentedMemory) foldLocked(ctx context.Context, b int64) bool {
 	// the folded region from L1 — the recompile that follows must see
 	// post-stage state without a re-read (folded rows are filtered at the
 	// database read on reload).
-	sm.summary = summaryState{n: n1, text: newText}
+	sm.summary = summaryState{n: n1, text: newText, labels: joined}
 	remaining := make([]Message, 0, len(protected)+len(sm.contextMessages)-count)
 	remaining = append(remaining, protected...)
 	remaining = append(remaining, sm.contextMessages[count:]...)
@@ -1395,9 +1426,16 @@ func (sm *SegmentedMemory) noteFoldedSkillsLocked(region, stays []Message, text 
 // the same text was already pinned since the turn's last new row, which is the
 // resend of a refused call. The same text on a later step is a new event (a
 // tool added again after relief removed it) and is sent again.
+//
+// Tail marks the caller transient tail (WithTransientTail): live state the
+// agent samples on every provider call. The request only grows within a turn
+// (PinTurnNotes), so it is not re-sent per call: a call whose tail equals the
+// turn's latest pinned tail adds no note, a changed value pins a new one, and
+// earlier values stay visible until the turn settles.
 type TurnReminder struct {
 	Kind string
 	Text string
+	Tail bool
 }
 
 // Reminder kinds the agent sends at most once per turn (TurnReminder.Kind).
@@ -1411,6 +1449,9 @@ const (
 // its text. A kind is matched against the whole turn, an event note only
 // against the notes pinned since the last new row (unsentRemindersLocked).
 func (r TurnReminder) key() string {
+	if r.Tail {
+		return "tail:" + r.Text
+	}
 	if r.Kind != "" {
 		return "kind:" + r.Kind
 	}
@@ -1420,20 +1461,38 @@ func (r TurnReminder) key() string {
 // unsentRemindersLocked returns the reminders of rs, trimmed, that turn t
 // has not sent yet, each key once: a status kind sent anywhere in the turn is
 // skipped, an event note only when a note pinned since the last new row
-// (same arrivals) carries the same text. Must hold lock.
+// (same arrivals) carries the same text. The caller tail (TurnReminder.Tail)
+// is skipped while it equals the turn's latest pinned tail (TurnReminder doc).
+// Must hold lock.
 func (sm *SegmentedMemory) unsentRemindersLocked(t int64, rs []TurnReminder) []TurnReminder {
+	notes := sm.turnNotesLocked(t)
 	sent := make(map[string]bool)
-	for _, n := range sm.turnNotesLocked(t) {
+	for _, n := range notes {
 		for _, k := range n.keys {
 			if strings.HasPrefix(k, "kind:") || n.arrivals == sm.arrivals {
 				sent[k] = true
 			}
 		}
 	}
+	latestTail := ""
+	for i := len(notes) - 1; i >= 0; i-- {
+		for _, k := range notes[i].keys {
+			if strings.HasPrefix(k, "tail:") {
+				latestTail = strings.TrimPrefix(k, "tail:")
+				break
+			}
+		}
+		if latestTail != "" {
+			break
+		}
+	}
 	var out []TurnReminder
 	for _, r := range rs {
 		r.Text = strings.TrimSpace(r.Text)
 		if r.Text == "" || sent[r.key()] {
+			continue
+		}
+		if r.Tail && r.Text == latestTail {
 			continue
 		}
 		sent[r.key()] = true
@@ -1463,6 +1522,52 @@ func (sm *SegmentedMemory) SetTransientTail(reminders ...TurnReminder) {
 	sm.transientTail = systemReminderContent(reminderTexts(pending)...)
 }
 
+// transientTailBudgetBytes returns the bytes the caller-tail size budget must
+// cover at the sample check: every tail value pinned so far this turn, plus
+// the sampled text when it is not already the turn's latest pinned tail (an
+// unchanged value adds no note — TurnReminder.Tail — so it would be counted
+// twice otherwise).
+func (sm *SegmentedMemory) transientTailBudgetBytes(sample string) int {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	notes := sm.turnNotesLocked(sm.currentTurnLocked())
+	for i := len(notes) - 1; i >= 0; i-- {
+		for _, k := range notes[i].keys {
+			if strings.HasPrefix(k, "tail:") {
+				if sample == strings.TrimPrefix(k, "tail:") {
+					return sm.turnTailPinnedBytes // already pinned: no new bytes
+				}
+				break
+			}
+		}
+	}
+	return sm.turnTailPinnedBytes + len(sample)
+}
+
+// tailTokens returns the token count the estimate itself gives s — how the
+// relief accounting counts a tail (accurateTokensLocked's pending-tail term).
+func (sm *SegmentedMemory) tailTokens(s string) int {
+	if s == "" {
+		return 0
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	tc := sm.tokenCounter
+	if tc == nil {
+		tc = GetTokenCounter()
+	}
+	return sm.msgTokensLocked(tc, &Message{Role: "user", Content: s})
+}
+
+// reliefTargetTokens returns the mark the recovery pass sheds to (the LWM at
+// the recovery penalty) — the target a pending tail must be measured against
+// when deciding whether relief can ever make room for it.
+func (sm *SegmentedMemory) reliefTargetTokens(penalty int) int {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.releaseMarkLocked(penalty)
+}
+
 // turnNote is one reminder message sent on a provider call of turn (PinTurnNotes).
 type turnNote struct {
 	turn    int64
@@ -1476,9 +1581,9 @@ type turnNote struct {
 
 // PinTurnNotes records the reminders the agent is about to send on a
 // provider call. Reminders the turn already sent are skipped (TurnReminder:
-// a status kind once per turn, an event note once per step), and the rest
-// become one <system-reminder> user message that compile emits at this
-// position for the rest of the turn.
+// a status kind once per turn, an event note once per step, the caller tail
+// once per distinct value), and the rest become one <system-reminder> user
+// message that compile emits at this position for the rest of the turn.
 //
 // The reminder can't be a tail that each call appends and the next one
 // drops: the model's thinking blocks of this turn were written after it, and
@@ -1490,16 +1595,21 @@ type turnNote struct {
 // written after them from being replayed.
 //
 // It also clears the pending tail (SetTransientTail): once pinned, the notes
-// are counted as compiled messages.
-func (sm *SegmentedMemory) PinTurnNotes(reminders ...TurnReminder) {
+// are counted as compiled messages. Returns the reminders it pinned — nil
+// when every reminder was already sent or skipped this turn.
+func (sm *SegmentedMemory) PinTurnNotes(reminders ...TurnReminder) []TurnReminder {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.transientTail = ""
 	t := sm.currentTurnLocked()
 	sm.turnNotes = sm.turnNotesLocked(t)
+	if len(sm.turnNotes) == 0 {
+		// First pin of the turn: the caller-tail byte counter restarts.
+		sm.turnTailPinnedBytes = 0
+	}
 	fresh := sm.unsentRemindersLocked(t, reminders)
 	if len(fresh) == 0 {
-		return
+		return nil
 	}
 	after := 0
 	for i := range sm.contextMessages {
@@ -1510,6 +1620,12 @@ func (sm *SegmentedMemory) PinTurnNotes(reminders ...TurnReminder) {
 	keys := make([]string, len(fresh))
 	for i, r := range fresh {
 		keys[i] = r.key()
+		if r.Tail {
+			// Counted against the agent's tail size budget
+			// (transientTailBudgetBytes): a turn whose tail changes every
+			// call accumulates note by note until the budget stops it.
+			sm.turnTailPinnedBytes += len(r.Text)
+		}
 	}
 	sm.turnNotes = append(sm.turnNotes, turnNote{
 		turn:     t,
@@ -1518,6 +1634,7 @@ func (sm *SegmentedMemory) PinTurnNotes(reminders ...TurnReminder) {
 		content:  systemReminderContent(reminderTexts(fresh)...),
 		arrivals: sm.arrivals,
 	})
+	return fresh
 }
 
 // turnNotesLocked returns the pinned notes of turn t, in the order they were
@@ -1551,12 +1668,155 @@ func (sm *SegmentedMemory) SetSkillDeactivationHook(fn func(sessionID, skillName
 	sm.skillDeactivation = fn
 }
 
-// setSummary installs a restored summary version (reload, HLD §8).
-func (sm *SegmentedMemory) setSummary(n int, text string) {
+// SetMessageLabeler wires the per-message labeler (WithMessageLabeler): fn
+// runs at the arrival seam and on the restore replay, and its result is
+// stored on the message entering L1.
+func (sm *SegmentedMemory) SetMessageLabeler(fn func(*Message) map[string]string) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	sm.summary = summaryState{n: n, text: text}
+	sm.messageLabeler = fn
+}
+
+// SetLabelJoin wires the join used when a fold's summary replaces labelled
+// messages. Nil restores the default (per key, every distinct value sorted
+// and escape-comma-joined: backslash and comma escaped, so a consumer decodes
+// a joined value by splitting on unescaped commas and unescaping each part —
+// SplitJoinedLabel). A join must not modify its inputs.
+func (sm *SegmentedMemory) SetLabelJoin(fn func(a, b map[string]string) map[string]string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.labelJoin = fn
+}
+
+// setSummary installs a restored summary version (reload, HLD §8).
+func (sm *SegmentedMemory) setSummary(n int, text string, labels map[string]string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.summary = summaryState{n: n, text: text, labels: labels}
 	sm.cachedL2Tokens = sm.tokenCounter.CountTokens(text)
 	sm.updateTokenCount()
 	sm.tokenCountDirty = false
+}
+
+// defaultLabelJoin is WithLabelJoin's default: for each key present in either
+// map, every distinct value is kept, sorted and joined into the key's single
+// output value. Values are opaque — nothing inside a value is a separator.
+// The output encodes the set so it decodes unambiguously: each value with
+// backslash and comma escaped, the values comma-joined (decodeLabelParts is
+// the inverse). The first argument is this join's own previous output, so its
+// values are decoded before the union — repeated folds stay one flat sorted
+// set; the second argument carries raw message values, which are taken
+// atomically. Nil maps join as empty maps. It always returns a freshly built
+// map — never one of its inputs.
+func defaultLabelJoin(a, b map[string]string) map[string]string {
+	vals := make(map[string]map[string]bool, len(a)+len(b))
+	add := func(k, v string) {
+		set := vals[k]
+		if set == nil {
+			set = make(map[string]bool)
+			vals[k] = set
+		}
+		set[v] = true
+	}
+	for k, v := range a {
+		for _, part := range decodeLabelParts(v) {
+			add(k, part)
+		}
+	}
+	for k, v := range b {
+		add(k, v)
+	}
+	if len(vals) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(vals))
+	for k, set := range vals {
+		parts := make([]string, 0, len(set))
+		for p := range set {
+			parts = append(parts, p)
+		}
+		sort.Strings(parts)
+		out[k] = encodeLabelParts(parts)
+	}
+	return out
+}
+
+// encodeLabelParts renders one key's distinct values as the default join's
+// output: each value with backslash and comma escaped, the values
+// comma-joined in the given order.
+func encodeLabelParts(parts []string) string {
+	enc := make([]string, len(parts))
+	for i, p := range parts {
+		p = strings.ReplaceAll(p, `\`, `\\`)
+		p = strings.ReplaceAll(p, `,`, `\,`)
+		enc[i] = p
+	}
+	return strings.Join(enc, ",")
+}
+
+// decodeLabelParts splits a value the default join wrote back into the
+// distinct values it holds: split on unescaped commas, then unescape each
+// part. A plain value without backslashes or commas round-trips to itself.
+func decodeLabelParts(v string) []string {
+	var parts []string
+	var cur strings.Builder
+	for i := 0; i < len(v); i++ {
+		switch c := v[i]; {
+		case c == '\\' && i+1 < len(v):
+			i++
+			cur.WriteByte(v[i]) // \X stands for X: the escaped char itself
+		case c == ',':
+			parts = append(parts, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	return append(parts, cur.String())
+}
+
+// SplitJoinedLabel decodes one joined label value the default label join
+// (WithLabelJoin) wrote, back into the distinct values it holds: split on
+// unescaped commas, then unescape each part (a part's `\,` is a comma, `\\`
+// a backslash). A plain value without backslashes or commas round-trips to
+// itself. Consumers of a stored summary's label values call this instead of
+// splitting on "," — a raw split mangles every value that contains a comma.
+func SplitJoinedLabel(v string) []string {
+	return decodeLabelParts(v)
+}
+
+// reportFoldLabelsDropped makes a plain store's dropped summary labels
+// visible: the fold succeeded, but a restore will come back without them
+// (LabeledFoldStorage). path names the fold path that hit it (releasePressure
+// or inloopFold).
+func (sm *SegmentedMemory) reportFoldLabelsDropped(ctx context.Context, path string, n int, joined map[string]string) {
+	zap.L().Warn(path+": store does not persist fold summary labels",
+		zap.String("session_id", sm.sessionID),
+		zap.Int("version", n),
+		zap.Int("label_keys", len(joined)))
+	_, span := sm.tracer.StartSpan(ctx, "memory.fold_labels_dropped")
+	span.SetAttribute("labels_persisted", "false")
+	span.SetAttribute("label_keys", len(joined))
+	sm.tracer.EndSpan(span)
+}
+
+// joinLabelsLocked folds a label-map sequence into one with the configured
+// join (defaultLabelJoin when none is set), in the given order — the caller
+// passes the replaced region in context order. Unlabelled messages are
+// skipped. The base is cloned first: a join must never receive the live
+// summary map, so a fold whose persist fails leaves it untouched, and no
+// result aliases an input. Must hold lock.
+func (sm *SegmentedMemory) joinLabelsLocked(base map[string]string, msgs []Message) map[string]string {
+	join := sm.labelJoin
+	if join == nil {
+		join = defaultLabelJoin
+	}
+	out := maps.Clone(base)
+	for i := range msgs {
+		if len(msgs[i].Labels) == 0 {
+			continue
+		}
+		out = join(out, msgs[i].Labels)
+	}
+	return out
 }

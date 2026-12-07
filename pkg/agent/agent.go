@@ -209,6 +209,18 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	// existing deactivation path plus the per-session tool ledger.
 	a.memory.SetSkillDeactivationHook(a.deactivateSkillForFold)
 
+	// Per-message labels (WithMessageLabeler / WithLabelJoin): wired here, not
+	// at option time, so the labeler lands on the memory that survives a later
+	// WithMemory. Rides messages through compaction (the fold summary carries
+	// the replaced labels' join) and replay (the restore path re-runs the
+	// labeler where each row re-enters the context).
+	if a.messageLabeler != nil {
+		a.memory.SetMessageLabeler(a.messageLabeler)
+	}
+	if a.labelJoin != nil {
+		a.memory.SetLabelJoin(a.labelJoin)
+	}
+
 	// Initialize shared memory store for large tool results (#2: Persistent Global Storage)
 	// Use global singleton so references work across agent instances and survive restarts.
 	// The global store provides:
@@ -580,6 +592,56 @@ func WithMemory(memory *Memory) Option {
 	}
 }
 
+// WithMessageLabeler sets a per-message labeler. The agent calls fn once when
+// a message enters a session's context — arrival, or the restore replay that
+// rebuilds one after a restart — and stores the returned map on the message.
+// A message that already carries Labels passes through untouched: fn runs
+// only when msg.Labels is nil, at arrival and on replay. fn runs while
+// Session.AddMessage holds the session lock and SegmentedMemory.AddMessage
+// holds the memory lock; it must not call back into the session or the
+// memory — that deadlocks. Label values are opaque: nothing in the agent
+// interprets them. Labels are applied by segmented memory and appear on the
+// compiled context (GetMessages/GetMessagesForLLM with segmented memory);
+// Session.Messages, FindMessage and a session without segmented memory carry
+// none. When a compaction summary replaces labelled messages,
+// their labels ride the summary message joined by WithLabelJoin. The
+// summary's labels survive a restore only on session stores that implement
+// the optional agent.LabeledFoldStorage interface; on a plain store the fold
+// logs and spans the loss (labels_persisted=false). Row labels themselves are
+// never persisted: on a restore the labeler runs again, so a caller-set
+// Labels map does not survive unless a deterministic labeler recomputes it.
+// Restart-stable labels are guaranteed only for a labeler reading Role,
+// Content, ToolCalls and ToolUseID: TaskID, SessionContext and sub-second
+// Timestamp differ between a live row and the row a restore returns (and
+// between stores), so a labeler reading them can label the same message
+// differently after a restart.
+func WithMessageLabeler(fn func(msg *Message) map[string]string) Option {
+	return func(a *Agent) {
+		a.messageLabeler = fn
+	}
+}
+
+// WithLabelJoin sets the join used when a compaction summary replaces
+// labelled messages: fn is applied pairwise over the replaced messages'
+// labels, in context order. When unset, a default join is used: for each key
+// present in either map, every distinct value is kept, sorted and
+// comma-joined — each value's comma and backslash escaped (`\,`, `\\`) in the
+// output, so a value containing a comma survives the fold intact (the stored
+// summary value decodes back to its distinct values; agent.SplitJoinedLabel
+// is the decoder). A join must not modify
+// its inputs: the fold clones the live summary's labels before the first
+// call, but a join that mutates the message maps it receives, or stores and
+// later mutates its own result, corrupts state the summary shares by
+// reference. A summary's stored values were written by the join in effect
+// when it folded: the default join reads the previous summary value as its
+// own output, so switching joins mid-session hands the other join's values
+// to the new one as opaque strings.
+func WithLabelJoin(fn func(a, b map[string]string) map[string]string) Option {
+	return func(a *Agent) {
+		a.labelJoin = fn
+	}
+}
+
 // WithSharedMemory sets the SharedMemoryStore for large tool result storage.
 // This enables agents to store and reference large tool outputs efficiently.
 func WithSharedMemory(sharedMemory interface{}) Option {
@@ -817,6 +879,58 @@ func WithSkillTaskEmitter(e *skilltasks.Emitter) Option {
 func WithEventLog(store eventlog.EventLogStore) Option {
 	return func(a *Agent) {
 		a.eventLog = store
+	}
+}
+
+// WithUnknownOutcomePolicy sets what ResumeSession does with a call whose
+// outcome is unknown (intent recorded, no result). The default stops with an
+// ExecutionGap for an operator to resolve; UnknownOutcomeFail lets the turn go
+// on with a failed result that says the outcome is unknown.
+func WithUnknownOutcomePolicy(p UnknownOutcomePolicy) Option {
+	return func(a *Agent) {
+		a.unknownOutcome = p
+	}
+}
+
+// WithTransientTail lets the embedding application add live state to every
+// provider call. fn runs once per provider call — the conversation loop's
+// send of an iteration and the budget-exhausted synthesis call — once for
+// both the ReleasePressure relief estimate and the request build, so the
+// estimate counts the value the request carries; a recovery resend of the
+// same call reuses the value. Its trimmed output rides a <system-reminder>
+// user message after the turn's built-in notes. With segmented memory it is
+// pinned with those notes (PinTurnNotes) for the rest of the turn — inside
+// the thinking fingerprint, like the built-in notes, so a later call never
+// drops what an earlier one sent. The request only grows within a turn
+// (preserved thinking), so the tail is not re-sent per call: a call whose
+// tail equals the turn's latest pinned tail adds no note, a changed value
+// pins a new one, and earlier values stay visible until the turn settles.
+// Without segmented memory the tail joins the trailing reminder message on a
+// copy, as before. Empty output adds nothing; a nil fn is the same as not
+// setting the option.
+//
+// fn must be safe for concurrent use: one agent may run it for several
+// sessions at once, and session.SessionIDFromContext(ctx) identifies the
+// session a call serves. The tail is harness-authority text — it rides a
+// <system-reminder> message the model treats as harness state — so never put
+// untrusted data in it. With the option on, every turn pins at least one
+// note: a note holds the cross-turn message breakpoint at the turn's first
+// note, and settled-turn thinking blocks written after a note are not
+// replayed once the turn settles (the note is gone), so the settled-turn
+// thinking replay stays off for every turn of such a session. That
+// breakpoint is the cross-turn cache cost: each turn's first provider call
+// re-bills the previous turn's post-user traffic (tool output, replies) as
+// fresh input — a cost that does not shrink with the tail. And "never
+// stored" covers the tail message, not what the model writes from it: the
+// in-loop fold call carries the turn's pinned notes, and its reply becomes
+// the stored summary, so a summary may restate tail content (see
+// docs/reference/transient-tail.md). The
+// ReleasePressure relief estimate counts the tail while it is pending
+// (SetTransientTail) and, once pinned, as a compiled message; the recovery
+// resend carries it again: keep it small.
+func WithTransientTail(fn func(ctx context.Context) string) Option {
+	return func(a *Agent) {
+		a.transientTail = fn
 	}
 }
 
@@ -2960,13 +3074,27 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		// advertised tool schemas — the provider tools parameter as built — are
 		// part of the compiled artifact and feed releasePressure's estimate.
 		// Recomputed per provider call, which covers every registration change.
+		// The caller tail is sampled once per provider call and read by both
+		// the relief estimate and the request build (review round 3, F7): the
+		// estimate must count the value the request carries. A recovery
+		// resend of the same call reuses the value.
+		var tail string
+		if a.transientTail != nil {
+			tail = strings.TrimSpace(a.transientTail(ctx))
+			// The tail rides every send of the turn and relief cannot shed
+			// it, so an oversized one fails the turn before anything is
+			// sent: no provider call, no relief, history untouched.
+			if err := a.checkTransientTail(ctx, session, tail); err != nil {
+				return nil, err
+			}
+		}
 		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
 			a.setAdvertisedTools(segMem, tools)
 			// The reminders known before relief runs: the recall note, the soft
-			// reminders and the repeat hint. Reminders the turn already sent are
-			// compiled or not sent again; the rest count as the pending tail
-			// until sendChat pins them.
-			segMem.SetTransientTail(reminders...)
+			// reminders, the repeat hint and the caller tail. Reminders the
+			// turn already sent are compiled or not sent again; the rest count
+			// as the pending tail until sendChat pins them.
+			segMem.SetTransientTail(append(reminders[:len(reminders):len(reminders)], TurnReminder{Tail: true, Text: tail})...)
 		}
 
 		// Mutation-debug: the per-session tool projection about to be advertised
@@ -3008,15 +3136,26 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		// replayed thinking block whose preceding messages changed). A
 		// reminder the turn already sent is not sent again (TurnReminder).
 		// Both the normal send and the recovery resend go through here.
-		// Without segmented memory the notes ride a trailing message on a copy
-		// (withSystemReminder).
+		// Without segmented memory the notes and a caller-supplied transient
+		// tail (WithTransientTail) ride a trailing message on a copy
+		// (withSystemReminder), the tail joined after the notes. With
+		// segmented memory the tail is pinned with the notes, so it stays in
+		// place for the rest of the turn like they do — once per distinct
+		// value: a call whose tail equals the turn's latest pinned tail adds
+		// no note, a changed value pins a new one (TurnReminder.Tail).
 		withReminder := func(msgs []Message, toolNote string) []Message {
 			rs := append(reminders[:len(reminders):len(reminders)], TurnReminder{Text: toolNote})
 			if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
-				segMem.PinTurnNotes(rs...)
+				fresh := segMem.PinTurnNotes(append(rs, TurnReminder{Tail: true, Text: tail})...)
+				if tailPinned(fresh) {
+					span.AddEvent("transient_tail.added", map[string]interface{}{"bytes": len(tail)})
+				}
 				return session.GetMessages()
 			}
-			return withSystemReminder(msgs, reminderTexts(rs)...)
+			if tail != "" {
+				span.AddEvent("transient_tail.added", map[string]interface{}{"bytes": len(tail)})
+			}
+			return withSystemReminder(msgs, append(reminderTexts(rs), tail)...)
 		}
 
 		// sendChat is the one provider call of this iteration. With
@@ -3115,16 +3254,34 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 			llmResp = &LLMResponse{Content: scripted, StopReason: "end_turn"}
 			providerCalled = false
 		} else {
-			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.llm.Model()); intentErr != nil {
+			// The intent is stamped with the turn it answers — the Turn of the
+			// opening user message captured at the Chat-entry persist site and
+			// carried on the concrete agentContext. The replay gate compares
+			// it against the session's tail, so a response recorded for one
+			// turn is never replayed as the answer to a later one. Asserting
+			// rather than widening the public Context contract.
+			turnAnswered := int64(0)
+			if tc, ok := ctx.(taskTurnContext); ok {
+				turnAnswered = tc.TurnIndex()
+			}
+			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.llm.Model(), turnAnswered); intentErr != nil {
 				return nil, fmt.Errorf("recording LLM call intent: %w", intentErr)
 			}
 			llmResp, err = sendChat(tools)
 			if err == nil {
-				a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+				if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
+					return nil, recErr
+				}
 			}
 		}
 		if err != nil && errors.Is(err, llm.ErrContextTooLong) {
 			if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
+				// The tail is the one input relief can never shed; when it
+				// alone already exceeds the mark relief sheds to, the pass
+				// is hopeless — keep every row and fail the turn.
+				if rerr := a.tailBlocksRelief(ctx, session, segMem, tail); rerr != nil {
+					return nil, rerr
+				}
 				_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
 				zap.L().Info("context too long: relief pass complete, resending once",
 					zap.String("session_id", session.ID),
@@ -3146,7 +3303,9 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 				// the result.
 				llmResp, err = sendChat(tools)
 				if err == nil {
-					a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+					if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
+						return nil, recErr
+					}
 				}
 				// Still refused, and the step in flight has results: they are
 				// what does not fit, and no relief may remove them. They are
@@ -3285,6 +3444,16 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 							"threshold":          threshold,
 						})
 						span.RecordError(err)
+
+						// The response was recorded, but its truncated calls are
+						// refused here and the assistant message is never
+						// appended: drop the recorded step, so a resume cannot
+						// replay a batch the breaker refused to run. Every other
+						// exit between recordLLMResult and the append leaves
+						// nothing replayable — they run only when the send
+						// itself failed, so the log holds an intent without a
+						// result, which is never a replay candidate.
+						a.pruneStepIfResolved(ctx, session.ID, thisStep, true)
 
 						// The output-token CB error propagates on the existing
 						// recoverable channel WITHOUT touching context — a CB
@@ -4127,6 +4296,18 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 	}
 }
 
+// tailPinned reports whether the reminders PinTurnNotes just pinned include
+// the caller tail (TurnReminder.Tail) — the tail text was newly pinned this
+// call, not skipped as the turn's latest pinned tail.
+func tailPinned(fresh []TurnReminder) bool {
+	for _, r := range fresh {
+		if r.Tail {
+			return true
+		}
+	}
+	return false
+}
+
 // synthesizeFinalResponse makes the final tool-free LLM call after the
 // conversation loop exhausts its turn/execution budget, so the agent yields
 // meaningful output instead of a generic limit error. Moved verbatim from
@@ -4146,25 +4327,57 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, memoryNot
 	// exactly when the loop ran out of budget — the turn is at its largest —
 	// so it gets the same handling as a loop send: advertise no tool bytes
 	// (this call carries none), and on a provider refusal shed and resend once.
+	//
+	// The caller tail is sampled once for this call — the relief estimate and
+	// the request build read the same value, and the relief-resend reuses it
+	// (review round 3, F7).
+	var tail string
+	if a.transientTail != nil {
+		tail = strings.TrimSpace(a.transientTail(ctx))
+		// The same size budget as a loop send: the synthesis call is the
+		// turn's largest, and a tail over the budget fails the turn before
+		// this send is made (checkTransientTail).
+		if err := a.checkTransientTail(ctx, session, tail); err != nil {
+			return nil, err
+		}
+	}
 	segMem, _ := session.SegmentedMem.(*SegmentedMemory)
 	if segMem != nil {
 		a.setAdvertisedTools(segMem, nil)
-		segMem.SetTransientTail(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote})
+		segMem.SetTransientTail(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote}, TurnReminder{Tail: true, Text: tail})
 	}
 	// The loop ends here when the last step used up the tool budget, so this
 	// send can carry that step's results: the same check as a loop send.
 	a.fitStepToWindow(ctx, session, "step_results_too_large_at_synthesis", 0, nil, turnCount)
 	// The recall note was pinned by the loop's first call; pinning again is a
-	// no-op then, and pins it here when the loop never sent it.
+	// no-op then, and pins it here when the loop never sent it. The caller-
+	// supplied transient tail (WithTransientTail) rides this call too — it
+	// writes the final answer — pinned with the notes like the loop's
+	// withReminder does, so it stays in place for the rest of the turn; a tail
+	// equal to the turn's latest pinned tail adds no note (TurnReminder.Tail).
 	synthesisMessages := func() []Message {
 		if segMem != nil {
-			segMem.PinTurnNotes(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote})
+			fresh := segMem.PinTurnNotes(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote}, TurnReminder{Tail: true, Text: tail})
+			if span := observability.SpanFromContext(ctx); span != nil && tailPinned(fresh) {
+				span.AddEvent("transient_tail.added", map[string]interface{}{"bytes": len(tail)})
+			}
 			return session.GetMessages()
 		}
-		return withSystemReminder(session.GetMessages(), memoryNote)
+		if tail != "" {
+			if span := observability.SpanFromContext(ctx); span != nil {
+				span.AddEvent("transient_tail.added", map[string]interface{}{"bytes": len(tail)})
+			}
+		}
+		return withSystemReminder(session.GetMessages(), memoryNote, tail)
 	}
 	finalResp, err := a.chatWithRetry(ctx, synthesisMessages(), nil)
 	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil {
+		// Same rule as the loop's refusal: when the tail alone exceeds the
+		// mark relief sheds to, the pass is hopeless — keep every row and
+		// fail the turn.
+		if rerr := a.tailBlocksRelief(ctx, session, segMem, tail); rerr != nil {
+			return nil, rerr
+		}
 		_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
 		zap.L().Info("context too long at synthesis: relief pass complete, resending once",
 			zap.String("session_id", session.ID),
@@ -4686,7 +4899,7 @@ func withSystemReminder(msgs []Message, notes ...string) []Message {
 // session holds the current turn's pinned reminders until the next turn, so a
 // reader that shows the conversation leaves these rows out.
 func IsSystemReminder(m Message) bool {
-	return m.Role == "user" && strings.HasPrefix(m.Content, "<system-reminder>\n")
+	return m.Role == "user" && strings.HasPrefix(m.Content, types.SystemReminderPrefix)
 }
 
 // systemReminderContent is the content of the message withSystemReminder

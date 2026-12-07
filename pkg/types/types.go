@@ -91,6 +91,11 @@ const (
 	SessionContextShared SessionContext = "shared"
 )
 
+// SystemReminderPrefix opens every harness reminder message (the agent's
+// withSystemReminder and PinTurnNotes renderings): a user-role message the
+// model treats as harness state, not as something the user wrote.
+const SystemReminderPrefix = "<system-reminder>\n"
+
 // Message represents a single message in the conversation.
 type Message struct {
 	// ID is the unique message identifier (from database)
@@ -175,6 +180,24 @@ type Message struct {
 	// and is persisted as NULL. Stamped from the ambient task attribution on
 	// the context; see pkg/task.Attribution.
 	TaskID string
+
+	// Labels carries per-message labels assigned when the message entered a
+	// session's context (agent.WithMessageLabeler); label values are opaque —
+	// nothing in the agent interprets them. Labels are applied by segmented
+	// memory and appear on the compiled context (GetMessages/GetMessagesForLLM
+	// with segmented memory); Session.Messages, FindMessage and a session
+	// without segmented memory carry none. A compaction summary that replaces
+	// labelled messages carries their join (agent.WithLabelJoin) instead. Row
+	// labels are never persisted: a restore brings rows back unlabelled and
+	// the labeler runs again as each re-enters the context, so labels set by a
+	// caller rather than the labeler are lost on restore unless a
+	// deterministic labeler recomputes them. Restart-stable labels are
+	// guaranteed only for labelers reading Role, Content, ToolCalls and
+	// ToolUseID; TaskID, SessionContext and sub-second Timestamp differ
+	// between live and restored rows and between stores. The summary's joined
+	// labels ARE persisted in the fold snapshot, on stores implementing the
+	// optional agent.LabeledFoldStorage interface (agent.WithMessageLabeler).
+	Labels map[string]string
 
 	// Timestamp when the message was created
 	Timestamp time.Time
