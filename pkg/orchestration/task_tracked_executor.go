@@ -582,7 +582,7 @@ func (t *TaskTrackedOrchestrator) createPipelineTasks(ctx context.Context, board
 
 		// Chain dependency: each stage depends on the previous.
 		if prevTaskID != "" {
-			err = t.manager.AddSequenceDependency(ctx, &task.TaskDependency{
+			err = t.manager.AddDependency(ctx, &task.TaskDependency{
 				FromTaskID: tk.ID,
 				ToTaskID:   prevTaskID,
 				Type:       loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
@@ -642,7 +642,7 @@ func (t *TaskTrackedOrchestrator) createForkJoinTasks(ctx context.Context, board
 	tasks = append(tasks, mergeTk)
 
 	for _, pid := range parallelIDs {
-		err = t.manager.AddSequenceDependency(ctx, &task.TaskDependency{
+		err = t.manager.AddDependency(ctx, &task.TaskDependency{
 			FromTaskID: mergeTk.ID,
 			ToTaskID:   pid,
 			Type:       loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
@@ -726,7 +726,7 @@ func (t *TaskTrackedOrchestrator) createConditionalTasks(ctx context.Context, bo
 		}
 		tasks = append(tasks, branchTk)
 
-		err = t.manager.AddSequenceDependency(ctx, &task.TaskDependency{
+		err = t.manager.AddDependency(ctx, &task.TaskDependency{
 			FromTaskID: branchTk.ID,
 			ToTaskID:   classifierTk.ID,
 			Type:       loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
@@ -781,7 +781,7 @@ func (t *TaskTrackedOrchestrator) createSwarmTasks(ctx context.Context, boardID 
 	tasks = append(tasks, decisionTk)
 
 	for _, vid := range voteIDs {
-		err = t.manager.AddSequenceDependency(ctx, &task.TaskDependency{
+		err = t.manager.AddDependency(ctx, &task.TaskDependency{
 			FromTaskID: decisionTk.ID,
 			ToTaskID:   vid,
 			Type:       loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
@@ -930,9 +930,9 @@ func (t *TaskTrackedOrchestrator) markStagesInProgress(ctx context.Context, task
 		}
 		// Only a stage whose earlier stages are finished is about to run. Stage
 		// order used to be enforced by the BLOCKED status that AddDependency set;
-		// stages are now chained with AddSequenceDependency and stay OPEN while
-		// they wait, so without this check every stage of a pipeline would read
-		// IN_PROGRESS from the first second.
+		// a waiting stage is OPEN now, so without this check every stage of a
+		// pipeline would read IN_PROGRESS from the first second. (ClaimTask
+		// refuses an unready task too; checking first keeps that out of the logs.)
 		if !t.manager.IsReady(ctx, tk.ID) {
 			continue
 		}

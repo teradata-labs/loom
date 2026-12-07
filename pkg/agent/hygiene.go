@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"go.uber.org/zap"
@@ -58,6 +59,17 @@ func (a *Agent) runEndOfTurnHygiene(ctx context.Context, session *Session, retry
 		return false, nil
 	}
 
+	// An agent without the task_board tool cannot act on a fix-up request:
+	// asking it to update tasks it has no tool to touch cost a full LLM round
+	// per retry and ended with the agent claiming it had, then with AUTO_FIX
+	// deferring the first step and leaving the rest as they were. Its skill
+	// plan is settled by the runtime instead, the way the runtime closes the
+	// per-turn tasks it records (ImplicitEmitter.CompleteForTurn). WARN_ONLY
+	// still means "never change task state", so it falls through as before.
+	if !a.canUpdateTasks() && report.Policy != loomv1.HygienePolicy_HYGIENE_POLICY_WARN_ONLY {
+		return false, a.settleSkillPlan(ctx, report)
+	}
+
 	maxRetries := a.hygieneAuditor.ResolveMaxRetries(cfg)
 	outcome, err := a.hygieneEnforcer.Enforce(ctx, report, *retryCount, maxRetries)
 	if err != nil {
@@ -93,4 +105,55 @@ func (a *Agent) resolveHygieneConfig() *loomv1.HygieneConfig {
 		return nil
 	}
 	return a.config.SkillsConfig.Hygiene
+}
+
+// taskBoardToolName is the tool an agent updates its own tasks with.
+const taskBoardToolName = "task_board"
+
+// canUpdateTasks reports whether the agent has the task_board tool this turn.
+// Read from the tool registry rather than the board config: hosts register the
+// tool by hand for some agents whose config leaves it disabled.
+func (a *Agent) canUpdateTasks() bool {
+	if a.tools == nil {
+		return false
+	}
+	_, ok := a.tools.Get(taskBoardToolName)
+	return ok
+}
+
+// skillPlanSettledReason is the close reason on a skill step the runtime closed.
+const skillPlanSettledReason = "Closed at the end of the turn that ran the %s skill. This agent has no task tool, so it could not report the steps one by one."
+
+// settleSkillPlan closes the unfinished steps of an active skill's plan at the
+// end of a turn, for an agent that has no task_board tool.
+//
+// Reached only from runEndOfTurnHygiene, which runs only when the model ended
+// its turn normally. A turn that parked for a person or failed never gets
+// here, so its steps stay as they are. That is the line between "the run that
+// carried out this plan finished" and "the state is unknown": a person can
+// still reopen a step from the board.
+func (a *Agent) settleSkillPlan(ctx context.Context, report *hygiene.Report) *hygiene.EnforcementOutcome {
+	outcome := &hygiene.EnforcementOutcome{
+		Policy:           report.Policy,
+		ViolationsFound:  len(report.Violations),
+		ViolationsByKind: report.CountByKind(),
+	}
+	if a.taskManager == nil {
+		return outcome
+	}
+	for _, v := range report.Violations {
+		if v.Task == nil {
+			continue
+		}
+		reason := fmt.Sprintf(skillPlanSettledReason, v.SkillName)
+		if _, err := a.taskManager.CloseTask(ctx, v.Task.ID, reason); err != nil {
+			zap.L().Warn("could not settle a skill step at the end of the turn",
+				zap.String("task_id", v.Task.ID),
+				zap.String("skill", v.SkillName),
+				zap.Error(err))
+			continue
+		}
+		outcome.Resolved++
+	}
+	return outcome
 }

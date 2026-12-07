@@ -305,6 +305,11 @@ func (m *Manager) ClaimTask(ctx context.Context, taskID, agentID, sessionID stri
 	ctx, span := m.tracer.StartSpan(ctx, "task_manager.claim")
 	defer m.tracer.EndSpan(span)
 
+	// Respect the order its dependencies set (see AddDependency).
+	if !m.IsReady(ctx, taskID) {
+		return nil, fmt.Errorf("claim %s: %w", taskID, ErrTaskNotReady)
+	}
+
 	// Check WIP limits before claiming.
 	if err := m.checkWIPLimit(ctx, taskID); err != nil {
 		return nil, err
@@ -521,6 +526,14 @@ func (m *Manager) TransitionTask(ctx context.Context, taskID string, newStatus l
 		m.publishEvent(ctx, TopicTaskUpdated, transitioned, "")
 	}
 
+	// Moving into a finished state releases dependents the way CloseTask and
+	// CancelTask do. DEFERRED counts as finished for readiness (IsTerminal), but
+	// only close and cancel used to unblock, so a deferred first step left a
+	// chain created before AddDependency stopped auto-blocking stuck BLOCKED.
+	if IsTerminal(transitioned.Status) {
+		m.tryUnblockDependents(ctx, taskID)
+	}
+
 	return transitioned, nil
 }
 
@@ -529,8 +542,16 @@ func (m *Manager) TransitionTask(ctx context.Context, taskID string, newStatus l
 // =============================================================================
 
 // AddDependency adds a dependency edge after checking for cycles.
-// If the dependency type is BLOCKS and the blocker is not finished,
-// the from_task is automatically transitioned to BLOCKED (from OPEN or IN_PROGRESS).
+//
+// A BLOCKS edge records ORDER: from_task runs after to_task. It does not change
+// either task's status. It used to move the dependent to BLOCKED until its
+// blocker finished, and boards read BLOCKED as "waiting on someone", so every
+// chain an agent or a skill planned (and every workflow's later stages) read as
+// stuck on the user from the moment it was created. Order is enforced where
+// it matters instead: the ready front skips a task whose blocker is unfinished,
+// ClaimTask refuses one (ErrTaskNotReady), and IsReady answers the question
+// directly. BLOCKED is left to its real meaning, a wait on a person or an
+// outside system, set explicitly with TransitionTask.
 func (m *Manager) AddDependency(ctx context.Context, dep *TaskDependency) error {
 	ctx, span := m.tracer.StartSpan(ctx, "task_manager.add_dependency")
 	defer m.tracer.EndSpan(span)
@@ -540,46 +561,13 @@ func (m *Manager) AddDependency(ctx context.Context, dep *TaskDependency) error 
 	if err := m.detectCycle(ctx, dep.FromTaskID, dep.ToTaskID); err != nil {
 		return err
 	}
-
-	if err := m.store.AddDependency(ctx, dep); err != nil {
-		return err
-	}
-
-	// Auto-blocking: if this is a BLOCKS dependency and the blocker isn't done,
-	// transition the dependent task to BLOCKED (from OPEN or IN_PROGRESS).
-	if dep.Type == loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS {
-		blocker, err := m.store.GetTask(ctx, dep.ToTaskID)
-		if err == nil && !IsTerminal(blocker.Status) {
-			dependent, err := m.store.GetTask(ctx, dep.FromTaskID)
-			if err == nil && (dependent.Status == loomv1.TaskStatus_TASK_STATUS_OPEN ||
-				dependent.Status == loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS) {
-				_, _ = m.TransitionTask(ctx, dep.FromTaskID, loomv1.TaskStatus_TASK_STATUS_BLOCKED)
-			}
-		}
-	}
-
-	return nil
-}
-
-// AddSequenceDependency records a BLOCKS edge (fromTask runs after toTask)
-// WITHOUT moving fromTask to BLOCKED.
-//
-// AddDependency's auto-block is right for a task that waits on something
-// outside the run — a person, another agent's deliverable. It is wrong for the
-// ordering between a workflow's own stages: stage 2 of a pipeline is not
-// blocked by stage 1, it is simply next. Boards treat BLOCKED as "needs
-// someone", so marking every later stage BLOCKED told the reader that a
-// running pipeline was stuck. The edge itself is identical, so the dependency
-// graph, the ready front and cycle detection all still see the order.
-func (m *Manager) AddSequenceDependency(ctx context.Context, dep *TaskDependency) error {
-	ctx, span := m.tracer.StartSpan(ctx, "task_manager.add_sequence_dependency")
-	defer m.tracer.EndSpan(span)
-
-	if err := m.detectCycle(ctx, dep.FromTaskID, dep.ToTaskID); err != nil {
-		return err
-	}
 	return m.store.AddDependency(ctx, dep)
 }
+
+// ErrTaskNotReady reports a claim on a task whose BLOCKS dependencies have not
+// finished. A task waiting on an earlier one is OPEN, not BLOCKED, so the
+// status alone no longer keeps it from being claimed out of order.
+var ErrTaskNotReady = errors.New("task is waiting on unfinished dependencies")
 
 // IsReady reports whether every BLOCKS dependency of the task has finished.
 // A task with no BLOCKS dependencies is ready. A dependency that cannot be read

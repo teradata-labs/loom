@@ -75,6 +75,10 @@ func newHygieneTestRig(t *testing.T) *hygieneTestRig {
 		config: &Config{Name: "test-agent"},
 	}
 
+	// The agent can update its own tasks: the fix-up path is for agents that
+	// have the task_board tool (newHygieneTestRigWithoutTaskTool has none).
+	a.tools.Register(stubTaskBoardTool{})
+
 	sess := &Session{ID: "sess-1", AgentID: "test-agent", Messages: []types.Message{}}
 
 	return &hygieneTestRig{
@@ -325,7 +329,7 @@ func (m *hygieneLoopLLM) callCount() int {
 // auditor/enforcer (constructed by NewAgent itself), and the given LLM
 // stub. Returns the agent and the task manager so tests can seed/inspect
 // task state.
-func newAgentWithHygieneRig(t *testing.T, mockLLM LLMProvider) (*Agent, *task.Manager) {
+func newAgentWithHygieneRigTool(t *testing.T, withTaskTool bool, mockLLM LLMProvider) (*Agent, *task.Manager) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -359,6 +363,9 @@ func newAgentWithHygieneRig(t *testing.T, mockLLM LLMProvider) (*Agent, *task.Ma
 		WithSkillOrchestrator(orch),
 		WithTaskBoard(mgr, nil, nil),
 	)
+	if withTaskTool {
+		ag.RegisterTool(stubTaskBoardTool{})
+	}
 	return ag, mgr
 }
 
@@ -474,4 +481,102 @@ func TestHygiene_FullLoop_RequireFix_AgentFixesOnRetry(t *testing.T) {
 		"happy path: the agent's own fix wins; AUTO_FIX must not run")
 	assert.NotContains(t, after.Notes, "[hygiene]",
 		"happy path: no hygiene note because AUTO_FIX never fired")
+}
+
+// newAgentWithHygieneRig is the full-loop rig for an agent that has the
+// task_board tool, which is what the fix-up path needs.
+func newAgentWithHygieneRig(t *testing.T, mockLLM LLMProvider) (*Agent, *task.Manager) {
+	t.Helper()
+	return newAgentWithHygieneRigTool(t, true, mockLLM)
+}
+
+// stubTaskBoardTool stands in for the task_board tool: hygiene only asks
+// whether the agent has it.
+type stubTaskBoardTool struct{}
+
+func (stubTaskBoardTool) Name() string        { return taskBoardToolName }
+func (stubTaskBoardTool) Description() string { return "stub task board" }
+func (stubTaskBoardTool) InputSchema() *shuttle.JSONSchema {
+	return &shuttle.JSONSchema{Type: "object"}
+}
+func (stubTaskBoardTool) Backend() string { return "" }
+func (stubTaskBoardTool) Execute(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+	return &shuttle.Result{Success: true}, nil
+}
+
+// newHygieneTestRigWithoutTaskTool is the rig for an agent like Tera by
+// default: skills can emit a plan for it, but it has no task_board tool.
+func newHygieneTestRigWithoutTaskTool(t *testing.T) *hygieneTestRig {
+	t.Helper()
+	rig := newHygieneTestRig(t)
+	rig.agent.tools = shuttle.NewRegistry()
+	return rig
+}
+
+// An agent with no task tool cannot act on a fix-up request. Asking anyway
+// cost an LLM round per retry and ended with the agent claiming it had done
+// it, AUTO_FIX deferring the first step and the rest left as they were. Its
+// plan is settled at the end of the finished turn instead, and it is not asked.
+func TestEndOfTurnHygiene_NoTaskTool_SettlesThePlanInsteadOfAsking(t *testing.T) {
+	rig := newHygieneTestRigWithoutTaskTool(t)
+	rig.agent.skillOrchestrator.ActivateSkill(rig.session.ID, &skills.Skill{Name: "agent-builder"}, "test", "", 1.0)
+	steps := []*task.Task{
+		rig.seedTask(t, "agent-builder", "justify", loomv1.TaskStatus_TASK_STATUS_OPEN, false),
+		rig.seedTask(t, "agent-builder", "author", loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, false),
+		rig.seedTask(t, "agent-builder", "legacy-blocked", loomv1.TaskStatus_TASK_STATUS_BLOCKED, false),
+	}
+
+	retries := 0
+	retry, outcome := rig.agent.runEndOfTurnHygiene(context.Background(), rig.session, &retries)
+	assert.False(t, retry, "an agent that cannot update tasks must not be asked to")
+	assert.Equal(t, 0, retries)
+	assert.Empty(t, rig.session.Messages, "no fix-up message for an agent without the tool")
+	require.NotNil(t, outcome)
+	assert.Equal(t, 3, outcome.ViolationsFound)
+	assert.Equal(t, 3, outcome.Resolved)
+
+	for _, st := range steps {
+		got, err := rig.taskManager.GetTask(context.Background(), st.ID)
+		require.NoError(t, err)
+		assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, got.Status, "%s must be settled", st.Title)
+		assert.Contains(t, got.CloseReason, "the agent-builder skill")
+		assert.Contains(t, got.CloseReason, "no task tool")
+	}
+}
+
+// WARN_ONLY means "never change task state", tool or no tool.
+func TestEndOfTurnHygiene_NoTaskTool_WarnOnlyChangesNothing(t *testing.T) {
+	rig := newHygieneTestRigWithoutTaskTool(t)
+	warn := loomv1.HygienePolicy_HYGIENE_POLICY_WARN_ONLY
+	rig.agent.config.SkillsConfig = &skills.SkillsConfig{Hygiene: &loomv1.HygieneConfig{Policy: warn}}
+	rig.agent.skillOrchestrator.ActivateSkill(rig.session.ID, &skills.Skill{Name: "sql"}, "test", "", 1.0)
+	open := rig.seedTask(t, "sql", "open-step", loomv1.TaskStatus_TASK_STATUS_OPEN, false)
+
+	retries := 0
+	retry, _ := rig.agent.runEndOfTurnHygiene(context.Background(), rig.session, &retries)
+	assert.False(t, retry)
+	got, err := rig.taskManager.GetTask(context.Background(), open.ID)
+	require.NoError(t, err)
+	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, got.Status)
+}
+
+// End to end through Chat: one LLM call (no fix-up round), plan settled.
+func TestHygiene_FullLoop_NoTaskTool_OneCallAndThePlanSettles(t *testing.T) {
+	mockLLM := &hygieneLoopLLM{contents: []string{"done", "unexpected second call"}}
+	ag, mgr := newAgentWithHygieneRigTool(t, false, mockLLM)
+	sessionID := "loop-sess-no-tool"
+	ag.skillOrchestrator.ActivateSkill(sessionID, &skills.Skill{Name: "sql"}, "test", "", 1.0)
+	step := seedOpenUnstartedTask(t, mgr, "sql", sessionID, "design-index")
+
+	resp, err := ag.Chat(context.Background(), sessionID, "hello")
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	mockLLM.mu.Lock()
+	calls := mockLLM.calls
+	mockLLM.mu.Unlock()
+	assert.Equal(t, 1, calls, "no fix-up round for an agent without the task tool")
+
+	got, err := mgr.GetTask(context.Background(), step.ID)
+	require.NoError(t, err)
+	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, got.Status)
 }
