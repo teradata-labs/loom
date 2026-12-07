@@ -705,6 +705,11 @@ type ObservabilityConfig struct {
 	OTLPHeaders      map[string]string `mapstructure:"otlp_headers"`       // e.g. Authorization: Bearer <key>
 	OTLPInsecure     bool              `mapstructure:"otlp_insecure"`      // Use plaintext HTTP (local dev only)
 	OTLPIncludeSpans []string          `mapstructure:"otlp_include_spans"` // Span name prefixes to export; empty = all
+	// OTLPRecordEvalRuns keeps writing the embedded-mode eval_runs record
+	// (storage_type: sqlite, sqlite_path, flush_interval) while spans are
+	// exported over OTLP. Rows are written before export redaction. Default
+	// false.
+	OTLPRecordEvalRuns bool `mapstructure:"otlp_record_eval_runs"`
 }
 
 // LoggingConfig holds logging configuration.
@@ -2130,6 +2135,14 @@ func (c *Config) Validate() error {
 			// cmd_serve.go will apply this override before building the tracer.
 			if c.Observability.OTLPEndpoint == "" && observability.ResolveOTLPEndpointEnv() == "" {
 				return fmt.Errorf("observability.otlp_endpoint is required when mode=otel (set otlp_endpoint, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_ENDPOINT, or LOOM_OTLP_ENDPOINT)")
+			}
+			if c.Observability.OTLPRecordEvalRuns {
+				if c.Observability.StorageType != "sqlite" {
+					return fmt.Errorf("observability.otlp_record_eval_runs requires observability.storage_type: sqlite (got: %q)", c.Observability.StorageType)
+				}
+				if c.Observability.SQLitePath == "" {
+					return fmt.Errorf("observability.otlp_record_eval_runs requires observability.sqlite_path")
+				}
 			}
 		case "none":
 			// No-op mode: no validation needed

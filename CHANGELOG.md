@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Keep the eval_runs record while exporting over OTLP
+- **`observability.otlp_record_eval_runs: true`** (with `storage_type: sqlite` and `sqlite_path`) makes `mode: otel` also write the embedded-mode `eval_runs`, `evals` and `eval_metrics` rows, so analysis that reads the SQLite file keeps working while spans go to an OTLP backend. Rows match `mode: embedded` apart from `id` (the exported span ID), `eval_id` and timing; every span is recorded, including those `otlp_include_spans` keeps out of the export. `session_id` is the span's own `session.id`, empty when the span has none. Rows are written **before export redaction**: the file can hold unredacted previews, tool arguments and results. A failed local write is logged and the span is still exported. `Validate` rejects the key without SQLite storage. `looms serve` and `looms workflow` build the OTLP tracer through one helper.
+- **`observability.EvalRunRecorder`** holds the storage half of `EmbeddedTracer`, which delegates to it; `OTelConfig.Recorder` attaches one to `OTelTracer`. `Record` returns `ErrRecorderClosed` after `Close`, and the storage error when a write fails.
+
 #### Agent turn: tool results bounded at arrival, in-loop fold, per-call accounting
 - **Every billed message carries what it cost.** `model`, `effort`, input/output, cache-create split by TTL (1h/5m), cache-read and thinking tokens, on the assistant row the LLM call produced (migration 000030).
 - **In-loop fold.** When the estimate reaches G, the next call sends the settled context with one transient fold ask; the agent answers with the summary, on its own warm cache, and the harness performs the collapse. The reply is never streamed, its cost rides on the next row, and fold calls are left out of the estimate's calibration. A first-turn fold never removes the user's request. The ask is `memory.fold` in the prompt registry.
@@ -152,6 +156,7 @@ Implemented, unit-tested, and live-tested on 2026-11-16 (Claude Haiku 4.5 on the
 - **`SourceID` is set on graph memories** written by the background extractor (`Source: auto_extracted`) and by the `graph_memory` tool (`Source: agent`): it is the agent session the memory came from, when one is known. Earlier rows have an empty `SourceID`.
 
 ### Fixed
+- **`EmbeddedTracer.Close` waits for writes in progress**: it now waits for a running periodic flush and for span writes already under way before the final metrics and before it closes the storage, so spans that end during shutdown no longer hit a closed database. The `evals` row is created under its own lock, so `SetEvalID` no longer waits on SQLite.
 - **Dotted Claude ids priced as the wrong model**: `anthropic/claude-opus-5.5` matched the broader `claude-opus-5` family case ($5/$25 instead of $4/$20); cache-read multipliers, the Haiku 5.5 long-context card and adaptive-thinking detection (`claude-sonnet-4.6`) missed dotted ids too. `catalog.NormalizeClaudeID` reads dots as hyphens for matching.
 - **Mid-stream error events were ignored**: the anthropic stream parser skipped Anthropic's `error` event (`overloaded_error`) and the openai parser skipped error payloads, so a stream that failed after its first chunk returned a truncated answer as a success. Both now return the error, classified by its type.
 - **Registering a second discovered catalog evicted the first**: `catalog.Register` replaces the whole chain, so Ollama's discovered models and another discovered source could not coexist. `catalog.RegisterNamed` stacks named sources ahead of the base; `RegisterOllamaCatalogSource` uses it.
