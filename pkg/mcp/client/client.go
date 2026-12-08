@@ -117,7 +117,7 @@ type Config struct {
 	MRTR MRTRConfig
 
 	// RequestTimeout bounds the server/discover negotiation probe (default
-	// 30s). The stdio backward-compatibility rule needs a bounded wait: a
+	// DefaultRequestTimeout, 30s). The stdio backward-compatibility rule needs a bounded wait: a
 	// legacy server may not answer the probe at all, and the fallback
 	// handshake must still find the caller's context alive. Ordinary
 	// requests are deliberately not bounded by this value — tool calls and

@@ -71,7 +71,7 @@ func serverContext(t *testing.T, server string, timeout time.Duration) context.C
 // bounding preparation separately. Both phases still follow the test lifetime.
 func preparedContext(t *testing.T, timeout time.Duration, prepare func(context.Context) error) context.Context {
 	t.Helper()
-	setupCtx, cancelSetup := context.WithTimeout(t.Context(), 2*time.Minute)
+	setupCtx, cancelSetup := context.WithTimeout(t.Context(), npxtest.PrepareTimeout)
 	defer cancelSetup()
 	require.NoError(t, prepare(setupCtx), "prepare MCP server")
 

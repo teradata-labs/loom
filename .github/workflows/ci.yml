@@ -255,8 +255,17 @@ jobs:
           # that own the lines, which a per-package profile cannot do. It is
           # named rather than ./test/..., which would also pull in the
           # loadtest scalability routes.
+          #
+          # -timeout is per package. pkg/agent is the long one: under -race
+          # with coverage it took 350 s and 459 s on this runner in two runs
+          # of 2026-12-08, and passed 600 s in a third (PR #726), which
+          # failed the job with "test timed out after 10m0s" and no failing
+          # test. 20m leaves room. The two slowest tests are
+          # TestResumeSession_AFoldDoesNotHideASavedBatch and
+          # TestInloopFold_AFoldOnTheLastLoopPassIsBilled: 67 s and 45 s of
+          # the package's 229 s on a developer machine.
           set -euo pipefail
-          go test -tags fts5 -race -v -timeout=10m \
+          go test -tags fts5 -race -v -timeout=20m \
             -coverprofile=coverage.out \
             -covermode=atomic \
             -coverpkg=./pkg/...,./internal/...,./cmd/... \
