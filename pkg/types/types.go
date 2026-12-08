@@ -741,10 +741,19 @@ type ProgressEvent struct {
 	// empty. Match a progress event to
 	// its tool-started event by ToolCallID. On providers that deliver calls
 	// in order (Anthropic, Bedrock, Gemini, Ollama) the index matches
-	// position when nothing is dropped. Gemini repeats the function name in
-	// ToolCallID, so two parallel calls to the same tool share an ID and only
-	// this index tells them apart. The agent's throttling keys on the same
-	// index, so events for one call never interleave with another's. A bare
+	// position when nothing is dropped. The Gemini client makes the
+	// ToolCallID of every call, and the Ollama client makes one for a call
+	// that Ollama returns without an id ("loomcall_" and 24 hex characters);
+	// a made id is not repeated. Every other ToolCallID is the provider's
+	// id, passed through unchecked, so it is as unique as the provider makes
+	// it. Two parallel calls to the same tool differ in this index on every
+	// provider, and in ToolCallID where the ids are unique. The index
+	// is still what orders the calls of a response, and what identifies a
+	// call whose id has not arrived yet (an OpenAI-compatible proxy can send
+	// arguments before the id). The agent's throttling keys on the same
+	// index, so events for one call never interleave with another's. A
+	// session stored before Gemini calls had their own ids holds the
+	// function name as the id of each of its Gemini calls. A bare
 	// activity pulse (no ToolCallID, no ToolName, 0 bytes) carries index 0
 	// without being call 0; skip pulses.
 	ToolCallIndex int32
