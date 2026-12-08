@@ -29,6 +29,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/mcp/client"
 )
 
 func TestArgs(t *testing.T) {
@@ -85,12 +87,11 @@ func TestStartArgs_DoesNotShareTheCallersSlice(t *testing.T) {
 func TestBounds(t *testing.T) {
 	t.Parallel()
 
-	// The MCP client waits 30 s for its server/discover probe before it
-	// falls back to initialize (pkg/mcp/client, probeTimeout). A start
-	// bound at or below that never reaches the fallback.
-	const clientProbeTimeout = 30 * time.Second
-
-	assert.Greater(t, StartTimeout, clientProbeTimeout,
+	// The MCP client waits client.DefaultProbeTimeout for its
+	// server/discover probe before it falls back to initialize. A start
+	// bound at or below that never reaches the fallback. The client's own
+	// constant is read here, so a longer probe wait fails this test.
+	assert.Greater(t, StartTimeout, client.DefaultProbeTimeout,
 		"the start bound must leave time for the initialize fallback after the probe")
 	assert.Greater(t, TestTimeout, StartTimeout,
 		"the test bound must outlast the start bound so that the start reports its own error")

@@ -179,7 +179,7 @@ func TestSQLiteConcurrentWriters(t *testing.T) {
 		// have. What issue #370 broke is asserted below without a clock: a
 		// writer that waits out the store's 5 s busy_timeout fails with a
 		// lock error, and its row does not land.
-		writeDeadline = time.Minute
+		writeDeadline = 30 * time.Second
 	)
 
 	dbPath := filepath.Join(t.TempDir(), "contention.db")

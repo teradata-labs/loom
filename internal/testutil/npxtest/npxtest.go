@@ -70,16 +70,20 @@ const (
 
 	// StartTimeout bounds the start of a prepared server up to the end of
 	// the protocol handshake. A prepared server answers in about half a
-	// second on a developer machine. The bound must stay above the 30 s that
-	// the MCP client waits for its server/discover probe: a server that
+	// second on a developer machine. The bound must stay above the wait of
+	// the MCP client for its server/discover probe
+	// (client.DefaultProbeTimeout, 30 s; TestBounds checks it): a server that
 	// starts slowly then still gets the initialize fallback. It is the bound
 	// that the conformance tests use for the same start.
 	StartTimeout = 45 * time.Second
 
 	// TestTimeout bounds a whole test that gives the start its own
 	// StartTimeout (a manager.ServerConfig.Timeout) and then makes a few
-	// calls. It is longer than StartTimeout so that the start bound expires
-	// first and reports its own error.
+	// calls. It is longer than StartTimeout so that a single start that
+	// hangs reaches its own bound first and reports its own error. A test
+	// that makes two starts one after the other under one TestTimeout
+	// (TestManager_Integration_MultipleServers) can reach the test bound
+	// first: it still fails, with the context's error.
 	TestTimeout = StartTimeout + 15*time.Second
 
 	// offlineProbeTimeout bounds the install attempt that uses the npm cache
