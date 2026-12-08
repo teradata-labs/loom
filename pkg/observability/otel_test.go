@@ -14,7 +14,9 @@
 package observability
 
 import (
+	"compress/gzip"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +27,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	oteltrace "go.opentelemetry.io/otel/trace"
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // ---------------------------------------------------------------------------
@@ -736,6 +740,218 @@ func TestResolveOTelConfigInsecure(t *testing.T) {
 		cfg := resolveOTelConfig(OTelConfig{Endpoint: "http://localhost:4318", Insecure: true})
 		if !cfg.Insecure {
 			t.Error("explicit Insecure=true should not be overwritten")
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// OTLP/HTTP receiver: path, project header and payload reach the backend
+// ---------------------------------------------------------------------------
+
+type otlpRequest struct {
+	method      string
+	path        string
+	contentType string
+	project     string
+	body        []byte
+	err         error
+}
+
+// otlpReceiver is an in-process OTLP/HTTP receiver. It keeps the first request
+// for inspection and counts every request.
+type otlpReceiver struct {
+	srv   *httptest.Server
+	first chan otlpRequest
+	count atomic.Int64
+}
+
+// maxOTLPTestBody bounds how much of a request body the receiver reads, so a
+// misbehaving exporter cannot make the test allocate without limit.
+const maxOTLPTestBody = 4 << 20
+
+func newOTLPReceiver(t *testing.T) *otlpReceiver {
+	t.Helper()
+	rcv := &otlpReceiver{first: make(chan otlpRequest, 1)}
+	rcv.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rcv.count.Add(1)
+		rec := otlpRequest{
+			method:      r.Method,
+			path:        r.URL.Path,
+			contentType: r.Header.Get("Content-Type"),
+			project:     r.Header.Get("x-project-name"),
+		}
+		var reader io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gz, err := gzip.NewReader(r.Body)
+			if err != nil {
+				rec.err = err
+			} else {
+				defer func() { _ = gz.Close() }()
+				reader = gz
+			}
+		}
+		if rec.err == nil {
+			rec.body, rec.err = io.ReadAll(io.LimitReader(reader, maxOTLPTestBody))
+		}
+		// Never block the handler: a blocked handler would make srv.Close in
+		// the test cleanup wait forever. Only the first request is inspected;
+		// any later one (a second batch) is counted above and dropped here.
+		select {
+		case rcv.first <- rec:
+		default:
+		}
+		// The record is stored before the response is written, so once the
+		// exporter's request has returned, the record is already in rcv.first.
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(rcv.srv.Close)
+	return rcv
+}
+
+// exportedSpanNames decodes an OTLP/HTTP protobuf body and returns its span names.
+func exportedSpanNames(t *testing.T, body []byte) []string {
+	t.Helper()
+	var payload coltracepb.ExportTraceServiceRequest
+	if err := proto.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("decoding OTLP payload: %v", err)
+	}
+	var names []string
+	for _, rs := range payload.GetResourceSpans() {
+		for _, ss := range rs.GetScopeSpans() {
+			for _, s := range ss.GetSpans() {
+				names = append(names, s.GetName())
+			}
+		}
+	}
+	return names
+}
+
+func TestOTelTracerExportsToOTLPReceiver(t *testing.T) {
+	// Keep the test hermetic. Header env vars would replace the configured
+	// headers, and endpoint env vars would otherwise depend on the SDK letting
+	// the explicit endpoint option win over them.
+	for _, k := range []string{
+		"OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS", "LOOM_OTLP_HEADERS",
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "LOOM_OTLP_ENDPOINT",
+	} {
+		t.Setenv(k, "")
+	}
+
+	// /v1/traces is the path Phoenix serves, but it is also the path the OTLP
+	// SDK uses when it is given no path at all. A test with only that path
+	// would still pass if Loom dropped the configured path, so a second case
+	// uses a path no SDK default produces (a reverse proxy in front of Phoenix
+	// is the real-world case).
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "Phoenix path /v1/traces", path: "/v1/traces"},
+		{name: "non-default path", path: "/loom-test/otlp/spans"},
+	} {
+		t.Run("mode otel sends the span to the configured endpoint, "+tc.name, func(t *testing.T) {
+			rcv := newOTLPReceiver(t)
+
+			tr, err := NewAutoSelectTracer(&AutoSelectConfig{
+				Mode:         TracerModeOTel,
+				OTLPEndpoint: rcv.srv.URL + tc.path,
+				OTLPHeaders:  map[string]string{"x-project-name": "loom-receiver-test"},
+				OTLPInsecure: true,
+				ServiceName:  "loom-test",
+			})
+			if err != nil {
+				t.Fatalf("NewAutoSelectTracer: %v", err)
+			}
+			otelTracer, ok := tr.(*OTelTracer)
+			if !ok {
+				t.Fatalf("mode otel returned %T, want *OTelTracer", tr)
+			}
+			// Registered after newOTLPReceiver's srv.Close, so it runs first
+			// (cleanups run last-in, first-out): the exporter stops while the
+			// receiver can still answer. The timeout keeps a stuck export from
+			// hanging the test.
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = otelTracer.Shutdown(ctx)
+			})
+
+			_, span := tr.StartSpan(context.Background(), "agent.chat")
+			tr.EndSpan(span)
+
+			// Flush exports synchronously and returns the export error, so a
+			// nil error means the receiver has answered the request.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := tr.Flush(ctx); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+
+			var rec otlpRequest
+			select {
+			case rec = <-rcv.first:
+			default:
+				t.Fatal("receiver got no request after Flush")
+			}
+			if rec.err != nil {
+				t.Fatalf("reading request body: %v", rec.err)
+			}
+			if rec.method != http.MethodPost {
+				t.Errorf("request method = %q, want POST", rec.method)
+			}
+			if rec.path != tc.path {
+				t.Errorf("request path = %q, want %q", rec.path, tc.path)
+			}
+			if rec.contentType != "application/x-protobuf" {
+				t.Errorf("Content-Type = %q, want application/x-protobuf", rec.contentType)
+			}
+			if rec.project != "loom-receiver-test" {
+				t.Errorf("x-project-name header = %q, want loom-receiver-test", rec.project)
+			}
+
+			names := exportedSpanNames(t, rec.body)
+			if len(names) == 0 {
+				t.Fatal("decoded OTLP payload has no spans")
+			}
+			found := false
+			for _, n := range names {
+				if n == "agent.chat" {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("exported spans %v do not include agent.chat", names)
+			}
+		})
+	}
+
+	t.Run("mode none sends no request", func(t *testing.T) {
+		rcv := newOTLPReceiver(t)
+
+		tr, err := NewAutoSelectTracer(&AutoSelectConfig{
+			Mode:         TracerModeNone,
+			OTLPEndpoint: rcv.srv.URL + "/v1/traces",
+			OTLPHeaders:  map[string]string{"x-project-name": "loom-receiver-test"},
+			OTLPInsecure: true,
+			ServiceName:  "loom-test",
+		})
+		if err != nil {
+			t.Fatalf("NewAutoSelectTracer: %v", err)
+		}
+		_, span := tr.StartSpan(context.Background(), "agent.chat")
+		tr.EndSpan(span)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tr.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+
+		// Close waits for in-flight requests, so the count read after it is
+		// final: no sleep and no timing window decide this assertion.
+		rcv.srv.Close()
+		if n := rcv.count.Load(); n != 0 {
+			t.Fatalf("mode none sent %d request(s) to the receiver", n)
 		}
 	})
 }

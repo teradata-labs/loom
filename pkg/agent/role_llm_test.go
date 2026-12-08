@@ -1621,6 +1621,13 @@ func registryBuiltAgent(t *testing.T, client LLMProvider, maxTokens, maxContextT
 // registered first, and to cap a window NewAgent had derived for the first
 // model as if the operator had set it.
 //
+// One difference from construction: a window the operator did set
+// (max_context_tokens) was chosen for the configured model, so a switch
+// caps it at the window the target's endpoint lists. The agent then budgets
+// as a new agent on the target with that capped window does. Without the
+// cap a session on the target could outgrow the target's window before a
+// fold starts.
+//
 // The rows on another provider hold only for a model that nothing lists
 // below the default and a client that reports no max_tokens. For a model
 // listed below the default, a switch caps the window at the listing and a
@@ -1637,6 +1644,10 @@ func TestModelSwitch_AGatewayModelBudgetsAsANewAgentOnItDoes(t *testing.T) {
 		client     func() LLMProvider
 		maxTokens  int
 		wantWindow int
+		// listed is the window the client's own endpoint lists for the
+		// model (0 = it lists none). A switch caps a configured window
+		// at it.
+		listed int
 	}
 	gateway := func(model string, entry *loomv1.ModelInfo, maxTokens int) func() LLMProvider {
 		return func() LLMProvider {
@@ -1654,29 +1665,34 @@ func TestModelSwitch_AGatewayModelBudgetsAsANewAgentOnItDoes(t *testing.T) {
 			name:       "gateway model the endpoint lists with a smaller window",
 			client:     gateway(budgetTestSmallModel, &loomv1.ModelInfo{ContextWindow: 64_000}, 0),
 			wantWindow: 64_000,
+			listed:     64_000,
 		},
 		{
 			name:       "gateway model the endpoint lists with a smaller window, max_tokens set",
 			client:     gateway(budgetTestSmallModel, &loomv1.ModelInfo{ContextWindow: 64_000}, 4096),
 			maxTokens:  4096,
 			wantWindow: 64_000,
+			listed:     64_000,
 		},
 		{
 			name:       "gateway model the endpoint lists with a smaller window, instrumented client",
 			client:     instrumented(gateway(budgetTestSmallModel, &loomv1.ModelInfo{ContextWindow: 64_000}, 4096)),
 			maxTokens:  4096,
 			wantWindow: 64_000,
+			listed:     64_000,
 		},
 		{
 			name:       "gateway model the endpoint lists with a larger window",
 			client:     gateway(budgetTestLargeModel, &loomv1.ModelInfo{ContextWindow: budgetTestLargeWindow}, 0),
 			wantWindow: defaultContextWindowTokens,
+			listed:     budgetTestLargeWindow,
 		},
 		{
 			name:       "gateway model the endpoint lists with a larger window, max_tokens set",
 			client:     gateway(budgetTestLargeModel, &loomv1.ModelInfo{ContextWindow: budgetTestLargeWindow}, 4096),
 			maxTokens:  4096,
 			wantWindow: defaultContextWindowTokens,
+			listed:     budgetTestLargeWindow,
 		},
 		{
 			// The package catalog lists this model at 128000 for another
@@ -1698,8 +1714,9 @@ func TestModelSwitch_AGatewayModelBudgetsAsANewAgentOnItDoes(t *testing.T) {
 		client func() LLMProvider
 		// maxContextTokens is llm.max_context_tokens of both agents.
 		maxContextTokens int
-		// wantWindow, when set, is the window on every target: a configured
-		// window is used as is, at construction and at a switch.
+		// wantWindow, when set, is the window of a new agent on every
+		// target: at construction a configured window is used as is. A
+		// switch caps it at the window the target's endpoint lists.
 		wantWindow int
 	}{
 		{
@@ -1733,6 +1750,14 @@ func TestModelSwitch_AGatewayModelBudgetsAsANewAgentOnItDoes(t *testing.T) {
 				fresh := registryBuiltAgent(t, tt.client(), tt.maxTokens, base.maxContextTokens)
 				freshWindow, freshReserved := sessionLimits(t, fresh.memory.GetOrCreateSession(ctx, "new agent"))
 				require.Equal(t, wantWindow, freshWindow, "precondition: the window of a new agent on the model")
+				if base.maxContextTokens > tt.listed && tt.listed > 0 {
+					// The configured window is above the target's listing:
+					// the switch caps it, and the pair is that of a new
+					// agent on the target with the capped window.
+					capped := registryBuiltAgent(t, tt.client(), tt.maxTokens, tt.listed)
+					freshWindow, freshReserved = sessionLimits(t, capped.memory.GetOrCreateSession(ctx, "new agent, capped window"))
+					require.Equal(t, tt.listed, freshWindow, "precondition: a new agent with the capped window budgets against it")
+				}
 
 				ag := registryBuiltAgent(t, base.client(), 0, base.maxContextTokens)
 				cached := ag.memory.GetOrCreateSession(ctx, "cached")
@@ -1741,8 +1766,8 @@ func TestModelSwitch_AGatewayModelBudgetsAsANewAgentOnItDoes(t *testing.T) {
 				ag.SetLLMProvider(tt.client())
 				for _, s := range []*Session{cached, ag.memory.GetOrCreateSession(ctx, "new after the switch")} {
 					w, r := sessionLimits(t, s)
-					assert.Equal(t, freshWindow, w, "session %s: the window after the switch must be that of a new agent on the model", s.ID)
-					assert.Equal(t, freshReserved, r, "session %s: the reservation after the switch must be that of a new agent on the model", s.ID)
+					assert.Equal(t, freshWindow, w, "session %s: the window after the switch must be that of a new agent on the model, a configured window capped at the listing", s.ID)
+					assert.Equal(t, freshReserved, r, "session %s: the reservation after the switch must be that of a new agent on the model with that window", s.ID)
 				}
 
 				ag.SetLLMProvider(base.client())
@@ -1759,8 +1784,9 @@ func TestModelSwitch_AGatewayModelBudgetsAsANewAgentOnItDoes(t *testing.T) {
 // The Memory of a gateway agent whose window NewAgent derived keeps, as its
 // owner's limits, what the owner set: nothing at construction, and later
 // the pair given to Memory.SetContextLimits. That pair is used as it is on
-// the configured model and on another gateway model (a configured window is
-// used as is), and a switch back restores it.
+// the configured model. On another gateway model the window is the owner's
+// window, capped at the window that model's endpoint lists, and a switch
+// back restores the pair.
 func TestModelSwitch_LimitsSetOnTheMemoryOfAGatewayAgentAreTheOwners(t *testing.T) {
 	registerBudgetCatalog(t)
 	ctx := context.Background()
@@ -1790,12 +1816,27 @@ func TestModelSwitch_LimitsSetOnTheMemoryOfAGatewayAgentAreTheOwners(t *testing.
 	assert.Equal(t, 100_000, w, "a window set on the Memory is used as it is")
 	assert.Equal(t, 9_000, r, "a reservation set on the Memory is used as it is")
 
-	fresh := registryBuiltAgent(t, &endpointSwitchClient{switchClient: switchClient{provider: other.provider, model: other.model}, entry: other.entry}, 0, 100_000)
-	_, freshReserved := sessionLimits(t, fresh.memory.GetOrCreateSession(ctx, "new agent with this window"))
-	ag.SetLLMProvider(other)
-	w, r = limits("on another gateway model")
-	assert.Equal(t, 100_000, w, "the owner's window is used as it is on another gateway model")
-	assert.Equal(t, freshReserved, r, "the reservation is that of a new agent on the model with this window")
+	// roomy lists more than the owner's window, other lists less.
+	roomy := &endpointSwitchClient{
+		switchClient: switchClient{provider: llm.ProviderVercelAIGateway, model: budgetTestLargeModel},
+		entry:        &loomv1.ModelInfo{ContextWindow: budgetTestLargeWindow},
+	}
+	for _, tt := range []struct {
+		step       string
+		client     *endpointSwitchClient
+		wantWindow int
+		why        string
+	}{
+		{"on a gateway model listed above the owner's window", roomy, 100_000, "the owner's window is used as it is below the model's listing"},
+		{"on a gateway model listed below the owner's window", other, 64_000, "the owner's window is capped at the model's listing"},
+	} {
+		fresh := registryBuiltAgent(t, &endpointSwitchClient{switchClient: switchClient{provider: tt.client.provider, model: tt.client.model}, entry: tt.client.entry}, 0, tt.wantWindow)
+		_, freshReserved := sessionLimits(t, fresh.memory.GetOrCreateSession(ctx, "new agent with this window"))
+		ag.SetLLMProvider(tt.client)
+		w, r = limits(tt.step)
+		assert.Equal(t, tt.wantWindow, w, tt.why)
+		assert.Equal(t, freshReserved, r, "%s: the reservation is that of a new agent on the model with this window", tt.step)
+	}
 
 	ag.SetLLMProvider(base)
 	w, r = limits("back on the configured model")
