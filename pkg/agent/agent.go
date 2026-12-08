@@ -533,7 +533,8 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	// implied by durable error/large-result records, so a restored session
 	// advertises the same tools and reports the same active skills as a live one.
 	if a.memory != nil {
-		a.memory.SetRestoreReFireHooks(a.resetSessionSkills, a.reFireSkillActivation)
+		a.memory.SetRestoreReFireHooks(a.reFireSkillActivation)
+		a.memory.SetRestoreSkillResetHook(a.resetSessionSkills)
 		a.memory.SetContextDebug(a.ctxDebug)
 	}
 
@@ -2446,7 +2447,6 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// finished-turn prune waits for a turn with a reply row.
 	replyPersisted := false
 	if _, ended := response.Metadata["ended_by"]; !ended {
-		stopReason, _ := response.Metadata["stop_reason"].(string)
 		row := response.rowUsage()
 		_, replyPersisted = a.appendMessage(ctx, session, Message{
 			Role: "assistant",
@@ -2456,7 +2456,6 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 			// unchanged: thinkingPrefix in context_compilation.go.)
 			Content:           response.Content,
 			Thinking:          response.Thinking,
-			StopReason:        stopReason,
 			AgentID:           a.GetID(), // Track which agent generated this response
 			Timestamp:         time.Now(),
 			TokenCount:        row.TotalTokens,
@@ -3802,18 +3801,13 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			// check.
 			a.pruneStepIfResolved(ctx, session.ID, thisStep, true)
 			if strings.TrimSpace(llmResp.Content) == "" && !emptyRetried {
-				// One-shot retry: nudge the LLM to produce a response. The
-				// empty reply itself is stored nowhere, so the thinking it
-				// came with rides this row to the store; a provider is never
-				// sent it.
+				// One-shot retry: nudge the LLM to produce a response.
 				emptyRetried = true
 				a.appendMessage(ctx, session, Message{
-					Role:       roleEmptyResponseRetry,
-					Content:    "Your previous response was empty. Please provide a response summarizing what you found or explaining what went wrong.",
-					Thinking:   llmResp.Thinking,
-					StopReason: llmResp.StopReason,
-					AgentID:    a.GetID(),
-					Timestamp:  time.Now(),
+					Role:      roleEmptyResponseRetry,
+					Content:   "Your previous response was empty. Please provide a response summarizing what you found or explaining what went wrong.",
+					AgentID:   a.GetID(),
+					Timestamp: time.Now(),
 				}, false)
 				continue // re-enter conversation loop for one more LLM call
 			}
@@ -3885,7 +3879,6 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			Content:           llmResp.Content,
 			ToolCalls:         llmResp.ToolCalls,
 			Thinking:          llmResp.Thinking,
-			StopReason:        llmResp.StopReason,
 			ThinkingBlocks:    llmResp.ThinkingBlocks,
 			AgentID:           a.GetID(), // Track which agent generated this response
 			TokenCount:        row.TotalTokens,
@@ -3981,7 +3974,10 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// lesson partition with the error text, so a lesson whose trigger is
 		// the error itself (invisible to the conversation-start lane, which
 		// matches task wording) lands right before the model's retry turn.
-		if len(st.errTexts) > 0 {
+		// A batch that ended the turn (EndsTurnKey) has no retry: the model
+		// is not asked again in this turn, so a lesson appended here would
+		// reach no request of the turn and surface in the next one instead.
+		if len(st.errTexts) > 0 && st.endedBy == "" {
 			a.injectErrorLessons(ctx, session, st.errTexts)
 		}
 
@@ -4735,7 +4731,6 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 			"max_turns_hit":   turnCount >= a.config.MaxTurns,
 			"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
 			"synthesized":     true,
-			"stop_reason":     finalResp.StopReason,
 		},
 	}, nil
 }
@@ -6650,6 +6645,12 @@ func triggerNames(trs []loomv1.ImplicitTaskTrigger) []string {
 // implement Rewinder.
 var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 
+// ErrRewindWithoutLease is RewindSession on an agent with no session lease
+// store (WithSessionLeases, or the one WithEventLog brings). Nothing then
+// keeps a rewind and a running turn apart, so the rewind is refused before it
+// removes anything.
+var ErrRewindWithoutLease = errors.New("rewind needs a session lease store: without one a running turn is not kept out")
+
 // RewindSession undoes the last n turns of a conversation and reports how many
 // turns it actually removed, which is fewer than asked when the session is
 // shorter than that.
@@ -6666,6 +6667,11 @@ var ErrRewindUnsupported = errors.New("session storage does not support rewind")
 // that would write its result back on top of the rewind. It counts as a
 // turn, so every other agent object holding the session reloads it.
 //
+// The lease is what makes that true, so an agent with no session lease store
+// cannot rewind: the call returns ErrRewindWithoutLease and removes nothing.
+// Without the lease a turn running in the session would write its rows on
+// top of the rewound history, under the turn number the rewind freed.
+//
 // A parked request of an undone turn is closed after the turns are removed.
 // If the request store fails then, the rewind has still happened and is
 // reported as done; the failure is logged, and the request stops holding the
@@ -6677,6 +6683,9 @@ func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) 
 	store, ok := a.memory.GetStore().(Rewinder)
 	if !ok {
 		return 0, ErrRewindUnsupported
+	}
+	if a.leaseStore() == nil {
+		return 0, ErrRewindWithoutLease
 	}
 	// A session with no row has no history to undo, and must get none from
 	// this: the lease row would reference a session that does not exist.

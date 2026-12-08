@@ -97,7 +97,9 @@ func leaseLostError(ctx context.Context, err error) error {
 // It returns a context that is cancelled with cause ErrSessionLeaseLost if the
 // lease is lost, and a release function the caller must defer. The lease is
 // renewed every TTL/3 while held. Without a lease store it returns ctx
-// unchanged and a release that only counts the turn.
+// unchanged and a release that does nothing: the session's turn count is not
+// read and does not move, and this object's copy of the session is used as it
+// stands.
 //
 // On both paths it first creates the stored row of a session that has none
 // (Memory.ensurePendingSessionRow): every entry into the loop comes through
@@ -140,11 +142,10 @@ func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context
 		}
 	}
 	if leases == nil {
-		// No lock to hold; the turn is still counted, so this object's copy
-		// of the session is dropped when another object or process has taken
-		// a turn in it since.
-		turns := a.beginTurnCount(ctx, sessionID)
-		return ctx, func() { a.endTurnCount(context.WithoutCancel(ctx), sessionID, turns, false) }, nil
+		// No lock to hold, and so no count: the count says whether a copy is
+		// behind the holder of the lock, and without the lock two turns can
+		// run in the session at once, each on the copy the other is writing.
+		return ctx, func() {}, nil
 	}
 	ttl := a.sessionLeaseTTL()
 	holder := uuid.NewString()

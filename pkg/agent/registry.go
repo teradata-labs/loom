@@ -205,7 +205,8 @@ type RegistryConfig struct {
 	// ResumeSession needs. Nil leaves recording off.
 	EventLogStore eventlog.EventLogStore
 	// SessionLeaseStore is the session lock: held on every entry into the
-	// conversation loop, whether or not EventLogStore records.
+	// conversation loop, whether or not EventLogStore records. Nil, with a
+	// nil EventLogStore, runs turns with no session lock.
 	SessionLeaseStore eventlog.SessionLeaseStore
 
 	// Agent dependencies (injected by server)

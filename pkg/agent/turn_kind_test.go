@@ -86,6 +86,33 @@ func TestARowIsForWhoeverItsTurnIsFor(t *testing.T) {
 	}
 }
 
+// A row written before the session's first turn is in no turn. When it says
+// nothing it is direct, also when an earlier row outside any turn was shared:
+// only a turn's first row gives its context to the rows after it, and a
+// shared row is one other sessions are shown.
+func TestARowOutsideAnyTurnIsDirect(t *testing.T) {
+	store, ctx := kindStore(t)
+	write := func(role string, kind llmtypes.SessionContext, start bool) {
+		if err := store.SaveMessage(ctx, "conv", &Message{Role: role, Content: role + " words", SessionContext: kind}, start); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("user", "shared", false) // turn 0: a row that says it is shared
+	write("assistant", "", false)  // turn 0: says nothing
+	write("user", "shared", true)  // turn 1: a turn that is shared
+	write("assistant", "", false)  // takes the turn's context
+	want := []llmtypes.SessionContext{"shared", "direct", "shared", "shared"}
+	got := stored(t, store, ctx, "conv")
+	if len(got) != len(want) {
+		t.Fatalf("stored %d rows, want %d", len(got), len(want))
+	}
+	for i, m := range got {
+		if m.SessionContext != want[i] {
+			t.Errorf("row %d (%s, turn %d) is %q, want %q", i+1, m.Role, m.Turn, m.SessionContext, want[i])
+		}
+	}
+}
+
 // A turn started with a stated origin is written, every row of it, with that
 // origin: what the agent says, the tools it calls and what they return. The
 // person's own turn afterwards is direct, as before.

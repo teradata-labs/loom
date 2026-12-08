@@ -443,7 +443,9 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *a
 
 		// A row that says who it is for keeps it; one that does not takes the
 		// session_context of its turn's first row, derived at insert like the
-		// turn itself. A turn's first row that says nothing is direct.
+		// turn itself. A turn's first row that says nothing is direct, and so
+		// is a row written before the session's first turn (turn 0), which
+		// has no turn's first row to take a context from.
 		var seq, turn int64
 		var kind string
 		err := tx.QueryRow(ctx, `
@@ -451,7 +453,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *a
 		VALUES ($1, $2, $3, $4, $5, $6, $7,
 			COALESCE(NULLIF($8, ''),
 				CASE WHEN $25 = 0 THEN (SELECT m.session_context FROM messages m
-					WHERE m.session_id = $1 AND m.turn = (SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = $1)
+					WHERE m.session_id = $1 AND m.turn > 0 AND m.turn = (SELECT COALESCE(MAX(turn), 0) FROM messages WHERE session_id = $1)
 					ORDER BY m.id LIMIT 1) END,
 				'direct'),
 			$9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
@@ -1419,10 +1421,16 @@ func (s *SessionStore) Turns(ctx context.Context, sessionID string) (int64, erro
 // CountTurn counts one more turn for the session.
 func (s *SessionStore) CountTurn(ctx context.Context, sessionID string) error {
 	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
-		_, err := tx.Exec(ctx,
+		tag, err := tx.Exec(ctx,
 			`UPDATE sessions SET turns = turns + 1 WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
 			sessionID, UserIDFromContext(ctx))
-		return err
+		if err != nil {
+			return fmt.Errorf("count the turn of session %s: %w", sessionID, err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("session %s: %w", sessionID, agent.ErrTurnNotCounted)
+		}
+		return nil
 	})
 }
 

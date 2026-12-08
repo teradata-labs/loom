@@ -37,6 +37,7 @@ const (
 	SpanQueueDequeue        = "queue.dequeue"
 	SpanQueueAck            = "queue.ack"
 	SpanQueueRequeue        = "queue.requeue"
+	SpanQueueDefer          = "queue.defer"
 	SpanQueuePersist        = "queue.persist"
 	SpanQueueRecover        = "queue.recover"
 	SpanQueueSendAndReceive = "queue.send_and_receive"
@@ -545,6 +546,14 @@ func (q *MessageQueue) Defer(ctx context.Context, messageID string) error {
 		return fmt.Errorf("message queue is closed")
 	}
 
+	// Instrument with Hawk
+	var span *observability.Span
+	if q.tracer != nil {
+		ctx, span = q.tracer.StartSpan(ctx, SpanQueueDefer)
+		defer q.tracer.EndSpan(span)
+		span.SetAttribute("message_id", messageID)
+	}
+
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -554,6 +563,10 @@ func (q *MessageQueue) Defer(ctx context.Context, messageID string) error {
 	}
 	if msg.DequeueCount > 0 {
 		msg.DequeueCount--
+	}
+	if span != nil {
+		// The count the message goes back to pending with.
+		span.SetAttribute("dequeue_count", msg.DequeueCount)
 	}
 	msg.Status = QueueMessageStatusPending
 	delete(q.inFlight, messageID)
