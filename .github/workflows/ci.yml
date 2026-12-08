@@ -363,6 +363,7 @@ jobs:
           set -euo pipefail
           go test -run=^$ -fuzz='^FuzzSpanAttributes$' -fuzztime=30s ./pkg/observability
           go test -run=^$ -fuzz='^FuzzSpanTimestamps$' -fuzztime=30s ./pkg/observability
+          go test -tags fts5 -race -run=^$ -fuzz='^FuzzRedactCredentialString$' -fuzztime=30s ./pkg/observability
 
           echo "✅ Observability package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
@@ -391,6 +392,13 @@ jobs:
           go test -run=^$ -fuzz='^FuzzAnalyze$' -fuzztime=30s ./pkg/shellpolicy
 
           echo "✅ Shellpolicy package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run fuzz tests (shuttle builtin package)
+        run: |
+          set -euo pipefail
+          go test -tags fts5 -run=^$ -fuzz='^FuzzConfigPath$' -fuzztime=30s ./pkg/shuttle/builtin
+
+          echo "✅ Shuttle builtin package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run fuzz tests with hawk (observability privacy)
         run: |
