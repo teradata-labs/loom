@@ -350,17 +350,14 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 
 	// Convert to agent format
 	llmResp := c.convertResponse(&response, nameMap)
-	// The cost is computed from the response's cache counts, so its flags
-	// follow their presence; types.Usage on this path does not carry the
-	// cache counts, so the span declares nothing about them (a reported
-	// cache count must not be recorded as the 0 that types.Usage holds).
+	// The cost is computed from the response's cache counts, and types.Usage
+	// carries them (convertResponse), so the cost flags and the span both
+	// follow the presence of each counter in the response.
 	prov := response.usageProvenance()
 	llmResp.Metadata = markBedrockCost(c.modelID,
 		response.Usage.InputTokens+response.Usage.CacheReadInputTokens+response.Usage.CacheCreationInputTokens,
 		prov, llmResp.Metadata)
-	spanProv := prov
-	spanProv.CacheRead, spanProv.CacheWrite = llm.UsageUndeclared, llm.UsageUndeclared
-	llmResp.Metadata = spanProv.Apply(llmResp.Metadata)
+	llmResp.Metadata = prov.Apply(llmResp.Metadata)
 
 	// Record token usage for rate limiter metrics
 	if c.rateLimiter != nil {

@@ -107,12 +107,9 @@ func TestInvokeModelUsageProvenance(t *testing.T) {
 			c := &Client{client: runtimeClient(srv), modelID: tt.model, maxTokens: 64, temperature: 1.0}
 			resp, err := c.Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil)
 			require.NoError(t, err)
-			// tt.want gives the cache fields the cost was computed from; the
-			// span declares no cache counter on this path, because its
-			// types.Usage carries none.
-			want := tt.want
-			want.CacheRead, want.CacheWrite = llm.UsageUndeclared, llm.UsageUndeclared
-			assert.Equal(t, want, llm.UsageProvenanceFrom(resp.Metadata))
+			// types.Usage carries the cache counts on this path, so the span
+			// declares each cache counter as the response gave it.
+			assert.Equal(t, tt.want, llm.UsageProvenanceFrom(resp.Metadata))
 			if tt.wantUnpriced {
 				assert.Equal(t, true, resp.Metadata[llm.MetadataCostUnpriced])
 			} else {
@@ -123,11 +120,13 @@ func TestInvokeModelUsageProvenance(t *testing.T) {
 			if tt.usage != "" {
 				require.NoError(t, json.Unmarshal([]byte(tt.usage), &raw))
 			}
-			// types.Usage on this path is what it was on main: the input and
-			// output counts, no cache buckets, and a cost that prices them.
+			// types.Usage on this path is what it is on main: the input,
+			// output and cache counts, and a cost that prices them.
 			assert.Equal(t, llmtypes.Usage{
 				InputTokens: raw.InputTokens, OutputTokens: raw.OutputTokens, TotalTokens: raw.InputTokens + raw.OutputTokens,
-				CostUSD: bedrockClaudeCost(tt.model, raw.InputTokens, raw.OutputTokens, raw.CacheReadInputTokens, raw.CacheCreationInputTokens),
+				CostUSD:                  bedrockClaudeCost(tt.model, raw.InputTokens, raw.OutputTokens, raw.CacheReadInputTokens, raw.CacheCreationInputTokens),
+				CacheReadInputTokens:     raw.CacheReadInputTokens,
+				CacheCreationInputTokens: raw.CacheCreationInputTokens,
 			}, resp.Usage, "types.Usage is unchanged")
 		})
 	}
