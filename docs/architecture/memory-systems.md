@@ -916,7 +916,9 @@ without the execution log; there the turn then loads the row it created.
 copy of a session is from another turn count drops it and loads the session
 again (`session_turns.go`). A stand-in is not a copy of the session, so the
 count does not drop it (`Memory.staleCopy`): the turn holder replaces it
-(`Memory.ReloadPendingSession`).
+(`Memory.ReloadPendingSession`), with one load made outside the memory's lock.
+A store that is slow to fail then does not stall the agent's other sessions
+while the turn waits.
 
 **A failed first save.** A new session is saved when it is created, and that
 save creates its row. When the save fails (a locked or unreachable database),
