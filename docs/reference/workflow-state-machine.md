@@ -273,7 +273,7 @@ A decision on a `COST_CAP` park that is not REJECT means that the run goes on, s
 
 | The machine needs | Why | Without it |
 |-------------------|-----|------------|
-| An event log on every agent an agent state names | One turn at a time per conversation (the session lease) | Refused before any state runs (`ErrNoEventLog`, inside `NotWalkable`) |
+| An event log on every agent an agent state names | One turn at a time per conversation. The session lease gives that, and an agent built with an event log holds the lease on the log's store (`agent.WithEventLog`). The lease without the log is opt-in (`session_lease.enabled`, `agent.WithSessionLeases`) and is not enough: the engine asks for the log | Refused before any state runs (`ErrNoEventLog`, inside `NotWalkable`) |
 | A `ToolExecutor` | Tool states, hooks, `next_tool` | Refused before any state runs |
 | A `WorkflowResolver` | Delegate states that name a workflow | The delegate step cannot run ("this engine was given no way to find a workflow by name"): it escalates or parks with an error |
 | A `HITLHandler` (optional) | Inline gate decisions | Gates park |
@@ -316,7 +316,7 @@ The repository's hosts give the executor `AgentTools`: a tool of the first agent
 | | `looms workflow run` | `looms serve` (`ExecuteWorkflow`, `StreamWorkflow`) | `looms serve` scheduler |
 |--|--|--|--|
 | Runs a machine | Yes | Yes | Yes |
-| Event log | Turned on for a state machine | Needs `execution_log.enabled: true` | Needs `execution_log.enabled: true` |
+| Event log | Turned on for a state machine, whatever `execution_log.enabled` and `session_lease.enabled` say | Needs `execution_log.enabled: true`; `session_lease.enabled` alone is refused | Needs `execution_log.enabled: true`; `session_lease.enabled` alone is refused |
 | Gates | Asked on the terminal when stdin is a TTY and `--suspend-to` is not set; otherwise they park | Park | Park |
 | Keeps a checkpoint | Yes: a file, and the storage backend | No: a park is `FailedPrecondition` | No: the run is stored as failed |
 | Can resume | `looms workflow resume` | No | No |

@@ -1230,14 +1230,15 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	}
 
 	// The storage backend `looms serve` uses. It keeps the decision layer's
-	// shadow rows, the session lease (the lock that keeps a workflow turn and
-	// a served turn on one session from running together) and, when the run
-	// needs one, the execution log.
+	// shadow rows and, when the run needs one, the execution log, whose store
+	// holds the session lease (the lock that keeps a workflow turn and a
+	// served turn on one session from running together). Without the log the
+	// lease is opt-in (session_lease.enabled).
 	storageConfig := config.BuildProtoStorageConfig()
 	storageBackend, sbErr := backend.NewStorageBackend(context.Background(), storageConfig, tracer)
 	var migErr error
 	if sbErr != nil {
-		logger.Warn("Storage backend unavailable; turns run unlocked and decision shadow rows will not be persisted", zap.Error(sbErr))
+		logger.Warn("Storage backend unavailable; decision shadow rows will not be persisted", zap.Error(sbErr))
 	} else {
 		rt.closers = append(rt.closers, func() { _ = storageBackend.Close() })
 		// Migrate as `looms serve` does: a schema behind this binary makes
@@ -1260,8 +1261,10 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	// in `looms serve`, and the log's store holds the lease (agent.WithEventLog).
 	//
 	// Without one the sessions are in the SQLite file at dbPath, and the lease
-	// is held only when the storage backend is that same file. Otherwise the
-	// turns run unlocked, and that is said once.
+	// is opt-in (session_lease.enabled, workflowLeaseStore): it is held only
+	// when the setting is on and the storage backend is that same file. With
+	// the setting off the turns take no lock, as on `looms serve`. Asked for
+	// and not to be had, the workflow still runs, unlocked, and says so.
 	var sessionStore agent.SessionStorage
 	var sessionLeases eventlog.SessionLeaseStore
 	if executionLog != nil {
@@ -1285,17 +1288,9 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		}
 		rt.closers = append(rt.closers, func() { _ = sqliteSessions.Close() })
 		sessionStore = sqliteSessions
-		switch {
-		case sbErr != nil:
-			// Already said above: the backend is unavailable.
-		case !sqliteBackendAt(storageConfig, dbPath):
-			logger.Warn("Session lease unavailable; turns run unlocked: the storage backend is not the database the workflow's sessions are in",
-				zap.String("session_database", dbPath))
-		default:
-			var leaseErr error
-			if sessionLeases, leaseErr = backend.SessionLeases(context.Background(), storageBackend); leaseErr != nil {
-				logger.Warn("Session lease unavailable; turns run unlocked. Run the storage migrations to hold one turn at a time per session", zap.Error(leaseErr))
-			}
+		var leaseErr error
+		if sessionLeases, leaseErr = workflowLeaseStore(context.Background(), config, storageConfig, storageBackend, dbPath); leaseErr != nil {
+			logger.Warn("session_lease.enabled is set, but the session lease is not available; turns run unlocked", zap.Error(leaseErr))
 		}
 	}
 

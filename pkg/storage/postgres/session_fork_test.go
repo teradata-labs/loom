@@ -31,14 +31,15 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 )
 
-// forkTestAgent is an agent whose sessions are in store. It makes no LLM
-// call in these tests.
-func forkTestAgent(store agent.SessionStorage) *agent.Agent {
+// forkTestAgent is an agent whose sessions are in store, with opts applied
+// last. It makes no LLM call in these tests.
+func forkTestAgent(store agent.SessionStorage, opts ...agent.Option) *agent.Agent {
 	cfg := agent.DefaultConfig()
 	cfg.PatternConfig = agent.DefaultPatternConfig()
 	cfg.PatternConfig.UseLLMClassifier = false
-	return agent.NewAgent(nil, replyLLM{}, agent.WithConfig(cfg), agent.WithName("fork-agent"),
-		agent.WithMemory(agent.NewMemoryWithStore(store)))
+	base := []agent.Option{agent.WithConfig(cfg), agent.WithName("fork-agent"),
+		agent.WithMemory(agent.NewMemoryWithStore(store))}
+	return agent.NewAgent(nil, replyLLM{}, append(base, opts...)...)
 }
 
 // forkTestCleanup removes the rows of the sessions ids when the test ends.
@@ -225,7 +226,10 @@ func TestARewindOfAForkOfATwiceFoldedParentLeavesWhatItsParentKeeps_Postgres(t *
 		},
 	}
 	admin := migratedAdminPool(t)
-	store := NewSessionStore(rlsSubjectPool(t, admin), observability.NewNoOpTracer(), zap.NewNop())
+	pool := rlsSubjectPool(t, admin)
+	store := NewSessionStore(pool, observability.NewNoOpTracer(), zap.NewNop())
+	// A rewind needs the session lease (agent.ErrRewindWithoutLease).
+	leases := NewEventLogStore(pool, nil)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			userID := hrUniqueID("fork-fold-user")
@@ -235,7 +239,7 @@ func TestARewindOfAForkOfATwiceFoldedParentLeavesWhatItsParentKeeps_Postgres(t *
 
 			forkTestTwiceFoldedParent(t, store, ctx, userID, parent)
 
-			ag := forkTestAgent(store)
+			ag := forkTestAgent(store, agent.WithSessionLeases(leases))
 			require.NoError(t, ag.ForkSession(ctx, parent, fork), "fork the parent")
 			require.Equal(t, forkShapeOf(t, store, ctx, parent), forkShapeOf(t, store, ctx, fork), "the fork starts as its parent is")
 

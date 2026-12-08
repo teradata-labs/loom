@@ -230,6 +230,139 @@ func TestInstrumentedProvider_BoundsPromptAndCompletionPreviews(t *testing.T) {
 	assert.Equal(t, want, tracer.spans[0].Attributes["response.preview"])
 }
 
+type mockStreamingLLMProvider struct {
+	*mockLLMProvider
+	chunks []string
+}
+
+func (m *mockStreamingLLMProvider) ChatStream(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool, tokenCallback llmtypes.TokenCallback) (*llmtypes.LLMResponse, error) {
+	for _, chunk := range m.chunks {
+		if tokenCallback != nil {
+			tokenCallback(chunk)
+		}
+	}
+	return m.Chat(ctx, messages, tools)
+}
+
+func TestInstrumentedProvider_RedactsPreviewAcrossTruncationEdge(t *testing.T) {
+	pad := strings.Repeat("a", maxPreviewRunes-10)
+	cases := []struct {
+		name      string
+		content   string
+		forbidden string
+	}{
+		{
+			name:      "credit card across 200-rune edge",
+			content:   pad + " 4111 1111 1111 1111 trailing",
+			forbidden: "4111",
+		},
+		{
+			name:      "email across 200-rune edge",
+			content:   pad + " jane.doe@example.com trailing",
+			forbidden: "jane.doe",
+		},
+		{
+			name:      "api key across 200-rune edge",
+			content:   pad + " sk-ant-api03-abcdefghijklmnop1234567890 trailing",
+			forbidden: "sk-ant-",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, stream := range []bool{false, true} {
+				base := &mockLLMProvider{
+					name:     "test-provider",
+					model:    "test-model",
+					response: &llmtypes.LLMResponse{Content: tc.content},
+				}
+				tracer := newMockTracer()
+				var p *InstrumentedProvider
+				if stream {
+					p = NewInstrumentedProvider(&mockStreamingLLMProvider{mockLLMProvider: base, chunks: []string{"ok"}}, tracer)
+				} else {
+					p = NewInstrumentedProvider(base, tracer)
+				}
+
+				msgs := []llmtypes.Message{{Role: "user", Content: tc.content}}
+				var err error
+				if stream {
+					_, err = p.ChatStream(context.Background(), msgs, nil, nil)
+				} else {
+					_, err = p.Chat(context.Background(), msgs, nil)
+				}
+				require.NoError(t, err)
+				require.Len(t, tracer.spans, 1)
+
+				for _, attr := range []string{"message.preview", "response.preview"} {
+					got, ok := tracer.spans[0].Attributes[attr].(string)
+					require.True(t, ok, "%s must be recorded", attr)
+					assert.LessOrEqual(t, len([]rune(got)), maxPreviewRunes+1)
+					assert.NotContains(t, got, tc.forbidden, "%s leaked fragment across truncation edge", attr)
+				}
+			}
+		})
+	}
+}
+
+func TestInstrumentedProvider_BoundsAndRedactsThinkingEvent(t *testing.T) {
+	pad := strings.Repeat("x", maxPreviewRunes-10)
+	thinking := pad + " 4111 1111 1111 1111 " + strings.Repeat("reasoning ", 600)
+
+	for _, mode := range []struct {
+		name   string
+		stream bool
+	}{
+		{name: "Chat", stream: false},
+		{name: "ChatStream", stream: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			base := &mockLLMProvider{
+				name:  "test-provider",
+				model: "test-model",
+				response: &llmtypes.LLMResponse{
+					Content:  "final answer",
+					Thinking: thinking,
+				},
+			}
+			tracer := newMockTracer()
+			var p *InstrumentedProvider
+			if mode.stream {
+				p = NewInstrumentedProvider(&mockStreamingLLMProvider{mockLLMProvider: base, chunks: []string{"final"}}, tracer)
+			} else {
+				p = NewInstrumentedProvider(base, tracer)
+			}
+
+			msgs := []llmtypes.Message{{Role: "user", Content: "question"}}
+			var err error
+			if mode.stream {
+				_, err = p.ChatStream(context.Background(), msgs, nil, nil)
+			} else {
+				_, err = p.Chat(context.Background(), msgs, nil)
+			}
+			require.NoError(t, err)
+			require.Len(t, tracer.spans, 1)
+
+			span := tracer.spans[0]
+			assert.Equal(t, len(thinking), span.Attributes["llm.thinking.length"])
+
+			var thinkingContent string
+			var found bool
+			for _, ev := range span.Events {
+				if ev.Name == "llm.thinking" {
+					found = true
+					thinkingContent, _ = ev.Attributes["content"].(string)
+					break
+				}
+			}
+			require.True(t, found, "expected llm.thinking event")
+			assert.LessOrEqual(t, len([]rune(thinkingContent)), maxPreviewRunes+1)
+			assert.True(t, strings.HasSuffix(thinkingContent, "…"))
+			assert.NotContains(t, thinkingContent, "4111")
+		})
+	}
+}
+
 func TestInstrumentedProvider_WithToolCalls(t *testing.T) {
 	// Create mock provider with tool calls
 	mockProvider := &mockLLMProvider{

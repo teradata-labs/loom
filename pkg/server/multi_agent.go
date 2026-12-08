@@ -2404,12 +2404,6 @@ func (s *MultiAgentServer) processCoordinatorBroadcastMessages(
 	}
 }
 
-// returnUndelivered puts a queued message the session did not hear back for
-// the queue monitor to offer again. A session busy with another turn has not
-// heard it: it is deferred, without counting against its retries, since a
-// busy session is not a failed attempt; a busy session never uses up a
-// message's retries. Any other reason the prompt never arrived counts as a
-// delivery, and the queue's retry limit bounds how often that happens.
 // queueBroadcast hands a broadcast the session could not take now to the
 // durable queue, so it is delivered when the session is free. A bus message,
 // once read, cannot be put back on the bus, and a session busy with a long
@@ -2428,6 +2422,12 @@ func queueBroadcast(ctx context.Context, q *communication.MessageQueue, toAgent,
 	})
 }
 
+// returnUndelivered puts a queued message the session did not hear back for
+// the queue monitor to offer again. A session busy with another turn has not
+// heard it: it is deferred, without counting against its retries, since a
+// busy session is not a failed attempt; a busy session never uses up a
+// message's retries. Any other reason the prompt never arrived counts as a
+// delivery, and the queue's retry limit bounds how often that happens.
 func returnUndelivered(ctx context.Context, q *communication.MessageQueue, logger *zap.Logger, id string, cause error) {
 	if errors.Is(cause, agent.ErrSessionBusy) {
 		if err := q.Defer(ctx, id); err != nil {

@@ -189,16 +189,40 @@ loom sessions resume sess_checkout_7
 
 ## One driver per session
 
-Whether or not recording is enabled, a turn, a resume, a rewind or a gap
-resolution holds a lease on its session, renewed while it runs (default TTL 2
-minutes), on every backend whose database has the execution log's tables. A
+With `execution_log.enabled`, a turn, a resume, a rewind or a gap resolution
+holds a lease on its session, renewed while it runs (default TTL 2 minutes). A
 second request on the same session while the lease is held fails with
 `session is being driven by another process` instead of running alongside it.
-The holder names its process: a lease left by a server that crashed on the
-same host is released and taken once it has gone one renewal interval without
-renewal (40 seconds by default); one left on another host blocks the session
-until the lease expires. A database the migrations have not reached
-runs turns unlocked, and `looms serve` says so at startup.
+A lease left by a server that crashed blocks its session until the lease
+expires: 2 minutes, by default, after its last renewal. Nothing takes it over
+sooner.
+
+The lease can be held without recording anything. It is off by default:
+
+```yaml
+session_lease:
+  enabled: true
+```
+
+With neither setting on, `looms serve` attaches no lease and two requests on
+one session run side by side, as they did before the lease existed. With
+either on, a database that does not have the lease table (the storage
+migrations have not reached it) stops the server at startup.
+
+The lease row references the session's row, so `session_lease.enabled` locks
+only agents whose sessions are in the server's storage backend. An agent with
+its own memory store (`memory.type: memory`, the default, or `sqlite` with a
+`memory.path`) runs unlocked. `looms workflow run` holds the lease when
+`session_lease.enabled` is set and its storage backend is the SQLite file its
+sessions are in; otherwise it warns and runs unlocked.
+
+A state-machine workflow needs one turn at a time per session for its agent
+steps, and it takes the execution log as its proof of the lock. `looms
+workflow run` gives the agents of a state machine the execution log, and with
+it the lease, whatever the two settings say. `looms serve` refuses a state
+machine until `execution_log.enabled` is set; `session_lease.enabled` alone
+does not make it runnable. See
+[State Machine Workflow Reference](../reference/workflow-state-machine.md#what-the-host-provides).
 
 ## Behavior Changes When Enabled
 
@@ -289,9 +313,8 @@ continue with a new message.
 ### `session is being driven by another process`
 
 Another turn, resume or rewind holds the session's lease. Wait for it to
-finish, then retry. If its server crashed on the same host the lease is
-released on the first request after a renewal interval (40 seconds) has
-passed without renewal; on another host it expires after 2 minutes.
+finish, then retry. If its server crashed, the session stays blocked until
+the lease expires, 2 minutes (the default TTL) after its last renewal.
 Over gRPC this is `ABORTED`.
 
 ### `session lease lost`
@@ -306,10 +329,17 @@ was running when the lease was lost, resume may report an execution gap.
 
 The session's last turn already has its reply.
 
-### Server exits with `execution_log.enabled is set, but the storage backend does not provide an execution log`
+### Server exits with `execution_log.enabled is set, but the execution log is not available`
 
-The configured storage backend has no execution log support. Use the SQLite
-or Postgres backend.
+The configured storage backend has no execution log, or its database does not
+have the log's tables yet; the message ends with which. Use the SQLite or
+Postgres backend and run the storage migrations
+(`storage.migration.auto_migrate` applies them on startup).
+
+### Server exits with `session_lease.enabled is set, but the session lease is not available`
+
+The same cause, for the lease alone: the lease is a table of the execution
+log. Use the SQLite or Postgres backend and run the storage migrations.
 
 ## Next Steps
 

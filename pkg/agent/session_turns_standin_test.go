@@ -131,17 +131,18 @@ func sessionTurnCount(t *testing.T, store *SessionStore, sessionID string) int64
 // writes nothing but the count. When the store answers, A's turn runs on the
 // stored history, B's turn included, and the stand-in is never saved.
 //
-// It runs with a session lease store and without one: both paths count turns.
+// It runs with a session lease store and without one. Only the lease counts
+// turns: without a lease store the count stays 0 and no copy is dropped.
 func TestTurnCount_LeavesAStandInToTheTurnHolder(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		leased bool
 		// perTurn is how far one turn moves the count: at the lease take and
-		// at its release with a lease store, at the end only without one.
+		// at its release with a lease store, not at all without one.
 		perTurn int64
 	}{
 		{name: "session lease store attached", leased: true, perTurn: 2},
-		{name: "no session lease store", leased: false, perTurn: 1},
+		{name: "no session lease store", leased: false, perTurn: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -160,7 +161,7 @@ func TestTurnCount_LeavesAStandInToTheTurnHolder(t *testing.T) {
 
 			_, err := b.Chat(ctx, "s1", "one")
 			require.NoError(t, err, "B's first turn creates the session")
-			require.Equal(t, tc.perTurn, sessionTurnCount(t, store, "s1"), "one turn has been counted")
+			require.Equal(t, tc.perTurn, sessionTurnCount(t, store, "s1"), "one turn has been counted, when a lease store counts")
 
 			// A cannot load the session: reads of the session fail, the count
 			// still answers. A caller that is not the turn holder is served
@@ -174,7 +175,7 @@ func TestTurnCount_LeavesAStandInToTheTurnHolder(t *testing.T) {
 			cached, ok := a.memory.GetSession("s1")
 			require.True(t, ok, "the stand-in must stay cached")
 			assert.Same(t, standIn, cached, "the stale-copy drop must leave the stand-in for the turn holder's reload")
-			assert.Equal(t, 2*tc.perTurn, sessionTurnCount(t, store, "s1"), "a refused turn is counted like any other")
+			assert.Equal(t, 2*tc.perTurn, sessionTurnCount(t, store, "s1"), "with a lease store a refused turn is counted like any other")
 
 			// B runs a turn in between: the count moves past what A has seen.
 			_, err = b.Chat(ctx, "s1", "three")
@@ -224,11 +225,11 @@ func TestTurnCount_LeavesAStandInToTheTurnHolder(t *testing.T) {
 // then in this object's memory only; the store never has it, and nothing
 // stores it later.
 //
-// Without a session lease store the turn is counted at its end only, so the
-// count the store holds is the count this object saw: its copy is kept, and
-// the next turn still shows the model the reply.
+// Without a session lease store the turn is not counted at all and no copy
+// is ever dropped: the copy is kept, and the next turn still shows the model
+// the reply.
 //
-// With a session lease store the count also moved when the lease was taken,
+// With a session lease store the count moved when the lease was taken,
 // and that write landed before the outage. The object then records the count
 // its own take produced (endTurnCount), so the store's count is again the
 // count it saw: its copy is kept, with the reply. When another object runs a
@@ -253,7 +254,7 @@ func TestTurnCount_AFailedEndCountAndTheObjectsOwnCopy(t *testing.T) {
 		// object's.
 		turnsAtEnd int64
 	}{
-		{name: "no session lease store", leased: false, keepsCopy: true, turnsAfterOutage: 1, turnsAtEnd: 2},
+		{name: "no session lease store", leased: false, keepsCopy: true, turnsAfterOutage: 0, turnsAtEnd: 0},
 		{name: "session lease store attached", leased: true, keepsCopy: true, turnsAfterOutage: 3, turnsAtEnd: 5},
 		{name: "session lease store attached, another object ran a turn in between", leased: true, otherTurn: true,
 			keepsCopy: false, turnsAfterOutage: 3, turnsAtEnd: 7},
@@ -320,7 +321,7 @@ func TestTurnCount_AFailedEndCountAndTheObjectsOwnCopy(t *testing.T) {
 			assert.Equal(t, append(stored, "three", "reply to three"), storedMessageContents(t, store, "s1"),
 				"the store never gets the refused reply")
 			assert.Equal(t, tc.turnsAtEnd, sessionTurnCount(t, store, "s1"),
-				"every turn after the outage must be counted as usual: at the take and at the release with a lease store, at the end without one")
+				"every turn after the outage must be counted as usual: at the take and at the release with a lease store, not at all without one")
 		})
 	}
 }
@@ -401,12 +402,13 @@ func TestTurnCount_AFailedBeginCountAndTheObjectsOwnCopy(t *testing.T) {
 // copy for its next turn.
 func TestTurnCount_KeepsANewSessionWhoseFirstSaveFailed(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		leased  bool
+		name   string
+		leased bool
+		// perTurn is how far one turn moves the count: only the lease counts.
 		perTurn int64
 	}{
 		{name: "session lease store attached", leased: true, perTurn: 2},
-		{name: "no session lease store", leased: false, perTurn: 1},
+		{name: "no session lease store", leased: false, perTurn: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -424,7 +426,7 @@ func TestTurnCount_KeepsANewSessionWhoseFirstSaveFailed(t *testing.T) {
 			require.NoError(t, err, "turn 1 runs: the row is created before the turn's first write")
 			first, ok := a.memory.GetSession("s1")
 			require.True(t, ok, "the session must be cached")
-			assert.Equal(t, tc.perTurn, sessionTurnCount(t, store, "s1"), "turn 1 must be counted on the row it created")
+			assert.Equal(t, tc.perTurn, sessionTurnCount(t, store, "s1"), "with a lease store turn 1 must be counted on the row it created")
 
 			_, err = a.Chat(ctx, "s1", "two")
 			require.NoError(t, err, "turn 2 runs")
@@ -434,7 +436,7 @@ func TestTurnCount_KeepsANewSessionWhoseFirstSaveFailed(t *testing.T) {
 			assert.Contains(t, llm.lastCall(), "reply to one", "turn 2 must be shown turn 1")
 			assert.Equal(t, []string{"one", "reply to one", "two", "reply to two"}, storedMessageContents(t, store, "s1"),
 				"the stored messages must be those of both turns")
-			assert.Equal(t, 2*tc.perTurn, sessionTurnCount(t, store, "s1"), "both turns must be counted")
+			assert.Equal(t, 2*tc.perTurn, sessionTurnCount(t, store, "s1"), "with a lease store both turns must be counted")
 		})
 	}
 }

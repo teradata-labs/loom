@@ -102,9 +102,9 @@ func TestResumeSession_FailedDispatchInjectsErrorLesson(t *testing.T) {
 	assert.Equal(t, 1, lessonMsgs, "the crash-resumed batch's failure must reach the error-lesson lane once")
 }
 
-// overflowLessonStore is a graph memory store that holds one fleet lesson
+// overflowLessonGraphStore is a graph memory store that holds one fleet lesson
 // matching the error overflowTool returns.
-func overflowLessonStore(t *testing.T) memory.GraphMemoryStore {
+func overflowLessonGraphStore(t *testing.T) memory.GraphMemoryStore {
 	t.Helper()
 	store := newTestGraphMemoryStore(t)
 	_, err := store.Remember(context.Background(), &memory.Memory{
@@ -203,7 +203,7 @@ func TestATurnAToolEndedRecallsNoErrorLesson(t *testing.T) {
 			cfg.PatternConfig = DefaultPatternConfig()
 			cfg.PatternConfig.UseLLMClassifier = false
 			ag := NewAgent(&mockBackend{}, llm, WithConfig(cfg),
-				WithGraphMemoryStore(overflowLessonStore(t), &loomv1.GraphMemoryConfig{Enabled: true, FleetLessonSharing: true}))
+				WithGraphMemoryStore(overflowLessonGraphStore(t), &loomv1.GraphMemoryConfig{Enabled: true, FleetLessonSharing: true}))
 			failing := &overflowTool{}
 			ag.RegisterTool(failing)
 			ag.RegisterTool(&handOff{})
@@ -252,7 +252,7 @@ func TestResumeSession_ABatchThatEndsTheTurnRecallsNoErrorLesson(t *testing.T) {
 			cfg.PatternConfig.UseLLMClassifier = false
 			llm := &batchThenReply{calls: failThenHandOff()}
 			ag := NewAgent(&mockBackend{}, llm, WithConfig(cfg), WithEventLog(recorder),
-				WithGraphMemoryStore(overflowLessonStore(t), &loomv1.GraphMemoryConfig{Enabled: true, FleetLessonSharing: true}))
+				WithGraphMemoryStore(overflowLessonGraphStore(t), &loomv1.GraphMemoryConfig{Enabled: true, FleetLessonSharing: true}))
 			failing, ending := &overflowTool{}, &handOff{}
 			ag.tools.Register(failing)
 			ag.tools.Register(ending)
@@ -305,7 +305,7 @@ func TestResumeChat_ABatchThatEndsTheTurnRecallsNoErrorLesson(t *testing.T) {
 				WithMemory(NewMemoryWithStore(sessions)),
 				WithHITLPark(requests, 0, NewProgressNotifier()),
 				WithAdmissionHooks(shuttle.NewChain([]shuttle.Hook{scopedAskHook{tool: "hand_off"}}, nil, nil)),
-				WithGraphMemoryStore(overflowLessonStore(t), &loomv1.GraphMemoryConfig{Enabled: true, FleetLessonSharing: true}))
+				WithGraphMemoryStore(overflowLessonGraphStore(t), &loomv1.GraphMemoryConfig{Enabled: true, FleetLessonSharing: true}))
 			failing, ending := &overflowTool{}, &handOff{}
 			ag.RegisterTool(failing)
 			ag.RegisterTool(ending)

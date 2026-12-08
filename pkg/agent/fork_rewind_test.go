@@ -191,7 +191,9 @@ func TestARewindOfAForkLeavesWhatTheSameRewindOfItsParentLeaves(t *testing.T) {
 				parent = foldedParent
 			}
 			store, ctx, _ := parent(t)
-			a := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection())
+			// A rewind needs the session lease (ErrRewindWithoutLease).
+			a := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection(),
+				WithSessionLeases(&recordingEventLog{}))
 			require.NoError(t, a.ForkSession(ctx, "parent", "fork"), "fork the parent")
 			require.Equal(t, shapeOf(t, store, ctx, "parent"), shapeOf(t, store, ctx, "fork"), "the fork starts as its parent is")
 			require.Equal(t, foldRowsOf(t, store, ctx, "parent"), foldRowsOf(t, store, ctx, "fork"), "each summary of the fork stands for the rows its parent's does")
@@ -220,7 +222,9 @@ func TestARewindOfAForkOfAnUnplacedFoldKeepsNoSummaryOfRemovedRows(t *testing.T)
 	require.NoError(t, err, "rewrite the parent's fold as one that records no turn")
 	require.Len(t, folded, 4, "the parent folded the rows of two turns")
 
-	a := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection())
+	// A rewind needs the session lease (ErrRewindWithoutLease).
+	a := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection(),
+		WithSessionLeases(&recordingEventLog{}))
 	require.NoError(t, a.ForkSession(ctx, "parent", "fork"), "fork the parent")
 	require.Equal(t, shapeOf(t, store, ctx, "parent"), shapeOf(t, store, ctx, "fork"), "the fork starts as its parent is")
 
@@ -325,7 +329,10 @@ func TestAForkReadsItsParentsRowsAndFoldsAsOneState(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			store, ctx, _ := foldedParent(t)
-			other := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection())
+			// The other agent rewinds the parent in one case, and a rewind
+			// needs the session lease (ErrRewindWithoutLease).
+			other := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection(),
+				WithSessionLeases(&recordingEventLog{}))
 			changing := &changingParentStore{SessionStore: store, parent: "parent", times: 1,
 				change: func() { tc.change(t, store, ctx, other) }}
 			a := NewAgent(&mockBackend{}, &mockToolCallingLLM{}, WithMemory(NewMemoryWithStore(changing)), WithoutSelfCorrection())

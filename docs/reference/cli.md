@@ -633,7 +633,10 @@ that is not in the folder and so was not checked.
 For a state machine, `looms workflow run` does these things:
 
 - It gives every agent an execution log, with no setting. A state machine
-  refuses an agent that has no execution log. The
+  refuses an agent that has no execution log. The log's store holds the
+  session lease, which lets one turn at a time run in a session. For every
+  other agent the lease is opt-in (`session_lease.enabled`), and that setting
+  does not replace the log for a state machine. The
   log and the run's sessions are in the storage backend of `looms.yaml`. On
   Postgres, give `--user`. If the backend cannot be opened or migrated, the
   run stops before any agent is built, and the error names the cause.

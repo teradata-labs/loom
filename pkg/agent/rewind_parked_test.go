@@ -32,6 +32,8 @@ func TestARewindOfAParkedTurnClosesItsRequest(t *testing.T) {
 		{toolCalls: []llmtypes.ToolCall{{ID: "c1", Name: "export_csv", Input: map[string]interface{}{"v": "w"}}}},
 		{content: "after the undo"},
 	}, "export_csv")
+	// A rewind needs the session lease (ErrRewindWithoutLease).
+	WithSessionLeases(&recordingEventLog{})(f.ag)
 	ctx := context.Background()
 	if _, err := f.ag.Chat(ctx, "s1", "hello"); err != nil {
 		t.Fatal(err)
