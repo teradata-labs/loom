@@ -245,8 +245,8 @@ func (s *MultiAgentServer) SpawnSubAgent(ctx context.Context, req *builtin.Spawn
 
 		output = chatResp.Content
 		status = "completed"
-		tokensUsed = int64(chatResp.Usage.TotalTokens)
-		costUSD = chatResp.Usage.CostUSD
+		tokensUsed = int64(chatResp.TurnUsage.TotalTokens) // every LLM call of the task, not just the last
+		costUSD = chatResp.TurnUsage.CostUSD
 
 		logger.Info("Spawned agent completed its task",
 			zap.String("sub_agent_id", subAgentID),

@@ -179,15 +179,15 @@ func streamChat(ctx context.Context, c *client.Client, message string) error {
 	var lastStreamedContent string // last PartialContent we streamed, for dedup at COMPLETED
 
 	err := c.StreamWeave(ctx, message, sessionID, agentID, func(progress *loomv1.WeaveProgress) {
-		// Capture running token count
-		if progress.TokenCount > 0 {
-			totalTokens = progress.TokenCount
-		}
-
-		// Capture cost from progress events
+		// Capture the turn's cost and tokens from the cost report. (TokenCount
+		// counts streamed chunks, not tokens: printing it showed "Tokens: 1"
+		// for a 13K-token call.)
 		if progress.Cost != nil && progress.Cost.TotalCostUsd > 0 {
 			totalCost = progress.Cost.TotalCostUsd
 			costEstimated = costEstimated || progress.Cost.GetLlmCost().GetCostEstimated()
+		}
+		if t := progress.GetCost().GetLlmCost().GetTotalTokens(); t > 0 {
+			totalTokens = t
 		}
 
 		// Only show progress if --stream flag is set

@@ -735,7 +735,8 @@ type WeaveProgress struct {
 	PartialContent string `protobuf:"bytes,8,opt,name=partial_content,json=partialContent,proto3" json:"partial_content,omitempty"`
 	// True if this is a token streaming update
 	IsTokenStream bool `protobuf:"varint,9,opt,name=is_token_stream,json=isTokenStream,proto3" json:"is_token_stream,omitempty"`
-	// Running token count (for streaming responses)
+	// Number of streamed chunks received so far (for streaming responses).
+	// Not a token count; the turn's tokens are in cost.llm_cost.total_tokens.
 	TokenCount int32 `protobuf:"varint,10,opt,name=token_count,json=tokenCount,proto3" json:"token_count,omitempty"`
 	// Time to first token in milliseconds (for streaming responses)
 	TtftMs int64 `protobuf:"varint,11,opt,name=ttft_ms,json=ttftMs,proto3" json:"ttft_ms,omitempty"`
@@ -1650,7 +1651,9 @@ func (x *CleanupConfig) GetCheckIntervalSeconds() int64 {
 // CostInfo tracks LLM and execution costs.
 type CostInfo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Total cost (USD)
+	// Total cost (USD). On a Weave response or a completed WeaveProgress this is
+	// the whole turn: every LLM call the turn made (tool-loop iterations,
+	// retries and the final reply), not only the call that produced the text.
 	TotalCostUsd float64 `protobuf:"fixed64,1,opt,name=total_cost_usd,json=totalCostUsd,proto3" json:"total_cost_usd,omitempty"`
 	// LLM cost breakdown
 	LlmCost *LLMCost `protobuf:"bytes,2,opt,name=llm_cost,json=llmCost,proto3" json:"llm_cost,omitempty"`
@@ -1714,7 +1717,8 @@ func (x *CostInfo) GetBackendCostUsd() float64 {
 // LLMCost tracks token usage and costs.
 type LLMCost struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Total tokens used
+	// Total tokens used (input + output). Same scope as CostInfo: the whole
+	// turn on a Weave response or a completed WeaveProgress.
 	TotalTokens int32 `protobuf:"varint,1,opt,name=total_tokens,json=totalTokens,proto3" json:"total_tokens,omitempty"`
 	// Input tokens
 	InputTokens int32 `protobuf:"varint,2,opt,name=input_tokens,json=inputTokens,proto3" json:"input_tokens,omitempty"`

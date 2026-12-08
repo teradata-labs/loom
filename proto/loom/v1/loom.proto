@@ -925,7 +925,8 @@ message WeaveProgress {
   // True if this is a token streaming update
   bool is_token_stream = 9;
 
-  // Running token count (for streaming responses)
+  // Number of streamed chunks received so far (for streaming responses).
+  // Not a token count; the turn's tokens are in cost.llm_cost.total_tokens.
   int32 token_count = 10;
 
   // Time to first token in milliseconds (for streaming responses)
@@ -1195,7 +1196,9 @@ message CleanupConfig {
 
 // CostInfo tracks LLM and execution costs.
 message CostInfo {
-  // Total cost (USD)
+  // Total cost (USD). On a Weave response or a completed WeaveProgress this is
+  // the whole turn: every LLM call the turn made (tool-loop iterations,
+  // retries and the final reply), not only the call that produced the text.
   double total_cost_usd = 1;
 
   // LLM cost breakdown
@@ -1207,7 +1210,8 @@ message CostInfo {
 
 // LLMCost tracks token usage and costs.
 message LLMCost {
-  // Total tokens used
+  // Total tokens used (input + output). Same scope as CostInfo: the whole
+  // turn on a Weave response or a completed WeaveProgress.
   int32 total_tokens = 1;
 
   // Input tokens

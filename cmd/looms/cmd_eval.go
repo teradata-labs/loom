@@ -523,7 +523,7 @@ func (w *agentWrapper) Execute(ctx context.Context, input string) (*evals.AgentR
 	return &evals.AgentResponse{
 		Output:     response.Content,
 		ToolsUsed:  toolsUsed,
-		CostUsd:    response.Usage.CostUSD,
+		CostUsd:    response.TurnUsage.CostUSD, // every LLM call of the turn
 		LatencyMs:  latencyMs,
 		TraceID:    traceID,
 		Successful: true,

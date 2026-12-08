@@ -1261,8 +1261,8 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	// End trace span and record it to the local store for GetTrace retrieval
 	if span != nil {
 		span.SetAttribute("response.length", len(resp.Content))
-		span.SetAttribute("usage.input_tokens", resp.Usage.InputTokens)
-		span.SetAttribute("usage.output_tokens", resp.Usage.OutputTokens)
+		span.SetAttribute("usage.input_tokens", resp.TurnUsage.InputTokens)
+		span.SetAttribute("usage.output_tokens", resp.TurnUsage.OutputTokens)
 		tracer.EndSpan(span)
 		s.RecordTraceSpan(span)
 	}
@@ -1285,19 +1285,7 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 		SessionId:    sessionID,
 		AgentId:      agentID,
 		ContextState: contextState,
-		Cost: &loomv1.CostInfo{
-			LlmCost: &loomv1.LLMCost{
-				Provider:                 ag.GetLLMProviderName(),
-				Model:                    ag.GetLLMModel(),
-				InputTokens:              types.SafeInt32(resp.Usage.InputTokens),
-				OutputTokens:             types.SafeInt32(resp.Usage.OutputTokens),
-				CostUsd:                  resp.Usage.CostUSD,
-				CacheReadInputTokens:     types.SafeInt32(resp.Usage.CacheReadInputTokens),
-				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
-				CostEstimated:            resp.Usage.CostEstimated,
-			},
-			TotalCostUsd: resp.Usage.CostUSD,
-		},
+		Cost:         turnCostInfo(ag.GetLLMProviderName(), ag.GetLLMModel(), resp),
 	}, nil
 }
 
@@ -1601,19 +1589,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		},
 		PartialContent: sanitizeUTF8(resp.Content),
 		ContextState:   contextState,
-		Cost: &loomv1.CostInfo{
-			TotalCostUsd: resp.Usage.CostUSD,
-			LlmCost: &loomv1.LLMCost{
-				Provider:                 ag.GetLLMProviderName(),
-				Model:                    ag.GetLLMModel(),
-				InputTokens:              types.SafeInt32(resp.Usage.InputTokens),
-				OutputTokens:             types.SafeInt32(resp.Usage.OutputTokens),
-				CostUsd:                  resp.Usage.CostUSD,
-				CacheReadInputTokens:     types.SafeInt32(resp.Usage.CacheReadInputTokens),
-				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
-				CostEstimated:            resp.Usage.CostEstimated,
-			},
-		},
+		Cost:           turnCostInfo(ag.GetLLMProviderName(), ag.GetLLMModel(), resp),
 	}
 
 	// Record the terminal result for idempotency joiners (D1 dedupe).

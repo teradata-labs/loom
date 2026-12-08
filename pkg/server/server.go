@@ -198,19 +198,7 @@ func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (*loomv1.W
 		SessionId:    sessionID,
 		AgentId:      s.agent.GetID(),
 		ContextState: contextState,
-		Cost: &loomv1.CostInfo{
-			LlmCost: &loomv1.LLMCost{
-				Provider:                 s.agent.GetLLMProviderName(),
-				Model:                    s.agent.GetLLMModel(),
-				InputTokens:              types.SafeInt32(resp.Usage.InputTokens),
-				OutputTokens:             types.SafeInt32(resp.Usage.OutputTokens),
-				CostUsd:                  resp.Usage.CostUSD,
-				CacheReadInputTokens:     types.SafeInt32(resp.Usage.CacheReadInputTokens),
-				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
-				CostEstimated:            resp.Usage.CostEstimated,
-			},
-			TotalCostUsd: resp.Usage.CostUSD,
-		},
+		Cost:         turnCostInfo(s.agent.GetLLMProviderName(), s.agent.GetLLMModel(), resp),
 	}, nil
 }
 
@@ -372,19 +360,7 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 		},
 		PartialContent: sanitizeUTF8(resp.Content),
 		ContextState:   contextState,
-		Cost: &loomv1.CostInfo{
-			TotalCostUsd: resp.Usage.CostUSD,
-			LlmCost: &loomv1.LLMCost{
-				Provider:                 s.agent.GetLLMProviderName(),
-				Model:                    s.agent.GetLLMModel(),
-				InputTokens:              types.SafeInt32(resp.Usage.InputTokens),
-				OutputTokens:             types.SafeInt32(resp.Usage.OutputTokens),
-				CostUsd:                  resp.Usage.CostUSD,
-				CacheReadInputTokens:     types.SafeInt32(resp.Usage.CacheReadInputTokens),
-				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
-				CostEstimated:            resp.Usage.CostEstimated,
-			},
-		},
+		Cost:           turnCostInfo(s.agent.GetLLMProviderName(), s.agent.GetLLMModel(), resp),
 	}
 
 	return stream.Send(completionProgress)

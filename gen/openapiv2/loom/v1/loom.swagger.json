@@ -5013,7 +5013,7 @@
         "totalCostUsd": {
           "type": "number",
           "format": "double",
-          "title": "Total cost (USD)"
+          "description": "Total cost (USD). On a Weave response or a completed WeaveProgress this is\nthe whole turn: every LLM call the turn made (tool-loop iterations,\nretries and the final reply), not only the call that produced the text."
         },
         "llmCost": {
           "$ref": "#/definitions/v1LLMCost",
@@ -6424,7 +6424,7 @@
         "totalTokens": {
           "type": "integer",
           "format": "int32",
-          "title": "Total tokens used"
+          "description": "Total tokens used (input + output). Same scope as CostInfo: the whole\nturn on a Weave response or a completed WeaveProgress."
         },
         "inputTokens": {
           "type": "integer",
@@ -11029,7 +11029,7 @@
         "tokenCount": {
           "type": "integer",
           "format": "int32",
-          "title": "Running token count (for streaming responses)"
+          "description": "Number of streamed chunks received so far (for streaming responses).\nNot a token count; the turn's tokens are in cost.llm_cost.total_tokens."
         },
         "ttftMs": {
           "type": "string",

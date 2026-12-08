@@ -21,21 +21,25 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/agent"
 )
 
-// Every LLMCost the server builds from an agent response must carry the
-// estimate flag, or clients lose the asterisk on an estimated cost. The cost
-// messages are built inline in the Weave/StreamWeave handlers, so this is a
-// source check: each file's LLMCost literals and CostEstimated mappings must
-// pair one for one.
+// Every cost the Weave/StreamWeave handlers report comes from turnCostInfo,
+// so the estimate flag (the asterisk clients show on an estimated cost) is
+// mapped in one place. The scan keeps a handler from building its own
+// LLMCost again, which is how the flag, and the turn's full cost, got lost.
 func TestLLMCost_CarriesCostEstimated(t *testing.T) {
 	for _, f := range []string{"server.go", "multi_agent.go"} {
 		src, err := os.ReadFile(f)
 		require.NoError(t, err)
 		text := string(src)
-		costs := strings.Count(text, "LlmCost: &loomv1.LLMCost{")
-		require.Positive(t, costs, f)
-		require.Equal(t, costs, len(regexp.MustCompile(`CostEstimated:\s+resp\.Usage\.CostEstimated,`).FindAllString(text, -1)),
-			"%s: every LLMCost built from a response must set CostEstimated", f)
+		require.Zero(t, strings.Count(text, "LlmCost: &loomv1.LLMCost{"),
+			"%s: build Weave costs with turnCostInfo, not an inline LLMCost", f)
+		require.Positive(t, len(regexp.MustCompile(`turnCostInfo\(`).FindAllString(text, -1)), f)
+	}
+	for _, estimated := range []bool{true, false} {
+		resp := &agent.Response{TurnUsage: agent.Usage{InputTokens: 1, OutputTokens: 1, CostUSD: 0.1, CostEstimated: estimated}}
+		require.Equal(t, estimated, turnCostInfo("p", "m", resp).GetLlmCost().GetCostEstimated())
 	}
 }
