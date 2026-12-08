@@ -17,6 +17,7 @@ package orchestration
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -82,4 +83,64 @@ func TestAStateMachineRefusesAnAgentWithoutAnEventLog(t *testing.T) {
 	require.NoError(t, withLog.CanWalk(ctx, p), "an agent with an event log may run the machine")
 	_, err = withLog.ExecutePattern(ctx, p)
 	require.NoError(t, err, "the same machine walks when the agent has an event log")
+}
+
+// The session lease is opt-in (agent.WithSessionLeases, session_lease.enabled
+// on the hosts), and an agent can hold it without an event log. The engine
+// asks for the event log and nothing less, so such an agent is refused like
+// one with no lease at all. An agent built with an event log alone holds the
+// lease on the log's store: a turn in a session that another holder has is
+// refused as busy.
+func TestAStateMachineTakesTheEventLogNotTheLeaseAlone(t *testing.T) {
+	model := &answers{say: func(string, int, string) string { return "done\n" + `{"signal":"ok"}` }}
+	store := machineStore(t)
+	leases := machineEventLog(t, store)
+	cfg := agent.DefaultConfig()
+	cfg.PatternConfig = agent.DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	ctx := context.Background()
+
+	tests := []struct {
+		name string
+		// opt is how the agent gets the lock, beside its memory.
+		opt      agent.Option
+		wantWalk bool
+	}{
+		{name: "the lease without an event log is refused", opt: agent.WithSessionLeases(leases), wantWalk: false},
+		{name: "an event log alone walks", opt: agent.WithEventLog(leases), wantWalk: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			worker := agent.NewAgent(&mockBackend{}, model, agent.WithName("worker"), agent.WithConfig(cfg),
+				agent.WithMemory(agent.NewMemoryWithStore(store)), tt.opt)
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+			orch.RegisterAgent("worker", worker)
+			p := oneStep("ASK")
+			p.WorkflowId = "lease-or-log-" + map[bool]string{true: "log", false: "lease"}[tt.wantWalk]
+
+			err := orch.CanWalk(ctx, p)
+			if !tt.wantWalk {
+				require.ErrorIs(t, err, ErrNoEventLog, "an agent that holds the lease without a log must be refused")
+				return
+			}
+			require.NoError(t, err, "an agent with an event log may run the machine")
+
+			// The lock the engine relies on: with the event log and no
+			// WithSessionLeases, a session another holder has is busy.
+			// The lease row references the session's row, so the session
+			// has a turn first.
+			session := p.WorkflowId + "-worker"
+			_, err = worker.Chat(ctx, session, "a first turn")
+			require.NoError(t, err, "the session's first turn")
+			won, err := leases.AcquireSessionLease(ctx, session, "another-holder", time.Hour)
+			require.NoError(t, err, "take the lease as another holder")
+			require.True(t, won, "the lease must be free before the test takes it")
+			_, err = worker.Chat(ctx, session, "a turn while the session is held")
+			require.ErrorIs(t, err, agent.ErrSessionBusy, "an event log alone must hold the session lease")
+			require.NoError(t, leases.ReleaseSessionLease(ctx, session, "another-holder"), "release the lease")
+
+			_, err = orch.ExecutePattern(ctx, p)
+			require.NoError(t, err, "the machine walks once the session is free")
+		})
+	}
 }
