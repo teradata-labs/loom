@@ -260,6 +260,25 @@ func unsuccessful(ctx context.Context, tools ToolExecutor, name string, result *
 	return toolCall{failed: refusal == "", refusal: refusal}
 }
 
+// unsuccessfulResultWords is what the error of runTool says about a result
+// that reports no success, between the tool's name and the result's own
+// text. A call that was made and failed "reported failure". A call that the
+// executor refused "was refused (<refusal>)", with the word of refusalOf
+// (approval_required, permission_denied): the tool did not run, so it
+// reported nothing, and a person who answers the park must see why a state
+// with an `error` route did not take it. A call cut off because the run is
+// being stopped "was stopped".
+func unsuccessfulResultWords(call toolCall) string {
+	switch call.refusal {
+	case "":
+		return "reported failure"
+	case refusalStopped:
+		return "was stopped"
+	default:
+		return fmt.Sprintf("was refused (%s)", call.refusal)
+	}
+}
+
 // runTool invokes a tool state, an edge's hook or the tool that computes an
 // edge's destination, and returns its output. A caller that routes on a
 // signal reads it from that output exactly as an agent's is read, so a
@@ -272,7 +291,10 @@ func unsuccessful(ctx context.Context, tools ToolExecutor, name string, result *
 //
 // A call that does not succeed returns an error: `state "S" tool "T" failed:
 // ...` for an error of the executor, and `state "S" tool "T" reported
-// failure: ...` (toolError) for a result that reports failure. Args that
+// failure: ...` (toolError) for a result that reports failure. A result
+// that is a refusal reads `state "S" tool "T" was refused (<refusal>): ...`,
+// and one of a run that is being stopped `... was stopped: ...`
+// (unsuccessfulResultWords). Args that
 // cannot be resolved return `state "S" tool "T": argument <path>: ...`; the
 // tool is not called, and the call is the engine's own refusal (refusalArgs).
 // The toolCall beside the error says which it was: a failed call (failed),
@@ -355,8 +377,8 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 			fmt.Errorf("state %q tool %q failed: %w", stateName, t.GetTool(), err)
 	}
 	if result != nil && !result.Success {
-		return unsuccessful(ctx, tools, t.GetTool(), result, nil),
-			fmt.Errorf("state %q tool %q reported failure: %s", stateName, t.GetTool(), toolError(result))
+		call := unsuccessful(ctx, tools, t.GetTool(), result, nil)
+		return call, fmt.Errorf("state %q tool %q %s: %s", stateName, t.GetTool(), unsuccessfulResultWords(call), toolError(result))
 	}
 
 	return toolCall{output: toolOutput(result)}, nil

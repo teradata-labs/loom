@@ -499,7 +499,9 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 		orch.RegisterAgent("lender", ag)
 		orch.SetToolExecutor(AgentTools(orch))
 		_, err := orch.ExecutePattern(context.Background(), refusalMachine("approval", "danger"))
-		parksOnError(t, err, "RUN", `tool "danger" needs a person's approval`, "exports leave the tenant")
+		parksOnError(t, err, "RUN", `state "RUN" tool "danger" was refused (approval_required): `,
+			`tool "danger" needs a person's approval`, "exports leave the tenant")
+		assert.NotContains(t, err.Error(), "reported failure", "a refused call did not run, so it reported nothing")
 		assert.Zero(t, tool.count(), "the tool ran without an approval")
 	})
 
@@ -515,7 +517,11 @@ func TestARefusedOrStoppedCallNeverTakesTheErrorRoute(t *testing.T) {
 		orch.RegisterAgent("lender", ag)
 		orch.SetToolExecutor(AgentTools(orch))
 		_, err := orch.ExecutePattern(context.Background(), refusalMachine("permission", "danger"))
-		parksOnError(t, err, "RUN", `state "RUN" tool "danger" reported failure`)
+		// The park says that the call was refused and why. "Reported
+		// failure" is what the error route is for, and this call does not
+		// take it (review finding F3 of PR #747).
+		parksOnError(t, err, "RUN", `state "RUN" tool "danger" was refused (permission_denied): `)
+		assert.NotContains(t, err.Error(), "reported failure", "a refused call did not run, so it reported nothing")
 		assert.Zero(t, tool.count(), "the disabled tool ran")
 	})
 
@@ -1263,6 +1269,29 @@ func TestAStatusRouteIsOnTheSpans(t *testing.T) {
 			} else {
 				assert.Equal(t, tc.wantRefusal, call.Attributes["tool.refusal"], "the tool's span says why the call was refused")
 			}
+		})
+	}
+}
+
+// TestUnsuccessfulResultWords: what the error of a tool call says about a
+// result that reports no success. Only a call that was made and failed
+// "reported failure".
+func TestUnsuccessfulResultWords(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		call toolCall
+		want string
+	}{
+		{name: "a tool that ran and failed", call: toolCall{failed: true}, want: "reported failure"},
+		{name: "a call that needs an approval", call: toolCall{refusal: refusalApproval}, want: "was refused (approval_required)"},
+		{name: "a call that a rule denied", call: toolCall{refusal: refusalDenied}, want: "was refused (permission_denied)"},
+		{name: "a run that is being stopped", call: toolCall{refusal: refusalStopped}, want: "was stopped"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, unsuccessfulResultWords(tt.call), "the words between the tool's name and the result's text")
 		})
 	}
 }

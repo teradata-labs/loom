@@ -250,7 +250,7 @@ LOOKUP:
 
 The move counts as a transition, and the state costs nothing, as for any tool state. In a machine with a manager, a failed call takes the state's own `error` route and the manager is not asked; with no `error` route the manager hears the step, as with `route_on: signal`. A `hitl_gate` on the state is asked about the answer the engine routes: the output of a call that succeeded, or the error text of a call that failed. A walk that is resumed after the body ran takes the route the body took: the state's result keeps it (`reserved_route`). `vocab` on the state is loaded and not read, as on any tool state.
 
-**Not a failed call.** The `error` route is for a tool that ran and failed. A refusal made before the tool runs, a run that is being stopped, and a stop that the engine makes itself do not take `error`. They are what they are with `route_on: signal`, so that an `error` route does not hide a host that is set up wrong, a run that is being stopped or a definition that is wrong, and does not run a call that succeeded a second time.
+**Not a failed call.** The `error` route is for a tool that ran and failed. A refusal made before the tool runs, a run that is being stopped, and a stop that the engine makes itself do not take `error`. They are what they are with `route_on: signal`, so that an `error` route does not hide a host that is set up wrong, a run that is being stopped or a definition that is wrong, and does not run a call that succeeded a second time. The text of the park says which it was: only a tool that ran and failed `reported failure`; a result that is a refusal reads `was refused (<reason>)`, with the word that the span attribute `tool.refusal` has.
 
 | Not a failed call | How the engine tells it | What happens |
 |-------------------|-------------------------|--------------|
@@ -258,8 +258,8 @@ The move counts as a transition, and the state costs nothing, as for any tool st
 | No `ToolExecutor` | The engine has none | Refused before any state runs. |
 | A tool the host's policy does not allow | The error is `ErrRemoteToolNotAllowed` | Refused before any state runs; at the call, a step that could not run. |
 | A tool the executor does not have | The error is `ErrNoAgentHasTool`, or the executor says through `HasTool` that it has no such tool | Refused before any state runs; at the call, a step that could not run. |
-| A call that needs a person's approval | The result's error code is `approval_required` | A step that could not run. |
-| A call that the permission checker or the admission chain denied | The result's error code is `permission_denied` | A step that could not run. |
+| A call that needs a person's approval | The result's error code is `approval_required` | A step that could not run. Its text says so: `state "S" tool "T" was refused (approval_required): ...`. |
+| A call that the permission checker or the admission chain denied | The result's error code is `permission_denied` | A step that could not run. Its text says so: `state "S" tool "T" was refused (permission_denied): ...`. |
 | `args` that the engine cannot resolve | The engine did not call the tool ([Typed Arguments (`args`)](#typed-arguments-args)) | A step that could not run. |
 | An output too large for the state's `output_var` | The tool ran and succeeded; the engine did not keep the output ([Keeping the Output (`output_var`)](#keeping-the-output-output_var)) | A step that could not run. |
 
