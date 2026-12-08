@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -81,8 +82,17 @@ func checkResumable(ctx context.Context, open openCheckpointStoreFunc, workflowP
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("cannot tell whether this checkpoint is the newest of its run: the record stored under workflow ID %s could not be read: %w",
-			ckpt.GetWorkflowId(), err)
+		hint := ""
+		if checkpointTablesMissing(err) {
+			// A data directory in which no workflow has run (a checkpoint
+			// file moved to another machine, for one). The refusal stands:
+			// nothing can be compared. But the fix is not in the error text
+			// of the database, so it is said here.
+			hint = ". The workflow store here has no checkpoint table yet: no workflow has run with this data directory. " +
+				"`looms workflow run` creates it (so does `looms upgrade`); after that this checkpoint can be resumed from its file"
+		}
+		return fmt.Errorf("cannot tell whether this checkpoint is the newest of its run: the record stored under workflow ID %s could not be read: %w%s",
+			ckpt.GetWorkflowId(), err, hint)
 	}
 	if stored == nil || !sameRun(stored, ckpt) {
 		return nil
@@ -100,6 +110,18 @@ func checkResumable(ctx context.Context, open openCheckpointStoreFunc, workflowP
 			workflowPath, ckpt.GetWorkflowId(), resumeTarget{user: workflowUser}.userArg())
 	}
 	return nil
+}
+
+// checkpointTablesMissing reports whether err is the store's answer for a
+// database that has no workflow_checkpoints table: SQLite's "no such table",
+// or PostgreSQL's undefined_table (42P01). The stores return the driver's
+// error as text, so the text is what there is to read.
+func checkpointTablesMissing(err error) bool {
+	msg := err.Error()
+	if !strings.Contains(msg, "workflow_checkpoints") {
+		return false
+	}
+	return strings.Contains(msg, "no such table") || strings.Contains(msg, "42P01") || strings.Contains(msg, "does not exist")
 }
 
 // finishStoredCheckpoint is what `looms workflow resume` does with the stored

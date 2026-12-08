@@ -335,9 +335,20 @@ func TestCheckResumable_WithoutAReadableStore(t *testing.T) {
 	require.ErrorIs(t, err, assert.AnError, "the cause is kept")
 	assert.NotErrorIs(t, err, errCheckpointSuperseded, "a store that cannot be read is not a stale checkpoint")
 	assert.ErrorContains(t, err, "cannot tell whether this checkpoint is the newest", "the error says what could not be checked")
+	assert.NotContains(t, err.Error(), "no checkpoint table yet", "the hint about a store that was never set up is for that case only")
+
+	// A data directory in which no workflow has run has no checkpoint table
+	// (a checkpoint file moved to another machine). The resume is still
+	// refused, and the error says what sets the store up.
+	var opens atomic.Int32
+	err = checkResumable(context.Background(), realOpener(&opens), "machine.yaml", ckpt)
+	require.Error(t, err, "a store with no checkpoint table cannot be compared with")
+	assert.NotErrorIs(t, err, errCheckpointSuperseded, "a store that was never set up is not a stale checkpoint")
+	assert.ErrorContains(t, err, "no checkpoint table yet", "the error names the cause in plain words")
+	assert.ErrorContains(t, err, "looms workflow run", "the error names what creates the table")
+	opens.Store(0)
 
 	// A pipeline's checkpoint does not open the store at all.
-	var opens atomic.Int32
 	require.NoError(t, checkResumable(context.Background(), realOpener(&opens), "pipeline.yaml",
 		&loomv1.WorkflowCheckpoint{WorkflowId: "p", PatternType: "pipeline"}), "a pipeline's checkpoint is not checked")
 	assert.Zero(t, opens.Load(), "a pipeline's resume from a file must not open the storage backend for this check")
