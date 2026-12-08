@@ -27,34 +27,41 @@ import (
 // for part of a turn: which count an agent object records for its copy of the
 // session, and whether its next turn keeps that copy.
 
-// errOutage is what outageStore answers for an operation that is turned off.
+// errOutage is what turnOutageStore answers for an operation that is turned off.
 var errOutage = errors.New("dial tcp: connection refused")
 
-// outageStore is the SQLite session store as one agent object reaches it,
+// turnOutageStore is the SQLite session store as one agent object reaches it,
 // with operations a test turns off. It embeds the concrete store, so it
 // counts turns (TurnCounter) as the store does. Another agent object given
 // the store itself is not affected.
-type outageStore struct {
+type turnOutageStore struct {
 	*SessionStore
-	writeDown atomic.Bool // SaveSession and SaveMessage fail
+	writeDown atomic.Bool // SaveSession, CreateSessionIfAbsent and SaveMessage fail
 	countDown atomic.Bool // CountTurn fails
 }
 
-func (s *outageStore) SaveSession(ctx context.Context, session *Session) error {
+func (s *turnOutageStore) SaveSession(ctx context.Context, session *Session) error {
 	if s.writeDown.Load() {
 		return errOutage
 	}
 	return s.SessionStore.SaveSession(ctx, session)
 }
 
-func (s *outageStore) SaveMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool) error {
+func (s *turnOutageStore) CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error) {
+	if s.writeDown.Load() {
+		return false, errOutage
+	}
+	return s.SessionStore.CreateSessionIfAbsent(ctx, session)
+}
+
+func (s *turnOutageStore) SaveMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool) error {
 	if s.writeDown.Load() {
 		return errOutage
 	}
 	return s.SessionStore.SaveMessage(ctx, sessionID, msg, turnStart)
 }
 
-func (s *outageStore) CountTurn(ctx context.Context, sessionID string) error {
+func (s *turnOutageStore) CountTurn(ctx context.Context, sessionID string) error {
 	if s.countDown.Load() {
 		return errOutage
 	}
@@ -126,7 +133,7 @@ func TestTurnCount_AnOutageThatBeginsDuringATurnKeepsTheObjectsOwnCopy(t *testin
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := turnStore(t)
-			outage := &outageStore{SessionStore: store}
+			outage := &turnOutageStore{SessionStore: store}
 			llm, llmOther := &gatedLLM{}, &gatedLLM{}
 			opts := []Option{WithName("solo"), WithMemory(NewMemoryWithStore(outage))}
 			// The other object reaches the store itself: the outage is over
@@ -215,7 +222,7 @@ func TestTurnCount_ATakeThatWasNotCountedKeepsTheObjectsOwnCopy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := turnStore(t)
-			outage := &outageStore{SessionStore: store}
+			outage := &turnOutageStore{SessionStore: store}
 			llm := &gatedLLM{}
 			a := NewAgent(nil, llm, WithName("solo"), WithMemory(NewMemoryWithStore(outage)),
 				WithSessionLeases(&recordingEventLog{}))
@@ -274,37 +281,43 @@ func TestCountTurn_ASessionWithNoRowIsNotCounted(t *testing.T) {
 }
 
 // A new session's first save fails, so the session has no row when its first
-// turn takes the lease: that take counts nothing. The store answers again
-// during the turn, the turn's save creates the row, and the end count lands.
-// The object must record the count the store holds (one), not one that
-// includes a take the store never counted: its next turn keeps its copy.
-func TestTurnCount_ATakeOnASessionWithNoRowIsNotRecorded(t *testing.T) {
+// turn asks for the lease. The lease row references the session row, so the
+// row is written first: while the store refuses it the turn is refused and
+// nothing is counted, and once the store answers the row is created before
+// the lease and the take is counted like any other. The object then holds
+// the count the store holds, and its next turn keeps its copy.
+func TestTurnCount_ANewSessionGetsItsRowBeforeItsFirstTakeIsCounted(t *testing.T) {
 	ctx := context.Background()
 	store := turnStore(t)
-	outage := &outageStore{SessionStore: store}
+	outage := &turnOutageStore{SessionStore: store}
 	llm := &gatedLLM{}
 	a := NewAgent(nil, llm, WithName("solo"), WithMemory(NewMemoryWithStore(outage)),
 		WithSessionLeases(&recordingEventLog{}))
 
 	outage.writeDown.Store(true)
+	_, err := a.Chat(ctx, "s1", "one")
+	require.Error(t, err, "a session whose row cannot be written cannot take the lease")
+	exists, err := store.SessionExists(ctx, "s1")
+	require.NoError(t, err)
+	require.False(t, exists, "the refused turn must leave no row")
+
+	outage.writeDown.Store(false)
 	entered, release := llm.holdNext()
 	done := make(chan error, 1)
 	go func() { _, err := a.Chat(ctx, "s1", "one"); done <- err }()
 	began(t, entered, done)
-	require.Equal(t, int64(0), storedTurnCount(t, store, "s1"), "a session with no row has no count")
-	outage.writeDown.Store(false)
+	require.Equal(t, int64(1), storedTurnCount(t, store, "s1"), "the row is created before the lease, so the take is counted")
 	release()
 	require.NoError(t, <-done, "the first turn answers")
 	before, ok := a.memory.GetSession("s1")
 	require.True(t, ok, "the session must be cached")
-	require.Equal(t, int64(1), storedTurnCount(t, store, "s1"),
-		"only the end count landed: the take found no row")
+	require.Equal(t, int64(2), storedTurnCount(t, store, "s1"), "the turn is counted at its take and at its release")
 
-	_, err := a.Chat(ctx, "s1", "two")
+	_, err = a.Chat(ctx, "s1", "two")
 	require.NoError(t, err, "the second turn runs")
 	after, ok := a.memory.GetSession("s1")
 	require.True(t, ok, "the session must be cached")
 	assert.Same(t, before, after, "the object's own copy must be kept: no other turn ran in the session")
 	assert.Contains(t, llm.lastCall(), "reply to one", "the second turn must show the first turn's reply")
-	assert.Equal(t, int64(3), storedTurnCount(t, store, "s1"), "the second turn is counted at its take and at its release")
+	assert.Equal(t, int64(4), storedTurnCount(t, store, "s1"), "the second turn is counted at its take and at its release")
 }

@@ -101,6 +101,10 @@ func leaseLostError(ctx context.Context, err error) error {
 // read and does not move, and this object's copy of the session is used as it
 // stands.
 //
+// On both paths it first creates the stored row of a session that has none
+// (Memory.ensurePendingSessionRow): every entry into the loop comes through
+// here, after the session is in memory and before the entry's first write.
+//
 // Taking the lease reads the session's turn count (TurnCounter) and moves
 // it; releasing the lease moves it again. An agent object whose copy of the
 // session is from another count drops it and loads fresh. The count moves as
@@ -112,6 +116,26 @@ func leaseLostError(ctx context.Context, err error) error {
 // take's count (endTurnCount).
 func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context.Context, func(), error) {
 	leases := a.leaseStore()
+	// A session first seen during an outage has no stored row, and neither
+	// has a new session whose first save failed. With a lease store the lease
+	// row references the session row: without the row no turn could ever
+	// take the lease. Without one the message rows reference it: every
+	// message save of the turn would fail on the foreign key with a warning,
+	// and the turn's messages would never be stored.
+	if a.memory != nil {
+		if err := a.memory.ensurePendingSessionRow(ctx, sessionID); err != nil {
+			if leases != nil {
+				a.memory.log().Error("could not create the missing row of a session; the session lease will fail",
+					zap.String("session_id", sessionID), zap.Error(err))
+				return nil, nil, fmt.Errorf("taking the session lease: %w", err)
+			}
+			// Without a lease store the store is not needed to run a turn:
+			// a turn runs through a store outage on the cached session, and
+			// each save that fails is logged. The same holds here.
+			a.memory.log().Error("could not create the missing row of a session; the messages of this turn will not be stored",
+				zap.String("session_id", sessionID), zap.Error(err))
+		}
+	}
 	if leases == nil {
 		// No lock to hold, and so no count: the count says whether a copy is
 		// behind the holder of the lock, and without the lock two turns can

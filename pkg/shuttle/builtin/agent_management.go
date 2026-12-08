@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -145,7 +144,7 @@ func (t *AgentManagementTool) InputSchema() *shuttle.JSONSchema {
 				nil,
 			),
 			"name": shuttle.NewStringSchema(
-				"Resource name (for read, list, validate, delete, update_*, apply_preset, apply_template).",
+				"Resource name (for read, list, validate, delete, update_*, apply_preset, apply_template). One plain file name: no '/' or '\\', not '.' or '..'; ':' is allowed.",
 			),
 			"type": shuttle.NewStringSchema(
 				"Resource kind for read/list/validate/delete: 'agent', 'workflow', or 'skill'.",
@@ -418,7 +417,7 @@ func (t *AgentManagementTool) executeUpdateAgent(ctx context.Context, params map
 	}
 
 	// Convert to YAML
-	yamlContent, _, err := t.convertStructuredAgentToYAML(configObj)
+	yamlContent, configName, err := t.convertStructuredAgentToYAML(configObj)
 	if err != nil {
 		return &shuttle.Result{
 			Success: false,
@@ -428,6 +427,12 @@ func (t *AgentManagementTool) executeUpdateAgent(ctx context.Context, params map
 			},
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
+	}
+	// The name inside the config is the name the registry loads the agent
+	// under, so it takes the name rule too, although the file is named by
+	// the name parameter.
+	if perr := checkHostConfigName(configName); perr != nil {
+		return invalidConfigName(fmt.Errorf("metadata.name: %w", perr), start), nil
 	}
 
 	// Write to file (update = true)
@@ -463,7 +468,7 @@ func (t *AgentManagementTool) executeUpdateWorkflow(ctx context.Context, params 
 	}
 
 	// Convert to YAML
-	yamlContent, _, err := t.convertStructuredWorkflowToYAML(configObj)
+	yamlContent, configName, err := t.convertStructuredWorkflowToYAML(configObj)
 	if err != nil {
 		return &shuttle.Result{
 			Success: false,
@@ -473,6 +478,10 @@ func (t *AgentManagementTool) executeUpdateWorkflow(ctx context.Context, params 
 			},
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
+	}
+	// As in update_agent: the name inside the config takes the name rule.
+	if perr := checkHostConfigName(configName); perr != nil {
+		return invalidConfigName(fmt.Errorf("metadata.name: %w", perr), start), nil
 	}
 
 	// Perform semantic validation on workflow spec
@@ -526,12 +535,11 @@ func (t *AgentManagementTool) executeRead(ctx context.Context, configType string
 		dir = config.GetLoomSubDir("workflows")
 	}
 
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
+	// Construct file path: name must be one plain file name in dir.
+	filePath, perr := configPath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
 	}
-	filePath := filepath.Join(dir, filename)
 
 	// Read file - path validated and restricted to $LOOM_DATA_DIR/agents/, $LOOM_DATA_DIR/skills/, or $LOOM_DATA_DIR/workflows/
 	content, err := os.ReadFile(filePath) // #nosec G304 -- Path is validated and sanitized above
@@ -698,12 +706,11 @@ func (t *AgentManagementTool) executeDelete(ctx context.Context, configType stri
 		dir = config.GetLoomSubDir("workflows")
 	}
 
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
+	// Construct file path: name must be one plain file name in dir.
+	filePath, perr := configPath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
 	}
-	filePath := filepath.Join(dir, filename)
 
 	// Check if file exists
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
@@ -935,6 +942,14 @@ func (t *AgentManagementTool) writeAgentFile(name, yamlContent string, isUpdate 
 	// Determine target directory
 	dir := config.GetLoomSubDir("agents")
 
+	// Construct file path: name must be one plain file name in dir, and
+	// not a link to a file outside dir. The check is before MkdirAll, so a
+	// refused name makes no folder.
+	filePath, perr := configWritePath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
+	}
+
 	// Ensure directory exists
 	// nosec G301 - Directory permissions 0750 (owner: rwx, group: r-x, other: none)
 	if err := os.MkdirAll(dir, 0750); err != nil {
@@ -947,13 +962,6 @@ func (t *AgentManagementTool) writeAgentFile(name, yamlContent string, isUpdate 
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
 	}
-
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
-	}
-	filePath := filepath.Join(dir, filename)
 
 	// Check if file exists (for create vs update)
 	_, err := os.Stat(filePath)
@@ -1037,6 +1045,14 @@ func (t *AgentManagementTool) writeWorkflowFile(name, yamlContent string, isUpda
 	// Determine target directory
 	dir := config.GetLoomSubDir("workflows")
 
+	// Construct file path: name must be one plain file name in dir, and
+	// not a link to a file outside dir. The check is before MkdirAll, so a
+	// refused name makes no folder.
+	filePath, perr := configWritePath(dir, name)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
+	}
+
 	// Ensure directory exists
 	// nosec G301 - Directory permissions 0750 (owner: rwx, group: r-x, other: none)
 	if err := os.MkdirAll(dir, 0750); err != nil {
@@ -1050,27 +1066,12 @@ func (t *AgentManagementTool) writeWorkflowFile(name, yamlContent string, isUpda
 		}, nil
 	}
 
-	// Construct file path
-	filename := name
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
-	}
-	filePath := filepath.Join(dir, filename)
-
 	// Check if file exists (for create vs update)
 	_, err := os.Stat(filePath)
 	fileExists := err == nil
 
 	if !isUpdate && fileExists {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:       "FILE_EXISTS",
-				Message:    fmt.Sprintf("workflow already exists: %s", filePath),
-				Suggestion: "Use 'update_workflow' action to modify existing files, or choose a different name",
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+		return workflowExists(filePath, start), nil
 	}
 
 	if isUpdate && !fileExists {
@@ -1113,4 +1114,19 @@ func (t *AgentManagementTool) writeWorkflowFile(name, yamlContent string, isUpda
 		},
 		ExecutionTimeMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// workflowExists is the FILE_EXISTS result of a create for a workflow file
+// that is already there. writeWorkflowFile and apply_template (before it
+// writes its agents) return it.
+func workflowExists(filePath string, start time.Time) *shuttle.Result {
+	return &shuttle.Result{
+		Success: false,
+		Error: &shuttle.Error{
+			Code:       "FILE_EXISTS",
+			Message:    fmt.Sprintf("workflow already exists: %s", filePath),
+			Suggestion: "Use 'update_workflow' action to modify existing files, or choose a different name",
+		},
+		ExecutionTimeMs: time.Since(start).Milliseconds(),
+	}
 }
