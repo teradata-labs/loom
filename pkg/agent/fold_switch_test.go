@@ -24,6 +24,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/llm"
@@ -479,6 +482,69 @@ func TestAutoFoldSwitch_ASessionWithFoldsLoadsTheSame(t *testing.T) {
 			assert.Equal(t, want, got, "the loaded session compiles a different context")
 			assert.NotContains(t, strings.Join(got, "\n"), syntheticFailedResult, "a folded result is reported as a call that did not complete")
 			assert.Equal(t, 1, sm.summary.n, "the loaded session lost its summary")
+		})
+	}
+}
+
+// With the switch off nothing sheds before a send. A provider that cuts an
+// over-long prompt to its window and does not refuse it (Ollama) then answers
+// from what is left and reports nothing. The first send of a turn whose
+// estimate is above the usable window writes one warning with both figures,
+// however many sends the turn makes. A turn under the window writes none, and
+// a turn with the fold on writes none: it folds.
+func TestAutoFoldSwitch_AFoldOffTurnAboveTheWindowWarnsOnce(t *testing.T) {
+	tests := []struct {
+		name    string
+		disable bool
+		grow    bool
+		want    int
+	}{
+		{name: "off, above the usable window: one warning for the turn", disable: true, grow: true, want: 1},
+		{name: "off, under the window: none", disable: true, grow: false, want: 0},
+		{name: "on (default), past the mark: none", disable: false, grow: true, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.WarnLevel)
+			restore := zap.ReplaceGlobals(zap.New(core))
+			defer restore()
+
+			ctx := context.Background()
+			model := &foldingStream{}
+			ag := switchAgent(t, model, tt.disable)
+			_, err := ag.Chat(ctx, "s-warn", "do the long job")
+			require.NoError(t, err, "the first turn failed")
+			wantUsable := 0
+			if tt.grow {
+				segMem := growPastTheMark(t, ag, "s-warn")
+				estimate, usable, over := segMem.overUsableWindow()
+				require.True(t, over, "precondition: the estimate (%d) is not above the usable window (%d)", estimate, usable)
+				wantUsable = usable
+			}
+			// Three more steps, so the turn makes four sends.
+			model.mu.Lock()
+			model.steps = model.taken + 3
+			sendsBefore := len(model.sent)
+			model.mu.Unlock()
+
+			_, err = ag.Chat(ctx, "s-warn", "next")
+			require.NoError(t, err, "the turn failed")
+			model.mu.Lock()
+			sends := len(model.sent) - sendsBefore
+			model.mu.Unlock()
+			require.GreaterOrEqual(t, sends, 4, "the turn made fewer sends than the test needs to show the warning is written once")
+
+			lines := logs.FilterMessageSnippet("automatic fold is off").All()
+			require.Len(t, lines, tt.want, "warnings for the turn")
+			if tt.want == 0 {
+				return
+			}
+			fields := lines[0].ContextMap()
+			assert.Equal(t, zapcore.WarnLevel, lines[0].Level, "the line's level")
+			assert.Equal(t, "s-warn", fields["session_id"], "the line names the session")
+			assert.Equal(t, ag.config.Name, fields["agent"], "the line names the agent")
+			assert.Equal(t, int64(wantUsable), fields["usable_window_tokens"], "the usable window in the line")
+			assert.Greater(t, fields["estimate_tokens"], fields["usable_window_tokens"], "the estimate in the line is above the usable window")
 		})
 	}
 }

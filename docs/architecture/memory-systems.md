@@ -954,6 +954,8 @@ A fourth fold is not automatic: a compaction the caller asks for (`CompactSessio
 
 The step check (`fitStepToWindow`), `CompactSession` and the session load do not read the switch. A turn with the switch off has `fold.auto_disabled` on its `agent.conversation_loop` span, and a skipped relief pass adds the `turn.relief_skipped` event with `reason: auto_fold_disabled` and `at: loop` or `at: synthesis`.
 
+A provider that cuts an over-long prompt and does not refuse it (Ollama, to `num_ctx`) triggers none of the rows above: the turn goes on with the oldest context cut and reports no error. The conversation loop therefore logs the first send of a turn whose estimate is above the usable window (`SegmentedMemory.overUsableWindow`), once per turn, at `Warn`, with `estimate_tokens` and `usable_window_tokens`, and adds the `fold.off_over_window` span event. The warning does not shorten anything.
+
 `RegistryAgentConfig` reads the switch from the agent's proto config, not from the `CompressionProfile`: a registry agent with no session store builds no profile. An agent rebuilt by a hot reload has the new value.
 
 **The notice.** The fold's reply is never stored, streamed or returned, so a host learns of a fold from two signals. `foldNotice` (`inloop_fold.go`) holds the turn's figures, and `foldNotice.announce` is the one place a committed fold is counted and announced.

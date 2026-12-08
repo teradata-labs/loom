@@ -3117,6 +3117,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	turnCalls := 0                              // count of the calls in turnUsage → Response.TurnLLMCalls
 	emptyRetried := false                       // one-shot flag: retry empty LLM response at most once per conversation
 	foldPending := false                        // in-loop fold: this call carries the fold instruction; its reply is the summary
+	foldOffWarned := false                      // automatic fold off: the turn's first send above the usable window is logged once
 	foldRetries := 0                            // unusable fold replies asked again once; then the step goes on unfolded
 	foldRoundsFailed := 0                       // fold rounds that ended with two unusable replies; at the cap (SegmentedMemory.MaxFailedFoldRounds) the fold stays off for the turn
 	hygieneRetries := 0                         // capped count of REQUIRE_FIX retries the end-of-turn auditor has triggered
@@ -3301,6 +3302,24 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 				zap.Int("attempt", foldRetries+1),
 				zap.Int("estimate_tokens", armedAt))
 			span.AddEvent("fold.armed", map[string]interface{}{"turn": turnCount, "attempt": foldRetries + 1, "estimate_tokens": armedAt})
+		}
+
+		// With the automatic fold off nothing sheds before a send. A provider
+		// that refuses an over-long prompt ends the turn with
+		// context_exhausted; one that cuts the prompt to its window instead
+		// (Ollama) answers from what is left and reports nothing. The first
+		// send of the turn whose estimate is above the usable window is
+		// logged, so the cause can be found.
+		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldOffWarned && a.autoFoldOff() {
+			if estimate, usable, over := segMem.overUsableWindow(); over {
+				foldOffWarned = true
+				zap.L().Warn("automatic fold is off and the context estimate is above the usable window; a provider that does not refuse an over-long prompt cuts it",
+					zap.String("agent", a.config.Name),
+					zap.String("session_id", session.ID),
+					zap.Int("estimate_tokens", estimate),
+					zap.Int("usable_window_tokens", usable))
+				span.AddEvent("fold.off_over_window", map[string]interface{}{"turn": turnCount, "estimate_tokens": estimate, "usable_window_tokens": usable})
+			}
 		}
 
 		// withReminder adds the reminder notes — the graph memory recall note,

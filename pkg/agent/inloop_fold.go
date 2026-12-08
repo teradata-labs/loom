@@ -143,6 +143,17 @@ func (sm *SegmentedMemory) NeedsFold() bool {
 	return len(excised) > 0
 }
 
+// overUsableWindow reports whether the context estimate is above the usable
+// window (the window less the reply reservation, where a provider refuses),
+// with both figures. With the automatic fold off nothing sheds before that
+// line; the conversation loop logs the first send of a turn that passes it.
+func (sm *SegmentedMemory) overUsableWindow() (estimate, usable int, over bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	estimate, usable = sm.estimateLocked(), sm.usableLocked()
+	return estimate, usable, usable > 0 && estimate > usable
+}
+
 // estimate is the context estimate the pressure path compares with the
 // window: the compiled context, summary included, without the step in flight.
 // The conversation loop reads it when a fold arms (foldNotice), so the figure
