@@ -101,3 +101,55 @@ func TestPGARowOutsideAnyTurnIsDirect(t *testing.T) {
 	}
 	require.Equal(t, types.SessionContext("direct"), outside.SessionContext, "the in-memory message was not stamped")
 }
+
+// One insert derives a row's session_context from its turn and stores its
+// thinking text and its stop reason. A reply that says nothing of who it is
+// for takes its turn's context and is read back with both; the reply of the
+// next turn has its own.
+func TestPGARowThatTakesItsTurnsContextKeepsItsThinkingAndStopReason(t *testing.T) {
+	_, pool := artifactScopeStore(t)
+	store := NewSessionStore(pool, observability.NewNoOpTracer(), nil)
+	user, sessionID := asUniqueID("kindthink-user"), asUniqueID("kindthink-conv")
+	ctx := ContextWithUserID(context.Background(), user)
+	require.NoError(t, store.SaveSession(ctx, &agent.Session{
+		ID: sessionID, AgentID: "agent-1", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}))
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM messages WHERE session_id = $1", sessionID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", sessionID)
+	})
+
+	write := func(m *agent.Message, start bool) *agent.Message {
+		m.Timestamp = time.Now().UTC()
+		require.NoError(t, store.SaveMessage(ctx, sessionID, m, start))
+		return m
+	}
+	write(&agent.Message{Role: "user", Content: "a loop stopped", SessionContext: "loop:run-1@7"}, true)
+	reply := write(&agent.Message{Role: "assistant", Content: "looking", Thinking: "why it stopped", StopReason: "tool_use"}, false)
+	write(&agent.Message{Role: "user", Content: "hello"}, true)
+	write(&agent.Message{Role: "assistant", Content: "hi", Thinking: "a greeting", StopReason: "end_turn"}, false)
+
+	require.Equal(t, types.SessionContext("loop:run-1@7"), reply.SessionContext, "the in-memory reply was not stamped")
+	require.Equal(t, int64(1), reply.Turn)
+
+	got, err := store.LoadMessages(ctx, sessionID)
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+	for _, want := range []struct {
+		row            int
+		kind           types.SessionContext
+		turn           int64
+		thinking, stop string
+	}{
+		{0, "loop:run-1@7", 1, "", ""},
+		{1, "loop:run-1@7", 1, "why it stopped", "tool_use"},
+		{2, "direct", 2, "", ""},
+		{3, "direct", 2, "a greeting", "end_turn"},
+	} {
+		m := got[want.row]
+		require.Equal(t, want.kind, m.SessionContext, "row %d (%s) context", want.row+1, m.Role)
+		require.Equal(t, want.turn, m.Turn, "row %d (%s) turn", want.row+1, m.Role)
+		require.Equal(t, want.thinking, m.Thinking, "row %d (%s) thinking", want.row+1, m.Role)
+		require.Equal(t, want.stop, m.StopReason, "row %d (%s) stop reason", want.row+1, m.Role)
+	}
+}

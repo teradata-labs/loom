@@ -181,3 +181,47 @@ func TestATurnsRowsCarryItsOriginWithoutAStore(t *testing.T) {
 		t.Fatalf("fixture: %d rows, want the request and reply of two turns", rows)
 	}
 }
+
+// One insert derives a row's session_context from its turn and stores its
+// thinking text and its stop reason. A reply that says nothing of who it is
+// for takes its turn's context and is read back with both; the reply of the
+// next turn has its own.
+func TestARowThatTakesItsTurnsContextKeepsItsThinkingAndStopReason(t *testing.T) {
+	store, ctx := kindStore(t)
+	write := func(m *Message, start bool) *Message {
+		if err := store.SaveMessage(ctx, "conv", m, start); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	write(&Message{Role: "user", Content: "a loop stopped", SessionContext: "loop:run-1@7"}, true)
+	reply := write(&Message{Role: "assistant", Content: "looking", Thinking: "why it stopped", StopReason: "tool_use"}, false)
+	write(&Message{Role: "user", Content: "hello"}, true)
+	write(&Message{Role: "assistant", Content: "hi", Thinking: "a greeting", StopReason: "end_turn"}, false)
+
+	if reply.SessionContext != "loop:run-1@7" || reply.Turn != 1 {
+		t.Errorf("the in-memory reply was stamped %q, turn %d", reply.SessionContext, reply.Turn)
+	}
+	got := stored(t, store, ctx, "conv")
+	if len(got) != 4 {
+		t.Fatalf("stored %d rows, want 4", len(got))
+	}
+	for _, want := range []struct {
+		row            int
+		kind           llmtypes.SessionContext
+		turn           int64
+		thinking, stop string
+	}{
+		{0, "loop:run-1@7", 1, "", ""},
+		{1, "loop:run-1@7", 1, "why it stopped", "tool_use"},
+		{2, "direct", 2, "", ""},
+		{3, "direct", 2, "a greeting", "end_turn"},
+	} {
+		m := got[want.row]
+		if m.SessionContext != want.kind || m.Turn != want.turn || m.Thinking != want.thinking || m.StopReason != want.stop {
+			t.Errorf("row %d (%s) is context %q, turn %d, thinking %q, stop reason %q; want %q, %d, %q, %q",
+				want.row+1, m.Role, m.SessionContext, m.Turn, m.Thinking, m.StopReason,
+				want.kind, want.turn, want.thinking, want.stop)
+		}
+	}
+}
