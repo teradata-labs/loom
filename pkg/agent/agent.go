@@ -4794,7 +4794,11 @@ func (a *Agent) setAdvertisedTools(segMem *SegmentedMemory, tools []shuttle.Tool
 	if client := a.currentLLM(); client != nil {
 		model = client.Model()
 	}
-	segMem.SetRequestIdentity(model, advertisedToolsDigest(tools))
+	if segMem.SetRequestIdentity(model, advertisedToolsDigest(tools)) {
+		zap.L().Info("the tool list or the model changed between two calls of a turn; dropped the turn's thinking blocks before sending",
+			zap.String("model", model),
+			zap.Int("tools", len(tools)))
+	}
 }
 
 func advertisedToolsBytes(tools []shuttle.Tool) int {
@@ -4821,9 +4825,13 @@ func advertisedToolsBytes(tools []shuttle.Tool) int {
 // field or as the gateway's reasoning object for the same models; an adaptive
 // model accepts the message and keeps thinking). The next turn has thinking on
 // again. This is the same answer providerCtx gives a turn rebuilt from the
-// store; the trigger here is the fold, not a resume. Each marked send is
-// recorded on span (the loop span, which the synthesis send also gets) as
-// llm.thinking_suppressed with reason "fold", the thinking form the client
+// store; the trigger here is the fold, not a resume. A tool list or model
+// that changed between two calls of the turn drops the turn's blocks the same
+// way (SegmentedMemory.SetRequestIdentity), as does a provider's refusal of a
+// block (SegmentedMemory.DropThinking), and such a turn is sent the same way.
+// Each marked send is recorded on span (the loop span, which the synthesis
+// send also gets) as llm.thinking_suppressed with the reason the blocks went
+// ("fold", "tools_or_model_changed" or "provider_refusal"), the thinking form the client
 // sends ("form") and whether the mark turned thinking off ("thinking_off"),
 // and in a debug log, so a trace that shows thinking stop in the middle of a
 // turn says why.
@@ -4832,8 +4840,10 @@ func (a *Agent) foldedTurnCtx(ctx Context, session *Session, messages []Message,
 	if !ok || segMem == nil || !segMem.FoldedThisTurn() || !rebuiltToolTurn(messages) {
 		return ctx
 	}
-	zap.L().Debug("thinking is off for this send: a fold this turn removed the thinking blocks of the rows it kept",
-		zap.String("session_id", session.ID))
+	reason := segMem.ThinkingDropReason()
+	zap.L().Debug("thinking is off for this send: the turn's thinking blocks were dropped",
+		zap.String("session_id", session.ID),
+		zap.String("reason", reason))
 	if span != nil {
 		// The client says what it sends (types.ThinkingSuppressionReporter):
 		// "form" is the thinking field or reasoning object of the unmarked
@@ -4852,7 +4862,7 @@ func (a *Agent) foldedTurnCtx(ctx Context, session *Session, messages []Message,
 			form, off = r.ThinkingForm(), r.ThinkingOffWhenSuppressed()
 		}
 		span.AddEvent("llm.thinking_suppressed", map[string]interface{}{
-			"reason":       "fold",
+			"reason":       reason,
 			"form":         form,
 			"thinking_off": off,
 		})

@@ -290,10 +290,15 @@ func (sm *SegmentedMemory) ApplyFoldReply(ctx context.Context, summary string) (
 // on, and it is signed over what preceded it: the system prompt, the tool list
 // and every message before it. Once any of that has changed the block belongs
 // to a conversation that no longer exists, and a provider that checks the
-// binding refuses the whole request. Two things change it. A fold rewrites
-// the messages, so a committed fold drops the blocks of the rows it keeps.
-// Anything else — a tool list that changed mid-turn, a system prompt that
-// did — is known only to the provider, so its refusal drops them
+// binding refuses the whole request. The harness makes two such changes
+// itself, and drops the blocks when it does: a fold rewrites the messages, so
+// a committed fold drops the blocks of the rows it keeps (dropThinkingLocked),
+// and a tool list or model that changed between two calls of a turn drops the
+// blocks of that turn before the next call is sent (SetRequestIdentity). The
+// system prompt is not among them: it is set when the session's memory is
+// built and does not change during a turn. DropThinking is for a change the
+// harness did not see — a gateway that rewrites the request, a binding rule
+// the provider adds — where the provider's refusal is the only witness
 // (chatWithRetry). The rows keep their words and their tool calls: only the
 // reasoning that led to them goes, and the model reasons again from what it
 // reads. The window estimate is taken from the compile, so it follows.
@@ -301,7 +306,16 @@ func (sm *SegmentedMemory) DropThinking() {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.dropThinkingLocked()
+	sm.thinkingDropReason = thinkingDropRefused
 }
+
+// Why the thinking blocks of the turn in flight were dropped, as the
+// llm.thinking_suppressed span event reports it (Agent.foldedTurnCtx).
+const (
+	thinkingDropFold     = "fold"
+	thinkingDropIdentity = "tools_or_model_changed"
+	thinkingDropRefused  = "provider_refusal"
+)
 
 // dropThinkingLocked removes every thinking block the context holds. A block
 // is signed over what preceded it when the model made it, and a provider that
@@ -317,17 +331,53 @@ func (sm *SegmentedMemory) dropThinkingLocked() {
 		sm.contextMessages[i].ThinkingBlocks = nil
 	}
 	sm.foldedTurn = sm.currentTurnLocked()
+	sm.thinkingDropReason = thinkingDropFold
 }
 
-// FoldedThisTurn reports whether a committed fold dropped thinking blocks
-// during the turn in flight. The conversation loop calls it before each send
-// (Agent.foldedTurnCtx): a fold keeps the pending step without its block, and
-// the enabled+budget thinking form refuses a tool-calling message that has no
-// block while thinking is on. A later turn starts with thinking on again.
+// dropTurnThinkingLocked removes the thinking blocks of the turn in flight
+// and reports whether it held any. It is the drop for a tool list or model
+// that changed between two calls of the turn (SetRequestIdentity): the turn's
+// blocks are the only ones compile replays without comparing what they were
+// written under. Earlier turns' blocks are left in memory for the fingerprint
+// to decide (thinkingPrefix). The turn is recorded as dropThinkingLocked
+// records it, and only when a block went, so a turn that had none keeps
+// thinking on. Must hold lock.
+func (sm *SegmentedMemory) dropTurnThinkingLocked() bool {
+	t := sm.currentTurnLocked()
+	dropped := false
+	for i := range sm.contextMessages {
+		m := &sm.contextMessages[i]
+		if m.Turn >= t && len(m.ThinkingBlocks) > 0 {
+			m.ThinkingBlocks = nil
+			dropped = true
+		}
+	}
+	if dropped {
+		sm.foldedTurn = t
+		sm.thinkingDropReason = thinkingDropIdentity
+	}
+	return dropped
+}
+
+// FoldedThisTurn reports whether thinking blocks were dropped during the turn
+// in flight: by a committed fold, by a tool list or model that changed
+// between two of its calls, or after a provider's refusal. The conversation
+// loop calls it before each send (Agent.foldedTurnCtx): the pending step is
+// then kept without its block, and the enabled+budget thinking form refuses a
+// tool-calling message that has no block while thinking is on. A later turn
+// starts with thinking on again.
 func (sm *SegmentedMemory) FoldedThisTurn() bool {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	return sm.foldedTurn != 0 && sm.foldedTurn == sm.currentTurnLocked()
+}
+
+// ThinkingDropReason is why the blocks of the turn in flight were dropped
+// (FoldedThisTurn): "fold", "tools_or_model_changed" or "provider_refusal".
+func (sm *SegmentedMemory) ThinkingDropReason() string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.thinkingDropReason
 }
 
 // foldSplitLocked is the in-loop fold's cut of the context: what a full fold

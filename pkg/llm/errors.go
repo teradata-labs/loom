@@ -45,6 +45,11 @@ var ErrContextTooLong = errors.New("context too long")
 // the refusal names — remove the block. Models up to claude-opus-5 do not
 // check the binding; claude-fable-5 does, on all three.
 //
+// The agent drops the blocks itself for the changes it makes — a fold, a
+// tool list or model that changed between two calls of a turn — so this
+// refusal is not expected from them. The matcher is the backup for a change
+// the agent did not see.
+//
 // The wording is the provider's own and reaches every client verbatim — in
 // anthropic's error body, in the Bedrock SDK's stream error, in a gateway's
 // passed-through 400 — so one matcher on the error text serves them all.
