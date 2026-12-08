@@ -34,6 +34,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/teradata-labs/loom/internal/testutil/npxtest"
 	"github.com/teradata-labs/loom/pkg/mcp/client"
 	"github.com/teradata-labs/loom/pkg/mcp/protocol"
 	"github.com/teradata-labs/loom/pkg/mcp/transport"
@@ -56,7 +57,7 @@ func serverContext(t *testing.T, server string, timeout time.Duration) context.C
 	return preparedContext(t, timeout, func(ctx context.Context) error {
 		// Run a command that exits instead of starting the stdio server. Server
 		// flags such as --version can be interpreted as filesystem paths.
-		cmd := exec.CommandContext(ctx, "npx", "--yes", "--package="+server, "--", "node", "-e", "")
+		cmd := exec.CommandContext(ctx, npxtest.Command, npxtest.PrepareArgs(server)...)
 		cmd.WaitDelay = 5 * time.Second
 		output, err := cmd.CombinedOutput()
 		if err != nil {
@@ -127,10 +128,10 @@ func setupFilesystemClient(t *testing.T, ctx context.Context, logger *zap.Logger
 	tempDir := getTempDir()
 
 	tr, err := transport.NewStdioTransport(transport.StdioConfig{
-		Command: "npx",
+		Command: npxtest.Command,
 		// Preparation populated the npm cache; keep registry access out of
 		// the timed handshake, including package metadata requests.
-		Args:   []string{"--offline", "-y", "@modelcontextprotocol/server-filesystem", tempDir},
+		Args:   npxtest.StartArgs(npxtest.FilesystemServer, tempDir),
 		Logger: logger,
 	})
 	require.NoError(t, err)
@@ -155,8 +156,8 @@ func setupFilesystemClient(t *testing.T, ctx context.Context, logger *zap.Logger
 // setupMemoryClient creates and initializes a client connected to memory server
 func setupMemoryClient(t *testing.T, ctx context.Context, logger *zap.Logger) *client.Client {
 	tr, err := transport.NewStdioTransport(transport.StdioConfig{
-		Command: "npx",
-		Args:    []string{"--offline", "-y", "@modelcontextprotocol/server-memory"},
+		Command: npxtest.Command,
+		Args:    npxtest.StartArgs(npxtest.MemoryServer),
 		Logger:  logger,
 	})
 	require.NoError(t, err)
