@@ -56,6 +56,9 @@ func (f MemoryObserverFunc) OnMessageAdded(agentID string, sessionID string, msg
 type Memory struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session
+	// turnsSeen is, per session held in sessions, how many turns it had when
+	// this object's copy was last current (session_turns.go).
+	turnsSeen map[string]int64
 	// reloadPending holds the ids of cached sessions that were created empty
 	// because the store failed to load them. The next ReloadPendingSession
 	// call (a turn start, under the session lease) retries the load instead
@@ -65,7 +68,7 @@ type Memory struct {
 	// standIns marks every session object created empty after a failed load,
 	// by identity, for as long as anything holds it. A turn may still hold a
 	// stand-in after another caller replaced it in the cache (no session lease
-	// without a lease store), and a save of it must still be skipped.
+	// without an execution log), and a save of it must still be skipped.
 	// Weak keys: a stand-in nothing references is pruned. Guarded by mu.
 	standIns map[weak.Pointer[Session]]struct{}
 	// rowPending holds the ids of cached sessions that are new (the store
@@ -76,10 +79,7 @@ type Memory struct {
 	// ensurePendingSessionRow creates the row before the lease is taken and
 	// before the turn's first message save; a PersistSession save that
 	// succeeds also clears the mark. Guarded by mu; nil until first used.
-	rowPending map[string]bool
-	// turnsSeen is, per session held in sessions, how many turns it had when
-	// this object's copy was last current (session_turns.go).
-	turnsSeen            map[string]int64
+	rowPending           map[string]bool
 	store                SessionStorage             // Optional persistent storage (SQLite, PostgreSQL, etc.)
 	sharedMemory         *storage.SharedMemoryStore // Optional shared memory for large data
 	systemPromptFunc     SystemPromptFunc           // Optional function to generate system prompts
@@ -887,7 +887,7 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 	if store != nil && !loadFailed {
 		if err := store.SaveSession(ctx, session); err != nil {
 			// The session is cached with no stored row. Say so and mark it:
-			// the session lease (with a lease store attached) and the message
+			// the session lease (with the execution log on) and the message
 			// rows need the row. Without the mark every later turn failed on
 			// the lease, and without the lease this turn's messages were not
 			// stored.
@@ -1210,12 +1210,15 @@ func (m *Memory) DeleteSession(sessionID string) {
 
 // staleCopy is whether this object holds a copy of a session that may be
 // older than the session: one from a number of turns other than the
-// session's own, or one whose number it never saw.
+// session's own, or one whose number it never saw. Agent.beginTurnCount asks
+// it under the session lease, and drops a copy that is stale.
 //
 // A stand-in is not a copy of the session (an earlier load failed,
 // reloadPending), so it is never stale: the turn holder's
-// ReloadPendingSession is what replaces it, and dropping it here would
-// remove its mark and build another stand-in when the load fails again.
+// ReloadPendingSession replaces it, with a load made outside mu. A stand-in
+// dropped here would be loaded as a session never seen, which getOrCreate
+// does under mu: a store that is slow to fail would then stall every other
+// session of this Memory, and the turn would ask the store twice.
 func (m *Memory) staleCopy(sessionID string, turns int64) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -1316,12 +1319,11 @@ func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID 
 
 // ensurePendingSessionRow creates the stored row of a cached session that has
 // none, in two cases. Agent.holdSessionLease calls it at every entry into the
-// conversation loop, with or without a session lease store (the execution
-// log, or WithSessionLeases). With one, the lease row references the session
-// row: without the row no turn could take the lease, and the session stayed
-// wedged. Without one, the message rows reference it: every message save of
-// the turn failed on the foreign key, and the turn's messages were never
-// stored.
+// conversation loop, with or without the execution log. With the log, the
+// lease row references the session row: without the row no turn could take
+// the lease, and the session stayed wedged. Without the log, the message rows
+// reference it: every message save of the turn failed on the foreign key, and
+// the turn's messages were never stored.
 //
 // A stand-in (an earlier load failed, reloadPending): a new session first
 // seen during an outage has no row, and no turn could retry the load
@@ -1347,8 +1349,8 @@ func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID 
 // another user owns is never taken as missing. The Postgres store answers
 // under the caller's row security: such an id reads as missing,
 // CreateSessionIfAbsent then inserts nothing (the id is taken), and the
-// lease table's policy refuses the lease. With a lease store, no turn can
-// run on the session meanwhile: none can hold its lease while its row is
+// lease table's policy refuses the lease. With the execution log, no turn
+// can run on the session meanwhile: none can hold its lease while its row is
 // missing.
 func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) error {
 	m.mu.RLock()

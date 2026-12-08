@@ -3,7 +3,7 @@
 -- Licensed under the Apache License, Version 2.0 (the "License");
 -- you may not use this file except in compliance with the License.
 
--- 000031_session_turns.up.sql
+-- 000032_session_turns.up.sql
 -- turns is how many turns a session has had. One turn at a time runs in a
 -- session (the session lease); an agent object holding a copy of the session
 -- from fewer turns than this reloads it. 0 is every existing row.

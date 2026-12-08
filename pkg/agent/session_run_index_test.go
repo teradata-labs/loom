@@ -29,7 +29,7 @@ import (
 
 // SessionsInRun reads the sessions of one run for one user. The SQLite store
 // has an index on sessions(user_id, run_id) for it, with the name and the
-// columns of the Postgres index (migration 000033), and the lookup uses it.
+// columns of the Postgres index (migration 000034), and the lookup uses it.
 // A new database gets the index, and so does a database from before run_id
 // and user_id, which gets the two columns in the store's schema pass. Without
 // the index the lookup reads every session of the user.

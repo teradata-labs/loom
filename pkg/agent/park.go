@@ -1056,17 +1056,11 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 	// from this: the lease row would reference a session that does not
 	// exist. The refusal is read-only, as every refusal here is: it proves
 	// nothing about the parked request's own row, which is left as it is.
-	// A store that cannot answer cannot load the session either: that is
-	// the refusal of a session that is not loaded (ErrSessionNotLoaded,
-	// below), which the caller retries, and the approval stays pending.
 	if store := a.memory.GetStore(); store != nil {
-		exists, err := store.SessionExists(ctx, sessionID)
-		if err != nil {
-			zap.L().Error("resume: the store could not say whether the session exists; the parked turn is not resumed",
-				zap.String("session_id", sessionID), zap.Error(err))
-			return nil, fmt.Errorf("resume parked turn in session %s: %w: %w", sessionID, ErrSessionNotLoaded, err)
-		}
-		if !exists {
+		// A store that cannot answer is not a "no": the resume goes on, and
+		// is refused below with ErrSessionNotLoaded if the session cannot be
+		// loaded either, with the decision left pending.
+		if exists, err := store.SessionExists(ctx, sessionID); err == nil && !exists {
 			return nil, ErrNothingParked
 		}
 	}
@@ -1392,9 +1386,10 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 		return nil, fmt.Errorf("conversation loop failed: %w", err)
 	}
 
-	// A turn a tool ended has no final call: its words were stored with the
-	// call that ended it, and that step was pruned when its rows proved
-	// durable, so the finished-turn prune waits for a turn with a reply row.
+	// A turn a tool ended has no final call: its words and its cost were
+	// stored with the call that ended it, and that step was pruned when its
+	// rows proved durable. It writes no reply row, so no cost is moved, and
+	// the finished-turn prune waits for a turn with a reply row.
 	replyPersisted := false
 	if _, ended := response.Metadata["ended_by"]; !ended {
 		row := response.rowUsage() // the final call's usage, with what the turn left unbilled

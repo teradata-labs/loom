@@ -58,7 +58,7 @@ func TestSessionReads_AnotherUsersSessionReadsAsMissing(t *testing.T) {
 // Run attribution is the owner's. A session is stamped with its run once: a
 // later stamp does not rebind it, and a save that names no run keeps it. The
 // run lists the session for its owner only, and another user's stamp changes
-// nothing. The column is sessions.run_id (migration 000033_session_run_id).
+// nothing. The column is sessions.run_id (migration 000034_session_run_id).
 func TestRunAttribution_ASessionIsStampedOnceForItsOwner(t *testing.T) {
 	pool := migratedAdminPool(t)
 	store := newPGTestSessionStore(pool)

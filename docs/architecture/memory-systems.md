@@ -897,10 +897,8 @@ of two calls with the same ID gets a result.
 session is served as an empty stand-in. No turn runs on it (`Chat` returns
 `ErrSessionNotLoaded`), and no save writes it over the stored row. The turn
 that holds the session lease loads it again (`Memory.ReloadPendingSession`).
-With a session lease store (the execution log, or a lease store attached
-without it, `agent.WithSessionLeases`), the lease row references the session
-row, so a new session first seen during the outage has no row to take a lease
-on. Before the
+With the execution log on, the lease row references the session row, so a new
+session first seen during the outage has no row to take a lease on. Before the
 lease, the turn creates that row (`ensurePendingSessionRow`) when the store now
 answers that the session does not exist. The step asks with `SessionExists`
 and does not load the session; the lease holder loads it once, afterwards. It
@@ -912,31 +910,15 @@ loads: a store whose `SessionExists` wrongly answers "no row" keeps its
 stored session, and one warning line names the session. A store that cannot
 answer is left alone, and the lease attempt reports the failure. The step
 runs at every entry into the conversation loop (`holdSessionLease`), also
-without a lease store; there the turn then loads the row it created.
+without the execution log; there the turn then loads the row it created.
 
-**The turn count and a stand-in.** The session row counts its turns, and an
-agent object whose copy of a session is from another count drops it and loads
-the session again (`session_turns.go`). A stand-in is not a copy of the
-session, so the count never drops it: the turn holder replaces it
-(`Memory.ReloadPendingSession`). The count belongs to the session lease: an
-agent with no lease store (the lease is opt-in, `session_lease.enabled` or the
-execution log) does not read or move it, and keeps its copy as it stands. With
-a lease store the count moves for every entry that takes the session, also one
-that is then refused with `ErrSessionNotLoaded`: when the lease is taken and
-again when it is released. If the release count does not land after the take's count did (a
-store outage that begins during the turn), the object records its copy as
-current as of the count its own take produced (`endTurnCount`). Its next turn
-then keeps the copy, with the rows of the cut turn that the store refused,
-unless another holder ran a turn in the session in between: that turn moves
-the count, so the copy is dropped and the session is loaded from the store.
-The refused rows are in memory only: the model is shown them on later turns
-of that object, and nothing stores them afterwards. If the take's count does
-not land either, nothing is recorded. A copy the object already held is kept.
-A copy that the take dropped as stale and the turn loaded again has no
-recorded count, so the next turn loads the session again, without the refused
-rows. `CountTurn` returns `ErrTurnNotCounted` for a session with no row: the
-turn is then not counted at that end, and no recorded count is one the store
-does not hold.
+**The turn count and a stand-in.** With a lease store, an agent object whose
+copy of a session is from another turn count drops it and loads the session
+again (`session_turns.go`). A stand-in is not a copy of the session, so the
+count does not drop it (`Memory.staleCopy`): the turn holder replaces it
+(`Memory.ReloadPendingSession`), with one load made outside the memory's lock.
+A store that is slow to fail then does not stall the agent's other sessions
+while the turn waits.
 
 **A failed first save.** A new session is saved when it is created, and that
 save creates its row. When the save fails (a locked or unreachable database),
@@ -944,13 +926,12 @@ the session is cached with no row. The failure is logged at error level with
 the session ID, and the session is marked (`rowPending`). It is a real
 session, not a stand-in. The turn creates the row before it writes anything
 else, in the same step as above (`ensurePendingSessionRow`), with or without
-a lease store, and the mark is cleared when the row exists. The lease row
+the execution log, and the mark is cleared when the row exists. The lease row
 and the message rows both reference the session row:
 
-- With a lease store (the execution log, or `agent.WithSessionLeases`), the
-  turn needs the row to take the lease. When the row cannot be created, the
-  turn is refused, and the error names the missing row.
-- Without a lease store, the turn needs the row to store its messages.
+- With a session lease (`session_lease.enabled`, or the execution log), the turn needs the row to take the lease. When
+  the row cannot be created, the turn is refused.
+- Without a session lease, the turn needs the row to store its messages.
   Before the step ran on this path, every message save of that turn failed on
   the foreign key with a warning, and the messages of the turn were never
   stored. When the row cannot be created, the turn still runs, one error line
@@ -1037,7 +1018,7 @@ The in-loop fold and the step check (`fitStepToWindow`) keep every send inside t
 
 **Request-size log.** Every provider call logs one `llm request: part sizes` line (`request_breakdown.go`). It gives byte-derived token figures for the system prompt, the summary (the user-role summary reminder row), tool schemas, history, tool calls, whole tool results, tool results bounded at arrival, skill bodies, other reminders and thinking blocks, next to the provider-reported prompt size. A result counts as bounded when it ends with a write-rule §4.1 tail (`pageableTailFormat`, or `truncationTailFormat` when the threshold is too small) whose first figure is the bytes in front of it. Sizes only, never content.
 
-**Manual compaction** (`compact.go`): `Agent.CompactSession`, the `CompactSession` RPC and `loom sessions compact`. It runs between turns, under the session lease when the agent holds one, and under the parked-tail guard. Without a lease store nothing keeps a compaction and a running turn apart, and the compaction folds this agent object's own copy of the session, which a turn another object or process ran is not in. The turns older than the newest `keep_turns` (default 2) fold into the running summary through the relief fold (`foldBoundedLocked`, then `foldLocked`). No compressor input is larger than the usable window: when the older turns are larger, they fold in chunks, oldest first, each chunk on top of the summary the previous one wrote. The relief ladder (`ReleasePressure`) uses the same bound. A chunk that fails after an earlier one folded leaves the earlier chunks folded, and `turns_kept` is then the number of turns that stay verbatim. The summary is the same user-role `<system-reminder>` row that the in-loop fold writes. Its first line and its closing caveat are the registry prompts `memory.summary_row_heading` and `memory.summary_row_caveat` (`prompts/memory/compaction.yaml`), resolved when the memory's compressor is set (`SetCompressor`); the fold trigger and the request log recognise the row by the heading the memory sends. A compaction folds only: no tool result is stubbed, so the proto's `tool_results_stubbed` is always false (deprecated). `CompactResult` has no such field. The figures before and after are both the tokenizer's count of the compiled context (`compiledTokensLocked`), so they are comparable. A compaction never folds without a real summary (`foldRequireSummary`). With no compressor, or a failing one, it fails with `ErrSummaryUnavailable` (gRPC `UNAVAILABLE`) and history is unchanged. A store write that fails leaves history unchanged and fails with `ErrCompactionNotSaved` (`UNAVAILABLE`). A session the store cannot load yet (it is served as an empty stand-in after a failed load) is refused with `ErrSessionNotLoaded` (`UNAVAILABLE`); the turn that holds the session lease retries the load (`Memory.ReloadPendingSession`), and a stand-in is never saved over the stored row. A turn or another compaction in progress gives `ABORTED`; a pending human decision gives `FAILED_PRECONDITION`. An optional focus (at most 2000 bytes, else `INVALID_ARGUMENT`) goes to the compressor after the `memory.compaction_focus_preface` prompt. The call runs under an `agent.compact_session` span.
+**Manual compaction** (`compact.go`): `Agent.CompactSession`, the `CompactSession` RPC and `loom sessions compact`. It runs between turns, under the session lease when the agent holds one (without one nothing keeps a compaction and a running turn apart, and the compaction folds this agent object's own copy of the session, which a turn another object or process ran is not in) and the parked-tail guard. The turns older than the newest `keep_turns` (default 2) fold into the running summary through the relief fold (`foldBoundedLocked`, then `foldLocked`). No compressor input is larger than the usable window: when the older turns are larger, they fold in chunks, oldest first, each chunk on top of the summary the previous one wrote. The relief ladder (`ReleasePressure`) uses the same bound. A chunk that fails after an earlier one folded leaves the earlier chunks folded, and `turns_kept` is then the number of turns that stay verbatim. The summary is the same user-role `<system-reminder>` row that the in-loop fold writes. Its first line and its closing caveat are the registry prompts `memory.summary_row_heading` and `memory.summary_row_caveat` (`prompts/memory/compaction.yaml`), resolved when the memory's compressor is set (`SetCompressor`); the fold trigger and the request log recognise the row by the heading the memory sends. A compaction folds only: no tool result is stubbed, so the proto's `tool_results_stubbed` is always false (deprecated). `CompactResult` has no such field. The figures before and after are both the tokenizer's count of the compiled context (`compiledTokensLocked`), so they are comparable. A compaction never folds without a real summary (`foldRequireSummary`). With no compressor, or a failing one, it fails with `ErrSummaryUnavailable` (gRPC `UNAVAILABLE`) and history is unchanged. A store write that fails leaves history unchanged and fails with `ErrCompactionNotSaved` (`UNAVAILABLE`). A session the store cannot load yet (it is served as an empty stand-in after a failed load) is refused with `ErrSessionNotLoaded` (`UNAVAILABLE`); the turn that holds the session lease retries the load (`Memory.ReloadPendingSession`), and a stand-in is never saved over the stored row. A turn or another compaction in progress gives `ABORTED`; a pending human decision gives `FAILED_PRECONDITION`. An optional focus (at most 2000 bytes, else `INVALID_ARGUMENT`) goes to the compressor after the `memory.compaction_focus_preface` prompt. The call runs under an `agent.compact_session` span.
 
 **Retired keys.** `behavior.preflight_fit` (a pre-flight guard with a narrower fallback view) and `behavior.auto_compact_percent` (end-of-turn compaction) are superseded by the in-loop fold and the step check. A file that sets either key loads with a warning that names the setting that does its job now, and the key has no effect. `AutoCompactLedger`, `NewAutoCompactLedger` and `WithAutoCompactLedger` are removed.
 
@@ -1726,6 +1707,13 @@ Session Persist Failure ───▶ Retry (idempotent) ───▶ Return Erro
 - The metadata/describe path is scoped identically to the read path, so a handle from another session cannot even be characterized
 - Error records are held per session by `ErrorStore` and surfaced only through the session's own `get_error_details`
 - SHA-256 checksums detect tampering
+
+**Stored message text**:
+- A message row holds the reply's text, its tool calls, its tool results and the thinking text of the reply (`thinking_content`). All four are stored as they were produced: nothing is redacted on write, so a session reads back as it ran
+- The thinking text has the readers of its message and no others: it is a column of the same row, read by the same queries, and on Postgres under the same row policy (`messages_user_isolation`)
+- It has the lifetime of its message: it is removed when the row is, and no separate retention applies to it
+- It is never sent back to a provider
+- Redaction applies where text leaves the store's readers for a tracer: the thinking text in `llm.thinking` and `turn.llm_response` is redacted before any tracer sees it, as the reply's preview is
 
 
 ## Related Work

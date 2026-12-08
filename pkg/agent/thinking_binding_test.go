@@ -8,9 +8,10 @@ package agent
 // A thinking block is signed over what preceded it when the model made it —
 // the system prompt, the tool list, every message before it — and a provider
 // that checks the binding refuses a request replaying it on anything else.
-// These tests hold the two places a block is let go: a committed fold, which
-// rewrites the messages, and the provider's own refusal, which is the only
-// witness to every other change.
+// These tests hold the places a block is let go. The agent drops it for the
+// changes it makes itself: a committed fold, which rewrites the messages, and
+// a tool list or model that changed between two calls of a turn. The
+// provider's own refusal is the backup, for a change the agent did not see.
 
 import (
 	"context"
@@ -150,10 +151,10 @@ func TestThinkingBinding_APressureFoldDropsTheBlocksOfWhatItKeeps(t *testing.T) 
 	assert.True(t, hasToolCall(out, "cLast"), "the pending call itself survives the fold")
 }
 
-// Whatever else changed what a block was made on — the tool list, the system
-// prompt — only the provider knows. Its refusal is answered the way it asks:
-// the blocks go, from the request and from the context, and the request is
-// sent once more. The turn goes on.
+// A change the agent did not make and cannot see — a gateway that rewrites
+// the request, say — is known only to the provider. Its refusal is answered
+// the way it asks: the blocks go, from the request and from the context, and
+// the request is sent once more. The turn goes on.
 func TestThinkingBinding_ARefusedBlockIsDroppedAndTheRequestResentOnce(t *testing.T) {
 	for _, refusal := range thinkingRefusals {
 		sm := midTurnMemory(t)

@@ -111,12 +111,10 @@ func leaseLostError(ctx context.Context, err error) error {
 // session is from another count drops it and loads fresh. The count moves as
 // the turn begins, so the rows of a holder that dies mid-turn are loaded by
 // whoever runs the session next, and as it ends, so the rows of a holder
-// that outlived its lease are loaded too. The count moves whatever the entry
-// then does: an entry that is refused after the lease (a session that could
-// not be loaded, ErrSessionNotLoaded) is counted too. A release count that
-// does not land after the take's count did (a store outage that begins
-// during the turn) leaves this object's own copy in place: it is recorded
-// as current as of the take's count (endTurnCount).
+// that outlived its lease are loaded too. A release count that does not land
+// after the take's count did (a store outage that begins during the turn)
+// leaves this object's own copy in place: it is recorded as current as of the
+// take's count (endTurnCount).
 func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context.Context, func(), error) {
 	leases := a.leaseStore()
 	// A session first seen during an outage has no stored row, and neither
@@ -128,9 +126,6 @@ func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context
 	if a.memory != nil {
 		if err := a.memory.ensurePendingSessionRow(ctx, sessionID); err != nil {
 			if leases != nil {
-				// The lease store may be attached without an execution log
-				// (WithSessionLeases): the missing row is named here, before
-				// the lease statement fails on its reference to it.
 				a.memory.log().Error("could not create the missing row of a session; the session lease will fail",
 					zap.String("session_id", sessionID), zap.Error(err))
 				return nil, nil, fmt.Errorf("taking the session lease: %w", err)

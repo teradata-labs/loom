@@ -92,70 +92,70 @@ func hasRunIDColumn(t *testing.T, pool *pgxpool.Pool, schema string) bool {
 	return n == 1
 }
 
-// Migration 000033 adds sessions.run_id and the index SessionsInRun reads by,
+// Migration 000034 adds sessions.run_id and the index SessionsInRun reads by,
 // sessions(user_id, run_id). Without the index the lookup of a run's sessions
 // reads every session of the user.
 //
-// The test migrates an empty schema to version 32, which is what a database
+// The test migrates an empty schema to version 33, which is what a database
 // has before this branch's last migration. It puts a session in it, then
 // migrates up. The session keeps its row and gets an empty run_id, and the
 // index is there. The up migration can run again with no error. The down migration
 // removes the index and the column, and the database can go up once more.
-func TestMigration33_AVersion32DatabaseGetsTheRunColumnAndItsIndex(t *testing.T) {
+func TestMigration34_AVersion33DatabaseGetsTheRunColumnAndItsIndex(t *testing.T) {
 	pool, schema := emptySchemaPool(t)
 	ctx := context.Background()
 
 	all, err := loadMigrations()
 	require.NoError(t, err, "load the embedded migrations")
-	require.Equal(t, 33, all[len(all)-1].Version, "precondition: 000033 is the last migration")
-	var before33 []Migration
-	var m33 Migration
+	require.Equal(t, 34, all[len(all)-1].Version, "precondition: 000034 is the last migration")
+	var before34 []Migration
+	var m34 Migration
 	for _, m := range all {
-		if m.Version < 33 {
-			before33 = append(before33, m)
+		if m.Version < 34 {
+			before34 = append(before34, m)
 		} else {
-			m33 = m
+			m34 = m
 		}
 	}
 
-	// A database at version 32.
-	at32 := &Migrator{pool: pool, tracer: observability.NewNoOpTracer(), migrations: before33}
-	require.NoError(t, at32.MigrateUp(ctx), "migrate the empty schema to version 32")
-	v, err := at32.CurrentVersion(ctx)
+	// A database at version 33.
+	at33 := &Migrator{pool: pool, tracer: observability.NewNoOpTracer(), migrations: before34}
+	require.NoError(t, at33.MigrateUp(ctx), "migrate the empty schema to version 33")
+	v, err := at33.CurrentVersion(ctx)
 	require.NoError(t, err, "read the version")
-	require.Equal(t, 32, v, "precondition: the database is at version 32")
-	require.False(t, hasRunIDColumn(t, pool, schema), "precondition: version 32 has no run_id")
-	require.Empty(t, runIndexDef(t, pool, schema), "precondition: version 32 has no run index")
+	require.Equal(t, 33, v, "precondition: the database is at version 33")
+	require.False(t, hasRunIDColumn(t, pool, schema), "precondition: version 33 has no run_id")
+	require.Empty(t, runIndexDef(t, pool, schema), "precondition: version 33 has no run index")
 	_, err = pool.Exec(ctx,
-		"INSERT INTO sessions (id, user_id, created_at, updated_at) VALUES ('before-33', 'user-a', NOW(), NOW())")
-	require.NoError(t, err, "a session written at version 32")
+		"INSERT INTO sessions (id, user_id, created_at, updated_at) VALUES ('before-34', 'user-a', NOW(), NOW())")
+	require.NoError(t, err, "a session written at version 33")
 
 	// The upgrade.
 	migrator, err := NewMigrator(pool, observability.NewNoOpTracer())
 	require.NoError(t, err, "build the migrator")
-	require.NoError(t, migrator.MigrateUp(ctx), "a database at version 32 must upgrade")
+	require.NoError(t, migrator.MigrateUp(ctx), "a database at version 33 must upgrade")
 	v, err = migrator.CurrentVersion(ctx)
 	require.NoError(t, err, "read the version")
-	assert.Equal(t, 33, v, "the database is at version 33")
-	assert.True(t, hasRunIDColumn(t, pool, schema), "version 33 has run_id")
+	assert.Equal(t, 34, v, "the database is at version 34")
+	assert.True(t, hasRunIDColumn(t, pool, schema), "version 34 has run_id")
 	def := runIndexDef(t, pool, schema)
-	require.NotEmpty(t, def, "version 33 has the run index")
+	require.NotEmpty(t, def, "version 34 has the run index")
 	assert.Contains(t, def, "(user_id, run_id)", "the index is on the columns SessionsInRun filters on, user first")
 	var runID string
-	require.NoError(t, pool.QueryRow(ctx, "SELECT run_id FROM sessions WHERE id = 'before-33'").Scan(&runID),
-		"the session from version 32 is still there")
+	require.NoError(t, pool.QueryRow(ctx, "SELECT run_id FROM sessions WHERE id = 'before-34'").Scan(&runID),
+		"the session from version 33 is still there")
 	assert.Empty(t, runID, "a session from before the column belongs to no run")
 
 	// The up migration is idempotent: a second run changes nothing.
-	_, err = pool.Exec(ctx, m33.UpSQL)
+	_, err = pool.Exec(ctx, m34.UpSQL)
 	require.NoError(t, err, "the up migration can run on a database that has it")
 	assert.Equal(t, def, runIndexDef(t, pool, schema), "the index is unchanged")
 
 	// Down removes what up added, and up can run again.
-	require.NoError(t, migrator.MigrateDown(ctx, 1), "roll 000033 back")
+	require.NoError(t, migrator.MigrateDown(ctx, 1), "roll 000034 back")
 	v, err = migrator.CurrentVersion(ctx)
 	require.NoError(t, err, "read the version")
-	assert.Equal(t, 32, v, "the database is at version 32 again")
+	assert.Equal(t, 33, v, "the database is at version 33 again")
 	assert.Empty(t, runIndexDef(t, pool, schema), "down removes the index")
 	assert.False(t, hasRunIDColumn(t, pool, schema), "down removes the column")
 	require.NoError(t, migrator.MigrateUp(ctx), "migrate up again after the rollback")
