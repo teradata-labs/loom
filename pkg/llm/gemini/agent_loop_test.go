@@ -297,10 +297,17 @@ func contextShape(msgs []agent.Message) []string {
 // and folds their results, and a seventh turn calls the tool again: its
 // result is not folded. A session loaded from the store must compile the
 // context the live memory holds: the load drops exactly the calls whose
-// results are folded, and it finds them by call id (agent.CallsWithoutResult,
-// agent.DropFoldedCalls). With the tool name as the id of every call, the
+// results are folded.
+//
+// What this test proves has changed. When it was written the load found
+// those calls by call id, and with the tool name as the id of every call the
 // seventh turn's result answered every call of the tool, so the load kept
-// the calls whose results were folded.
+// the calls whose results were folded. Since the fold-identity fix (#706)
+// the load pairs calls and results by position and no longer needs unique
+// ids: with every made id set to one value this test still passes. It now
+// pins the reload after a fold on the real Gemini client. The proof of the
+// id fix is TestAgentLoop_AReferenceToTheFirstOfTwoResultsReturnsTheFirst,
+// which fails with repeated ids.
 func TestAgentLoop_ASessionLoadedAfterAFoldPairsTheRightCalls(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
