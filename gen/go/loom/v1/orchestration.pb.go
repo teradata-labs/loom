@@ -1399,9 +1399,22 @@ type WorkflowCheckpoint struct {
 	// them back unchanged.
 	Vars map[string]string `protobuf:"bytes,21,rep,name=vars,proto3" json:"vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// What went wrong, when suspend_reason is ERROR.
-	Error         string `protobuf:"bytes,22,opt,name=error,proto3" json:"error,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Error string `protobuf:"bytes,22,opt,name=error,proto3" json:"error,omitempty"`
+	// When the run of this record finished (Unix milliseconds); 0 on a
+	// checkpoint. A value other than 0 marks the record as the note that a run
+	// has finished (it completed, or a person rejected it): the record holds
+	// workflow_id, pattern_type, the walk id in vars and the creation time of
+	// the last checkpoint of the run, and no position. It cannot be resumed
+	// (Orchestrator.ResumeWorkflow refuses it). The engine never sets this
+	// field on a checkpoint it writes.
+	//
+	// A host that keeps checkpoints can keep this record in the place of a
+	// finished run's last checkpoint, and refuse a resume of an older
+	// checkpoint of that run: a resume of it would run the steps after it a
+	// second time. `looms workflow resume` does so for a state machine.
+	RunFinishedAtMs int64 `protobuf:"varint,23,opt,name=run_finished_at_ms,json=runFinishedAtMs,proto3" json:"run_finished_at_ms,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *WorkflowCheckpoint) Reset() {
@@ -1586,6 +1599,13 @@ func (x *WorkflowCheckpoint) GetError() string {
 		return x.Error
 	}
 	return ""
+}
+
+func (x *WorkflowCheckpoint) GetRunFinishedAtMs() int64 {
+	if x != nil {
+		return x.RunFinishedAtMs
+	}
+	return 0
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.
@@ -4866,7 +4886,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x06action\x18\x01 \x01(\x0e2\x13.loom.v1.GateActionR\x06action\x12\x1a\n" +
 	"\bfeedback\x18\x02 \x01(\tR\bfeedback\x12\x1d\n" +
 	"\n" +
-	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\xc5\n" +
+	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\xf2\n" +
 	"\n" +
 	"\x12WorkflowCheckpoint\x12-\n" +
 	"\x12checkpoint_version\x18\x01 \x01(\x05R\x11checkpointVersion\x12-\n" +
@@ -4895,7 +4915,8 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x10granted_cost_usd\x18\x13 \x01(\x01R\x0egrantedCostUsd\x12/\n" +
 	"\x13granted_transitions\x18\x14 \x01(\x05R\x12grantedTransitions\x129\n" +
 	"\x04vars\x18\x15 \x03(\v2%.loom.v1.WorkflowCheckpoint.VarsEntryR\x04vars\x12\x14\n" +
-	"\x05error\x18\x16 \x01(\tR\x05error\x1a=\n" +
+	"\x05error\x18\x16 \x01(\tR\x05error\x12+\n" +
+	"\x12run_finished_at_ms\x18\x17 \x01(\x03R\x0frunFinishedAtMs\x1a=\n" +
 	"\x0fModelsUsedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aE\n" +

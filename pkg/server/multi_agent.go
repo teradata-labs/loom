@@ -2404,12 +2404,6 @@ func (s *MultiAgentServer) processCoordinatorBroadcastMessages(
 	}
 }
 
-// returnUndelivered puts a queued message the session did not hear back for
-// the queue monitor to offer again. A session busy with another turn has not
-// heard it: it is deferred, without counting against its retries, since a
-// busy session is not a failed attempt; a busy session never uses up a
-// message's retries. Any other reason the prompt never arrived counts as a
-// delivery, and the queue's retry limit bounds how often that happens.
 // queueBroadcast hands a broadcast the session could not take now to the
 // durable queue, so it is delivered when the session is free. A bus message,
 // once read, cannot be put back on the bus, and a session busy with a long
@@ -2428,6 +2422,12 @@ func queueBroadcast(ctx context.Context, q *communication.MessageQueue, toAgent,
 	})
 }
 
+// returnUndelivered puts a queued message the session did not hear back for
+// the queue monitor to offer again. A session busy with another turn has not
+// heard it: it is deferred, without counting against its retries, since a
+// busy session is not a failed attempt; a busy session never uses up a
+// message's retries. Any other reason the prompt never arrived counts as a
+// delivery, and the queue's retry limit bounds how often that happens.
 func returnUndelivered(ctx context.Context, q *communication.MessageQueue, logger *zap.Logger, id string, cause error) {
 	if errors.Is(cause, agent.ErrSessionBusy) {
 		if err := q.Defer(ctx, id); err != nil {
@@ -4336,7 +4336,9 @@ func workflowStoredError(err error) string {
 
 // SetWorkflowEventLogRemedy sets the text that ends a state machine's
 // ErrNoEventLog refusal on this server (orchestration.Config.EventLogRemedy).
-// looms serve sets the config key and file that turn the execution log on.
+// looms serve sets the config key that turns the execution log on. The text
+// goes to the caller of ExecuteWorkflow, so it must not carry a path of the
+// server's file system.
 func (s *MultiAgentServer) SetWorkflowEventLogRemedy(remedy string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

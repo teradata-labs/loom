@@ -503,6 +503,49 @@ in [State Machine Workflow Reference, "Bounds and Parks"](workflow-state-machine
 A pipeline's or an iterative workflow's stage gate prints as before
 (`WORKFLOW SUSPENDED — HUMAN REVIEW REQUIRED`, the stage and its question).
 
+**A state machine's checkpoint is resumed once.** `looms workflow resume`
+refuses a state machine's checkpoint that is not the newest of its run, for
+every decision, `--reject` included. A resume of such a checkpoint would run
+the steps after it a second time, and a step with a side effect (a write, a
+message, a ticket) would happen twice. The command reads the record stored
+under the checkpoint's workflow ID and refuses in two cases:
+
+| The stored record | The command says | What to do |
+|---|---|---|
+| A newer checkpoint of the same run (the run went on after this one) | `the checkpoint is not the newest of its run: it was written at <time>, and the run went on and wrote a newer checkpoint at <time>` | Resume the newest checkpoint: its file, or `--workflow-id <id>` |
+| The note that the run finished (it completed, or it was rejected) | `the checkpoint is not the newest of its run: the run of workflow ID <id> finished at <time>` | Nothing is left to resume. Start a new run with `looms workflow run` |
+
+How the command orders two checkpoints: by `created_at_ms`, the time the
+engine stamps on every checkpoint, among checkpoints of one run. A run is
+known by its walk id, which the checkpoint keeps in `vars["__walk"]` from the
+first start through every resume. When a state machine's run ends, the command
+stores a small note in the place of the stored checkpoint
+(`run_finished_at_ms` is set; the note holds the workflow ID, the walk id and
+no position), where it deleted the stored checkpoint before. There is no flag
+that forces a resume of an older checkpoint.
+
+Limits:
+
+- The check reads the storage backend. A run whose checkpoints were never
+  stored there (the store write failed, which the run logged) is not checked.
+  If the stored record cannot be read, the resume is refused with the cause.
+- The store keeps one record for each workflow ID and tenant. Two runs that
+  share a fixed `workflow_id` have different walk ids, and a checkpoint of one
+  is not compared with the record of the other. When a later run with the same
+  `workflow_id` parks, its checkpoint replaces the note of a finished run, and
+  an old checkpoint of that finished run is then no longer refused.
+- The order is by the clock of the machine that wrote each checkpoint. A
+  resume on a machine whose clock is behind can write a checkpoint that looks
+  older than the one before it.
+- Two resume commands for the same checkpoint that start at the same time are
+  not kept apart: both pass the check.
+- The notes of finished runs stay in the storage backend. Nothing removes
+  them.
+- A pipeline's or an iterative workflow's checkpoint is not checked. Its
+  checkpoint file can be resumed again after the run went on or finished, and
+  the stages after the gate then run again. Its stored checkpoint is deleted
+  when the run ends, as before.
+
 The checkpoint of a state machine also carries the engine's record of each
 child run (variable `__records`), so a child that stopped is taken up where
 it stopped by a resume in a new process. If a child's record is missing (for
@@ -633,7 +676,10 @@ that is not in the folder and so was not checked.
 For a state machine, `looms workflow run` does these things:
 
 - It gives every agent an execution log, with no setting. A state machine
-  refuses an agent that has no execution log. The
+  refuses an agent that has no execution log. The log's store holds the
+  session lease, which lets one turn at a time run in a session. For every
+  other agent the lease is opt-in (`session_lease.enabled`), and that setting
+  does not replace the log for a state machine. The
   log and the run's sessions are in the storage backend of `looms.yaml`. On
   Postgres, give `--user`. If the backend cannot be opened or migrated, the
   run stops before any agent is built, and the error names the cause.
@@ -687,7 +733,9 @@ turn the execution log on by itself,
 because its agents are shared by every chat and every workflow. Set
 `execution_log.enabled: true` (or `LOOM_EXECUTION_LOG_ENABLED=true`) and
 restart it. Without the log, `ExecuteWorkflow` refuses a state machine with
-`FailedPrecondition`, and the message names the config file to change.
+`FailedPrecondition`, and the message names the key to set. It does not carry
+the path of the server's config file, because the caller can be on another
+machine: the server log names the file at startup (`config_file`).
 
 `looms serve` treats every workflow it runs as a remote caller's (an inline
 pattern, a saved workflow, a schedule). Its tool states, edge hooks and

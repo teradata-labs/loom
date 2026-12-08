@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 )
@@ -179,4 +180,43 @@ func ParkReasonName(reason loomv1.SuspendReason) string {
 		// marked `checkpoint: true`. The run did not park.
 		return "an edge checkpoint"
 	}
+}
+
+// WalkID is the id of the walk that a state machine's top checkpoint belongs
+// to, or "" for a checkpoint that has none (a pipeline's, an iterative
+// workflow's, or one written before walks had ids). A top run keeps one walk
+// id from its start through every resume, among its own variables, so two
+// checkpoints with the same workflow ID and different walk ids are of two
+// runs. `looms workflow resume` reads it to tell whether a checkpoint and the
+// record stored for its workflow ID are of one run.
+func WalkID(ckpt *loomv1.WorkflowCheckpoint) string {
+	return ckpt.GetVars()[walkVar]
+}
+
+// ErrRunFinished is the reason Orchestrator.ResumeWorkflow refuses a record
+// whose run_finished_at_ms is set: the record is the note that a run has
+// finished (FinishedRecord), and it holds no position to take a run up from.
+var ErrRunFinished = errors.New("the run of this record has finished")
+
+// FinishedRecord is the note that the run of ckpt finished at finishedAt: a
+// record with ckpt's workflow ID, pattern type, tenant, walk id and creation
+// time, with run_finished_at_ms set, and with no position, results or
+// variables of the run. A host that keeps checkpoints stores it in the place
+// of the run's last checkpoint when the run has ended, so that it can refuse
+// a resume of an older checkpoint of that run. `looms workflow resume` does
+// so for a state machine. Orchestrator.ResumeWorkflow refuses the record
+// itself (ErrRunFinished).
+func FinishedRecord(ckpt *loomv1.WorkflowCheckpoint, finishedAt time.Time) *loomv1.WorkflowCheckpoint {
+	record := &loomv1.WorkflowCheckpoint{
+		CheckpointVersion: CheckpointVersion,
+		WorkflowId:        ckpt.GetWorkflowId(),
+		PatternType:       ckpt.GetPatternType(),
+		TenantUserId:      ckpt.GetTenantUserId(),
+		CreatedAtMs:       ckpt.GetCreatedAtMs(),
+		RunFinishedAtMs:   finishedAt.UnixMilli(),
+	}
+	if walk := WalkID(ckpt); walk != "" {
+		record.Vars = map[string]string{walkVar: walk}
+	}
+	return record
 }

@@ -370,7 +370,11 @@ with the same error, and the states before that state have run. A tool that
 a computed destination names is checked at the call.
 
 **Refusals.** On `looms serve` both refusals answer `PermissionDenied` and
-name the key and the config file, for a nested child too: the error keeps
+name the key, for a nested child too. They do not carry the path of the
+server's config file: the refusal goes to the caller, who can be on another
+machine, and the path usually holds the home folder of the server's account.
+The server log names the file once at startup (`config_file`). `looms
+workflow run` names the file by its path. On both hosts the error keeps
 `orchestration.ErrDirNotAllowed` or `orchestration.ErrRemoteToolNotAllowed`
 (`errors.Is`), and a child's refusal is not a park. A refusal at start is
 recorded on the run's `workflow.state_machine` span, and a refusal at resume

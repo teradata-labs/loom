@@ -158,6 +158,7 @@ func TestRewindSession_ReloadsTheTruncatedHistory(t *testing.T) {
 	ag := NewAgent(&mockBackend{}, nil,
 		WithName("rewind"),
 		WithMemory(NewMemoryWithStore(store)),
+		WithSessionLeases(&recordingEventLog{}),
 	)
 
 	// Load the session into memory, so the rewind has a stale copy to beat.
@@ -198,6 +199,7 @@ func TestRewindSession_MoreTurnsThanExist(t *testing.T) {
 	ag := NewAgent(&mockBackend{}, nil,
 		WithName("rewind"),
 		WithMemory(NewMemoryWithStore(store)),
+		WithSessionLeases(&recordingEventLog{}),
 	)
 
 	undone, err := ag.RewindSession(ctx, "s", 5)
@@ -223,6 +225,7 @@ func TestRewindSession_EmptySessionIsANoOp(t *testing.T) {
 	ag := NewAgent(&mockBackend{}, nil,
 		WithName("rewind"),
 		WithMemory(NewMemoryWithStore(store)),
+		WithSessionLeases(&recordingEventLog{}),
 	)
 
 	undone, err := ag.RewindSession(ctx, "s", 1)
@@ -242,7 +245,8 @@ func TestRewindSession_SeveralTurnsGoTogether(t *testing.T) {
 	exchange(t, store, ctx, "second")
 	exchange(t, store, ctx, "third")
 
-	ag := NewAgent(&mockBackend{}, nil, WithName("rewind"), WithMemory(NewMemoryWithStore(store)))
+	ag := NewAgent(&mockBackend{}, nil, WithName("rewind"), WithMemory(NewMemoryWithStore(store)),
+		WithSessionLeases(&recordingEventLog{}))
 	undone, err := ag.RewindSession(ctx, "s", 2)
 	if err != nil {
 		t.Fatalf("rewind: %v", err)

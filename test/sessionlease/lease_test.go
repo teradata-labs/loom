@@ -29,6 +29,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/storage/backend"
@@ -87,6 +88,15 @@ func realStores(t *testing.T) (agent.SessionStorage, *backend.SQLiteBackend) {
 	return sb.SessionStorage(), sb
 }
 
+// leaseHolder asks the backend's store who holds a session's lease, through
+// the optional interface the real stores implement.
+func leaseHolder(t *testing.T, sb *backend.SQLiteBackend, sessionID string) (string, time.Duration, error) {
+	t.Helper()
+	inspector, ok := sb.EventLogStore().(eventlog.SessionLeaseInspector)
+	require.True(t, ok, "the SQLite execution log store does not say who holds a lease")
+	return inspector.SessionLeaseHolder(context.Background(), sessionID)
+}
+
 // Against the real stores: a first turn of a new session takes the lease (the
 // lease row references the session's row, which the turn creates first), a
 // second turn while one runs is refused, and the session's turns are counted.
@@ -110,7 +120,7 @@ func TestTheLeaseHoldsOnTheRealStores(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the turn never reached the model")
 	}
-	holder, remaining, err := sb.EventLogStore().SessionLeaseHolder(ctx, "s1")
+	holder, remaining, err := leaseHolder(t, sb, "s1")
 	require.NoError(t, err)
 	require.NotEmpty(t, holder, "the running turn holds no lease")
 	require.Greater(t, remaining, time.Minute)
@@ -201,7 +211,7 @@ func TestARegistryAgentWithItsOwnMemoryRunsWithoutTheLease(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the turn never reached the model")
 	}
-	holder, _, err := sb.EventLogStore().SessionLeaseHolder(ctx, "s-shared")
+	holder, _, err := leaseHolder(t, sb, "s-shared")
 	require.NoError(t, err)
 	require.NotEmpty(t, holder, "the agent in the registry's store ran its turn without the lease")
 	release()

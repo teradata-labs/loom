@@ -30,7 +30,9 @@ looms workflow run workflows/note-and-check.yaml
 
 - **An execution log on every agent.** A state machine refuses an agent
   that has no execution log. It runs one turn at a time in each session, and
-  the log's store holds the lock for that (the session lease). For a state
+  the log's store holds the lock for that (the session lease). The lease
+  without the log is opt-in (`session_lease.enabled`) and is not enough for a
+  state machine. For a state
   machine, `looms workflow run` turns the log on with no setting. The log is in the storage backend of `looms.yaml`, and
   the sessions of the run are in the same backend. On Postgres, give `--user`.
 - **The agents' tools.** A tool state, an edge hook and a computed
@@ -55,13 +57,14 @@ Restart the server after you change them.
    because its agents are shared by every chat and every workflow. Set
    `execution_log.enabled: true` (or `LOOM_EXECUTION_LOG_ENABLED=true`).
    Without it, `ExecuteWorkflow` refuses a state machine with
-   `FailedPrecondition`, and the message names the file to change.
+   `FailedPrecondition`, and the message names the key to set. The server
+   log names the file at startup; the message to the caller does not.
 2. **The tool of `CHECK`.** `looms serve` treats every workflow it runs as a
    remote caller's, also a saved one. A remote workflow's tool states may
    call only the tools in `workflows.remote_tool_state_tools`, and the
    default is no tool. Without `shell_execute` in that list, `ExecuteWorkflow`
    refuses this example with `PermissionDenied` before any state runs, and
-   the message names the key and the file.
+   the message names the key. The server log names the file.
 
    Read the warning in
    [the security model](../../../../docs/reference/security-model.md#trust-model-state-machine-workflows)

@@ -37,7 +37,9 @@ func skillAgent(t *testing.T, store *SessionStore, dir string, responses ...mock
 	cfg.PatternConfig.UseLLMClassifier = false
 	cfg.SkillsConfig = &skills.SkillsConfig{Enabled: false}
 	ag := NewAgent(&mockBackend{}, &mockToolCallingLLM{responses: responses}, WithConfig(cfg),
-		WithSkillOrchestrator(orch), WithMemory(NewMemoryWithStore(store)))
+		WithSkillOrchestrator(orch), WithMemory(NewMemoryWithStore(store)),
+		// A rewind needs the session lease (ErrRewindWithoutLease).
+		WithSessionLeases(&recordingEventLog{}))
 	return ag, orch
 }
 

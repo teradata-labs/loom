@@ -65,3 +65,39 @@ func TestPGARowIsForWhoeverItsTurnIsFor(t *testing.T) {
 	}
 	require.Equal(t, types.SessionContext("loop:run-1@7"), thinking.SessionContext, "the in-memory message was not stamped")
 }
+
+// A row written before the session's first turn is in no turn. When it says
+// nothing it is direct, also when an earlier row outside any turn was shared:
+// only a turn's first row gives its context to the rows after it.
+func TestPGARowOutsideAnyTurnIsDirect(t *testing.T) {
+	_, pool := artifactScopeStore(t)
+	store := NewSessionStore(pool, observability.NewNoOpTracer(), nil)
+	user, sessionID := asUniqueID("kind0-user"), asUniqueID("kind0-conv")
+	ctx := ContextWithUserID(context.Background(), user)
+	require.NoError(t, store.SaveSession(ctx, &agent.Session{
+		ID: sessionID, AgentID: "agent-1", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}))
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM messages WHERE session_id = $1", sessionID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", sessionID)
+	})
+
+	write := func(role string, kind types.SessionContext, start bool) *agent.Message {
+		m := &agent.Message{Role: role, Content: role + " words", SessionContext: kind, Timestamp: time.Now().UTC()}
+		require.NoError(t, store.SaveMessage(ctx, sessionID, m, start))
+		return m
+	}
+	write("user", "shared", false)
+	outside := write("assistant", "", false)
+	write("user", "shared", true)
+	write("assistant", "", false)
+
+	want := []types.SessionContext{"shared", "direct", "shared", "shared"}
+	got, err := store.LoadMessages(ctx, sessionID)
+	require.NoError(t, err)
+	require.Len(t, got, len(want))
+	for i, m := range got {
+		require.Equal(t, want[i], m.SessionContext, "row %d (%s, turn %d)", i+1, m.Role, m.Turn)
+	}
+	require.Equal(t, types.SessionContext("direct"), outside.SessionContext, "the in-memory message was not stamped")
+}

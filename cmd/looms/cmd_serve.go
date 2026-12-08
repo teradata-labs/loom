@@ -38,7 +38,6 @@ import (
 	"github.com/teradata-labs/loom/pkg/decision"
 	"github.com/teradata-labs/loom/pkg/embedding"
 	"github.com/teradata-labs/loom/pkg/evals"
-	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/fabric"
 	fabricfactory "github.com/teradata-labs/loom/pkg/fabric/factory"
 	"github.com/teradata-labs/loom/pkg/llm"
@@ -1743,21 +1742,18 @@ func runServe(cmd *cobra.Command, args []string) {
 	// below records it, so `loom sessions resume` can finish a turn a crash
 	// interrupted. Enabled on a backend without support is a startup error,
 	// not a silent no-op: resume would then refuse every turn.
-	// The session lease is the log's lock and holds on every backend whose
-	// database has the log's tables, recording on or off: one turn at a time
-	// per session. A database the migrations have not reached runs turns
-	// unlocked, and says so once; with recording asked for it is a startup
-	// error, since resume would then refuse every turn.
-	var executionLog eventlog.EventLogStore
-	sessionLeases, leaseErr := backend.SessionLeases(context.Background(), storageBackend)
-	if config.ExecutionLog.Enabled {
-		if leaseErr != nil {
-			logger.Fatal("execution_log.enabled is set, but the execution log is not available", zap.Error(leaseErr))
-		}
-		executionLog = sessionLeases.(eventlog.EventLogStore)
+	// The session lease (opt-in, session_lease.enabled) is the log's lock: one
+	// turn at a time per session. The log holds it whenever it records. With
+	// neither setting on, no lease is attached and turns run unlocked. A
+	// setting that is on with no lease table behind it is a startup error.
+	sessionLeases, executionLog, leaseErr := serveLeaseStores(context.Background(), config, storageBackend)
+	if leaseErr != nil {
+		logger.Fatal(leaseErr.Error())
+	}
+	if executionLog != nil {
 		logger.Info("Execution log enabled: agents record write-ahead events for crash resume")
-	} else if leaseErr != nil {
-		logger.Warn("Session lease unavailable; turns run unlocked. Run the storage migrations to hold one turn at a time per session", zap.Error(leaseErr))
+	} else if sessionLeases != nil {
+		logger.Info("Session lease enabled: one turn at a time runs in a session")
 	}
 
 	// Extract graph memory store if available (optional interface)
@@ -3085,9 +3081,12 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Task manager configured on server for workflow tracking")
 	}
 
-	// A state machine refuses an agent with no event log. Tell the operator
-	// the key and the file that turn the log on for this server.
-	loomService.SetWorkflowEventLogRemedy(serveEventLogRemedy(configFileUsed))
+	// A state machine refuses an agent with no event log, and the refusal
+	// names the key that turns the log on. It goes to the caller, so it does
+	// not carry the path of the config file: the log line below tells the
+	// operator which file the keys of the workflow refusals go in.
+	logWorkflowConfigFile(logger, configFileUsed)
+	loomService.SetWorkflowEventLogRemedy(serveEventLogRemedy())
 	// What the state machines of ExecuteWorkflow and StreamWorkflow may use:
 	// the folders of workflows.dir_roots, and the tools of
 	// workflows.remote_tool_state_tools (default none). The server marks them
@@ -3454,7 +3453,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			SharedMemory:     sharedMemory,
 			TaskManager:      taskManager, // persistent workflow tracking (nil = disabled)
 			WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
-			EventLogRemedy:   serveEventLogRemedy(configFileUsed),
+			EventLogRemedy:   serveEventLogRemedy(),
 			Prompts:          promptRegistry,
 			// A schedule can be created over RPC, and its workflow file can be
 			// written by the weaver: a scheduled workflow is a remote one.

@@ -1489,7 +1489,26 @@ func (e *StateMachineExecutor) agentDir(ctx context.Context, vars map[string]str
 // conversation is taking a turn elsewhere.
 var seatBusyRetry = 2 * time.Second
 
+// The values of the span attribute agent.prompt_kind: what the prompt of an
+// agent state's turn carries. runAgentState sets it.
+const (
+	// promptKindInstructions: the step's instructions, with everything that
+	// goes with them (the way out, the message in flight, a person's
+	// feedback, the working folder, the legal signals). Every turn that the
+	// walk enters the state for carries them, the first turn of a
+	// conversation and every later one.
+	promptKindInstructions = "instructions"
+	// promptKindSendBack: only the engine's words about an answer it sent
+	// back (sendBackText). The instructions are not sent again on that turn.
+	promptKindSendBack = "send_back"
+)
+
 // runAgentState takes one agent turn. This is the only body that costs tokens.
+//
+// The turn's span has agent.prompt_kind (promptKindInstructions or
+// promptKindSendBack) and agent.session_existed: whether the seat's
+// conversation was in memory or in storage before this turn. False means that
+// this turn opens the conversation, after a fork when the seat has one.
 func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machineState, st *loomv1.WorkflowState, b *loomv1.AgentState, name string, span *observability.Span) (string, string, error) {
 	startTime := time.Now()
 
@@ -1501,9 +1520,10 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 	sessionID := e.sessionID(b, state.vars)
 	e.noteSeat(state, b, sessionID)
 
-	// Which prompt depends on whether this conversation has happened before,
-	// in memory or in storage. Reading memory alone would make every cold
-	// resume look like a first entry and silently re-mint.
+	// Whether this conversation has happened before, in memory or in storage,
+	// decides one thing: a seat's first turn forks the conversation its fork
+	// names. Reading memory alone would make every cold resume look like a
+	// first turn and fork again. It does not decide the prompt.
 	seen, err := ag.SessionExists(ctx, sessionID)
 	if err != nil {
 		return "", "", fmt.Errorf("state %q: could not check session %q: %w", name, sessionID, err)
@@ -1513,14 +1533,6 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 			return "", "", fmt.Errorf("state %q: %w", name, err)
 		}
 	}
-	// A state's instructions are sent once per conversation: the first time
-	// this seat enters this state. A return carries only what came back — the
-	// conversation already holds the instructions, and sending them again reads
-	// as an order to start the job over. "First" is per state, not per
-	// conversation: one seat serves several states in one conversation, and
-	// each state's instructions arrive when the seat first reaches it. A forked
-	// seat's copied history names its parent's states, not this one, so its
-	// first turn gets the full instructions too.
 	// Every turn carries the step's instructions, with its item and the run's
 	// variables named, and then the words the turn is for: a step never relies
 	// on its conversation to know which job, and which item, this turn is.
@@ -1564,16 +1576,20 @@ func (e *StateMachineExecutor) runAgentState(ctx context.Context, state *machine
 	}
 	prompt += signalContractText(texts, e.pattern, st)
 	// An answer sent back is the whole turn: the step has its instructions and
-	// what came to it, and is told only what was wrong with what it sent.
+	// what came to it, and is told only what was wrong with what it sent. It
+	// is the one turn that does not carry the instructions.
+	promptKind := promptKindInstructions
 	if state.sendBack != "" {
 		prompt, state.sendBack = state.sendBack, ""
+		promptKind = promptKindSendBack
 	}
 
 	if span != nil {
 		span.SetAttribute("state.body", "agent")
 		span.SetAttribute("agent.id", b.GetAgentId())
 		span.SetAttribute("agent.session_id", sessionID)
-		span.SetAttribute("agent.prompt_kind", map[bool]string{true: "return", false: "instructions"}[seen])
+		span.SetAttribute("agent.prompt_kind", promptKind)
+		span.SetAttribute("agent.session_existed", seen)
 	}
 
 	// A tool the step calls can read the run's record by its id.

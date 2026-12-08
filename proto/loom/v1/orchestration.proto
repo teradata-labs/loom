@@ -385,6 +385,20 @@ message WorkflowCheckpoint {
 
   // What went wrong, when suspend_reason is ERROR.
   string error = 22;
+
+  // When the run of this record finished (Unix milliseconds); 0 on a
+  // checkpoint. A value other than 0 marks the record as the note that a run
+  // has finished (it completed, or a person rejected it): the record holds
+  // workflow_id, pattern_type, the walk id in vars and the creation time of
+  // the last checkpoint of the run, and no position. It cannot be resumed
+  // (Orchestrator.ResumeWorkflow refuses it). The engine never sets this
+  // field on a checkpoint it writes.
+  //
+  // A host that keeps checkpoints can keep this record in the place of a
+  // finished run's last checkpoint, and refuse a resume of an older
+  // checkpoint of that run: a resume of it would run the steps after it a
+  // second time. `looms workflow resume` does so for a state machine.
+  int64 run_finished_at_ms = 23;
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.

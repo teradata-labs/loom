@@ -293,9 +293,8 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// ResumeChat. dispatchOneCall fills st.errTexts on every path that shares
 	// it, so without this drain a crash-resumed batch's failures would collect
 	// lesson evidence and silently drop it before the model's retry turn.
-	// A batch that ended the turn (EndsTurnKey) has no retry turn and recalls
-	// none, as in the loop. The call that ended it ran now (st.endedBy) or
-	// before the crash (batchEndedBy).
+	// A batch that ended the turn (EndsTurnKey), whether the call ran now or
+	// before the crash, has no retry to deliver a lesson to, as in the loop.
 	endedBy := st.endedBy
 	if endedBy == "" {
 		endedBy = batchEndedBy(sess)
@@ -309,10 +308,9 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// are durable.
 	a.pruneStepIfResolved(ctx, sessionID, step, !st.rowNotPersisted)
 
-	// A call of the batch that ended the turn (EndsTurnKey) ends it here,
-	// whether it ran now or before the crash, as on the parked path: the
-	// model is not asked for anything more, and the turn's words are the ones
-	// said with the batch.
+	// A call of the batch that ended the turn ends it here, as on the parked
+	// path: the model is not asked for anything more, and the turn's words
+	// are the ones said with the batch.
 	if endedBy != "" {
 		span.AddEvent("resume_session.turn_ended", map[string]interface{}{"ended_by": endedBy})
 		response := &Response{

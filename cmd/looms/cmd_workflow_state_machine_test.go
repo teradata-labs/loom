@@ -26,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/proto"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -208,22 +210,78 @@ func TestWorkflowExecutionLog(t *testing.T) {
 }
 
 // TestServeEventLogRemedy pins the text `looms serve` ends a state machine's
-// refusal with: the key, the file, the environment variable and the restart.
+// refusal with: the key, the environment variable and the restart. The text
+// goes to the caller of ExecuteWorkflow, so it names the file by what it is
+// and carries no path.
 func TestServeEventLogRemedy(t *testing.T) {
-	t.Setenv("LOOM_DATA_DIR", t.TempDir())
+	dataDir := t.TempDir()
+	t.Setenv("LOOM_DATA_DIR", dataDir)
+	got := serveEventLogRemedy()
+	assert.Contains(t, got, "execution_log.enabled: true", "the remedy names the key")
+	assert.Contains(t, got, "the looms.yaml of this server", "the remedy says which file, without its path")
+	assert.Contains(t, got, "LOOM_EXECUTION_LOG_ENABLED=true", "the remedy names the environment variable")
+	assert.Contains(t, got, "restart looms serve", "the setting is read at startup")
+	assert.NotContains(t, got, dataDir, "the remedy must not carry the server's data directory")
+	assert.NotContains(t, got, string(filepath.Separator), "the remedy must not carry a path")
+}
+
+// TestWorkflowRefusals_ThePathGoesToTheOperatorOnly covers both sides of a
+// workflow refusal on `looms serve` (review finding F3 of PR #746). The
+// remedies that go to a remote caller name the key and not the path of the
+// server's config file, which usually holds the home folder of the server's
+// account. The operator reads the path in the server log. `looms workflow
+// run` keeps the path in its remedies: its reader ran the command on this
+// machine.
+func TestWorkflowRefusals_ThePathGoesToTheOperatorOnly(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("LOOM_DATA_DIR", dataDir)
 	tests := []struct {
-		name, file, want string
+		name string
+		// configFile is the file serve loaded; "" means it loaded none.
+		configFile string
+		// wantLogged is the file the operator's log line must name.
+		wantLogged string
+		// secret is a part of the path that no caller may see.
+		secret string
 	}{
-		{name: "the file serve loaded", file: "/etc/loom/looms.yaml", want: "/etc/loom/looms.yaml"},
-		{name: "no file: the first place serve looks", file: "", want: filepath.Join(loomconfig.GetLoomDataDir(), "looms.yaml")},
+		{name: "the file serve loaded", configFile: "/home/loom-svc/.loom/looms.yaml", wantLogged: "/home/loom-svc/.loom/looms.yaml", secret: "loom-svc"},
+		{name: "no file: the first place serve looks", configFile: "", wantLogged: filepath.Join(dataDir, "looms.yaml"), secret: dataDir},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := serveEventLogRemedy(tt.file)
-			assert.Contains(t, got, "execution_log.enabled: true", "the remedy names the key")
-			assert.Contains(t, got, tt.want, "the remedy names the file")
-			assert.Contains(t, got, "LOOM_EXECUTION_LOG_ENABLED=true", "the remedy names the environment variable")
-			assert.Contains(t, got, "restart looms serve", "the setting is read at startup")
+			var cfg WorkflowsConfig
+
+			// What a remote caller is sent.
+			served := cfg.patternPolicy(tt.configFile, false)
+			sent := map[string]string{
+				"the tool refusal":      served.RemoteToolsRemedy,
+				"the dir refusal":       served.DirRootsRemedy,
+				"the event-log refusal": serveEventLogRemedy(),
+			}
+			keys := map[string]string{
+				"the tool refusal":      "workflows.remote_tool_state_tools",
+				"the dir refusal":       "workflows.dir_roots",
+				"the event-log refusal": "execution_log.enabled",
+			}
+			for what, text := range sent {
+				assert.Contains(t, text, keys[what], "%s must name the key", what)
+				assert.NotContains(t, text, tt.secret, "%s must not carry the path of the server's config file", what)
+				assert.NotContains(t, text, tt.wantLogged, "%s must not carry the path of the server's config file", what)
+			}
+
+			// What the operator is told.
+			core, logs := observer.New(zap.InfoLevel)
+			logWorkflowConfigFile(zap.New(core), tt.configFile)
+			require.Equal(t, 1, logs.Len(), "one line names the file at startup")
+			fields := logs.All()[0].ContextMap()
+			assert.Equal(t, tt.wantLogged, fields["config_file"], "the operator's log line names the file")
+			assert.Contains(t, fields["keys"], "workflows.remote_tool_state_tools", "the line names the keys that the refusals name")
+			assert.Contains(t, fields["keys"], "execution_log.enabled", "the line names the keys that the refusals name")
+
+			// The CLI's reader is the operator: its remedies keep the path.
+			run := runPolicy(cfg, tt.configFile, false)
+			assert.Contains(t, run.RemoteToolsRemedy, tt.wantLogged, "looms workflow run names the file by its path")
+			assert.Contains(t, run.DirRootsRemedy, tt.wantLogged, "looms workflow run names the file by its path")
 		})
 	}
 }

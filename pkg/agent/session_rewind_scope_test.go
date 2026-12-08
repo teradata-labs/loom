@@ -73,7 +73,8 @@ func TestRewindSession_KeepsWhatTheRewindDidNotUndo(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.PatternConfig = DefaultPatternConfig()
 	cfg.PatternConfig.Enabled = false
-	a := NewAgent(nil, nil, WithConfig(cfg), WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection())
+	a := NewAgent(nil, nil, WithConfig(cfg), WithMemory(NewMemoryWithStore(store)), WithoutSelfCorrection(),
+		WithSessionLeases(&recordingEventLog{}))
 
 	spy := &forgetSpy{}
 	a.AdoptApprovedSet(spy)

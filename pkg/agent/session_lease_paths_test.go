@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -88,4 +89,41 @@ func TestARewindOfASessionWithNoRowDoesNothing(t *testing.T) {
 	ok, err := store.SessionExists(ctx, "never-existed")
 	require.NoError(t, err)
 	require.False(t, ok, "a rewind created a session row")
+}
+
+// An agent with no session lease store has nothing that keeps a rewind and a
+// running turn apart, so its rewind is refused before it removes anything:
+// while a turn runs, and between turns too. The running turn's rows stay
+// under the turn that wrote them.
+func TestARewindWithoutASessionLeaseStoreIsRefused(t *testing.T) {
+	store := turnStore(t)
+	llm := &gatedLLM{}
+	a := NewAgent(nil, llm, WithName("solo"), WithMemory(NewMemoryWithStore(store)))
+	require.Nil(t, a.leaseStore(), "fixture: the agent must have no session lease store")
+	ctx := context.Background()
+	_, err := a.Chat(ctx, "s1", "one")
+	require.NoError(t, err)
+
+	entered, release := llm.holdNext()
+	done := make(chan error, 1)
+	go func() { _, err := a.Chat(ctx, "s1", "two"); done <- err }()
+	began(t, entered, done)
+	n, err := a.RewindSession(ctx, "s1", 1)
+	release()
+	require.NoError(t, <-done)
+	require.ErrorIs(t, err, ErrRewindWithoutLease, "the rewind ran inside a live turn with nothing to keep it out")
+	require.Zero(t, n)
+
+	n, err = a.RewindSession(ctx, "s1", 1)
+	require.ErrorIs(t, err, ErrRewindWithoutLease, "a rewind with no lease store must be refused between turns too")
+	require.Zero(t, n)
+
+	msgs, err := store.LoadMessages(ctx, "s1")
+	require.NoError(t, err)
+	var got []string
+	for _, m := range msgs {
+		got = append(got, fmt.Sprintf("%d:%s", m.Turn, m.Content))
+	}
+	require.Equal(t, []string{"1:one", "1:reply to one", "2:two", "2:reply to two"}, got,
+		"a refused rewind removed rows, or the running turn's reply was filed under another turn")
 }
