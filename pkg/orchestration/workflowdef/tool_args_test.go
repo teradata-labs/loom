@@ -17,11 +17,13 @@ package workflowdef
 import (
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -150,19 +152,19 @@ func TestToolArgsAreRefusedByTheCheckAndTheLoaderAlike(t *testing.T) {
 			want: prefix + `spec.states.DO.tool.args.id: the integer 9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
 		{name: "2^53 + 1 with a fraction part, which YAML reads as the float 2^53",
 			spec: argsMachine(`{name: q, args: {id: 9007199254740993.0}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.id: the number 9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.id: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "2^53 + 1 with an exponent, which YAML reads as the float 2^53",
 			spec: argsMachine(`{name: q, args: {ids: [1, -9007199254740993e0]}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.ids[1]: the number -9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.ids[1]: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "an integer too large for an int64, which YAML reads as a float",
 			spec: argsMachine(`{name: q, args: {id: 100000000000000000001}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.id: the number 100000000000000000000 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.id: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "a negative integer one below the int64 range",
 			spec: argsMachine(`{name: q, args: {where: {id: -9223372036854775809}}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.where.id: the number -9223372036854775808 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.where.id: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "a float beyond the exact range",
 			spec: argsMachine(`{name: q, args: {ids: [1, 1e+20]}}`, ""),
-			want: prefix + `spec.states.DO.tool.args.ids[1]: the number 100000000000000000000 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: prefix + `spec.states.DO.tool.args.ids[1]: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "not a number",
 			spec: argsMachine(`{name: q, args: {ratio: .nan}}`, ""),
 			want: prefix + `spec.states.DO.tool.args.ratio: must be a finite number, got NaN`},
@@ -267,17 +269,17 @@ func TestValidateStateMachineChecksAToolsArgs(t *testing.T) {
 		// float64: the two integers below arrive as these values.
 		{name: "the bound, 2^53 - 1", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": 9007199254740991.0, "least": -9007199254740991.0})}, nil, nil)},
 		{name: "2^53, which 2^53 + 1 rounds to", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": 9007199254740992.0})}, nil, nil),
-			want: `state "DO" tool args.id: the number 9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: `state "DO" tool args.id: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "-2^53", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": -9007199254740992.0})}, nil, nil),
-			want: `state "DO" tool args.id: the number -9007199254740992 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: `state "DO" tool args.id: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "100000000000000000001", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": 100000000000000000001.0})}, nil, nil),
-			want: `state "DO" tool args.id: the number 100000000000000000000 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: `state "DO" tool args.id: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "-9223372036854775809, deep in a list", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"ids": []interface{}{1.0, map[string]interface{}{"id": -9223372036854775809.0}}})}, nil, nil),
-			want: `state "DO" tool args.ids[1].id: the number -9223372036854775808 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: `state "DO" tool args.ids[1].id: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "the next float above the exact range", sm: machine(&loomv1.ToolState{Tool: "q", Args: argsOfTool(t, map[string]interface{}{"id": 9007199254740994.0})}, nil, nil),
-			want: `state "DO" tool args.id: the number 9007199254740994 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: `state "DO" tool args.id: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "a number in a hook's args", sm: machine(&loomv1.ToolState{Tool: "q"}, &loomv1.ToolState{Tool: "h", Args: argsOfTool(t, map[string]interface{}{"n": -9007199254740994.0})}, nil),
-			want: `state "DO" signal "done" hook args.n: the number -9007199254740994 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: `state "DO" signal "done" hook args.n: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 		{name: "not a number", sm: machine(&loomv1.ToolState{Tool: "q", Args: &structpb.Struct{Fields: map[string]*structpb.Value{"r": structpb.NewNumberValue(math.NaN())}}}, nil, nil),
 			want: `state "DO" tool args.r: must be a finite number, got NaN`},
 		{name: "infinity", sm: machine(&loomv1.ToolState{Tool: "q", Args: &structpb.Struct{Fields: map[string]*structpb.Value{"r": structpb.NewNumberValue(math.Inf(-1))}}}, nil, nil),
@@ -707,4 +709,56 @@ func TestRouteOnLoads(t *testing.T) {
 			assert.Equal(t, tc.want, pattern.GetStateMachine().GetStates()["DO"].GetTool().GetRouteOn(), "what the state routes on")
 		})
 	}
+}
+
+// TestArgNumberProblem_NamesNoValue: the refusal of a float64 beyond the
+// bound does not show the number. A definition that arrives as JSON holds
+// 2^53 + 1 as 2^53, and a message with 9007199254740992 in it tells the
+// author, or the model that wrote the definition, about a number that it did
+// not write (review finding F1 of PR #747). The refusal keeps the bound and
+// the fix.
+func TestArgNumberProblem_NamesNoValue(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		// json is the number as a definition gives it in JSON.
+		json string
+		// rounded is the float64 that JSON reads it as, in digits.
+		rounded string
+	}{
+		{name: "2^53 + 1, which reads as 2^53", json: "9007199254740993", rounded: "9007199254740992"},
+		{name: "-(2^53 + 1)", json: "-9007199254740993", rounded: "9007199254740992"},
+		{name: "an integer too large for an int64", json: "100000000000000000001", rounded: "100000000000000000000"},
+		{name: "a float literal", json: "1e20", rounded: "100000000000000000000"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			args := &structpb.Struct{}
+			require.NoError(t, protojson.Unmarshal([]byte(`{"id": `+tt.json+`}`), args), "the definition's args arrive as JSON")
+			number := args.GetFields()["id"].GetNumberValue()
+			require.Equal(t, tt.rounded, strings.TrimPrefix(strconv.FormatFloat(number, 'f', 0, 64), "-"),
+				"JSON reads the number as this float64")
+
+			problem := ArgNumberProblem(number)
+			require.NotEmpty(t, problem, "a number beyond the bound must be refused")
+			assert.NotContains(t, problem, tt.rounded, "the refusal must not show a number that the author did not write")
+			assert.Contains(t, problem, "2^53 - 1 = 9007199254740991", "the refusal keeps the bound")
+			assert.Contains(t, problem, "write it as a string", "the refusal keeps the fix")
+
+			// The same text through the check of a definition that came
+			// through JSON, with the path of the argument.
+			sm := &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+				"DO":  {Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "q", Args: args}}, Route: map[string]*loomv1.Transition{"done": {Target: &loomv1.Transition_NextState{NextState: "FIN"}}}},
+				"FIN": {Terminal: true},
+			}}
+			err := ValidateStateMachine(sm)
+			require.Error(t, err, "the definition must be refused")
+			assert.ErrorContains(t, err, "args.id: "+problem, "the definition check gives the same refusal, at the argument's path")
+			assert.NotContains(t, err.Error(), tt.rounded, "the definition check must not show the rounded number")
+		})
+	}
+
+	assert.Empty(t, ArgNumberProblem(9007199254740991), "the bound itself is a number a tool can be given")
+	assert.Empty(t, ArgNumberProblem(-9007199254740991), "the negative bound too")
 }

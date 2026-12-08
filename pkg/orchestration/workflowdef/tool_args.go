@@ -88,7 +88,12 @@ const MaxExactInteger = 1<<53 - 1
 // other integer rounds to. YAML and JSON read an
 // integer too large for an int64 as a float64, so 100000000000000000001
 // arrives as 100000000000000000000, with nothing to say so. The refusal
-// shows the number that args hold.
+// does not show the number: the float64 can be a rounded form of what was
+// written (9007199254740993 arrives through JSON as 9007199254740992), and a
+// number in the message that the author did not write sends the author, or
+// the model that wrote the definition, to look for the wrong value. The
+// loader's refusal of a YAML integer does show its digits (inexactArg): those
+// are the digits of the file.
 //
 // The YAML loader (argOf), the definition check (checkArgValue) and the
 // engine's resolver (resolveArg in pkg/orchestration) call it, so a
@@ -98,7 +103,7 @@ func ArgNumberProblem(n float64) string {
 	case math.IsNaN(n) || math.IsInf(n, 0):
 		return fmt.Sprintf("must be a finite number, got %v", n)
 	case math.Abs(n) > MaxExactInteger:
-		return inexactProblem("number", strconv.FormatFloat(n, 'f', 0, 64))
+		return inexactNumberProblem
 	}
 	return ""
 }
@@ -496,14 +501,18 @@ func exactArg(path string, n int64) (*structpb.Value, error) {
 // inexactArg is the loader's refusal of an integer that a float64 does not
 // hold exactly.
 func inexactArg(path, integer string) error {
-	return specError(path, "%s", inexactProblem("integer", integer))
+	return specError(path, "%s", inexactIntegerProblem(integer))
 }
 
-// inexactProblem is what is wrong with a number of args whose magnitude is
-// above MaxExactInteger. kind is what the refusal calls it: "integer" for a
-// value that YAML gave as an integer, and "number" for a float64, which can
-// be a literal such as 1e+20 as well as an integer that was too large for an
-// int64. digits is the value in digits.
-func inexactProblem(kind, digits string) string {
-	return fmt.Sprintf("the %s %s is beyond what a number holds exactly (2^53 - 1 = %d); write it as a string", kind, digits, int64(MaxExactInteger))
+// inexactIntegerProblem is what is wrong with an integer of args that YAML
+// gave as an integer and whose magnitude is above MaxExactInteger. digits is
+// the integer as the file has it, so the refusal shows what the author wrote.
+func inexactIntegerProblem(digits string) string {
+	return fmt.Sprintf("the integer %s is beyond what a number holds exactly (2^53 - 1 = %d); write it as a string", digits, int64(MaxExactInteger))
 }
+
+// inexactNumberProblem is what is wrong with a float64 of args whose
+// magnitude is above MaxExactInteger: a literal such as 1e+20, an integer
+// that was too large for an int64, or any number of a definition that came
+// through JSON. It names no value (ArgNumberProblem says why).
+var inexactNumberProblem = fmt.Sprintf("this number is beyond what a number holds exactly (2^53 - 1 = %d), and what args hold may not be the number that was written; write it as a string", int64(MaxExactInteger))

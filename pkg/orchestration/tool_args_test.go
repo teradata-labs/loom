@@ -351,7 +351,7 @@ func TestResolveArgsRefusesWhatTheDefinitionCheckRefuses(t *testing.T) {
 		{name: "the top level", args: map[string]interface{}{"$var": "v"},
 			want: "argument args: " + workflowdef.ArgsTopLevelProblem},
 		{name: "a number beyond the exact range", args: map[string]interface{}{"ids": []interface{}{1.0, 100000000000000000001.0}},
-			want: `argument args.ids[1]: the number 100000000000000000000 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string`},
+			want: `argument args.ids[1]: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
