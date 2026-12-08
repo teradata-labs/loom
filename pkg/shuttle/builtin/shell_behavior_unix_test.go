@@ -406,12 +406,6 @@ func TestShellExecute_UnplacedToolRunsInTheTurnDirectory(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	root, err = filepath.EvalSymlinks(root)
 	require.NoError(t, err, "resolve symlinks")
-	// A checkout that is itself under /tmp (a scratch worktree, for one)
-	// has no directory outside /tmp to offer, and the refusal below cannot
-	// be shown there.
-	if pathWithin(root, resolvedAbs("/tmp")) {
-		t.Skipf("the package directory is under /tmp (%s); this case needs a directory outside it", root)
-	}
 
 	dataDir, sandbox := filepath.Join(root, "data"), filepath.Join(root, "sandbox")
 	turn, other := filepath.Join(root, "turn"), filepath.Join(root, "other")
