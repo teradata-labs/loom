@@ -351,7 +351,9 @@ func gatewayBudgetWindow(provider string, listed *loomv1.ModelInfo, configured, 
 // Vercel AI Gateway model. NewAgent calls it for the model the agent is built
 // on (applyGatewayBudgetWindow), and a runtime model switch calls it for the
 // model switched to (Agent.switchLimitsLocked), so an agent switched to a
-// gateway model budgets as a new agent on that model does.
+// gateway model budgets as a new agent on that model does. The switch caps
+// a configured window at the model's listed window before it calls this
+// function; construction does not.
 //
 // window is max_context_tokens (0 = not set). reserved is the reply
 // reservation as the agent's builder resolved it (RegistryAgentConfig, with
@@ -371,8 +373,12 @@ func gatewayBudgetWindow(provider string, listed *loomv1.ModelInfo, configured, 
 //
 // In every other case window and reserved are returned as given: a
 // configured window is used as is, and with no window the memory's default
-// applies (normalizeContextLimits). The function reads no catalog and takes
-// no lock, so a caller may hold one.
+// applies (normalizeContextLimits).
+//
+// The function runs under the Memory's lock (the rule of a model switch).
+// It takes no lock of the agent or the Memory. When maxTokens is 0 it reads
+// the model catalog (EffectiveOutputReservation, catalog.Lookup) under the
+// catalog's own read lock; that is a leaf lock, so a caller may hold another.
 func gatewayBudgetLimits(provider, model string, listed *loomv1.ModelInfo, window, reserved, served, maxTokens int) (int, int, budgetWindowSource) {
 	derived, src := gatewayBudgetWindow(provider, listed, window, served)
 	if src != budgetWindowServed && src != budgetWindowCatalog {

@@ -5963,7 +5963,9 @@ func (a *Agent) servedWindowLocked(client LLMProvider) int {
 // Config's max_context_tokens and reserved_output_tokens through it, and an
 // embedder may set limits on the Memory alone and leave the Config at zero.
 // Memory.applyModelUpdate calls the rule under the Memory's lock, so the
-// rule reads no agent state and takes no lock.
+// rule reads no agent state and takes no lock of the agent or the Memory.
+// It reads the model catalog (EffectiveOutputReservation) under the
+// catalog's own read lock, which is a leaf lock.
 //
 // For the client the agent was built with, the rule is the one of
 // construction. That is the owner's pair unchanged: a switch to the
@@ -5973,10 +5975,15 @@ func (a *Agent) servedWindowLocked(client LLMProvider) int {
 //
 // For another client on the Vercel AI Gateway, the rule is the one of
 // construction too (gatewayBudgetLimits), on the catalog of the client's own
-// endpoint (gatewayCatalogEntry): the agent budgets as a new agent on that
-// model does. The reservation the rule starts from is the one the agent's
-// builder resolves for a new agent on the model (EffectiveOutputReservation
-// with the max_tokens the client reports, types.MaxTokensReporter).
+// endpoint (gatewayCatalogEntry), with one difference: a window the owner
+// set is first capped at the window that endpoint lists for the model. The
+// owner chose it for the configured model, and an uncapped window above the
+// model's own would let a session outgrow the model before a fold starts.
+// With no window set, or one at or below the listing, the agent budgets as
+// a new agent on that model does. The reservation the rule starts from is
+// the one the agent's builder resolves for a new agent on the model
+// (EffectiveOutputReservation with the max_tokens the client reports,
+// types.MaxTokensReporter).
 // max_model_context_tokens describes the configured server and is not
 // applied.
 //
@@ -6009,7 +6016,17 @@ func (a *Agent) switchLimitsLocked(client LLMProvider) func(ownerWindow, ownerRe
 	}
 	if llm.IsVercelAIGateway(provider) {
 		listed := gatewayCatalogEntry(client, provider, model)
+		listedWindow := 0
+		if listed != nil {
+			listedWindow = int(listed.ContextWindow)
+		}
 		return func(ownerWindow, _ int) (int, int) {
+			// The owner chose the window for the configured model, so it is
+			// capped at the window this model's endpoint lists, as on the
+			// other providers below.
+			if listedWindow > 0 && ownerWindow > listedWindow {
+				ownerWindow = listedWindow
+			}
 			builder := EffectiveOutputReservation(provider, model, sends, 0, ownerWindow)
 			window, reserved, _ := gatewayBudgetLimits(provider, model, listed, ownerWindow, builder, 0, sends)
 			return window, reserved
