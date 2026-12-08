@@ -172,7 +172,10 @@ message LLMConfig {
   // an Ollama num_ctx. A step whose results together would exceed it, less
   // the reply reservation, has them replaced before the send. Taken as given,
   // above or below the listing. If not set, the model's listed window is the
-  // limit, on every provider.
+  // limit, on every provider. On compressor_llm it is the compressor model's
+  // served window: a fold sends the compressor no more than it, less the
+  // compressor's max_tokens, and chunks a larger region. It applies to the
+  // configured model only, not to a model set by a runtime switch.
   int32 max_model_context_tokens = 12;
 
   // Routing options for a multi-provider LLM gateway. Valid only with

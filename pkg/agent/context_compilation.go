@@ -87,6 +87,59 @@ func (sm *SegmentedMemory) SummaryRowPrefix() string {
 // synthetic, never strip, because the signature is the re-run door.
 const syntheticFailedResult = "[no result recorded — the call did not complete. Re-run it if needed.]"
 
+// toolCallPair is one call and the result paired with it by
+// pairToolResults: row is the index of the assistant row in the paired
+// slice, call the call's index in its ToolCalls, and result the index of
+// the tool row.
+type toolCallPair struct{ row, call, result int }
+
+// pairToolResults pairs each tool row of rows (in row order) with the call it
+// answers: the first unanswered call with the row's ToolUseID in the nearest
+// preceding assistant row that still has one. Tool-call IDs are not unique:
+// Gemini uses the function name as the ID, so IDs repeat in a session, and
+// Ollama before v0.12.10 sends none (an empty ID pairs with an empty ID, by
+// position). Matching on the ID alone let one result answer, or fold, every
+// call that shares its ID. A tool row with no unanswered call is unpaired.
+// dropFoldedCalls, foldedSkillLoads and Memory.reFireOnRestore use it.
+func pairToolResults(rows []Message) []toolCallPair {
+	type open struct {
+		row   int
+		calls []int // unanswered call indices with one ID, in call order
+	}
+	pending := make(map[string][]*open) // ID -> assistant rows with unanswered calls of it, oldest first
+	var pairs []toolCallPair
+	for i := range rows {
+		switch rows[i].Role {
+		case "assistant":
+			byID := make(map[string]*open)
+			for j, c := range rows[i].ToolCalls {
+				o := byID[c.ID]
+				if o == nil {
+					o = &open{row: i}
+					byID[c.ID] = o
+					pending[c.ID] = append(pending[c.ID], o)
+				}
+				o.calls = append(o.calls, j)
+			}
+		case "tool":
+			id := rows[i].ToolUseID
+			stack := pending[id]
+			for len(stack) > 0 {
+				o := stack[len(stack)-1]
+				if len(o.calls) == 0 {
+					stack = stack[:len(stack)-1]
+					continue
+				}
+				pairs = append(pairs, toolCallPair{row: o.row, call: o.calls[0], result: i})
+				o.calls = o.calls[1:]
+				break
+			}
+			pending[id] = stack
+		}
+	}
+	return pairs
+}
+
 // compileLocked is ContextCompilation §5.2 steps 1–7: KERNEL rides the provider
 // tools parameter (its bytes are counted via kernelBytes); ROM; the summary's
 // newest version as one system message; then L1 in seq order under the five
@@ -206,21 +259,34 @@ func (sm *SegmentedMemory) compilePrefixLocked(msgs []Message, t int64, fingerpr
 			// Consume this call batch's contiguous tool results, then emit a
 			// synthetic failed result for every call left without one — never
 			// strip the call: the signature is the re-run door (§5.2 step 7).
-			missing := make(map[string]bool, len(m.ToolCalls))
+			// IDs may repeat in a batch (Gemini names a call by its
+			// function), so results are counted per ID: one result
+			// answers one call, the earliest, and the calls left over
+			// are the last ones with that ID.
+			missing := make(map[string]int, len(m.ToolCalls))
 			for _, c := range m.ToolCalls {
 				if c.ID != "" {
-					missing[c.ID] = true
+					missing[c.ID]++
 				}
 			}
 			j := i + 1
 			for j < len(msgs) && msgs[j].Role == "tool" {
 				r := msgs[j]
-				delete(missing, r.ToolUseID)
+				if missing[r.ToolUseID] > 0 {
+					missing[r.ToolUseID]--
+				}
 				emit(&r)
 				j++
 			}
-			for _, c := range m.ToolCalls {
-				if c.ID != "" && missing[c.ID] {
+			unanswered := make([]bool, len(m.ToolCalls))
+			for k := len(m.ToolCalls) - 1; k >= 0; k-- {
+				if id := m.ToolCalls[k].ID; id != "" && missing[id] > 0 {
+					unanswered[k] = true
+					missing[id]--
+				}
+			}
+			for k, c := range m.ToolCalls {
+				if unanswered[k] {
 					push(Message{
 						Role:      "tool",
 						ToolUseID: c.ID,
@@ -1416,40 +1482,34 @@ func coversThrough(text string, hiSeq int64) bool {
 // has. The load pair's text still folds away; the activation it created
 // outlives it, and the ordinary settled-turn fold deactivates it later.
 func foldedSkillLoads(region []Message, currentTurn int64) []string {
-	loadCalls := make(map[string]string) // tool_use_id → skill name
-	for i := range region {
-		if region[i].Turn == currentTurn {
-			continue
-		}
-		for _, c := range region[i].ToolCalls {
-			if c.Name != "manage_skills" || c.ID == "" {
-				continue
-			}
-			if action, _ := c.Input["action"].(string); action != "load" {
-				continue
-			}
-			if name, _ := c.Input["name"].(string); name != "" {
-				loadCalls[c.ID] = name
-			}
-		}
-	}
 	var names []string
 	seen := make(map[string]bool)
-	for i := range region {
-		m := &region[i]
-		if m.Role != "tool" || m.ToolUseID == "" || m.Turn == currentTurn {
+	for _, p := range pairToolResults(region) {
+		call, res := region[p.row].ToolCalls[p.call], &region[p.result]
+		if region[p.row].Turn == currentTurn || res.Turn == currentTurn {
 			continue
 		}
-		name := loadCalls[m.ToolUseID]
-		if name == "" || seen[name] {
+		name := skillLoadName(call)
+		if name == "" || seen[name] || !strings.HasPrefix(res.Content, "Skill loaded: ") {
 			continue
 		}
-		if strings.HasPrefix(m.Content, "Skill loaded: ") {
-			seen[name] = true
-			names = append(names, name)
-		}
+		seen[name] = true
+		names = append(names, name)
 	}
 	return names
+}
+
+// skillLoadName is the skill a manage_skills load call names, or "" for any
+// other call. foldedSkillLoads and Memory.reFireOnRestore use it.
+func skillLoadName(c ToolCall) string {
+	if c.Name != "manage_skills" {
+		return ""
+	}
+	if action, _ := c.Input["action"].(string); action != "load" {
+		return ""
+	}
+	name, _ := c.Input["name"].(string)
+	return name
 }
 
 // defaultProtectedRecentTurns is K when nothing sets it (16, unchanged). For the

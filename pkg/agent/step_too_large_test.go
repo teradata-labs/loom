@@ -234,6 +234,51 @@ func TestAStepIsFittedToTheServedWindowWhenOneIsSet(t *testing.T) {
 	assert.True(t, model.told, "the step was not fitted to the served window")
 }
 
+// The served window describes the server of the model the agent was built
+// with. After a runtime switch to another model the pre-send step check must
+// not apply it: that model's listed window is its ceiling, so a step that
+// fits it is sent whole. After a switch back the served window applies
+// again. (Pre-PR review R3: with the step check reading
+// Config.MaxModelContextTokens for any client, every other test passed.)
+func TestTheServedWindowIsNotAppliedToAModelSwitchedTo(t *testing.T) {
+	tests := []struct {
+		name string
+		// switchBack returns to the model the agent was built with before
+		// the turn.
+		switchBack bool
+		wantTold   bool
+		wantReply  string
+	}{
+		{name: "a turn on the model switched to", wantTold: false, wantReply: "read them all"},
+		{name: "a turn after the switch back", switchBack: true, wantTold: true, wantReply: "narrowed and done"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The built model is served with 20000 tokens; the step needs
+			// more than that and far less than a listed window.
+			base := &windowedModel{limit: 19000, fanOut: 10, plain: true, provider: "anthropic", model: "claude-opus-5"}
+			ag, _ := windowedAgent(t, base, 16000)
+			ag.config.MaxModelContextTokens = 20000
+			other := &windowedModel{limit: 1 << 30, fanOut: 10, plain: true, provider: "anthropic", model: "claude-sonnet-5"}
+			require.Greater(t, modelWindow(other.provider, other.model, 0), 100000,
+				"precondition: the other model's listed window is far above the served window")
+
+			ag.SetLLMProvider(other)
+			turnModel := other
+			if tt.switchBack {
+				ag.SetLLMProvider(base)
+				turnModel = base
+			}
+
+			resp, err := ag.Chat(context.Background(), "s-switched", "read ten tables")
+			require.NoError(t, err, "the turn must end without an error")
+			assert.Equal(t, tt.wantTold, turnModel.told,
+				"whether the step was replaced with the too-large note (the served window applies to the built model only)")
+			assert.Equal(t, tt.wantReply, resp.Content, "the model's reply")
+		})
+	}
+}
+
 // The served window comes first, on any provider; without one the listed
 // window is the ceiling, as before.
 func TestTheServedWindowIsTheCeilingBeforeTheListedOne(t *testing.T) {

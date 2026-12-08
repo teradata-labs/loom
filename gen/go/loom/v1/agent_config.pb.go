@@ -753,7 +753,10 @@ type LLMConfig struct {
 	// an Ollama num_ctx. A step whose results together would exceed it, less
 	// the reply reservation, has them replaced before the send. Taken as given,
 	// above or below the listing. If not set, the model's listed window is the
-	// limit, on every provider.
+	// limit, on every provider. On compressor_llm it is the compressor model's
+	// served window: a fold sends the compressor no more than it, less the
+	// compressor's max_tokens, and chunks a larger region. It applies to the
+	// configured model only, not to a model set by a runtime switch.
 	MaxModelContextTokens int32 `protobuf:"varint,12,opt,name=max_model_context_tokens,json=maxModelContextTokens,proto3" json:"max_model_context_tokens,omitempty"`
 	// Routing options for a multi-provider LLM gateway. Valid only with
 	// provider vercel-ai-gateway, which sends them as providerOptions.gateway in

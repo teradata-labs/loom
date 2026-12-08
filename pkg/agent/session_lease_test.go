@@ -26,6 +26,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/teradata-labs/loom/pkg/eventlog"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
@@ -447,4 +450,35 @@ func TestPersistAfterFailureWriteEndsBeforeTheLeaseCanExpire(t *testing.T) {
 	leftAfterCancel := ttl - cancelBy
 	assert.Less(t, unbilledWriteTimeout, leftAfterCancel,
 		"the session write after a failed turn can outlast the lease after the cancel, so a new holder could already own the session")
+}
+
+// When the row of a session cannot be created before the lease, the refusal
+// is logged at error level on the Memory's logger (Memory.SetLogger), with
+// the session id, and the lease is not taken.
+func TestHoldSessionLease_LogsAMissingRowOnTheMemoryLogger(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "the store must open")
+	t.Cleanup(func() { _ = sqlite.Close() })
+	probe := &rowProbeStore{SessionStore: sqlite}
+	probe.failSaves.Store(1)
+	core, logs := observer.New(zapcore.ErrorLevel)
+	m := NewMemoryWithStore(probe)
+	m.SetLogger(zap.New(core))
+	m.GetOrCreateSession(ctx, "s") // the first save fails: no row
+	probe.existsErr.Store(true)
+
+	leases := newLeaseScriptLog()
+	a := leaseTestAgent(leases, time.Minute)
+	a.memory = m
+	_, _, err = a.holdSessionLease(ctx, "s")
+
+	require.Error(t, err, "the lease must be refused while the row cannot be created")
+	assert.Contains(t, err.Error(), "taking the session lease", "the error must name the step")
+	lines := logs.FilterMessageSnippet("could not create the missing row of a session").All()
+	require.Len(t, lines, 1, "the refusal must be logged once on the Memory's logger")
+	assert.Equal(t, "s", lines[0].ContextMap()["session_id"], "the line must name the session")
+	won, err := leases.AcquireSessionLease(ctx, "s", "another-holder", time.Minute)
+	require.NoError(t, err, "the lease store must answer")
+	assert.True(t, won, "the refused turn must not hold the lease")
 }

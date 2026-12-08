@@ -648,6 +648,58 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 	return nil
 }
 
+// CreateSessionIfAbsent inserts session's row when no row has its id and
+// leaves an existing row unchanged (SessionRowCreator). It reports whether it
+// inserted. Memory.ensurePendingSessionRow calls it before the session lease
+// and the turn's first message save.
+// The owner is the authenticated caller, as in SaveSession.
+func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "session_store.create_session_if_absent")
+	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", session.ID)
+
+	contextJSON, err := json.Marshal(session.Context)
+	if err != nil {
+		span.RecordError(err)
+		return false, fmt.Errorf("failed to marshal context: %w", err)
+	}
+	var agentID, parentSessionID interface{}
+	if session.AgentID != "" {
+		agentID = session.AgentID
+	}
+	if session.ParentSessionID != "" {
+		parentSessionID = session.ParentSessionID
+	}
+	owner := session.UserID
+	if u := types.UserIDFromContext(ctx); u != "" {
+		owner = u
+	}
+	if owner == "" {
+		owner = types.DefaultUserID
+	}
+
+	s.mu.Lock()
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO sessions (id, agent_id, parent_session_id, context_json, created_at, updated_at, user_id, incarnation)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO NOTHING`,
+		session.ID, agentID, parentSessionID, string(contextJSON),
+		session.CreatedAt.Unix(), session.UpdatedAt.Unix(), owner, session.Incarnation)
+	s.mu.Unlock()
+	if err != nil {
+		span.RecordError(err)
+		return false, fmt.Errorf("failed to create session: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		span.RecordError(err)
+		return false, fmt.Errorf("failed to create session: %w", err)
+	}
+	return n > 0, nil
+}
+
+var _ SessionRowCreator = (*SessionStore)(nil)
+
 // LoadSession loads a session from the database.
 func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Session, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "session_store.load_session")
