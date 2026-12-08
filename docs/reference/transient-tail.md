@@ -32,14 +32,23 @@ an unchanged prefix), so the tail is not re-sent per call. A call whose tail
 equals the turn's latest pinned tail adds no note; a changed value pins a new
 one; earlier values stay visible until the turn settles.
 
-## Size: keep it small
+## Size: the 10% window cap
 
-The tail is not bounded. It counts against the provider window like any other
-input, and the relief pass cannot shed it (current-turn notes are protected),
-so a tail near the window size can cost the turn its history without ever
-fitting the request. Keep a tail to a small fraction of the model's context
-window. A value that changes every call is the worst case: each change pins a
-new note that stays for the rest of the turn.
+The tail is capped at 10% of the model's context window, converted at the
+relief estimate's own bytes-per-token factor. The check runs at the sample
+point, before anything is sent: the sampled value plus every distinct tail
+already pinned this turn must fit under the cap. A value over it fails the
+turn with `ErrTransientTailTooLarge` — no provider call, no relief, the
+session history untouched. The window is the served window when a server
+caps the model, else the catalog listing, the legacy prefix table, or the
+configured fold line. When no window is known for the provider and config,
+the cap cannot be computed and the check is skipped with one debug line —
+intended: the budget then rests on the embedding application.
+
+The cap is fixed on purpose, not a tuning knob. The relief pass still cannot
+shed current-turn notes, and a value that changes every call is still the
+worst case: each change pins a new note that stays for the rest of the turn,
+until the turn's pinned tails together cross the cap and fail the turn.
 
 ## Prompt-cache cost across turns
 
@@ -55,7 +64,8 @@ exists for any agent that pins turn notes.
 
 The tail rides a `<system-reminder>` message, which the prompt preview
 (`message.preview` on `llm.completion` spans) skips: the preview keeps
-showing the user's question.
+showing the user's question. The skip covers every `<system-reminder>` user
+message — the built-in notes too — for every agent, tail or not.
 
 ## The tail can reach the stored summary
 

@@ -851,7 +851,14 @@ func WithEventLog(store eventlog.EventLogStore) Option {
 // docs/reference/transient-tail.md). The
 // ReleasePressure relief estimate counts the tail while it is pending
 // (SetTransientTail) and, once pinned, as a compiled message; the recovery
-// resend carries it again: keep it small.
+// resend carries it again. The tail is size-capped: a sampled tail over 10%
+// of the model's context window (at the estimate's own bytes-per-token
+// factor), or a turn whose pinned tails together cross the cap, fails the
+// turn with ErrTransientTailTooLarge before anything is sent; when no
+// context window is known for the provider and config the check is skipped.
+// The <system-reminder> user message is skipped by the prompt preview
+// (message.preview on llm.completion spans) for every agent, so the preview
+// keeps showing the user's question: keep it small.
 func WithTransientTail(fn func(ctx context.Context) string) Option {
 	return func(a *Agent) {
 		a.transientTail = fn

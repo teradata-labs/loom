@@ -1500,6 +1500,13 @@ func (sm *SegmentedMemory) transientTailBudgetBytes(sample string) int {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	notes := sm.turnNotesLocked(sm.currentTurnLocked())
+	if len(notes) == 0 {
+		// Nothing pinned this turn yet: turnTailPinnedBytes still holds the
+		// previous turn's total (PinTurnNotes resets it at the turn's first
+		// pin, which runs after this check) — the budget is the current turn
+		// only.
+		return len(sample)
+	}
 	for i := len(notes) - 1; i >= 0; i-- {
 		for _, k := range notes[i].keys {
 			if strings.HasPrefix(k, "tail:") {

@@ -103,6 +103,36 @@ func TestTransientTail_OversizedTailFailsTheTurnBeforeAnyCall(t *testing.T) {
 	assert.Contains(t, roles, "user")
 }
 
+// TestTransientTail_ConstantTailPassesEveryTurn: the budget is per turn. A
+// constant tail that fits the cap on turn 1 must fit it again on turn 2:
+// turnTailPinnedBytes still holds turn 1's pinned bytes when turn 2's first
+// check runs (PinTurnNotes resets it at the turn's first pin, which runs
+// after the check), so the check must budget the current turn only — without
+// that, turn 2 counts the same tail twice and fails with
+// ErrTransientTailTooLarge.
+func TestTransientTail_ConstantTailPassesEveryTurn(t *testing.T) {
+	ctx := context.Background()
+	sm := NewSegmentedMemory("ROM", 200000, 20000)
+	sm.AddMessage(ctx, Message{Role: "user", Content: "q1", Turn: 1})
+
+	// A constant 12,000-byte card: half of the 20,000-byte budget (10% of a
+	// 100,000-token window at the estimate's own bytes-per-token factor).
+	tail := strings.Repeat("x", 12000)
+	llm := &recordingToolLLM{mockToolCallingLLM: &mockToolCallingLLM{
+		responses: []mockLLMResponse{{content: "done"}, {content: "done"}},
+	}}
+	ag := tailBudgetAgent(t, llm, "s-tail-two-turns", sm, 100000,
+		WithTransientTail(func(context.Context) string { return tail }))
+
+	_, err := ag.Chat(ctx, "s-tail-two-turns", "go")
+	require.NoError(t, err, "turn 1 passes: 12,000 of the 20,000 bytes")
+
+	_, err = ag.Chat(ctx, "s-tail-two-turns", "go again")
+	require.NoError(t, err,
+		"turn 2 must budget from the current turn only: the same tail fits again")
+	assert.Len(t, llm.seen, 2, "both turns reached the provider")
+}
+
 // TestTransientTail_PerTurnAccumulationHitsTheCap: the budget covers every
 // tail value pinned in the turn, so a card that changes on every call
 // accumulates note by note until the sampled value no longer fits under the
