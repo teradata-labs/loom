@@ -192,6 +192,9 @@ func newGate(lookPath func(string) (string, error), run func(context.Context, []
 // the call return soon after ctx ends even when a child process of npx keeps
 // the output pipe open.
 func runNPX(ctx context.Context, args []string) ([]byte, error) {
+	// The arguments come from this package's builders (PrepareArgs, StartArgs)
+	// with a server name that a test wrote; nothing here is user input.
+	// #nosec G204 -- test helper: the program is the constant Command (npx).
 	cmd := exec.CommandContext(ctx, Command, args...)
 	cmd.WaitDelay = 5 * time.Second
 	return cmd.CombinedOutput()
