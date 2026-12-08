@@ -25,9 +25,9 @@ Loom's OTLP/HTTP exporter (`observability.mode: otel`) can send traces to [Arize
 - Export to a local Phoenix with `otlp_endpoint: http://127.0.0.1:6006/v1/traces`
 - Project routing through `otlp_headers.x-project-name`
 - A receiver test (`TestOTelTracerExportsToOTLPReceiver` in `pkg/observability/otel_test.go`) that checks the request path (the Phoenix path and a non-default one), the project header and the decoded span payload, and that `mode: none` sends nothing
+- Best-effort OTLP redaction and bounded redacted-preview helpers ([#643](https://github.com/teradata-labs/loom/issues/643)). Agent and LLM previews (`message.preview`, `response.preview`, `recall.query`) and the `llm.thinking` and `turn.llm_response` event content redact before truncating; `query.preview` and the workflow prompt attributes still truncate first ([#725](https://github.com/teradata-labs/loom/issues/725))
 
 📋 Planned (Phoenix views that are not yet correct):
-- Content redaction and bounded previews for exported attributes ([#643](https://github.com/teradata-labs/loom/issues/643), in review in [PR #698](https://github.com/teradata-labs/loom/pull/698), not merged)
 - OpenInference span kinds and token counts, so Phoenix labels LLM, tool and agent spans ([#644](https://github.com/teradata-labs/loom/issues/644))
 - LLM and tool inputs and outputs in Phoenix's input/output panes ([#645](https://github.com/teradata-labs/loom/issues/645))
 - Exported OTel IDs on Loom spans and session grouping ([#646](https://github.com/teradata-labs/loom/issues/646))
@@ -250,7 +250,7 @@ The `LOOM_<SECTION>_<KEY>` names come from Loom's environment binding (prefix `L
 
 **Plaintext HTTP on loopback only.** `otlp_insecure: true` with an `http://` endpoint sends traces unencrypted. Keep it on `127.0.0.1`. For a remote Phoenix use an `https://` endpoint and `otlp_insecure: false`. The example also binds Loom's own gRPC and HTTP servers to `127.0.0.1`.
 
-**Traces can contain sensitive data.** Exported spans can hold prompts, responses, tool arguments and results, and error messages. With `mode: otel`, `looms serve` drops credential-named span attributes and masks email, phone, SSN and card-number patterns in string attributes. It does not specifically redact credentials inside prompt, response or tool content; those credentials can be exported unmasked. This is not a privacy guarantee: other values, including span status messages, are exported as they are. Credential redaction inside values and content bounds are planned in [#643](https://github.com/teradata-labs/loom/issues/643) ([PR #698](https://github.com/teradata-labs/loom/pull/698), not merged). Use synthetic input and inspect what Phoenix stored before sending real data.
+**Traces can contain sensitive data.** Exported spans can hold prompts, responses, tool arguments and results, and error messages. With `mode: otel`, `looms serve` drops recognized credential-named span and event attributes and masks matching credential, email, phone, SSN and card-number patterns in supported values and status messages. Resource attributes are outside this pass, and allowlisted attributes bypass it. Agent and LLM preview attributes (`message.preview`, `response.preview`, `recall.query`) and the `llm.thinking` and `turn.llm_response` event content redact before truncating; `query.preview` and the workflow prompt attributes still truncate first, so a value that crosses their cut can leave a fragment, and patterns can still miss secrets or PII. Use synthetic input and inspect what Phoenix stored before sending real data.
 
 ### Phoenix's OTLP/gRPC port 4317
 

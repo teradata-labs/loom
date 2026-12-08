@@ -56,7 +56,7 @@ The primary motivation is **backend freedom**: a Loom deployment wired for Opik 
 2. **Standard attribute mapping**: Loom attributes translate to OTel GenAI semantic conventions (`gen_ai.*`) so backends render LLM/tool spans correctly out of the box
 3. **Zero instrumentation change**: Existing `StartSpan` / `EndSpan` call sites are untouched
 4. **Consistent config pattern**: `mode: otel` follows the same `looms.yaml` / env var pattern as `mode: service` and `mode: embedded`
-5. **Privacy preservation**: PII redaction applied before export, same policy as HawkTracer
+5. **Privacy preservation**: Configured credential and PII redaction applied before OTLP export; Hawk shares the credential-key rule but has different value coverage
 6. **No new required dependencies**: OTel SDK packages are already in `go.mod` as indirect deps
 
 **Non-goals**:
@@ -522,8 +522,8 @@ EndSpan(span):
   translateAttrs(otelSpan, redacted.Attributes)
   for _, event := range redacted.Events:
     otelSpan.AddEvent(event.Name, ...)
-  if span.Status.Code == StatusError:
-    otelSpan.SetStatus(codes.Error, span.Status.Message)
+  if redacted.Status.Code == StatusError:
+    otelSpan.SetStatus(codes.Error, redacted.Status.Message)
   otelSpan.End(trace.WithTimestamp(span.EndTime))
   t.activeSpans.Delete(span.SpanID)                // cleanup (LoadAndDelete covers this)
 ```
@@ -552,7 +552,9 @@ translateAttrs(otelSpan trace.Span, attrs map[string]interface{}):
 
 `loomToGenAI` is a `map[string]string` constant defined in `otel_attrs.go`. Lookups are O(1). The table is initialised once at package init.
 
-**Invariant**: Every Loom attribute is represented in the exported OTel span — either under its canonical `gen_ai.*` name or under a `loom.*` prefixed fallback. No data is silently dropped.
+Supported, permitted attributes are exported under their canonical `gen_ai.*`
+name or a `loom.*` fallback. Privacy rules can remove attributes, and values
+that cannot be encoded are omitted and reported.
 
 
 ## Design Trade-offs
@@ -676,7 +678,7 @@ translateAttrs(otelSpan trace.Span, attrs map[string]interface{}):
 |---|---|---|
 | `StartSpan` | +2–5µs | OTel SDK span start + `sync.Map` store |
 | `EndSpan` (no redaction) | +5–15µs | Attribute translation + OTel span end + BatchProc.OnEnd |
-| `EndSpan` (with PII redaction) | +15–60µs | Regex matching added on top |
+| `EndSpan` (with redaction) | Not measured for the current implementation | Pattern matching and nested-value inspection add work |
 | Background batch export | 0 (async) | BatchSpanProcessor goroutine, does not block caller |
 
 These are additive to the existing NoOpTracer baseline (~1µs per StartSpan / EndSpan).
@@ -746,11 +748,179 @@ The `OTelTracer` follows the same best-effort strategy as `HawkTracer`:
 
 ## Security Considerations
 
-### PII Redaction
+### Export-time redaction
 
-`PrivacyConfig` is applied by `redactOTelSpan` in `OTelTracer.EndSpan` before attributes are passed to the OTel SDK. Credential and PII redaction default to enabled when no privacy configuration is supplied.
+When a privacy flag is enabled, `OTelTracer.EndSpan` applies `PrivacyConfig`
+to a copy before translating span and event attributes and exporting the
+status message. Credential redaction drops recognized credential-named span
+and event keys and replaces recognized credential values in text and supported
+JSON-marshalable nested maps and lists. PII redaction replaces supported
+email, phone, SSN and card patterns in strings, including nested map keys,
+nested values and the status message.
+Nested values are encoded as JSON for OTLP. A top-level `error` or
+`fmt.Stringer` value without its own JSON or text encoding is exported as its
+string form (an error as its message, a `time.Duration` as `1.5s`), and that
+string goes through the same redaction; JSON would encode these as `{}` or a
+nanosecond count. Such values nested inside a map or list are still encoded
+as JSON. A value whose JSON form is a string, such as a `time.Time`, exports
+as that string without JSON quotes (`2026-12-02T10:30:00Z`), with or without
+redaction. Before #643 these values exported as their `%v` text (for
+`time.Time`, `2026-12-02 10:30:00 +0000 UTC`), so consumers that parse that
+format need to change. A `[]string` value exports as an OTLP string array;
+before #643 it was one `%v` string (`"[file_read graph_memory]"`), so
+queries on `loom.llm.tools.names` and `loom.llm.tool_calls.names` change.
+Attributes containing nonempty
+byte slices or byte arrays that may be serialized are omitted when privacy is
+enabled, since encoding them first could hide credentials in base64 or numeric
+data; `json.RawMessage` is inspected as JSON instead. Attributes that cannot
+be inspected or encoded, including objects whose redacted keys collide, are
+omitted and reported through the OpenTelemetry error handler without their
+contents. The caller's span and event attributes are not mutated.
 
-The redaction function operates on a copy so exporting a span does not mutate the caller-owned span or event attributes.
+The shared credential-key rule normalizes separators and camelCase before
+matching. Substrings such as `password`, `secret` and `cookie` mark a
+credential anywhere in a key, which also drops keys such as `password_policy`
+and `secretary`; the rule drops a value rather than risk exporting it. Any key
+containing `token` is a credential (`token_value`, `access_token_value`,
+`csrftoken`), as in Hawk's filter before #643, with one explicit exception: an
+LLM token count. A count is a key with a `tokens` segment and a counter
+segment such as `max`, `input`, `output`, `total`, `llm`, `usage`, `estimate`,
+`target` or `saved` (`max_tokens`, `llm.tokens.input`, `estimate_tokens`,
+`tokens_saved`), or a `token` segment followed by a count
+word (`input_token_count`, `token_usage`), and no credential qualifier such as
+`access`, `refresh`, `session` or `api`. A plural key without counter context
+(`github_tokens`, `bot_tokens`) is a credential.
+
+The exception needs a count as the value. A token-count name, or a bare
+`tokens` key (which several Loom spans and events use for a count), is kept
+only when its value is a whole number: an integer, or a string of digits,
+which is what Loom's producers record under these names. Any other value
+under such a name is dropped: a string, a fraction, a boolean, null, an
+object or an array. A name that reads as a metric says nothing about its
+value, so `{"max_tokens":"<secret>"}` is redacted. The same decision is used
+for OTLP span and event attributes, nested values, JSON in text and
+`name=value` text, and by Hawk, for attribute keys and string values, when
+`RedactCredentials` is on. As an
+accepted trade-off, a secret made only of digits under a count name is
+exported as a count. API keys are matched by segment: an
+`api` segment followed later by `key`, or a segment ending in `apikey`, so
+`rapid_key` is not an API key. Opaque secrets under keys that are not
+credential-named may still not match any value pattern.
+
+`HawkTracer` uses the same key rule. With `RedactCredentials` on it now also
+redacts recognized credentials in string span and event attribute values and
+in the status message; before #643 it only dropped credential-named span
+attributes and left values and event attributes unchanged. Hawk queries or
+dashboards that match on such values may see `[REDACTED]` where they saw the
+original text. Hawk does not apply the OTLP nested-value pass.
+
+The shipped entry points do not turn Hawk's export pass on. `looms serve` and
+`looms workflow` with `mode: service`, the HITL command, and
+`NewAutoSelectTracer` in service mode without `AutoSelectConfig.Privacy`
+build `HawkConfig` with no `PrivacyConfig`, so `RedactCredentials` and
+`RedactPII` are both false and Hawk's export pass does not run (reconciling
+older architecture docs and deciding whether shipped Hawk entry points should
+enable `PrivacyConfig` is tracked in
+[#716](https://github.com/teradata-labs/loom/issues/716)). The record-time
+fields (`message.preview`, `response.preview`, `recall.query`, the
+`llm.thinking` event `content`, and `turn.llm_response` `response_preview`
+and `thinking`) are redacted before any tracer sees them, Hawk included.
+Every other attribute and the status message go to Hawk from these binaries
+unredacted, as on `main`. The Hawk export behaviour described above applies
+only to code that sets `HawkConfig.Privacy` itself.
+
+Value patterns include `name=value` and `name: value` pairs anywhere in text,
+including after an earlier `label:` clause (`auth failed: password=…`), and
+the password in URL userinfo (`postgres://user:…@host`, the user name is
+kept). The userinfo password runs to the last `@` before the host, so a raw
+`@`, `/` or `#` in the password is covered. A port of at most five digits
+followed by `/`, `?` or `#` is read as host and port, not a password, so
+`https://host:8080/p?email=a@b.com` is kept whole; as a consequence, a
+password such as `8080/x` is not redacted. DSNs without a scheme are covered
+in two forms, `user:password@tcp(host:port)/db` (also `unix` and `udp`) and
+`user:password@host:port`; the password may contain `:` and `@`.
+
+JSON keys in text are read as the decoder reads them in a complete document.
+The text patterns accept a key written with `\uXXXX` or `\/` escapes and
+decode it before it is classified, and they accept keys that contain a space,
+`/` or `:`, which the key rule folds to `_`. `{"pass\u0077ord":"x"}` and
+`{"api key":"x"}` are therefore redacted when the JSON is embedded in text,
+escaped inside a string, or cut by the preview window, as they are when the
+value is a complete JSON document. A number or literal under a credential key
+in escaped JSON is redacted too. Keys that use other escapes, or that are not
+quoted, are matched by their literal characters only.
+
+The `name=value` scan is linear in the length of the text: it matches a value
+only after a credential name, so a chain such as `a=a=a=…` is not rescanned
+once per name. Before this, 16 KB of such a chain took about 1.3 s on the
+span-end path. The closing parentheses kept after an unquoted credential
+value (`connect(password=…)`) are taken as one slice; building them one at a
+time made `password=x` followed by 100,000 `)` allocate about 10 GB.
+
+`AllowedAttributes` bypasses both rules of the export-time pass for the named
+span or event attribute. The record-time previews Loom writes are already
+redacted when they are written, so allow-listing one of their keys
+(`message.preview`, `response.preview`, `recall.query`, the `llm.thinking`
+content and the `turn.llm_response` fields) does not export it unredacted
+(making record-time redaction follow `PrivacyConfig` is tracked in
+[#721](https://github.com/teradata-labs/loom/issues/721)). `query.preview`,
+the workflow prompt attributes and any attribute an embedder sets directly are
+not redacted at record time, so allow-listing them exports them as written
+(redacting the first two at record time is tracked in
+[#725](https://github.com/teradata-labs/loom/issues/725)).
+It is currently programmatic-only; exposing an allow-list key in `looms.yaml`
+is tracked in [#717](https://github.com/teradata-labs/loom/issues/717).
+Resource attributes are outside this pass. `looms serve` enables both flags;
+auto-selection enables both when its privacy setting is omitted. A directly
+constructed `OTelConfig` uses its supplied flags, whose zero values are false.
+Patterns do **not** detect every secret or PII value, including secrets encoded
+in formats the patterns do not recognize.
+
+### Record-time previews and local storage
+
+`RedactPreview` and `RedactPreviewWhole` are separate record-time helpers: they
+redact at most the first 4,096 runes, with at most one rune of lookahead to
+detect additional content, then retain up to 200 redacted runes and append an
+ellipsis if the redacted window is longer.
+`RedactText` makes at most eight passes; if the eighth still changes the text,
+it returns `[REDACTED]` for the whole input. Bounding the window limits preview
+work independently of the remaining document length. An unfinished recognized
+credential value at the window edge is conservatively removed.
+
+The `pkg/agent` (`message.preview`, `response.preview`, `recall.query`) and
+`pkg/llm` (`message.preview`, `response.preview`, and the `llm.thinking` event
+`content`) preview call sites use `RedactPreview` before truncating so values
+crossing the 200-rune edge are not cut into unredacted fragments and
+`llm.thinking` event content stays bounded (`llm.thinking.length` records the
+full byte length). The `turn.llm_response` event keeps its own limits
+(`response_preview` 500 bytes, `thinking` 2,000 bytes, `...` marker) and
+redacts first with `RedactWindow`, which is the redaction step of
+`RedactPreview` without the truncation: it redacts the first 4,096 runes and
+returns them, and the caller truncates the result. A producer that truncates
+first exports the head of a credential, card number or email address that
+crosses its cut, because the exporter cannot recognize the fragment.
+Record-time redaction happens before the span reaches a tracer, so these
+previews are redacted for every tracer, including Hawk and the embedded
+tracer, whatever their privacy settings.
+
+Two producers still truncate before export and can leave such a fragment:
+`query.preview` in `pkg/fabric` (500 bytes) and the workflow prompt
+attributes in `pkg/orchestration` (`pipeline.initial_prompt`,
+`fork_join.prompt`, `swarm.question`, `conditional.condition_prompt`, 100
+bytes). Redacting them at record time would also change what the Hawk and
+embedded tracers store, so they are not changed here. The planned
+input/output instrumentation in
+[#645](https://github.com/teradata-labs/loom/issues/645) will use the helpers.
+
+Redaction runs every credential and PII pattern over the window, so the
+agent and LLM call sites build no preview for a span from a tracer that
+drops spans: `Span.IsRecording()` is false only for nil spans and spans from
+`NoOpTracer`, which is the tracer when tracing is off. Export-time redaction does not rewrite the local
+`eval_runs` record or automatically protect other stores. `GetTrace` does not
+yet have the owner access check tracked in
+[#601](https://github.com/teradata-labs/loom/issues/601); redaction is not a
+substitute for that check. The local trace-store work is tracked in
+[#649](https://github.com/teradata-labs/loom/issues/649).
 
 ### Transport Security
 
