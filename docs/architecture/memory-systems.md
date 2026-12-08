@@ -1627,6 +1627,13 @@ Session Persist Failure ───▶ Retry (idempotent) ───▶ Return Erro
 - Error records are held per session by `ErrorStore` and surfaced only through the session's own `get_error_details`
 - SHA-256 checksums detect tampering
 
+**Stored message text**:
+- A message row holds the reply's text, its tool calls, its tool results and the thinking text of the reply (`thinking_content`). All four are stored as they were produced: nothing is redacted on write, so a session reads back as it ran
+- The thinking text has the readers of its message and no others: it is a column of the same row, read by the same queries, and on Postgres under the same row policy (`messages_user_isolation`)
+- It has the lifetime of its message: it is removed when the row is, and no separate retention applies to it
+- It is never sent back to a provider
+- Redaction applies where text leaves the store's readers for a tracer: the thinking text in `llm.thinking` and `turn.llm_response` is redacted before any tracer sees it, as the reply's preview is
+
 
 ## Related Work
 

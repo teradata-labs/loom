@@ -25,6 +25,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 )
@@ -104,4 +106,30 @@ func TestFactoryBedrock_OtherConverseModelsAreSentTheTemperature(t *testing.T) {
 
 	cfg = sentInferenceConfig(t, 0.3, "us.amazon.nova-pro-v1:0")
 	assert.InDelta(t, 0.3, cfg["temperature"], 1e-6, "a configured temperature is sent")
+}
+
+// temperatureLeftOutLines runs one Chat through a provider the factory built
+// and returns the "temperature is not sent" lines it logged.
+func temperatureLeftOutLines(t *testing.T, temperature float64, model string) []observer.LoggedEntry {
+	t.Helper()
+	core, logs := observer.New(zap.DebugLevel)
+	previous := zap.L()
+	zap.ReplaceGlobals(zap.New(core))
+	t.Cleanup(func() { zap.ReplaceGlobals(previous) })
+	sentInferenceConfig(t, temperature, model)
+	return logs.FilterMessageSnippet("temperature is not sent").All()
+}
+
+// A temperature somebody set for a GPT model is left out of the request, and
+// the Chat that leaves it out says so. The factory's own 1.0 for an unset
+// one is not reported, and a model that is sent the value has nothing to say.
+func TestFactoryBedrock_ATemperatureLeftOutIsLogged(t *testing.T) {
+	lines := temperatureLeftOutLines(t, 0.3, "us.openai.gpt-5.4")
+	require.Len(t, lines, 1)
+	assert.Equal(t, zap.WarnLevel, lines[0].Level)
+	assert.Equal(t, "us.openai.gpt-5.4", lines[0].ContextMap()["model"])
+	assert.Equal(t, 0.3, lines[0].ContextMap()["temperature"])
+
+	assert.Empty(t, temperatureLeftOutLines(t, 0, "us.openai.gpt-5.4"), "an unset temperature reaches the client as 1.0")
+	assert.Empty(t, temperatureLeftOutLines(t, 0.3, "us.amazon.nova-pro-v1:0"), "the value is sent")
 }

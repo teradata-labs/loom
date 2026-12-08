@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -54,6 +55,11 @@ type Client struct {
 	useConverse bool
 	// rateLimiter handles request rate limiting to prevent AWS throttling
 	rateLimiter *llm.RateLimiter
+	// temperatureLeftOut and maxLengthLeftOut hold which "left out of the
+	// request" lines this client has logged, so each is logged once: the
+	// client is shared across sessions and every request repeats the cause.
+	temperatureLeftOut sync.Once
+	maxLengthLeftOut   sync.Map // tool name -> struct{}
 }
 
 // Config holds configuration for the Bedrock client.
@@ -88,6 +94,12 @@ const (
 	DefaultBedrockModelID   = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
 	DefaultBedrockRegion    = "us-west-2"
 	DefaultBedrockMaxTokens = 4096
+	// DefaultBedrockTemperature is the value the clients used to fill in for
+	// an unset Config.Temperature. They fill in none now.
+	//
+	// Deprecated: no client reads it; it is kept so that code naming it
+	// still builds. Set Config.Temperature to send a temperature.
+	DefaultBedrockTemperature = 1.0
 )
 
 // NewClient creates a new Bedrock client.

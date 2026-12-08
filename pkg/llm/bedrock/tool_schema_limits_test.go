@@ -179,11 +179,16 @@ func TestALimitReadFromJSONIsHeldToTheSameRule(t *testing.T) {
 
 func TestIsOpenAIModel(t *testing.T) {
 	for id, want := range map[string]bool{
-		"us.openai.gpt-6.2-astra":      true,
-		"global.openai.gpt-5.5":        true,
-		"openai.gpt-oss-120b-1:0":      true,
-		"US.OpenAI.GPT-5.4":            true,
-		"us.openai.o5-mini":            true,
+		"us.openai.gpt-6.2-astra": true,
+		"global.openai.gpt-5.5":   true,
+		"openai.gpt-oss-120b-1:0": true,
+		"US.OpenAI.GPT-5.4":       true,
+		"us.openai.o5-mini":       true,
+		// An ARN that carries the model id, and two that carry none.
+		"arn:aws:bedrock:us-east-1::foundation-model/openai.gpt-5.4":                        true,
+		"arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-5.4":        true,
+		"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/5n2r8hy3x1qv": false,
+		"arn:aws:bedrock:us-east-1:123456789012:provisioned-model/9kd1m4tz7w0b":             false,
 		"us.example.gpt-like-1":        false,
 		"us.amazon.nova-pro-v1:0":      false,
 		"us.anthropic.claude-opus-5-5": false,
