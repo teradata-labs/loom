@@ -437,7 +437,7 @@ func TestConvertMessages(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			contents := convertMessages(tt.messages)
+			contents := convertMessages(tt.messages, nil)
 			assert.Len(t, contents, tt.want)
 		})
 	}
@@ -500,7 +500,7 @@ func TestConvertMessages_EmptyPartsSkipped(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			contents := convertMessages(tt.messages)
+			contents := convertMessages(tt.messages, nil)
 			assert.Len(t, contents, tt.wantLen, "unexpected number of Gemini content items")
 			// Verify no content has empty Parts (this is what triggers the API error)
 			for i, c := range contents {
@@ -866,7 +866,7 @@ func TestThoughtSignature_RoundTrip(t *testing.T) {
 		},
 	}
 
-	contents := convertMessages(messages)
+	contents := convertMessages(messages, nil)
 	require.Len(t, contents, 3) // user, model (with function call), function (with result)
 
 	// Verify the model message has thoughtSignature at Part level
@@ -930,7 +930,7 @@ func TestThoughtSignature_EmptyWhenAbsent(t *testing.T) {
 	messages := []types.Message{
 		{Role: "assistant", ToolCalls: resp.ToolCalls},
 	}
-	contents := convertMessages(messages)
+	contents := convertMessages(messages, nil)
 	jsonBytes, err := json.Marshal(contents[0])
 	require.NoError(t, err)
 	assert.NotContains(t, string(jsonBytes), "thoughtSignature",
