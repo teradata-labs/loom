@@ -14,6 +14,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -53,4 +54,27 @@ func TestTheWorkflowLeaseNeedsTheSessionsOwnDatabase(t *testing.T) {
 	require.False(t, sqliteBackendAt(&loomv1.StorageConfig{
 		Backend: loomv1.StorageBackendType_STORAGE_BACKEND_TYPE_POSTGRES,
 	}, sessions), "a Postgres backend")
+}
+
+// A storage backend that cannot be opened is no backend: the workflow warns
+// and runs on. The factory's error return carries a nil *SQLiteBackend inside
+// a non-nil interface; were that to reach the workflow's wiring, its first
+// call on the backend would panic.
+func TestTheWorkflowRunsOnWithNoStorageBackend(t *testing.T) {
+	dir := t.TempDir()
+	notADir := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(notADir, nil, 0o600))
+	unopenable := &loomv1.StorageConfig{
+		Backend: loomv1.StorageBackendType_STORAGE_BACKEND_TYPE_SQLITE,
+		Sqlite:  &loomv1.SQLiteStorageConfig{Path: filepath.Join(notADir, "loom.db")},
+	}
+
+	sb, err := openWorkflowBackend(context.Background(), unopenable, nil)
+	require.Error(t, err)
+	require.True(t, sb == nil, "a backend that did not open is a nil interface, not a nil pointer inside one")
+
+	// What the workflow does next with it: asks for the lease.
+	store, leaseErr := workflowLeaseStore(context.Background(), leaseConfig(true, false), unopenable, sb, filepath.Join(dir, "loom.db"))
+	require.Error(t, leaseErr, "asked for and not to be had")
+	require.Nil(t, store)
 }
