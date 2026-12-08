@@ -226,11 +226,13 @@ agent's client. Memory follows the new model in the same call:
   model's listed window. The reply reservation is 10% of that window, or the
   `max_tokens` the new client sends when that is larger, or the model's
   catalog output limit when the client does not report one;
-- for a `vercel-ai-gateway` model, the window and the reply reservation are
-  those of a new agent on that model (the defaults in the table above):
-  `max_context_tokens` when set, used as is; else the window that the catalog
-  of the new client's own endpoint lists for the model, when it is below
-  200,000; else the default. A window that was derived for the first model
+- for a `vercel-ai-gateway` model, the window is `max_context_tokens` when
+  set, capped at the window that the catalog of the new client's own endpoint
+  lists for the model; else that listed window, when it is below 200,000;
+  else the default. The reply reservation is that of a new agent on that
+  model with that window (the defaults in the table above). A new agent
+  differs in one point: at construction a `max_context_tokens` above the
+  model's listing is used as is. A window that was derived for the first model
   when the agent was built is not a setting, and it is not carried to the
   next model. `max_model_context_tokens` is not applied;
 - `reserved_output_tokens` is not applied to another model;
@@ -259,8 +261,8 @@ embedder can also set them on the `Memory` alone and leave the `Config` at
 zero. A switch never erases them. A switch to the configured model restores
 that pair, also when the switch is to the same model. For another model, the
 window is that window capped at the model's listed window (for a
-`vercel-ai-gateway` model, that window as it is), and the reservation follows
-the rule above.
+`vercel-ai-gateway` model, the window its own endpoint lists), and the
+reservation follows the rule above.
 
 The pair is always the setting for the configured model. `SetContextLimits`
 called while the agent is on another model stores the pair, and new sessions
