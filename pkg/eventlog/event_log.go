@@ -60,7 +60,8 @@ type ExecutionEvent struct {
 	EventType     EventType
 	// ToolUseID is for debugging only, never a correlation key: ToolCall.ID
 	// is not reliably unique or present across LLM providers (Ollama can
-	// omit it; Gemini reuses the function name for parallel calls).
+	// omit it; a Gemini session stored before its calls had their own ids
+	// holds the function name for every call of one tool).
 	ToolUseID string
 	Payload   []byte // JSON
 	CreatedAt time.Time
