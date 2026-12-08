@@ -2037,15 +2037,16 @@ func hasTextBlock(blocks []ContentBlock) bool {
 
 // maxPreviewLen is the maximum number of runes recorded in span preview attributes
 // to avoid bloating OTLP traces with large message bodies.
-const maxPreviewLen = 200
+const maxPreviewLen = observability.DefaultMaxContentLength
 
-// truncatePreview returns up to maxPreviewLen runes of s, appending "…" when truncated.
+// truncatePreview redacts credentials and PII before bounding s to maxPreviewLen
+// runes, so sensitive values crossing the truncation edge do not leak fragments.
+//
+// Call it only for a span that IsRecording. Redacting runs every credential
+// and PII pattern over the preview window, and the agent builds its spans
+// also when tracing is off (NoOpTracer), where the result is dropped.
 func truncatePreview(s string) string {
-	runes := []rune(s)
-	if len(runes) <= maxPreviewLen {
-		return s
-	}
-	return string(runes[:maxPreviewLen]) + "…"
+	return observability.RedactPreview(s)
 }
 
 // chat runs the full conversation lifecycle — span setup, user-message
@@ -2094,7 +2095,9 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// Set initial attributes
 	span.SetAttribute(observability.AttrSessionID, sessionID)
 	span.SetAttribute("message.length", len(userMessage))
-	span.SetAttribute("message.preview", truncatePreview(userMessage))
+	if span.IsRecording() {
+		span.SetAttribute("message.preview", truncatePreview(userMessage))
+	}
 	if p.reportContentBlocks {
 		span.SetAttribute("message.content_blocks", len(p.contentBlocks))
 	}
@@ -2399,7 +2402,9 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	span.SetAttribute("conversation.cost.usd", response.TurnUsage.CostUSD)
 	span.SetAttribute("conversation.stop_reason", response.Metadata["stop_reason"])
 	span.SetAttribute("response.length", len(response.Content))
-	span.SetAttribute("response.preview", truncatePreview(response.Content))
+	if span.IsRecording() {
+		span.SetAttribute("response.preview", truncatePreview(response.Content))
+	}
 
 	// Check if we hit limits
 	if maxTurnsHit, ok := response.Metadata["max_turns_hit"].(bool); ok && maxTurnsHit {
@@ -3566,10 +3571,20 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		if llmResp.Thinking != "" {
 			llmEvent["has_thinking"] = true
 			llmEvent["thinking_length"] = len(llmResp.Thinking)
-			llmEvent["thinking"] = truncateString(llmResp.Thinking, 2000)
 		}
-		if llmResp.Content != "" {
-			llmEvent["response_preview"] = truncateString(llmResp.Content, 500)
+		// Redact, then truncate. Truncating first exported the head of a
+		// credential, card number or email address that crossed the cut: the
+		// exporter redacts later, and the fragment no longer matches a
+		// pattern. The limits (2000 and 500) and the "..." marker are
+		// unchanged. Skipped for a span that is not exported, where the
+		// redaction work would be thrown away.
+		if span.IsRecording() {
+			if llmResp.Thinking != "" {
+				llmEvent["thinking"] = truncateString(observability.RedactWindow(llmResp.Thinking), 2000)
+			}
+			if llmResp.Content != "" {
+				llmEvent["response_preview"] = truncateString(observability.RedactWindow(llmResp.Content), 500)
+			}
 		}
 		// Include tool call names for quick scan
 		if len(llmResp.ToolCalls) > 0 {
@@ -5301,7 +5316,9 @@ func (a *Agent) graphMemoryNote(ctx context.Context, session *types.Session) str
 		outcome = "no_query"
 		return ""
 	}
-	span.SetAttribute("recall.query", truncatePreview(searchQuery))
+	if span.IsRecording() {
+		span.SetAttribute("recall.query", truncatePreview(searchQuery))
+	}
 
 	// Gather candidate memories from multiple sources.
 	seen := make(map[string]bool)
