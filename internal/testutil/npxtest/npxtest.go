@@ -72,7 +72,7 @@ const (
 	// the protocol handshake. A prepared server answers in about half a
 	// second on a developer machine. The bound must stay above the wait of
 	// the MCP client for its server/discover probe
-	// (client.DefaultProbeTimeout, 30 s; TestBounds checks it): a server that
+	// (client.DefaultRequestTimeout, 30 s; TestBounds checks it): a server that
 	// starts slowly then still gets the initialize fallback. It is the bound
 	// that the conformance tests use for the same start.
 	StartTimeout = 45 * time.Second

@@ -87,11 +87,11 @@ func TestStartArgs_DoesNotShareTheCallersSlice(t *testing.T) {
 func TestBounds(t *testing.T) {
 	t.Parallel()
 
-	// The MCP client waits client.DefaultProbeTimeout for its
+	// The MCP client waits client.DefaultRequestTimeout for its
 	// server/discover probe before it falls back to initialize. A start
 	// bound at or below that never reaches the fallback. The client's own
 	// constant is read here, so a longer probe wait fails this test.
-	assert.Greater(t, StartTimeout, client.DefaultProbeTimeout,
+	assert.Greater(t, StartTimeout, client.DefaultRequestTimeout,
 		"the start bound must leave time for the initialize fallback after the probe")
 	assert.Greater(t, TestTimeout, StartTimeout,
 		"the test bound must outlast the start bound so that the start reports its own error")

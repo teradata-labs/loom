@@ -154,7 +154,7 @@ func NewClient(config Config) *Client {
 	}
 
 	if config.RequestTimeout == 0 {
-		config.RequestTimeout = 30 * time.Second
+		config.RequestTimeout = DefaultRequestTimeout
 	}
 
 	c := &Client{
