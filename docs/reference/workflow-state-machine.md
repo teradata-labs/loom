@@ -335,7 +335,7 @@ The detail is in [cli.md, "Running a state machine"](cli.md) and [Trust Model: S
 | `workflow.execution` | `ExecutePattern` (not on resume) | `pattern_type`; `workflow.suspended` on a park |
 | `workflow.state_machine` | A run starts | `workflow.type`, `workflow.id`, `machine.entry_state`, `machine.state_count` |
 | `workflow.state_machine.resume` | A run is resumed | `workflow.id`, `resume.state`, `resume.reason`, `resume.decision` |
-| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind` |
+| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind` (`instructions` when the turn's prompt carries the state's instructions, which is every turn the walk enters the state for; `send_back` when it carries only the send-back text), `agent.session_existed` (`true` when the seat's conversation was in memory or in storage before the turn; `false` on the turn that opens it) |
 | `state_machine.tool`, `state_machine.hook`, `state_machine.next_tool` | Each tool call | `workflow.id`, `state.name`, `tool.name`, `edge.signal` on an edge |
 
 A refusal before any state runs, a refused child, `ErrChildRecordMissing` and `ErrRecordsTooLarge` mark the run's span with the error.
