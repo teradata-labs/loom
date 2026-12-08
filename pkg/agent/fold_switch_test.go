@@ -78,6 +78,16 @@ func switchAgentStore(t *testing.T, model LLMProvider, disable bool, opts ...Opt
 // step is in flight. It returns the session's memory.
 func growPastTheMark(t *testing.T, ag *Agent, sessionID string) *SegmentedMemory {
 	t.Helper()
+	segMem := growSettledTraffic(t, ag, sessionID)
+	require.True(t, segMem.NeedsFold(), "the session is not past the start mark; the test does not reach the fold")
+	return segMem
+}
+
+// growSettledTraffic adds 40 settled tool calls with large results to the
+// session (over 20,000 tokens) and ends it with an assistant row of text so
+// that no step is in flight. It returns the session's memory.
+func growSettledTraffic(t *testing.T, ag *Agent, sessionID string) *SegmentedMemory {
+	t.Helper()
 	ctx := context.Background()
 	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, sessionID, ag.config.Name, "")
 	rows := strings.Repeat("id=12345 name=widget qty=7 status=open\n", 60)
@@ -89,8 +99,35 @@ func growPastTheMark(t *testing.T, ag *Agent, sessionID string) *SegmentedMemory
 	ag.appendMessage(ctx, sess, Message{Role: "assistant", Content: "every table is read"}, false)
 	segMem, ok := sess.SegmentedMem.(*SegmentedMemory)
 	require.True(t, ok, "the session has no segmented memory")
-	require.True(t, segMem.NeedsFold(), "the session is not past the start mark; the test does not reach the fold")
 	return segMem
+}
+
+// servedWindowAgent is an agent with the automatic fold off whose memory
+// budgets against the 200,000 default (no max_context_tokens) and whose
+// model is served with a 12,000-token window (max_model_context_tokens): the
+// agent of an operator who states only the served window.
+func servedWindowAgent(t *testing.T, model LLMProvider) *Agent {
+	t.Helper()
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "the session store did not open")
+	t.Cleanup(func() { _ = store.Close() })
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	cfg.MaxModelContextTokens = 12000
+	cfg.ReservedOutputTokens = 2000
+	cfg.MaxIterations = 100
+	cfg.MaxTurns = 200
+	cfg.MaxToolExecutions = 100
+	cfg.DisableAutoFold = true
+	ag := NewAgent(&mockBackend{}, model, WithConfig(cfg), WithMemory(NewMemoryWithStore(store)))
+	ag.RegisterTool(&shuttle.MockTool{
+		MockName: "step",
+		MockExecute: func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+			return &shuttle.Result{Success: true, Data: "ok"}, nil
+		},
+	})
+	return ag
 }
 
 // growBetweenTheMarks adds settled tool traffic to the session until its
@@ -492,16 +529,26 @@ func TestAutoFoldSwitch_ASessionWithFoldsLoadsTheSame(t *testing.T) {
 // estimate is above the usable window writes one warning with both figures,
 // however many sends the turn makes. A turn under the window writes none, and
 // a turn with the fold on writes none: it folds.
+//
+// The usable window is the smaller of the memory's and the provider's. An
+// agent that states only the served window (max_model_context_tokens), with
+// the memory at its 200,000 default, is far under the memory's line when the
+// provider starts to cut; it is warned at the provider's line.
 func TestAutoFoldSwitch_AFoldOffTurnAboveTheWindowWarnsOnce(t *testing.T) {
 	tests := []struct {
 		name    string
 		disable bool
-		grow    bool
-		want    int
+		// servedOnly builds the agent with max_model_context_tokens 12000
+		// and no max_context_tokens (servedWindowAgent).
+		servedOnly bool
+		grow       bool
+		want       int
 	}{
 		{name: "off, above the usable window: one warning for the turn", disable: true, grow: true, want: 1},
 		{name: "off, under the window: none", disable: true, grow: false, want: 0},
 		{name: "on (default), past the mark: none", disable: false, grow: true, want: 0},
+		{name: "off, only the served window set, above it: one warning", disable: true, servedOnly: true, grow: true, want: 1},
+		{name: "off, only the served window set, under it: none", disable: true, servedOnly: true, grow: false, want: 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -511,13 +558,28 @@ func TestAutoFoldSwitch_AFoldOffTurnAboveTheWindowWarnsOnce(t *testing.T) {
 
 			ctx := context.Background()
 			model := &foldingStream{}
-			ag := switchAgent(t, model, tt.disable)
+			var ag *Agent
+			if tt.servedOnly {
+				ag = servedWindowAgent(t, model)
+			} else {
+				ag = switchAgent(t, model, tt.disable)
+			}
 			_, err := ag.Chat(ctx, "s-warn", "do the long job")
 			require.NoError(t, err, "the first turn failed")
 			wantUsable := 0
 			if tt.grow {
-				segMem := growPastTheMark(t, ag, "s-warn")
-				estimate, usable, over := segMem.overUsableWindow()
+				var segMem *SegmentedMemory
+				if tt.servedOnly {
+					segMem = growSettledTraffic(t, ag, "s-warn")
+					estimate, memoryLine, over := segMem.overUsableWindow(0)
+					require.False(t, over, "precondition: the estimate (%d) must be under the memory's own line (%d), so that only the provider's line can warn", estimate, memoryLine)
+					require.Equal(t, 198_000, memoryLine, "precondition: the memory budgets against the 200,000 default less the 2,000 reserved")
+				} else {
+					segMem = growPastTheMark(t, ag, "s-warn")
+				}
+				ceiling, _, _ := ag.promptCeiling(segMem)
+				require.Equal(t, 10_000, ceiling, "precondition: the provider's prompt ceiling")
+				estimate, usable, over := segMem.overUsableWindow(ceiling)
 				require.True(t, over, "precondition: the estimate (%d) is not above the usable window (%d)", estimate, usable)
 				wantUsable = usable
 			}

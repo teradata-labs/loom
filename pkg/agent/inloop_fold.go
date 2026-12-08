@@ -144,13 +144,20 @@ func (sm *SegmentedMemory) NeedsFold() bool {
 }
 
 // overUsableWindow reports whether the context estimate is above the usable
-// window (the window less the reply reservation, where a provider refuses),
-// with both figures. With the automatic fold off nothing sheds before that
-// line; the conversation loop logs the first send of a turn that passes it.
-func (sm *SegmentedMemory) overUsableWindow() (estimate, usable int, over bool) {
+// window, with both figures. The usable window is the memory's (its window
+// less the reply reservation), or ceiling when that is set and smaller:
+// ceiling is the largest prompt the provider accepts (Agent.promptCeiling),
+// which is below the memory's figure when the model is served or listed with
+// a smaller window than the memory budgets against. With the automatic fold
+// off nothing sheds before that line; the conversation loop logs the first
+// send of a turn that passes it.
+func (sm *SegmentedMemory) overUsableWindow(ceiling int) (estimate, usable int, over bool) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	estimate, usable = sm.estimateLocked(), sm.usableLocked()
+	if ceiling > 0 && ceiling < usable {
+		usable = ceiling
+	}
 	return estimate, usable, usable > 0 && estimate > usable
 }
 

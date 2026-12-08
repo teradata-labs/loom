@@ -3314,9 +3314,14 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// context_exhausted; one that cuts the prompt to its window instead
 		// (Ollama) answers from what is left and reports nothing. The first
 		// send of the turn whose estimate is above the usable window is
-		// logged, so the cause can be found.
+		// logged, so the cause can be found. The line is the smaller of the
+		// window the memory budgets against and the one the provider serves
+		// (promptCeiling: max_model_context_tokens, else the model's listing):
+		// an agent that states only the served window, with the memory at
+		// its 200,000 default, is warned too.
 		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldOffWarned && a.autoFoldOff() {
-			if estimate, usable, over := segMem.overUsableWindow(); over {
+			ceiling, _, _ := a.promptCeiling(segMem)
+			if estimate, usable, over := segMem.overUsableWindow(ceiling); over {
 				foldOffWarned = true
 				zap.L().Warn("automatic fold is off and the context estimate is above the usable window; a provider that does not refuse an over-long prompt cuts it",
 					zap.String("agent", a.config.Name),
@@ -4802,22 +4807,20 @@ func (a *Agent) wireMaxTokens(client LLMProvider) int {
 // are replaced with the note named by noteKey, as on a refusal. Every provider
 // is covered, whether or not it labels its refusal. Reports whether it
 // replaced them.
-func (a *Agent) fitStepToWindow(ctx Context, session *Session, noteKey string, extraBytes int, span *observability.Span, turnCount int) bool {
-	segMem, ok := session.SegmentedMem.(*SegmentedMemory)
-	if !ok || segMem == nil {
-		return false
-	}
-	n := segMem.InFlightResults()
-	if n == 0 {
-		return false
-	}
-	// The reply reservation is the max_tokens the client sends: the provider
-	// accepts the prompt up to its window less that. The client in use states
-	// it (wireMaxTokens), else the builder's figure stands. When neither
-	// states one, it is the fold's reservation, the larger of the config's and
-	// the memory's.
-	// One read of the client and its served window: a runtime model switch
-	// must not give this check one model's max_tokens and another's window.
+// promptCeiling is the largest prompt the provider accepts for the client in
+// use (ProviderPromptCeiling), with that client's provider and model. It is 0
+// when no window is known: a model nothing lists, with no window configured,
+// has no ceiling, because the memory's default window is loom's own figure
+// and not the provider's.
+//
+// The reply reservation is the max_tokens the client sends: the provider
+// accepts the prompt up to its window less that. The client in use states it
+// (wireMaxTokens), else the builder's figure stands. When neither states
+// one, it is the fold's reservation, the larger of the config's and the
+// memory's. The client and its served window are read once: a runtime model
+// switch must not give the caller one model's max_tokens and another's
+// window.
+func (a *Agent) promptCeiling(segMem *SegmentedMemory) (ceiling int, provider, model string) {
 	a.mu.RLock()
 	client := a.llm
 	servedWindow := a.servedWindowLocked(client)
@@ -4829,14 +4832,22 @@ func (a *Agent) fitStepToWindow(ctx Context, session *Session, noteKey string, e
 			reserved = r
 		}
 	}
-	provider, model := "", ""
 	if client != nil {
 		provider, model = client.Name(), client.Model()
 	}
-	// A model nothing lists, with no window configured, has no ceiling here:
-	// the memory's default window is loom's own figure, not the provider's,
-	// and the refusal path answers as it did before this change.
-	ceiling := ProviderPromptCeiling(provider, model, reserved, a.config.MaxContextTokens, servedWindow)
+	return ProviderPromptCeiling(provider, model, reserved, a.config.MaxContextTokens, servedWindow), provider, model
+}
+
+func (a *Agent) fitStepToWindow(ctx Context, session *Session, noteKey string, extraBytes int, span *observability.Span, turnCount int) bool {
+	segMem, ok := session.SegmentedMem.(*SegmentedMemory)
+	if !ok || segMem == nil {
+		return false
+	}
+	n := segMem.InFlightResults()
+	if n == 0 {
+		return false
+	}
+	ceiling, provider, model := a.promptCeiling(segMem)
 	count := segMem.StepSendCount(extraBytes, ceiling, unsampledStepCalibration(provider, model))
 	if ceiling <= 0 || count <= ceiling {
 		return false
