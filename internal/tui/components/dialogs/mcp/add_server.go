@@ -16,6 +16,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -120,6 +121,11 @@ func NewAddMCPServerDialog(
 	inputs[fieldEnvVars].SetVirtualCursor(false)
 	inputs[fieldEnvVars].Prompt = ""
 	inputs[fieldEnvVars].SetStyles(t.S().TextInput)
+	// Env values are usually credentials (DATABASE_URI, API keys). Mask the
+	// whole field so a pasted secret never renders on screen; the label lists
+	// the parsed variable names so the user can still see what they entered.
+	inputs[fieldEnvVars].EchoMode = textinput.EchoPassword
+	inputs[fieldEnvVars].EchoCharacter = '•'
 
 	// Transport
 	inputs[fieldTransport] = textinput.New()
@@ -312,6 +318,21 @@ func (c *addMCPServerDialogCmp) parseEnvVars(envStr string) map[string]string {
 	return env
 }
 
+// envVarsLabel names the parsed variables, never their values, so the masked
+// env field still shows what was entered.
+func envVarsLabel(env map[string]string) string {
+	const base = "Environment Variables"
+	if len(env) == 0 {
+		return base + " (values hidden)"
+	}
+	names := make([]string, 0, len(env))
+	for name := range env {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return base + " (values hidden): " + strings.Join(names, ", ")
+}
+
 // View implements AddMCPServerDialog.
 func (c *addMCPServerDialogCmp) View() string {
 	t := styles.CurrentTheme()
@@ -343,7 +364,11 @@ func (c *addMCPServerDialogCmp) View() string {
 			labelStyle = labelStyle.Foreground(t.FgMuted)
 		}
 
-		label := labelStyle.Render(fieldLabels[i] + ":")
+		labelText := fieldLabels[i]
+		if i == fieldEnvVars {
+			labelText = envVarsLabel(c.parseEnvVars(input.Value()))
+		}
+		label := labelStyle.Render(labelText + ":")
 
 		field := t.S().Text.
 			Padding(0, 1).
