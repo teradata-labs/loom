@@ -7,6 +7,7 @@ package agent
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -399,7 +400,8 @@ func TestRegistryBuildAgent_RefusesUnresolvableCompression(t *testing.T) {
 	cfg := createTestAgentConfig("compression-agent")
 	// A per-agent SQLite store: the compression branch runs only when the
 	// agent has a session store.
-	cfg.Memory = &loomv1.MemoryConfig{Type: "sqlite", Path: filepath.Join(dir, "sessions.db"), MemoryCompression: &loomv1.MemoryCompressionConfig{
+	dbPath := filepath.Join(dir, "sessions.db")
+	cfg.Memory = &loomv1.MemoryConfig{Type: "sqlite", Path: dbPath, MemoryCompression: &loomv1.MemoryCompressionConfig{
 		WarningThresholdPercent: 90, CriticalThresholdPercent: 50,
 	}}
 	ag, err := registry.buildAgent(context.Background(), cfg)
@@ -407,8 +409,23 @@ func TestRegistryBuildAgent_RefusesUnresolvableCompression(t *testing.T) {
 	assert.Nil(t, ag, "no agent is built")
 	assert.Contains(t, err.Error(), "memory_compression", "the error names the block")
 
+	// The build opened the agent's own SQLite store before it read the
+	// block, and it must close it again: an agent that is not built must
+	// not leave its database file open. An open store keeps its write-ahead
+	// log file; closing the last connection removes it. (On Windows the
+	// open file also cannot be deleted, which is how this was found.)
+	_, statErr := os.Stat(dbPath)
+	require.NoError(t, statErr, "precondition: the refused build created the store's file")
+	_, walErr := os.Stat(dbPath + "-wal")
+	assert.True(t, os.IsNotExist(walErr), "the store of the agent that was not built is still open: its -wal file exists (stat error: %v)", walErr)
+
 	cfg.Memory.MemoryCompression.CriticalThresholdPercent = 95
 	ag, err = registry.buildAgent(context.Background(), cfg)
 	require.NoError(t, err, "a resolvable block builds")
-	assert.NotNil(t, ag, "the agent is built")
+	require.NotNil(t, ag, "the agent is built")
+	// The built agent owns its store; close it before the test's directory
+	// is removed.
+	t.Cleanup(func() { assert.NoError(t, ag.memory.store.Close(), "closing the built agent's store") })
+	_, walErr = os.Stat(dbPath + "-wal")
+	assert.NoError(t, walErr, "control: the store of the built agent is open, so its -wal file exists")
 }
