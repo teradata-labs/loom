@@ -3,6 +3,8 @@ package llm
 import (
 	"bytes"
 	"encoding/json"
+
+	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 )
 
 // UsageCounter names one usage figure of a provider response.
@@ -61,6 +63,13 @@ const (
 	// InstrumentedProvider records an estimated counter's value, so that it is
 	// never recorded as an llm.tokens.* token count.
 	SpanUsageEstimatePrefix = "llm.usage_estimate."
+	// MetadataUsageValuePrefix marks the value the provider reported for a
+	// counter whose types.Usage field holds another figure (the client kept
+	// its earlier value there, for example the stream chunk count). It holds
+	// an int, is set only together with the counter's reported flag, and is
+	// read by InstrumentedProvider, which records it as the counter's token
+	// count. It is not copied to the span.
+	MetadataUsageValuePrefix = "llm.usage_value."
 )
 
 // UsageProvenance holds the UsageSource of each usage counter of one response.
@@ -180,6 +189,10 @@ func (p UsageProvenance) Apply(md map[string]interface{}) map[string]interface{}
 		delete(md, MetadataUsageReportedPrefix+name)
 		delete(md, MetadataUsageUnreportedPrefix+name)
 		delete(md, MetadataUsageEstimatedPrefix+name)
+		if p.Source(c) != UsageReported {
+			// A reported value belongs to a reported counter only.
+			delete(md, MetadataUsageValuePrefix+name)
+		}
 		switch p.Source(c) {
 		case UsageReported:
 			md[MetadataUsageReportedPrefix+name] = true
@@ -215,6 +228,158 @@ func metadataTrue(md map[string]interface{}, key string) bool {
 	return v
 }
 
+// UsageValue returns the types.Usage field of one counter.
+func UsageValue(u llmtypes.Usage, c UsageCounter) int {
+	switch c {
+	case UsageInput:
+		return u.InputTokens
+	case UsageOutput:
+		return u.OutputTokens
+	case UsageTotal:
+		return u.TotalTokens
+	case UsageCacheRead:
+		return u.CacheReadInputTokens
+	case UsageCacheWrite:
+		return u.CacheCreationInputTokens
+	}
+	return 0
+}
+
+// ReportedUsageValue returns the value of a reported counter as the provider
+// reported it: the MetadataUsageValuePrefix value when the client wrote one,
+// else the types.Usage field. ok is false for a counter that is not reported.
+func ReportedUsageValue(u llmtypes.Usage, md map[string]interface{}, c UsageCounter) (v int, ok bool) {
+	if UsageProvenanceFrom(md).Source(c) != UsageReported {
+		return 0, false
+	}
+	if rv, found := md[MetadataUsageValuePrefix+string(c)].(int); found {
+		return rv, true
+	}
+	return UsageValue(u, c), true
+}
+
+// UsageReport is the provenance of a response's usage counters together with
+// the value the provider reported for each reported counter, in types.Usage
+// terms (InputTokens excludes the cache buckets, as the client computes it).
+// A streaming client builds it from the usage it receives, apart from the
+// types.Usage it returns, so that a later figure in types.Usage (a chunk-count
+// fallback, a value an event did not update) does not replace what the
+// provider reported. The zero value declares nothing.
+type UsageReport struct {
+	Provenance UsageProvenance
+	values     [5]int
+}
+
+func usageCounterIndex(c UsageCounter) int {
+	for i, k := range UsageCounters {
+		if k == c {
+			return i
+		}
+	}
+	return -1
+}
+
+// NewUsageReport returns a report with provenance p and, for each counter p
+// reports, the value of u's field.
+func NewUsageReport(p UsageProvenance, u llmtypes.Usage) UsageReport {
+	r := UsageReport{Provenance: p}
+	for _, c := range UsageCounters {
+		if p.Source(c) == UsageReported {
+			r.values[usageCounterIndex(c)] = UsageValue(u, c)
+		}
+	}
+	return r
+}
+
+// Report marks a counter reported with the value v.
+func (r *UsageReport) Report(c UsageCounter, v int) {
+	i := usageCounterIndex(c)
+	if i < 0 {
+		return
+	}
+	r.Provenance.Set(c, UsageReported)
+	r.values[i] = v
+}
+
+// Value returns the reported value of a counter; ok is false when the
+// counter is not reported.
+func (r UsageReport) Value(c UsageCounter) (v int, ok bool) {
+	i := usageCounterIndex(c)
+	if i < 0 || r.Provenance.Source(c) != UsageReported {
+		return 0, false
+	}
+	return r.values[i], true
+}
+
+// MarkChunkCountFallback marks the counters a stream's chunk-count fallback
+// wrote into types.Usage: each one the provider did not report becomes
+// estimated when the count is not 0. A counter the provider reported keeps
+// its source and reported value, so the fallback in types.Usage does not
+// replace what the provider sent.
+func (r *UsageReport) MarkChunkCountFallback(chunkCount int, counters ...UsageCounter) {
+	if chunkCount == 0 {
+		return
+	}
+	for _, c := range counters {
+		if r.Provenance.Source(c) != UsageReported {
+			r.Provenance.Set(c, UsageEstimated)
+		}
+	}
+}
+
+// Merge takes every counter that o reports, with its value; the other
+// counters keep their source and value. A stream whose events each carry
+// some usage fields merges them in event order, so the latest event that
+// carried a counter's field gives its value.
+func (r *UsageReport) Merge(o UsageReport) {
+	for _, c := range UsageCounters {
+		if v, ok := o.Value(c); ok {
+			r.Report(c, v)
+		}
+	}
+}
+
+// Apply writes the provenance into md (UsageProvenance.Apply) and, for each
+// reported counter whose value differs from u's field, the reported value
+// under MetadataUsageValuePrefix. It returns md, possibly allocated.
+func (r UsageReport) Apply(md map[string]interface{}, u llmtypes.Usage) map[string]interface{} {
+	md = r.Provenance.Apply(md)
+	for _, c := range UsageCounters {
+		if v, ok := r.Value(c); ok && v != UsageValue(u, c) {
+			md[MetadataUsageValuePrefix+string(c)] = v
+		}
+	}
+	return md
+}
+
+// CostProvenanceFrom is the CostProvenance of the report a client wrote into
+// md with UsageReport.Apply: a reported counter with a MetadataUsageValuePrefix
+// value counts as estimated. A wrapper that recomputes the cost from the
+// wrapped client's types.Usage (Mistral, HuggingFace) reads it.
+func CostProvenanceFrom(md map[string]interface{}) UsageProvenance {
+	p := UsageProvenanceFrom(md)
+	for _, c := range UsageCounters {
+		if _, ok := md[MetadataUsageValuePrefix+string(c)].(int); ok && p.Source(c) == UsageReported {
+			p.Set(c, UsageEstimated)
+		}
+	}
+	return p
+}
+
+// CostProvenance is the provenance of the figures in u, the ones a cost is
+// computed from: a reported counter whose value in u is not the reported one
+// counts as estimated (u holds a figure the client computed or kept), so
+// MarkCostProvenance flags a cost computed from it.
+func (r UsageReport) CostProvenance(u llmtypes.Usage) UsageProvenance {
+	p := r.Provenance
+	for _, c := range UsageCounters {
+		if v, ok := r.Value(c); ok && v != UsageValue(u, c) {
+			p.Set(c, UsageEstimated)
+		}
+	}
+	return p
+}
+
 // CostRate says what rate a client used to compute CostUSD from usage.
 type CostRate uint8
 
@@ -229,6 +394,10 @@ const (
 	CostRateNone
 	// CostRateFree means the model has no charge (a local model).
 	CostRateFree
+	// CostRateEstimated is a rate the client estimates for this model, not
+	// one the model's provider publishes (for example a rate documented in
+	// the client as "estimated"). It is flagged as a substitute rate is.
+	CostRateEstimated
 )
 
 // MarkCostProvenance sets the cost provenance flags (MetadataCostUnpriced,
@@ -239,7 +408,7 @@ const (
 //     is unpriced, without the estimated flag: the figure it was computed from
 //     is not known, whatever the rate.
 //   - No known rate: unpriced.
-//   - A substitute rate: unpriced and estimated.
+//   - A substitute or estimated rate: unpriced and estimated.
 //   - A published rate, or a free model, with every input reported: no flag.
 //
 // A cost the provider or gateway reported is not computed from usage; do not
@@ -251,7 +420,7 @@ func MarkCostProvenance(md map[string]interface{}, rate CostRate, inputsMissing 
 		unpriced = true
 	case rate == CostRateNone:
 		unpriced = true
-	case rate == CostRateSubstitute:
+	case rate == CostRateSubstitute, rate == CostRateEstimated:
 		unpriced, estimated = true, true
 	}
 	if !unpriced {

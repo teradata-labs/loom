@@ -144,28 +144,33 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 // for its own rates with flags for the HuggingFace rate calculateCost used. The
 // cost prices the full prompt (input plus cache buckets) and the output, so
 // only those two counters decide whether it was computed from unreported
-// usage: with no cache fields, InputTokens is already the full prompt.
+// usage: with no cache fields, InputTokens is already the full prompt. A
+// counter whose types.Usage figure is not the value the provider reported
+// (llm.CostProvenanceFrom) makes the cost one computed from an estimate.
 func (c *Client) markCost(md map[string]interface{}) map[string]interface{} {
-	prov := llm.UsageProvenanceFrom(md)
+	prov := llm.CostProvenanceFrom(md)
 	if !prov.Declared() {
 		return md
 	}
 	// The provider API defines no cache counters: one the response does not
 	// carry is not declared, rather than flagged unreported.
-	if prov.CacheRead == llm.UsageUnreported {
-		prov.CacheRead = llm.UsageUndeclared
-	}
-	if prov.CacheWrite == llm.UsageUnreported {
-		prov.CacheWrite = llm.UsageUndeclared
-	}
-	md = prov.Apply(md)
+	md = undeclareCache(llm.UsageProvenanceFrom(md)).Apply(md)
 	delete(md, llm.MetadataCostUnpriced)
 	delete(md, llm.MetadataCostEstimated)
-	rate := llm.CostRatePublished
-	if _, _, known := c.rates(); !known {
-		rate = llm.CostRateSubstitute
-	}
+	_, _, rate := c.rates()
 	return llm.MarkCostProvenance(md, rate, prov.Missing(llm.UsageInput, llm.UsageOutput))
+}
+
+// undeclareCache leaves the cache counters undeclared when they are
+// unreported: the provider API defines none.
+func undeclareCache(p llm.UsageProvenance) llm.UsageProvenance {
+	if p.CacheRead == llm.UsageUnreported {
+		p.CacheRead = llm.UsageUndeclared
+	}
+	if p.CacheWrite == llm.UsageUnreported {
+		p.CacheWrite = llm.UsageUndeclared
+	}
+	return p
 }
 
 // fullPromptTokens is the whole prompt the call sent. The wrapped OpenAI
@@ -196,9 +201,11 @@ func fullPromptTokens(u llmtypes.Usage) int {
 // - Qwen 2.5 72B: $0.80 / $0.80 (estimated)
 // - Default: $1.00 / $1.00 (conservative estimate)
 // rates returns the per-million input/output rates calculateCost uses, and
-// whether they are known for this model rather than the default substitute.
-func (c *Client) rates() (inputCostPerM, outputCostPerM float64, known bool) {
-	known = true
+// what kind of rate they are: a tabled rate (published), the Qwen 2.5 72B
+// figure documented above as an estimate (estimated), or the default for an
+// untabled model (substitute).
+func (c *Client) rates() (inputCostPerM, outputCostPerM float64, rate llm.CostRate) {
+	rate = llm.CostRatePublished
 	switch c.model {
 	// Llama models (via Together AI)
 	case "meta-llama/Meta-Llama-3.1-70B-Instruct",
@@ -218,8 +225,13 @@ func (c *Client) rates() (inputCostPerM, outputCostPerM float64, known bool) {
 		outputCostPerM = 0.60
 
 	// Qwen models
-	case "Qwen/Qwen2.5-72B-Instruct",
-		"Qwen/Qwen2.5-Coder-32B-Instruct":
+	case "Qwen/Qwen2.5-72B-Instruct":
+		// Documented as an estimate, not a provider's published price.
+		inputCostPerM = 0.80
+		outputCostPerM = 0.80
+		rate = llm.CostRateEstimated
+
+	case "Qwen/Qwen2.5-Coder-32B-Instruct":
 		inputCostPerM = 0.80
 		outputCostPerM = 0.80
 
@@ -234,9 +246,9 @@ func (c *Client) rates() (inputCostPerM, outputCostPerM float64, known bool) {
 		// This is a middle-ground estimate given the wide range of HF providers
 		inputCostPerM = 1.00
 		outputCostPerM = 1.00
-		known = false
+		rate = llm.CostRateSubstitute
 	}
-	return inputCostPerM, outputCostPerM, known
+	return inputCostPerM, outputCostPerM, rate
 }
 
 func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {

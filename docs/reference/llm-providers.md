@@ -846,10 +846,10 @@ Each client states, per usage counter, whether the provider reported it, and mar
 | `llm.usage_unreported.<counter>` | `true` | the provider defines the counter and the response did not contain it (also set for an estimated counter) |
 | `llm.usage_estimated.<counter>` | `true` | the client computed the value: the stream chunk count, or a total summed over parts some of which were not reported |
 | `llm.usage_estimate.<counter>` | count | the client's estimate; not a token count, and exporters map it to none |
-| `llm.cost_unpriced` | `true` | no rate, a substitute rate, or a cost computed from an unreported or estimated counter |
-| `llm.cost_estimated` | `true` | a substitute rate, with every counter the cost uses reported |
+| `llm.cost_unpriced` | `true` | no rate, a substitute or estimated rate, or a cost computed from an unreported or estimated counter, or from a `types.Usage` figure other than the reported value |
+| `llm.cost_estimated` | `true` | a substitute or estimated rate, with every counter the cost uses reported |
 
-`<counter>` is `input`, `output`, `total`, `cache_read` or `cache_write`. A response metadata key `llm.usage_reported.<counter>` marks a reported counter; it is not copied to the span. A provider that declares nothing (a test double, a third-party `LLMProvider`) is recorded as before: input, output and total always, cache buckets when non-zero.
+`<counter>` is `input`, `output`, `total`, `cache_read` or `cache_write`. A response metadata key `llm.usage_reported.<counter>` marks a reported counter; it is not copied to the span. When `types.Usage` holds a figure other than the reported one for a reported counter (a stream fallback or a count the client takes from one event only), the metadata key `llm.usage_value.<counter>` (int) holds the reported value; `InstrumentedProvider` records it as `llm.tokens.<counter>`, and it is not copied to the span. A provider that declares nothing (a test double, a third-party `LLMProvider`) is recorded as before: input, output and total always, cache buckets when non-zero.
 
 **Per provider**:
 
@@ -861,13 +861,13 @@ Each client states, per usage counter, whether the provider reported it, and mar
 | OpenAI-compatible (OpenAI, LiteLLM, Vercel AI Gateway Chat surface, Bedrock Mantle OpenAI route) | input, output, total, cache read; cache write when the response has `cache_creation_input_tokens` | stream whose `total_tokens` is missing or 0 | gpt-4o guess; ReportUnpriced creator median | ReportUnpriced with no priced catalog model | input, output, cache read, cache write |
 | Azure OpenAI | input, output, total | stream whose total is missing or 0 | gpt-4o rate for an unlisted deployment | – | input, output |
 | Gemini | input, output, total, cache read | stream whose `totalTokenCount` is missing or 0 | 2.5 Flash rate for an unlisted model | – | input, output |
-| Mistral, HuggingFace | input, output, total (their APIs define no cache counter) | as OpenAI-compatible (Mistral; HuggingFace has no streaming path) | Mistral large rate; HuggingFace 1/1 | – | input, output |
+| Mistral, HuggingFace | input, output, total (their APIs define no cache counter) | as OpenAI-compatible (Mistral; HuggingFace has no streaming path) | Mistral large rate; HuggingFace 1/1, and the `Qwen/Qwen2.5-72B-Instruct` rate, documented as an estimate | – | input, output |
 | Ollama | input, output, total (sum) | – | – (free) | – | none: `CostUSD` 0 is a known zero |
 
 **Limitations**:
 - Presence is decided from the response structure. An optional field the response leaves out is unreported, even when the provider omits it only because it is zero (Gemini omits `cachedContentTokenCount`; Ollama omits `prompt_eval_count` for a fully cached prompt). When the cost formula uses that counter, the cost is flagged unpriced.
 - The flags do not change `types.Usage`, so budgets, quotas and session totals count the same `CostUSD` as before, including `0` for an unpriced Bedrock call. What a budget does with a flagged cost is tracked in #235.
-- The embedded store records `llm.usage_estimate.total` when `llm.tokens.total` is absent, so its token totals are unchanged for a chunk-count stream and for a client-computed total over partial usage (Anthropic, Bedrock InvokeModel and SDK, Ollama). A provider total that is absent (OpenAI-compatible, Azure OpenAI, Gemini, Converse) records `0`, as before, because `types.Usage` holds 0 for it.
+- The embedded store records `llm.usage_estimate.total` when `llm.tokens.total` is absent, so its token totals are unchanged for a chunk-count stream and for a client-computed total over partial usage (Anthropic, Bedrock InvokeModel and SDK, Ollama). A provider total that is absent (OpenAI-compatible, Azure OpenAI, Gemini, Converse) records `0`, as before, because `types.Usage` holds 0 for it. A reported total that differs from `types.Usage.TotalTokens` (an Anthropic stream whose later delta has no output count, a Bedrock SDK stream whose `message_delta` has input or cache counts) is recorded as reported, so the store's count differs from the `types.Usage` figure there.
 
 ## Configuration Reference
 

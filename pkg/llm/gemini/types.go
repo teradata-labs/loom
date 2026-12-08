@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 
 	"github.com/teradata-labs/loom/pkg/llm"
+	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 )
 
 // GenerateContentRequest represents a request to generate content.
@@ -167,14 +168,21 @@ func (u *UsageMetadata) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// reportsOnlyZeros reports whether the object has at least one usage field
-// and every usage field it has is 0.
-func (u UsageMetadata) reportsOnlyZeros() bool {
-	if len(u.fields) == 0 {
-		return false
-	}
-	return u.PromptTokenCount == 0 && u.CandidatesTokenCount == 0 &&
-		u.TotalTokenCount == 0 && u.CachedContentTokenCount == 0
+// hasFields reports whether the decoded object carried any usage field.
+func (u UsageMetadata) hasFields() bool {
+	return len(u.fields) > 0
+}
+
+// report is the usage report of the object: its provenance and, for each
+// field it carried, the value in types.Usage terms (input and total less the
+// cached tokens, as the client fills types.Usage).
+func (u UsageMetadata) report() llm.UsageReport {
+	return llm.NewUsageReport(u.Provenance(), llmtypes.Usage{
+		InputTokens:          u.UncachedPromptTokens(),
+		OutputTokens:         u.CandidatesTokenCount,
+		TotalTokens:          u.UncachedTotalTokens(),
+		CacheReadInputTokens: u.CachedContentTokenCount,
+	})
 }
 
 // Provenance says which usage counters the provider reported. Each counter

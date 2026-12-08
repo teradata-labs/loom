@@ -843,9 +843,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// Process SSE stream (same logic as OpenAI)
 	var contentBuffer strings.Builder
 	usage := llmtypes.Usage{}
-	// Usage provenance of the stream: every counter unreported until a usage
-	// chunk arrives, then that chunk's fields.
-	streamProv := azureProvenance(openai.ChatCompletionUsage{}.Provenance())
+	// Usage report of the stream: every counter unreported until a usage
+	// chunk arrives, then that chunk's fields and values. It is kept apart
+	// from usage, which the chunk-count fallback below may overwrite.
+	streamReport := llm.NewUsageReport(azureProvenance(openai.ChatCompletionUsage{}.Provenance()), llmtypes.Usage{})
 	var finishReason string
 	tokenCount := 0
 	var toolCalls []llmtypes.ToolCall
@@ -937,10 +938,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		}
 
 		if chunk.Usage != nil {
-			streamProv = azureProvenance(chunk.Usage.Provenance())
 			usage.InputTokens = chunk.Usage.PromptTokens
 			usage.OutputTokens = chunk.Usage.CompletionTokens
 			usage.TotalTokens = chunk.Usage.TotalTokens
+			streamReport = llm.NewUsageReport(azureProvenance(chunk.Usage.Provenance()), usage)
 		}
 
 		select {
@@ -979,11 +980,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		usage.TotalTokens = tokenCount
 		// The chunk count is the client estimate, not a token count the
 		// provider reported: the values stay (cost and capacity accounting
-		// read them), and the provenance says what they are.
-		if tokenCount > 0 {
-			streamProv.Output = llm.UsageEstimated
-			streamProv.Total = llm.UsageEstimated
-		}
+		// read them), and the provenance says what they are. A counter the
+		// usage chunk reported (completion_tokens without total_tokens) keeps
+		// its reported value in the report.
+		streamReport.MarkChunkCountFallback(tokenCount, llm.UsageOutput, llm.UsageTotal)
 	}
 	usage.CostUSD = c.calculateCost(usage.InputTokens, usage.OutputTokens)
 
@@ -1013,11 +1013,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		StopReason: stopReason,
 		Usage:      usage,
 		ToolCalls:  toolCalls,
-		Metadata: c.markCost(streamProv, streamProv.Apply(map[string]interface{}{
+		Metadata: c.markCost(streamReport.CostProvenance(usage), streamReport.Apply(map[string]interface{}{
 			"deployment":    c.deploymentID,
 			"finish_reason": finishReason,
 			"streaming":     true,
-		})),
+		}, usage)),
 	}, nil
 }
 

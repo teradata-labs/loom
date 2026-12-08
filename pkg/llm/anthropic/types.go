@@ -258,26 +258,50 @@ func (u *Usage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// merge records the fields of another usage object of the same stream: a
-// counter is reported when any event of the stream carried its field.
-// Fields named in skip are not recorded (the stream takes their value from
-// other events).
-func (u *Usage) merge(other *Usage, skip ...string) {
-	if other == nil || len(other.fields) == 0 {
-		return
+// report is the usage report of one usage object of a stream: each counter
+// whose field the object carried, with its value. Fields named in skip are
+// left out (the stream takes their value from other events). The total is
+// not set: the stream computes it once from the merged counters
+// (reportTotal).
+func (u *Usage) report(skip ...string) llm.UsageReport {
+	var r llm.UsageReport
+	if u == nil {
+		return r
 	}
-	if u.fields == nil {
-		u.fields = make(map[string]bool, len(other.fields))
-	}
-next:
-	for k := range other.fields {
+	has := func(field string) bool {
 		for _, s := range skip {
-			if k == s {
-				continue next
+			if s == field {
+				return false
 			}
 		}
-		u.fields[k] = true
+		return u.fields[field]
 	}
+	if has("input_tokens") {
+		r.Report(llm.UsageInput, u.InputTokens)
+	}
+	if has("output_tokens") {
+		r.Report(llm.UsageOutput, u.OutputTokens)
+	}
+	if has("cache_read_input_tokens") {
+		r.Report(llm.UsageCacheRead, u.CacheReadInputTokens)
+	}
+	if has("cache_creation_input_tokens") {
+		r.Report(llm.UsageCacheWrite, u.CacheCreationInputTokens)
+	}
+	return r
+}
+
+// reportTotal sets the total of a stream's usage report: input plus output,
+// as the client computes it, reported when both are, else SumSource of the
+// two.
+func reportTotal(r *llm.UsageReport) {
+	in, inOK := r.Value(llm.UsageInput)
+	out, outOK := r.Value(llm.UsageOutput)
+	if inOK && outOK {
+		r.Report(llm.UsageTotal, in+out)
+		return
+	}
+	r.Provenance.Total = llm.SumSource(r.Provenance.Input, r.Provenance.Output)
 }
 
 // Provenance says which usage counters the provider reported. Anthropic

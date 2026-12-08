@@ -933,8 +933,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// 3. Process Server-Sent Events (SSE) stream
 	var contentBuffer strings.Builder
 	usage := llmtypes.Usage{}
-	// seen collects which usage fields any event of the stream carried.
-	var seen Usage
+	// report collects, per usage counter, the value of the latest event that
+	// carried its field. It is kept apart from usage, which follows the
+	// client's own update rules (an event's output_tokens is always taken,
+	// other counts only when non-zero) and the chunk-count fallback.
+	report := llm.NewUsageReport(Usage{}.Provenance(), llmtypes.Usage{})
 	var stopReason string
 	tokenCount := 0
 	var toolCalls []llmtypes.ToolCall
@@ -1078,7 +1081,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				if event.Message != nil {
 					// The output count is taken from message_delta and
 					// message_stop, so its presence is too.
-					seen.merge(&event.Message.Usage, "output_tokens")
+					report.Merge(event.Message.Usage.report("output_tokens"))
 					usage.InputTokens = event.Message.Usage.InputTokens
 					usage.CacheReadInputTokens = event.Message.Usage.CacheReadInputTokens
 					usage.CacheCreationInputTokens = event.Message.Usage.CacheCreationInputTokens
@@ -1090,7 +1093,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 					stopReason = event.Delta.StopReason
 				}
 				if event.Usage != nil {
-					seen.merge(event.Usage)
+					report.Merge(event.Usage.report())
 					usage.OutputTokens = event.Usage.OutputTokens
 					// message_delta usage is cumulative. A gateway (Vercel AI
 					// Gateway) sends message_start with input_tokens 0 and the
@@ -1108,7 +1111,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				}
 				if pm := event.ProviderMetadata; pm != nil && pm.Anthropic != nil && pm.Anthropic.Usage != nil {
 					u := pm.Anthropic.Usage
-					seen.merge(u)
+					report.Merge(u.report())
 					if usage.InputTokens == 0 && u.InputTokens > 0 {
 						usage.InputTokens = u.InputTokens
 					}
@@ -1123,7 +1126,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			case "message_stop":
 				// Final event — usage may be updated here with cache tokens too
 				if event.Usage != nil {
-					seen.merge(event.Usage)
+					report.Merge(event.Usage.report())
 					if event.Usage.InputTokens > 0 {
 						usage.InputTokens = event.Usage.InputTokens
 					}
@@ -1159,16 +1162,14 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	}
 
 	// 4. Build final response
-	streamProv := seen.Provenance()
 	if usage.OutputTokens == 0 {
 		usage.OutputTokens = tokenCount
-		if tokenCount > 0 {
-			// The chunk count is the client estimate, not a reported count.
-			streamProv.Output = llm.UsageEstimated
-		}
+		// The chunk count is the client estimate, not a reported count; an
+		// output count an earlier event reported keeps its value.
+		report.MarkChunkCountFallback(tokenCount, llm.UsageOutput)
 	}
 	usage.TotalTokens = usage.InputTokens + usage.OutputTokens
-	streamProv.Total = llm.SumSource(streamProv.Input, streamProv.Output)
+	reportTotal(&report)
 	usage.CostUSD = c.calculateCost(usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens)
 	if streamFacts.CostUSD > 0 {
 		usage.CostUSD = streamFacts.CostUSD
@@ -1199,11 +1200,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		ToolCalls:      toolCalls,
 		Thinking:       thinkingText,
 		ThinkingBlocks: thinkingBlocks,
-		Metadata: c.markCost(usage, streamFacts.CostUSD, streamProv, streamProv.Apply(streamFacts.Apply(map[string]interface{}{
+		Metadata: c.markCost(usage, streamFacts.CostUSD, report.CostProvenance(usage), report.Apply(streamFacts.Apply(map[string]interface{}{
 			"model":       c.model,
 			"stop_reason": stopReason,
 			"streaming":   true,
-		}))),
+		}), usage)),
 	}, nil
 }
 

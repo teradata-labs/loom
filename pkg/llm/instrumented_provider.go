@@ -601,27 +601,12 @@ var usageSpanKeys = map[UsageCounter]string{ //nolint:gochecknoglobals // read-o
 	UsageCacheWrite: "llm.tokens.cache_write",
 }
 
-// usageValue returns the types.Usage field of one counter.
-func usageValue(u llmtypes.Usage, c UsageCounter) int {
-	switch c {
-	case UsageInput:
-		return u.InputTokens
-	case UsageOutput:
-		return u.OutputTokens
-	case UsageTotal:
-		return u.TotalTokens
-	case UsageCacheRead:
-		return u.CacheReadInputTokens
-	case UsageCacheWrite:
-		return u.CacheCreationInputTokens
-	}
-	return 0
-}
-
 // recordUsage records a response's usage counters on its span, following the
 // usage provenance the client wrote into the response metadata:
 //
-//   - reported: the counter is recorded, 0 included;
+//   - reported: the counter is recorded, 0 included, with the value the
+//     provider reported (ReportedUsageValue): a client that kept another
+//     figure in types.Usage writes the reported one into the metadata;
 //   - unreported: the counter is left off the span and its
 //     llm.usage_unreported.<counter> flag is set, so a value the provider never
 //     sent is not recorded as a count;
@@ -636,10 +621,11 @@ func usageValue(u llmtypes.Usage, c UsageCounter) int {
 func recordUsage(span *observability.Span, u llmtypes.Usage, md map[string]interface{}) {
 	p := UsageProvenanceFrom(md)
 	for _, c := range UsageCounters {
-		v := usageValue(u, c)
+		v := UsageValue(u, c)
 		switch p.Source(c) {
 		case UsageReported:
-			span.SetAttribute(usageSpanKeys[c], v)
+			rv, _ := ReportedUsageValue(u, md, c)
+			span.SetAttribute(usageSpanKeys[c], rv)
 		case UsageUnreported:
 			span.SetAttribute(MetadataUsageUnreportedPrefix+string(c), true)
 		case UsageEstimated:
@@ -673,14 +659,19 @@ var usageEventKeys = []struct { //nolint:gochecknoglobals // read-only mapping
 // (llm.call.completed, stream.completed) to attrs, under the same rule as
 // recordUsage: a counter the provider did not report, or that the client
 // estimated, is left out, so the event does not carry it as a token count.
-// An undeclared counter is added as before.
+// A reported counter is added with its reported value; an undeclared counter
+// is added as before.
 func addUsageEventCounts(attrs map[string]interface{}, u llmtypes.Usage, md map[string]interface{}) map[string]interface{} {
 	p := UsageProvenanceFrom(md)
 	for _, e := range usageEventKeys {
 		if p.Missing(e.counter) {
 			continue
 		}
-		attrs[e.key] = usageValue(u, e.counter)
+		if rv, ok := ReportedUsageValue(u, md, e.counter); ok {
+			attrs[e.key] = rv
+			continue
+		}
+		attrs[e.key] = UsageValue(u, e.counter)
 	}
 	return attrs
 }

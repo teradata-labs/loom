@@ -725,6 +725,15 @@ func promptTokens(u llmtypes.Usage) int {
 	return u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
 }
 
+// reportValid records a usage count of a stream event in the stream's report
+// when the event carried its field (respjson.Field.Valid: present and not
+// null), 0 included.
+func reportValid(r *llm.UsageReport, c llm.UsageCounter, valid bool, v int64) {
+	if valid {
+		r.Report(c, int(v))
+	}
+}
+
 // sdkUsageProvenance is the usage provenance of an SDK message: the SDK
 // records which JSON fields were present and non-null (respjson.Field.Valid).
 func sdkUsageProvenance(u anthropic.Usage) llm.UsageProvenance {
@@ -805,11 +814,12 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	var contentBuffer strings.Builder
 	var toolCalls []llmtypes.ToolCall
 	var usage llmtypes.Usage
-	// startUsage is the message_start usage; outputReported is set when a
-	// message_delta carried an output count. Together they give the usage
-	// provenance of the stream.
-	var startUsage anthropic.Usage
-	outputReported := false
+	// report collects, per usage counter, the value of the latest event that
+	// carried its field: input and cache counts from message_start and from
+	// message_delta (whose counts are cumulative), the output count from
+	// message_delta. It is kept apart from usage, which takes only the output
+	// count from message_delta.
+	report := llm.NewUsageReport(anthropicShapedProvenance(false, false, false, false), llmtypes.Usage{})
 	var stopReason string
 	var messageID string
 
@@ -835,7 +845,10 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			usage.CacheCreationInputTokens = int(event.Message.Usage.CacheCreationInputTokens)
 			usage.CacheCreation1hInputTokens = int(event.Message.Usage.CacheCreation.Ephemeral1hInputTokens)
 			usage.CacheCreation5mInputTokens = int(event.Message.Usage.CacheCreation.Ephemeral5mInputTokens)
-			startUsage = event.Message.Usage
+			su := event.Message.Usage
+			reportValid(&report, llm.UsageInput, su.JSON.InputTokens.Valid(), su.InputTokens)
+			reportValid(&report, llm.UsageCacheRead, su.JSON.CacheReadInputTokens.Valid(), su.CacheReadInputTokens)
+			reportValid(&report, llm.UsageCacheWrite, su.JSON.CacheCreationInputTokens.Valid(), su.CacheCreationInputTokens)
 
 		case "content_block_start":
 			if event.ContentBlock.Type == "thinking" || event.ContentBlock.Type == "redacted_thinking" {
@@ -933,9 +946,11 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			if event.Usage.OutputTokens > 0 {
 				usage.OutputTokens = int(event.Usage.OutputTokens)
 			}
-			if event.Usage.JSON.OutputTokens.Valid() {
-				outputReported = true
-			}
+			du := event.Usage
+			reportValid(&report, llm.UsageOutput, du.JSON.OutputTokens.Valid(), du.OutputTokens)
+			reportValid(&report, llm.UsageInput, du.JSON.InputTokens.Valid(), du.InputTokens)
+			reportValid(&report, llm.UsageCacheRead, du.JSON.CacheReadInputTokens.Valid(), du.CacheReadInputTokens)
+			reportValid(&report, llm.UsageCacheWrite, du.JSON.CacheCreationInputTokens.Valid(), du.CacheCreationInputTokens)
 			if event.Usage.OutputTokensDetails.ThinkingTokens > 0 {
 				usage.ThinkingTokens = int(event.Usage.OutputTokensDetails.ThinkingTokens)
 			}
@@ -957,10 +972,15 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// Build final response
 	usage.Effort = c.effort()
 	usage.TotalTokens = usage.InputTokens + usage.OutputTokens
-	// Input and cache counts come from message_start, the output count from
-	// message_delta, as the values above.
-	streamProv := anthropicShapedProvenance(startUsage.JSON.InputTokens.Valid(), outputReported,
-		startUsage.JSON.CacheReadInputTokens.Valid(), startUsage.JSON.CacheCreationInputTokens.Valid())
+	// The total is input plus output, as the client computes it.
+	if in, ok := report.Value(llm.UsageInput); ok {
+		if out, ok := report.Value(llm.UsageOutput); ok {
+			report.Report(llm.UsageTotal, in+out)
+		}
+	}
+	if _, ok := report.Value(llm.UsageTotal); !ok {
+		report.Provenance.Total = llm.SumSource(report.Provenance.Input, report.Provenance.Output)
+	}
 	usage.CostUSD = c.calculateCost(usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens)
 
 	// Record token usage for rate limiter metrics
@@ -988,12 +1008,12 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		ToolCalls:      toolCalls,
 		Thinking:       thinkingText,
 		ThinkingBlocks: thinkingBlocks,
-		Metadata: markBedrockCost(c.modelID, promptTokens(usage), streamProv, streamProv.Apply(map[string]interface{}{
+		Metadata: markBedrockCost(c.modelID, promptTokens(usage), report.CostProvenance(usage), report.Apply(map[string]interface{}{
 			"model":       c.modelID,
 			"stop_reason": stopReason,
 			"message_id":  messageID,
 			"streaming":   true,
-		})),
+		}, usage)),
 	}, nil
 }
 

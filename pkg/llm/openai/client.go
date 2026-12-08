@@ -1431,9 +1431,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	usage := llmtypes.Usage{}
 	// Raw prompt_tokens / total_tokens (cache-inclusive) from the final usage chunk.
 	var promptTokens, rawTotalTokens int
-	// Usage provenance of the stream: every counter unreported until a usage
-	// chunk arrives, then that chunk's fields.
-	streamProv := ChatCompletionUsage{}.Provenance()
+	// Usage report of the stream: every counter unreported until a usage
+	// chunk arrives, then that chunk's fields and values. It is kept apart
+	// from usage, which the chunk-count fallback below may overwrite.
+	streamReport := llm.NewUsageReport(ChatCompletionUsage{}.Provenance(), llmtypes.Usage{})
 	var finishReason string
 	tokenCount := 0
 	var toolCalls []llmtypes.ToolCall
@@ -1598,7 +1599,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			usage.CacheReadInputTokens = chunk.Usage.CacheRead()
 			usage.CacheCreationInputTokens = chunk.Usage.CacheCreationInputTokens
 			usage.RateLimitTokens = chunk.Usage.MeteredTokens()
-			streamProv = chunk.Usage.Provenance()
+			streamReport = llm.NewUsageReport(chunk.Usage.Provenance(), usage)
 		}
 
 		// Check context cancellation
@@ -1651,11 +1652,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		usage.TotalTokens = tokenCount // Input tokens not available in stream
 		// The chunk count is the client's estimate, not a token count the
 		// provider reported: the values stay (cost and capacity accounting
-		// read them), and the provenance says what they are.
-		if tokenCount > 0 {
-			streamProv.Output = llm.UsageEstimated
-			streamProv.Total = llm.UsageEstimated
-		}
+		// read them), and the provenance says what they are. A counter the
+		// usage chunk reported (completion_tokens without total_tokens) keeps
+		// its reported value in the report.
+		streamReport.MarkChunkCountFallback(tokenCount, llm.UsageOutput, llm.UsageTotal)
 	}
 	// calculateCost and the rate limiter take the raw, cache-inclusive
 	// prompt_tokens: cost splits the cache tiers itself, and OpenAI-style TPM
@@ -1736,9 +1736,9 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		md["gen_ms"] = time.Since(firstChunkAt).Milliseconds()
 	}
 	md = streamFacts.Apply(md)
-	md = streamProv.Apply(md)
+	md = streamReport.Apply(md, usage)
 	md = c.finishCost(&usage, streamCost, md)
-	md = c.markCost(&usage, streamCost, streamProv, md)
+	md = c.markCost(&usage, streamCost, streamReport.CostProvenance(usage), md)
 
 	return &llmtypes.LLMResponse{
 		Content:        contentBuffer.String(),

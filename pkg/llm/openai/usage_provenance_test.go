@@ -200,8 +200,11 @@ func TestChatStreamUsageProvenance(t *testing.T) {
 		{"cache read missing in the usage chunk", `{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep},
 			llmtypes.Usage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120, RateLimitTokens: 120}, true},
+		// The fallback writes the chunk count over the reported output in
+		// types.Usage; the output stays reported (with 20, checked below), and
+		// only the unreported total is the estimate.
 		{"usage chunk without total: fallback estimate", `{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}`,
-			llm.UsageProvenance{Input: rep, Output: est, Total: est, CacheRead: rep},
+			llm.UsageProvenance{Input: rep, Output: rep, Total: est, CacheRead: rep},
 			llmtypes.Usage{InputTokens: 100, OutputTokens: 3, TotalTokens: 3, RateLimitTokens: 120}, true},
 	}
 	for _, tt := range tests {
@@ -220,6 +223,9 @@ func TestChatStreamUsageProvenance(t *testing.T) {
 			}
 			assert.InDelta(t, c.calculateCost(raw.PromptTokens, resp.Usage.OutputTokens, raw.CacheRead(), 0), resp.Usage.CostUSD, 1e-15,
 				"the cost is computed as before, from the same figures")
+			if v, ok := llm.ReportedUsageValue(resp.Usage, resp.Metadata, llm.UsageOutput); ok {
+				assert.Equal(t, raw.CompletionTokens, v, "the reported output is what the usage chunk sent")
+			}
 			if tt.wantUnpriced {
 				assert.Equal(t, true, resp.Metadata[llm.MetadataCostUnpriced])
 				assert.Nil(t, resp.Metadata[llm.MetadataCostEstimated], "a cost from an estimate is unpriced, not estimated")

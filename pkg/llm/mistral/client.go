@@ -132,20 +132,25 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 // cost prices the full prompt (input plus cache buckets) and the output, so
 // only those two counters decide whether it was computed from unreported
 // usage: with no cache fields, InputTokens is already the full prompt.
+//
+// A counter whose types.Usage figure is not the value the provider reported
+// (the wrapped client's chunk-count fallback; llm.CostProvenanceFrom) makes
+// the cost one computed from an estimate.
 func (c *Client) markCost(md map[string]interface{}) map[string]interface{} {
-	prov := llm.UsageProvenanceFrom(md)
+	prov := llm.CostProvenanceFrom(md)
 	if !prov.Declared() {
 		return md
 	}
 	// The provider API defines no cache counters: one the response does not
 	// carry is not declared, rather than flagged unreported.
-	if prov.CacheRead == llm.UsageUnreported {
-		prov.CacheRead = llm.UsageUndeclared
+	sources := llm.UsageProvenanceFrom(md)
+	if sources.CacheRead == llm.UsageUnreported {
+		sources.CacheRead = llm.UsageUndeclared
 	}
-	if prov.CacheWrite == llm.UsageUnreported {
-		prov.CacheWrite = llm.UsageUndeclared
+	if sources.CacheWrite == llm.UsageUnreported {
+		sources.CacheWrite = llm.UsageUndeclared
 	}
-	md = prov.Apply(md)
+	md = sources.Apply(md)
 	delete(md, llm.MetadataCostUnpriced)
 	delete(md, llm.MetadataCostEstimated)
 	rate := llm.CostRatePublished

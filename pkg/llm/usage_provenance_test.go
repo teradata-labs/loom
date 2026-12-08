@@ -272,7 +272,7 @@ func TestInstrumentedProviderRecordsUsageByProvenance(t *testing.T) {
 						continue
 					}
 					if tt.prov.Source(e.counter) == UsageReported || !tt.prov.Declared() {
-						assert.Equal(t, usageValue(usage, e.counter), v, e.key)
+						assert.Equal(t, UsageValue(usage, e.counter), v, e.key)
 					}
 				}
 				assert.Equal(t, usage, resp.Usage, "types.Usage is not changed")
