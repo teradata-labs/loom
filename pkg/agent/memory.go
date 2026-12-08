@@ -133,7 +133,9 @@ type Memory struct {
 	// SetContextLimits applies it to a new pair, so limits set later follow
 	// the model the agent is on. nil when neither set one, and after
 	// forgetModelSwitch: the owner's pair then applies as it is. Guarded by
-	// mu, and called under it, so it takes no lock.
+	// mu, and called under it, so it takes no lock of the Memory or the
+	// agent. The rules read the model catalog under the catalog's own read
+	// lock, which is a leaf lock.
 	limitsRule func(ownerWindow, ownerReserved int) (window, reserved int)
 
 	// modelGen counts the changes to what a session takes from the agent's
@@ -152,8 +154,9 @@ type Memory struct {
 //
 // limits, when set, gives the window and reply reservation of the new model
 // from the limits the Memory's owner set (0 = not set). applyModelUpdate
-// calls it under the Memory's lock, so it must not take a lock; nil keeps
-// the limits.
+// calls it under the Memory's lock, so it must not take a lock of the
+// Memory or the agent (the catalog's read lock, a leaf lock, is taken); nil
+// keeps the limits.
 type memoryModelUpdate struct {
 	llm        LLMProvider
 	compressor MemoryCompressor
