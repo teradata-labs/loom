@@ -1,0 +1,92 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestValidateSingleFile_AgentRunsTheServerLoader pins that `looms validate`
+// refuses an agent file that `looms serve` refuses at start: it runs
+// agent.LoadAgentConfig and agent.ValidateAgentConfig for `kind: Agent` and
+// for the legacy `agent:` layout. The CHANGELOG names this command as the
+// check to run with the new binary before a restart.
+func TestValidateSingleFile_AgentRunsTheServerLoader(t *testing.T) {
+	const k8sHead = "apiVersion: loom/v1\nkind: Agent\nmetadata:\n  name: checked\n  description: a test agent\nspec:\n  system_prompt: Answer the question.\n"
+
+	tests := []struct {
+		name            string
+		content         string
+		wantErrContains string // empty: the file is valid
+	}{
+		{
+			name:    "k8s-style, valid",
+			content: k8sHead + "  memory:\n    type: memory\n    memory_compression:\n      max_l1_messages: 12\n",
+		},
+		{
+			name:            "k8s-style, memory_compression value outside int32 (loader error)",
+			content:         k8sHead + "  memory:\n    type: memory\n    memory_compression:\n      max_l1_messages: 9999999999\n",
+			wantErrContains: "memory_compression.max_l1_messages",
+		},
+		{
+			name:            "k8s-style, negative memory_compression value (loader error)",
+			content:         k8sHead + "  memory:\n    type: memory\n    memory_compression:\n      min_l1_messages: -1\n",
+			wantErrContains: "memory_compression.min_l1_messages",
+		},
+		{
+			name:            "k8s-style, critical threshold not above warning (loader error)",
+			content:         k8sHead + "  memory:\n    type: memory\n    memory_compression:\n      warning_threshold_percent: 80\n      critical_threshold_percent: 70\n",
+			wantErrContains: "memory_compression",
+		},
+		{
+			name:            "k8s-style, temperature above 1 (ValidateAgentConfig error)",
+			content:         k8sHead + "  llm:\n    provider: anthropic\n    model: claude-sonnet-4-5\n    temperature: 1.5\n",
+			wantErrContains: "temperature must be between 0 and 1",
+		},
+		{
+			name:    "legacy layout, valid",
+			content: "agent:\n  name: checked\n  system_prompt: Answer the question.\n  memory:\n    type: memory\n",
+		},
+		{
+			name:            "legacy layout, memory_compression value outside int32 (loader error)",
+			content:         "agent:\n  name: checked\n  memory:\n    type: memory\n    memory_compression:\n      max_l1_messages: 9999999999\n",
+			wantErrContains: "memory_compression.max_l1_messages",
+		},
+		{
+			name:            "legacy layout, unsupported memory type (ValidateAgentConfig error)",
+			content:         "agent:\n  name: checked\n  memory:\n    type: redis\n",
+			wantErrContains: "unsupported memory type",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "checked.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600), "the agent file must be written")
+
+			err := validateSingleFile(path)
+			if tc.wantErrContains == "" {
+				assert.NoError(t, err, "a file the server loads must validate")
+				return
+			}
+			require.Error(t, err, "a file the server refuses must fail validation")
+			assert.Contains(t, err.Error(), tc.wantErrContains, "the error must name what the server would refuse")
+		})
+	}
+}
