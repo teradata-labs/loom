@@ -4336,7 +4336,9 @@ func workflowStoredError(err error) string {
 
 // SetWorkflowEventLogRemedy sets the text that ends a state machine's
 // ErrNoEventLog refusal on this server (orchestration.Config.EventLogRemedy).
-// looms serve sets the config key and file that turn the execution log on.
+// looms serve sets the config key that turns the execution log on. The text
+// goes to the caller of ExecuteWorkflow, so it must not carry a path of the
+// server's file system.
 func (s *MultiAgentServer) SetWorkflowEventLogRemedy(remedy string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -226,8 +226,9 @@ func TestWorkflowResume_AStoppedChildIsTakenUpInANewProcess(t *testing.T) {
 
 // The remedy that looms serve's refusal ends with is the text serve really
 // builds (WorkflowsConfig.patternPolicy with forRun false), not a text the
-// test supplies: it names workflows.remote_tool_state_tools, the config file
-// and the restart. The shipped example's CHECK state calls shell_execute,
+// test supplies: it names workflows.remote_tool_state_tools and the restart,
+// and it does not carry the path of the config file, because it goes to a
+// remote caller. The shipped example's CHECK state calls shell_execute,
 // which the serve defaults do not list.
 func TestServePolicy_TheShippedExampleIsRefusedWithServesRemedy(t *testing.T) {
 	rt, pattern := startSampleRuntime(t, &noteLLM{})
@@ -237,6 +238,8 @@ func TestServePolicy_TheShippedExampleIsRefusedWithServesRemedy(t *testing.T) {
 
 	err := rt.orchestrator.CanWalk(rt.runContext(context.Background()), pattern)
 	require.ErrorIs(t, err, orchestration.ErrRemoteToolNotAllowed, "the serve defaults list no tool")
-	assert.ErrorContains(t, err, "add the tool to workflows.remote_tool_state_tools in "+cfgPath+" and restart looms serve",
+	assert.ErrorContains(t, err, "add the tool to workflows.remote_tool_state_tools in the looms.yaml of this server (the server log names the file) and restart looms serve",
 		"the refusal ends with the remedy looms serve sets")
+	assert.NotContains(t, err.Error(), cfgPath, "a refusal that goes to a remote caller must not carry the path of the server's config file")
+	assert.NotContains(t, err.Error(), filepath.Dir(cfgPath), "nor the folder the file is in")
 }

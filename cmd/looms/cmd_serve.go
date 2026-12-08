@@ -3081,9 +3081,12 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Task manager configured on server for workflow tracking")
 	}
 
-	// A state machine refuses an agent with no event log. Tell the operator
-	// the key and the file that turn the log on for this server.
-	loomService.SetWorkflowEventLogRemedy(serveEventLogRemedy(configFileUsed))
+	// A state machine refuses an agent with no event log, and the refusal
+	// names the key that turns the log on. It goes to the caller, so it does
+	// not carry the path of the config file: the log line below tells the
+	// operator which file the keys of the workflow refusals go in.
+	logWorkflowConfigFile(logger, configFileUsed)
+	loomService.SetWorkflowEventLogRemedy(serveEventLogRemedy())
 	// What the state machines of ExecuteWorkflow and StreamWorkflow may use:
 	// the folders of workflows.dir_roots, and the tools of
 	// workflows.remote_tool_state_tools (default none). The server marks them
@@ -3450,7 +3453,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			SharedMemory:     sharedMemory,
 			TaskManager:      taskManager, // persistent workflow tracking (nil = disabled)
 			WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
-			EventLogRemedy:   serveEventLogRemedy(configFileUsed),
+			EventLogRemedy:   serveEventLogRemedy(),
 			Prompts:          promptRegistry,
 			// A schedule can be created over RPC, and its workflow file can be
 			// written by the weaver: a scheduled workflow is a remote one.

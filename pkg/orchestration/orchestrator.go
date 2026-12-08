@@ -246,7 +246,7 @@ type Config struct {
 	// this host (optional). A state machine refuses an agent with no event
 	// log (ErrNoEventLog), and the refusal ends with this text. Empty means
 	// DefaultEventLogRemedy, which is right for an embedder. looms serve sets
-	// the config key and file to change.
+	// the config key to change.
 	EventLogRemedy string
 
 	// Prompts is the prompt registry the state-machine engine reads its text

@@ -731,7 +731,9 @@ turn the execution log on by itself,
 because its agents are shared by every chat and every workflow. Set
 `execution_log.enabled: true` (or `LOOM_EXECUTION_LOG_ENABLED=true`) and
 restart it. Without the log, `ExecuteWorkflow` refuses a state machine with
-`FailedPrecondition`, and the message names the config file to change.
+`FailedPrecondition`, and the message names the key to set. It does not carry
+the path of the server's config file, because the caller can be on another
+machine: the server log names the file at startup (`config_file`).
 
 `looms serve` treats every workflow it runs as a remote caller's (an inline
 pattern, a saved workflow, a schedule). Its tool states, edge hooks and
