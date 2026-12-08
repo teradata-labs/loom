@@ -628,6 +628,16 @@ func (sm *SegmentedMemory) estimateLocked() int { return sm.estimateOptLocked(fa
 // Both tiers are scaled by the provider calibration factor, so the cheap
 // tier's early exit compares like with like. Must hold lock.
 func (sm *SegmentedMemory) estimateOptLocked(skipSummary bool) int {
+	return sm.estimateTierLocked(skipSummary, false)
+}
+
+// estimateTierLocked is estimateOptLocked with the tier chosen by the
+// caller: accurate skips the cheap tier's early exit and always tokenizes.
+// The cheap tier is a deliberate over-count (cheapBytesPerToken), good
+// enough to decide that the context is under the start mark and no more. A
+// caller that compares the figure with another line, or reports it, asks
+// for the accurate tier. Must hold lock.
+func (sm *SegmentedMemory) estimateTierLocked(skipSummary, accurate bool) int {
 	compiled := sm.compileLocked()
 	f := sm.calibrationLocked()
 	summaryOpen := sm.summaryRowOpenLocked()
@@ -670,8 +680,10 @@ func (sm *SegmentedMemory) estimateOptLocked(skipSummary bool) int {
 		}
 	}
 	cheap := int(float64(bytes) / cheapBytesPerToken * f)
-	if limit := sm.startMarkLocked(0); limit <= 0 || cheap < limit {
-		return cheap
+	if !accurate {
+		if limit := sm.startMarkLocked(0); limit <= 0 || cheap < limit {
+			return cheap
+		}
 	}
 
 	// Accurate tier — near the limit, tokenize (cached per rendered message).

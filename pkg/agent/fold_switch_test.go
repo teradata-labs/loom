@@ -78,20 +78,22 @@ func switchAgentStore(t *testing.T, model LLMProvider, disable bool, opts ...Opt
 // step is in flight. It returns the session's memory.
 func growPastTheMark(t *testing.T, ag *Agent, sessionID string) *SegmentedMemory {
 	t.Helper()
-	segMem := growSettledTraffic(t, ag, sessionID)
+	segMem := growSettledTraffic(t, ag, sessionID, 40)
 	require.True(t, segMem.NeedsFold(), "the session is not past the start mark; the test does not reach the fold")
 	return segMem
 }
 
-// growSettledTraffic adds 40 settled tool calls with large results to the
-// session (over 20,000 tokens) and ends it with an assistant row of text so
-// that no step is in flight. It returns the session's memory.
-func growSettledTraffic(t *testing.T, ag *Agent, sessionID string) *SegmentedMemory {
+// growSettledTraffic adds calls settled tool calls with large results to the
+// session and ends it with an assistant row of text so that no step is in
+// flight. Each call and its result are about 2,400 bytes: about 1,200 tokens
+// by the cheap byte bound and about half that by the tokenizer. It returns
+// the session's memory.
+func growSettledTraffic(t *testing.T, ag *Agent, sessionID string, calls int) *SegmentedMemory {
 	t.Helper()
 	ctx := context.Background()
 	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, sessionID, ag.config.Name, "")
 	rows := strings.Repeat("id=12345 name=widget qty=7 status=open\n", 60)
-	for i := 0; i < 40; i++ {
+	for i := 0; i < calls; i++ {
 		id := fmt.Sprintf("r%d", i)
 		ag.appendMessage(ctx, sess, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: id, Name: "step"}}}, false)
 		ag.appendMessage(ctx, sess, Message{Role: "tool", ToolUseID: id, Content: rows}, false)
@@ -541,13 +543,21 @@ func TestAutoFoldSwitch_AFoldOffTurnAboveTheWindowWarnsOnce(t *testing.T) {
 		// servedOnly builds the agent with max_model_context_tokens 12000
 		// and no max_context_tokens (servedWindowAgent).
 		servedOnly bool
-		grow       bool
-		want       int
+		// calls is how many settled tool calls a servedOnly row adds
+		// (growSettledTraffic).
+		calls int
+		grow  bool
+		want  int
 	}{
 		{name: "off, above the usable window: one warning for the turn", disable: true, grow: true, want: 1},
 		{name: "off, under the window: none", disable: true, grow: false, want: 0},
 		{name: "on (default), past the mark: none", disable: false, grow: true, want: 0},
-		{name: "off, only the served window set, above it: one warning", disable: true, servedOnly: true, grow: true, want: 1},
+		{name: "off, only the served window set, above it: one warning", disable: true, servedOnly: true, calls: 40, grow: true, want: 1},
+		// The byte bound of the estimate counts about twice the real
+		// tokens. Eight calls put it above the provider's line (10,000) with
+		// the tokenized count under it: the warning must believe the
+		// tokenized count.
+		{name: "off, only the served window set, the byte bound above the line and the tokenized count under it: none", disable: true, servedOnly: true, calls: 8, grow: true, want: 0},
 		{name: "off, only the served window set, under it: none", disable: true, servedOnly: true, grow: false, want: 0},
 	}
 	for _, tt := range tests {
@@ -570,7 +580,7 @@ func TestAutoFoldSwitch_AFoldOffTurnAboveTheWindowWarnsOnce(t *testing.T) {
 			if tt.grow {
 				var segMem *SegmentedMemory
 				if tt.servedOnly {
-					segMem = growSettledTraffic(t, ag, "s-warn")
+					segMem = growSettledTraffic(t, ag, "s-warn", tt.calls)
 					estimate, memoryLine, over := segMem.overUsableWindow(0)
 					require.False(t, over, "precondition: the estimate (%d) must be under the memory's own line (%d), so that only the provider's line can warn", estimate, memoryLine)
 					require.Equal(t, 198_000, memoryLine, "precondition: the memory budgets against the 200,000 default less the 2,000 reserved")
@@ -580,7 +590,13 @@ func TestAutoFoldSwitch_AFoldOffTurnAboveTheWindowWarnsOnce(t *testing.T) {
 				ceiling, _, _ := ag.promptCeiling(segMem)
 				require.Equal(t, 10_000, ceiling, "precondition: the provider's prompt ceiling")
 				estimate, usable, over := segMem.overUsableWindow(ceiling)
-				require.True(t, over, "precondition: the estimate (%d) is not above the usable window (%d)", estimate, usable)
+				if tt.servedOnly && tt.want == 0 {
+					require.Greater(t, segMem.estimate(), ceiling, "precondition: the byte bound is above the provider's line")
+					require.False(t, over, "precondition: the tokenized count (%d) is under the provider's line (%d)", estimate, usable)
+					require.Less(t, estimate, segMem.estimate(), "precondition: the reported figure is the tokenized count, below the byte bound")
+				} else {
+					require.True(t, over, "precondition: the estimate (%d) is not above the usable window (%d)", estimate, usable)
+				}
 				wantUsable = usable
 			}
 			// Three more steps, so the turn makes four sends.
@@ -607,6 +623,11 @@ func TestAutoFoldSwitch_AFoldOffTurnAboveTheWindowWarnsOnce(t *testing.T) {
 			assert.Equal(t, ag.config.Name, fields["agent"], "the line names the agent")
 			assert.Equal(t, int64(wantUsable), fields["usable_window_tokens"], "the usable window in the line")
 			assert.Greater(t, fields["estimate_tokens"], fields["usable_window_tokens"], "the estimate in the line is above the usable window")
+			if tt.servedOnly {
+				// Forty calls are about 33,000 tokens by the tokenizer and
+				// about 50,000 by the byte bound: the line reports the first.
+				assert.Less(t, fields["estimate_tokens"], int64(40_000), "the estimate in the line is the tokenized count, not the byte bound")
+			}
 		})
 	}
 }

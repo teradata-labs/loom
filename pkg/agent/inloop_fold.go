@@ -151,6 +151,13 @@ func (sm *SegmentedMemory) NeedsFold() bool {
 // a smaller window than the memory budgets against. With the automatic fold
 // off nothing sheds before that line; the conversation loop logs the first
 // send of a turn that passes it.
+//
+// The estimate is the tokenized count whenever it decides or is reported.
+// estimateLocked tokenizes only near the memory's own start mark; far under
+// it, it returns a byte bound that counts about twice the real tokens. With
+// the memory at its 200,000 default and a ceiling of a few thousand, that
+// bound would pass the ceiling at half the real window. So a figure over
+// the line is counted again with the tokenizer before it is believed.
 func (sm *SegmentedMemory) overUsableWindow(ceiling int) (estimate, usable int, over bool) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -158,7 +165,11 @@ func (sm *SegmentedMemory) overUsableWindow(ceiling int) (estimate, usable int, 
 	if ceiling > 0 && ceiling < usable {
 		usable = ceiling
 	}
-	return estimate, usable, usable > 0 && estimate > usable
+	if usable <= 0 || estimate <= usable {
+		return estimate, usable, false
+	}
+	estimate = sm.estimateTierLocked(false, true)
+	return estimate, usable, estimate > usable
 }
 
 // estimate is the context estimate the pressure path compares with the
