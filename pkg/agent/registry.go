@@ -796,7 +796,7 @@ func (r *Registry) dropStoredConfigLocked(name string) bool {
 // failure of the file is not about it.
 func (r *Registry) recordSourceFile(ctx context.Context, file string, loaded, alsoDeclared []string) {
 	key := r.sourceFileKey(file)
-	keep := make(map[string]bool, len(loaded)+len(alsoDeclared))
+	keep := make(map[string]bool, len(loaded))
 	for _, name := range loaded {
 		keep[name] = true
 	}
@@ -1438,6 +1438,23 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	// where the session lease store's database is.
 	inRegistryStore := true
 
+	// A store this call opens for the agent (a per-agent SQLite file) is
+	// closed when the build fails after it: an agent that is not built must
+	// not leave its database file open. The registry's shared store is not
+	// this call's to close.
+	var ownedStore SessionStorage
+	built := false
+	defer func() {
+		if built || ownedStore == nil {
+			return
+		}
+		if cerr := ownedStore.Close(); cerr != nil {
+			r.logger.Warn("Failed to close the session store of an agent that was not built",
+				zap.String("agent", config.Name),
+				zap.Error(cerr))
+		}
+	}()
+
 	// Check if per-agent memory configuration is provided
 	if config.Memory != nil && config.Memory.Type != "" {
 		// Create per-agent session store based on config
@@ -1452,6 +1469,9 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 			// Only the postgres type is the registry's store; the others
 			// are the agent's own file, or no store at all.
 			inRegistryStore = config.Memory.Type == "postgres"
+			if sessionStore != nil && sessionStore != r.sessionStore {
+				ownedStore = sessionStore
+			}
 		}
 	} else {
 		// Use registry's default session store
@@ -1716,6 +1736,7 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	// lua_<name> tools come from attachments, not from tools.builtin.
 	r.registerLuaScripts(ctx, agent, config)
 
+	built = true
 	return agent, nil
 }
 
