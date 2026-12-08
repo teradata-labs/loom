@@ -81,7 +81,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           cache: true
@@ -170,7 +170,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
           cache: true
@@ -294,7 +294,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           cache: true
@@ -316,7 +316,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           cache: true
@@ -347,6 +347,7 @@ jobs:
           go test -tags fts5 -run=^$ -fuzz='^FuzzTokenCounter$' -fuzztime=30s ./pkg/agent
           go test -tags fts5 -run=^$ -fuzz='^FuzzCompressionProfile$' -fuzztime=30s ./pkg/agent
           go test -tags fts5 -run=^$ -fuzz='^FuzzConfigLoaderYAML$' -fuzztime=30s ./pkg/agent
+          go test -tags fts5 -run=^$ -fuzz='^FuzzValidateAgentConfigMemoryCompression$' -fuzztime=30s ./pkg/agent
 
           echo "✅ Agent package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
@@ -363,6 +364,7 @@ jobs:
           set -euo pipefail
           go test -run=^$ -fuzz='^FuzzSpanAttributes$' -fuzztime=30s ./pkg/observability
           go test -run=^$ -fuzz='^FuzzSpanTimestamps$' -fuzztime=30s ./pkg/observability
+          go test -tags fts5 -race -run=^$ -fuzz='^FuzzRedactCredentialString$' -fuzztime=30s ./pkg/observability
 
           echo "✅ Observability package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
@@ -391,6 +393,13 @@ jobs:
           go test -run=^$ -fuzz='^FuzzAnalyze$' -fuzztime=30s ./pkg/shellpolicy
 
           echo "✅ Shellpolicy package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run fuzz tests (shuttle builtin package)
+        run: |
+          set -euo pipefail
+          go test -tags fts5 -run=^$ -fuzz='^FuzzConfigPath$' -fuzztime=30s ./pkg/shuttle/builtin
+
+          echo "✅ Shuttle builtin package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run fuzz tests with hawk (observability privacy)
         run: |
@@ -424,7 +433,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
           cache: true
@@ -527,7 +536,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           cache: true
@@ -560,7 +569,7 @@ jobs:
           mv results-fixed.sarif results.sarif
 
       - name: Upload SARIF file
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         continue-on-error: true  # Don't fail the build if code scanning is not enabled
         with:
           sarif_file: results.sarif
@@ -638,7 +647,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           cache: true
