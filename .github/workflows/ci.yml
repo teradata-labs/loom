@@ -392,6 +392,13 @@ jobs:
 
           echo "✅ Shellpolicy package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Run fuzz tests (shuttle builtin package)
+        run: |
+          set -euo pipefail
+          go test -tags fts5 -run=^$ -fuzz='^FuzzConfigPath$' -fuzztime=30s ./pkg/shuttle/builtin
+
+          echo "✅ Shuttle builtin package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Run fuzz tests with hawk (observability privacy)
         run: |
           set -euo pipefail
