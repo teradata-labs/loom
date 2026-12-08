@@ -8,6 +8,7 @@ package orchestration
 import (
 	"context"
 	"fmt"
+	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"go.uber.org/zap"
@@ -41,6 +42,12 @@ func (o *Orchestrator) ResumeWorkflow(ctx context.Context, pattern *loomv1.Workf
 	}
 	if ckpt.CheckpointVersion > CheckpointVersion {
 		return nil, fmt.Errorf("resume: checkpoint version %d is newer than supported version %d", ckpt.CheckpointVersion, CheckpointVersion)
+	}
+	// A record that says its run finished is not a checkpoint: it holds no
+	// position, and no decision applies to it, a rejection included.
+	if finished := ckpt.GetRunFinishedAtMs(); finished != 0 {
+		return nil, fmt.Errorf("resume: workflow %s: %w at %s; there is nothing to resume",
+			ckpt.GetWorkflowId(), ErrRunFinished, time.UnixMilli(finished).UTC().Format(time.RFC3339))
 	}
 	if decision == nil || decision.Action == loomv1.GateAction_GATE_ACTION_UNSPECIFIED {
 		return nil, fmt.Errorf("resume: a gate decision (approve, revise, or reject) is required")

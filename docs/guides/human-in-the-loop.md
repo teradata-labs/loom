@@ -380,7 +380,11 @@ spec:
    same time on one orchestrator share the engine's records of the child
    runs. Neither is refused, and a child that stopped is taken up where it
    stopped. If one call has ended that child, the other takes that end as the
-   child's outcome and does not run the child again.
+   child's outcome and does not run the child again. `looms workflow resume`
+   refuses a state machine's checkpoint that is not the newest of its run
+   (see "A state machine's checkpoint is resumed once" in the
+   [CLI Reference](../reference/cli.md#looms-workflow)); it does not check a
+   pipeline's or an iterative workflow's checkpoint.
 
 ### CLI
 

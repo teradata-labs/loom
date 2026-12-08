@@ -205,6 +205,13 @@ Once the resumed workflow completes or is rejected, its stored checkpoint is
 deleted, so the workflow ID cannot be resumed again. A resume that fails or
 suspends at another gate leaves the checkpoint in place.
 
+A state machine's checkpoint is resumed once. When its run ends, a note that
+the run finished is stored in the place of the checkpoint. A checkpoint that is
+older than the one stored for its run, or whose run has finished, is refused
+for every decision: a resume of it would run the steps after it again. The
+error names the command to use. A pipeline's or an iterative workflow's
+checkpoint file is not checked in this way.
+
 Examples:
   looms workflow resume create-table.yaml create-table.checkpoint.pb --approve
   looms workflow resume create-table.yaml create-table.checkpoint.pb --revise "Use MULTISET and add COMPRESS"
@@ -488,7 +495,7 @@ func runResume(cmd *cobra.Command, args []string) {
 	}
 
 	// Only the base runtime here: a rejection needs no LLM provider or agents,
-	// so the orchestrator is started after the reject check below.
+	// so the orchestrator is started after the reject check in resume.
 	rt, err := newWorkflowRuntime()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
@@ -496,23 +503,48 @@ func runResume(cmd *cobra.Command, args []string) {
 	}
 	defer rt.Close()
 
-	// A workflow's ID cannot be derived from a file path (it is either set in
-	// the YAML or minted at run time), so the checkpoint comes from the file
-	// or, with --workflow-id, from the storage backend; never a guess between
-	// the two.
+	if err := rt.resume(workflowPath, pattern, checkpointFile, resumeWorkflowID, decision); err != nil {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// resume is `looms workflow resume` once its flags and its workflow file are
+// read: it loads the checkpoint, applies decision to it and prints the
+// outcome. runResume calls it and exits with status 1 on an error. A test
+// calls it on a runtime that has a scripted model (newLLM).
+//
+// The checkpoint comes from checkpointFile or, when workflowID is set, from
+// the storage backend (validateResumeSource has checked that one of the two
+// is given). A workflow's ID cannot be derived from a file path (it is either
+// set in the YAML or minted at run time), so the two are never guessed from
+// each other.
+//
+// An error is a failure before the run was taken up: the checkpoint could not
+// be loaded, its tenant does not match --user, it is not the newest of its
+// run (checkResumable), or the orchestrator could not start. A run that was taken up and failed is reported by
+// handleWorkflowOutcome, which exits the process.
+func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowPattern, checkpointFile, workflowID string, decision *loomv1.GateDecision) error {
 	var ckpt *loomv1.WorkflowCheckpoint
-	if resumeWorkflowID != "" {
-		ckpt, err = loadStoredCheckpoint(context.Background(), rt.openCheckpoints, resumeWorkflowID)
+	var err error
+	if workflowID != "" {
+		ckpt, err = loadStoredCheckpoint(context.Background(), rt.openCheckpoints, workflowID)
 	} else {
 		ckpt, err = readCheckpointFile(checkpointFile)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Failed to load checkpoint: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load checkpoint: %w", err)
 	}
 	if err := adoptCheckpointTenant(ckpt); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
+	}
+
+	// A state machine's checkpoint that is not the newest of its run is
+	// refused before any decision is applied, a rejection included: a resume
+	// of it would run the steps after it again, and a rejection of it would
+	// end the record of a run that went on.
+	if err := checkResumable(context.Background(), rt.openCheckpoints, workflowPath, ckpt); err != nil {
+		return err
 	}
 
 	fmt.Printf("📄 Resuming workflow: %s\n", workflowPath)
@@ -520,14 +552,13 @@ func runResume(cmd *cobra.Command, args []string) {
 	fmt.Println(resumeNotice(ckpt, decision.Action))
 
 	if decision.Action == loomv1.GateAction_GATE_ACTION_REJECT {
-		consumeStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
+		finishStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
 		fmt.Println(rejectedNotice(ckpt))
-		return
+		return nil
 	}
 
 	if err := rt.startOrchestrator(pattern, false, workflowTrust(workflowPath)); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	fmt.Println("\n⚡ Resuming workflow...")
@@ -542,9 +573,10 @@ func runResume(cmd *cobra.Command, args []string) {
 
 	result, err := rt.orchestrator.ResumeWorkflow(rt.runContext(ctx), pattern, ckpt, decision)
 	if resumeFinished(err) {
-		consumeStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
+		finishStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
 	}
 	handleWorkflowOutcome(rt, workflowPath, result, err, time.Since(startTime))
+	return nil
 }
 
 // buildResumeDecision maps the resume flags to a GateDecision, requiring

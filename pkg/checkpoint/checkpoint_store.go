@@ -41,8 +41,12 @@ var ErrWorkflowIDRequired = errors.New("checkpoint: workflow ID is required")
 // ("<pattern>-<8 hex>") do not collide in practice.
 //
 // A stored checkpoint stays resumable until DeleteCheckpoint removes it. The
-// resume path calls it once the workflow completes or is rejected, so a
-// finished workflow cannot be resumed a second time from the store.
+// resume path calls it once a pipeline or an iterative workflow completes or
+// is rejected, so a finished workflow cannot be resumed a second time from
+// the store. For a state machine the resume path saves, in the place of the
+// checkpoint, the note that the run finished (a record with
+// run_finished_at_ms set, orchestration.FinishedRecord), and reads it to
+// refuse a later resume of a checkpoint file of that run.
 //
 // LoadCheckpoint returns (nil, nil) for a workflow ID with no saved
 // checkpoint, matching the no-error-on-absence convention used elsewhere in
