@@ -368,6 +368,10 @@ type openedBackend struct{ mockBackend }
 // returned without closing it.)
 func TestCompressionThenBackend_ResolvesTheBlockBeforeItOpensTheBackend(t *testing.T) {
 	const configDir = "/data/loom"
+	// A path that is absolute on every OS: "/etc/loom/pg.yaml" has no drive
+	// on Windows, is not absolute there, and is joined to the config dir.
+	absBackend := filepath.Join(t.TempDir(), "pg.yaml")
+	require.True(t, filepath.IsAbs(absBackend), "precondition: the path is absolute on this OS")
 	badBlock := &loomv1.MemoryCompressionConfig{WarningThresholdPercent: 90, CriticalThresholdPercent: 50}
 	goodBlock := &loomv1.MemoryCompressionConfig{WorkloadProfile: loomv1.WorkloadProfile_WORKLOAD_PROFILE_DATA_INTENSIVE}
 
@@ -396,8 +400,8 @@ func TestCompressionThenBackend_ResolvesTheBlockBeforeItOpensTheBackend(t *testi
 		},
 		{
 			name:        "no block, an absolute backend path",
-			backendPath: "/etc/loom/pg.yaml",
-			wantOpens:   []string{"/etc/loom/pg.yaml"},
+			backendPath: absBackend,
+			wantOpens:   []string{absBackend},
 		},
 		{
 			name:     "no backend_path uses the mock backend",
