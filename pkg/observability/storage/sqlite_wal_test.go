@@ -156,8 +156,8 @@ func holdingRead(ctx context.Context, s *SQLiteStorage, evalID string, up chan<-
 // (CalculateEvalMetrics does a full scan). In rollback-journal mode the
 // readers block the writers and the writers block each other on the
 // whole-file lock, so writes exhaust the 5s busy_timeout and are lost. Under
-// WAL readers never block the writer, so every write must land inside the
-// budget with no lock errors at all.
+// WAL readers never block the writer, so every write must land, with no lock
+// error at all.
 //
 // Measured on this test with the store's pool unchanged (issue #370):
 //   - rollback journal (pre-fix): 480/480 writes failed with "database is
@@ -170,11 +170,16 @@ func TestSQLiteConcurrentWriters(t *testing.T) {
 		readers   = 2
 		seedRows  = 5000
 
-		// The burst must finish well inside this. It is deliberately shorter
-		// than writeDeadline so a writer that ends up waiting on the store's
-		// 5s busy_timeout shows up as a lock error, not as a hang.
-		totalBudget   = 5 * time.Second
-		writeDeadline = 8 * time.Second
+		// How long the test waits for a reader to open its read transaction.
+		readerStart = 5 * time.Second
+		// The whole burst has this long. It only stops a hang. It is not a
+		// performance budget: how long the burst takes is the speed of the
+		// disk. A CI runner took 7.2 s for the 480 writes with no lock error
+		// and every row stored, and failed the 5 s budget this test used to
+		// have. What issue #370 broke is asserted below without a clock: a
+		// writer that waits out the store's 5 s busy_timeout fails with a
+		// lock error, and its row does not land.
+		writeDeadline = time.Minute
 	)
 
 	dbPath := filepath.Join(t.TempDir(), "contention.db")
@@ -218,7 +223,7 @@ func TestSQLiteConcurrentWriters(t *testing.T) {
 	for r := 0; r < readers; r++ {
 		select {
 		case <-readersUp:
-		case <-time.After(totalBudget):
+		case <-time.After(readerStart):
 			t.Fatal("reader did not acquire its read transaction")
 		}
 	}
@@ -226,6 +231,7 @@ func TestSQLiteConcurrentWriters(t *testing.T) {
 	start := time.Now()
 
 	var writerWG sync.WaitGroup
+	var slowestWrite atomic.Int64 // nanoseconds
 	errCh := make(chan error, writers*perWriter)
 	for w := 0; w < writers; w++ {
 		writerWG.Add(1)
@@ -245,7 +251,16 @@ func TestSQLiteConcurrentWriters(t *testing.T) {
 					SessionID:         fmt.Sprintf("session-%d", writer),
 					Timestamp:         time.Now().Unix(),
 				}
-				if err := storage.CreateEvalRun(ctx, run); err != nil {
+				writeStart := time.Now()
+				err := storage.CreateEvalRun(ctx, run)
+				took := int64(time.Since(writeStart))
+				for {
+					cur := slowestWrite.Load()
+					if took <= cur || slowestWrite.CompareAndSwap(cur, took) {
+						break
+					}
+				}
+				if err != nil {
 					errCh <- fmt.Errorf("writer %d seq %d: %w", writer, seq, err)
 				}
 			}
@@ -280,7 +295,8 @@ func TestSQLiteConcurrentWriters(t *testing.T) {
 		"SELECT COUNT(*) FROM eval_runs WHERE eval_id = ? AND id LIKE 'span-%'", evalID).Scan(&stored))
 	assert.Equal(t, writers*perWriter, stored, "every eval run must land")
 
-	assert.Less(t, elapsed, totalBudget,
-		"writer burst must finish inside the budget (took %s)", elapsed)
-	t.Logf("%d writers x %d runs + %d readers: %d rows in %s", writers, perWriter, readers, stored, elapsed)
+	// Logged, not asserted: one writer can wait for most of the burst (the
+	// busy handler is not fair), so the slowest write follows the disk too.
+	slowest := time.Duration(slowestWrite.Load())
+	t.Logf("%d writers x %d runs + %d readers: %d rows in %s, slowest write %s", writers, perWriter, readers, stored, elapsed, slowest)
 }
