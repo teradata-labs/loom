@@ -1084,7 +1084,7 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	// turn on one session from running together. Without the backend shadow
 	// rows are not persisted, and that is said once.
 	storageConfig := config.BuildProtoStorageConfig()
-	storageBackend, sbErr := backend.NewStorageBackend(context.Background(), storageConfig, tracer)
+	storageBackend, sbErr := openWorkflowBackend(context.Background(), storageConfig, tracer)
 	if sbErr != nil {
 		logger.Warn("Storage backend unavailable; decision shadow rows will not be persisted", zap.Error(sbErr))
 	} else {
@@ -1777,4 +1777,16 @@ func extractMetadata(path string) *struct {
 		Name:        config.Metadata.Name,
 		Description: config.Metadata.Description,
 	}
+}
+
+// openWorkflowBackend opens the storage backend `looms workflow run` uses.
+// A backend that cannot be opened comes back as a nil interface, so the
+// caller's `!= nil` holds: NewStorageBackend's own error return can carry a
+// nil *SQLiteBackend, which is not == nil and panics on its first call.
+func openWorkflowBackend(ctx context.Context, cfg *loomv1.StorageConfig, tracer observability.Tracer) (backend.StorageBackend, error) {
+	sb, err := backend.NewStorageBackend(ctx, cfg, tracer)
+	if err != nil {
+		return nil, err
+	}
+	return sb, nil
 }
