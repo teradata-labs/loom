@@ -36,7 +36,7 @@ import (
 //   - IsReasoning: true for o-series, Magistral, extended/adaptive thinking models
 //   - Capabilities: "text", "vision", "tool-use", "thinking", "image-gen"
 func BuildCatalog() map[string][]*loomv1.ModelInfo {
-	return map[string][]*loomv1.ModelInfo{
+	cat := map[string][]*loomv1.ModelInfo{
 		// ── Anthropic ──────────────────────────────────────────────────────────────
 		// Verified against https://platform.claude.com/docs/en/docs/about-claude/models/overview
 		// on 2026-04-22; the Claude 5 family (Fable 5/5.1, Opus 5/5.5, Sonnet 5)
@@ -1819,6 +1819,8 @@ func BuildCatalog() map[string][]*loomv1.ModelInfo {
 			},
 		},
 	}
+	cat["bedrock"] = append(cat["bedrock"], bedrockClaudeTwinRows(cat["anthropic"])...)
+	return cat
 }
 
 // NormalizeProvider returns the canonical form of a provider name as used in
