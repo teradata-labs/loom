@@ -17,6 +17,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -321,6 +322,43 @@ func TestManualMode_SlashLoadLeavesTheRestoreMarker(t *testing.T) {
 		}
 	}
 	assert.True(t, paired, "the tool result is paired to the call by tool_use_id")
+}
+
+// slashLoadCallID is the id of the manage_skills(load) call that a slash
+// command wrote into the first provider request of a session.
+func slashLoadCallID(t *testing.T, sessionID string) string {
+	t.Helper()
+	sinkDir := redirectCtxDumpSink(t)
+	rig := buildManualModeRig(t, &mockToolCallingLLM{responses: []mockLLMResponse{finalTurn()}}, true)
+	_, err := rig.agent.Chat(context.Background(), sessionID, manualSlashCommand)
+	require.NoError(t, err, "the slash turn completes")
+	recs := readDumpRecords(t, sinkDir)
+	require.NotEmpty(t, recs, "the turn reached the provider")
+	for _, m := range recs[0].Messages {
+		for _, tc := range m.ToolCalls {
+			if tc.Name == "manage_skills" && tc.Input["action"] == "load" {
+				return tc.ID
+			}
+		}
+	}
+	require.Fail(t, "the load is not recorded as a manage_skills tool call")
+	return ""
+}
+
+// TestManualMode_SlashLoadCallIDIsAtMost40Characters pins the form of the call
+// id a slash load makes: "slash_" and 24 lowercase hex characters, 30 in all.
+// The id is stored with the session, and the OpenAI-style clients send a
+// stored id back unchanged. OpenAI's error text gives 40 characters as the
+// longest tool call id; the id was "slash_" and a UUID, 42 characters. Two
+// loads make two ids.
+func TestManualMode_SlashLoadCallIDIsAtMost40Characters(t *testing.T) {
+	first := slashLoadCallID(t, "sess-slash-id-1")
+	second := slashLoadCallID(t, "sess-slash-id-2")
+	for _, id := range []string{first, second} {
+		assert.Regexp(t, regexp.MustCompile(`^slash_[0-9a-f]{24}$`), id, "the id is the prefix and 24 hex characters")
+		assert.LessOrEqual(t, len(id), 40, "the id %q is longer than the 40 characters OpenAI accepts", id)
+	}
+	assert.NotEqual(t, first, second, "two slash loads make two ids")
 }
 
 // TestManualMode_ModelMayReloadAfterUserActivated asserts the gate withholds a
