@@ -1427,7 +1427,7 @@ func (sm *SegmentedMemory) foldLocked(ctx context.Context, b int64) bool {
 	remaining = append(remaining, protected...)
 	remaining = append(remaining, sm.contextMessages[count:]...)
 	sm.contextMessages = remaining
-	// What stays was made on the region that just left (dropThinkingLocked).
+	// What stays was made on the region that just left (DropThinking).
 	sm.dropThinkingLocked()
 	sm.l1Dirty = true
 	sm.updateTokenCount()
@@ -1774,11 +1774,26 @@ func (sm *SegmentedMemory) turnNotesLocked(t int64) []turnNote {
 // compiled messages: the model ID and a digest of the advertised tool schemas
 // (advertisedToolsDigest). Settled thinking blocks are replayed only while it
 // is the one they were written under (thinkingPrefix).
-func (sm *SegmentedMemory) SetRequestIdentity(model string, toolsDigest [sha256.Size]byte) {
+//
+// The blocks of the turn in flight are replayed without that comparison, so
+// a change here is answered for them: when the model or the tool list differs
+// from the previous call's — a skill load that registered the tools it
+// requires, a tool the circuit breaker took out, the synthesis call that
+// sends no tools — the turn's blocks were made under the previous one, and a
+// provider that checks the binding refuses them. They are dropped before the
+// call is sent (dropTurnThinkingLocked). The tool list leads the request, so
+// the prompt cache is already missed from its start and the drop costs none.
+// Earlier turns' blocks stay in memory: the fingerprint leaves them out now
+// and replays them if the identity they were written under returns. Reports
+// whether a block was dropped.
+func (sm *SegmentedMemory) SetRequestIdentity(model string, toolsDigest [sha256.Size]byte) bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+	changed := sm.requestIdentitySet && (sm.requestModel != model || sm.requestToolsDigest != toolsDigest)
 	sm.requestModel = model
 	sm.requestToolsDigest = toolsDigest
+	sm.requestIdentitySet = true
+	return changed && sm.dropTurnThinkingLocked()
 }
 
 // SetSkillDeactivationHook wires the skills orchestrator's deactivation path,

@@ -36,7 +36,7 @@ var errOutage = errors.New("dial tcp: connection refused")
 // the store itself is not affected.
 type turnOutageStore struct {
 	*SessionStore
-	writeDown atomic.Bool // SaveSession and SaveMessage fail
+	writeDown atomic.Bool // SaveSession, CreateSessionIfAbsent and SaveMessage fail
 	countDown atomic.Bool // CountTurn fails
 }
 
@@ -45,6 +45,13 @@ func (s *turnOutageStore) SaveSession(ctx context.Context, session *Session) err
 		return errOutage
 	}
 	return s.SessionStore.SaveSession(ctx, session)
+}
+
+func (s *turnOutageStore) CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error) {
+	if s.writeDown.Load() {
+		return false, errOutage
+	}
+	return s.SessionStore.CreateSessionIfAbsent(ctx, session)
 }
 
 func (s *turnOutageStore) SaveMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool) error {
@@ -273,36 +280,44 @@ func TestCountTurn_ASessionWithNoRowIsNotCounted(t *testing.T) {
 	assert.Equal(t, int64(1), storedTurnCount(t, store, "s1"))
 }
 
-// A session has no row when a turn takes its lease: that take counts nothing.
-// The row appears during the turn, and the end count lands. The object must
-// record the count the store holds (one), not one that includes a take the
-// store never counted: its next turn keeps its copy.
-//
-// On a branch that has the row step of #706 (Memory.ensurePendingSessionRow),
-// a turn of Chat creates the row of a session whose first save failed before
-// it takes the lease, so Chat no longer takes the lease on a session with no
-// row. The take is made here with holdSessionLease, on a session this object
-// has not loaded yet: nothing creates a row for it before the lease.
-func TestTurnCount_ATakeOnASessionWithNoRowIsNotRecorded(t *testing.T) {
+// A new session's first save fails, so the session has no row when its first
+// turn asks for the lease. The lease row references the session row, so the
+// row is written first: while the store refuses it the turn is refused and
+// nothing is counted, and once the store answers the row is created before
+// the lease and the take is counted like any other. The object then holds
+// the count the store holds, and its next turn keeps its copy.
+func TestTurnCount_ANewSessionGetsItsRowBeforeItsFirstTakeIsCounted(t *testing.T) {
 	ctx := context.Background()
 	store := turnStore(t)
+	outage := &turnOutageStore{SessionStore: store}
 	llm := &gatedLLM{}
-	a := NewAgent(nil, llm, WithName("solo"), WithMemory(NewMemoryWithStore(store)),
+	a := NewAgent(nil, llm, WithName("solo"), WithMemory(NewMemoryWithStore(outage)),
 		WithSessionLeases(&recordingEventLog{}))
 
-	_, release, err := a.holdSessionLease(ctx, "s1")
-	require.NoError(t, err, "the lease must be taken")
-	require.Equal(t, int64(0), storedTurnCount(t, store, "s1"), "a session with no row has no count")
-	// The session's first save creates the row while the lease is held.
-	before := a.memory.GetOrCreateSessionWithAgent(ctx, "s1", "solo", "")
+	outage.writeDown.Store(true)
+	_, err := a.Chat(ctx, "s1", "one")
+	require.Error(t, err, "a session whose row cannot be written cannot take the lease")
+	exists, err := store.SessionExists(ctx, "s1")
+	require.NoError(t, err)
+	require.False(t, exists, "the refused turn must leave no row")
+
+	outage.writeDown.Store(false)
+	entered, release := llm.holdNext()
+	done := make(chan error, 1)
+	go func() { _, err := a.Chat(ctx, "s1", "one"); done <- err }()
+	began(t, entered, done)
+	require.Equal(t, int64(1), storedTurnCount(t, store, "s1"), "the row is created before the lease, so the take is counted")
 	release()
-	require.Equal(t, int64(1), storedTurnCount(t, store, "s1"),
-		"only the end count landed: the take found no row")
+	require.NoError(t, <-done, "the first turn answers")
+	before, ok := a.memory.GetSession("s1")
+	require.True(t, ok, "the session must be cached")
+	require.Equal(t, int64(2), storedTurnCount(t, store, "s1"), "the turn is counted at its take and at its release")
 
 	_, err = a.Chat(ctx, "s1", "two")
-	require.NoError(t, err, "the next turn runs")
+	require.NoError(t, err, "the second turn runs")
 	after, ok := a.memory.GetSession("s1")
 	require.True(t, ok, "the session must be cached")
 	assert.Same(t, before, after, "the object's own copy must be kept: no other turn ran in the session")
-	assert.Equal(t, int64(3), storedTurnCount(t, store, "s1"), "the next turn is counted at its take and at its release")
+	assert.Contains(t, llm.lastCall(), "reply to one", "the second turn must show the first turn's reply")
+	assert.Equal(t, int64(4), storedTurnCount(t, store, "s1"), "the second turn is counted at its take and at its release")
 }

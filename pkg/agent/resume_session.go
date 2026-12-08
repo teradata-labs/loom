@@ -354,8 +354,9 @@ func (a *Agent) finishResumedTurn(ctx context.Context, agentCtx *agentContext, s
 	// every caller must (as Chat and ResumeChat do). Without it the batch
 	// never reaches a terminal state and a second resume would re-run the loop.
 	// A turn a tool ended is the exception on every path: it has no final
-	// call, its words were stored with the call that ended it, and that step
-	// was pruned when its rows proved durable.
+	// call, its words and its cost were stored with the call that ended it,
+	// and that step was pruned when its rows proved durable. It writes no
+	// reply row, so no cost is moved.
 	replyPersisted := false
 	if _, ended := response.Metadata["ended_by"]; !ended {
 		row := response.rowUsage() // the final call's usage, with what the turn left unbilled

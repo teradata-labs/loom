@@ -2233,9 +2233,10 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// Taking the lease drops this object's copy of the session when another
 	// turn has made it stale (session_turns.go), so the copy is read again
 	// here, under the lease; a copy that was current is the same object.
-	// The same read retries a session whose earlier load failed: only the
-	// turn holder does, and any other caller is served the cached stand-in,
-	// so it is never swapped mid-turn.
+	session = a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+
+	// The turn holder retries a session whose earlier load failed; any other
+	// caller is served the cached stand-in, so it is never swapped mid-turn.
 	session = a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
 	if a.memory.isLoadPlaceholder(session) {
 		// The conversation is in the store, which cannot be read yet: a turn
@@ -2444,13 +2445,15 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// LLM call's Usage plus what earlier calls of the turn left unbilled;
 	// intermediate tool-use turns already wrote their own rows, so
 	// SUM(messages.cost) over the session equals the whole conversation's
-	// cost. A turn a tool ended has no final call: its words were stored with
-	// the call that ended it, which also carried what the turn had left
-	// unbilled, and that step was pruned when its rows proved durable, so the
-	// finished-turn prune waits for a turn with a reply row.
+	// cost. A turn a tool ended has no final call: its words and its cost were
+	// stored with the call that ended it, and that step was pruned when its
+	// rows proved durable. It writes no reply row, so no row was refused and
+	// no cost is moved, and the finished-turn prune waits for a turn with a
+	// reply row.
 	replyPersisted := false
 	if _, ended := response.Metadata["ended_by"]; !ended {
 		row := response.rowUsage()
+		stopReason, _ := response.Metadata["stop_reason"].(string)
 		_, replyPersisted = a.appendMessage(ctx, session, Message{
 			Role: "assistant",
 			// Turn-ending message: thinking text rides for persistence; no blocks
@@ -2459,6 +2462,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 			// unchanged: thinkingPrefix in context_compilation.go.)
 			Content:           response.Content,
 			Thinking:          response.Thinking,
+			StopReason:        stopReason,
 			AgentID:           a.GetID(), // Track which agent generated this response
 			Timestamp:         time.Now(),
 			TokenCount:        row.TotalTokens,
@@ -3816,13 +3820,18 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			// check.
 			a.pruneStepIfResolved(ctx, session.ID, thisStep, true)
 			if strings.TrimSpace(llmResp.Content) == "" && !emptyRetried {
-				// One-shot retry: nudge the LLM to produce a response.
+				// One-shot retry: nudge the LLM to produce a response. The
+				// empty reply itself is stored nowhere, so the thinking it
+				// came with rides this row to the store; a provider is never
+				// sent it.
 				emptyRetried = true
 				a.appendMessage(ctx, session, Message{
-					Role:      roleEmptyResponseRetry,
-					Content:   "Your previous response was empty. Please provide a response summarizing what you found or explaining what went wrong.",
-					AgentID:   a.GetID(),
-					Timestamp: time.Now(),
+					Role:       roleEmptyResponseRetry,
+					Content:    "Your previous response was empty. Please provide a response summarizing what you found or explaining what went wrong.",
+					Thinking:   llmResp.Thinking,
+					StopReason: llmResp.StopReason,
+					AgentID:    a.GetID(),
+					Timestamp:  time.Now(),
 				}, false)
 				continue // re-enter conversation loop for one more LLM call
 			}
@@ -3894,6 +3903,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			Content:           llmResp.Content,
 			ToolCalls:         llmResp.ToolCalls,
 			Thinking:          llmResp.Thinking,
+			StopReason:        llmResp.StopReason,
 			ThinkingBlocks:    llmResp.ThinkingBlocks,
 			AgentID:           a.GetID(), // Track which agent generated this response
 			TokenCount:        row.TotalTokens,
@@ -4746,6 +4756,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 			"max_turns_hit":   turnCount >= a.config.MaxTurns,
 			"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
 			"synthesized":     true,
+			"stop_reason":     finalResp.StopReason,
 		},
 	}, nil
 }
@@ -4783,7 +4794,11 @@ func (a *Agent) setAdvertisedTools(segMem *SegmentedMemory, tools []shuttle.Tool
 	if client := a.currentLLM(); client != nil {
 		model = client.Model()
 	}
-	segMem.SetRequestIdentity(model, advertisedToolsDigest(tools))
+	if segMem.SetRequestIdentity(model, advertisedToolsDigest(tools)) {
+		zap.L().Info("the tool list or the model changed between two calls of a turn; dropped the turn's thinking blocks before sending",
+			zap.String("model", model),
+			zap.Int("tools", len(tools)))
+	}
 }
 
 func advertisedToolsBytes(tools []shuttle.Tool) int {
@@ -4810,9 +4825,13 @@ func advertisedToolsBytes(tools []shuttle.Tool) int {
 // field or as the gateway's reasoning object for the same models; an adaptive
 // model accepts the message and keeps thinking). The next turn has thinking on
 // again. This is the same answer providerCtx gives a turn rebuilt from the
-// store; the trigger here is the fold, not a resume. Each marked send is
-// recorded on span (the loop span, which the synthesis send also gets) as
-// llm.thinking_suppressed with reason "fold", the thinking form the client
+// store; the trigger here is the fold, not a resume. A tool list or model
+// that changed between two calls of the turn drops the turn's blocks the same
+// way (SegmentedMemory.SetRequestIdentity), as does a provider's refusal of a
+// block (SegmentedMemory.DropThinking), and such a turn is sent the same way.
+// Each marked send is recorded on span (the loop span, which the synthesis
+// send also gets) as llm.thinking_suppressed with the reason the blocks went
+// ("fold", "tools_or_model_changed" or "provider_refusal"), the thinking form the client
 // sends ("form") and whether the mark turned thinking off ("thinking_off"),
 // and in a debug log, so a trace that shows thinking stop in the middle of a
 // turn says why.
@@ -4821,8 +4840,10 @@ func (a *Agent) foldedTurnCtx(ctx Context, session *Session, messages []Message,
 	if !ok || segMem == nil || !segMem.FoldedThisTurn() || !rebuiltToolTurn(messages) {
 		return ctx
 	}
-	zap.L().Debug("thinking is off for this send: a fold this turn removed the thinking blocks of the rows it kept",
-		zap.String("session_id", session.ID))
+	reason := segMem.ThinkingDropReason()
+	zap.L().Debug("thinking is off for this send: the turn's thinking blocks were dropped",
+		zap.String("session_id", session.ID),
+		zap.String("reason", reason))
 	if span != nil {
 		// The client says what it sends (types.ThinkingSuppressionReporter):
 		// "form" is the thinking field or reasoning object of the unmarked
@@ -4841,7 +4862,7 @@ func (a *Agent) foldedTurnCtx(ctx Context, session *Session, messages []Message,
 			form, off = r.ThinkingForm(), r.ThinkingOffWhenSuppressed()
 		}
 		span.AddEvent("llm.thinking_suppressed", map[string]interface{}{
-			"reason":       "fold",
+			"reason":       reason,
 			"form":         form,
 			"thinking_off": off,
 		})
