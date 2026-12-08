@@ -5,13 +5,18 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/skills"
 	skillbinding "github.com/teradata-labs/loom/pkg/skills/binding"
 )
+
+// slashLoadCallIDPrefix starts the id of the manage_skills(load) call that
+// loadSkillFromSlashCommand writes. Nothing reads the prefix; it marks the
+// row for a person who reads a stored session.
+const slashLoadCallIDPrefix = "slash_"
 
 // loadSkillFromSlashCommand activates the skill a user's leading slash command
 // names, before the model sees the turn. It is the user's half of the skill
@@ -83,7 +88,10 @@ func (a *Agent) loadSkillFromSlashCommand(ctx context.Context, session *Session,
 		return
 	}
 
-	callID := "slash_" + uuid.New().String()
+	// "slash_" and 24 hex characters: 30 in all. The id is stored, and the
+	// OpenAI-style clients send a stored id back unchanged; OpenAI's error
+	// text gives 40 characters as the longest tool call id.
+	callID := llm.NewPrefixedToolCallID(slashLoadCallIDPrefix)
 	a.appendMessage(ctx, session, Message{
 		Role: "assistant",
 		ToolCalls: []ToolCall{{

@@ -351,10 +351,11 @@ decided refuse every future turn on that session, permanently.
 
 `verifyItemBinding` compares each request item against the tail call it names:
 tool, batch position, **and arguments**. The arguments matter most, because the
-other two can carry no information at all — on Gemini `ToolCall.ID` *is* the
-function name (`pkg/llm/gemini/client.go`: "Gemini doesn't provide call IDs"),
-so for a single-call batch the id, the tool name and the seq collapse into one
-fact and every same-tool batch looks identical.
+other two can carry no information at all — in a Gemini session stored before
+its calls had their own ids, `ToolCall.ID` *is* the function name, so for a
+single-call batch the id, the tool name and the seq collapse into one fact and
+every same-tool batch looks identical. A provider id that repeats across
+responses does the same.
 
 Without the argument check a spent decision — which still loads, since the
 embedder-recorded flow accepts a decided row — re-binds to a LATER batch of the
@@ -363,9 +364,11 @@ same tool and executes arguments nobody approved.
 A batch whose call IDs cannot name their calls does not park at all: a
 duplicate ID would collapse two calls into one card descriptor (the human
 approves one action, two run), and an empty ID can never be matched back.
-Providers produce both — Ollama can omit the id, Gemini reuses the function
-name. Such a batch dispatches inline, where an Ask with no resolver fails
-closed.
+Sessions hold both — Ollama can omit the id, and a Gemini batch stored before
+its calls had their own ids holds the function name as the id of each parallel
+call. Such a batch dispatches inline, where an Ask with no resolver fails
+closed. A Gemini batch made by the current client has one id per call, so
+this refusal does not apply to its two parallel calls to one tool.
 
 ## 8. Known gaps
 
