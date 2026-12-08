@@ -70,17 +70,10 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// initSchema creates the database tables. openStore calls it once for each
-// new Store.
-//
-// Many callers can open the same file at once (issue #604). The script used
-// to run in autocommit mode, so each of its statements took the write lock
-// again, and an opener could use up its busy timeout. That returned "database
-// is locked". sqlitedriver.ExecSchema now runs the script for one file one
-// opener at a time in this process, in one transaction. An existing schema
-// takes no write lock, so a read-only results file still opens.
-func (s *Store) initSchema(ctx context.Context) error {
-	schema := `
+// schemaDDL creates every table and index of the store. Each statement is
+// idempotent, so running it on a database that already has part of the schema
+// adds what is missing.
+const schemaDDL = `
 	CREATE TABLE IF NOT EXISTS eval_results (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		suite_name TEXT NOT NULL,
@@ -152,9 +145,74 @@ func (s *Store) initSchema(ctx context.Context) error {
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_ab_resp_test_id ON ab_test_responses(ab_test_id);
-	`
+`
 
-	return sqlitedriver.ExecSchema(ctx, s.db, s.path, schema)
+// schemaObjects names every table and index that schemaDDL creates.
+// TestSchemaObjectsMatchDDL fails when the two differ.
+var schemaObjects = []string{
+	"eval_results",
+	"idx_eval_suite_name",
+	"idx_eval_agent_id",
+	"idx_eval_run_at",
+	"test_case_results",
+	"idx_test_eval_result_id",
+	"idx_test_name",
+	"ab_test_results",
+	"idx_ab_test_id",
+	"idx_ab_session",
+	"ab_test_responses",
+	"idx_ab_resp_test_id",
+}
+
+// initSchema creates the database tables. openStore calls it once for each
+// new Store.
+//
+// Many callers can open the same file at once (issue #604).
+// sqlitedriver.ExecSchema runs schemaDDL for one file one opener at a time in
+// this process, in one transaction, and retries under BEGIN IMMEDIATE when
+// the first attempt is busy. An existing schema takes no write lock, so a
+// read-only results file still opens.
+//
+// When ExecSchema fails because the wait for the write lock ran out, another
+// connection (or process) may have created the schema in the meantime. Then
+// there is nothing left to write, so the store opens.
+func (s *Store) initSchema(ctx context.Context) error {
+	err := sqlitedriver.ExecSchema(ctx, s.db, s.path, schemaDDL)
+	if err == nil {
+		return nil
+	}
+	if present, checkErr := s.schemaPresent(ctx); checkErr == nil && present {
+		return nil
+	}
+	return err
+}
+
+// schemaPresent reports whether the database has every object in
+// schemaObjects. It only reads.
+func (s *Store) schemaPresent(ctx context.Context) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	have := make(map[string]struct{})
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		have[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	for _, name := range schemaObjects {
+		if _, ok := have[name]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // Save saves an eval result to the database

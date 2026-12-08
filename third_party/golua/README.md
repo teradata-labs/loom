@@ -8,7 +8,7 @@ This directory holds a copy of the Lua 5.5 interpreter
 | | |
 |---|---|
 | Upstream | `arnodel/golua` branch `lua5.5`, commit `a129ef2` (tag `v0.3.0`) |
-| Patched source | [`ilsiepotamus/golua`](https://github.com/ilsiepotamus/golua) branch `combined/sandbox-hardening`, commit `c2d4961`, plus the six changes marked "loom-only" below |
+| Patched source | [`ilsiepotamus/golua`](https://github.com/ilsiepotamus/golua) branch `combined/sandbox-hardening`, commit `c2d4961`, plus the seven changes marked "loom-only" below |
 | Packages copied | the 20 packages `pkg/luasandbox` needs, non-test files only, imports rewritten to this path |
 
 ## Why it is vendored
@@ -17,7 +17,7 @@ This directory holds a copy of the Lua 5.5 interpreter
 turned up defects in golua that an embedder cannot work around safely from outside.
 Upstream status (checked 2026-11-05): arnodel/golua merged #130, #131, #132, #134, #135,
 #136 and #138 on 2026-10-11 and released them in v0.4.0. #133 (`Interrupt`) is still
-open. The six loom-only changes are not yet proposed. This copy is still based on
+open. The seven loom-only changes are not yet proposed. This copy is still based on
 v0.3.0; once upstream has released every change, it can be replaced by the module again.
 
 | Change | Upstream PR | Files |
@@ -36,6 +36,7 @@ v0.3.0; once upstream has released every change, it can be replaced by the modul
 | A string pattern match ran in Go with the whole remaining CPU budget and checked neither the `Interrupt` nor the time limit until it returned, so a backtracking pattern (`string.find(string.rep("a", 60), "a*a*a*a*a*a*b")` takes about 3.5 s) outlasted both a short deadline and a cancel. The matcher now calls a poll function every 1024 steps; `find`, `match`, `gmatch` and `gsub` pass the new `Runtime.PollStop`, which terminates the current context as the compile poll does. `Match` and `MatchFromStart` also re-raise panics other than an exhausted budget, which they used to swallow | not yet proposed; loom-only until it is in the fork | `lib/stringlib/pattern/{matcher,pattern}.go`, `lib/stringlib/matching.go`, `runtime/lib.go` |
 | `string.rep(s, n, sep)` with `s` and `sep` both empty has a result of size 0, so the memory charge saw nothing, and it then looped n times in Go with no CPU charge and no `Interrupt` poll: `string.rep("", 2^62, "")` did not return within 3 s against a 300 ms wall or a cancel at 100 ms, and would run for centuries. It now returns `""` at once, as reference Lua does | not yet proposed; loom-only until it is in the fork | `lib/stringlib/stringlib.go` |
 | Expanding a named vararg table (`...` after `function f(... xs)`) whose `n` is larger than its array part built `n` values with `make` and `n` reads, uncharged, and a script controls `n` up to 2^30 - 1. With a 32 MiB budget and `xs.n = 1 << 24`, passing `...` to a call grew the heap by 384 MiB before the memory limit fired, and `{...}` ran to completion. The expansion now charges `n` values of memory and `n` CPU before it allocates | not yet proposed; loom-only until it is in the fork | `runtime/varargtable.go`, `runtime/luacont.go` |
+| `Parser.Stat` ended with a `return nil, nil` after a `switch` whose every case returns. `go vet` reports it as unreachable code, and fails on it whenever the package is vetted with no cached result. The statement is removed; behaviour is unchanged | not yet proposed; loom-only until it is in the fork | `parsing/parser.go` |
 
 Every modified file starts with a "Modified for loom" notice. No other file differs
 from upstream except for the rewritten import paths.
