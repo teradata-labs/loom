@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,8 +16,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/eventlog"
+	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
+	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
 // eventLogFixture is an event log store connected as an RLS-subject role (see
@@ -249,4 +254,260 @@ func TestEventLogStore_TenantIsolation(t *testing.T) {
 		return tx.QueryRow(ctx, "SELECT count(*) FROM execution_events WHERE session_id = $1", sessionID).Scan(&visible)
 	}))
 	require.Zero(t, visible, "row-level security let user B see user A's events")
+}
+
+// pgOutageSessions is the Postgres session store with LoadSession,
+// SessionExists and CreateSessionIfAbsent failing while down, as an
+// unreachable database does.
+type pgOutageSessions struct {
+	*SessionStore
+	down atomic.Bool
+}
+
+var errPGDown = errors.New("dial tcp: connection refused")
+
+func (s *pgOutageSessions) LoadSession(ctx context.Context, id string) (*agent.Session, error) {
+	if s.down.Load() {
+		return nil, errPGDown
+	}
+	return s.SessionStore.LoadSession(ctx, id)
+}
+
+func (s *pgOutageSessions) SessionExists(ctx context.Context, id string) (bool, error) {
+	if s.down.Load() {
+		return false, errPGDown
+	}
+	return s.SessionStore.SessionExists(ctx, id)
+}
+
+func (s *pgOutageSessions) CreateSessionIfAbsent(ctx context.Context, session *agent.Session) (bool, error) {
+	if s.down.Load() {
+		return false, errPGDown
+	}
+	return s.SessionStore.CreateSessionIfAbsent(ctx, session)
+}
+
+// replyLLM answers every call with the same text.
+type replyLLM struct{}
+
+func (replyLLM) Chat(context.Context, []llmtypes.Message, []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	return &llmtypes.LLMResponse{Content: "answered", Usage: llmtypes.Usage{InputTokens: 5, OutputTokens: 2}}, nil
+}
+func (replyLLM) Name() string  { return "pg-test" }
+func (replyLLM) Model() string { return "pg-test-v1" }
+
+// E7 on Postgres, under the caller's row-security context: a new session
+// first seen during an outage has no row, and the lease row references it.
+// Once the store answers, the next turn creates the row before the lease and
+// runs. A session that has a row keeps its stored row unchanged.
+func TestChat_ExecutionLogSessionFirstSeenInAnOutageRecovers_Postgres(t *testing.T) {
+	f := newEventLogFixture(t)
+	for _, tc := range []struct {
+		name   string
+		stored bool
+	}{
+		{"new session", false},
+		{"stored session", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userID := "e7-user-" + uuid.NewString()
+			sessionID := "e7-sess-" + uuid.NewString()
+			ctx := ContextWithUserID(context.Background(), userID)
+			t.Cleanup(func() {
+				_, _ = f.admin.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", sessionID)
+			})
+			sessions := NewSessionStore(f.app, nil, zap.NewNop())
+			if tc.stored {
+				require.NoError(t, sessions.SaveSession(ctx, &agent.Session{
+					ID: sessionID, AgentID: "e7-agent", Name: "stored name",
+					Context: map[string]interface{}{"kept": "yes"}, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+				}), "seed the stored row")
+			}
+			outage := &pgOutageSessions{SessionStore: sessions}
+			outage.down.Store(true)
+			cfg := agent.DefaultConfig()
+			cfg.PatternConfig = agent.DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			ag := agent.NewAgent(nil, replyLLM{}, agent.WithConfig(cfg), agent.WithName("e7-agent"),
+				agent.WithMemory(agent.NewMemoryWithStore(outage)), agent.WithEventLog(f.store))
+
+			_, err := ag.Chat(ctx, sessionID, "first")
+			require.Error(t, err, "a turn during the outage fails")
+
+			outage.down.Store(false)
+			resp, err := ag.Chat(ctx, sessionID, "after recovery")
+			require.NoError(t, err, "the first turn after the store recovers runs")
+			require.Equal(t, "answered", resp.Content, "the turn reached the model")
+
+			got, err := sessions.LoadSession(ctx, sessionID)
+			require.NoError(t, err, "the session row is readable by its owner")
+			require.NotNil(t, got, "the session row exists")
+			found := false
+			for _, m := range got.Messages {
+				found = found || m.Content == "after recovery"
+			}
+			require.True(t, found, "the turn's message is stored")
+			if tc.stored {
+				require.Equal(t, "yes", got.Context["kept"], "the stored row was not overwritten by the stand-in")
+			}
+		})
+	}
+}
+
+// pgSaveBlipSessions is the Postgres session store whose next failSaves
+// SaveSession calls fail, and whose CreateSessionIfAbsent fails while
+// createDown is set, as a database that refuses writes for a while does.
+// Reads pass through, so the load of a new session answers "not found".
+type pgSaveBlipSessions struct {
+	*SessionStore
+	failSaves  atomic.Int32
+	createDown atomic.Bool
+}
+
+func (s *pgSaveBlipSessions) SaveSession(ctx context.Context, session *agent.Session) error {
+	if s.failSaves.Add(-1) >= 0 {
+		return errPGDown
+	}
+	return s.SessionStore.SaveSession(ctx, session)
+}
+
+func (s *pgSaveBlipSessions) CreateSessionIfAbsent(ctx context.Context, session *agent.Session) (bool, error) {
+	if s.createDown.Load() {
+		return false, errPGDown
+	}
+	return s.SessionStore.CreateSessionIfAbsent(ctx, session)
+}
+
+// Pre-PR review R2 on Postgres, under the caller's row-security context: the
+// first save of a new session failed, so the session was cached with no row,
+// and with the execution log on every later turn failed on the session lease
+// (its row references the session row). The session is now marked, and the
+// turn creates the row before it takes the lease.
+func TestChat_ExecutionLogNewSessionRecoversFromAFailedFirstSave_Postgres(t *testing.T) {
+	f := newEventLogFixture(t)
+	for _, tc := range []struct {
+		name       string
+		createDown bool // CreateSessionIfAbsent also fails during turn 1
+		turn1Fails bool
+	}{
+		{name: "one failed save"},
+		{name: "every write fails during turn 1", createDown: true, turn1Fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userID := "r2-user-" + uuid.NewString()
+			sessionID := "r2-sess-" + uuid.NewString()
+			ctx := ContextWithUserID(context.Background(), userID)
+			t.Cleanup(func() {
+				_, _ = f.admin.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", sessionID)
+			})
+			sessions := NewSessionStore(f.app, nil, zap.NewNop())
+			blip := &pgSaveBlipSessions{SessionStore: sessions}
+			blip.failSaves.Store(1)
+			blip.createDown.Store(tc.createDown)
+			cfg := agent.DefaultConfig()
+			cfg.PatternConfig = agent.DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			ag := agent.NewAgent(nil, replyLLM{}, agent.WithConfig(cfg), agent.WithName("r2-agent"),
+				agent.WithMemory(agent.NewMemoryWithStore(blip)), agent.WithEventLog(f.store))
+
+			_, err := ag.Chat(ctx, sessionID, "first")
+			if tc.turn1Fails {
+				require.Error(t, err, "turn 1 has no session row and is refused")
+			} else {
+				require.NoError(t, err, "turn 1 runs: the row is created before the lease")
+			}
+
+			// The store accepts writes again.
+			blip.createDown.Store(false)
+			blip.failSaves.Store(0)
+			resp, err := ag.Chat(ctx, sessionID, "second")
+			require.NoError(t, err, "the turn after the failed save runs")
+			require.Equal(t, "answered", resp.Content, "the turn reached the model")
+			_, err = ag.Chat(ctx, sessionID, "third")
+			require.NoError(t, err, "a later turn runs too")
+
+			got, err := sessions.LoadSession(ctx, sessionID)
+			require.NoError(t, err, "the session row is readable by its owner")
+			require.NotNil(t, got, "the session row exists")
+			var contents []string
+			for _, m := range got.Messages {
+				contents = append(contents, m.Content)
+			}
+			require.Contains(t, contents, "second", "the message of the turn after the failed save is stored")
+			require.Contains(t, contents, "third", "the message of the later turn is stored")
+			var owner string
+			require.NoError(t, f.admin.QueryRow(context.Background(),
+				"SELECT user_id FROM sessions WHERE id = $1", sessionID).Scan(&owner), "the row is in the table")
+			require.Equal(t, userID, owner, "the row belongs to the caller")
+		})
+	}
+}
+
+// Pre-PR review round 2, R12 on Postgres, under the caller's row-security
+// context and with no execution log: the first save of a new session failed,
+// so the session had no row for the whole turn. Each message save of that
+// turn failed the foreign key, and the turn's messages were never stored.
+// The turn now creates the row before its first message save.
+func TestChat_NoExecutionLogKeepsTheMessagesOfATurnWhoseFirstSaveFailed_Postgres(t *testing.T) {
+	f := newEventLogFixture(t)
+	userID := "r12-user-" + uuid.NewString()
+	sessionID := "r12-sess-" + uuid.NewString()
+	ctx := ContextWithUserID(context.Background(), userID)
+	t.Cleanup(func() {
+		_, _ = f.admin.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", sessionID)
+	})
+	sessions := NewSessionStore(f.app, nil, zap.NewNop())
+	blip := &pgSaveBlipSessions{SessionStore: sessions}
+	blip.failSaves.Store(1)
+	cfg := agent.DefaultConfig()
+	cfg.PatternConfig = agent.DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	ag := agent.NewAgent(nil, replyLLM{}, agent.WithConfig(cfg), agent.WithName("r12-agent"),
+		agent.WithMemory(agent.NewMemoryWithStore(blip)))
+
+	_, err := ag.Chat(ctx, sessionID, "first")
+	require.NoError(t, err, "turn 1 runs")
+	_, err = ag.Chat(ctx, sessionID, "second")
+	require.NoError(t, err, "turn 2 runs")
+
+	got, err := sessions.LoadSession(ctx, sessionID)
+	require.NoError(t, err, "the session row is readable by its owner")
+	require.NotNil(t, got, "the session row exists")
+	var stored []string
+	for _, m := range got.Messages {
+		stored = append(stored, m.Role+":"+m.Content)
+	}
+	require.Equal(t, []string{"user:first", "assistant:answered", "user:second", "assistant:answered"}, stored,
+		"the stored messages must be those of both turns")
+	var owner string
+	require.NoError(t, f.admin.QueryRow(context.Background(),
+		"SELECT user_id FROM sessions WHERE id = $1", sessionID).Scan(&owner), "the row is in the table")
+	require.Equal(t, userID, owner, "the row belongs to the caller")
+}
+
+// CreateSessionIfAbsent inserts a missing row for the caller and leaves an
+// existing row unchanged, under row security.
+func TestSessionStore_CreateSessionIfAbsent_Postgres(t *testing.T) {
+	f := newEventLogFixture(t)
+	sessions := NewSessionStore(f.app, nil, zap.NewNop())
+	ctx, sessionID := f.session(t) // seeded row, owned by ctx's user
+	_, err := f.admin.Exec(context.Background(), "UPDATE sessions SET name = 'kept' WHERE id = $1", sessionID)
+	require.NoError(t, err)
+
+	created, err := sessions.CreateSessionIfAbsent(ctx, &agent.Session{ID: sessionID, AgentID: "other", Context: map[string]interface{}{}, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+	require.NoError(t, err, "an existing row is not an error")
+	require.False(t, created, "nothing was inserted over the existing row")
+	got, err := sessions.LoadSession(ctx, sessionID)
+	require.NoError(t, err)
+	require.Equal(t, "kept", got.Name, "the existing row is unchanged")
+	require.Equal(t, "agent-1", got.AgentID, "the existing row's agent is unchanged")
+
+	newID := "e7-new-" + uuid.NewString()
+	t.Cleanup(func() { _, _ = f.admin.Exec(context.Background(), "DELETE FROM sessions WHERE id = $1", newID) })
+	created, err = sessions.CreateSessionIfAbsent(ctx, &agent.Session{ID: newID, AgentID: "a", Context: map[string]interface{}{}, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+	require.NoError(t, err, "a missing row is created")
+	require.True(t, created, "the row was inserted")
+	exists, err := sessions.SessionExists(ctx, newID)
+	require.NoError(t, err)
+	require.True(t, exists, "the caller sees the new row")
 }
