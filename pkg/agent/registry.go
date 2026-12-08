@@ -789,7 +789,7 @@ func (r *Registry) dropStoredConfigLocked(name string) bool {
 // failure of the file is not about it.
 func (r *Registry) recordSourceFile(ctx context.Context, file string, loaded, alsoDeclared []string) {
 	key := r.sourceFileKey(file)
-	keep := make(map[string]bool, len(loaded)+len(alsoDeclared))
+	keep := make(map[string]bool, len(loaded))
 	for _, name := range loaded {
 		keep[name] = true
 	}
