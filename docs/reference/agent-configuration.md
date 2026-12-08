@@ -555,7 +555,16 @@ Under `spec.memory` (k8s-style) or `agent.memory` (legacy).
 Single-agent lifecycle RPCs (`CreateAgentFromConfig`, `GetAgent`, `StartAgent`,
 `StopAgent`, and `ReloadAgent`) return `AgentInfo.config` with a nonempty
 `memory.dsn` replaced by `[REDACTED]`; the HTTP gateway exposes the same
-redacted `AgentInfo`. `ListAgents` omits `config` entirely. Agent YAML is
+redacted `AgentInfo`. `ListAgents` omits `config` entirely.
+
+Every `AgentInfo`, including each `ListAgents` entry, carries the model the
+agent runs on: `effective_llm_provider`, `effective_llm_model` and, when the
+model is in the catalog, `effective_llm_display_name` (for example
+`Claude Opus 5.5 (Bedrock, global)`). These are set even when the agent has no
+`llm:` block and inherits the server's default model, where `config.llm` is
+empty. The TUI shows them in the splash, the sidebar and the agent picker.
+
+Agent YAML is
 environment-expanded before loading; arbitrary fields such as `system_prompt`
 and metadata are not secret-filtered, so do not embed credentials there.
 

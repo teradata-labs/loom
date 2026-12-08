@@ -1904,3 +1904,44 @@ func Lookup(provider, modelID string) *loomv1.ModelInfo {
 	}
 	return nil
 }
+
+// DisplayName returns the catalog's human-readable name for a provider's
+// model (e.g. "Claude Opus 5.5 (Bedrock, global)"), or "" when the model is
+// not catalogued. Callers that must show something fall back to the raw ID.
+func DisplayName(provider, modelID string) string {
+	if provider == "" || modelID == "" {
+		return ""
+	}
+	if m := Lookup(NormalizeProvider(provider), modelID); m != nil {
+		return m.GetName()
+	}
+	return ""
+}
+
+// SupportsVision reports whether a catalogued model accepts image input.
+// known is false when the model is not in the catalog, so callers can let
+// the provider decide instead of refusing on a guess.
+func SupportsVision(provider, modelID string) (vision, known bool) {
+	m := Lookup(NormalizeProvider(provider), modelID)
+	if m == nil {
+		return false, false
+	}
+	for _, c := range m.GetCapabilities() {
+		if c == "vision" {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// Label is the text a UI shows for a model: the catalog name when there is
+// one, otherwise "provider/model", otherwise the bare model ID.
+func Label(provider, modelID string) string {
+	if name := DisplayName(provider, modelID); name != "" {
+		return name
+	}
+	if provider != "" && modelID != "" {
+		return provider + "/" + modelID
+	}
+	return modelID
+}

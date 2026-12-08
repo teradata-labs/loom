@@ -4307,6 +4307,18 @@
           "type": "string",
           "format": "int64",
           "title": "Timestamp when agent was last updated (Unix seconds)"
+        },
+        "effectiveLlmProvider": {
+          "type": "string",
+          "description": "Provider of the LLM the agent runs on right now (e.g. \"bedrock\").\nUnlike config.llm, which is empty when the agent inherits the server's\ndefault model, this is always the effective provider. Empty only when the\nagent has no LLM."
+        },
+        "effectiveLlmModel": {
+          "type": "string",
+          "description": "Model ID of the LLM the agent runs on right now\n(e.g. \"global.anthropic.claude-opus-5-5\"). Same rules as\neffective_llm_provider."
+        },
+        "effectiveLlmDisplayName": {
+          "type": "string",
+          "description": "Human-readable model name from the model catalog\n(e.g. \"Claude Opus 5.5 (Bedrock, global)\"). Empty when the model is not in\nthe catalog; clients then show effective_llm_model."
         }
       },
       "description": "AgentInfo provides information about an agent instance."

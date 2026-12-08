@@ -94,3 +94,15 @@ func TestNewCoordinatorAdapterInitializesAccumulator(t *testing.T) {
 	require.NotNil(t, ca.sessionAccum)
 	assert.Empty(t, ca.sessionAccum)
 }
+
+func TestModelLabel(t *testing.T) {
+	tests := []struct{ display, provider, model, want string }{
+		{"Claude Opus 5.5 (Bedrock, global)", "bedrock", "global.anthropic.claude-opus-5-5", "Claude Opus 5.5 (Bedrock, global)"},
+		{"", "bedrock", "global.anthropic.claude-opus-5-5", "Claude Opus 5.5 (Bedrock, global)"},
+		{"", "bedrock", "global.anthropic.claude-sonnet-5-5", "bedrock/global.anthropic.claude-sonnet-5-5"},
+		{"", "", "", ""},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, modelLabel(tt.display, tt.provider, tt.model))
+	}
+}

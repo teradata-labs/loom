@@ -80,3 +80,30 @@ func TestBedrockClaudeTwins_PricingUnchanged(t *testing.T) {
 		assert.InDelta(t, famOut, out, 1e-9, "%s output price", tw.id)
 	}
 }
+
+func TestDisplayNameAndSupportsVision(t *testing.T) {
+	tests := []struct {
+		name, provider, model, wantName string
+		wantVision, wantKnown           bool
+	}{
+		{"bedrock opus 5.5", "bedrock", "global.anthropic.claude-opus-5-5", "Claude Opus 5.5 (Bedrock, global)", true, true},
+		{"first-party", "anthropic", "claude-opus-5-5", "Claude Opus 5.5", true, true},
+		{"uncatalogued", "bedrock", "global.anthropic.claude-sonnet-5-5", "", false, false},
+		{"empty", "", "", "", false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.wantName, DisplayName(tt.provider, tt.model))
+			v, k := SupportsVision(tt.provider, tt.model)
+			assert.Equal(t, tt.wantVision, v)
+			assert.Equal(t, tt.wantKnown, k)
+		})
+	}
+}
+
+func TestLabel(t *testing.T) {
+	assert.Equal(t, "Claude Opus 5.5 (Bedrock, global)", Label("bedrock", "global.anthropic.claude-opus-5-5"))
+	assert.Equal(t, "bedrock/global.anthropic.claude-sonnet-5-5", Label("bedrock", "global.anthropic.claude-sonnet-5-5"))
+	assert.Equal(t, "some-model", Label("", "some-model"))
+	assert.Equal(t, "", Label("", ""))
+}

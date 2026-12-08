@@ -1062,13 +1062,15 @@ func (s *MultiAgentServer) ListAgents(ctx context.Context, req *loomv1.ListAgent
 			metadata["description"] = ag.GetDescription()
 		}
 
-		agents = append(agents, &loomv1.AgentInfo{
+		info := &loomv1.AgentInfo{
 			Id:             id,
 			Name:           ag.GetName(),
 			Status:         "running",
 			ActiveSessions: activeSessions,
 			Metadata:       metadata,
-		})
+		}
+		setEffectiveLLM(info, ag.GetLLMProviderName(), ag.GetLLMModel())
+		agents = append(agents, info)
 	}
 
 	return &loomv1.ListAgentsResponse{

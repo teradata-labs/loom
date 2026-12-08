@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/llm/catalog"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -92,8 +93,21 @@ func (s *MultiAgentServer) buildAgentInfo(ag *agent.Agent, agentID string, state
 		info.Config = s.registry.GetConfig(ag.GetName())
 	}
 	info.Config = redactAgentConfig(info.Config)
+	setEffectiveLLM(info, ag.GetLLMProviderName(), ag.GetLLMModel())
 
 	return info
+}
+
+// setEffectiveLLM reports the model the agent actually runs on. config.llm is
+// empty for an agent that inherits the server's default model, so clients
+// cannot learn the model from the config alone.
+func setEffectiveLLM(info *loomv1.AgentInfo, provider, model string) {
+	info.EffectiveLlmProvider = provider
+	info.EffectiveLlmModel = model
+	if provider == "" || model == "" {
+		return
+	}
+	info.EffectiveLlmDisplayName = catalog.DisplayName(provider, model)
 }
 
 func redactAgentConfig(config *loomv1.AgentConfig) *loomv1.AgentConfig {

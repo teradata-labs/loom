@@ -27,6 +27,7 @@ import (
 	"github.com/teradata-labs/loom/internal/message"
 	"github.com/teradata-labs/loom/internal/pubsub"
 	"github.com/teradata-labs/loom/internal/session"
+	"github.com/teradata-labs/loom/pkg/llm/catalog"
 	"github.com/teradata-labs/loom/pkg/metaagent"
 	"github.com/teradata-labs/loom/pkg/tui/client"
 )
@@ -459,10 +460,14 @@ func (c *CoordinatorAdapter) ListAgents(ctx context.Context) ([]agent.AgentInfo,
 			Name:   info.Name,
 			Status: info.Status,
 		}
-		// Extract model info from agent config if available
+		// The effective model is set even for agents that inherit the
+		// server default (their config.llm is empty).
+		ai.Provider = info.GetEffectiveLlmProvider()
+		ai.Model = info.GetEffectiveLlmModel()
+		ai.ModelInfo = modelLabel(info.GetEffectiveLlmDisplayName(), ai.Provider, ai.Model)
 		if cfg := info.GetConfig(); cfg != nil {
-			if llm := cfg.GetLlm(); llm != nil && llm.GetProvider() != "" {
-				ai.ModelInfo = llm.GetProvider() + "/" + llm.GetModel()
+			if llm := cfg.GetLlm(); ai.ModelInfo == "" && llm != nil && llm.GetProvider() != "" {
+				ai.ModelInfo = modelLabel("", llm.GetProvider(), llm.GetModel())
 			}
 			// Count role-specific LLM overrides
 			for _, roleLLM := range []*loomv1.LLMConfig{
@@ -493,4 +498,13 @@ type AgentBusyError struct{}
 
 func (e *AgentBusyError) Error() string {
 	return "agent is busy, please wait..."
+}
+
+// modelLabel prefers the server's catalog display name and otherwise builds
+// one the same way the server would.
+func modelLabel(displayName, provider, model string) string {
+	if displayName != "" {
+		return displayName
+	}
+	return catalog.Label(provider, model)
 }

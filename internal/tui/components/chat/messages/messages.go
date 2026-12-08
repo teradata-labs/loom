@@ -25,10 +25,12 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/uuid"
+
 	"github.com/teradata-labs/loom/internal/ordered"
+	"github.com/teradata-labs/loom/pkg/llm/catalog"
 
 	"github.com/atotto/clipboard"
-	"github.com/teradata-labs/loom/internal/config"
+
 	"github.com/teradata-labs/loom/internal/message"
 	"github.com/teradata-labs/loom/internal/tui/components/anim"
 	"github.com/teradata-labs/loom/internal/tui/components/core"
@@ -494,14 +496,8 @@ func (m *assistantSectionModel) View() string {
 	// Use agent name if available, otherwise fall back to model name
 	agentName := m.message.AgentID
 	if agentName == "" {
-		model := config.Get().GetModel()
-		if model == nil || (m.message.Model != "" && model.Model != m.message.Model) {
-			// This means the model is not configured anymore
-			model = &config.Model{
-				Name: m.message.Model,
-			}
-		}
-		agentName = model.Name
+		// Name the model that produced the message, never a client default.
+		agentName = catalog.Label(m.message.Provider, m.message.Model)
 	} else if len(agentName) == 36 && strings.Count(agentName, "-") == 4 {
 		// Check if it's a UUID format (8-4-4-4-12 with dashes = 36 chars, 4 dashes)
 		// For workflow sub-agents, show "workflow coordinator" instead of the UUID

@@ -24,8 +24,13 @@ type AgentInfo struct {
 	ID           string
 	Name         string
 	Status       string
-	ModelInfo    string // Primary model display string (e.g., "anthropic/claude-sonnet-4")
+	ModelInfo    string // Primary model display string (e.g., "Claude Opus 5.5 (Bedrock, global)")
 	RoleLLMCount int    // Number of role-specific LLM overrides configured (0-4)
+	// Provider and Model are the LLM the agent runs on (AgentInfo's
+	// effective_llm_* fields), set even when the agent inherits the server
+	// default model.
+	Provider string
+	Model    string
 }
 
 // Coordinator defines the agent coordinator interface.

@@ -2203,6 +2203,22 @@ message AgentInfo {
 
   // Timestamp when agent was last updated (Unix seconds)
   int64 updated_at = 11;
+
+  // Provider of the LLM the agent runs on right now (e.g. "bedrock").
+  // Unlike config.llm, which is empty when the agent inherits the server's
+  // default model, this is always the effective provider. Empty only when the
+  // agent has no LLM.
+  string effective_llm_provider = 12;
+
+  // Model ID of the LLM the agent runs on right now
+  // (e.g. "global.anthropic.claude-opus-5-5"). Same rules as
+  // effective_llm_provider.
+  string effective_llm_model = 13;
+
+  // Human-readable model name from the model catalog
+  // (e.g. "Claude Opus 5.5 (Bedrock, global)"). Empty when the model is not in
+  // the catalog; clients then show effective_llm_model.
+  string effective_llm_display_name = 14;
 }
 
 // ListAgentsRequest lists all agents.

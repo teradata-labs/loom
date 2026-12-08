@@ -6135,9 +6135,22 @@ type AgentInfo struct {
 	// Timestamp when agent was created (Unix seconds)
 	CreatedAt int64 `protobuf:"varint,10,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	// Timestamp when agent was last updated (Unix seconds)
-	UpdatedAt     int64 `protobuf:"varint,11,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	UpdatedAt int64 `protobuf:"varint,11,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	// Provider of the LLM the agent runs on right now (e.g. "bedrock").
+	// Unlike config.llm, which is empty when the agent inherits the server's
+	// default model, this is always the effective provider. Empty only when the
+	// agent has no LLM.
+	EffectiveLlmProvider string `protobuf:"bytes,12,opt,name=effective_llm_provider,json=effectiveLlmProvider,proto3" json:"effective_llm_provider,omitempty"`
+	// Model ID of the LLM the agent runs on right now
+	// (e.g. "global.anthropic.claude-opus-5-5"). Same rules as
+	// effective_llm_provider.
+	EffectiveLlmModel string `protobuf:"bytes,13,opt,name=effective_llm_model,json=effectiveLlmModel,proto3" json:"effective_llm_model,omitempty"`
+	// Human-readable model name from the model catalog
+	// (e.g. "Claude Opus 5.5 (Bedrock, global)"). Empty when the model is not in
+	// the catalog; clients then show effective_llm_model.
+	EffectiveLlmDisplayName string `protobuf:"bytes,14,opt,name=effective_llm_display_name,json=effectiveLlmDisplayName,proto3" json:"effective_llm_display_name,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *AgentInfo) Reset() {
@@ -6245,6 +6258,27 @@ func (x *AgentInfo) GetUpdatedAt() int64 {
 		return x.UpdatedAt
 	}
 	return 0
+}
+
+func (x *AgentInfo) GetEffectiveLlmProvider() string {
+	if x != nil {
+		return x.EffectiveLlmProvider
+	}
+	return ""
+}
+
+func (x *AgentInfo) GetEffectiveLlmModel() string {
+	if x != nil {
+		return x.EffectiveLlmModel
+	}
+	return ""
+}
+
+func (x *AgentInfo) GetEffectiveLlmDisplayName() string {
+	if x != nil {
+		return x.EffectiveLlmDisplayName
+	}
+	return ""
 }
 
 // ListAgentsRequest lists all agents.
@@ -12206,7 +12240,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x12CreateAgentRequest\x12,\n" +
 	"\x06config\x18\x01 \x01(\v2\x14.loom.v1.AgentConfigR\x06config\x12\x1f\n" +
 	"\vconfig_path\x18\x02 \x01(\tR\n" +
-	"configPath\"\xbb\x03\n" +
+	"configPath\"\xde\x04\n" +
 	"\tAgentInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x16\n" +
@@ -12221,7 +12255,10 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"created_at\x18\n" +
 	" \x01(\x03R\tcreatedAt\x12\x1d\n" +
 	"\n" +
-	"updated_at\x18\v \x01(\x03R\tupdatedAt\x1a;\n" +
+	"updated_at\x18\v \x01(\x03R\tupdatedAt\x124\n" +
+	"\x16effective_llm_provider\x18\f \x01(\tR\x14effectiveLlmProvider\x12.\n" +
+	"\x13effective_llm_model\x18\r \x01(\tR\x11effectiveLlmModel\x12;\n" +
+	"\x1aeffective_llm_display_name\x18\x0e \x01(\tR\x17effectiveLlmDisplayName\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"t\n" +

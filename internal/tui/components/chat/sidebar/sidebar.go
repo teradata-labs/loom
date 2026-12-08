@@ -36,6 +36,7 @@ import (
 	"github.com/teradata-labs/loom/internal/tui/styles"
 	"github.com/teradata-labs/loom/internal/tui/util"
 	"github.com/teradata-labs/loom/internal/version"
+	"github.com/teradata-labs/loom/pkg/llm/catalog"
 )
 
 var debugLog *log.Logger
@@ -62,8 +63,10 @@ type AgentInfo struct {
 	ID           string
 	Name         string
 	Status       string
-	ModelInfo    string // Primary model (e.g., "anthropic/claude-sonnet-4")
+	ModelInfo    string // Primary model label (e.g., "Claude Opus 5.5 (Bedrock, global)")
 	RoleLLMCount int    // Number of role-specific LLM overrides (0-4)
+	Provider     string // Effective LLM provider (e.g., "bedrock")
+	Model        string // Effective LLM model ID
 }
 
 // AgentsListMsg contains the list of available agents
@@ -666,21 +669,22 @@ func (s *sidebarCmp) currentModelBlock() string {
 
 	if s.session.Model != "" {
 		// Best source: actual model reported in LLM cost info
-		if s.session.Provider != "" {
-			modelDisplayName = s.session.Provider + "/" + s.session.Model
-		} else {
-			modelDisplayName = s.session.Model
-		}
-	} else if s.activeProvider != "" {
-		// Second: active provider name from ListProviders RPC (e.g., "gemini-flash")
-		modelDisplayName = s.activeProvider
-	} else if s.currentAgent != "" {
-		// Third: agent's configured model from the agents list
+		// The catalog name ("Claude Opus 5.5 (Bedrock, global)") reads better
+		// than a raw profile ID and wraps at spaces instead of mid-word.
+		modelDisplayName = catalog.Label(s.session.Provider, s.session.Model)
+	} else {
+		// Second: the current agent's effective model from the agents list.
+		// The server reports it even when the agent inherits the default
+		// model, and it follows a provider switch.
 		for _, ag := range s.agents {
-			if ag.ID == s.currentAgent && ag.ModelInfo != "" {
+			if (ag.ID == s.currentAgent || ag.Name == s.currentAgent) && ag.ModelInfo != "" {
 				modelDisplayName = ag.ModelInfo
 				break
 			}
+		}
+		// Third: the active provider-pool entry name (e.g., "gemini-flash").
+		if modelDisplayName == "" && s.activeProvider != "" {
+			modelDisplayName = s.activeProvider
 		}
 	}
 

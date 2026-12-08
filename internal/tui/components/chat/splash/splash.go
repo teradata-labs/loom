@@ -41,6 +41,10 @@ type Splash interface {
 	// SetAgentInfo sets the current agent ID and name for display
 	SetAgentInfo(agentID, agentName string)
 
+	// SetModelLabel sets the current agent's model, as the server reports it.
+	// The model line stays hidden until it is set.
+	SetModelLabel(label string)
+
 	// Showing API key input
 	IsShowingAPIKey() bool
 
@@ -77,6 +81,7 @@ type splashCmp struct {
 	logoRendered  string
 	agentID       string
 	agentName     string
+	modelLabel    string
 }
 
 func New() Splash {
@@ -224,14 +229,21 @@ func (s *splashCmp) cwd() string {
 	return home.Short(config.Get().WorkingDir())
 }
 
+// SetModelLabel implements Splash.
+func (s *splashCmp) SetModelLabel(label string) {
+	s.modelLabel = label
+}
+
+// currentModelBlock shows the model the server reports for the current agent.
+// It used to read a client-side stub that always said "Claude Sonnet 4"
+// whatever the agent ran on; until the server answers it shows nothing.
 func (s *splashCmp) currentModelBlock() string {
-	model := config.Get().GetModel()
-	if model == nil {
+	if s.modelLabel == "" {
 		return ""
 	}
 	t := styles.CurrentTheme()
 	modelIcon := t.S().Base.Foreground(t.FgSubtle).Render(styles.ModelIcon)
-	modelName := t.S().Text.Render(model.Name)
+	modelName := t.S().Text.Render(s.modelLabel)
 	return lipgloss.JoinHorizontal(lipgloss.Left, modelIcon, " ", modelName)
 }
 

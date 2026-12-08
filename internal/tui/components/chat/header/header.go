@@ -123,12 +123,9 @@ func (h *header) details(availWidth int) string {
 		percentage := (float64(h.session.ContextTokensUsed) / float64(h.session.ContextTokensMax)) * 100
 		formattedPercentage := s.Muted.Render(fmt.Sprintf("%d%%", int(percentage)))
 		parts = append(parts, formattedPercentage)
-	} else if model := config.Get().GetModelByType(config.SelectedModelTypeLarge); model != nil && model.ContextWindow > 0 {
-		totalTokens := h.session.CompletionTokens + h.session.PromptTokens
-		percentage := (float64(totalTokens) / float64(model.ContextWindow)) * 100
-		formattedPercentage := s.Muted.Render(fmt.Sprintf("%d%%", int(percentage)))
-		parts = append(parts, formattedPercentage)
 	}
+	// Without a server-reported window there is no honest percentage to show:
+	// the old fallback divided by a client stub's 200K, wrong for 1M models.
 
 	const keystroke = "ctrl+d"
 	if h.detailsOpen {

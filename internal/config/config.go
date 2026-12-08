@@ -130,14 +130,6 @@ type SelectedModel struct {
 // Providers returns available model providers.
 var Providers = []string{"anthropic", "bedrock", "bedrock-mantle", "ollama"}
 
-// Models returns the model list.
-func (c *Config) Models() []Model {
-	return []Model{
-		{Provider: "anthropic", Model: "claude-sonnet-4-20250514", Name: "Claude Sonnet 4", ContextWindow: 200000},
-		{Provider: "anthropic", Model: "claude-opus-4-20250514", Name: "Claude Opus 4", ContextWindow: 200000},
-	}
-}
-
 // GlobalConfigData holds global config information.
 type GlobalConfigData struct {
 	ConfigDir string
@@ -164,23 +156,9 @@ func (c *Config) Agents() map[AgentType]Agent {
 	}
 }
 
-// GetModelByType returns the model for a given type.
-func (c *Config) GetModelByType(modelType SelectedModelType) *Model {
-	return &Model{
-		Provider:               "anthropic",
-		Model:                  "claude-sonnet-4-20250514",
-		Name:                   "Claude Sonnet 4",
-		ContextWindow:          200000,
-		DefaultReasoningEffort: "medium",
-		ReasoningLevels:        []string{"low", "medium", "high"},
-		SupportsReasoning:      true,
-	}
-}
-
-// GetModel returns the current model configuration.
-func (c *Config) GetModel() *Model {
-	return c.GetModelByType(SelectedModelTypeLarge)
-}
+// There is deliberately no client-side "current model": the TUI shows the
+// model the server reports for the agent (AgentInfo.effective_llm_*). A stub
+// here used to return "Claude Sonnet 4" whatever the agent ran on.
 
 // LSPConfig represents LSP configuration.
 type LSPConfig struct {

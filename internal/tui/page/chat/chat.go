@@ -57,6 +57,7 @@ import (
 	"github.com/teradata-labs/loom/internal/tui/styles"
 	"github.com/teradata-labs/loom/internal/tui/util"
 	"github.com/teradata-labs/loom/internal/version"
+	"github.com/teradata-labs/loom/pkg/llm/catalog"
 	"github.com/teradata-labs/loom/pkg/metaagent"
 )
 
@@ -142,6 +143,9 @@ func agentListRefreshCmd() tea.Cmd {
 }
 
 type chatPage struct {
+	// agents is the latest agents list, for the current agent's model.
+	agents []sidebar.AgentInfo
+
 	width, height               int
 	detailsWidth, detailsHeight int
 	app                         *app.App
@@ -497,6 +501,8 @@ func (p *chatPage) Update(msg tea.Msg) (util.Model, tea.Cmd) {
 			util.ReportInfo(fmt.Sprintf("Switched to provider: %s", msg.providerName)),
 		)
 	case sidebar.AgentsListMsg:
+		p.agents = msg.Agents
+		p.splash.SetModelLabel(currentAgentModel(msg.Agents, p.currentAgentID))
 		u, cmd := p.sidebar.Update(msg)
 		p.sidebar = u.(sidebar.Sidebar)
 		cmds = append(cmds, cmd)
@@ -745,16 +751,14 @@ func (p *chatPage) Update(msg tea.Msg) (util.Model, tea.Cmd) {
 				p.splash = u.(splash.Splash)
 				return p, cmd
 			}
-			_ = config.Get().Agents() // Ensure config is initialized
-			model := config.Get().GetModelByType(config.SelectedModelTypeLarge)
-			if model == nil {
-				return p, util.ReportWarn("No model configured yet")
+			if ag, ok := findAgent(p.agents, p.currentAgentID); ok {
+				// Refuse only when the catalog knows the model takes no images;
+				// for an uncatalogued model the provider decides.
+				if vision, known := catalog.SupportsVision(ag.Provider, ag.Model); known && !vision {
+					return p, util.ReportWarn("File attachments are not supported by the current model: " + ag.ModelInfo)
+				}
 			}
-			if model.SupportsImages {
-				return p, util.CmdHandler(commands.OpenFilePickerMsg{})
-			} else {
-				return p, util.ReportWarn("File attachments are not supported by the current model: " + model.Name)
-			}
+			return p, util.CmdHandler(commands.OpenFilePickerMsg{})
 		case key.Matches(msg, p.keyMap.Tab):
 			// Tab always changes focus between panes (editor -> chat/splash -> sidebar -> editor)
 			// Use arrow keys to navigate within the sidebar
@@ -1821,6 +1825,8 @@ func (p *chatPage) fetchAgentsList() tea.Cmd {
 				Status:       info.Status,
 				ModelInfo:    info.ModelInfo,
 				RoleLLMCount: info.RoleLLMCount,
+				Provider:     info.Provider,
+				Model:        info.Model,
 			}
 		}
 
@@ -2120,4 +2126,22 @@ func extractErrorTitle(errStr string) string {
 		}
 	}
 	return errStr
+}
+
+// currentAgentModel returns the model label of the agent the page is on. The
+// page may hold the agent's ID or, when launched with --thread <name>, its
+// name, so both are matched.
+func currentAgentModel(agents []sidebar.AgentInfo, current string) string {
+	ag, _ := findAgent(agents, current)
+	return ag.ModelInfo
+}
+
+// findAgent finds the agent by ID or by name (see currentAgentModel).
+func findAgent(agents []sidebar.AgentInfo, current string) (sidebar.AgentInfo, bool) {
+	for _, ag := range agents {
+		if ag.ID == current || ag.Name == current {
+			return ag, true
+		}
+	}
+	return sidebar.AgentInfo{}, false
 }
