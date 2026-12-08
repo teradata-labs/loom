@@ -96,7 +96,7 @@ prompts:
 
       **Parameters:**
       - action: "update_agent"
-      - name: agent name (filename without .yaml)
+      - name: agent name (filename without .yaml; see Name Rule)
       - config: JSON object with full agent configuration
 
       ### update_workflow - Update existing workflow configuration
@@ -104,7 +104,7 @@ prompts:
 
       **Parameters:**
       - action: "update_workflow"
-      - name: workflow name (filename without .yaml)
+      - name: workflow name (filename without .yaml; see Name Rule)
       - config: JSON object with full workflow configuration
 
       ## Simple Actions (Backward Compatible)
@@ -113,7 +113,7 @@ prompts:
       **Parameters:**
       - action: "read"
       - type: "agent" or "workflow"
-      - name: config name
+      - name: config name (see Name Rule)
 
       ### list - List all agents or workflows
       **Parameters:**
@@ -130,7 +130,25 @@ prompts:
       **Parameters:**
       - action: "delete"
       - type: "agent" or "workflow"
-      - name: config name
+      - name: config name (see Name Rule)
+
+      ## Name Rule
+
+      Each name is one plain file name in its folder:
+      $LOOM_DATA_DIR/<agents|workflows|skills>/<name>.yaml. The rule applies to
+      metadata.name in a config, to the "name" parameter, to "workflow_name",
+      to each value of "agent_name_overrides", and to each agent_id in a workflow.
+      - The name is not empty, and is not "." or "..".
+      - The name has no "/", no "\" and no NUL. A folder in the name is refused:
+        "team/foo" is not a name.
+      - ":" is allowed between parts that are not empty ("research-report:researcher").
+        A part is not "." or "..". On Windows a part is not a device name (CON, NUL, COM1, ...).
+      - A name can end with .yaml or .yml. If it does not, .yaml is added.
+      - create_*, update_*, apply_preset and apply_template also refuse a name whose
+        file is a symbolic link to a file outside the folder.
+
+      A refused name returns INVALID_PARAMS, and nothing is written. Use a different
+      name; the same name is refused again.
 
       ## Workflow Pattern Types
 
@@ -161,6 +179,7 @@ prompts:
       **Common Errors:**
       - INVALID_FIELD: Using "role" instead of "agent_id" in workflows
       - INVALID_AGENT_REFERENCE: Workflow references non-existent agent
+      - INVALID_PARAMS: A required parameter is missing, or a name is not one plain file name (see Name Rule)
       - MISSING_FIELD: Required field not provided
       - CONVERSION_ERROR: JSON structure invalid
       - VALIDATION_ERROR: YAML syntax error
@@ -196,9 +215,9 @@ prompts:
       ## Security
 
       - Tool restricted to weaver and guide meta-agents only
-      - Guide agent is READ-ONLY (list and read actions only)
-      - File paths validated and sandboxed to $LOOM_DATA_DIR
-      - No arbitrary file system access
+      - Guide agent is READ-ONLY (list, read, presets and templates actions only)
+      - Each file is one plain file name in $LOOM_DATA_DIR/agents, workflows or skills (see Name Rule)
+      - A name with a folder in it, or an absolute path, is refused with INVALID_PARAMS
 
       ## Migration from Old API
 
