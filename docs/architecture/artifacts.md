@@ -1327,8 +1327,8 @@ read: the owner keeps the session-filtered view, and `Weave`, `StreamWeave`,
 `CompactSession`, `ResumeSession` and `ResolveExecutionGap` answer the owner
 `UNAVAILABLE` and not `NOT_FOUND` (`MultiAgentServer.findSessionOwner`).
 
-Only the Postgres store needs this, and so only it implements the capability.
-SQLite hard-deletes sessions and its `artifacts.session_id` foreign key is
+Only the Postgres store needs the check for a deleted session. SQLite
+hard-deletes sessions and its `artifacts.session_id` foreign key is
 `ON DELETE CASCADE`, so a deleted session's artifacts are already gone — there is
 nothing to be locked out of. The two backends therefore answer the same request
 differently in *shape*: with enforcement on, scoping to a deleted session yields
