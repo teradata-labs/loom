@@ -400,6 +400,15 @@ jobs:
 
           echo "✅ Shuttle builtin package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Run fuzz tests (orchestration package)
+        run: |
+          set -euo pipefail
+          go test -tags fts5 -run=^$ -fuzz='^FuzzResolveArgs$' -fuzztime=30s ./pkg/orchestration
+          go test -tags fts5 -run=^$ -fuzz='^FuzzLoadStateMachineYAML$' -fuzztime=30s ./pkg/orchestration
+          go test -tags fts5 -run=^$ -fuzz='^FuzzCheckStateMachineSpec$' -fuzztime=30s ./pkg/orchestration/workflowdef
+
+          echo "✅ Orchestration package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Run fuzz tests with hawk (observability privacy)
         run: |
           set -euo pipefail

@@ -69,9 +69,16 @@ type wantBody struct {
 	forkOf       string
 	tool         string
 	params       map[string]string
-	delegate     *wantDelegate
-	vocab        []string
-	gate         *loomv1.HITLGate
+	// args are a tool's typed arguments, as the loader holds them: a number
+	// is a float64 and a binding is its mapping. outputVar is the run
+	// variable that keeps the tool's output.
+	args      map[string]interface{}
+	outputVar string
+	// status says the tool state routes on its status (route_on: status).
+	status   bool
+	delegate *wantDelegate
+	vocab    []string
+	gate     *loomv1.HITLGate
 }
 
 // wantMachine is the whole expected content of one fixture.
@@ -182,6 +189,34 @@ var machineFixtures = map[string]wantMachine{
 		unrouted: [][2]string{{"BUILD", "needs-person"}, {"ACCEPT", "needs-person"}, {"SIGN_OFF", "needs-person"}},
 	},
 
+	"lookup": {
+		entry:     "FIND",
+		terminals: []string{"DONE", "FAILED"},
+		bodies: map[string]wantBody{
+			"FIND": {tool: "find-customer"},
+			"LOOKUP": {tool: "query-orders", outputVar: "orders", status: true, args: map[string]interface{}{
+				"sql":    "select id, total from orders where customer_id = ? and region = ?",
+				"params": []interface{}{map[string]interface{}{"$var": "customer_id", "$as": "number"}, map[string]interface{}{"$var": "region"}},
+				"limit":  50.0,
+			}},
+			"REVIEW": {tool: "review-orders", args: map[string]interface{}{
+				"orders":   map[string]interface{}{"$var": "orders"},
+				"customer": map[string]interface{}{"$var": "customer_id", "$as": "number"},
+			}},
+			"REPORT": {tool: "report-failure", params: map[string]string{"reason": "{loom_message}"}},
+		},
+		routes: map[[2]string]wantEdge{
+			{"FIND", "found"}:      {target: "LOOKUP"},
+			{"LOOKUP", "ok"}:       {target: "REVIEW"},
+			{"LOOKUP", "error"}:    {target: "REPORT"},
+			{"REVIEW", "reviewed"}: {target: "DONE"},
+			{"REPORT", "reported"}: {target: "FAILED"},
+		},
+		// REVIEW routes on its signal, so a word its route does not name
+		// stops the walk. LOOKUP routes on its status, and stops on no word.
+		unrouted: [][2]string{{"REVIEW", "needs-person"}},
+	},
+
 	"fanout": {
 		entry:          "SPLIT",
 		maxTransitions: 40,
@@ -223,6 +258,8 @@ var machineFixtures = map[string]wantMachine{
 
 // walkedFixtures are the machines testdata/walks has walks for. fanout is
 // loader coverage only: walking it needs a named child and a person at a gate.
+// lookup has no written walk: a walk answers each tool with a signal word, and
+// lookup's tool returns rows or fails. lookup_fixture_test.go walks it.
 var walkedFixtures = []string{"batch", "release", "review"}
 
 // loadMachineFixture loads testdata/machines/<name>.yaml through the same

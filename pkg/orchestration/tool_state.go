@@ -17,25 +17,30 @@ package orchestration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
 // Reserved parameters the engine supplies to every tool call it makes, so a
 // tool knows where it is running and what the state before it handed forward.
+// The names are workflowdef's (the same values): a check of the definition
+// reads them there.
 const (
-	ParamDir     = "loom_dir"
-	ParamState   = "loom_state"
-	ParamSignal  = "loom_signal"
-	ParamMessage = "loom_message"
+	ParamDir     = workflowdef.ParamDir
+	ParamState   = workflowdef.ParamState
+	ParamSignal  = workflowdef.ParamSignal
+	ParamMessage = workflowdef.ParamMessage
 	// ParamRun is the id of the run a state belongs to. Every conversation of a
 	// run is named from it (<run>-<agent>), so a state that has to name one — to
 	// say which conversation another seat should start from — can.
-	ParamRun = "loom_run"
+	ParamRun = workflowdef.ParamRun
 )
 
 // ForkVarPrefix names the run variable that tells a seat where to start from.
@@ -46,8 +51,8 @@ const (
 //
 // Embedder API: the engine reads it, and a host writes it through WithRunVars;
 // no host in this repository does. TestAHostGivenForkSeatsTheAgentInACopyOfTheConversation
-// pins the contract.
-const ForkVarPrefix = "fork:"
+// pins the contract. It is workflowdef.ForkVarPrefix, the same value.
+const ForkVarPrefix = workflowdef.ForkVarPrefix
 
 // SessionVarPrefix names the run variable that seats an agent in a
 // conversation that already exists. `session:<agent>` holds a session id; the
@@ -58,8 +63,8 @@ const ForkVarPrefix = "fork:"
 //
 // Embedder API: the engine reads it, and a host writes it through WithRunVars;
 // no host in this repository does. The tests in seated_conversation_test.go pin
-// the contract.
-const SessionVarPrefix = "session:"
+// the contract. It is workflowdef.SessionVarPrefix, the same value.
+const SessionVarPrefix = workflowdef.SessionVarPrefix
 
 // ToolExecutor runs a tool by name. It is deliberately the shape of
 // shuttle.Executor.Execute: a state machine's tool state is the same
@@ -69,6 +74,35 @@ const SessionVarPrefix = "session:"
 // of what is permitted. A second execution path would be invisible to the
 // permission chain, unsandboxed and unaudited — fine in a test, a hole in
 // production.
+//
+// What an executor returns decides how the engine reads a call that did not
+// succeed (refusalOf). It matters for a tool state that routes on its status
+// (route_on: status): a tool that ran and failed takes the state's `error`
+// route, and a call that was not made must not. An executor says that the
+// tool ran and failed with an error, or with a result whose Success is
+// false. It says that the call was not made in one of these ways, and the
+// engine reads no other:
+//
+//   - A tool it does not have: an error that wraps ErrNoAgentHasTool. An
+//     executor can also implement HasTool(name string) bool and answer false
+//     for the tool; the engine then refuses a machine that names the tool
+//     before any state runs, and reads any error of a call to it as a
+//     refusal.
+//   - A call that needs a person's approval: a result with Success false and
+//     Error.Code agent.ToolApprovalRequiredCode ("approval_required").
+//   - A call that a permission or admission rule denied: a result with
+//     Success false and Error.Code "permission_denied", the code that
+//     shuttle.Executor gives.
+//   - A call that stopped because ctx is done: any error or failed result,
+//     returned when ctx.Err() is not nil.
+//
+// An error or a failed result with none of these marks is a tool that ran
+// and failed. AgentTools, the executor of the hosts in this repository,
+// keeps this contract. shuttle.Executor.Execute does not keep the first
+// point: it returns an error with no mark for a tool it cannot find ("tool
+// not found: ..."), so a host that gives it to the engine as it is must wrap
+// it. A tool the host's policy does not allow needs nothing from the
+// executor: the engine's own guard refuses it (ErrRemoteToolNotAllowed).
 type ToolExecutor interface {
 	Execute(ctx context.Context, toolName string, params map[string]interface{}) (*shuttle.Result, error)
 }
@@ -84,18 +118,176 @@ const (
 	toolAsNext = "state_machine.next_tool"
 )
 
+// The two route keys of a tool state that routes on its status (route_on:
+// status, runToolState): a call that succeeded takes okRoute, and a call
+// that failed takes errorRoute. The engine gives them, for such a state
+// only. On a tool state that routes on its signal, on an agent or delegate
+// state, on an edge's hook and on a computed destination, `ok` and `error`
+// are plain words. They are workflowdef's (the same values): the check of
+// the definition reads them there.
+const (
+	okRoute    = workflowdef.StatusOKRoute
+	errorRoute = workflowdef.StatusErrorRoute
+)
+
+// Metadata keys of a tool state's result (AgentResult.Metadata).
+const (
+	// reservedRouteKey holds the route key the engine gave the visit of a
+	// state that routes on its status: okRoute or errorRoute. It is absent
+	// when the word was read from the tool's output. Resume reads it
+	// (ranBefore), so a walk taken up after the body ran does with the answer
+	// what the unbroken walk does.
+	reservedRouteKey = "reserved_route"
+	// callFailedKey is "true" on the result of a call that failed and took
+	// the errorRoute. The result's output is then the error text.
+	callFailedKey = "call_failed"
+)
+
+// Why a tool state did not get an answer from its tool although the tool did
+// not fail: the call was refused or stopped, or the engine itself could not
+// make the call or keep its output. None of them is a failed call. Each word
+// is the value of the span attribute tool.refusal (state.refusal for the two
+// that are the engine's own) and of the log field "refusal".
+const (
+	// refusalStopped: the run's context is done. The run is being stopped.
+	refusalStopped = "stopped"
+	// refusalNoExecutor: the host gave the engine no ToolExecutor.
+	refusalNoExecutor = "no_tool_executor"
+	// refusalNotAllowed: the host's policy does not allow the tool
+	// (ErrRemoteToolNotAllowed).
+	refusalNotAllowed = "tool_not_allowed"
+	// refusalUnknownTool: the executor has no such tool (ErrNoAgentHasTool, or
+	// an executor that says so through HasTool).
+	refusalUnknownTool = "unknown_tool"
+	// refusalApproval: the call needs a person's approval
+	// (agent.ToolApprovalRequiredCode).
+	refusalApproval = "approval_required"
+	// refusalDenied: the executor's permission checker or admission chain
+	// denied the call (permissionDeniedCode).
+	refusalDenied = "permission_denied"
+	// refusalArgs: the engine could not resolve the tool's args (resolveArgs),
+	// so it did not call the tool. The fault is the definition's or the
+	// data's, not the tool's.
+	refusalArgs = "args_unresolved"
+	// refusalOutputTooLarge: the tool ran and succeeded, and the engine could
+	// not keep its output in the state's output_var (keepOutput). The call
+	// did not fail: a route that ran it again would run a call that
+	// succeeded a second time.
+	refusalOutputTooLarge = "output_too_large"
+)
+
+// permissionDeniedCode is the error code of the result that shuttle.Executor
+// gives for a call its permission checker or its admission chain denied
+// (Executor.admit). pkg/shuttle has no name for the code; pkg/luasandbox
+// keeps the same copy (CodePermissionDenied). The rows of
+// TestARefusedOrStoppedCallNeverTakesTheErrorRoute that deny a call run it
+// through the executor itself, so a change of the code there fails here.
+const permissionDeniedCode = "permission_denied"
+
+// toolCall is how one call of runTool ended.
+type toolCall struct {
+	// output is what a call that succeeded produced, as text. runTool does
+	// not read it for a signal: who reads one says so (runToolState for a
+	// state that routes on its signal, resolveTransition for a computed
+	// destination), and a state that routes on its status reads none.
+	output string
+	// failed says the call was made and failed: the tool reported failure, or
+	// the executor returned an error for the call itself. runTool sets it
+	// beside the error. It is false for a refusal, for a run that is being
+	// stopped, and when the engine did not make the call (args it could not
+	// resolve). It is a field, and not a type of the error, because the error
+	// wraps what the executor returned: an executor that runs a workflow of
+	// its own can return an error of that engine, and a search of the chain
+	// would take that inner failure for this call's.
+	failed bool
+	// refusal is why a call that did not succeed is not a failed call (the
+	// refusal* words); "" when the call succeeded or failed.
+	refusal string
+}
+
+// refusalOf is why a tool call that did not succeed was refused or stopped,
+// or "" when the call was made and failed. tools is the executor the call
+// went to, name the tool, and result and err what the executor returned.
+// runTool calls it.
+//
+// A refusal is told from a failure by how the hosts of this repository report
+// it. The run's context is done. The error is ErrRemoteToolNotAllowed (the
+// policy's guard) or ErrNoAgentHasTool (AgentTools), or the executor says it
+// has no such tool (toolLister: agent.Agent.ExecuteTool returns an error
+// with no sentinel for a tool that was removed after AgentTools chose its
+// agent). The result's error code is agent.ToolApprovalRequiredCode or
+// permissionDeniedCode; agent.Agent.ExecuteTool and shuttle.Executor return
+// those refusals as results, not as errors. A tool whose own result carries
+// one of the two codes is therefore taken as refused too, as
+// pkg/agent/lua_host.go takes it: the engine has nothing else to read. An
+// embedder's ToolExecutor is read by the same marks. Everything else is a
+// failed call, which includes an error for a deadline of the tool's own
+// while the run's context is live.
+func refusalOf(ctx context.Context, tools ToolExecutor, name string, result *shuttle.Result, err error) string {
+	if ctx.Err() != nil {
+		return refusalStopped
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrRemoteToolNotAllowed):
+			return refusalNotAllowed
+		case errors.Is(err, ErrNoAgentHasTool):
+			return refusalUnknownTool
+		}
+		if lister, ok := tools.(toolLister); ok && !lister.HasTool(name) {
+			return refusalUnknownTool
+		}
+		return ""
+	}
+	if result == nil || result.Success || result.Error == nil {
+		return ""
+	}
+	switch result.Error.Code {
+	case agent.ToolApprovalRequiredCode:
+		return refusalApproval
+	case permissionDeniedCode:
+		return refusalDenied
+	}
+	return ""
+}
+
+// unsuccessful is the toolCall of a call that the executor did not answer
+// with success: a refusal or a stopped run when refusalOf names one, and a
+// failed call otherwise. runTool calls it for an error of the executor and
+// for a result that reports failure.
+func unsuccessful(ctx context.Context, tools ToolExecutor, name string, result *shuttle.Result, err error) toolCall {
+	refusal := refusalOf(ctx, tools, name, result, err)
+	return toolCall{failed: refusal == "", refusal: refusal}
+}
+
 // runTool invokes a tool state, an edge's hook or the tool that computes an
-// edge's destination, and returns its signal and output. The signal is read
-// from the tool's output exactly as an agent's is, so a deterministic body is
-// not a trusted one: an unexpected signal from a tool is unroutable in the
-// same way.
+// edge's destination, and returns its output. A caller that routes on a
+// signal reads it from that output exactly as an agent's is read, so a
+// deterministic body is not a trusted one: an unexpected signal from a tool
+// is unroutable in the same way.
+//
+// The tool's arguments are its params, each interpolated with the run's
+// values, or its typed args (resolveArgs), beside the reserved parameters the
+// engine supplies.
+//
+// A call that does not succeed returns an error: `state "S" tool "T" failed:
+// ...` for an error of the executor, and `state "S" tool "T" reported
+// failure: ...` (toolError) for a result that reports failure. Args that
+// cannot be resolved return `state "S" tool "T": argument <path>: ...`; the
+// tool is not called, and the call is the engine's own refusal (refusalArgs).
+// The toolCall beside the error says which it was: a failed call (failed),
+// or a refusal or a stopped run (refusal, refusalOf).
+// Only runToolState reads the difference, for a state that routes on its
+// status; for every other call an error is the step's.
 //
 // Every call is traced under the span its role names (toolAsBody, toolAsHook,
 // toolAsNext), with the state, the tool, and for an edge the word that took
 // it. A hook and a computed destination run between states, outside any
 // state's span: without a span of their own, a commit that hung on an edge
-// would show in a trace as time nobody spent.
-func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loomv1.ToolState, stateName, signal, message string, vars map[string]string) (_, _ string, err error) {
+// would show in a trace as time nobody spent. A call that was refused or
+// stopped has the attribute tool.refusal; a call that failed has
+// tool.call_failed.
+func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loomv1.ToolState, stateName, signal, message string, vars map[string]string) (call toolCall, err error) {
 	ctx, span := e.orchestrator.tracer.StartSpan(ctx, role)
 	defer e.orchestrator.tracer.EndSpan(span)
 	if span != nil {
@@ -109,12 +301,18 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 			if err != nil {
 				span.RecordError(err)
 			}
+			if call.refusal != "" {
+				span.SetAttribute("tool.refusal", call.refusal)
+			}
+			if call.failed {
+				span.SetAttribute("tool.call_failed", true)
+			}
 		}()
 	}
 
 	tools := e.tools(ctx)
 	if tools == nil {
-		return "", "", fmt.Errorf("state %q calls tool %q but no ToolExecutor is configured", stateName, t.GetTool())
+		return toolCall{refusal: refusalNoExecutor}, fmt.Errorf("state %q calls tool %q but no ToolExecutor is configured", stateName, t.GetTool())
 	}
 
 	reserved := map[string]string{
@@ -135,16 +333,33 @@ func (e *StateMachineExecutor) runTool(ctx context.Context, role string, t *loom
 	for k, v := range t.GetParams() {
 		params[k] = interpolateRun(v, reserved, vars)
 	}
+	// Typed arguments are resolved once, here. A definition gives params or
+	// args (ValidateStateMachine), and a key of either that names a reserved
+	// parameter replaces the engine's value, as it always has for params.
+	if t.GetArgs() != nil {
+		args, err := resolveArgs(t.GetArgs(), reserved, vars)
+		if err != nil {
+			// The tool is not called, so it did not fail: the engine
+			// refuses the call itself.
+			return toolCall{refusal: refusalArgs},
+				fmt.Errorf("state %q tool %q: %w", stateName, t.GetTool(), err)
+		}
+		for k, v := range args {
+			params[k] = v
+		}
+	}
 
 	result, err := tools.Execute(ctx, t.GetTool(), params)
 	if err != nil {
-		return "", "", fmt.Errorf("state %q tool %q failed: %w", stateName, t.GetTool(), err)
+		return unsuccessful(ctx, tools, t.GetTool(), result, err),
+			fmt.Errorf("state %q tool %q failed: %w", stateName, t.GetTool(), err)
 	}
 	if result != nil && !result.Success {
-		return "", "", fmt.Errorf("state %q tool %q reported failure: %s", stateName, t.GetTool(), toolError(result))
+		return unsuccessful(ctx, tools, t.GetTool(), result, nil),
+			fmt.Errorf("state %q tool %q reported failure: %s", stateName, t.GetTool(), toolError(result))
 	}
 
-	return signalOf(toolOutput(result)), toolOutput(result), nil
+	return toolCall{output: toolOutput(result)}, nil
 }
 
 // toolOutput is what a state produced, as text.

@@ -111,6 +111,18 @@ type machineState struct {
 	// ended it.
 	last string
 
+	// statusRouteInto is the state that the walk's last move entered by the
+	// reserved route (`ok`, `error`) of a tool state that routes on its
+	// status, and "" when the last move was any other: a word of a state's
+	// own, an escalation. leave sets it at every move. It is not last: a
+	// gate's REVISE can send the walk to another state with no move, and
+	// last then still names the state before. noteEmptyList reads it. It is
+	// not in a checkpoint: it serves one log line, and a checkpoint has no
+	// field for it. A walk that parked after such a move and before the
+	// state it entered ran (a transition bound) is resumed with no mark, so
+	// the line of that state is the Info line and not the warning.
+	statusRouteInto string
+
 	// Transitions taken so far.
 	transitions int32
 
@@ -192,6 +204,15 @@ type visit struct {
 	// the walk was resumed: it is not sent back, and the gate is not asked
 	// again.
 	approved bool
+	// reserved is the route key the engine gave the visit of a tool state
+	// that routes on its status (route_on: status): okRoute for a call that
+	// succeeded, errorRoute for a call that failed. It is "" when the word
+	// was read from the state's output: for a tool state that routes on its
+	// signal, and for every agent and delegate state. With it set, signal is
+	// that key and the output is data, not a reply: no line of it is a
+	// signal line, its `vars` set no variable, and the whole of it is what
+	// the next state reads (leave).
+	reserved string
 }
 
 // failureKey marks, on a result, the engine's escalation of a step that
@@ -213,9 +234,10 @@ func ranBefore(ckpt *loomv1.WorkflowCheckpoint, current string) *visit {
 		return nil
 	}
 	return &visit{
-		signal: last["signal"],
-		output: results[len(results)-1].GetOutput(),
-		failed: last[failureKey] == "true",
+		signal:   last["signal"],
+		output:   results[len(results)-1].GetOutput(),
+		failed:   last[failureKey] == "true",
+		reserved: last[reservedRouteKey],
 	}
 }
 
@@ -686,7 +708,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			return nil, fmt.Errorf("state machine entered unknown state %q", state.current)
 		}
 
-		var signal, output string
+		var signal, output, reserved string
 		failed, approved := false, false
 		if ran := state.ran; ran != nil {
 			// The body ran before the park this walk was resumed from. Its
@@ -694,15 +716,15 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			// spent, and the ceiling it reached was granted past.
 			state.ran = nil
 			state.carry = 0
-			signal, output, failed, approved = ran.signal, ran.output, ran.failed, ran.approved
+			signal, output, failed, approved, reserved = ran.signal, ran.output, ran.failed, ran.approved, ran.reserved
 		} else {
 			state.entered = len(state.allResults) - state.carry
 			state.carry = 0
 			// The run's record says where it stands and the words its turn reads,
 			// before the turn is taken: a run taken up from its record reads them.
 			e.orchestrator.record().Entering(ctx, e.workflowID, state.current, state.message)
-			var err error
-			signal, output, err = e.runState(ctx, state, st, state.current)
+			body, err := e.runState(ctx, state, st, state.current)
+			signal, output, reserved = body.signal, body.output, body.reserved
 			// A person's answer is for the park the walk was resumed from: the
 			// state entered first, and no state after it.
 			state.answer = nil
@@ -832,7 +854,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			}
 		}
 
-		done, err := e.leave(ctx, state, st, visit{signal: signal, output: output, failed: failed}, ceiling)
+		done, err := e.leave(ctx, state, st, visit{signal: signal, output: output, failed: failed, reserved: reserved}, ceiling)
 		if err != nil {
 			return nil, err
 		}
@@ -853,7 +875,7 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 // comes here with the answer its checkpoint kept, so a resumed run does with
 // an answer exactly what an unbroken run does.
 func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, st *loomv1.WorkflowState, v visit, ceiling int32) (bool, error) {
-	signal, output, failed := v.signal, v.output, v.failed
+	signal, output, failed, reserved := v.signal, v.output, v.failed, v.reserved
 	if st.GetTerminal() {
 		return true, nil
 	}
@@ -862,7 +884,7 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	// will fan over, the task a cursor has reached. It rides the same JSON
 	// line the signal does, because a state that has just worked something
 	// out is the only thing that knows it.
-	if dropped := applyVars(state, ownWords(st, output), st.GetAgent() != nil, RunVarsFromContext(ctx)); len(dropped) > 0 {
+	if dropped := applyVars(state, stateWords(st, output, reserved), st.GetAgent() != nil, RunVarsFromContext(ctx)); len(dropped) > 0 {
 		e.orchestrator.logger.Warn("A state wrote engine variables; they were dropped",
 			zap.String("workflow_id", e.workflowID), zap.String("state", state.current), zap.Strings("vars", dropped))
 	}
@@ -897,14 +919,23 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	next = e.leaving(state, state.current, next, signal)
 	state.last = state.current
 
-	e.takeList(state, next, ownWords(st, output))
+	e.takeList(state, next, stateWords(st, output, reserved))
 	switch {
 	case failed:
+		// Read before reserved: when a hook failed, the answer is the
+		// engine's escalation, whatever the state routes on.
 		state.message = e.raisedHere(ctx, state.current, st) + "\n\n" + handoff(output, "")
 	case st.GetDelegate() != nil:
 		// A list state's output is not a seat's reply with a signal line at
 		// the end: it is the record of how its children finished, and that
 		// whole record is what the next state opens with.
+		state.message = output
+	case reserved != "":
+		// A tool state that routes on its status: the engine gave the word
+		// (okRoute, errorRoute), so no line of the output is a signal line.
+		// The whole output is what the next state opens with: the rows a
+		// tool returned, or the error text of a call that failed. Cut as a
+		// reply is cut, it would lose its last line.
 		state.message = output
 	case st.GetAgent() != nil && normalizeSignal(signal) == EscalateSignal && e.managersWordFor(state.current) != "":
 		// A step's escalation to its machine's manager says where it came
@@ -935,6 +966,13 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	// The visit is recorded: a stop before the next state runs has spent
 	// nothing of its own.
 	state.entered = len(state.allResults)
+	// An escalation of such a state (a hook that failed) needs no case of
+	// its own: it goes to the manager, which is an agent state and has no
+	// list to walk.
+	state.statusRouteInto = ""
+	if reserved != "" {
+		state.statusRouteInto = next
+	}
 	state.current = next
 	state.transitions++
 	if state.transitions >= ceiling {
@@ -1200,7 +1238,7 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 	}
 
 	if hook := tr.GetHook(); hook != nil {
-		if _, _, err := e.runTool(ctx, toolAsHook, hook, from, normalizeSignal(signal), output, state.vars); err != nil {
+		if _, err := e.runTool(ctx, toolAsHook, hook, from, normalizeSignal(signal), output, state.vars); err != nil {
 			return "", err
 		}
 	}
@@ -1216,11 +1254,11 @@ func (e *StateMachineExecutor) resolveTransition(ctx context.Context, state *mac
 		state.vars[enterChildKey(next)] = at
 	}
 	if computed := tr.GetNextTool(); computed != nil {
-		resolved, _, err := e.runTool(ctx, toolAsNext, computed, from, normalizeSignal(signal), output, state.vars)
+		resolved, err := e.runTool(ctx, toolAsNext, computed, from, normalizeSignal(signal), output, state.vars)
 		if err != nil {
 			return "", err
 		}
-		next = resolved
+		next = signalOf(resolved.output)
 	}
 
 	// Host code is deterministic, but it is still not trusted to name a state
@@ -1305,8 +1343,10 @@ func (e *StateMachineExecutor) ownSeatSession(state *machineState, id string) bo
 	return state.vars[seatKey(id)] != ""
 }
 
-// runState executes a state's body and returns its routing signal and output.
-func (e *StateMachineExecutor) runState(ctx context.Context, state *machineState, st *loomv1.WorkflowState, name string) (string, string, error) {
+// runState executes a state's body and returns the visit: its routing signal,
+// its output and, for a tool state, the route key the engine gave it
+// (visit.reserved).
+func (e *StateMachineExecutor) runState(ctx context.Context, state *machineState, st *loomv1.WorkflowState, name string) (visit, error) {
 	ctx, span := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("state_machine.state.%s", name))
 	defer e.orchestrator.tracer.EndSpan(span)
 	if span != nil {
@@ -1325,20 +1365,22 @@ func (e *StateMachineExecutor) runState(ctx context.Context, state *machineState
 
 	switch body := st.GetBody().(type) {
 	case *loomv1.WorkflowState_Agent:
-		return e.runAgentState(ctx, state, st, body.Agent, name, span)
+		signal, output, err := e.runAgentState(ctx, state, st, body.Agent, name, span)
+		return visit{signal: signal, output: output}, err
 
 	case *loomv1.WorkflowState_Tool:
-		return e.runToolState(ctx, state, body.Tool, name)
+		return e.runToolState(ctx, state, st, body.Tool, name, span)
 
 	case *loomv1.WorkflowState_Delegate:
-		return e.runDelegateState(ctx, state, body.Delegate, name)
+		signal, output, err := e.runDelegateState(ctx, state, body.Delegate, name)
+		return visit{signal: signal, output: output}, err
 
 	default:
 		if st.GetTerminal() {
 			// A terminal state may simply end the run.
-			return "", e.lastOutput(state), nil
+			return visit{output: e.lastOutput(state)}, nil
 		}
-		return "", "", fmt.Errorf("state %q has no body and is not terminal", name)
+		return visit{}, fmt.Errorf("state %q has no body and is not terminal", name)
 	}
 }
 
@@ -1670,23 +1712,188 @@ func (e *StateMachineExecutor) fork(ctx context.Context, ag *agent.Agent, b *loo
 
 // runToolState performs work that needs no judgement. It costs nothing and is
 // reproducible, which is why a real process spends most of its states here.
-func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineState, t *loomv1.ToolState, name string) (string, string, error) {
+//
+// It returns the visit. A tool state routes in one of two ways
+// (ToolState.route_on).
+//
+// On the signal, the default: the word is read from the tool's output, as an
+// agent's is from its reply, and the route's keys are plain words, `ok` and
+// `error` among them. A call that does not succeed returns its error, and
+// the walk escalates it or parks on it.
+//
+// On the status (statusRouted): the engine gives the word, and does not read
+// the output for one.
+//
+//   - A call that succeeded takes okRoute, whatever its output is.
+//   - A call that failed (toolCall.failed: the tool reported failure, or the
+//     executor returned an error for the call itself) takes errorRoute when
+//     the route has it. The visit's output is then the error text the park
+//     would have carried, and the result says that the call failed
+//     (callFailedKey). With no errorRoute the error is returned, as on the
+//     signal.
+//   - A refusal and a run that is being stopped (toolCall.refusal) are not a
+//     failed call: the error is returned whatever the route says. Two of
+//     them are the engine's own. Args that it could not resolve
+//     (refusalArgs): the tool did not run. An output too large for the
+//     state's output_var (refusalOutputTooLarge): the tool ran and
+//     succeeded, and a route that ran it again would repeat a call that
+//     succeeded.
+//
+// A hook and a computed destination do not come here.
+//
+// In both modes, a state with an output_var keeps the output of a call that
+// succeeded in that run variable (keepOutput).
+//
+// span is the state's span (runState). It gets state.route_on and
+// state.reserved_route for a state that routed on its status, and
+// state.output_var with state.output_var_bytes when the output was kept. For
+// the engine's own two refusals it records the error and gets state.refusal;
+// keepOutput adds the size and the bound. For an output too large the tool's
+// span has ended as a success by then, so no other span says why the state
+// stopped.
+func (e *StateMachineExecutor) runToolState(ctx context.Context, state *machineState, st *loomv1.WorkflowState, t *loomv1.ToolState, name string, span *observability.Span) (visit, error) {
 	startTime := time.Now()
 
-	signal, output, err := e.runTool(ctx, toolAsBody, t, name, "", state.message, state.vars)
-	if err != nil {
-		return "", "", err
+	status := statusRouted(t)
+	_, hasError := st.GetRoute()[errorRoute]
+	metadata := map[string]string{"state": name, "tool": t.GetTool()}
+	if status && span != nil {
+		span.SetAttribute("state.route_on", routeOnStatus)
+	}
+
+	call, err := e.runTool(ctx, toolAsBody, t, name, "", state.message, state.vars)
+	if err == nil {
+		if err = e.keepOutput(state, t, name, call.output, metadata, span); err != nil {
+			// The tool ran and succeeded, and its output cannot be kept.
+			// The engine stops the state: the call did not fail.
+			call = toolCall{refusal: refusalOutputTooLarge}
+		}
+	}
+	if span != nil && (call.refusal == refusalArgs || call.refusal == refusalOutputTooLarge) {
+		span.RecordError(err)
+		span.SetAttribute("state.refusal", call.refusal)
+	}
+	var v visit
+	switch {
+	case err == nil && status:
+		// The output is data: it is not read for a word.
+		v = visit{signal: okRoute, output: call.output, reserved: okRoute}
+	case err == nil:
+		v = visit{signal: signalOf(call.output), output: call.output}
+	case status && call.failed && hasError:
+		v = visit{signal: errorRoute, output: err.Error(), reserved: errorRoute}
+		metadata[callFailedKey] = "true"
+		e.orchestrator.logger.Info("A tool state's call failed and took its error route",
+			zap.String("workflow_id", e.workflowID),
+			zap.String("state", name),
+			zap.String("tool", t.GetTool()),
+			zap.Error(err))
+	default:
+		if status && hasError && call.refusal != "" {
+			// The run stops here although the state routes `error`: without
+			// this line the trace alone says why the route was not taken.
+			e.orchestrator.logger.Warn("A tool state's call was refused or stopped, or the engine could not make it or keep its output; its error route is for a tool that ran and failed",
+				zap.String("workflow_id", e.workflowID),
+				zap.String("state", name),
+				zap.String("tool", t.GetTool()),
+				zap.String("refusal", call.refusal),
+				zap.Error(err))
+		}
+		return visit{}, err
+	}
+	if v.reserved != "" {
+		metadata[reservedRouteKey] = v.reserved
+		if span != nil {
+			span.SetAttribute("state.reserved_route", v.reserved)
+		}
 	}
 
 	e.record(state, name, name, &loomv1.AgentResult{
 		AgentId:         name,
-		Output:          output,
-		Metadata:        map[string]string{"state": name, "tool": t.GetTool()},
+		Output:          v.output,
+		Metadata:        metadata,
 		ConfidenceScore: 1.0,
 		DurationMs:      time.Since(startTime).Milliseconds(),
 		Cost:            &loomv1.AgentExecutionCost{},
 	})
-	return signal, output, nil
+	return v, nil
+}
+
+// statusRouted reports whether a tool state routes on whether its call
+// succeeded (route_on: status) and not on the signal in its output.
+func statusRouted(t *loomv1.ToolState) bool {
+	return t.GetRouteOn() == loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS
+}
+
+// routeOnStatus is the value of the span attribute state.route_on for a tool
+// state that routes on its status, and the word the YAML key takes
+// (workflowdef.RouteOnStatus).
+const routeOnStatus = workflowdef.RouteOnStatus
+
+// outputTooLargeNote ends the error of an output too large for a state's
+// output_var. The stop is a park on an error, or the step's escalation to a
+// manager, and both can run the state again (Resume with APPROVE or REVISE;
+// the manager's word for the step). The tool then runs a second time although
+// its first call succeeded, so whoever decides is told.
+const outputTooLargeNote = "The tool ran and succeeded: running this state again calls it again"
+
+// outputVarKey is the metadata key, on a tool state's result, of the run
+// variable that keeps the state's output (ToolState.output_var).
+const outputVarKey = "output_var"
+
+// keepOutput writes the output of a tool state's call that succeeded to the
+// run variable the state names (ToolState.output_var), and does nothing for
+// a state that names none. runToolState calls it before the route is
+// settled, so the state the route leads to reads the variable.
+//
+// The write is the engine's, not a model's. It is held to the rule that
+// applyVars has for a tool state's own `vars`: it can replace a variable the
+// run was started with, which an agent state's `vars` cannot. The names the
+// engine itself reads are refused in the definition (checkOutputVar in
+// workflowdef), before any state runs.
+//
+// An output larger than MaxOutputVarBytes is not stored and not cut, and the
+// variable keeps what it held: the error gives the size and the bound, and
+// the span gets them too (state.output_var, state.output_var_bytes,
+// state.output_var_max_bytes: the size has one name, kept or not). The
+// error also says that the tool ran and succeeded and that running the state
+// again calls it again: a person who resumes the park, and a manager that
+// sends the walk back to the state, decide that with the text in front of
+// them. The engine has no way to take the state up after the call.
+//
+// metadata is the state's result metadata and span the state's span: both
+// get the name of the variable when the output was kept.
+func (e *StateMachineExecutor) keepOutput(state *machineState, t *loomv1.ToolState, name, output string, metadata map[string]string, span *observability.Span) error {
+	variable := workflowdef.OutputVar(t)
+	if variable == "" {
+		return nil
+	}
+	if len(output) > MaxOutputVarBytes {
+		e.orchestrator.logger.Error("A tool state's output is larger than a run variable may keep; it was not stored",
+			zap.String("workflow_id", e.workflowID),
+			zap.String("state", name),
+			zap.String("tool", t.GetTool()),
+			zap.String("output_var", variable),
+			zap.Int("output_var_bytes", len(output)),
+			zap.Int("output_var_max_bytes", MaxOutputVarBytes))
+		if span != nil {
+			span.SetAttribute("state.output_var", variable)
+			span.SetAttribute("state.output_var_bytes", len(output))
+			span.SetAttribute("state.output_var_max_bytes", MaxOutputVarBytes)
+		}
+		return fmt.Errorf("state %q tool %q: the output is %d bytes, and output_var %q keeps at most %d bytes (MaxOutputVarBytes); it was not stored. %s",
+			name, t.GetTool(), len(output), variable, MaxOutputVarBytes, outputTooLargeNote)
+	}
+	if state.vars == nil {
+		state.vars = map[string]string{}
+	}
+	state.vars[variable] = output
+	metadata[outputVarKey] = variable
+	if span != nil {
+		span.SetAttribute("state.output_var", variable)
+		span.SetAttribute("state.output_var_bytes", len(output))
+	}
+	return nil
 }
 
 // nestedSuspension carries an inner pattern's checkpoint outward so the state
@@ -2201,6 +2408,21 @@ func ownWords(st *loomv1.WorkflowState, output string) string {
 	return output
 }
 
+// stateWords is what leave reads a state's variables and a list from: its
+// own words (ownWords), and nothing for a tool state that routed on its
+// status (reserved is the visit's reserved route, "" in every other case).
+// The output of such a state is data, or the engine's report of a call that
+// failed, and not a reply with a signal object at its end. A tool that
+// returns rows must not write run variables, or start a walk over a list, by
+// returning an object with a `vars` field or with the field a list state
+// names.
+func stateWords(st *loomv1.WorkflowState, output, reserved string) string {
+	if reserved != "" {
+		return ""
+	}
+	return ownWords(st, output)
+}
+
 // applyVars keeps what a state worked out on its way out: the `vars` of the
 // object it ended on. The walk and Resume call it with ownWords, so a delegate
 // state never reaches it with a child's text. It returns the engine's names
@@ -2258,12 +2480,9 @@ func checkStartVars(vars map[string]string) error {
 }
 
 // reservedParam is a name the engine fills itself wherever a state speaks.
+// It is workflowdef.ReservedParam.
 func reservedParam(k string) bool {
-	switch k {
-	case ParamDir, ParamState, ParamSignal, ParamMessage, ParamRun:
-		return true
-	}
-	return false
+	return workflowdef.ReservedParam(k)
 }
 
 // engineKey is a variable a model may not write: the engine's own notes on the

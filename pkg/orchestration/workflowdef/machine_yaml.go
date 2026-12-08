@@ -69,9 +69,18 @@ func (s specMap) keys() []string {
 // only refuses a key of s that is not one of known. The keys are read in
 // order, so the same file is refused for the same key each time.
 func (s specMap) only(known ...string) error {
+	return s.onlyListing(known)
+}
+
+// onlyListing refuses a key of s that is neither one of listed nor one of
+// alsoRead, and names listed as the keys of the mapping. alsoRead are keys
+// that the loader reads here so that a check after it can refuse them with
+// a message of their own: they are not keys a person may write at this
+// place, so the list of an unknown key's refusal leaves them out.
+func (s specMap) onlyListing(listed []string, alsoRead ...string) error {
 	for _, key := range s.keys() {
-		if !slices.Contains(known, key) {
-			sorted := append([]string(nil), known...)
+		if !slices.Contains(listed, key) && !slices.Contains(alsoRead, key) {
+			sorted := append([]string(nil), listed...)
 			sort.Strings(sorted)
 			return specError(s.at(key), "unknown key; the keys here are %s", strings.Join(sorted, ", "))
 		}
@@ -240,12 +249,18 @@ func describeYAML(v interface{}) string {
 var (
 	machineKeys = []string{"type", "entry_state", "states", "max_transitions", "max_cost_usd", "dir", "agent_dir",
 		"logic_seat", "loopback_states", "bubble_signals", "signal_fields"}
-	stateKeys    = []string{"agent", "tool", "delegate", "terminal", "route", "vocab", "hitl_gate"}
-	agentKeys    = []string{"agent_id", "instructions", "session_key_suffix", "fork_of"}
-	toolKeys     = []string{"name", "params"}
-	delegateKeys = []string{"workflow", "items_key", "dir_template", "step", "max_parallel", "min_budget_usd", "vars", "inherit"}
-	edgeKeys     = []string{"next_state", "next_tool", "checkpoint", "enter", "hook", "dismiss"}
-	gateKeys     = []string{"prompt_template", "request_type", "timeout_seconds", "revise_target_stage_id", "max_revisions", "on_timeout"}
+	stateKeys = []string{"agent", "tool", "delegate", "terminal", "route", "vocab", "hitl_gate"}
+	agentKeys = []string{"agent_id", "instructions", "session_key_suffix", "fork_of"}
+	toolKeys  = []string{"name", "params", "args", "output_var", "route_on"}
+	// edgeToolKeys are the keys of a hook and of a next_tool. bodyOnlyToolKeys
+	// are the keys of a state's tool that an edge's tool does not have: the
+	// loader reads them on an edge so that ValidateStateMachine refuses them
+	// there by name, and does not list them for a key it does not know.
+	edgeToolKeys     = []string{"name", "params", "args"}
+	bodyOnlyToolKeys = []string{"output_var", "route_on"}
+	delegateKeys     = []string{"workflow", "items_key", "dir_template", "step", "max_parallel", "min_budget_usd", "vars", "inherit"}
+	edgeKeys         = []string{"next_state", "next_tool", "checkpoint", "enter", "hook", "dismiss"}
+	gateKeys         = []string{"prompt_template", "request_type", "timeout_seconds", "revise_target_stage_id", "max_revisions", "on_timeout"}
 )
 
 // stalePromptKeys are the keys of an agent body that an earlier form of the
@@ -465,7 +480,7 @@ func (l loader) convertMachineState(name string, raw specMap) (*loomv1.WorkflowS
 	}
 	if ok {
 		bodies++
-		body, err := parseToolState(tool)
+		body, err := parseToolState(tool, true)
 		if err != nil {
 			return nil, err
 		}
@@ -642,7 +657,7 @@ func parseTransition(path string, raw interface{}) (*loomv1.Transition, error) {
 	case next != "":
 		tr.Target = &loomv1.Transition_NextState{NextState: next}
 	case hasComputed:
-		tool, err := parseToolState(computed)
+		tool, err := parseToolState(computed, false)
 		if err != nil {
 			return nil, err
 		}
@@ -662,7 +677,7 @@ func parseTransition(path string, raw interface{}) (*loomv1.Transition, error) {
 		return nil, err
 	}
 	if hasHook {
-		if tr.Hook, err = parseToolState(hook); err != nil {
+		if tr.Hook, err = parseToolState(hook, false); err != nil {
 			return nil, err
 		}
 	}
@@ -673,9 +688,24 @@ func parseTransition(path string, raw interface{}) (*loomv1.Transition, error) {
 }
 
 // parseToolState reads a tool invocation (a tool state's body, an edge's hook
-// or next_tool): a name and its arguments.
-func parseToolState(raw specMap) (*loomv1.ToolState, error) {
-	if err := raw.only(toolKeys...); err != nil {
+// or next_tool): a name, its arguments, as text (`params`) or with their
+// types (`args`, argsOf), the variable that keeps its output (`output_var`)
+// and what it routes on (`route_on`). A tool that gives both params and args,
+// an output_var or a route_on on an edge's tool, an output_var that a state
+// may not write and a route that route_on: status does not have are refused
+// by ValidateStateMachine. An output_var written as an empty string, and a
+// route_on that is not one of its two words, are refused here: the message
+// has no way to hold them. So is a tool with a params key and an args key
+// when its params are empty: the message cannot say that params was given.
+//
+// body says the tool is a state's body. For an edge's tool, a key the loader
+// does not know is refused with the keys an edge's tool has (edgeToolKeys).
+func parseToolState(raw specMap, body bool) (*loomv1.ToolState, error) {
+	known, alsoRead := toolKeys, []string(nil)
+	if !body {
+		known, alsoRead = edgeToolKeys, bodyOnlyToolKeys
+	}
+	if err := raw.onlyListing(known, alsoRead...); err != nil {
 		return nil, err
 	}
 	name, err := raw.str("name")
@@ -692,6 +722,36 @@ func parseToolState(raw specMap) (*loomv1.ToolState, error) {
 	}
 	if ok {
 		tool.Params = params
+	}
+	args, ok, err := raw.object("args")
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		if tool.Args, err = argsOf(args); err != nil {
+			return nil, err
+		}
+		// A params key with no entry is no params in the message, and
+		// ValidateStateMachine could not see it beside args.
+		if _, given := raw.value("params"); given && len(tool.Params) == 0 {
+			return nil, specError(raw.path, "gives both params and args; a tool takes one of them")
+		}
+	}
+	if tool.OutputVar, err = raw.str("output_var"); err != nil {
+		return nil, err
+	}
+	if _, given := raw.value("output_var"); given && tool.OutputVar == "" {
+		return nil, specError(raw.at("output_var"), "must name a run variable; it is empty")
+	}
+	if on, given := raw.value("route_on"); given {
+		switch on {
+		case RouteOnSignal:
+			tool.RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_SIGNAL
+		case RouteOnStatus:
+			tool.RouteOn = loomv1.ToolRouteOn_TOOL_ROUTE_ON_STATUS
+		default:
+			return nil, specError(raw.at("route_on"), "must be %s or %s, got %s", RouteOnSignal, RouteOnStatus, describeYAML(on))
+		}
 	}
 	return tool, nil
 }

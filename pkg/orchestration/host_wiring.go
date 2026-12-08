@@ -43,8 +43,9 @@ var ErrNoAgentHasTool = errors.New("no agent of this workflow has the tool")
 // (agent.Agent.ExecuteTool), under that agent's admission chain and
 // permission checker. A call that needs a person's approval is refused at
 // once (agent.ToolApprovalRequiredCode) and does not wait for one; the engine
-// handles the refusal as a tool that failed. looms serve and looms workflow
-// run use it; an embedder can use it or give its own ToolExecutor.
+// handles the refusal as a step that could not run, and not as a call that
+// failed (refusalOf). looms serve and looms workflow run use it; an embedder
+// can use it or give its own ToolExecutor.
 //
 // The engine narrows it to each run: a state machine's tool states can use
 // only the tools of the agents that the machine itself names

@@ -18,8 +18,9 @@
 // routes and words a manager (logic_seat) gives a machine, and the reader of
 // a hitl_gate block.
 //
-// It is a leaf: it imports the generated proto and the standard library, and
-// no other package of this module. That is why it exists. pkg/validation
+// It is a leaf: it imports the generated proto, the protobuf runtime (the
+// Struct of a tool's args) and the standard library, and no other package of
+// this module. That is why it exists. pkg/validation
 // (`looms validate`, and the weaver's create_workflow and update_workflow)
 // and pkg/orchestration (`looms workflow validate`, `looms workflow run`,
 // `looms serve`, the engine) must refuse the same state machine with the
@@ -43,6 +44,45 @@ import (
 // orchestration.ErrInvalidWorkflow (the same value), and its loaders of the
 // other patterns return it too.
 var ErrInvalidWorkflow = errors.New("invalid workflow structure")
+
+// The reserved parameters: the names the engine supplies to every tool call
+// and wherever a state's text is interpolated. pkg/orchestration exports
+// them under the same names (ParamDir and the others), with what each holds.
+// They are here because a check of the definition reads them
+// (checkOutputVar).
+const (
+	ParamDir     = "loom_dir"
+	ParamState   = "loom_state"
+	ParamSignal  = "loom_signal"
+	ParamMessage = "loom_message"
+	ParamRun     = "loom_run"
+)
+
+// reservedParams lists the reserved parameters, in the order a refusal
+// prints them.
+var reservedParams = []string{ParamDir, ParamState, ParamSignal, ParamMessage, ParamRun}
+
+// ReservedParam reports whether name is a reserved parameter. The engine
+// calls it (reservedParam in pkg/orchestration) for a variable a model
+// writes, and checkOutputVar for a tool state's output_var.
+func ReservedParam(name string) bool {
+	return containsWord(reservedParams, name)
+}
+
+// The prefixes of the run variables that mean something to the engine.
+// pkg/orchestration exports ForkVarPrefix and SessionVarPrefix under the same
+// names, with what a variable of each does.
+const (
+	// EngineVarPrefix begins the engine's own notes on a walk. No state and
+	// no host writes a variable with it.
+	EngineVarPrefix = "__"
+	// ForkVarPrefix begins the variable that names the conversation an
+	// agent's first turn copies: `fork:<agent>`.
+	ForkVarPrefix = "fork:"
+	// SessionVarPrefix begins the variable that seats an agent in a
+	// conversation that exists: `session:<agent>`.
+	SessionVarPrefix = "session:"
+)
 
 // int32Of is n as an int32, capped at the ends of the int32 range. The YAML
 // readers call it for a key that the proto holds as an int32. It does what

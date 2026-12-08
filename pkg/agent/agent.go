@@ -6621,8 +6621,11 @@ const toolApprovalRemedy = "make the step an agent state: the model's call then 
 // not cover this call. A denied call is refused with the result the executor
 // gives every denied call (permission_denied). Both refusals are results,
 // not errors, and the tool does not run. The state machine handles a refused
-// tool as a tool that failed: the step escalates to its manager, or the run
-// parks at that state (SUSPEND_REASON_ERROR) with the refusal as its error.
+// tool as a step that could not run: the step escalates to its manager, or
+// the run parks at that state (SUSPEND_REASON_ERROR) with the refusal as its
+// error. It reads the two codes to tell a refusal from a call that failed,
+// which takes the `error` route of a tool state that routes on its status
+// (orchestration.refusalOf).
 func (a *Agent) ExecuteTool(ctx context.Context, name string, params map[string]interface{}) (*shuttle.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

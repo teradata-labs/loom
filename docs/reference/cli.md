@@ -645,9 +645,11 @@ For a state machine, `looms workflow run` does these things:
   (an approval binding of the chain) is refused at once with
   `approval_required`: a held call would block the run until a person
   answers or the approval timeout ends, so it does not wait for a person. A
-  refused or denied tool is a tool that failed: the step escalates
+  refused or denied tool is a step that could not run: the step escalates
   to its manager, or, with no manager, the run parks at that state with the
-  refusal as its error. To let the step run, make the step an agent state:
+  refusal as its error. On a tool state with `route_on: status` it does not
+  take the `error` route, which is for a call that failed. To let the step
+  run, make the step an agent state:
   the model's call then asks for the approval in a session, where a person
   can answer it. On `looms serve` that call holds the run until a person
   answers (`looms hitl respond`) or `tools.permissions.timeout_seconds` ends
