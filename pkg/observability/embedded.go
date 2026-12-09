@@ -296,7 +296,12 @@ func (t *EmbeddedTracer) spanToEvalRun(span *Span) *storage.EvalRun {
 
 	// Token count - check multiple possible attribute names
 	tokenCount := int32(0)
-	if tokens, ok := span.Attributes["llm.tokens.total"].(int); ok {
+	// The stored total is the types.Usage total the span recorded (see
+	// AttrLLMUsageStoredTotal), so a reported total that differs from it does
+	// not change the store or its aggregates.
+	if tokens, ok := span.Attributes[AttrLLMUsageStoredTotal].(int); ok {
+		tokenCount = safeInt32(tokens)
+	} else if tokens, ok := span.Attributes["llm.tokens.total"].(int); ok {
 		tokenCount = safeInt32(tokens)
 	} else if tokens, ok := span.Attributes["llm.tokens.total"].(int32); ok {
 		tokenCount = tokens

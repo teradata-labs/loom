@@ -1655,6 +1655,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		// read them), and the provenance says what they are. A counter the
 		// usage chunk reported (completion_tokens without total_tokens) keeps
 		// its reported value in the report.
+		streamReport.ReportComputedTotal()
 		streamReport.MarkChunkCountFallback(tokenCount, llm.UsageOutput, llm.UsageTotal)
 	}
 	// calculateCost and the rate limiter take the raw, cache-inclusive

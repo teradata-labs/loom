@@ -620,6 +620,9 @@ var usageSpanKeys = map[UsageCounter]string{ //nolint:gochecknoglobals // read-o
 // It reads types.Usage and never changes it.
 func recordUsage(span *observability.Span, u llmtypes.Usage, md map[string]interface{}) {
 	p := UsageProvenanceFrom(md)
+	// The embedded store records the types.Usage total, as it did before
+	// provenance; the span's llm.tokens.total may carry the reported total.
+	span.SetAttribute(observability.AttrLLMUsageStoredTotal, UsageValue(u, UsageTotal))
 	for _, c := range UsageCounters {
 		v := UsageValue(u, c)
 		switch p.Source(c) {

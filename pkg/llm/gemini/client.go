@@ -1011,6 +1011,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		// read them), and the provenance says what they are. A counter the
 		// provider reported without a total keeps its reported value in the
 		// report.
+		streamReport.ReportComputedTotal()
 		streamReport.MarkChunkCountFallback(tokenCount, llm.UsageOutput, llm.UsageTotal)
 	}
 	// Cost and the rate limiter take the raw promptTokenCount: calculateCost is

@@ -201,10 +201,10 @@ func TestChatStreamUsageProvenance(t *testing.T) {
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep},
 			llmtypes.Usage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120, RateLimitTokens: 120}, true},
 		// The fallback writes the chunk count over the reported output in
-		// types.Usage; the output stays reported (with 20, checked below), and
-		// only the unreported total is the estimate.
-		{"usage chunk without total: fallback estimate", `{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}`,
-			llm.UsageProvenance{Input: rep, Output: rep, Total: est, CacheRead: rep},
+		// types.Usage; the output stays reported (with 20, checked below). The
+		// total is the sum of the reported input and output, so it is reported.
+		{"usage chunk without total: fallback, total is the reported sum", `{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}`,
+			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep},
 			llmtypes.Usage{InputTokens: 100, OutputTokens: 3, TotalTokens: 3, RateLimitTokens: 120}, true},
 	}
 	for _, tt := range tests {

@@ -40,6 +40,13 @@ func TestEmbeddedStoreTokenCountWithUsageProvenance(t *testing.T) {
 			map[string]interface{}{AttrLLMUsageEstimateTotal: 37, "llm.usage_estimated.total": true, "llm.usage_unreported.total": true}, 37},
 		{"unreported total: 0, as stored before", map[string]interface{}{"llm.usage_unreported.total": true}, 0},
 		{"a reported total wins over an estimate", map[string]interface{}{"llm.tokens.total": 12, AttrLLMUsageEstimateTotal: 37}, 12},
+		{"reported total differs from types.Usage: the stored total is types.Usage's (Anthropic, 17 reported, 10 stored)",
+			map[string]interface{}{"llm.tokens.total": 17, AttrLLMUsageStoredTotal: 10}, 10},
+		{"reported total differs from types.Usage: the stored total is types.Usage's (Bedrock SDK, 17 reported, 7 stored)",
+			map[string]interface{}{"llm.tokens.total": 17, AttrLLMUsageStoredTotal: 7}, 7},
+		{"explicit reported zero total differs from the chunk-count fallback: the stored total is the fallback",
+			map[string]interface{}{"llm.tokens.total": 0, AttrLLMUsageStoredTotal: 2}, 2},
+		{"stored total with no reported total", map[string]interface{}{AttrLLMUsageStoredTotal: 5}, 5},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -47,4 +54,9 @@ func TestEmbeddedStoreTokenCountWithUsageProvenance(t *testing.T) {
 			assert.Equal(t, tt.want, run.TokenCount)
 		})
 	}
+}
+
+// The stored-total key is a plain number: credential redaction keeps it.
+func TestUsageStoredTotalKeyIsNotACredential(t *testing.T) {
+	assert.Equal(t, keyPlain, classifyCredentialKey(AttrLLMUsageStoredTotal))
 }

@@ -170,6 +170,16 @@ const (
 	// exporters map it to none.
 	AttrLLMUsageEstimateTotal = "llm.usage_estimate.total"
 
+	// AttrLLMUsageStoredTotal is the total the embedded store records for an
+	// LLM span: the total in types.Usage, as the span carried it as
+	// llm.tokens.total before usage provenance. It differs from
+	// llm.tokens.total only when the provider's reported total differs from
+	// types.Usage (a stream fallback or a value an event did not update), so
+	// the store and its aggregates keep their figures while the span carries
+	// the reported one. It contains no "token" segment, so credential
+	// redaction keeps it as a plain number.
+	AttrLLMUsageStoredTotal = "llm.usage_stored_total"
+
 	// Streaming attributes
 	AttrLLMStreaming  = "llm.streaming"
 	AttrLLMTTFT       = "llm.ttft_ms"

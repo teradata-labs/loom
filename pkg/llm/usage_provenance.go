@@ -327,6 +327,21 @@ func (r *UsageReport) MarkChunkCountFallback(chunkCount int, counters ...UsageCo
 	}
 }
 
+// ReportComputedTotal reports an unreported total as the sum of the input and
+// output counters, when the provider reported both. The provider sent every
+// part, so the sum is a count it implies, not one the client estimated
+// (SumSource). A total the provider sent, 0 included, is left as it is.
+func (r *UsageReport) ReportComputedTotal() {
+	if r.Provenance.Source(UsageTotal) != UsageUnreported ||
+		r.Provenance.Source(UsageInput) != UsageReported ||
+		r.Provenance.Source(UsageOutput) != UsageReported {
+		return
+	}
+	in, _ := r.Value(UsageInput)
+	out, _ := r.Value(UsageOutput)
+	r.Report(UsageTotal, in+out)
+}
+
 // Merge takes every counter that o reports, with its value; the other
 // counters keep their source and value. A stream whose events each carry
 // some usage fields merges them in event order, so the latest event that

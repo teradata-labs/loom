@@ -50,12 +50,13 @@ func TestChatStreamReportedInputAndOutputWithoutTotal(t *testing.T) {
 	require.NotNil(t, span)
 	assert.Equal(t, 9, span.Attributes["llm.tokens.input"], "the reported input")
 	assert.Equal(t, 4, span.Attributes["llm.tokens.output"], "the reported output")
-	assert.NotContains(t, span.Attributes, "llm.tokens.total", "no total was reported")
-	assert.Equal(t, true, span.Attributes["llm.usage_unreported.total"])
+	assert.Equal(t, 13, span.Attributes["llm.tokens.total"], "the sum of the reported input and output")
+	assert.NotContains(t, span.Attributes, "llm.usage_unreported.total")
 	assert.NotContains(t, span.Attributes, "llm.usage_unreported.input")
 	assert.NotContains(t, span.Attributes, "llm.usage_unreported.output")
 	assert.NotContains(t, span.Attributes, "llm.usage_estimate.output")
-	assert.Equal(t, 2, span.Attributes["llm.usage_estimate.total"], "types.Usage holds the chunk count as the total")
+	assert.NotContains(t, span.Attributes, "llm.usage_estimate.total", "the total is reported, not estimated")
+	assert.Equal(t, 2, span.Attributes[observability.AttrLLMUsageStoredTotal], "the store keeps types.Usage's chunk-count total")
 
 	// The same response's types.Usage and CostUSD: as before.
 	assert.Equal(t, 0, resp.Usage.InputTokens)
