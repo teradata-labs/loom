@@ -897,8 +897,9 @@ of two calls with the same ID gets a result.
 session is served as an empty stand-in. No turn runs on it (`Chat` returns
 `ErrSessionNotLoaded`), and no save writes it over the stored row. The turn
 that holds the session lease loads it again (`Memory.ReloadPendingSession`).
-With the execution log on, the lease row references the session row, so a new
-session first seen during the outage has no row to take a lease on. Before the
+With a session lease (`session_lease.enabled`, or the execution log), the lease
+row references the session row, so a new session first seen during the outage
+has no row to take a lease on. Before the
 lease, the turn creates that row (`ensurePendingSessionRow`) when the store now
 answers that the session does not exist. The step asks with `SessionExists`
 and does not load the session; the lease holder loads it once, afterwards. It
@@ -910,7 +911,7 @@ loads: a store whose `SessionExists` wrongly answers "no row" keeps its
 stored session, and one warning line names the session. A store that cannot
 answer is left alone, and the lease attempt reports the failure. The step
 runs at every entry into the conversation loop (`holdSessionLease`), also
-without the execution log; there the turn then loads the row it created.
+without a session lease; there the turn then loads the row it created.
 
 **A failed first save.** A new session is saved when it is created, and that
 save creates its row. When the save fails (a locked or unreachable database),
@@ -918,7 +919,7 @@ the session is cached with no row. The failure is logged at error level with
 the session ID, and the session is marked (`rowPending`). It is a real
 session, not a stand-in. The turn creates the row before it writes anything
 else, in the same step as above (`ensurePendingSessionRow`), with or without
-the execution log, and the mark is cleared when the row exists. The lease row
+a session lease, and the mark is cleared when the row exists. The lease row
 and the message rows both reference the session row:
 
 - With a session lease (`session_lease.enabled`, or the execution log), the turn needs the row to take the lease. When

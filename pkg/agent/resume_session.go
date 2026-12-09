@@ -360,9 +360,15 @@ func (a *Agent) finishResumedTurn(ctx context.Context, agentCtx *agentContext, s
 	replyPersisted := false
 	if _, ended := response.Metadata["ended_by"]; !ended {
 		row := response.rowUsage() // the final call's usage, with what the turn left unbilled
+		// The closing row of a resumed turn keeps what the closing row of an
+		// uninterrupted turn keeps (Chat): the thinking text of the reply it
+		// was made from, and why the provider ended it.
+		stopReason, _ := response.Metadata["stop_reason"].(string)
 		_, replyPersisted = a.appendMessage(ctx, sess, Message{
 			Role:              "assistant",
 			Content:           response.Content,
+			Thinking:          response.Thinking,
+			StopReason:        stopReason,
 			AgentID:           a.id,
 			Timestamp:         time.Now(),
 			TokenCount:        row.TotalTokens,
