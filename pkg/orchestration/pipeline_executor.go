@@ -84,6 +84,12 @@ type pipelineState struct {
 
 	// Human-readable source of revisionFeedback for the prompt header.
 	revisionSource string
+
+	// Every answer a person has given the stage at askStageIndex, oldest
+	// first (set only by resumeAgentQuestion). A checkpoint taken when that
+	// stage asks again carries them (WorkflowCheckpoint.stage_answers), since
+	// each answered re-run starts a fresh session.
+	stageAnswers []string
 }
 
 // pipelineFingerprint returns the fingerprint recorded in checkpoints taken
@@ -255,6 +261,10 @@ func (e *PipelineExecutor) resumeAgentQuestion(ctx context.Context, startTime ti
 	e.askStageIndex = idx
 	e.askSalt = fmt.Sprintf("-answer%d", stamp)
 
+	// The re-run starts a fresh session, so it sees only what its prompt
+	// carries: every answer the stage has had, not just this one.
+	answers := append(append([]string(nil), ckpt.GetStageAnswers()...), decision.Feedback)
+
 	state := &pipelineState{
 		allResults:         ckpt.AllResults,
 		stageOutputs:       make([]string, 0, len(e.pattern.Stages)),
@@ -262,8 +272,9 @@ func (e *PipelineExecutor) resumeAgentQuestion(ctx context.Context, startTime ti
 		validationWarnings: ckpt.ValidationWarnings,
 		gateRevisions:      ckpt.GateRevisionCounts,
 		startIndex:         idx,
-		revisionFeedback:   decision.Feedback,
+		revisionFeedback:   formatStageAnswers(answers),
 		revisionSource:     agentAnswerSource,
+		stageAnswers:       answers,
 	}
 	if state.modelsUsed == nil {
 		state.modelsUsed = make(map[string]string)
@@ -453,6 +464,11 @@ func (e *PipelineExecutor) suspendOnAgentQuestion(
 	if err != nil {
 		return err
 	}
+	// The stage asking again after an answer keeps the answers it already
+	// has; the next resume adds its own to them.
+	if e.askSalt != "" && i == e.askStageIndex {
+		ckpt.StageAnswers = append([]string(nil), state.stageAnswers...)
+	}
 	e.orchestrator.logger.Info("Pipeline suspended on an agent question",
 		zap.String("workflow_id", workflowID),
 		zap.String("stage", stage.AgentId),
@@ -496,8 +512,12 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 		// Build prompt for this stage. Revision feedback (from a HITL gate
 		// REVISE decision) is threaded into the first stage executed after
 		// the jump, then consumed; the call also blanks stray placeholders.
+		// The feedback is kept for this stage's output-validation retry,
+		// which builds its prompt afresh: a person's answer that the failed
+		// output never repeated would otherwise be lost to the retry.
+		stageFeedback, stageFeedbackSource := state.revisionFeedback, state.revisionSource
 		prompt := e.buildStagePrompt(stage, currentInput, stageOutputs)
-		prompt = injectRevisionFeedback(prompt, state.revisionFeedback, state.revisionSource)
+		prompt = injectRevisionFeedback(prompt, stageFeedback, stageFeedbackSource)
 		state.revisionFeedback = ""
 
 		// Execute stage with agent span. Capability leveling is opt-in per
@@ -591,7 +611,7 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 					// Pass prior stage outputs (excluding current failed output) to avoid
 					// leaking the failed output into {{history}} in the retry prompt.
 					priorOutputs := stageOutputs[:len(stageOutputs)-1]
-					retryResult, retryModel, retryErr := e.retryStage(ctx, workflowID, stage, currentInput, priorOutputs, stageNum, result.Output, validationFailure)
+					retryResult, retryModel, retryErr := e.retryStage(ctx, workflowID, stage, currentInput, priorOutputs, stageNum, result.Output, validationFailure, stageFeedback, stageFeedbackSource)
 					if retryErr != nil {
 						// The retry attempt parked on a question: the stage
 						// asks again, so it re-runs from scratch on the answer.
@@ -1288,6 +1308,8 @@ func (e *PipelineExecutor) retryStage(
 	stageNum int,
 	failedOutput string,
 	validationFailure string,
+	feedback string,
+	feedbackSource string,
 ) (*loomv1.AgentResult, string, error) {
 	maxRetries := cappedRetries(stage.RetryPolicy.MaxRetries)
 
@@ -1295,8 +1317,10 @@ func (e *PipelineExecutor) retryStage(
 		if ctx.Err() != nil {
 			return nil, "", nil
 		}
-		// Build retry prompt with validation feedback
-		basePrompt := e.buildStagePrompt(stage, previousInput, allOutputs)
+		// Build retry prompt with validation feedback. The feedback the failed
+		// attempt was given (a person's answer, a reviewer's revision) goes in
+		// again: nothing guarantees the failed output repeated it.
+		basePrompt := injectRevisionFeedback(e.buildStagePrompt(stage, previousInput, allOutputs), feedback, feedbackSource)
 		retryPrompt := e.buildStageRetryPrompt(basePrompt, failedOutput, validationFailure, stage.OutputSchema, stage.RetryPolicy.IncludeValidValues, attempt, maxRetries)
 
 		// Fresh session ID for retry

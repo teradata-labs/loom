@@ -1176,7 +1176,15 @@ type WorkflowCheckpoint struct {
 	// and the CLI's --user is equally unauthenticated, so in the CLI it grants
 	// nothing. A server must never take the tenant from this field: it has to use
 	// the tenant of the authenticated caller.
-	TenantUserId  string `protobuf:"bytes,15,opt,name=tenant_user_id,json=tenantUserId,proto3" json:"tenant_user_id,omitempty"`
+	TenantUserId string `protobuf:"bytes,15,opt,name=tenant_user_id,json=tenantUserId,proto3" json:"tenant_user_id,omitempty"`
+	// Answers a person already gave to earlier questions from the stage this
+	// checkpoint is waiting on, oldest first. Set only on a checkpoint taken on
+	// an agent's question (pending_gate.request_type "agent_question") whose
+	// stage had asked before in this run: each answered re-run starts a fresh
+	// session, so these are how that stage still sees its earlier answers. On
+	// resume the new answer is appended and every answer is threaded into the
+	// stage's prompt (and into an output-validation retry's prompt).
+	StageAnswers  []string `protobuf:"bytes,16,rep,name=stage_answers,json=stageAnswers,proto3" json:"stage_answers,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1314,6 +1322,13 @@ func (x *WorkflowCheckpoint) GetTenantUserId() string {
 		return x.TenantUserId
 	}
 	return ""
+}
+
+func (x *WorkflowCheckpoint) GetStageAnswers() []string {
+	if x != nil {
+		return x.StageAnswers
+	}
+	return nil
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.
@@ -3690,7 +3705,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x06action\x18\x01 \x01(\x0e2\x13.loom.v1.GateActionR\x06action\x12\x1a\n" +
 	"\bfeedback\x18\x02 \x01(\tR\bfeedback\x12\x1d\n" +
 	"\n" +
-	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\xb8\a\n" +
+	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\xdd\a\n" +
 	"\x12WorkflowCheckpoint\x12-\n" +
 	"\x12checkpoint_version\x18\x01 \x01(\x05R\x11checkpointVersion\x12-\n" +
 	"\x12config_fingerprint\x18\x02 \x01(\tR\x11configFingerprint\x12\x1f\n" +
@@ -3710,7 +3725,8 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\fpending_gate\x18\f \x01(\v2\x18.loom.v1.HITLGateRequestR\vpendingGate\x12C\n" +
 	"\rshared_memory\x18\r \x03(\v2\x1e.loom.v1.CheckpointMemoryEntryR\fsharedMemory\x12\"\n" +
 	"\rcreated_at_ms\x18\x0e \x01(\x03R\vcreatedAtMs\x12$\n" +
-	"\x0etenant_user_id\x18\x0f \x01(\tR\ftenantUserId\x1a=\n" +
+	"\x0etenant_user_id\x18\x0f \x01(\tR\ftenantUserId\x12#\n" +
+	"\rstage_answers\x18\x10 \x03(\tR\fstageAnswers\x1a=\n" +
 	"\x0fModelsUsedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aE\n" +

@@ -267,24 +267,44 @@ func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID 
 	}
 	gate := ckpt.GetPendingGate()
 
-	// A gate's stage has finished and its result is held back until the review;
-	// an asking stage has no result at all, so every result in the checkpoint
-	// belongs to a stage that really finished (matching by agent id would drop
-	// an earlier stage run by the same agent).
+	// Only the stages the current pass has completed are done: the checkpoint's
+	// stage snapshots. all_results is attempt history, and after a revision it
+	// still holds the superseded output of every stage the revision re-ran,
+	// the stage now waiting included. A gate's stage has finished and its
+	// result is held back until the review; an asking stage has no result of
+	// its own (matching it by agent id alone would also drop an earlier stage
+	// run by the same agent).
 	question := IsAgentQuestionCheckpoint(ckpt)
+	completed := len(ckpt.GetStageSnapshots())
 	finished := make([]*loomv1.AgentResult, 0, len(ckpt.GetAllResults()))
 	for _, res := range ckpt.GetAllResults() {
-		if question || !gatedResult(res, gate) {
-			finished = append(finished, res)
+		if idx, ok := resultStageIndex(res); ok && idx >= completed {
+			continue
 		}
+		if !question && gatedResult(res, gate) {
+			continue
+		}
+		finished = append(finished, res)
 	}
 	t.recordResults(ctx, stageTasks, &loomv1.WorkflowResult{AgentResults: finished}, nil)
 
 	// The gated stage reads IN_PROGRESS: it ran, its output is waiting on the
 	// reviewer, and the root already says so. Only the root reads BLOCKED.
 	// Claimed here because only the stages ready at the start of a run are
-	// claimed then, so a later gated stage is still OPEN.
-	if row := gatedStageRow(stageTasks, gate); row != nil && !task.IsTerminal(row.Status) {
+	// claimed then, so a later gated stage is still OPEN. Read again first:
+	// the row in stageTasks predates recordResults, and writing its note back
+	// from that copy would restore whatever status it had then.
+	row := gatedStageRow(stageTasks, gate)
+	if row != nil {
+		fresh, err := t.manager.GetTask(ctx, row.ID)
+		if err != nil || fresh == nil {
+			t.logger.Warn("task tracking: could not re-read the stage waiting on a person",
+				zap.String("task_id", row.ID), zap.Error(err))
+			return
+		}
+		row = fresh
+	}
+	if row != nil && !task.IsTerminal(row.Status) {
 		if row.Status == loomv1.TaskStatus_TASK_STATUS_OPEN {
 			if claimed, err := t.manager.ClaimTask(ctx, row.ID, "workflow:"+ckpt.GetPatternType(), "workflow-executor"); err == nil && claimed != nil {
 				row = claimed

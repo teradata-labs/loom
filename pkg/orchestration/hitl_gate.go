@@ -40,7 +40,9 @@ const RevisionFeedbackPlaceholder = "{{revision_feedback}}"
 // index, StageSnapshots holds only the stages before it): approving it re-runs
 // that stage with the person's answer in GateDecision.feedback. The stage
 // needs no hitl_gate, REVISE is not valid for it, and it consumes no gate
-// revision. The question itself lives in the host's own request store, keyed
+// revision. A stage that asks again after an answer suspends with every answer
+// it has had in stage_answers, and the next resume threads them all into its
+// prompt. The question itself lives in the host's own request store, keyed
 // by the stage's session; PendingGate.question only carries the park notice.
 const AgentQuestionRequestType = "agent_question"
 
@@ -245,6 +247,20 @@ func injectRevisionFeedback(prompt, feedback, source string) string {
 		return fmt.Sprintf("%s\n\n## ANSWER TO YOUR QUESTION (from %s)\nThis stage stopped earlier to ask a person for input. They have answered; use the answer below and carry on with the task:\n\n%s", prompt, source, feedback)
 	}
 	return fmt.Sprintf("%s\n\n## REVISION FEEDBACK (from %s)\nYour previous output for this stage was sent back for revision. Address this feedback:\n\n%s", prompt, source, feedback)
+}
+
+// formatStageAnswers renders every answer a stage has had, oldest first, as the
+// feedback threaded into its re-run. One answer is passed through unchanged.
+func formatStageAnswers(answers []string) string {
+	if len(answers) <= 1 {
+		return strings.Join(answers, "")
+	}
+	var b strings.Builder
+	b.WriteString("You have asked more than one question in this run. Every answer so far, oldest first; the last one answers your latest question:")
+	for i, a := range answers {
+		b.WriteString(fmt.Sprintf("\n\nAnswer %d:\n%s", i+1, a))
+	}
+	return b.String()
 }
 
 // formatRestartFeedback renders a RestartRequest's reason and parameters as

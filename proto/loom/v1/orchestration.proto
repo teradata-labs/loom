@@ -318,6 +318,15 @@ message WorkflowCheckpoint {
   // nothing. A server must never take the tenant from this field: it has to use
   // the tenant of the authenticated caller.
   string tenant_user_id = 15;
+
+  // Answers a person already gave to earlier questions from the stage this
+  // checkpoint is waiting on, oldest first. Set only on a checkpoint taken on
+  // an agent's question (pending_gate.request_type "agent_question") whose
+  // stage had asked before in this run: each answered re-run starts a fresh
+  // session, so these are how that stage still sees its earlier answers. On
+  // resume the new answer is appended and every answer is threaded into the
+  // stage's prompt (and into an output-validation retry's prompt).
+  repeated string stage_answers = 16;
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.
