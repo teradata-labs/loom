@@ -453,7 +453,16 @@ spec:
     - web_search
     - tool_search
     - http_request
+    - vantage:execute_query   # <server>:<tool> is an MCP tool
+    - vantage:list_tables
 ```
+
+In the flat array, a name of the form `<server>:<tool>` (both parts non-empty) names a tool of a
+configured MCP server. The loader merges it into that server's `mcp:` entry, exactly as if it were
+written in the structured format below, and validation does not warn about it. `<server>:*` asks for
+all of that server's tools. If the server is not configured or not running when the agent loads, the
+server logs a warning and the agent loads without those tools; `tool_search` reaches them once the
+server is up.
 
 **Structured format** (for MCP and custom tools):
 ```yaml
@@ -477,7 +486,7 @@ spec:
 | Category | Behavior |
 |---|---|
 | **Configurable** (list in `spec.tools`) | `http_request`, `web_search`, `file_read`, `file_write`, `analyze_image`, `parse_document`, `grpc_call`, `shell_execute`, `contact_human`, `agent_management`, `tool_search`, `run_lua` (also needs the server's `tools.lua.enabled` and an admission chain or permission checker), `manage_lua_scripts` (also needs `run_lua` and `tools.lua.scripts.save_enabled`); see [lua-script-api.md](lua-script-api.md). A custom tool with `implementation: lua://<name>` registers the published saved script `<name>` as `lua_<name>`. |
-| **Registered at construction** (not listed in `spec.tools`; present from the first turn when their subsystem is wired) | `load_pattern` (always), `manage_skills` (skill orchestrator wired), `graph_memory` (graph memory store configured and enabled), `task_board` (task manager wired and `task_board.enabled`) |
+| **Registered at construction** (not listed in `spec.tools`; present from the first turn when their subsystem is wired) | `load_pattern` (always), `manage_skills` (skill orchestrator wired), `graph_memory` (graph memory store configured and enabled), `task_board` (task manager wired and `task_board.enabled`). Listing one in `spec.tools` anyway is harmless: the server skips the name with a debug log. |
 | **Progressively disclosed** (registered dynamically after triggering conditions) | `get_error_details` (after first error), `conversation_memory` (after first L2 swap), `session_memory` (after 3+ sessions), `query_tool_result` (after first large result or first tool result returned by reference) |
 | **Workflow-injected** (auto-added for workflow agents) | `send_message`, `publish`, `shared_memory_read`, `shared_memory_write`, `top_n_query`, `group_by_query` |
 

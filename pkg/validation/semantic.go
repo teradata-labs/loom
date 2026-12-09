@@ -393,6 +393,14 @@ func validateTools(tools []interface{}) ([]ValidationError, []ValidationWarning)
 			continue
 		}
 
+		// "server:tool" names one MCP server's tool: the config loader
+		// (agent.addToolName) registers it as an MCP tool, so it is neither
+		// unknown nor a typo. Warning on each one told the weaver, and so
+		// the user, about "MCP-source warnings" on a correct config.
+		if server, name, isMCP := strings.Cut(toolName, ":"); isMCP && server != "" && name != "" {
+			continue
+		}
+
 		// Warn about auto-registered tools that should NOT be listed
 		autoRegistered := map[string]bool{
 			"workspace": true, "query_tool_result": true, "recall": true,
