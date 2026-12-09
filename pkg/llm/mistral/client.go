@@ -34,6 +34,7 @@ type Client struct {
 
 // Config holds configuration for the Mistral AI client.
 type Config struct {
+	StrictToolSchemas bool
 	// Required: Mistral API key from https://console.mistral.ai/
 	APIKey string
 
@@ -73,6 +74,7 @@ func NewClient(config Config) *Client {
 
 	// Create OpenAI client with Mistral endpoint
 	openaiClient := openai.NewClient(openai.Config{
+		StrictToolSchemas: config.StrictToolSchemas,
 		APIKey:            config.APIKey,
 		Model:             config.Model,
 		Endpoint:          "https://api.mistral.ai/v1/chat/completions",
@@ -97,6 +99,11 @@ func (c *Client) Name() string {
 func (c *Client) Model() string {
 	return c.model
 }
+
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.openai.MaxTokens() }
 
 // Chat sends a conversation to Mistral AI and returns the response.
 // This delegates to the OpenAI client since Mistral uses the same API format.

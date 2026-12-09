@@ -32,6 +32,7 @@ type Client struct {
 
 // Config holds configuration for the HuggingFace client.
 type Config struct {
+	StrictToolSchemas bool
 	// Required: HuggingFace token from https://huggingface.co/settings/tokens
 	// Note: This is a "token" not an "API key" in HuggingFace terminology
 	Token string
@@ -76,6 +77,7 @@ func NewClient(config Config) *Client {
 	// Create OpenAI client with HuggingFace endpoint
 	// Note: We use the full chat/completions path since OpenAI client expects it
 	openaiClient := openai.NewClient(openai.Config{
+		StrictToolSchemas: config.StrictToolSchemas,
 		APIKey:            config.Token, // HuggingFace calls it a "token" but it works as API key
 		Model:             config.Model,
 		Endpoint:          "https://router.huggingface.co/v1/chat/completions",
@@ -100,6 +102,19 @@ func (c *Client) Name() string {
 func (c *Client) Model() string {
 	return c.model
 }
+
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.openai.MaxTokens() }
+
+// ThinkingOffWhenSuppressed forwards the inner OpenAI-shaped client's answer
+// (types.ThinkingSuppressionReporter).
+func (c *Client) ThinkingOffWhenSuppressed() bool { return c.openai.ThinkingOffWhenSuppressed() }
+
+// ThinkingForm forwards the inner OpenAI-shaped client's thinking form
+// (types.ThinkingSuppressionReporter).
+func (c *Client) ThinkingForm() string { return c.openai.ThinkingForm() }
 
 // Chat sends a conversation to HuggingFace and returns the response.
 // This delegates to the OpenAI client since HuggingFace uses the same API format.

@@ -46,8 +46,11 @@ const (
 	LoomService_GetSession_FullMethodName                  = "/loom.v1.LoomService/GetSession"
 	LoomService_ListSessions_FullMethodName                = "/loom.v1.LoomService/ListSessions"
 	LoomService_DeleteSession_FullMethodName               = "/loom.v1.LoomService/DeleteSession"
+	LoomService_ResumeSession_FullMethodName               = "/loom.v1.LoomService/ResumeSession"
+	LoomService_ResolveExecutionGap_FullMethodName         = "/loom.v1.LoomService/ResolveExecutionGap"
 	LoomService_SubscribeToSession_FullMethodName          = "/loom.v1.LoomService/SubscribeToSession"
 	LoomService_GetConversationHistory_FullMethodName      = "/loom.v1.LoomService/GetConversationHistory"
+	LoomService_CompactSession_FullMethodName              = "/loom.v1.LoomService/CompactSession"
 	LoomService_RegisterTool_FullMethodName                = "/loom.v1.LoomService/RegisterTool"
 	LoomService_ListTools_FullMethodName                   = "/loom.v1.LoomService/ListTools"
 	LoomService_GetTrace_FullMethodName                    = "/loom.v1.LoomService/GetTrace"
@@ -118,6 +121,10 @@ const (
 	LoomService_CreateUIApp_FullMethodName                 = "/loom.v1.LoomService/CreateUIApp"
 	LoomService_UpdateUIApp_FullMethodName                 = "/loom.v1.LoomService/UpdateUIApp"
 	LoomService_DeleteUIApp_FullMethodName                 = "/loom.v1.LoomService/DeleteUIApp"
+	LoomService_ListLuaScripts_FullMethodName              = "/loom.v1.LoomService/ListLuaScripts"
+	LoomService_GetLuaScript_FullMethodName                = "/loom.v1.LoomService/GetLuaScript"
+	LoomService_SaveLuaScript_FullMethodName               = "/loom.v1.LoomService/SaveLuaScript"
+	LoomService_DeleteLuaScript_FullMethodName             = "/loom.v1.LoomService/DeleteLuaScript"
 	LoomService_ListComponentTypes_FullMethodName          = "/loom.v1.LoomService/ListComponentTypes"
 	LoomService_ListAgentPresets_FullMethodName            = "/loom.v1.LoomService/ListAgentPresets"
 	LoomService_ListWorkflowTemplates_FullMethodName       = "/loom.v1.LoomService/ListWorkflowTemplates"
@@ -133,8 +140,17 @@ const (
 type LoomServiceClient interface {
 	// Weave executes a user query by selecting patterns, executing tools,
 	// and weaving LLM intelligence with domain knowledge.
+	//
+	// With a session_id, the session is resolved for the caller before an
+	// agent is selected. An id the session store does not have starts a new
+	// session. A session of another user is NOT_FOUND. UNAVAILABLE when the
+	// session store cannot load the caller's own session, or cannot answer at
+	// all: no turn runs and nothing is stored, so retry once the store
+	// answers.
 	Weave(ctx context.Context, in *WeaveRequest, opts ...grpc.CallOption) (*WeaveResponse, error)
 	// StreamWeave executes a query and streams incremental progress updates.
+	// It resolves a session_id as Weave does, with the same NOT_FOUND and
+	// UNAVAILABLE statuses.
 	StreamWeave(ctx context.Context, in *WeaveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WeaveProgress], error)
 	// LoadPatterns loads pattern definitions from a directory or repository.
 	LoadPatterns(ctx context.Context, in *LoadPatternsRequest, opts ...grpc.CallOption) (*LoadPatternsResponse, error)
@@ -158,6 +174,28 @@ type LoomServiceClient interface {
 	ListSessions(ctx context.Context, in *ListSessionsRequest, opts ...grpc.CallOption) (*ListSessionsResponse, error)
 	// DeleteSession deletes a session and its history.
 	DeleteSession(ctx context.Context, in *DeleteSessionRequest, opts ...grpc.CallOption) (*DeleteSessionResponse, error)
+	// ResumeSession finishes a conversation turn that a crash interrupted, using
+	// the durable execution log (execution_log.enabled must have been on while
+	// the turn ran). Calls recorded as complete are backfilled from the log,
+	// calls never started are dispatched, and the turn's reply is produced. A
+	// call whose outcome is unknown is reported as an execution gap, to be
+	// settled with ResolveExecutionGap before resuming again. A session that is
+	// missing or another user's is NOT_FOUND, with no difference between the
+	// two. UNAVAILABLE when the session store cannot load the caller's own
+	// session, or cannot answer at all (retry once it answers).
+	ResumeSession(ctx context.Context, in *ResumeSessionRequest, opts ...grpc.CallOption) (*ResumeSessionResponse, error)
+	// ResolveExecutionGap records an operator's finding for the tool call that
+	// ResumeSession reported as an execution gap, so ResumeSession can continue
+	// the turn. A session that is missing or another user's is NOT_FOUND, with
+	// no difference between the two. UNAVAILABLE when the session store cannot
+	// load the caller's own session, or cannot answer at all.
+	//
+	// The recorded result is the caller's assertion, not tool output, but the
+	// agent treats it as real tool output. It is stored marked as manually
+	// resolved with the caller's user id. Any caller who can open the session may
+	// call this; there is no operator-only role. Do not expose it to session
+	// owners you would not trust to set a tool's result.
+	ResolveExecutionGap(ctx context.Context, in *ResolveExecutionGapRequest, opts ...grpc.CallOption) (*ResolveExecutionGapResponse, error)
 	// SubscribeToSession subscribes to real-time updates for a session.
 	// Returns a stream of updates when new messages arrive or session state changes.
 	// This allows clients to receive asynchronous responses from workflow coordinators
@@ -165,6 +203,17 @@ type LoomServiceClient interface {
 	SubscribeToSession(ctx context.Context, in *SubscribeToSessionRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SessionUpdate], error)
 	// GetConversationHistory retrieves conversation history for a session.
 	GetConversationHistory(ctx context.Context, in *GetConversationHistoryRequest, opts ...grpc.CallOption) (*ConversationHistory, error)
+	// CompactSession compacts a session's context on request, between turns:
+	// older turns fold into the running summary, while the system prompt, the
+	// summary and the newest keep_turns turns stay verbatim. It folds only; no
+	// tool result is stubbed. Folding makes an LLM call, and it never drops a
+	// turn without a summary. Refused while a turn runs on the session (ABORTED)
+	// or while it waits for a human decision (FAILED_PRECONDITION); UNAVAILABLE
+	// when no summary could be produced, the result could not be saved, or the
+	// session store cannot load the caller's own session or cannot answer at
+	// all; in each case history is unchanged. A session that is missing or
+	// another user's is NOT_FOUND, with no difference between the two.
+	CompactSession(ctx context.Context, in *CompactSessionRequest, opts ...grpc.CallOption) (*CompactSessionResponse, error)
 	// RegisterTool dynamically registers a new tool.
 	RegisterTool(ctx context.Context, in *RegisterToolRequest, opts ...grpc.CallOption) (*RegisterToolResponse, error)
 	// ListTools lists all registered tools.
@@ -340,6 +389,14 @@ type LoomServiceClient interface {
 	UpdateUIApp(ctx context.Context, in *UpdateUIAppRequest, opts ...grpc.CallOption) (*UpdateUIAppResponse, error)
 	// DeleteUIApp deletes a dynamic UI app.
 	DeleteUIApp(ctx context.Context, in *DeleteUIAppRequest, opts ...grpc.CallOption) (*DeleteUIAppResponse, error)
+	// ListLuaScripts lists saved Lua scripts, without their source.
+	ListLuaScripts(ctx context.Context, in *ListLuaScriptsRequest, opts ...grpc.CallOption) (*ListLuaScriptsResponse, error)
+	// GetLuaScript reads one saved Lua script, including its source.
+	GetLuaScript(ctx context.Context, in *GetLuaScriptRequest, opts ...grpc.CallOption) (*GetLuaScriptResponse, error)
+	// SaveLuaScript saves a Lua script. The source must compile.
+	SaveLuaScript(ctx context.Context, in *SaveLuaScriptRequest, opts ...grpc.CallOption) (*SaveLuaScriptResponse, error)
+	// DeleteLuaScript deletes a saved Lua script and its attachments.
+	DeleteLuaScript(ctx context.Context, in *DeleteLuaScriptRequest, opts ...grpc.CallOption) (*DeleteLuaScriptResponse, error)
 	// ListComponentTypes returns the catalog of available component types
 	// for building dynamic UI apps.
 	ListComponentTypes(ctx context.Context, in *ListComponentTypesRequest, opts ...grpc.CallOption) (*ListComponentTypesResponse, error)
@@ -499,6 +556,26 @@ func (c *loomServiceClient) DeleteSession(ctx context.Context, in *DeleteSession
 	return out, nil
 }
 
+func (c *loomServiceClient) ResumeSession(ctx context.Context, in *ResumeSessionRequest, opts ...grpc.CallOption) (*ResumeSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResumeSessionResponse)
+	err := c.cc.Invoke(ctx, LoomService_ResumeSession_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) ResolveExecutionGap(ctx context.Context, in *ResolveExecutionGapRequest, opts ...grpc.CallOption) (*ResolveExecutionGapResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResolveExecutionGapResponse)
+	err := c.cc.Invoke(ctx, LoomService_ResolveExecutionGap_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *loomServiceClient) SubscribeToSession(ctx context.Context, in *SubscribeToSessionRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SessionUpdate], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[2], LoomService_SubscribeToSession_FullMethodName, cOpts...)
@@ -522,6 +599,16 @@ func (c *loomServiceClient) GetConversationHistory(ctx context.Context, in *GetC
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ConversationHistory)
 	err := c.cc.Invoke(ctx, LoomService_GetConversationHistory_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) CompactSession(ctx context.Context, in *CompactSessionRequest, opts ...grpc.CallOption) (*CompactSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CompactSessionResponse)
+	err := c.cc.Invoke(ctx, LoomService_CompactSession_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1264,6 +1351,46 @@ func (c *loomServiceClient) DeleteUIApp(ctx context.Context, in *DeleteUIAppRequ
 	return out, nil
 }
 
+func (c *loomServiceClient) ListLuaScripts(ctx context.Context, in *ListLuaScriptsRequest, opts ...grpc.CallOption) (*ListLuaScriptsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListLuaScriptsResponse)
+	err := c.cc.Invoke(ctx, LoomService_ListLuaScripts_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) GetLuaScript(ctx context.Context, in *GetLuaScriptRequest, opts ...grpc.CallOption) (*GetLuaScriptResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLuaScriptResponse)
+	err := c.cc.Invoke(ctx, LoomService_GetLuaScript_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) SaveLuaScript(ctx context.Context, in *SaveLuaScriptRequest, opts ...grpc.CallOption) (*SaveLuaScriptResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SaveLuaScriptResponse)
+	err := c.cc.Invoke(ctx, LoomService_SaveLuaScript_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) DeleteLuaScript(ctx context.Context, in *DeleteLuaScriptRequest, opts ...grpc.CallOption) (*DeleteLuaScriptResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteLuaScriptResponse)
+	err := c.cc.Invoke(ctx, LoomService_DeleteLuaScript_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *loomServiceClient) ListComponentTypes(ctx context.Context, in *ListComponentTypesRequest, opts ...grpc.CallOption) (*ListComponentTypesResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListComponentTypesResponse)
@@ -1313,8 +1440,17 @@ func (c *loomServiceClient) CreateWorkflowFromTemplate(ctx context.Context, in *
 type LoomServiceServer interface {
 	// Weave executes a user query by selecting patterns, executing tools,
 	// and weaving LLM intelligence with domain knowledge.
+	//
+	// With a session_id, the session is resolved for the caller before an
+	// agent is selected. An id the session store does not have starts a new
+	// session. A session of another user is NOT_FOUND. UNAVAILABLE when the
+	// session store cannot load the caller's own session, or cannot answer at
+	// all: no turn runs and nothing is stored, so retry once the store
+	// answers.
 	Weave(context.Context, *WeaveRequest) (*WeaveResponse, error)
 	// StreamWeave executes a query and streams incremental progress updates.
+	// It resolves a session_id as Weave does, with the same NOT_FOUND and
+	// UNAVAILABLE statuses.
 	StreamWeave(*WeaveRequest, grpc.ServerStreamingServer[WeaveProgress]) error
 	// LoadPatterns loads pattern definitions from a directory or repository.
 	LoadPatterns(context.Context, *LoadPatternsRequest) (*LoadPatternsResponse, error)
@@ -1338,6 +1474,28 @@ type LoomServiceServer interface {
 	ListSessions(context.Context, *ListSessionsRequest) (*ListSessionsResponse, error)
 	// DeleteSession deletes a session and its history.
 	DeleteSession(context.Context, *DeleteSessionRequest) (*DeleteSessionResponse, error)
+	// ResumeSession finishes a conversation turn that a crash interrupted, using
+	// the durable execution log (execution_log.enabled must have been on while
+	// the turn ran). Calls recorded as complete are backfilled from the log,
+	// calls never started are dispatched, and the turn's reply is produced. A
+	// call whose outcome is unknown is reported as an execution gap, to be
+	// settled with ResolveExecutionGap before resuming again. A session that is
+	// missing or another user's is NOT_FOUND, with no difference between the
+	// two. UNAVAILABLE when the session store cannot load the caller's own
+	// session, or cannot answer at all (retry once it answers).
+	ResumeSession(context.Context, *ResumeSessionRequest) (*ResumeSessionResponse, error)
+	// ResolveExecutionGap records an operator's finding for the tool call that
+	// ResumeSession reported as an execution gap, so ResumeSession can continue
+	// the turn. A session that is missing or another user's is NOT_FOUND, with
+	// no difference between the two. UNAVAILABLE when the session store cannot
+	// load the caller's own session, or cannot answer at all.
+	//
+	// The recorded result is the caller's assertion, not tool output, but the
+	// agent treats it as real tool output. It is stored marked as manually
+	// resolved with the caller's user id. Any caller who can open the session may
+	// call this; there is no operator-only role. Do not expose it to session
+	// owners you would not trust to set a tool's result.
+	ResolveExecutionGap(context.Context, *ResolveExecutionGapRequest) (*ResolveExecutionGapResponse, error)
 	// SubscribeToSession subscribes to real-time updates for a session.
 	// Returns a stream of updates when new messages arrive or session state changes.
 	// This allows clients to receive asynchronous responses from workflow coordinators
@@ -1345,6 +1503,17 @@ type LoomServiceServer interface {
 	SubscribeToSession(*SubscribeToSessionRequest, grpc.ServerStreamingServer[SessionUpdate]) error
 	// GetConversationHistory retrieves conversation history for a session.
 	GetConversationHistory(context.Context, *GetConversationHistoryRequest) (*ConversationHistory, error)
+	// CompactSession compacts a session's context on request, between turns:
+	// older turns fold into the running summary, while the system prompt, the
+	// summary and the newest keep_turns turns stay verbatim. It folds only; no
+	// tool result is stubbed. Folding makes an LLM call, and it never drops a
+	// turn without a summary. Refused while a turn runs on the session (ABORTED)
+	// or while it waits for a human decision (FAILED_PRECONDITION); UNAVAILABLE
+	// when no summary could be produced, the result could not be saved, or the
+	// session store cannot load the caller's own session or cannot answer at
+	// all; in each case history is unchanged. A session that is missing or
+	// another user's is NOT_FOUND, with no difference between the two.
+	CompactSession(context.Context, *CompactSessionRequest) (*CompactSessionResponse, error)
 	// RegisterTool dynamically registers a new tool.
 	RegisterTool(context.Context, *RegisterToolRequest) (*RegisterToolResponse, error)
 	// ListTools lists all registered tools.
@@ -1520,6 +1689,14 @@ type LoomServiceServer interface {
 	UpdateUIApp(context.Context, *UpdateUIAppRequest) (*UpdateUIAppResponse, error)
 	// DeleteUIApp deletes a dynamic UI app.
 	DeleteUIApp(context.Context, *DeleteUIAppRequest) (*DeleteUIAppResponse, error)
+	// ListLuaScripts lists saved Lua scripts, without their source.
+	ListLuaScripts(context.Context, *ListLuaScriptsRequest) (*ListLuaScriptsResponse, error)
+	// GetLuaScript reads one saved Lua script, including its source.
+	GetLuaScript(context.Context, *GetLuaScriptRequest) (*GetLuaScriptResponse, error)
+	// SaveLuaScript saves a Lua script. The source must compile.
+	SaveLuaScript(context.Context, *SaveLuaScriptRequest) (*SaveLuaScriptResponse, error)
+	// DeleteLuaScript deletes a saved Lua script and its attachments.
+	DeleteLuaScript(context.Context, *DeleteLuaScriptRequest) (*DeleteLuaScriptResponse, error)
 	// ListComponentTypes returns the catalog of available component types
 	// for building dynamic UI apps.
 	ListComponentTypes(context.Context, *ListComponentTypesRequest) (*ListComponentTypesResponse, error)
@@ -1577,11 +1754,20 @@ func (UnimplementedLoomServiceServer) ListSessions(context.Context, *ListSession
 func (UnimplementedLoomServiceServer) DeleteSession(context.Context, *DeleteSessionRequest) (*DeleteSessionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteSession not implemented")
 }
+func (UnimplementedLoomServiceServer) ResumeSession(context.Context, *ResumeSessionRequest) (*ResumeSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ResumeSession not implemented")
+}
+func (UnimplementedLoomServiceServer) ResolveExecutionGap(context.Context, *ResolveExecutionGapRequest) (*ResolveExecutionGapResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ResolveExecutionGap not implemented")
+}
 func (UnimplementedLoomServiceServer) SubscribeToSession(*SubscribeToSessionRequest, grpc.ServerStreamingServer[SessionUpdate]) error {
 	return status.Error(codes.Unimplemented, "method SubscribeToSession not implemented")
 }
 func (UnimplementedLoomServiceServer) GetConversationHistory(context.Context, *GetConversationHistoryRequest) (*ConversationHistory, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetConversationHistory not implemented")
+}
+func (UnimplementedLoomServiceServer) CompactSession(context.Context, *CompactSessionRequest) (*CompactSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CompactSession not implemented")
 }
 func (UnimplementedLoomServiceServer) RegisterTool(context.Context, *RegisterToolRequest) (*RegisterToolResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RegisterTool not implemented")
@@ -1792,6 +1978,18 @@ func (UnimplementedLoomServiceServer) UpdateUIApp(context.Context, *UpdateUIAppR
 }
 func (UnimplementedLoomServiceServer) DeleteUIApp(context.Context, *DeleteUIAppRequest) (*DeleteUIAppResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteUIApp not implemented")
+}
+func (UnimplementedLoomServiceServer) ListLuaScripts(context.Context, *ListLuaScriptsRequest) (*ListLuaScriptsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListLuaScripts not implemented")
+}
+func (UnimplementedLoomServiceServer) GetLuaScript(context.Context, *GetLuaScriptRequest) (*GetLuaScriptResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLuaScript not implemented")
+}
+func (UnimplementedLoomServiceServer) SaveLuaScript(context.Context, *SaveLuaScriptRequest) (*SaveLuaScriptResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SaveLuaScript not implemented")
+}
+func (UnimplementedLoomServiceServer) DeleteLuaScript(context.Context, *DeleteLuaScriptRequest) (*DeleteLuaScriptResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteLuaScript not implemented")
 }
 func (UnimplementedLoomServiceServer) ListComponentTypes(context.Context, *ListComponentTypesRequest) (*ListComponentTypesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListComponentTypes not implemented")
@@ -2028,6 +2226,42 @@ func _LoomService_DeleteSession_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _LoomService_ResumeSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResumeSessionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).ResumeSession(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_ResumeSession_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).ResumeSession(ctx, req.(*ResumeSessionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_ResolveExecutionGap_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResolveExecutionGapRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).ResolveExecutionGap(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_ResolveExecutionGap_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).ResolveExecutionGap(ctx, req.(*ResolveExecutionGapRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _LoomService_SubscribeToSession_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(SubscribeToSessionRequest)
 	if err := stream.RecvMsg(m); err != nil {
@@ -2053,6 +2287,24 @@ func _LoomService_GetConversationHistory_Handler(srv interface{}, ctx context.Co
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(LoomServiceServer).GetConversationHistory(ctx, req.(*GetConversationHistoryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_CompactSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CompactSessionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).CompactSession(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_CompactSession_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).CompactSession(ctx, req.(*CompactSessionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3289,6 +3541,78 @@ func _LoomService_DeleteUIApp_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _LoomService_ListLuaScripts_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListLuaScriptsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).ListLuaScripts(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_ListLuaScripts_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).ListLuaScripts(ctx, req.(*ListLuaScriptsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_GetLuaScript_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLuaScriptRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).GetLuaScript(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_GetLuaScript_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).GetLuaScript(ctx, req.(*GetLuaScriptRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_SaveLuaScript_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SaveLuaScriptRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).SaveLuaScript(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_SaveLuaScript_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).SaveLuaScript(ctx, req.(*SaveLuaScriptRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_DeleteLuaScript_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteLuaScriptRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).DeleteLuaScript(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_DeleteLuaScript_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).DeleteLuaScript(ctx, req.(*DeleteLuaScriptRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _LoomService_ListComponentTypes_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ListComponentTypesRequest)
 	if err := dec(in); err != nil {
@@ -3409,8 +3733,20 @@ var LoomService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _LoomService_DeleteSession_Handler,
 		},
 		{
+			MethodName: "ResumeSession",
+			Handler:    _LoomService_ResumeSession_Handler,
+		},
+		{
+			MethodName: "ResolveExecutionGap",
+			Handler:    _LoomService_ResolveExecutionGap_Handler,
+		},
+		{
 			MethodName: "GetConversationHistory",
 			Handler:    _LoomService_GetConversationHistory_Handler,
+		},
+		{
+			MethodName: "CompactSession",
+			Handler:    _LoomService_CompactSession_Handler,
 		},
 		{
 			MethodName: "RegisterTool",
@@ -3675,6 +4011,22 @@ var LoomService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteUIApp",
 			Handler:    _LoomService_DeleteUIApp_Handler,
+		},
+		{
+			MethodName: "ListLuaScripts",
+			Handler:    _LoomService_ListLuaScripts_Handler,
+		},
+		{
+			MethodName: "GetLuaScript",
+			Handler:    _LoomService_GetLuaScript_Handler,
+		},
+		{
+			MethodName: "SaveLuaScript",
+			Handler:    _LoomService_SaveLuaScript_Handler,
+		},
+		{
+			MethodName: "DeleteLuaScript",
+			Handler:    _LoomService_DeleteLuaScript_Handler,
 		},
 		{
 			MethodName: "ListComponentTypes",

@@ -15,13 +15,15 @@ package agent
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/communication"
+	"github.com/teradata-labs/loom/pkg/decision"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/fabric"
 	mcpadapter "github.com/teradata-labs/loom/pkg/mcp/adapter"
 	"github.com/teradata-labs/loom/pkg/memory"
@@ -32,6 +34,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/skills"
 	"github.com/teradata-labs/loom/pkg/skills/discovery"
 	"github.com/teradata-labs/loom/pkg/skills/hygiene"
+	skillindex "github.com/teradata-labs/loom/pkg/skills/index"
 	skilltasks "github.com/teradata-labs/loom/pkg/skills/tasks"
 	"github.com/teradata-labs/loom/pkg/storage"
 	"github.com/teradata-labs/loom/pkg/task"
@@ -82,6 +85,16 @@ type Agent struct {
 	// human decision ends the turn (TurnParkedError) instead of holding it.
 	hitlPark *hitlParkConfig
 
+	// eventLog, when non-nil, enables the durable, tool-call-granularity
+	// execution log (issue #229) for crash-resumable conversation loops. Nil
+	// disables it: every write-ahead call becomes a no-op, and ResumeSession
+	// is unavailable (returns ErrEventLogDisabled).
+	eventLog eventlog.EventLogStore
+
+	// leaseTTL overrides eventlog.DefaultSessionLeaseTTL for the session lease
+	// (session_lease.go). Zero uses the default; tests set it short.
+	leaseTTL time.Duration
+
 	// resourceAwait, when non-nil (WithResourceAwait), enables resource-await
 	// park: a successful tool result carrying AwaitResource ends the turn
 	// parked until the named resource reaches a terminal state. Requires
@@ -119,6 +132,43 @@ type Agent struct {
 	orchestratorLLM LLMProvider // For merge/synthesis in fork-join orchestration
 	classifierLLM   LLMProvider // For intent classification / pattern selection
 	compressorLLM   LLMProvider // For memory compression / semantic search reranking
+
+	// Model switch state (switchAgentLLM and switchCompressorLLM in
+	// agent.go). modelSwitchMu serializes the switches, so two of them
+	// cannot leave the client of one and the memory state of the other.
+	// builtCompressor is the compressor NewAgent
+	// built (on compressorLLM, else on llm); a switch rebuilds it, and never
+	// a compressor an embedder set. baseProvider and baseModel name the
+	// client the agent was built with: Config.MaxModelContextTokens describes
+	// that client's server only. The last three are guarded by mu.
+	modelSwitchMu   sync.Mutex
+	builtCompressor MemoryCompressor
+	baseProvider    string
+	baseModel       string
+	// baseLimits is the rule that derived the window and reply reservation
+	// of the client the agent was built with, when NewAgent derived them
+	// for a Vercel AI Gateway model (applyGatewayBudgetWindow); nil when
+	// the owner's limits apply as they are. A switch back to that client
+	// applies it again (switchLimitsLocked). Set once, in NewAgent.
+	baseLimits func(ownerWindow, ownerReserved int) (window, reserved int)
+	// baseCompressorProvider and baseCompressorModel name the dedicated
+	// compressor the agent was built with (empty without one):
+	// Config.CompressorMaxModelContextTokens describes that model only.
+	baseCompressorProvider string
+	baseCompressorModel    string
+
+	// Decision layer (pkg/decision). decisionCfg and decisionShadowStore come
+	// from WithDecisionConfig; initDecisionRouter builds decisionRouter and
+	// decisionRecorder from them after options are applied. decisionWG tracks
+	// background shadow evaluations so tests and shutdown can wait.
+	decisionCfg         *loomv1.DecisionConfig
+	decisionShadowStore decision.ShadowStore
+	decisionRouter      *decision.Router
+	decisionRecorder    *decision.ShadowRecorder
+	decisionWG          sync.WaitGroup
+	// skillRouteRouters are the skill routers BuildSkillsOptions built for
+	// this agent; attachSkillRouteDecision gives them decisionRouter.
+	skillRouteRouters []*skillindex.Router
 
 	// Tracer for observability
 	tracer observability.Tracer
@@ -191,12 +241,6 @@ type Agent struct {
 	// Token counter for accurate token estimation
 	tokenCounter *TokenCounter
 
-	// In-turn SQLite databases backing query_tool_result's sql mode (HLD §7.1):
-	// per (session, message), lazily built, dropped at turn end. Guarded by
-	// inTurnSQLMu.
-	inTurnSQL   map[inTurnSQLKey]*sql.DB
-	inTurnSQLMu sync.Mutex
-
 	// Workflow communication context (injected dynamically for workflow agents)
 	workflowCommContext *WorkflowCommunicationContext
 
@@ -268,6 +312,26 @@ type Agent struct {
 	graphExtractionCadence             int
 	graphToolExecutionsSinceExtraction int
 	graphExtractionWG                  sync.WaitGroup // tracks in-flight async extractions
+	// toolLedgerMu guards toolLedgers: per-session tool-execution ledgers
+	// for the lesson miner (graph_memory_lessons.go). Recorded at execution
+	// time so mining is immune to context compilation evicting early turns
+	// from the compiled message view.
+	toolLedgerMu sync.Mutex
+	toolLedgers  map[string][]minedEvent
+	// lessonCoveredSessions (also guarded by toolLedgerMu) marks the
+	// sessions whose history the lesson miner must not walk again: every
+	// session that recorded a ledger in this process, and every session the
+	// whole-history fallback already mined. Freed by DeleteSession.
+	lessonCoveredSessions map[string]struct{}
+	// errorLessonMu guards errorLessonState: per-session tracking for
+	// error-triggered lesson recall (graph_memory_lessons.go) — which
+	// lessons were already injected and how many injections have fired.
+	errorLessonMu    sync.Mutex
+	errorLessonState map[string]*errorLessonSession
+	// lessonTrials counts error-lane lesson recalls; every
+	// lessonRetrialInterval-th one carries a demoted lesson so demotion
+	// stays reversible (graph_memory_lessons.go).
+	lessonTrials atomic.Uint64
 
 	// Conversation-turn-based graph extraction (fires on LLM responses, not tool use).
 	graphConversationExtractionCadence int // 0 = disabled
@@ -283,6 +347,11 @@ type Agent struct {
 	// Shares the context-dump switch; a no-op on the production path. See
 	// context_debug.go.
 	ctxDebug *contextDebug
+
+	// Time source of the throttle-patience budget and its waits (see
+	// throttlePatience in llm_retry.go). Nil means the real clock; tests set
+	// a fake so a 10-minute budget runs without real sleeps.
+	throttleClock throttleClock
 }
 
 // WorkflowCommunicationContext contains dynamic workflow communication info injected into prompts
@@ -301,6 +370,11 @@ type WorkflowCommunicationContext struct {
 type Config struct {
 	// Name is the agent name (used for identification and logging)
 	Name string
+
+	// GraphMemoryAgentID is the stable key for graph memory reads and writes.
+	// Empty means Name (unchanged behaviour). Use an ID that survives renames;
+	// the agent's own ID is a fresh UUID per instance and would lose memory on restart.
+	GraphMemoryAgentID string
 
 	// Description is a human-readable description of the agent's purpose
 	Description string
@@ -341,16 +415,51 @@ type Config struct {
 	// Retry configuration for LLM calls
 	Retry RetryConfig
 
-	// MaxContextTokens is the model's context window size (0 = use defaults/auto-detect)
+	// MaxContextTokens is the window loom budgets against: the fold keeps the
+	// settled conversation under the profile's threshold of it. It may sit
+	// below the model's window (0 = the model's window).
 	MaxContextTokens int
+
+	// MaxModelContextTokens is the window the model is served with, when it
+	// is below the model's listed window (a vLLM --max-model-len, an Ollama
+	// num_ctx). Less the reply reservation, it is the ceiling a step in flight
+	// is fitted to before the send (0 = the model's listed window).
+	MaxModelContextTokens int
+
+	// CompressorMaxModelContextTokens is MaxModelContextTokens for the
+	// dedicated compressor model (compressor_llm.max_model_context_tokens):
+	// the window it is served with when below its listing. The compressor's
+	// largest input (CompressorWindow) is it less the client's max_tokens,
+	// so a fold chunks to it (0 = the compressor model's listed window).
+	CompressorMaxModelContextTokens int
 
 	// ReservedOutputTokens is the number of tokens reserved for model output (0 = use defaults, typically 10%)
 	ReservedOutputTokens int
 
-	// ProtectedRecentTurns is K (HLD §5.1): the top rung of relief's halving
-	// ladder — the newest turns relief tries hardest to keep, though the ladder
-	// walks toward T−1 when shedding at K is not enough. 0 = default (16).
+	// MaxTokens is the max_tokens the agent's client sends. The provider
+	// accepts a prompt up to its window less this, so it is what a step in
+	// flight is fitted against before the send; the fold keeps its own, wider
+	// reservation (0 = not stated, the fold's reservation is used).
+	MaxTokens int
+
+	// ProtectedRecentTurns is K: what a fold keeps of the recent thread. The
+	// in-loop fold keeps the last K turns, user messages and assistant steps
+	// alike, before the pending one; the pressure ladder behind it keeps the
+	// newest K user turns, then K/2 … 1. 0 = default (16).
 	ProtectedRecentTurns int
+
+	// DisableAutoFold turns the automatic fold off. The zero value keeps it
+	// on. A registry agent takes it from
+	// memory.memory_compression.disable_auto_fold (RegistryAgentConfig); a Go
+	// embedder sets it here. The conversation loop reads it (autoFoldOff):
+	// when true the loop does not arm the in-loop fold at the start mark and
+	// runs no relief pass after a provider refuses a prompt as too long, so
+	// that turn ends with the recoverable context_exhausted error. The
+	// failed-round cap (max_failed_fold_rounds) then has nothing to count.
+	// The step check (fitStepToWindow), a requested compaction
+	// (CompactSession) and the load of a session that already holds folds do
+	// not read it.
+	DisableAutoFold bool
 
 	// PatternConfig controls pattern injection (nil = use defaults)
 	PatternConfig *PatternConfig
@@ -375,6 +484,17 @@ type Config struct {
 	// RecoveryConfig holds tunables for the self-healing orchestrator.
 	// Nil uses DefaultRecoveryConfig().
 	RecoveryConfig *RecoveryConfig
+
+	// ToolChangeNote adds a transient note to a provider call whose advertised
+	// tools differ from the previous successful call of the same turn. Default
+	// false; the YAML key is behavior.tool_change_note.
+	ToolChangeNote bool
+
+	// ParallelReadTools runs consecutive concurrency-safe tool calls of one
+	// model response in parallel (at most maxParallelReads at once); rows still
+	// commit in call order. Default false; the YAML key is
+	// behavior.parallel_read_tools. See dispatchBatch.
+	ParallelReadTools bool
 
 	// Debug holds opt-in diagnostic switches, all off by default.
 	Debug DebugConfig
@@ -503,6 +623,7 @@ const (
 	StageSelfCorrection   = types.StageSelfCorrection
 	StageCompleted        = types.StageCompleted
 	StageFailed           = types.StageFailed
+	StageContextFold      = types.StageContextFold
 )
 
 // agentContext implements Context

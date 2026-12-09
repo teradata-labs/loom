@@ -142,10 +142,38 @@ func runChatCommand(cmd *cobra.Command, args []string) {
 	}
 }
 
+// stageNotice is the line `loom chat --stream` prints on stderr for a progress
+// message of a stage that is one line of text: every stage but LLM generation
+// and tool execution, which streamChat prints itself because they carry
+// streamed content. It returns "" for a stage with no line (unspecified,
+// completed, or a stage this build does not know).
+func stageNotice(progress *loomv1.WeaveProgress) string {
+	switch progress.GetStage() {
+	case loomv1.ExecutionStage_EXECUTION_STAGE_PATTERN_SELECTION:
+		return fmt.Sprintf("[Pattern Selection: %s]", progress.GetMessage())
+	case loomv1.ExecutionStage_EXECUTION_STAGE_SCHEMA_DISCOVERY:
+		return fmt.Sprintf("[Schema Discovery: %s]", progress.GetMessage())
+	case loomv1.ExecutionStage_EXECUTION_STAGE_HUMAN_IN_THE_LOOP:
+		return fmt.Sprintf("[Waiting for human input: %s]", progress.GetMessage())
+	case loomv1.ExecutionStage_EXECUTION_STAGE_GUARDRAIL_CHECK:
+		return fmt.Sprintf("[Guardrail Check: %s]", progress.GetMessage())
+	case loomv1.ExecutionStage_EXECUTION_STAGE_SELF_CORRECTION:
+		return fmt.Sprintf("[Self-Correction: %s]", progress.GetMessage())
+	case loomv1.ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD:
+		// The agent folded its context; the message has the figures.
+		return fmt.Sprintf("[%s]", progress.GetMessage())
+	case loomv1.ExecutionStage_EXECUTION_STAGE_FAILED:
+		return fmt.Sprintf("[Failed: %s]", progress.GetMessage())
+	default:
+		return ""
+	}
+}
+
 func streamChat(ctx context.Context, c *client.Client, message string) error {
 	var lastMessage string
 	var totalTokens int32
 	var totalCost float64
+	var costEstimated bool
 	// Track streamed content length so we only print new tokens incrementally
 	var streamedLen int
 	var lastStreamedContent string // last PartialContent we streamed, for dedup at COMPLETED
@@ -159,17 +187,12 @@ func streamChat(ctx context.Context, c *client.Client, message string) error {
 		// Capture cost from progress events
 		if progress.Cost != nil && progress.Cost.TotalCostUsd > 0 {
 			totalCost = progress.Cost.TotalCostUsd
+			costEstimated = costEstimated || progress.Cost.GetLlmCost().GetCostEstimated()
 		}
 
 		// Only show progress if --stream flag is set
 		if chatStream {
 			switch progress.Stage {
-			case loomv1.ExecutionStage_EXECUTION_STAGE_PATTERN_SELECTION:
-				fmt.Fprintf(os.Stderr, "[Pattern Selection: %s]\n", progress.Message)
-
-			case loomv1.ExecutionStage_EXECUTION_STAGE_SCHEMA_DISCOVERY:
-				fmt.Fprintf(os.Stderr, "[Schema Discovery: %s]\n", progress.Message)
-
 			case loomv1.ExecutionStage_EXECUTION_STAGE_LLM_GENERATION:
 				// Stream actual LLM tokens to stdout incrementally
 				if progress.PartialContent != "" && progress.IsTokenStream {
@@ -194,19 +217,11 @@ func streamChat(ctx context.Context, c *client.Client, message string) error {
 					fmt.Fprintf(os.Stderr, "  %s\n", progress.Message)
 				}
 
-			case loomv1.ExecutionStage_EXECUTION_STAGE_HUMAN_IN_THE_LOOP:
-				// Human input required
-				fmt.Fprintf(os.Stderr, "[Waiting for human input: %s]\n", progress.Message)
-
-			case loomv1.ExecutionStage_EXECUTION_STAGE_GUARDRAIL_CHECK:
-				fmt.Fprintf(os.Stderr, "[Guardrail Check: %s]\n", progress.Message)
-
-			case loomv1.ExecutionStage_EXECUTION_STAGE_SELF_CORRECTION:
-				fmt.Fprintf(os.Stderr, "[Self-Correction: %s]\n", progress.Message)
-
-			case loomv1.ExecutionStage_EXECUTION_STAGE_FAILED:
-				// Error occurred
-				fmt.Fprintf(os.Stderr, "[Failed: %s]\n", progress.Message)
+			default:
+				// Every other stage is one line (stageNotice).
+				if line := stageNotice(progress); line != "" {
+					fmt.Fprintln(os.Stderr, line)
+				}
 			}
 
 			// Show progress percentage if available
@@ -260,7 +275,11 @@ func streamChat(ctx context.Context, c *client.Client, message string) error {
 
 	// Print cost and token count if available
 	if totalTokens > 0 {
-		fmt.Fprintf(os.Stderr, "[Cost: $%.6f | Tokens: %d]\n", totalCost, totalTokens)
+		if costEstimated {
+			fmt.Fprintf(os.Stderr, "[Cost: $%.6f* | Tokens: %d] (* includes an estimate: a model had no published price)\n", totalCost, totalTokens)
+		} else {
+			fmt.Fprintf(os.Stderr, "[Cost: $%.6f | Tokens: %d]\n", totalCost, totalTokens)
+		}
 	}
 
 	return nil

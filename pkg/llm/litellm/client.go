@@ -54,6 +54,7 @@ const (
 
 // Config holds configuration for the LiteLLM client.
 type Config struct {
+	StrictToolSchemas bool
 	// Endpoint is the full URL of the LiteLLM proxy chat-completions endpoint.
 	// Defaults to http://litellm:4000/v1/chat/completions.
 	Endpoint string
@@ -79,6 +80,10 @@ type Config struct {
 	// on every request. Use for proxy metadata such as X-LiteLLM-Tags or
 	// X-LiteLLM-User for cost attribution and routing control.
 	ExtraHeaders map[string]string
+
+	// SingleLeadingSystem merges every system message into one leading message
+	// (see openai.Config.SingleLeadingSystem). Off by default.
+	SingleLeadingSystem bool
 }
 
 // Client implements types.LLMProvider and types.StreamingLLMProvider by
@@ -124,14 +129,16 @@ func NewClient(cfg Config) *Client {
 	}
 
 	inner := openai.NewClient(openai.Config{
-		APIKey:            cfg.APIKey,
-		Model:             cfg.Model,
-		Endpoint:          cfg.Endpoint,
-		Timeout:           cfg.Timeout,
-		MaxTokens:         cfg.MaxTokens,
-		Temperature:       cfg.Temperature,
-		RateLimiterConfig: cfg.RateLimiterConfig,
-		ExtraHeaders:      extraHeadersCopy,
+		StrictToolSchemas:   cfg.StrictToolSchemas,
+		APIKey:              cfg.APIKey,
+		Model:               cfg.Model,
+		Endpoint:            cfg.Endpoint,
+		Timeout:             cfg.Timeout,
+		MaxTokens:           cfg.MaxTokens,
+		Temperature:         cfg.Temperature,
+		RateLimiterConfig:   cfg.RateLimiterConfig,
+		ExtraHeaders:        extraHeadersCopy,
+		SingleLeadingSystem: cfg.SingleLeadingSystem,
 	})
 
 	return &Client{
@@ -149,6 +156,11 @@ func (c *Client) Name() string { return "litellm" }
 
 // Model returns the configured model routing string.
 func (c *Client) Model() string { return c.model }
+
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.inner.MaxTokens() }
 
 // Chat sends a conversation to the LiteLLM proxy and returns the response.
 func (c *Client) Chat(ctx context.Context, messages []types.Message, tools []shuttle.Tool) (*types.LLMResponse, error) {

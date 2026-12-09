@@ -294,6 +294,7 @@ The `ExecutionStage` enum defines the following stages:
 - `EXECUTION_STAGE_GUARDRAIL_CHECK` - Running guardrail checks
 - `EXECUTION_STAGE_SELF_CORRECTION` - Agent self-correcting
 - `EXECUTION_STAGE_HUMAN_IN_THE_LOOP` - Waiting for human input
+- `EXECUTION_STAGE_CONTEXT_FOLD` - The agent folded its context; one message per applied fold, then the turn goes on
 - `EXECUTION_STAGE_COMPLETED` - Execution finished
 - `EXECUTION_STAGE_FAILED` - Execution failed
 
@@ -368,6 +369,13 @@ storage:
   #   port: 5432
   #   database: loom
 ```
+
+### Resume a Turn After a Server Crash
+
+✅ With `execution_log.enabled: true` in `looms.yaml` (off by default),
+`loom sessions resume <session-id>` finishes a turn a server crash
+interrupted, without running a tool call again when its result was recorded.
+See the [Crash Resume Guide](crash-resume.md).
 
 ## Vision and Document Parsing
 

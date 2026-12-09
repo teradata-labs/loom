@@ -6,6 +6,8 @@
 package agent
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -356,4 +358,87 @@ func TestWorkloadProfilesMoveTheReliefMarks(t *testing.T) {
 	assert.Less(t, dataRelease, dataStart)
 	assert.Less(t, balRelease, balStart)
 	assert.Less(t, convRelease, convStart)
+}
+
+// K — the recent turns a fold keeps — is set from an agent file
+// (memory.memory_compression.protected_recent_turns), reaches memory through
+// the compression profile, defaults to 16 (unchanged), and yields to a value the
+// agent's Config sets in code.
+func TestProtectedRecentTurnsIsSetFromTheAgentFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`agent:
+  name: a
+  memory:
+    type: memory
+    memory_compression:
+      workload_profile: balanced
+      protected_recent_turns: 6
+`), 0o600))
+	cfg, err := LoadAgentConfig(path)
+	require.NoError(t, err)
+	mc := cfg.GetMemory().GetMemoryCompression()
+	require.NotNil(t, mc, "the file's memory_compression did not load")
+	assert.Equal(t, int32(6), mc.GetProtectedRecentTurns())
+
+	profile, err := ResolveCompressionProfile(mc)
+	require.NoError(t, err)
+	assert.Equal(t, 6, profile.ProtectedRecentTurns)
+
+	sm := NewSegmentedMemoryWithCompression("ROM", 200000, 20000, profile)
+	sm.mu.Lock()
+	assert.Equal(t, 6, sm.protectedTurnsLocked(), "the profile's K did not reach memory")
+	sm.mu.Unlock()
+
+	sm.SetProtectedRecentTurns(3)
+	sm.mu.Lock()
+	assert.Equal(t, 3, sm.protectedTurnsLocked(), "the agent's Config does not take precedence")
+	sm.mu.Unlock()
+
+	unset := NewSegmentedMemory("ROM", 200000, 20000)
+	unset.mu.Lock()
+	assert.Equal(t, 16, unset.protectedTurnsLocked(), "the default is main's 16")
+	unset.mu.Unlock()
+}
+
+// max_failed_fold_rounds loads from an agent file with presence: unset is the
+// default (1), 0 means the fold never stops arming, and a negative value is
+// refused.
+func TestMaxFailedFoldRoundsIsSetFromTheAgentFile(t *testing.T) {
+	load := func(t *testing.T, line string) (CompressionProfile, error) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "a.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(`agent:
+  name: a
+  memory:
+    type: memory
+    memory_compression:
+      workload_profile: balanced
+`+line), 0o600))
+		cfg, err := LoadAgentConfig(path)
+		if err != nil {
+			// A refused value fails the load itself (E5/E6).
+			return CompressionProfile{}, err
+		}
+		return ResolveCompressionProfile(cfg.GetMemory().GetMemoryCompression())
+	}
+	for _, tc := range []struct {
+		name string
+		line string
+		want int
+	}{
+		{"unset is the default", "", 1},
+		{"zero never stops", "      max_failed_fold_rounds: 0\n", 0},
+		{"three", "      max_failed_fold_rounds: 3\n", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile, err := load(t, tc.line)
+			require.NoError(t, err)
+			sm := NewSegmentedMemoryWithCompression("ROM", 200000, 20000, profile)
+			assert.Equal(t, tc.want, sm.MaxFailedFoldRounds())
+		})
+	}
+	_, err := load(t, "      max_failed_fold_rounds: -1\n")
+	require.Error(t, err, "a negative cap was accepted")
+	assert.Contains(t, err.Error(), "memory_compression.max_failed_fold_rounds", "the load error names the key")
+	assert.Equal(t, 1, NewSegmentedMemory("ROM", 200000, 20000).MaxFailedFoldRounds(), "the default is 1")
 }

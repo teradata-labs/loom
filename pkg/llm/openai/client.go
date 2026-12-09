@@ -21,10 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +41,8 @@ import (
 
 // Client implements the LLMProvider interface for OpenAI's API.
 type Client struct {
+	schemaPolicy           llm.ToolSchemaPolicy
+	strictToolSchemas      bool
 	apiKey                 string
 	model                  string
 	endpoint               string
@@ -50,11 +54,25 @@ type Client struct {
 	temperature            float64
 	thinkingLevel          string // "", "none": off; any other value requests thinking on Claude models (adaptive or enabled+budget, per model)
 	rateLimiter            *llm.RateLimiter
-	toolNameMap            map[string]string // sanitized name → original name
 	extraHeaders           map[string]string // additional headers sent with every request
 	// catalogProvider is the catalog namespace calculateCost prices under.
 	// "openai" unless Config.CatalogProvider overrides it.
 	catalogProvider string
+	// singleLeadingSystem merges every system message into one leading message.
+	singleLeadingSystem bool
+	// extraBody holds Config.ExtraBody marshalled and validated; nil when none.
+	// extraBodyErr is the validation error, returned by every call so a bad
+	// configuration fails loudly instead of sending a request without it.
+	extraBody    []byte
+	extraBodyErr error
+	// inspector reads gateway-reported cost and routing facts from responses.
+	inspector llm.ResponseInspector
+	// reportUnpriced: price an unknown model at 0 and flag it unpriced instead
+	// of using the gpt-4o default rate.
+	reportUnpriced bool
+	// reasoningObject: send the gateway reasoning object instead of litellm
+	// thinking, and parse/replay reasoning_details.
+	reasoningObject bool
 }
 
 // DefaultCatalogProvider is the catalog namespace the client prices under
@@ -63,10 +81,11 @@ const DefaultCatalogProvider = "openai"
 
 // Config holds configuration for the OpenAI client.
 type Config struct {
-	APIKey   string
-	Model    string        // Default: gpt-4o
-	Endpoint string        // Default: https://api.openai.com/v1/chat/completions
-	Timeout  time.Duration // Default: 60s
+	StrictToolSchemas bool
+	APIKey            string
+	Model             string        // Default: gpt-4o
+	Endpoint          string        // Default: https://api.openai.com/v1/chat/completions
+	Timeout           time.Duration // Default: 60s
 	// StreamFirstByteTimeout limits the wait for the first response-body bytes in
 	// ChatStream. StreamIdleTimeout limits silence during subsequent network
 	// reads. Non-positive values use DefaultOpenAIStreamFirstByteTimeout and
@@ -99,7 +118,51 @@ type Config struct {
 	// client is told to look there. Without it a gateway alias never matches
 	// the "openai" namespace and is priced at the gpt-4o default below.
 	CatalogProvider string
+	// SingleLeadingSystem merges every system message into one leading system
+	// message. Off by default: the request keeps system messages where the agent
+	// put them. Turn it on for models whose chat template only allows a single
+	// system message at the start (e.g. Qwen on vLLM, which answers 400 "System
+	// message must be at the beginning"). Cache breakpoints are not emitted when
+	// it is on, since the merge invalidates their message positions.
+	SingleLeadingSystem bool
+	// WrapTransport, when set, wraps both the blocking and the streaming HTTP
+	// transports after the client has tuned them. It receives the transport to
+	// wrap and returns the RoundTripper to use. Used to sign requests (AWS
+	// SigV4 for Bedrock Mantle) and to inject test doubles.
+	WrapTransport func(http.RoundTripper) http.RoundTripper
+	// ExtraBody adds top-level members to every request body (gateway options
+	// such as the Vercel AI Gateway's providerOptions). A key that names a
+	// field of ChatCompletionRequest is rejected; check with ValidateExtraBody
+	// before NewClient to fail at construction, otherwise every call returns
+	// the validation error.
+	ExtraBody llm.ExtraBody
+	// ResponseInspector, when set, reads gateway-reported cost and routing
+	// metadata from each response (whole body, or every SSE data payload). A
+	// cost it reports wins over the x-litellm-response-cost header and over the
+	// local estimate; its attributes are copied into LLMResponse.Metadata.
+	ResponseInspector llm.ResponseInspector
+	// ReportUnpriced prices a model that neither the gateway, the catalog nor
+	// the built-in table knows at 0 and sets the llm.cost_unpriced metadata
+	// flag, instead of estimating it at the gpt-4o rate. For gateways whose
+	// catalog spans many vendors, where the gpt-4o guess is wrong more often
+	// than not.
+	ReportUnpriced bool
+	// ReasoningObject selects the Vercel AI Gateway reasoning shape: thinking
+	// is requested as "reasoning": {"enabled", "effort"} for Claude ids and
+	// for ids the catalog marks is_reasoning, and reasoning_details are parsed
+	// and replayed in-turn. Off by default; litellm requests are unchanged.
+	ReasoningObject bool
 }
+
+// ValidateExtraBody reports whether extra can be sent by this client: no key
+// may name a field the client writes itself, and every value must marshal.
+func ValidateExtraBody(extra llm.ExtraBody) error {
+	_, err := llm.ValidateExtraBody(extra, chatRequestFields)
+	return err
+}
+
+// chatRequestFields are the top-level members ChatCompletionRequest can write.
+var chatRequestFields = llm.JSONFieldNames(ChatCompletionRequest{})
 
 // Default OpenAI configuration values.
 // Can be overridden via environment variables:
@@ -179,6 +242,10 @@ func NewClient(config Config) *Client {
 	streamHTTPClient := *httpClient
 	streamHTTPClient.Timeout = 0
 	streamHTTPClient.Transport = streamTransport
+	if config.WrapTransport != nil {
+		httpClient.Transport = config.WrapTransport(httpTransport)
+		streamHTTPClient.Transport = config.WrapTransport(streamTransport)
+	}
 
 	// Initialize rate limiter if enabled — keyed by credential+endpoint+model
 	// so clients with independent quotas do not throttle each other.
@@ -188,7 +255,14 @@ func NewClient(config Config) *Client {
 		rateLimiter = llm.SharedRateLimiter(scope, config.RateLimiterConfig)
 	}
 
+	extraBody, extraBodyErr := llm.ValidateExtraBody(config.ExtraBody, chatRequestFields)
+	if extraBodyErr != nil {
+		zap.L().Error("openai: invalid ExtraBody; every request from this client will fail",
+			zap.String("endpoint", config.Endpoint), zap.Error(extraBodyErr))
+	}
+
 	return &Client{
+		strictToolSchemas:      config.StrictToolSchemas,
 		apiKey:                 config.APIKey,
 		model:                  config.Model,
 		endpoint:               config.Endpoint,
@@ -200,9 +274,83 @@ func NewClient(config Config) *Client {
 		rateLimiter:            rateLimiter,
 		extraHeaders:           copyHeaders(config.ExtraHeaders),
 		catalogProvider:        config.CatalogProvider,
+		singleLeadingSystem:    config.SingleLeadingSystem,
 		httpClient:             httpClient,
 		streamHTTPClient:       &streamHTTPClient,
+		extraBody:              extraBody,
+		extraBodyErr:           extraBodyErr,
+		inspector:              config.ResponseInspector,
+		reportUnpriced:         config.ReportUnpriced,
+		reasoningObject:        config.ReasoningObject,
 	}
+}
+
+// marshalRequest encodes req and appends Config.ExtraBody.
+func (c *Client) marshalRequest(req *ChatCompletionRequest) ([]byte, error) {
+	if c.extraBodyErr != nil {
+		return nil, fmt.Errorf("openai: %w", c.extraBodyErr)
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+	return llm.MergeExtraBody(body, c.extraBody)
+}
+
+// inspect runs the configured ResponseInspector; zero facts without one.
+func (c *Client) inspect(h http.Header, payload []byte) llm.ResponseFacts {
+	if c.inspector == nil {
+		return llm.ResponseFacts{}
+	}
+	return c.inspector(h, payload)
+}
+
+// reportedCost picks the gateway's cost for a call: the inspector's figure,
+// else litellm's header. 0 means "not reported; estimate it".
+func reportedCost(facts llm.ResponseFacts, h http.Header) float64 {
+	if facts.CostUSD > 0 {
+		return facts.CostUSD
+	}
+	return parseProviderCost(h)
+}
+
+// finishCost applies the unpriced rule to a response: when nothing reported a
+// cost and no rate is known for the model, a ReportUnpriced client flags the
+// call unpriced and, instead of the gpt-4o guess, estimates it at the median
+// rate of the same creator's catalog models (catalog.CreatorMedianPricing),
+// marking the usage CostEstimated. With no priced catalog model at all, the
+// cost is 0 and only the unpriced flag is set. It returns the metadata map,
+// possibly allocated.
+func (c *Client) finishCost(usage *llmtypes.Usage, providerCostUSD float64, md map[string]interface{}) map[string]interface{} {
+	if !c.reportUnpriced || providerCostUSD > 0 || c.isPriced(usage) {
+		return md
+	}
+	if md == nil {
+		md = make(map[string]interface{}, 2)
+	}
+	md[llm.MetadataCostUnpriced] = true
+	usage.CostUSD = 0
+	inPerM, outPerM, ok := catalog.CreatorMedianPricing(c.catalogProvider, c.model)
+	if !ok {
+		return md
+	}
+	// OpenAI-convention usage: InputTokens excludes cached tokens. Cache reads
+	// and writes bill at the OpenAI card's multipliers of the estimated rate.
+	usage.CostUSD = (float64(usage.InputTokens)*inPerM +
+		float64(usage.CacheReadInputTokens)*inPerM*openAICacheReadMultiplier +
+		float64(usage.CacheCreationInputTokens)*inPerM*openAICacheWriteMultiplier +
+		float64(usage.OutputTokens)*outPerM) / 1_000_000
+	usage.CostEstimated = true
+	md[llm.MetadataCostEstimated] = true
+	return md
+}
+
+// isPriced reports whether calculateCost has a real rate for this model at
+// this prompt length (catalog, Claude family, or the built-in table).
+func (c *Client) isPriced(usage *llmtypes.Usage) bool {
+	prompt := usage.InputTokens + usage.CacheReadInputTokens + usage.CacheCreationInputTokens
+	_, _, known := c.rates(prompt)
+	return known
 }
 
 // copyHeaders returns a shallow copy of m, or nil when m is nil/empty.
@@ -293,6 +441,16 @@ func (c *Client) sendRequestWithClient(
 						fmt.Errorf("API error (status 429): %s", string(respBody)),
 						retryAfter)
 				}
+				// 500/502/503/504/529: retried by the rate limiter under the
+				// throttle budget; status known before any content streams.
+				if llm.IsTransientStatus(resp.StatusCode) {
+					retryAfter := llm.RetryAfterFromHeaders(resp.Header)
+					respBody, _ := io.ReadAll(io.LimitReader(resp.Body, llm.MaxErrorBodyBytes))
+					_ = resp.Body.Close()
+					return nil, llm.NewTransientError(
+						fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(respBody)),
+						resp.StatusCode, retryAfter)
+				}
 				return resp, nil
 			})
 			if err == nil {
@@ -370,14 +528,24 @@ func (c *Client) Model() string {
 	return c.model
 }
 
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.maxTokens }
+
 // Chat sends a conversation to OpenAI and returns the response.
 func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
 	// Convert messages to OpenAI format
 	apiMessages := c.convertMessages(messages)
 
-	// Convert tools to OpenAI format with name sanitization
-	c.toolNameMap = make(map[string]string)
-	apiTools := c.convertTools(tools)
+	// Convert tools to OpenAI format with name sanitization. The sanitized →
+	// original map is per request: clients are shared across sessions (the
+	// server's provider pool), so it must never live on the Client.
+	nameMap := make(map[string]string)
+	apiTools, err := c.convertTools(ctx, tools, nameMap)
+	if err != nil {
+		return nil, err
+	}
 
 	// Build request
 	req := &ChatCompletionRequest{
@@ -385,6 +553,7 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 		Messages:    apiMessages,
 		Temperature: c.temperatureParam(ctx),
 		Thinking:    c.thinkingParam(ctx),
+		Reasoning:   c.reasoningParam(ctx),
 	}
 	if c.usesMaxCompletionTokens() {
 		req.MaxCompletionTokens = c.maxTokens
@@ -398,13 +567,17 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 	}
 
 	// Call API
-	resp, hdr, err := c.callAPI(ctx, req)
+	resp, hdr, facts, err := c.callAPI(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("API call failed: %w", err)
 	}
 
 	// Convert response. The gateway's own cost (cache-aware) wins when present.
-	return c.convertResponse(resp, parseProviderCost(hdr)), nil
+	cost := reportedCost(facts, hdr)
+	out := c.convertResponse(resp, cost, nameMap)
+	out.Metadata = facts.Apply(out.Metadata)
+	out.Metadata = c.finishCost(&out.Usage, cost, out.Metadata)
+	return out, nil
 }
 
 // convertMessages converts agent messages to OpenAI format.
@@ -412,7 +585,11 @@ func (c *Client) convertMessages(messages []llmtypes.Message) []ChatMessage {
 	var apiMessages []ChatMessage
 	srcToEmitted := make(map[int]int)
 	validToolCallIDs := make(map[string]struct{})
+	var newestTurn int64
 	for _, msg := range messages {
+		if msg.Turn > newestTurn {
+			newestTurn = msg.Turn
+		}
 		if msg.Role != "assistant" {
 			continue
 		}
@@ -527,19 +704,32 @@ func (c *Client) convertMessages(messages []llmtypes.Message) []ChatMessage {
 
 			// In-turn thinking replay: blocks ride back verbatim so the
 			// provider's signatures survive the round-trip. Settled turns
-			// arrive here already stripped by the compile. A block that is
-			// still text-empty (capture should have completed it) is dropped
-			// rather than replayed: Anthropic 400s on a thinking block with
-			// no thinking field, while a missing block is tolerated (probed).
-			if len(msg.ThinkingBlocks) > 0 {
-				wire := make([]WireThinkingBlock, 0, len(msg.ThinkingBlocks))
+			// (Turn below the newest) can arrive with their blocks, for
+			// providers that keep earlier turns' thinking; reasoning APIs
+			// behind this client may reject earlier turns' reasoning, so
+			// they are not sent. A block that is still text-empty (capture
+			// should have completed it) is dropped rather than replayed:
+			// Anthropic 400s on a thinking block with no thinking field,
+			// while a missing block is tolerated (probed).
+			if len(msg.ThinkingBlocks) > 0 && msg.Turn >= newestTurn {
+				var wire []WireThinkingBlock
+				var details []WireReasoningDetail
 				for _, b := range msg.ThinkingBlocks {
 					if b.Thinking == "" && b.Type != "redacted_thinking" {
+						continue
+					}
+					if isReasoningDetail(b.Type) {
+						// reasoning_details go back only on the gateway shape;
+						// a litellm endpoint would not know the block type.
+						if c.reasoningObject {
+							details = append(details, blockToDetail(b, len(details)))
+						}
 						continue
 					}
 					wire = append(wire, WireThinkingBlock{Type: b.Type, Thinking: b.Thinking, Signature: b.Signature})
 				}
 				apiMsg.ThinkingBlocks = wire
+				apiMsg.ReasoningDetails = details
 			}
 
 			if apiMsg.Content == nil && len(apiMsg.ToolCalls) == 0 {
@@ -570,6 +760,10 @@ func (c *Client) convertMessages(messages []llmtypes.Message) []ChatMessage {
 	// Emitted only for Anthropic-backed models: cache_control is Anthropic's
 	// field, and a strict OpenAI-native endpoint may reject the foreign key or
 	// the string→block content reshaping that carries it.
+	if c.singleLeadingSystem {
+		return mergeSystemMessages(apiMessages)
+	}
+
 	if c.emitsCacheControl() {
 		for i, msg := range messages {
 			if emittedIdx, ok := srcToEmitted[i]; ok && msg.CacheBreakpoint {
@@ -579,6 +773,67 @@ func (c *Client) convertMessages(messages []llmtypes.Message) []ChatMessage {
 	}
 
 	return apiMessages
+}
+
+// mergeSystemMessages joins every system message, in order, into one leading
+// system message. Qwen's chat template raises "System message must be at the
+// beginning" for any system message that is not the first message, including a
+// second consecutive one.
+func mergeSystemMessages(msgs []ChatMessage) []ChatMessage {
+	var systemTexts []string
+	rest := make([]ChatMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Role != "system" {
+			rest = append(rest, m)
+			continue
+		}
+		if text, ok := m.Content.(string); ok && text != "" {
+			systemTexts = append(systemTexts, text)
+		}
+	}
+	if len(systemTexts) == 0 {
+		return rest
+	}
+	return append([]ChatMessage{{Role: "system", Content: strings.Join(systemTexts, "\n\n")}}, rest...)
+}
+
+// ThinkingOffWhenSuppressed reports whether a request marked by
+// llm.ContextSuppressThinking goes out with thinking off
+// (types.ThinkingSuppressionReporter). The agent asks it before it records a
+// marked send. The answer comes from thinkingParam and reasoningParam, the
+// builders of the request's thinking field and reasoning object
+// (llm.SuppressionTurnsThinkingOff): true only when the unmarked request
+// carries enabled+budget thinking or the reasoning object and the mark
+// removes it. Only a Claude-family model that does not take adaptive
+// thinking gets that: the thinking field on the litellm path, the reasoning
+// object on the Vercel AI Gateway Chat surface.
+func (c *Client) ThinkingOffWhenSuppressed() bool {
+	return llm.SuppressionTurnsThinkingOff(c.thinkingForm)
+}
+
+// ThinkingForm returns the thinking form an unmarked request carries
+// (types.ThinkingSuppressionReporter), read from thinkingParam and
+// reasoningParam. The agent records it on the llm.thinking_suppressed event.
+func (c *Client) ThinkingForm() string {
+	return c.thinkingForm(context.Background())
+}
+
+// thinkingForm names what a request built with ctx carries to make the model
+// think (types.ThinkingForm*): the thinking field that thinkingParam builds,
+// or the reasoning object that reasoningParam builds. A client sends at most
+// one of the two (Config.ReasoningObject selects which builder can answer).
+// ThinkingOffWhenSuppressed and ThinkingForm call it.
+func (c *Client) thinkingForm(ctx context.Context) string {
+	switch t := c.thinkingParam(ctx); {
+	case t != nil && t["type"] == "adaptive":
+		return llmtypes.ThinkingFormAdaptive
+	case t != nil:
+		return llmtypes.ThinkingFormBudget
+	case c.reasoningParam(ctx) != nil:
+		return llmtypes.ThinkingFormReasoning
+	default:
+		return llmtypes.ThinkingFormNone
+	}
 }
 
 // emitsCacheControl reports whether the configured model is Anthropic-backed —
@@ -624,7 +879,7 @@ func completeThinkingBlocks(blocks []llmtypes.ThinkingBlock, text string) {
 // a 5-family model answers that enabled is not supported — so the gateway
 // path cannot send one shape for every Claude id.
 func (c *Client) thinkingParam(ctx context.Context) map[string]interface{} {
-	if c.thinkingLevel == "" || c.thinkingLevel == "none" || !c.emitsCacheControl() {
+	if c.reasoningObject || c.thinkingLevel == "" || c.thinkingLevel == "none" || !c.emitsCacheControl() {
 		return nil
 	}
 	if llm.IsAdaptiveThinkingModel(c.model) {
@@ -660,6 +915,11 @@ func (c *Client) temperatureParam(ctx context.Context) float64 {
 	if c.thinkingParam(ctx) != nil {
 		return 1.0
 	}
+	// The same Anthropic rule holds when the reasoning object carries a
+	// Claude request through the gateway.
+	if c.emitsCacheControl() && c.reasoningParam(ctx) != nil {
+		return 1.0
+	}
 	return c.temperature
 }
 
@@ -687,14 +947,24 @@ func withCacheControl(content interface{}) interface{} {
 // convertTools converts shuttle tools to OpenAI format.
 // Tool names are sanitized to replace colons (MCP namespace separator)
 // with underscores for provider compatibility.
-func (c *Client) convertTools(tools []shuttle.Tool) []Tool {
+// convertTools converts tools to the OpenAI wire format. Sanitized names are
+// recorded in nameMap (sanitized → original) when it is non-nil so responses
+// can be mapped back with llm.ReverseToolName.
+func (c *Client) convertTools(ctx context.Context, tools []shuttle.Tool, nameMap map[string]string) ([]Tool, error) {
 	var apiTools []Tool
 
 	for _, tool := range tools {
 		originalName := tool.Name()
+		parameters, keep, err := c.schemaPolicy.Prepare(ctx, originalName, tool.InputSchema(), c.strictToolSchemas, "enum", "not")
+		if err != nil {
+			return nil, err
+		}
+		if !keep {
+			continue
+		}
 		sanitizedName := llm.SanitizeToolName(originalName)
-		if c.toolNameMap != nil {
-			c.toolNameMap[sanitizedName] = originalName
+		if nameMap != nil {
+			nameMap[sanitizedName] = originalName
 		}
 
 		apiTool := Tool{
@@ -706,84 +976,16 @@ func (c *Client) convertTools(tools []shuttle.Tool) []Tool {
 		}
 
 		// Convert JSONSchema to OpenAI's parameters format
-		schema := tool.InputSchema()
-		if schema != nil {
-			params := make(map[string]interface{})
-			params["type"] = schema.Type
-			if schema.Type == "" {
-				params["type"] = "object"
-			}
-
-			if schema.Properties != nil {
-				params["properties"] = c.convertSchemaProperties(schema.Properties)
-			}
-
-			if len(schema.Required) > 0 {
-				params["required"] = schema.Required
-			}
-
-			apiTool.Function.Parameters = params
-		}
+		apiTool.Function.Parameters = parameters
 
 		apiTools = append(apiTools, apiTool)
 	}
 
-	return apiTools
-}
-
-// convertSchemaProperties converts JSONSchema properties to OpenAI format.
-func (c *Client) convertSchemaProperties(props map[string]*shuttle.JSONSchema) map[string]interface{} {
-	if props == nil {
-		return nil
-	}
-
-	result := make(map[string]interface{})
-	for key, schema := range props {
-		propMap := make(map[string]interface{})
-		propType := schema.Type
-		if propType == "" {
-			propType = "string" // MCP tools may omit type; default to string
-		}
-		propMap["type"] = propType
-
-		if schema.Description != "" {
-			propMap["description"] = schema.Description
-		}
-		if schema.Enum != nil {
-			propMap["enum"] = schema.Enum
-		}
-		if schema.Default != nil {
-			propMap["default"] = schema.Default
-		}
-		if schema.Properties != nil {
-			propMap["properties"] = c.convertSchemaProperties(schema.Properties)
-			if propType == "string" {
-				propMap["type"] = "object"
-			}
-		}
-		if schema.Items != nil {
-			itemMap := make(map[string]interface{})
-			itemType := schema.Items.Type
-			if itemType == "" {
-				itemType = "string"
-			}
-			itemMap["type"] = itemType
-			if schema.Items.Description != "" {
-				itemMap["description"] = schema.Items.Description
-			}
-			propMap["items"] = itemMap
-			if propType == "string" {
-				propMap["type"] = "array"
-			}
-		}
-
-		result[key] = propMap
-	}
-	return result
+	return apiTools, nil
 }
 
 // convertResponse converts OpenAI response to agent format.
-func (c *Client) convertResponse(resp *ChatCompletionResponse, providerCostUSD float64) *llmtypes.LLMResponse {
+func (c *Client) convertResponse(resp *ChatCompletionResponse, providerCostUSD float64, nameMap map[string]string) *llmtypes.LLMResponse {
 	finishReason := ""
 	if len(resp.Choices) > 0 {
 		finishReason = resp.Choices[0].FinishReason
@@ -854,7 +1056,21 @@ func (c *Client) convertResponse(resp *ChatCompletionResponse, providerCostUSD f
 		if llmResp.Thinking == "" {
 			llmResp.Thinking = choice.Message.ReasoningContent
 		}
+		if llmResp.Thinking == "" {
+			llmResp.Thinking = choice.Message.Reasoning
+		}
 		completeThinkingBlocks(llmResp.ThinkingBlocks, llmResp.Thinking)
+		if c.reasoningObject {
+			var detailText strings.Builder
+			for _, d := range choice.Message.ReasoningDetails {
+				blk := detailToBlock(d)
+				llmResp.ThinkingBlocks = append(llmResp.ThinkingBlocks, blk)
+				detailText.WriteString(displayText(blk))
+			}
+			if llmResp.Thinking == "" {
+				llmResp.Thinking = detailText.String()
+			}
+		}
 
 		// Extract tool calls
 		for _, tc := range choice.Message.ToolCalls {
@@ -877,7 +1093,7 @@ func (c *Client) convertResponse(resp *ChatCompletionResponse, providerCostUSD f
 
 			llmResp.ToolCalls = append(llmResp.ToolCalls, llmtypes.ToolCall{
 				ID:    tc.ID,
-				Name:  llm.ReverseToolName(c.toolNameMap, tc.Function.Name),
+				Name:  llm.ReverseToolName(nameMap, tc.Function.Name),
 				Input: input,
 			})
 		}
@@ -890,36 +1106,48 @@ func (c *Client) convertResponse(resp *ChatCompletionResponse, providerCostUSD f
 }
 
 // anthropicFallbackPricing returns published Anthropic rates for a model id
-// proxied through an OpenAI-compatible endpoint. Mirrors the bedrock client's
-// substring matching so a gateway-proxied Claude is never priced as a GPT.
+// proxied through an OpenAI-compatible endpoint, so a gateway-proxied Claude is
+// never priced as a GPT. It delegates to catalog.ClaudeFamilyPricing, the
+// matcher shared with the anthropic and bedrock clients.
 func anthropicFallbackPricing(modelID string) (inputPerM, outputPerM float64, matched bool) {
-	switch {
-	case strings.Contains(modelID, "claude-opus-4-1"):
-		return 15.0, 75.0, true
-	case strings.Contains(modelID, "claude-opus"):
-		return 5.0, 25.0, true
-	case strings.Contains(modelID, "claude-haiku"):
-		return 1.0, 5.0, true
-	case strings.Contains(modelID, "claude-sonnet"), strings.Contains(modelID, "claude-3-5-sonnet"):
-		return 3.0, 15.0, true
-	}
-	return 0, 0, false
+	return catalog.ClaudeFamilyPricing(modelID)
 }
 
 // providerCostHeader is litellm's own computed cost for the call. It is
 // cache-aware and authoritative — preferred over any local estimate.
 const providerCostHeader = "x-litellm-response-cost"
 
-// Cache-tier multipliers on the input rate, by rate-card family. Anthropic
-// bills a 5-minute cache write at 1.25x and a cache read at 0.10x. OpenAI bills
-// a cached input token at 0.5x (gpt-4o: $1.25 cached against $2.50) and has no
-// separate write bucket, so a cache-creation token is simply an input token.
+// Cache-tier multipliers on the input rate for the OpenAI rate card. OpenAI
+// bills a cached input token at 0.5x (gpt-4o: $1.25 cached against $2.50) and
+// has no separate write bucket, so a cache-creation token is simply an input
+// token. Claude's multipliers are per model and come from pkg/llm/catalog.
 const (
-	anthropicCacheWriteMultiplier = 1.25
-	anthropicCacheReadMultiplier  = 0.10
-	openAICacheWriteMultiplier    = 1.0
-	openAICacheReadMultiplier     = 0.5
+	openAICacheWriteMultiplier = 1.0
+	openAICacheReadMultiplier  = 0.5
 )
+
+// openAICacheReadMultiplierFor is the cached-input discount by model, from
+// OpenAI's published rates (https://developers.openai.com/api/docs/pricing and
+// each model's page under https://developers.openai.com/api/docs/models/): the
+// gpt-5 family bills a cached token at 0.10x; o3, o4-mini and gpt-4.1 at 0.25x;
+// o3-mini ($0.55 against $1.10) and gpt-4o at 0.5x. A model not listed — o1
+// among them — takes openAICacheReadMultiplier. Agentic workloads read cache
+// for most of their input, so the wrong tier overstates or understates a run
+// several-fold.
+func openAICacheReadMultiplierFor(modelID string) float64 {
+	switch {
+	case strings.HasPrefix(modelID, "gpt-5"):
+		return 0.10
+	case strings.HasPrefix(modelID, "o3-mini"):
+		return openAICacheReadMultiplier
+	case strings.HasPrefix(modelID, "o3"),
+		strings.HasPrefix(modelID, "o4-mini"),
+		strings.HasPrefix(modelID, "gpt-4.1"):
+		return 0.25
+	default:
+		return openAICacheReadMultiplier
+	}
+}
 
 // parseProviderCost reads the gateway's reported cost, if it sent one.
 // Returns 0 when absent or unparseable, meaning "fall back to the estimate".
@@ -972,94 +1200,112 @@ func (c *Client) calculateCost(inputTokens, outputTokens, cacheReadTokens, cache
 	// The catalog (pkg/llm/catalog) is the source of truth for pricing — the
 	// registered source chain first, then the static table — under the
 	// namespace Config.CatalogProvider selected. Fall back to the
-	// provider-local rates below only for model ids it does not list.
-	provider := c.catalogProvider
-	if provider == "" {
-		provider = DefaultCatalogProvider
-	}
-	inputCostPerM, outputCostPerM, ok := catalog.LookupPricing(provider, c.model)
-	if !ok {
-		// Gateways (litellm et al.) proxy non-OpenAI models through this
-		// OpenAI-compatible client under ids like "coding-agent/claude-sonnet-4-6".
-		// Falling through to the GPT rate card below would price them wrongly, so
-		// recognise the Anthropic family first. Order matters: check "opus-4-1"
-		// before "opus-4", since Contains("opus-4-5","opus-4") is true.
-		if in, out, matched := anthropicFallbackPricing(c.model); matched {
-			inputCostPerM, outputCostPerM = in, out
-			ok = true
-		}
-	}
-	if !ok {
-		switch c.model {
-		case "gpt-4o":
-			inputCostPerM = 2.50
-			outputCostPerM = 10.00
-		case "gpt-4o-mini":
-			inputCostPerM = 0.15
-			outputCostPerM = 0.60
-		case "gpt-4-turbo", "gpt-4-turbo-preview":
-			inputCostPerM = 10.00
-			outputCostPerM = 30.00
-		case "gpt-4", "gpt-4-0613":
-			inputCostPerM = 30.00
-			outputCostPerM = 60.00
-		case "gpt-3.5-turbo", "gpt-3.5-turbo-0125":
-			inputCostPerM = 0.50
-			outputCostPerM = 1.50
-		case "o1-preview":
-			inputCostPerM = 15.00
-			outputCostPerM = 60.00
-		case "o1-mini":
-			inputCostPerM = 3.00
-			outputCostPerM = 12.00
-		case "gpt-5":
-			inputCostPerM = 2.50
-			outputCostPerM = 10.00
-		case "gpt-5-mini":
-			inputCostPerM = 0.40
-			outputCostPerM = 1.60
-		case "gpt-4.1":
-			inputCostPerM = 2.00
-			outputCostPerM = 8.00
-		case "gpt-4.1-mini":
-			inputCostPerM = 0.40
-			outputCostPerM = 1.60
-		case "gpt-4.1-nano":
-			inputCostPerM = 0.10
-			outputCostPerM = 0.40
-		case "o3":
-			inputCostPerM = 10.00
-			outputCostPerM = 40.00
-		case "o3-mini":
-			inputCostPerM = 1.10
-			outputCostPerM = 4.40
-		case "o4-mini":
-			inputCostPerM = 1.10
-			outputCostPerM = 4.40
-		default:
-			// Default to gpt-4o pricing
-			inputCostPerM = 2.50
-			outputCostPerM = 10.00
-		}
-	}
+	// provider-local rates in rates() only for model ids it does not list.
+	// Gateways (litellm et al.) proxy non-OpenAI models through this
+	// OpenAI-compatible client under ids like "coding-agent/claude-sonnet-4-6".
+	// Falling through to the GPT rate card below would price them wrongly, so
+	// catalog.RequestPricing recognises the Anthropic family (the same matcher
+	// as anthropicFallbackPricing) after the catalog, and applies the published
+	// long-context card. prompt_tokens already includes the cached buckets, so
+	// it is the prompt length.
+	inputCostPerM, outputCostPerM, _ := c.rates(inputTokens)
 
 	// The family decides the cache multipliers, independently of which branch
 	// above supplied the rates: anthropicFallbackPricing is a pure matcher on the
 	// model id, so it still identifies a Claude that the catalog priced.
-	cacheReadMult, cacheWriteMult := openAICacheReadMultiplier, openAICacheWriteMultiplier
+	cacheReadMult, cacheWriteMult := openAICacheReadMultiplierFor(c.model), openAICacheWriteMultiplier
 	if _, _, isAnthropic := anthropicFallbackPricing(c.model); isAnthropic {
-		cacheReadMult, cacheWriteMult = anthropicCacheReadMultiplier, anthropicCacheWriteMultiplier
+		cacheReadMult, cacheWriteMult = catalog.ClaudeCacheReadMultiplier(c.model), catalog.ClaudeCacheWriteMultiplier
 	}
 
 	uncached := inputTokens - cacheReadTokens - cacheCreationTokens
 	if uncached < 0 {
 		uncached = 0
 	}
+	// A catalog that publishes cache rates (a gateway's /v1/models) wins over
+	// the family multiplier.
+	cacheReadPerM, cacheWritePerM := inputCostPerM*cacheReadMult, inputCostPerM*cacheWriteMult
+	if r, w := catalog.CacheRates(c.catalogProvider, c.model); r > 0 || w > 0 {
+		if r > 0 {
+			cacheReadPerM = r
+		}
+		if w > 0 {
+			cacheWritePerM = w
+		}
+	}
 	inputCost := float64(uncached) * inputCostPerM / 1_000_000
-	cacheWriteCost := float64(cacheCreationTokens) * inputCostPerM * cacheWriteMult / 1_000_000
-	cacheReadCost := float64(cacheReadTokens) * inputCostPerM * cacheReadMult / 1_000_000
+	cacheWriteCost := float64(cacheCreationTokens) * cacheWritePerM / 1_000_000
+	cacheReadCost := float64(cacheReadTokens) * cacheReadPerM / 1_000_000
 	outputCost := float64(outputTokens) * outputCostPerM / 1_000_000
 	return inputCost + cacheWriteCost + cacheReadCost + outputCost
+}
+
+// rates returns the per-million input/output rates calculateCost uses for a
+// prompt of promptTokens, and whether they are known rather than the gpt-4o
+// default guess.
+func (c *Client) rates(promptTokens int) (inputCostPerM, outputCostPerM float64, known bool) {
+	provider := c.catalogProvider
+	if provider == "" {
+		provider = DefaultCatalogProvider
+	}
+	inputCostPerM, outputCostPerM, ok := catalog.RequestPricing(provider, c.model, promptTokens)
+	if ok {
+		return inputCostPerM, outputCostPerM, true
+	}
+	known = true
+	switch c.model {
+	case "gpt-4o":
+		inputCostPerM = 2.50
+		outputCostPerM = 10.00
+	case "gpt-4o-mini":
+		inputCostPerM = 0.15
+		outputCostPerM = 0.60
+	case "gpt-4-turbo", "gpt-4-turbo-preview":
+		inputCostPerM = 10.00
+		outputCostPerM = 30.00
+	case "gpt-4", "gpt-4-0613":
+		inputCostPerM = 30.00
+		outputCostPerM = 60.00
+	case "gpt-3.5-turbo", "gpt-3.5-turbo-0125":
+		inputCostPerM = 0.50
+		outputCostPerM = 1.50
+	case "o1-preview":
+		inputCostPerM = 15.00
+		outputCostPerM = 60.00
+	case "o1-mini":
+		inputCostPerM = 3.00
+		outputCostPerM = 12.00
+	case "gpt-5":
+		inputCostPerM = 2.50
+		outputCostPerM = 10.00
+	case "gpt-5-mini":
+		inputCostPerM = 0.40
+		outputCostPerM = 1.60
+	case "gpt-4.1":
+		inputCostPerM = 2.00
+		outputCostPerM = 8.00
+	case "gpt-4.1-mini":
+		inputCostPerM = 0.40
+		outputCostPerM = 1.60
+	case "gpt-4.1-nano":
+		inputCostPerM = 0.10
+		outputCostPerM = 0.40
+	case "o3":
+		inputCostPerM = 10.00
+		outputCostPerM = 40.00
+	case "o3-mini":
+		inputCostPerM = 1.10
+		outputCostPerM = 4.40
+	case "o4-mini":
+		inputCostPerM = 1.10
+		outputCostPerM = 4.40
+	default:
+		// Default to gpt-4o pricing: a guess, not a known rate.
+		inputCostPerM = 2.50
+		outputCostPerM = 10.00
+		known = false
+	}
+	return inputCostPerM, outputCostPerM, known
 }
 
 // usesMaxCompletionTokens returns true when the model requires max_completion_tokens
@@ -1097,14 +1343,18 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 
 	// 1. Build request body (reuse existing message and tool conversion)
 	apiMessages := c.convertMessages(messages)
-	c.toolNameMap = make(map[string]string)
-	apiTools := c.convertTools(tools)
+	nameMap := make(map[string]string)
+	apiTools, err := c.convertTools(ctx, tools, nameMap)
+	if err != nil {
+		return nil, err
+	}
 
 	req := &ChatCompletionRequest{
 		Model:         c.model,
 		Messages:      apiMessages,
 		Temperature:   c.temperatureParam(ctx),
 		Thinking:      c.thinkingParam(ctx),
+		Reasoning:     c.reasoningParam(ctx),
 		Stream:        true,                               // Enable streaming
 		StreamOptions: &StreamOptions{IncludeUsage: true}, // final usage chunk (tokens + cache)
 	}
@@ -1120,9 +1370,9 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	}
 
 	// Marshal request
-	body, err := json.Marshal(req)
+	body, err := c.marshalRequest(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+		return nil, err
 	}
 
 	// 2. Send request with rate limiting if enabled.
@@ -1145,9 +1395,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		// Positive identification of the provider's context-too-long refusal
 		// (HLD §5.2 step 12) — the only relief trigger.
 		if llm.IsOpenAIContextTooLong(httpResp.StatusCode, respBody) {
-			return nil, fmt.Errorf("API error (status %d): %s: %w", httpResp.StatusCode, string(respBody), llm.ErrContextTooLong)
+			return nil, llm.WrapHTTPStatus(httpResp.StatusCode,
+				fmt.Errorf("API error (status %d): %s: %w", httpResp.StatusCode, string(respBody), llm.ErrContextTooLong))
 		}
-		return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		return nil, llm.WrapHTTPStatus(httpResp.StatusCode,
+			fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody)))
 	}
 
 	// 3. Process Server-Sent Events (SSE) stream
@@ -1166,6 +1418,9 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	var reasoningBuffer strings.Builder
 	thinkBlockMap := make(map[int]*llmtypes.ThinkingBlock)
 	var thinkBlockOrder []int
+
+	var streamFacts llm.ResponseFacts
+	var details detailAccumulator
 
 	scanner := bufio.NewScanner(httpResp.Body)
 	// A gateway may coalesce a whole response (or an error echoing the request)
@@ -1194,6 +1449,17 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			// Skip malformed chunks but continue processing
 			continue
 		}
+		// A gateway reports an upstream failure after the stream has started
+		// as an error payload; dropping it would turn the failure into an
+		// empty, apparently successful answer.
+		if se := chunk.StreamError(); se != nil {
+			statusCode := llm.HTTPStatusForErrorType(se.Type)
+			return nil, llm.WrapHTTPStatus(statusCode,
+				fmt.Errorf("API error mid-stream: %s (type: %s)", se.Message, se.Type))
+		}
+		if c.inspector != nil {
+			streamFacts.Merge(c.inspect(httpResp.Header, []byte(jsonData)))
+		}
 		if firstChunkAt.IsZero() {
 			firstChunkAt = time.Now()
 		}
@@ -1220,6 +1486,13 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			// the token callback (thinking is not user-visible output).
 			if choice.Delta.ReasoningContent != "" {
 				reasoningBuffer.WriteString(choice.Delta.ReasoningContent)
+			} else if choice.Delta.Reasoning != "" {
+				reasoningBuffer.WriteString(choice.Delta.Reasoning)
+			}
+			if c.reasoningObject {
+				for _, d := range choice.Delta.ReasoningDetails {
+					details.add(d)
+				}
 			}
 			for _, tb := range choice.Delta.ThinkingBlocks {
 				idx := 0
@@ -1259,7 +1532,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 						tc.ID = tcDelta.ID
 					}
 					if tcDelta.Function.Name != "" {
-						tc.Name = llm.ReverseToolName(c.toolNameMap, tcDelta.Function.Name)
+						tc.Name = llm.ReverseToolName(nameMap, tcDelta.Function.Name)
 					}
 
 					// Accumulate function arguments (they come in chunks)
@@ -1315,9 +1588,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		return nil, fmt.Errorf("error reading stream: %w", err)
 	}
 
-	// 4. Parse accumulated tool call arguments
+	// 4. Parse accumulated tool call arguments, in stream index order. Ranging
+	// over the map would hand parallel tool calls back in random order (#500).
 	droppedToolCall := false
-	for _, tc := range toolCallMap {
+	for _, idx := range slices.Sorted(maps.Keys(toolCallMap)) {
+		tc := toolCallMap[idx]
 		// Skip tool calls with empty name or ID — Bedrock (and other strict
 		// providers) reject messages containing toolUse blocks where name or
 		// toolUseId is empty. This can happen when streaming produces partial
@@ -1350,7 +1625,8 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// calculateCost and the rate limiter take the raw, cache-inclusive
 	// prompt_tokens: cost splits the cache tiers itself, and OpenAI-style TPM
 	// limits count cached tokens.
-	usage.CostUSD = costOrEstimate(parseProviderCost(httpResp.Header), func() float64 {
+	streamCost := reportedCost(streamFacts, httpResp.Header)
+	usage.CostUSD = costOrEstimate(streamCost, func() float64 {
 		return c.calculateCost(promptTokens, usage.OutputTokens,
 			usage.CacheReadInputTokens, usage.CacheCreationInputTokens)
 	})
@@ -1402,6 +1678,16 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		thinkingText = reasoningBuffer.String()
 	}
 	completeThinkingBlocks(thinkingBlocks, thinkingText)
+	if c.reasoningObject {
+		var detailText strings.Builder
+		for _, blk := range details.result() {
+			thinkingBlocks = append(thinkingBlocks, blk)
+			detailText.WriteString(displayText(blk))
+		}
+		if thinkingText == "" {
+			thinkingText = detailText.String()
+		}
+	}
 
 	md := map[string]interface{}{
 		"model":         c.model,
@@ -1414,6 +1700,8 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		md["ttft_ms"] = firstChunkAt.Sub(sendStart).Milliseconds()
 		md["gen_ms"] = time.Since(firstChunkAt).Milliseconds()
 	}
+	md = streamFacts.Apply(md)
+	md = c.finishCost(&usage, streamCost, md)
 
 	return &llmtypes.LLMResponse{
 		Content:        contentBuffer.String(),
@@ -1427,11 +1715,12 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 }
 
 // callAPI makes the HTTP request to OpenAI's API.
-func (c *Client) callAPI(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletionResponse, http.Header, error) {
+func (c *Client) callAPI(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletionResponse, http.Header, llm.ResponseFacts, error) {
+	var facts llm.ResponseFacts
 	// Marshal request
-	body, err := json.Marshal(req)
+	body, err := c.marshalRequest(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to marshal request: %w", err)
+		return nil, nil, facts, err
 	}
 
 	// Send request with rate limiting if enabled.
@@ -1439,39 +1728,51 @@ func (c *Client) callAPI(ctx context.Context, req *ChatCompletionRequest) (*Chat
 	// recycled by the LLM proxy, manifesting as EOF).
 	httpResp, err := c.sendRequest(ctx, body)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, facts, err
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
 	// Read response
 	respBody, err := io.ReadAll(httpResp.Body)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read response: %w", err)
-	}
-
-	// Parse response
-	var resp ChatCompletionResponse
-	if err := json.Unmarshal(respBody, &resp); err != nil {
-		return nil, nil, fmt.Errorf("failed to unmarshal response: %w", err)
+		return nil, nil, facts, fmt.Errorf("failed to read response: %w", err)
 	}
 
 	// Positive identification of the provider's context-too-long refusal
 	// (HLD §5.2 step 12) — the only relief trigger.
 	if llm.IsOpenAIContextTooLong(httpResp.StatusCode, respBody) {
-		return nil, nil, fmt.Errorf("API error (status %d): %s: %w", httpResp.StatusCode, string(respBody), llm.ErrContextTooLong)
+		return nil, nil, facts, llm.WrapHTTPStatus(httpResp.StatusCode,
+			fmt.Errorf("API error (status %d): %s: %w", httpResp.StatusCode, string(respBody), llm.ErrContextTooLong))
+	}
+
+	// Parse response
+	var resp ChatCompletionResponse
+	if err := json.Unmarshal(respBody, &resp); err != nil {
+		if httpResp.StatusCode != http.StatusOK {
+			return nil, nil, facts, llm.WrapHTTPStatus(httpResp.StatusCode,
+				fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody)))
+		}
+		return nil, nil, facts, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
 	// Check for API errors
 	if resp.Error != nil {
-		return nil, nil, fmt.Errorf("OpenAI API error: %s (type: %s)", resp.Error.Message, resp.Error.Type)
+		statusCode := httpResp.StatusCode
+		if statusCode == http.StatusOK {
+			statusCode = llm.HTTPStatusForErrorType(resp.Error.Type)
+		}
+		return nil, nil, facts, llm.WrapHTTPStatus(statusCode,
+			fmt.Errorf("OpenAI API error: %s (type: %s)", resp.Error.Message, resp.Error.Type))
 	}
 
 	// Check status code
 	if httpResp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		return nil, nil, facts, llm.WrapHTTPStatus(httpResp.StatusCode,
+			fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody)))
 	}
 
-	return &resp, httpResp.Header, nil
+	facts = c.inspect(httpResp.Header, respBody)
+	return &resp, httpResp.Header, facts, nil
 }
 
 // Ensure Client implements LLMProvider interface.

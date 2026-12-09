@@ -22,8 +22,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/catalog"
@@ -33,17 +36,19 @@ import (
 
 // Client implements the LLMProvider interface for Google Gemini.
 type Client struct {
-	apiKey      string
-	model       string
-	httpClient  *http.Client
-	maxTokens   int
-	temperature float64
-	rateLimiter *llm.RateLimiter
-	toolNameMap map[string]string // sanitized name → original name
+	schemaPolicy      llm.ToolSchemaPolicy
+	strictToolSchemas bool
+	apiKey            string
+	model             string
+	httpClient        *http.Client
+	maxTokens         int
+	temperature       float64
+	rateLimiter       *llm.RateLimiter
 }
 
 // Config holds configuration for the Gemini client.
 type Config struct {
+	StrictToolSchemas bool
 	// Required: Gemini API key from https://makersuite.google.com/
 	APIKey string
 
@@ -86,11 +91,12 @@ func NewClient(config Config) *Client {
 	}
 
 	return &Client{
-		apiKey:      config.APIKey,
-		model:       config.Model,
-		maxTokens:   config.MaxTokens,
-		temperature: config.Temperature,
-		rateLimiter: rateLimiter,
+		strictToolSchemas: config.StrictToolSchemas,
+		apiKey:            config.APIKey,
+		model:             config.Model,
+		maxTokens:         config.MaxTokens,
+		temperature:       config.Temperature,
+		rateLimiter:       rateLimiter,
 		httpClient: &http.Client{
 			Timeout: config.Timeout,
 		},
@@ -107,17 +113,27 @@ func (c *Client) Model() string {
 	return c.model
 }
 
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.maxTokens }
+
 // Chat sends a conversation to Google Gemini and returns the response.
 func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
-	// Convert messages to Gemini format
-	contents := convertMessages(messages)
-
 	// Convert tools to Gemini format
 	var functionDeclarations []FunctionDeclaration
-	c.toolNameMap = make(map[string]string)
+	nameMap := make(map[string]string) // per request: the client is shared across sessions
 	if len(tools) > 0 {
-		functionDeclarations = convertTools(tools, c.toolNameMap)
+		var err error
+		functionDeclarations, err = c.convertTools(ctx, tools, nameMap)
+		if err != nil {
+			return nil, err
+		}
 	}
+
+	// Convert messages to Gemini format. The declared functions come first:
+	// convertMessages needs them for a tool result whose call is gone.
+	contents := convertMessages(messages, nameMap)
 
 	// Build request
 	req := &GenerateContentRequest{
@@ -143,7 +159,7 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 	}
 
 	// Convert response
-	return c.convertResponse(resp), nil
+	return c.convertResponse(resp, nameMap), nil
 }
 
 // callAPI makes the HTTP request to Gemini's API.
@@ -189,7 +205,12 @@ func (c *Client) callAPI(ctx context.Context, req *GenerateContentRequest) (*Gen
 
 	// Check status code
 	if httpResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		err := llm.WrapHTTPStatus(httpResp.StatusCode,
+			fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody)))
+		if llm.IsGeminiContextTooLong(httpResp.StatusCode, string(respBody)) {
+			return nil, llm.AsContextTooLong(err)
+		}
+		return nil, err
 	}
 
 	// Parse response
@@ -200,7 +221,12 @@ func (c *Client) callAPI(ctx context.Context, req *GenerateContentRequest) (*Gen
 
 	// Check for API errors
 	if resp.Error != nil {
-		return nil, fmt.Errorf("gemini API error: %s (code: %d)", resp.Error.Message, resp.Error.Code)
+		err := llm.WrapHTTPStatus(geminiErrorHTTPStatus(resp.Error.Code),
+			fmt.Errorf("gemini API error: %s (code: %d)", resp.Error.Message, resp.Error.Code))
+		if llm.IsGeminiContextTooLong(geminiErrorHTTPStatus(resp.Error.Code), resp.Error.Message) {
+			return nil, llm.AsContextTooLong(err)
+		}
+		return nil, err
 	}
 
 	return &resp, nil
@@ -231,12 +257,24 @@ func (c *Client) sendOnce(apiURL string, body []byte) func(context.Context) (int
 				fmt.Errorf("API error (status 429): %s", string(respBody)),
 				llm.RetryAfterFromHeaders(resp.Header))
 		}
+		// 500/502/503/504/529: retried by the rate limiter under the throttle
+		// budget; status known before any content streams.
+		if llm.IsTransientStatus(resp.StatusCode) {
+			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, llm.MaxErrorBodyBytes))
+			_ = resp.Body.Close()
+			return nil, llm.NewTransientError(
+				fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(respBody)),
+				resp.StatusCode, llm.RetryAfterFromHeaders(resp.Header))
+		}
 		return resp, nil
 	}
 }
 
 // convertResponse converts Gemini response to agent format.
-func (c *Client) convertResponse(resp *GenerateContentResponse) *llmtypes.LLMResponse {
+// convertResponse converts a Gemini response to the agent format. nameMap is
+// this request's sanitized → original tool-name table from convertTools; nil
+// leaves function-call names as the API returned them.
+func (c *Client) convertResponse(resp *GenerateContentResponse, nameMap map[string]string) *llmtypes.LLMResponse {
 	llmResp := &llmtypes.LLMResponse{
 		Usage: llmtypes.Usage{
 			// InputTokens/TotalTokens exclude cached tokens (loom convention);
@@ -282,9 +320,9 @@ func (c *Client) convertResponse(resp *GenerateContentResponse) *llmtypes.LLMRes
 
 			if part.FunctionCall != nil {
 				llmResp.StopReason = "tool_use"
-				reversedName := llm.ReverseToolName(c.toolNameMap, part.FunctionCall.Name)
+				reversedName := llm.ReverseToolName(nameMap, part.FunctionCall.Name)
 				llmResp.ToolCalls = append(llmResp.ToolCalls, llmtypes.ToolCall{
-					ID:               reversedName, // Gemini doesn't provide call IDs
+					ID:               newToolCallID(),
 					Name:             reversedName,
 					Input:            part.FunctionCall.Args,
 					ThoughtSignature: part.ThoughtSignature, // Preserve for round-trip
@@ -294,6 +332,22 @@ func (c *Client) convertResponse(resp *GenerateContentResponse) *llmtypes.LLMRes
 	}
 
 	return llmResp
+}
+
+// newToolCallID returns the id loom records for one function call of a
+// response. convertResponse and ChatStream call it for each function call
+// part.
+//
+// The client makes every id (llm.NewToolCallID). It does not use the API's
+// optional functionCall.id. loom never sends a call id back to Gemini, so the
+// API's id would serve no purpose here, and nothing guarantees that it is
+// unique across the responses of a turn, or that its characters and length
+// suit the provider a session moves to. A made id has all three properties.
+// The id is never the tool name: the agent keys a turn's results, the fold
+// and a parked approval by this id, and two calls of one tool must not share
+// it.
+func newToolCallID() string {
+	return llm.NewToolCallID()
 }
 
 // calculateCost estimates the cost in USD based on token usage.
@@ -362,8 +416,55 @@ func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
 
 // Conversion helpers
 
-func convertMessages(messages []llmtypes.Message) []Content {
+// orphanToolResultPrefix starts the text that carries a tool result with no
+// function name (see convertMessages). The Ollama client labels a tool result
+// it sends as text the same way.
+const orphanToolResultPrefix = "Tool result: "
+
+// convertMessages converts the conversation to Gemini contents. Chat and
+// ChatStream call it for every request.
+//
+// A tool result goes back as a function response under the name of the
+// function its call named. The result row holds only the tool use id (a
+// message has no tool name of its own), so the walk records each assistant
+// row's calls by id and a later tool row looks its call up.
+//
+// A tool row with an empty id answers the next call with an empty id of the
+// nearest assistant row before it that no result has answered, in order
+// (llm.EmptyIDCalls). A session that began on another provider can hold such
+// rows.
+//
+// A tool row whose id names no call in the history, or an empty-id row with
+// no call left, is sent in one of two ways. A session stored before calls
+// had their own ids holds the tool name
+// as the id: when the id, sanitized, is a function in declared (this
+// request's function declarations, sanitized name to tool name, from
+// convertTools), the result goes back as a function response under it, as
+// before. Otherwise nothing names the function, and the result goes back as
+// text in a user turn (orphanToolResultPrefix and the content). Before calls
+// had their own ids the client sent the id as the function name in every
+// case; with a made id that would be a name of no declared function.
+//
+// No call id is sent, on a function call or on a function response, whatever
+// its origin (this client, another provider). The id is the key of the name
+// lookup and nothing else. loom never sent an id to Gemini. A session that
+// began on another provider holds that provider's ids, and whether Gemini
+// accepts an id it did not issue is not verified; a refusal would fail every
+// later request of the session.
+func convertMessages(messages []llmtypes.Message, declared map[string]string) []Content {
 	var contents []Content
+	// callNames is the declared (sanitized) function name of the call each
+	// tool use id names so far in the walk. A later assistant row replaces an
+	// earlier entry, so an id that comes back in a later turn names the
+	// nearest call before the result.
+	callNames := make(map[string]string)
+	// emptyIDCalls holds the calls with an empty id of the nearest assistant
+	// row that no result has answered yet. A session that began on a
+	// provider whose calls can have no id (an Ollama before v0.12.10, an
+	// incomplete Azure OpenAI call) holds such calls and results; a result
+	// with an empty id answers them in order, by the rule the Ollama client
+	// uses.
+	var emptyIDCalls llm.EmptyIDCalls
 
 	for _, msg := range messages {
 		switch msg.Role {
@@ -425,6 +526,7 @@ func convertMessages(messages []llmtypes.Message) []Content {
 
 		case "assistant":
 			var parts []Part
+			emptyIDCalls.Reset()
 
 			if msg.Content != "" {
 				parts = append(parts, Part{Text: msg.Content})
@@ -432,9 +534,15 @@ func convertMessages(messages []llmtypes.Message) []Content {
 
 			// Add tool calls as function call parts
 			for _, tc := range msg.ToolCalls {
+				name := llm.SanitizeToolName(tc.Name)
+				if tc.ID != "" {
+					callNames[tc.ID] = name
+				} else {
+					emptyIDCalls.Add(name)
+				}
 				parts = append(parts, Part{
 					FunctionCall: &FunctionCall{
-						Name: llm.SanitizeToolName(tc.Name),
+						Name: name,
 						Args: tc.Input,
 					},
 					ThoughtSignature: tc.ThoughtSignature, // Echo back verbatim for Gemini 3+
@@ -450,13 +558,46 @@ func convertMessages(messages []llmtypes.Message) []Content {
 			})
 
 		case "tool":
-			// Tool results as function response
+			// Tool results as function response, under the name of the call
+			// the tool use id names.
+			name, found := callNames[msg.ToolUseID]
+			if !found && msg.ToolUseID == "" {
+				// A result with no id answers the next call with no id of
+				// the assistant row before it.
+				name, found = emptyIDCalls.Next()
+			}
+			if !found {
+				// No call with this id is in the history. In a session stored
+				// before calls had their own ids, the id is the tool name;
+				// it is one when, sanitized as a call's name is, it names a
+				// function this request declares.
+				if oldStyle := llm.SanitizeToolName(msg.ToolUseID); oldStyle != "" {
+					if _, isDeclared := declared[oldStyle]; isDeclared {
+						name, found = oldStyle, true
+					}
+				}
+			}
+			if !found {
+				// Nothing names the function: the message holds no tool name,
+				// and the id is one the client made, one of another provider,
+				// or empty with no call left. A function response under the
+				// id would carry a
+				// name that no declaration and no call of this request has.
+				// Send the result as text, whole, so the model still has it.
+				zap.L().Warn("gemini: a tool result names no call in the history and no declared function; sending it as text",
+					zap.String("tool_use_id", msg.ToolUseID))
+				contents = append(contents, Content{
+					Role:  "user",
+					Parts: []Part{{Text: orphanToolResultPrefix + msg.Content}},
+				})
+				continue
+			}
 			contents = append(contents, Content{
 				Role: "function", // Gemini uses "function" for tool results
 				Parts: []Part{
 					{
 						FunctionResponse: &FunctionResponse{
-							Name: msg.ToolUseID, // Use tool ID as function name
+							Name: name,
 							Response: map[string]interface{}{
 								"result": msg.Content,
 							},
@@ -470,11 +611,19 @@ func convertMessages(messages []llmtypes.Message) []Content {
 	return contents
 }
 
-func convertTools(tools []shuttle.Tool, nameMap map[string]string) []FunctionDeclaration {
+func (c *Client) convertTools(ctx context.Context, tools []shuttle.Tool, nameMap map[string]string) ([]FunctionDeclaration, error) {
 	var declarations []FunctionDeclaration
 
 	for _, tool := range tools {
 		originalName := tool.Name()
+		schema := tool.InputSchema()
+		keep, err := c.schemaPolicy.Check(ctx, originalName, c.strictToolSchemas, validateGeminiToolSchema(schema))
+		if err != nil {
+			return nil, err
+		}
+		if !keep {
+			continue
+		}
 		sanitizedName := llm.SanitizeToolName(originalName)
 		if nameMap != nil {
 			nameMap[sanitizedName] = originalName
@@ -485,23 +634,73 @@ func convertTools(tools []shuttle.Tool, nameMap map[string]string) []FunctionDec
 			Description: tool.Description(),
 		}
 
-		schema := tool.InputSchema()
 		if schema != nil {
-			params := Schema{
-				Type:       schema.Type,
-				Properties: convertSchemaProperties(schema.Properties),
-				Required:   schema.Required,
+			root := *schema
+			if root.Type == "" {
+				root.Type = "object"
 			}
-			if params.Type == "" {
-				params.Type = "object"
-			}
-			decl.Parameters = params
+			decl.Parameters = convertSchema(&root)
 		}
 
 		declarations = append(declarations, decl)
 	}
 
-	return declarations
+	return declarations, nil
+}
+
+func validateGeminiToolSchema(schema *shuttle.JSONSchema) error {
+	if err := llm.ValidateToolSchema(schema); err != nil {
+		return err
+	}
+	if schema == nil {
+		return nil
+	}
+	if schema.Type != "" && !strings.EqualFold(schema.Type, "object") {
+		return fmt.Errorf("gemini tool schema root must be an object, got %q", schema.Type)
+	}
+	for _, keyword := range []struct {
+		name    string
+		present bool
+	}{{"anyOf", len(schema.AnyOf) > 0}, {"oneOf", len(schema.OneOf) > 0}, {"allOf", len(schema.AllOf) > 0}, {"not", schema.Not != nil}, {"enum", len(schema.Enum) > 0}} {
+		if keyword.present {
+			return fmt.Errorf("unsupported Gemini tool schema root %s; place the constraint inside an object property", keyword.name)
+		}
+	}
+	return validateGeminiNestedComposites(schema, "$")
+}
+
+func validateGeminiNestedComposites(schema *shuttle.JSONSchema, path string) error {
+	if schema == nil {
+		return nil
+	}
+	for _, keyword := range []struct {
+		name    string
+		present bool
+	}{{"oneOf", len(schema.OneOf) > 0}, {"allOf", len(schema.AllOf) > 0}, {"not", schema.Not != nil}} {
+		if keyword.present {
+			return fmt.Errorf("unsupported Gemini tool schema %s at %s", keyword.name, path)
+		}
+	}
+	propertyNames := make([]string, 0, len(schema.Properties))
+	for name := range schema.Properties {
+		propertyNames = append(propertyNames, name)
+	}
+	sort.Strings(propertyNames)
+	for _, name := range propertyNames {
+		property := schema.Properties[name]
+		if err := validateGeminiNestedComposites(property, fmt.Sprintf("%s.properties[%q]", path, name)); err != nil {
+			return err
+		}
+	}
+	if err := validateGeminiNestedComposites(schema.Items, path+".items"); err != nil {
+		return err
+	}
+	for index, branch := range schema.AnyOf {
+		if err := validateGeminiNestedComposites(branch, fmt.Sprintf("%s.anyOf[%d]", path, index)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func convertSchemaProperties(props map[string]*shuttle.JSONSchema) map[string]Schema {
@@ -511,42 +710,65 @@ func convertSchemaProperties(props map[string]*shuttle.JSONSchema) map[string]Sc
 
 	result := make(map[string]Schema)
 	for key, schema := range props {
-		propType := schema.Type
-		if propType == "" {
-			propType = "string" // Gemini requires a non-empty type for every property
-		}
-
-		s := Schema{
-			Type:        propType,
-			Description: schema.Description,
-			Enum:        schema.Enum,
-		}
-
-		if schema.Properties != nil {
-			s.Properties = convertSchemaProperties(schema.Properties)
-			if s.Type == "string" && len(s.Properties) > 0 {
-				s.Type = "object" // properties imply object type
-			}
-		}
-
-		if schema.Items != nil {
-			itemType := schema.Items.Type
-			if itemType == "" {
-				itemType = "string"
-			}
-			s.Items = &Schema{
-				Type:        itemType,
-				Description: schema.Items.Description,
-			}
-			if s.Type == "string" && s.Items != nil {
-				s.Type = "array" // items implies array type
-			}
-		}
-
-		result[key] = s
+		result[key] = convertSchema(schema)
 	}
 
 	return result
+}
+
+func convertSchema(schema *shuttle.JSONSchema) Schema {
+	return convertSchemaWithInference(schema, true)
+}
+
+func convertSchemaWithInference(schema *shuttle.JSONSchema, inferCurrentType bool) Schema {
+	if schema == nil {
+		return Schema{}
+	}
+	result := Schema{
+		Type:        schema.Type,
+		Description: schema.Description,
+		Properties:  convertSchemaProperties(schema.Properties),
+		Required:    schema.Required,
+		Enum:        schema.Enum,
+		Default:     schema.Default,
+		Format:      schema.Format,
+		Pattern:     schema.Pattern,
+		Minimum:     schema.Minimum,
+		Maximum:     schema.Maximum,
+		MinLength:   schema.MinLength,
+		MaxLength:   schema.MaxLength,
+	}
+	if inferCurrentType && result.Type == "" && len(schema.AnyOf) == 0 {
+		result.Type = llm.InferSchemaType(schema)
+	}
+	if schema.Items != nil {
+		item := convertSchema(schema.Items)
+		result.Items = &item
+	}
+	for _, alternative := range schema.AnyOf {
+		result.AnyOf = append(result.AnyOf, convertSchemaWithInference(alternative, false))
+	}
+	result.Type = strings.ToUpper(result.Type)
+	result.Format = geminiSchemaFormat(result.Type, result.Format)
+	return result
+}
+
+func geminiSchemaFormat(schemaType, format string) string {
+	switch schemaType {
+	case "STRING":
+		if format == "enum" || format == "date-time" {
+			return format
+		}
+	case "INTEGER":
+		if format == "int32" || format == "int64" {
+			return format
+		}
+	case "NUMBER":
+		if format == "float" || format == "double" {
+			return format
+		}
+	}
+	return ""
 }
 
 // ChatStream implements token-by-token streaming for Google Gemini.
@@ -555,13 +777,19 @@ func convertSchemaProperties(props map[string]*shuttle.JSONSchema) map[string]Sc
 func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	tools []shuttle.Tool, tokenCallback llmtypes.TokenCallback) (*llmtypes.LLMResponse, error) {
 
-	// 1. Build request body (reuse existing message and tool conversion)
-	contents := convertMessages(messages)
+	// 1. Build request body (reuse existing message and tool conversion).
+	// The declared functions come first: convertMessages needs them for a
+	// tool result whose call is gone.
 	var functionDeclarations []FunctionDeclaration
-	c.toolNameMap = make(map[string]string)
+	nameMap := make(map[string]string) // per request: the client is shared across sessions
 	if len(tools) > 0 {
-		functionDeclarations = convertTools(tools, c.toolNameMap)
+		var err error
+		functionDeclarations, err = c.convertTools(ctx, tools, nameMap)
+		if err != nil {
+			return nil, err
+		}
 	}
+	contents := convertMessages(messages, nameMap)
 
 	req := &GenerateContentRequest{
 		Contents: contents,
@@ -614,7 +842,12 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// Check status code before streaming
 	if httpResp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(httpResp.Body)
-		return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		err := llm.WrapHTTPStatus(httpResp.StatusCode,
+			fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody)))
+		if llm.IsGeminiContextTooLong(httpResp.StatusCode, string(respBody)) {
+			return nil, llm.AsContextTooLong(err)
+		}
+		return nil, err
 	}
 
 	// 3. Process Server-Sent Events stream
@@ -651,7 +884,12 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 
 		// Check for API errors
 		if chunk.Error != nil {
-			return nil, fmt.Errorf("gemini API error: %s (code: %d)", chunk.Error.Message, chunk.Error.Code)
+			err := llm.WrapHTTPStatus(geminiErrorHTTPStatus(chunk.Error.Code),
+				fmt.Errorf("gemini API error: %s (code: %d)", chunk.Error.Message, chunk.Error.Code))
+			if llm.IsGeminiContextTooLong(geminiErrorHTTPStatus(chunk.Error.Code), chunk.Error.Message) {
+				return nil, llm.AsContextTooLong(err)
+			}
+			return nil, err
 		}
 
 		if len(chunk.Candidates) > 0 {
@@ -673,14 +911,24 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				// Extract tool calls. A function-call part never reaches
 				// tokenCallback (text only); report it as stream activity.
 				if part.FunctionCall != nil {
-					llmtypes.NotifyStreamActivity(ctx)
-					reversedName := llm.ReverseToolName(c.toolNameMap, part.FunctionCall.Name)
+					reversedName := llm.ReverseToolName(nameMap, part.FunctionCall.Name)
+					callID := newToolCallID()
 					toolCalls = append(toolCalls, llmtypes.ToolCall{
-						ID:               reversedName,
+						ID:               callID,
 						Name:             reversedName,
 						Input:            part.FunctionCall.Args,
 						ThoughtSignature: part.ThoughtSignature, // Preserve for round-trip
 					})
+					// Gemini delivers each function call complete in one part, so
+					// the progress event reports the full argument size at once.
+					argsJSON, _ := json.Marshal(part.FunctionCall.Args)
+					llmtypes.NotifyToolInputProgress(ctx, llmtypes.ToolInputProgress{
+						Index:      len(toolCalls) - 1,
+						ToolCallID: callID,
+						ToolName:   reversedName,
+						Bytes:      len(argsJSON),
+					})
+					llmtypes.NotifyStreamActivity(ctx)
 				}
 			}
 
@@ -768,3 +1016,10 @@ var _ llmtypes.LLMProvider = (*Client)(nil)
 
 // Ensure Client implements StreamingLLMProvider interface.
 var _ llmtypes.StreamingLLMProvider = (*Client)(nil)
+
+func geminiErrorHTTPStatus(code int) int {
+	if code >= 100 && code < 600 {
+		return code
+	}
+	return 0
+}

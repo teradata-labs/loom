@@ -11,8 +11,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,10 +24,13 @@ import (
 	"github.com/google/uuid"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/artifacts"
+	"github.com/teradata-labs/loom/pkg/decision"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/anthropic"
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
+	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
 	"github.com/teradata-labs/loom/pkg/llm/huggingface"
 	"github.com/teradata-labs/loom/pkg/llm/litellm"
@@ -32,6 +38,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/ollama"
 	"github.com/teradata-labs/loom/pkg/llm/openai"
 	"github.com/teradata-labs/loom/pkg/llm/scheduler"
+	"github.com/teradata-labs/loom/pkg/llm/vercelgateway"
 	"github.com/teradata-labs/loom/pkg/mcp/manager"
 	"github.com/teradata-labs/loom/pkg/memory"
 	"github.com/teradata-labs/loom/pkg/observability"
@@ -47,6 +54,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// ErrAgentChanged is returned when an agent's registry entry changes while a
+// reload is in progress.
+var ErrAgentChanged = errors.New("agent changed while reloading")
+
 // ReloadCallback is called when an agent config changes.
 // It receives the agent name, agent GUID, and new configuration.
 // The GUID is the stable identifier that should be used for agent registration.
@@ -60,23 +71,47 @@ type Registry struct {
 	db           *sql.DB
 	agents       map[string]*Agent // Map of agent name -> Agent instance
 	configs      map[string]*loomv1.AgentConfig
+	configPaths  map[string]string             // Map of agent name -> source YAML path
 	agentInfo    map[string]*AgentInstanceInfo // Map of agent GUID -> AgentInstanceInfo
 	agentsByName map[string]string             // Map of agent name -> GUID for lookup
 	logger       *zap.Logger
 	watcher      *fsnotify.Watcher
 	mcpMgr       *manager.Manager
 	llmProvider  LLMProvider
+	// llmBuilder, when set, builds a per-agent provider (RegistryConfig.LLMProviderBuilder).
+	llmBuilder   func(*loomv1.LLMConfig) (LLMProvider, error)
+	maxTokens    int // the server's llm.max_tokens (WithServerMaxTokens)
 	tracer       observability.Tracer
 	sessionStore SessionStorage         // For persistent agent session traces
 	toolRegistry *toolregistry.Registry // Tool search registry for dynamic tool discovery
 	sharedMemory interface{}            // SharedMemoryStore for large tool result storage
 	onReload     ReloadCallback         // Callback when config changes
 
+	// storedConfigs holds the configs loadAgentsFromDB read from agents.db in
+	// this process, by agent name. dropStoredConfigLocked compares it with
+	// configs by identity, so only a config an earlier run stored is dropped
+	// when the agent's file fails to load. It is nil after the first
+	// LoadAgents returned (endStartupLoad): the drop is a start-up rule.
+	storedConfigs map[string]*loomv1.AgentConfig
+
+	// storedSources holds, by agent name, the source file that agents.db
+	// records for the agent's stored config (the source_file column), in the
+	// form sourceFileKey returns. loadAgentsFromDB fills it, and every good
+	// load of a file updates it together with the column. rejectAgentFile and
+	// rejectWorkflowFile match a failed file to its stored config by it. An
+	// agent with no file, and a row written before the column existed, have
+	// no entry. It is nil after the first LoadAgents returned, like
+	// storedConfigs; the column is still written.
+	storedSources map[string]string
+
 	// Agent dependencies (injected by server)
 	permissionChecker *shuttle.PermissionChecker   // For permission validation
 	admissionChain    *shuttle.Chain               // Admission hook chain for tool-call admission
 	identityResolver  func(context.Context) string // Resolves AdmissionRequest.UserID from the call context
+	eventLog          eventlog.EventLogStore       // Attached to every agent built from config; nil leaves recording off
 	artifactStore     interface{}                  // artifacts.Store for workspace tool
+	runLuaTool        *RunLuaToolOptions           // run_lua wiring; nil when tools.lua is disabled
+	luaScripts        *LuaScriptsOptions           // saved-script wiring; nil without a script store
 
 	// providerPool is the server-level named provider pool injected by cmd_serve.go.
 	// Agents can reference pool entries by name in their LLM config (e.g., provider: "fast").
@@ -118,6 +153,11 @@ type Registry struct {
 	graphMemoryStore    memory.GraphMemoryStore
 	graphMemoryEmbedder memory.Embedder
 
+	// decisionShadowStore is the server-level store for typed-decision shadow
+	// rows (pkg/decision). Every agent built through buildAgent receives it
+	// with its DecisionConfig; nil means shadows are traced but not persisted.
+	decisionShadowStore decision.ShadowStore
+
 	// suppressedBuiltinTools is the server-level tool-surface policy. Each
 	// agent built through buildAgent receives WithoutBuiltinTool for every
 	// entry. Subsystems (extractor, task manager, error store) keep running
@@ -139,20 +179,47 @@ type AgentInstanceInfo struct {
 
 // RegistryConfig configures the agent registry
 type RegistryConfig struct {
-	ConfigDir    string
-	DBPath       string
-	MCPManager   *manager.Manager
-	LLMProvider  LLMProvider
-	Logger       *zap.Logger
-	Tracer       observability.Tracer
-	SessionStore SessionStorage         // For persistent agent session traces
-	ToolRegistry *toolregistry.Registry // Tool search registry for dynamic tool discovery
+	ConfigDir   string
+	DBPath      string
+	MCPManager  *manager.Manager
+	LLMProvider LLMProvider
+	// LLMProviderBuilder, when set, builds the provider for an agent whose
+	// llm block names a provider that is not a pool entry, instead of the
+	// registry's environment-only construction. looms serve sets it to the
+	// same builder its startup path uses, so an agent created or rebuilt at
+	// runtime gets the server's credentials, endpoints and gateway routing,
+	// not only what the environment holds.
+	LLMProviderBuilder func(*loomv1.LLMConfig) (LLMProvider, error)
+	Logger             *zap.Logger
+	Tracer             observability.Tracer
+	SessionStore       SessionStorage         // For persistent agent session traces
+	ToolRegistry       *toolregistry.Registry // Tool search registry for dynamic tool discovery
+
+	// MaxTokens is the server's llm.max_tokens: the max_tokens of an agent
+	// that sets none of its own (WithServerMaxTokens).
+	MaxTokens int
+
+	// EventLogStore, when set, is attached to every agent built from config
+	// (WithEventLog), so each records the durable execution log that
+	// ResumeSession needs. Nil leaves recording off.
+	EventLogStore eventlog.EventLogStore
 
 	// Agent dependencies (injected by server)
 	PermissionChecker *shuttle.PermissionChecker   // For permission validation
 	AdmissionChain    *shuttle.Chain               // Admission hook chain for tool-call admission
 	IdentityResolver  func(context.Context) string // Resolves AdmissionRequest.UserID from the call context
 	ArtifactStore     interface{}                  // artifacts.Store for workspace tool
+
+	// RunLuaTool, when set, makes run_lua available to agents that list it in
+	// tools.builtin (the server sets it only when tools.lua.enabled). nil
+	// leaves run_lua unregistered even when listed.
+	RunLuaTool *RunLuaToolOptions
+
+	// LuaScripts, when set (with RunLuaTool), wires saved scripts into
+	// agents: manage_lua_scripts when listed, and a lua_<name> tool for each
+	// published script attached to the agent or named by a lua:// custom
+	// tool.
+	LuaScripts *LuaScriptsOptions
 
 	// Database encryption (opt-in for enterprise deployments)
 	EncryptDatabase bool   // Enable SQLCipher encryption
@@ -205,19 +272,27 @@ func NewRegistry(config RegistryConfig) (*Registry, error) {
 		db:                db,
 		agents:            make(map[string]*Agent),
 		configs:           make(map[string]*loomv1.AgentConfig),
+		configPaths:       make(map[string]string),
+		storedConfigs:     make(map[string]*loomv1.AgentConfig),
+		storedSources:     make(map[string]string),
 		agentInfo:         make(map[string]*AgentInstanceInfo),
 		agentsByName:      make(map[string]string),
 		logger:            config.Logger,
 		watcher:           watcher,
 		mcpMgr:            config.MCPManager,
 		llmProvider:       config.LLMProvider,
+		llmBuilder:        config.LLMProviderBuilder,
+		maxTokens:         config.MaxTokens,
 		tracer:            config.Tracer,
 		sessionStore:      config.SessionStore,
 		toolRegistry:      config.ToolRegistry,
 		permissionChecker: config.PermissionChecker,
 		admissionChain:    config.AdmissionChain,
 		identityResolver:  config.IdentityResolver,
+		eventLog:          config.EventLogStore,
 		artifactStore:     config.ArtifactStore,
+		runLuaTool:        config.RunLuaTool,
+		luaScripts:        config.LuaScripts,
 	}
 
 	// Load existing agents from database to restore GUIDs
@@ -281,6 +356,16 @@ func (r *Registry) SetGraphMemoryStore(store memory.GraphMemoryStore, embedder m
 		zap.Bool("embedder_present", embedder != nil))
 }
 
+// SetDecisionShadowStore configures the server-level decision shadow store.
+// Agents built afterwards persist their shadow comparisons to it.
+func (r *Registry) SetDecisionShadowStore(store decision.ShadowStore) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.decisionShadowStore = store
+	r.logger.Info("Decision shadow store configured in registry",
+		zap.Bool("store_present", store != nil))
+}
+
 // SetSuppressedBuiltinTools configures the server-level tool-surface policy.
 // Every agent built through buildAgent receives WithoutBuiltinTool(name) for
 // each name in the slice. Subsystems are unaffected.
@@ -295,8 +380,17 @@ func (r *Registry) SetSuppressedBuiltinTools(names []string) {
 		zap.Strings("tools", r.suppressedBuiltinTools))
 }
 
-// LoadAgents loads all agent configurations from the agents directory and workflows
+// LoadAgents loads all agent configurations from the agents directory and workflows.
+//
+// The first call is the start-up load: a file that fails to load or validate
+// drops the config that an earlier run stored for its agent (rejectAgentFile).
+// A later call is a runtime reload (the .reload trigger of WatchConfigs) and
+// drops nothing: by then the server has built and serves its agents from the
+// registered configs, also with agent.NewAgent, which the registry does not
+// see, so a failed file must leave the config of a running agent in place.
 func (r *Registry) LoadAgents(ctx context.Context) error {
+	defer r.endStartupLoad()
+
 	// Load regular agents (recursively scan subdirectories)
 	agentsDir := filepath.Join(r.configDir, "agents")
 
@@ -317,25 +411,33 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 
 	r.logger.Info("Loading agent configs", zap.String("dir", agentsDir), zap.Int("count", len(files)))
 
+	// A failed file is matched to a stored config after every agent and
+	// workflow file was tried, not where it fails: the match reads the source files that the
+	// good loads of this pass record, so it must not depend on the order in
+	// which the directory lists the files (an agent moved from b.yaml into a
+	// broken a.yaml, with b.yaml now declaring another agent).
+	var rejected []func()
 	for _, file := range files {
 		config, err := LoadAgentConfig(file)
 		if err != nil {
-			r.logger.Error("Failed to load agent config",
-				zap.String("file", file),
-				zap.Error(err))
+			// The name is empty when the file cannot say it.
+			declared, _ := declaredAgentName(file)
+			rejected = append(rejected, func() {
+				r.rejectAgentFile(ctx, "Failed to load agent config", file, declared, err)
+			})
 			continue
 		}
 
 		if err := ValidateAgentConfig(config); err != nil {
-			r.logger.Error("Invalid agent config",
-				zap.String("file", file),
-				zap.String("agent", config.Name),
-				zap.Error(err))
+			rejected = append(rejected, func() {
+				r.rejectAgentFile(ctx, "Invalid agent config", file, config.Name, err)
+			})
 			continue
 		}
 
 		r.mu.Lock()
 		r.configs[config.Name] = config
+		r.configPaths[config.Name] = file
 
 		// Ensure agent has a GUID in the database
 		// Check if agent already exists (loaded from DB)
@@ -385,6 +487,9 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 			}
 		}
 		// Note: Lock released above in both branches
+
+		// The row now holds this file's config; record the file on it.
+		r.recordSourceFile(ctx, file, []string{config.Name}, nil)
 	}
 
 	// Load workflows
@@ -392,6 +497,362 @@ func (r *Registry) LoadAgents(ctx context.Context) error {
 		r.logger.Warn("Failed to load workflows", zap.Error(err))
 	}
 
+	// After the workflows too: a workflow file's good load also moves a
+	// record (a coordinator renamed in its workflow file, with a broken
+	// agent file now declaring the old name).
+	for _, reject := range rejected {
+		reject()
+	}
+
+	return nil
+}
+
+// How a failed file was matched to a stored config (the matched_by log field).
+const (
+	// matchedByFile: agents.db records the file as the source of the config.
+	matchedByFile = "file"
+	// matchedByDeclaredName: the file names the agent.
+	matchedByDeclaredName = "declared_name"
+	// matchedByFileName: the file does not parse, no row records it, and the
+	// file name without the extension is an agent with no recorded file.
+	matchedByFileName = "file_name"
+	// matchedByWorkflowFile: a row with no recorded file whose stored config
+	// names the workflow file in Metadata["workflow_file"].
+	matchedByWorkflowFile = "workflow_file"
+)
+
+// failedFileMatch is one stored agent that a failed file is matched to, and
+// how (a matchedBy* value).
+type failedFileMatch struct {
+	name string
+	by   string
+}
+
+// sourceFileKey returns the form in which the registry records and compares
+// the source file of a stored config: the path relative to the config
+// directory, with forward slashes, when the file is inside it, and the
+// absolute path otherwise. A relative record still matches when the data
+// directory moves, and when the directory is given once as a relative path
+// and once as an absolute path.
+func (r *Registry) sourceFileKey(file string) string {
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		abs = filepath.Clean(file)
+	}
+	dir, err := filepath.Abs(r.configDir)
+	if err != nil {
+		dir = filepath.Clean(r.configDir)
+	}
+	if rel, err := filepath.Rel(dir, abs); err == nil && filepath.IsLocal(rel) {
+		return filepath.ToSlash(rel)
+	}
+	return abs
+}
+
+// sourceFileExists reports whether the file that key records (a
+// sourceFileKey value) is present for this registry. An empty key is no file.
+// A file whose state cannot be read counts as present, so a guess does not
+// drop the agent it belongs to.
+func (r *Registry) sourceFileExists(key string) bool {
+	if key == "" {
+		return false
+	}
+	path := key
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(r.configDir, filepath.FromSlash(key))
+	}
+	_, err := os.Stat(path)
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// storedAgentsOfFileLocked returns the stored agents whose recorded source
+// file is key, sorted by name. Must be called with r.mu held.
+func (r *Registry) storedAgentsOfFileLocked(key string) []failedFileMatch {
+	var matches []failedFileMatch
+	for name, recorded := range r.storedSources {
+		if recorded == key {
+			matches = append(matches, failedFileMatch{name: name, by: matchedByFile})
+		}
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].name < matches[j].name })
+	return matches
+}
+
+// declaredMatch returns the match for the agent that the failed file with
+// key names, and whether there is one to add to the matches by file. There is
+// none when the agent has no stored config, when its row already records
+// this file (the match by file has it), and when its row records another
+// file that exists: that file is the agent's source, and a name is not
+// enough to take its config away.
+func (r *Registry) declaredMatch(key, declared string) (failedFileMatch, bool) {
+	if declared == "" {
+		return failedFileMatch{}, false
+	}
+	r.mu.RLock()
+	_, stored := r.storedConfigs[declared]
+	recorded := r.storedSources[declared]
+	r.mu.RUnlock()
+	if !stored || recorded == key || r.sourceFileExists(recorded) {
+		return failedFileMatch{}, false
+	}
+	return failedFileMatch{name: declared, by: matchedByDeclaredName}, true
+}
+
+// endStartupLoad ends the start-up phase: it releases the configs and source
+// files read from agents.db, which only the start-up drop compares against.
+// LoadAgents defers it, so it runs when the first LoadAgents returns, with
+// its LoadWorkflows done. After it, rejectAgentFile, rejectWorkflowFile and
+// rejectWorkflowAgent find no stored config and only log the failure.
+func (r *Registry) endStartupLoad() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.storedConfigs = nil
+	r.storedSources = nil
+}
+
+// rejectAgentFile records that the agent file failed to load or validate.
+// LoadAgents calls it. It drops a stored config at start-up only (see
+// LoadAgents). The file is the operator's declared config,
+// so a config that an earlier run stored in agents.db must not serve in its
+// place: before, the registry logged one error line and the agent ran on the
+// stored config (the previous prompt, or the defaults for a block the file
+// now gets wrong).
+//
+// declared is the agent name the file states, or empty when it cannot be
+// read. The file is matched to: every stored agent whose row records this
+// file as its source (matchedByFile), and the agent it names
+// (matchedByDeclaredName, see declaredMatch). Only when neither gives an
+// agent and the name cannot be read, the file name without the extension is
+// tried, and only for an agent whose row records no file (matchedByFileName):
+// that is a row from a version that did not record the file. One error line
+// for each match names the agent, the file, the load error, how the file was
+// matched, and whether a stored config was dropped.
+func (r *Registry) rejectAgentFile(ctx context.Context, msg, file, declared string, loadErr error) {
+	key := r.sourceFileKey(file)
+	stem := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+
+	r.mu.RLock()
+	matches := r.storedAgentsOfFileLocked(key)
+	_, stemStored := r.storedConfigs[stem]
+	stemRecorded := r.storedSources[stem]
+	r.mu.RUnlock()
+
+	fallback := declared
+	if m, ok := r.declaredMatch(key, declared); ok {
+		matches = append(matches, m)
+	} else if declared == "" {
+		fallback = stem
+		if len(matches) == 0 && stemStored && stemRecorded == "" {
+			matches = append(matches, failedFileMatch{name: stem, by: matchedByFileName})
+		}
+	}
+	r.dropMatched(ctx, msg, file, key, matches, fallback, loadErr)
+}
+
+// rejectWorkflowFile records that the workflow file failed to load at
+// start-up. LoadWorkflows calls it. A file that does not load cannot say
+// which agents it declares, so it is matched to the stored agents whose row
+// records it (matchedByFile) and, for a row that records no file (written by
+// a version without the record), to the stored configs that name it in
+// Metadata["workflow_file"] (matchedByWorkflowFile). Both sides of that
+// comparison go through sourceFileKey.
+func (r *Registry) rejectWorkflowFile(ctx context.Context, file string, loadErr error) {
+	key := r.sourceFileKey(file)
+
+	r.mu.RLock()
+	matches := r.storedAgentsOfFileLocked(key)
+	var unrecorded []failedFileMatch
+	for name, stored := range r.storedConfigs {
+		if r.storedSources[name] != "" {
+			continue
+		}
+		if from := stored.GetMetadata()["workflow_file"]; from != "" && r.sourceFileKey(from) == key {
+			unrecorded = append(unrecorded, failedFileMatch{name: name, by: matchedByWorkflowFile})
+		}
+	}
+	r.mu.RUnlock()
+	sort.Slice(unrecorded, func(i, j int) bool { return unrecorded[i].name < unrecorded[j].name })
+
+	r.dropMatched(ctx, "Failed to load workflow agents", file, key, append(matches, unrecorded...), "", loadErr)
+}
+
+// rejectWorkflowAgent records that agent name, which the loaded workflow file
+// declares, failed validation at start-up. LoadWorkflows calls it. Only that
+// agent is matched: the other agents of the file are judged one by one.
+func (r *Registry) rejectWorkflowAgent(ctx context.Context, file, name string, loadErr error) {
+	key := r.sourceFileKey(file)
+
+	r.mu.RLock()
+	recorded := r.storedSources[name]
+	r.mu.RUnlock()
+
+	var matches []failedFileMatch
+	if recorded == key {
+		matches = append(matches, failedFileMatch{name: name, by: matchedByFile})
+	} else if m, ok := r.declaredMatch(key, name); ok {
+		matches = append(matches, m)
+	}
+	r.dropMatched(ctx, "Invalid workflow agent config", file, key, matches, name, loadErr)
+}
+
+// dropMatched drops the stored config of each match of the failed file and
+// writes the error lines. A row that was matched by a name, not by its
+// recorded file, and whose config was dropped gets the file recorded
+// (key), so the next start matches it by file; without that, a row that never
+// loaded on this version would look like an agent with no file. With no
+// match, one line names fallback (the agent the file states, or its file
+// name; empty for a workflow file) and says that nothing was dropped.
+func (r *Registry) dropMatched(ctx context.Context, msg, file, key string, matches []failedFileMatch, fallback string, loadErr error) {
+	if len(matches) == 0 {
+		fields := []zap.Field{
+			zap.String("file", file),
+			zap.Bool("stored_config_dropped", false),
+			zap.Error(loadErr),
+		}
+		if fallback != "" {
+			fields = append(fields, zap.String("agent", fallback))
+		}
+		r.logger.Error(msg, fields...)
+		return
+	}
+
+	dropped := make([]bool, len(matches))
+	r.mu.Lock()
+	for i, m := range matches {
+		dropped[i] = r.dropStoredConfigLocked(m.name)
+		// A drop means the start-up maps are still there.
+		if dropped[i] && m.by != matchedByFile {
+			r.storedSources[m.name] = key
+		}
+	}
+	r.mu.Unlock()
+
+	for i, m := range matches {
+		line := msg
+		if dropped[i] {
+			line += "; the config stored by an earlier run is not used"
+			if m.by != matchedByFile {
+				if err := r.writeSourceFile(ctx, key, []string{m.name}, nil); err != nil {
+					r.logger.Warn("Failed to record the source file of a stored agent config",
+						zap.String("agent", m.name),
+						zap.String("file", file),
+						zap.Error(err))
+				}
+			}
+		}
+		r.logger.Error(line,
+			zap.String("agent", m.name),
+			zap.String("file", file),
+			zap.String("matched_by", m.by),
+			zap.Bool("stored_config_dropped", dropped[i]),
+			zap.Error(loadErr))
+	}
+}
+
+// dropStoredConfigLocked removes the config of agent name when it is the one
+// loadAgentsFromDB read from agents.db in this process, and reports whether it
+// did. It keeps a config that another file loaded (configPaths), one that
+// RegisterConfig or a reload put there in this process (not the stored
+// object), and one a built agent runs on, so config and agent stay matched.
+// agentInfo, agentsByName, the database row and the recorded source file
+// stay: the agent keeps its GUID for when the file is fixed. Must be called
+// with r.mu held for writing.
+func (r *Registry) dropStoredConfigLocked(name string) bool {
+	stored, ok := r.storedConfigs[name]
+	if !ok || r.configs[name] != stored {
+		return false
+	}
+	if r.configPaths[name] != "" {
+		return false
+	}
+	if _, built := r.agents[name]; built {
+		return false
+	}
+	delete(r.configs, name)
+	delete(r.storedConfigs, name)
+	return true
+}
+
+// recordSourceFile records file as the source of the stored configs of the
+// agents in loaded, in agents.db (the source_file column) and in
+// storedSources. These paths call it: LoadAgents, LoadWorkflows, the reload
+// of an agent file and ForceReload, and CreateAgent for a config bound to a
+// file. The hot reload of a workflow file does not (it does not write the
+// row either); its agents keep the record of the last start. A start-up that finds the file broken then
+// knows which stored config must not serve, whatever the file is named and
+// whether or not it parses.
+//
+// It also clears the record from every other row that names the file, except
+// the rows of alsoDeclared (agents the file declares that did not register,
+// for example a workflow agent that failed validation). Such a row is an
+// agent the file declared on an earlier load and does not now, so a later
+// failure of the file is not about it.
+func (r *Registry) recordSourceFile(ctx context.Context, file string, loaded, alsoDeclared []string) {
+	key := r.sourceFileKey(file)
+	keep := make(map[string]bool, len(loaded))
+	for _, name := range loaded {
+		keep[name] = true
+	}
+	for _, name := range alsoDeclared {
+		keep[name] = true
+	}
+
+	r.mu.Lock()
+	// nil after start-up: only the column is written then.
+	if r.storedSources != nil {
+		for name, recorded := range r.storedSources {
+			if recorded == key && !keep[name] {
+				delete(r.storedSources, name)
+			}
+		}
+		for _, name := range loaded {
+			r.storedSources[name] = key
+		}
+	}
+	r.mu.Unlock()
+
+	if err := r.writeSourceFile(ctx, key, loaded, keep); err != nil {
+		r.logger.Warn("Failed to record the source file of a stored agent config",
+			zap.Strings("agents", loaded),
+			zap.String("file", file),
+			zap.Error(err))
+	}
+}
+
+// writeSourceFile sets source_file to key on the agents.db rows of the agents
+// in set, in one transaction. With a non-nil keep it first clears the column
+// on every other row that holds key and is not in keep. A name with no row
+// changes nothing. Every statement is a write, so the transaction takes the
+// write lock at its first statement and waits for another writer (the DSN
+// sets busy_timeout) instead of failing on a lock upgrade.
+func (r *Registry) writeSourceFile(ctx context.Context, key string, set []string, keep map[string]bool) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin the source file update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if keep != nil {
+		clearStale := `UPDATE agents SET source_file = '' WHERE source_file = ?`
+		args := []any{key}
+		if len(keep) > 0 {
+			clearStale += ` AND name NOT IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)` // #nosec G202 -- the added text is literal "?" placeholders; the names are parameters
+			for name := range keep {
+				args = append(args, name)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, clearStale, args...); err != nil {
+			return fmt.Errorf("failed to clear the source file %s from the rows it no longer declares: %w", key, err)
+		}
+	}
+	for _, name := range set {
+		if _, err := tx.ExecContext(ctx, `UPDATE agents SET source_file = ? WHERE name = ?`, key, name); err != nil {
+			return fmt.Errorf("failed to set the source file of agent %s: %w", name, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit the source file update: %w", err)
+	}
 	return nil
 }
 
@@ -402,7 +863,9 @@ func (r *Registry) WorkflowsDir() string {
 	return filepath.Join(r.configDir, "workflows")
 }
 
-// LoadWorkflows loads workflow files and registers their coordinator agents
+// LoadWorkflows loads workflow files and registers their coordinator agents.
+// LoadAgents calls it. The stored-config drop for a failed workflow file
+// applies until the first LoadAgents returned, as for agent files.
 func (r *Registry) LoadWorkflows(ctx context.Context) error {
 	workflowsDir := filepath.Join(r.configDir, "workflows")
 
@@ -428,24 +891,25 @@ func (r *Registry) LoadWorkflows(ctx context.Context) error {
 
 	r.logger.Info("Loading workflow configs", zap.String("dir", workflowsDir), zap.Int("count", len(files)))
 
+	// As in LoadAgents, a failed file or agent is matched after every
+	// workflow file was tried, so the match does not depend on file order.
+	var rejected []func()
 	for _, file := range files {
 		configs, err := LoadWorkflowAgents(file, r.llmProvider)
 		if err != nil {
-			r.logger.Error("Failed to load workflow agents",
-				zap.String("file", file),
-				zap.Error(err))
+			rejected = append(rejected, func() { r.rejectWorkflowFile(ctx, file, err) })
 			continue
 		}
 
 		// Register all agents from this workflow
+		var loaded, refused []string
 		for _, config := range configs {
 			if err := ValidateAgentConfig(config); err != nil {
-				r.logger.Error("Invalid workflow agent config",
-					zap.String("file", file),
-					zap.String("agent", config.Name),
-					zap.Error(err))
+				refused = append(refused, config.Name)
+				rejected = append(rejected, func() { r.rejectWorkflowAgent(ctx, file, config.Name, err) })
 				continue
 			}
+			loaded = append(loaded, config.Name)
 
 			// Check if agent already loaded from database (via loadAgentsFromDB)
 			r.mu.RLock()
@@ -496,6 +960,12 @@ func (r *Registry) LoadWorkflows(ctx context.Context) error {
 				zap.String("workflow", config.Metadata["workflow"]),
 				zap.String("workflow_file", file))
 		}
+
+		// The rows now hold this file's configs; record the file on them.
+		r.recordSourceFile(ctx, file, loaded, refused)
+	}
+	for _, reject := range rejected {
+		reject()
 	}
 
 	return nil
@@ -576,7 +1046,14 @@ func (r *Registry) CreateAgent(ctx context.Context, name string) (*Agent, error)
 	r.agents[name] = agent
 	r.agentInfo[agentID] = info
 	r.agentsByName[name] = agentID
+	boundFile := r.configPaths[name]
 	r.mu.Unlock()
+
+	// A config that a file reload registered before the agent had a row is
+	// stored here for the first time; record its file with it.
+	if boundFile != "" {
+		r.recordSourceFile(ctx, boundFile, []string{name}, nil)
+	}
 
 	r.logger.Info("Agent created successfully",
 		zap.String("name", name),
@@ -585,8 +1062,153 @@ func (r *Registry) CreateAgent(ctx context.Context, name string) (*Agent, error)
 	return agent, nil
 }
 
+// WithServerMaxTokens returns config with llm.max_tokens set to what the
+// agent's client sends on a server whose llm.max_tokens is serverMaxTokens:
+// the agent's own when it names a provider and sets one, otherwise the
+// server's. An agent that names no provider runs on the server's client, so
+// the server's replaces whatever it states. Every build of an agent starts
+// here, so the client that is built and the reply reservation read one
+// number. config is not modified; with no server figure it is returned as is.
+func WithServerMaxTokens(config *loomv1.AgentConfig, serverMaxTokens int) *loomv1.AgentConfig {
+	if config == nil || serverMaxTokens <= 0 {
+		return config
+	}
+	if llm := config.GetLlm(); llm.GetProvider() != "" && llm.GetMaxTokens() > 0 {
+		return config
+	}
+	resolved := proto.Clone(config).(*loomv1.AgentConfig)
+	if resolved.Llm == nil {
+		resolved.Llm = &loomv1.LLMConfig{}
+	}
+	resolved.Llm.MaxTokens = int32(serverMaxTokens) // #nosec G115 -- a token count from config
+	return resolved
+}
+
+// RegistryAgentConfig builds the runtime Config of a registry agent:
+// DefaultConfig (LLM retry, self-healing, iteration limit), the behavior
+// limits and pattern config when the config has a behavior block, LLM context
+// limits, the fold switch (memory_compression.disable_auto_fold), the agent's
+// self-healing switch and its skills config (from
+// skillsConfig or resolved from config). WithConfig replaces the whole Config,
+// so a bare literal here would turn LLM retries off for every agent built with
+// a behavior block.
+func RegistryAgentConfig(config *loomv1.AgentConfig, skillsConfig *skills.SkillsConfig) *Config {
+	agentConfig := DefaultConfig()
+	if config == nil {
+		agentConfig.SkillsConfig = skillsConfig
+		return agentConfig
+	}
+	agentConfig.Name = config.Name
+	agentConfig.Description = config.Description
+	agentConfig.SystemPrompt = config.SystemPrompt
+	agentConfig.Rom = config.Rom
+	agentConfig.Metadata = maps.Clone(config.Metadata)
+	if b := config.Behavior; b != nil {
+		if b.MaxIterations != 0 {
+			agentConfig.MaxIterations = int(b.MaxIterations)
+		}
+		if b.MaxToolExecutions != 0 {
+			agentConfig.MaxToolExecutions = int(b.MaxToolExecutions)
+		}
+		if b.MaxTurns != 0 {
+			agentConfig.MaxTurns = int(b.MaxTurns)
+		}
+		agentConfig.OutputTokenCBThreshold = int(b.GetOutputTokenCbThreshold())
+		if agentConfig.OutputTokenCBThreshold == 0 {
+			agentConfig.OutputTokenCBThreshold = 8
+		}
+		if pc := b.Patterns; pc != nil {
+			patternCfg := DefaultPatternConfig()
+			patternCfg.Enabled = pc.Enabled
+			patternCfg.EnableTracking = pc.EnableTracking
+			patternCfg.UseLLMClassifier = pc.UseLlmClassifier
+			if pc.MinConfidence > 0 {
+				patternCfg.MinConfidence = float64(pc.MinConfidence)
+			}
+			if pc.MaxPatternsPerTurn > 0 {
+				patternCfg.MaxPatternsPerTurn = int(pc.MaxPatternsPerTurn)
+			}
+			agentConfig.PatternConfig = patternCfg
+		}
+	}
+	if config.Llm != nil {
+		if config.Llm.MaxContextTokens > 0 {
+			agentConfig.MaxContextTokens = int(config.Llm.MaxContextTokens)
+		}
+		agentConfig.ReservedOutputTokens = EffectiveOutputReservation(
+			config.Llm.Provider, config.Llm.Model,
+			int(config.Llm.MaxTokens), int(config.Llm.ReservedOutputTokens),
+			int(config.Llm.MaxContextTokens),
+		)
+		agentConfig.MaxModelContextTokens = int(config.Llm.MaxModelContextTokens)
+		agentConfig.MaxTokens = int(config.Llm.MaxTokens)
+	}
+	if c := config.GetCompressorLlm(); c.GetProvider() != "" {
+		agentConfig.CompressorMaxModelContextTokens = int(c.GetMaxModelContextTokens())
+	}
+	// The fold switch is read here, from the agent's config, and not from the
+	// compression profile: a registry agent with no session store builds no
+	// profile, and the switch must reach its Config all the same.
+	agentConfig.DisableAutoFold = config.GetMemory().GetMemoryCompression().GetDisableAutoFold()
+	agentConfig.EnableSelfHealing = config.Metadata["_enable_self_healing"] != "false"
+	agentConfig.ToolChangeNote = config.Metadata["_tool_change_note"] == "true"
+	ApplyMetadataBehavior(agentConfig, config.Metadata)
+	agentConfig.RecoveryConfig = repeatHintRecoveryConfig(config.Metadata)
+	if skillsConfig == nil {
+		skillsConfig = ResolveSkillsConfig(config)
+	}
+	agentConfig.SkillsConfig = skillsConfig
+	return agentConfig
+}
+
+// ResolveSkillsConfig returns the agent's skills config: the YAML form
+// stashed in metadata, else the proto field when it is enabled, else nil.
+func ResolveSkillsConfig(config *loomv1.AgentConfig) *skills.SkillsConfig {
+	if config == nil {
+		return nil
+	}
+	if sc := ExtractSkillsConfig(config.Metadata); sc != nil {
+		return sc
+	}
+	if config.Skills != nil && config.Skills.Enabled {
+		return &skills.SkillsConfig{
+			Enabled:              config.Skills.Enabled,
+			EnabledSkills:        config.Skills.EnabledSkills,
+			DisabledSkills:       config.Skills.DisabledSkills,
+			MinAutoConfidence:    float64(config.Skills.MinAutoConfidence),
+			MaxConcurrentSkills:  int(config.Skills.MaxConcurrentSkills),
+			SkillsDir:            config.Skills.SkillsDir,
+			ContextBudgetPercent: int(config.Skills.ContextBudgetPercent),
+		}
+	}
+	return nil
+}
+
+// resolveSkillsConfig returns the agent's skills config: the YAML form
+// stashed in metadata, else the proto field when it is enabled, else nil.
+func (r *Registry) resolveSkillsConfig(config *loomv1.AgentConfig) *skills.SkillsConfig {
+	sc := ResolveSkillsConfig(config)
+	if sc != nil && config != nil && len(config.Metadata) > 0 && config.Metadata["_skills_config"] != "" {
+		r.logger.Debug("skills config extracted from metadata",
+			zap.Bool("enabled", sc.Enabled),
+			zap.String("skills_dir", sc.SkillsDir),
+			zap.Int("max_concurrent", sc.MaxConcurrentSkills))
+	}
+	return sc
+}
+
 // buildAgent creates an agent instance from proto configuration
 func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (*Agent, error) {
+	config = WithServerMaxTokens(config, r.maxTokens)
+
+	// Decision layer config is validated here as well as in
+	// ValidateAgentConfig: RegisterConfig accepts a config without
+	// validating it, and an agent-chosen decider endpoint must fail the
+	// build rather than be dropped quietly.
+	if err := decision.ValidateConfig(config.GetDecision()); err != nil {
+		return nil, fmt.Errorf("agent %q: %w", config.GetName(), err)
+	}
+
 	// Create LLM provider from config.
 	//
 	// AgentConfig.ActiveProvider is the named-pool selector for the primary
@@ -607,15 +1229,22 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		llmProvider = llm.NewInstrumentedProvider(llmProvider, r.tracer)
 	}
 
-	// Build options from config
+	// WithConfig replaces the whole runtime Config, so apply field options after it.
+	skillsConfig := r.resolveSkillsConfig(config)
 	opts := []Option{
+		WithConfig(RegistryAgentConfig(config, skillsConfig)),
 		WithName(config.Name),
 	}
 
-	// Create role-specific LLM providers (graceful degradation: warn on error, fallback to main LLM)
+	// Create role-specific LLM providers (graceful degradation: warn on error,
+	// fall back to the main LLM), except for providers that refuse a fallback
+	// (LLMProviderAllowsFallback), which fail the build.
 	if config.JudgeLlm != nil && config.JudgeLlm.Provider != "" {
 		judgeLLM, err := r.createLLMProvider(config.JudgeLlm)
 		if err != nil {
+			if !LLMProviderAllowsFallback(config.JudgeLlm.Provider) {
+				return nil, fmt.Errorf("judge_llm: provider %s does not allow a fallback LLM: %w", config.JudgeLlm.Provider, err)
+			}
 			r.logger.Warn("Failed to create judge LLM provider, falling back to main LLM",
 				zap.String("agent", config.Name),
 				zap.String("provider", config.JudgeLlm.Provider),
@@ -631,6 +1260,9 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	if config.OrchestratorLlm != nil && config.OrchestratorLlm.Provider != "" {
 		orchLLM, err := r.createLLMProvider(config.OrchestratorLlm)
 		if err != nil {
+			if !LLMProviderAllowsFallback(config.OrchestratorLlm.Provider) {
+				return nil, fmt.Errorf("orchestrator_llm: provider %s does not allow a fallback LLM: %w", config.OrchestratorLlm.Provider, err)
+			}
 			r.logger.Warn("Failed to create orchestrator LLM provider, falling back to main LLM",
 				zap.String("agent", config.Name),
 				zap.String("provider", config.OrchestratorLlm.Provider),
@@ -650,6 +1282,9 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	if config.ClassifierLlm != nil && config.ClassifierLlm.Provider != "" {
 		classLLM, err := r.createLLMProvider(config.ClassifierLlm)
 		if err != nil {
+			if !LLMProviderAllowsFallback(config.ClassifierLlm.Provider) {
+				return nil, fmt.Errorf("classifier_llm: provider %s does not allow a fallback LLM: %w", config.ClassifierLlm.Provider, err)
+			}
 			r.logger.Warn("Failed to create classifier LLM provider, falling back to main LLM",
 				zap.String("agent", config.Name),
 				zap.String("provider", config.ClassifierLlm.Provider),
@@ -666,6 +1301,9 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	if config.CompressorLlm != nil && config.CompressorLlm.Provider != "" {
 		compLLM, err := r.createLLMProvider(config.CompressorLlm)
 		if err != nil {
+			if !LLMProviderAllowsFallback(config.CompressorLlm.Provider) {
+				return nil, fmt.Errorf("compressor_llm: provider %s does not allow a fallback LLM: %w", config.CompressorLlm.Provider, err)
+			}
 			r.logger.Warn("Failed to create compressor LLM provider, falling back to main LLM",
 				zap.String("agent", config.Name),
 				zap.String("provider", config.CompressorLlm.Provider),
@@ -689,49 +1327,30 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		opts = append(opts, WithDescription(config.Description))
 	}
 
-	// Set behavior config (max_tool_executions, max_turns, output_token_cb_threshold) if provided
-	if config.Behavior != nil {
-		agentConfig := &Config{
-			Name:                   config.Name, // Preserve name from config
-			MaxToolExecutions:      int(config.Behavior.MaxToolExecutions),
-			MaxTurns:               int(config.Behavior.MaxTurns),
-			OutputTokenCBThreshold: int(config.Behavior.GetOutputTokenCbThreshold()),
-			EnableSelfHealing:      config.Metadata["_enable_self_healing"] != "false",
-		}
-		// Use defaults if not specified
-		if agentConfig.MaxToolExecutions == 0 {
-			agentConfig.MaxToolExecutions = 50
-		}
-		if agentConfig.MaxTurns == 0 {
-			agentConfig.MaxTurns = 25 // Default from config_loader.go:258
-		}
-		if agentConfig.OutputTokenCBThreshold == 0 {
-			agentConfig.OutputTokenCBThreshold = 8
-		}
-		// Extract skills config from metadata and attach to Go config
-		if sc := ExtractSkillsConfig(config.Metadata); sc != nil {
-			agentConfig.SkillsConfig = sc
-		}
-		opts = append(opts, WithConfig(agentConfig))
+	if config.Rom != "" {
+		opts = append(opts, WithROM(config.Rom))
+	}
+	if len(config.Metadata) > 0 {
+		opts = append(opts, WithMetadata(config.Metadata))
+	}
 
-		// Apply pattern config from YAML/proto if provided.
-		// Start from Go defaults, then overlay non-zero proto values. Bool fields
-		// are applied directly since the YAML parser already merged user values
-		// with sensible defaults before populating the proto message.
-		if config.Behavior.Patterns != nil {
-			pc := config.Behavior.Patterns
-			patternCfg := DefaultPatternConfig()
-			patternCfg.Enabled = pc.Enabled
-			patternCfg.EnableTracking = pc.EnableTracking
-			patternCfg.UseLLMClassifier = pc.UseLlmClassifier
-			if pc.MinConfidence > 0 {
-				patternCfg.MinConfidence = float64(pc.MinConfidence)
-			}
-			if pc.MaxPatternsPerTurn > 0 {
-				patternCfg.MaxPatternsPerTurn = int(pc.MaxPatternsPerTurn)
-			}
-			opts = append(opts, WithPatternConfig(patternCfg))
+	// Apply pattern config from YAML/proto if provided.
+	// Start from Go defaults, then overlay non-zero proto values. Bool fields
+	// are applied directly since the YAML parser already merged user values
+	// with sensible defaults before populating the proto message.
+	if config.Behavior != nil && config.Behavior.Patterns != nil {
+		pc := config.Behavior.Patterns
+		patternCfg := DefaultPatternConfig()
+		patternCfg.Enabled = pc.Enabled
+		patternCfg.EnableTracking = pc.EnableTracking
+		patternCfg.UseLLMClassifier = pc.UseLlmClassifier
+		if pc.MinConfidence > 0 {
+			patternCfg.MinConfidence = float64(pc.MinConfidence)
 		}
+		if pc.MaxPatternsPerTurn > 0 {
+			patternCfg.MaxPatternsPerTurn = int(pc.MaxPatternsPerTurn)
+		}
+		opts = append(opts, WithPatternConfig(patternCfg))
 	}
 
 	// Set tracer if provided
@@ -739,26 +1358,8 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		opts = append(opts, WithTracer(r.tracer))
 	}
 
-	// Create skills orchestrator if configured.
-	// Check both proto field (gRPC API) and metadata (YAML config).
-	var skillsConfig *skills.SkillsConfig
-	if sc := ExtractSkillsConfig(config.Metadata); sc != nil {
-		skillsConfig = sc
-		r.logger.Debug("skills config extracted from metadata",
-			zap.Bool("enabled", sc.Enabled),
-			zap.String("skills_dir", sc.SkillsDir),
-			zap.Int("max_concurrent", sc.MaxConcurrentSkills))
-	} else if config.Skills != nil && config.Skills.Enabled {
-		skillsConfig = &skills.SkillsConfig{
-			Enabled:              config.Skills.Enabled,
-			EnabledSkills:        config.Skills.EnabledSkills,
-			DisabledSkills:       config.Skills.DisabledSkills,
-			MinAutoConfidence:    float64(config.Skills.MinAutoConfidence),
-			MaxConcurrentSkills:  int(config.Skills.MaxConcurrentSkills),
-			SkillsDir:            config.Skills.SkillsDir,
-			ContextBudgetPercent: int(config.Skills.ContextBudgetPercent),
-		}
-	}
+	// Create skills orchestrator if configured (metadata from YAML, or the
+	// proto field from the gRPC API; resolved above for the runtime Config).
 	if skillsConfig != nil && skillsConfig.Enabled {
 		opts = append(opts, r.BuildSkillsOptions(skillsConfig, classifierLLM, llmProvider, config.Name)...)
 	}
@@ -782,8 +1383,13 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	taskDec := r.taskDecomposer
 	gmStore := r.graphMemoryStore
 	gmEmbedder := r.graphMemoryEmbedder
+	shadowStore := r.decisionShadowStore
 	suppressedTools := append([]string(nil), r.suppressedBuiltinTools...)
 	r.mu.RUnlock()
+
+	// Decision layer: the agent resolves the configured decider against its
+	// own LLMs after options apply; nil config means off.
+	opts = append(opts, WithDecisionConfig(config.GetDecision(), shadowStore))
 	if taskMgr != nil {
 		tbCfg := config.GetMemory().GetTaskBoard()
 		if tbCfg == nil {
@@ -820,6 +1426,23 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	var memory *Memory
 	var sessionStore SessionStorage
 
+	// A store this call opens for the agent (a per-agent SQLite file) is
+	// closed when the build fails after it: an agent that is not built must
+	// not leave its database file open. The registry's shared store is not
+	// this call's to close.
+	var ownedStore SessionStorage
+	built := false
+	defer func() {
+		if built || ownedStore == nil {
+			return
+		}
+		if cerr := ownedStore.Close(); cerr != nil {
+			r.logger.Warn("Failed to close the session store of an agent that was not built",
+				zap.String("agent", config.Name),
+				zap.Error(cerr))
+		}
+	}()
+
 	// Check if per-agent memory configuration is provided
 	if config.Memory != nil && config.Memory.Type != "" {
 		// Create per-agent session store based on config
@@ -830,6 +1453,8 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 				zap.String("agent", config.Name),
 				zap.Error(err))
 			sessionStore = r.sessionStore
+		} else if sessionStore != nil && sessionStore != r.sessionStore {
+			ownedStore = sessionStore
 		}
 	} else {
 		// Use registry's default session store
@@ -843,17 +1468,17 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		if config.Memory != nil && config.Memory.MemoryCompression != nil {
 			profile, err := ResolveCompressionProfile(config.Memory.MemoryCompression)
 			if err != nil {
-				r.logger.Warn("Failed to resolve compression profile, using defaults",
+				r.logger.Error("Invalid memory_compression block; agent not built",
 					zap.String("agent", config.Name),
 					zap.Error(err))
-			} else {
-				memory.SetCompressionProfile(&profile)
-				r.logger.Info("Compression profile configured",
-					zap.String("agent", config.Name),
-					zap.String("profile", profile.Name),
-					zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-					zap.Int("warning_threshold", profile.WarningThresholdPercent))
+				return nil, fmt.Errorf("agent %s: memory_compression: %w", config.Name, err)
 			}
+			memory.SetCompressionProfile(&profile)
+			r.logger.Info("Compression profile configured",
+				zap.String("agent", config.Name),
+				zap.String("profile", profile.Name),
+				zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+				zap.Int("warning_threshold", profile.WarningThresholdPercent))
 		}
 
 		// Set context limits on memory if specified. The reservation is
@@ -893,6 +1518,9 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	}
 	if r.identityResolver != nil {
 		opts = append(opts, WithIdentityResolver(r.identityResolver))
+	}
+	if r.eventLog != nil {
+		opts = append(opts, WithEventLog(r.eventLog))
 	}
 
 	// Create agent with configuration
@@ -950,6 +1578,13 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 			if toolName == "manage_ephemeral_agents" {
 				continue
 			}
+			if toolName == RunLuaToolName {
+				r.registerRunLua(agent, config.Name)
+				continue
+			}
+			if toolName == ManageLuaScriptsToolName {
+				continue // registered with the saved-script tools below
+			}
 			tool := builtin.ByName(toolName)
 			if tool != nil {
 				// Wrap with PromptAwareTool if prompts registry available
@@ -984,7 +1619,9 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		// No backward compatibility: tool_search must be explicitly listed in config
 
 		if shouldRegisterToolSearch {
-			st := toolregistry.NewSearchTool(r.toolRegistry)
+			// The agent's own decision layer (if any) travels with its
+			// SearchTool; the shared tool registry holds no router.
+			st := toolregistry.NewSearchTool(r.toolRegistry, agent.SearchToolOptions()...)
 			// Hide tools the agent's permission policy would refuse, so the model
 			// never discovers (and then calls) a disabled tool via tool_search.
 			// Read lazily so it reflects the checker regardless of wiring order.
@@ -1034,6 +1671,11 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 				allowedTools["get_error_details"] = true
 			}
 		}
+		// decision.expose_tool is how a config asks for the decide builtin;
+		// it would be inert if this filter removed the tool it registers.
+		if config.GetDecision().GetExposeTool() {
+			allowedTools[DecideToolName] = true
+		}
 
 		// Get list of currently registered tools
 		registeredTools := agent.ListTools()
@@ -1049,6 +1691,11 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		}
 	}
 
+	// Saved Lua scripts register last, after the builtin filter above:
+	// lua_<name> tools come from attachments, not from tools.builtin.
+	r.registerLuaScripts(ctx, agent, config)
+
+	built = true
 	return agent, nil
 }
 
@@ -1140,6 +1787,9 @@ func (r *Registry) createLLMProvider(config *loomv1.LLMConfig) (LLMProvider, err
 	if config.Provider == "" {
 		return nil, fmt.Errorf("no LLM provider specified in config")
 	}
+	if r.llmBuilder != nil {
+		return r.llmBuilder(config)
+	}
 
 	r.logger.Info("Creating per-agent LLM provider",
 		zap.String("provider", config.Provider),
@@ -1178,6 +1828,46 @@ func (r *Registry) createLLMProvider(config *loomv1.LLMConfig) (LLMProvider, err
 			Temperature:       float64(config.Temperature),
 			RateLimiterConfig: rlCfg,
 		})
+
+	case "bedrock-mantle":
+		// Bedrock API key is opt-in via BEDROCK_MANTLE_API_KEY; without it every
+		// request is SigV4-signed from the default AWS credential chain
+		// (AWS_PROFILE, env keys, SSO, IAM role).
+		region := os.Getenv("BEDROCK_MANTLE_REGION")
+		if region == "" {
+			region = os.Getenv("AWS_REGION")
+		}
+		client, err := bedrockmantle.NewClientForModel(bedrockmantle.Config{
+			Region:            region,
+			Endpoint:          os.Getenv("BEDROCK_MANTLE_ENDPOINT"),
+			APIKey:            os.Getenv("BEDROCK_MANTLE_API_KEY"),
+			Model:             config.Model,
+			MaxTokens:         int(config.MaxTokens),
+			Temperature:       float64(config.Temperature),
+			RateLimiterConfig: rlCfg,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+
+	case llm.ProviderVercelAIGateway, llm.ProviderVercelAIGatewayAlias:
+		// Credentials from the environment, as for every provider on this path:
+		// LOOM_LLM_VERCEL_GATEWAY_API_KEY, then AI_GATEWAY_API_KEY; the
+		// endpoint from VERCEL_AI_GATEWAY_ENDPOINT (empty = global host).
+		client, err := vercelgateway.NewClient(vercelgateway.Config{
+			Endpoint:          os.Getenv("VERCEL_AI_GATEWAY_ENDPOINT"),
+			APIKey:            vercelgateway.ResolveAPIKey(""),
+			Model:             config.Model,
+			MaxTokens:         int(config.MaxTokens),
+			Temperature:       float64(config.Temperature),
+			Routing:           vercelgateway.RoutingFromProto(config.GatewayRouting),
+			RateLimiterConfig: rlCfg,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
 
 	case "ollama":
 		endpoint := os.Getenv("OLLAMA_ENDPOINT")
@@ -1451,6 +2141,9 @@ func (r *Registry) registerCustomTools(ctx context.Context, agent *Agent, custom
 		if customConfig.Name == "" {
 			r.logger.Warn("Skipping custom tool with empty name")
 			continue
+		}
+		if _, ok := LuaScriptFromImplementation(customConfig.Implementation); ok {
+			continue // a saved Lua script; registered by registerLuaScripts
 		}
 
 		// Log that custom tool loading is not yet fully implemented
@@ -1763,10 +2456,14 @@ func (r *Registry) DeleteAgent(ctx context.Context, nameOrID string, force bool)
 	}
 
 	// Remove from runtime
+	configPath := r.agentConfigPathLocked(info.Name)
 	delete(r.agents, info.Name)
 	delete(r.agentInfo, info.ID)
 	delete(r.agentsByName, info.Name)
 	delete(r.configs, info.Name)
+	delete(r.configPaths, info.Name)
+	delete(r.storedConfigs, info.Name)
+	delete(r.storedSources, info.Name)
 
 	// Delete from database
 	_, err := r.db.Exec("DELETE FROM agents WHERE id = ?", info.ID)
@@ -1777,7 +2474,6 @@ func (r *Registry) DeleteAgent(ctx context.Context, nameOrID string, force bool)
 	}
 
 	// Delete config file
-	configPath := filepath.Join(r.configDir, "agents", info.Name+".yaml")
 	if err := removeFile(configPath); err != nil {
 		r.logger.Warn("Failed to delete config file",
 			zap.String("path", configPath),
@@ -1791,10 +2487,41 @@ func (r *Registry) DeleteAgent(ctx context.Context, nameOrID string, force bool)
 	return nil
 }
 
+// agentConfigPathLocked returns the recorded source path for name, or the
+// default agents/<name>.yaml path when none was recorded. Must be called with
+// r.mu held.
+func (r *Registry) agentConfigPathLocked(name string) string {
+	if p := r.configPaths[name]; p != "" {
+		return p
+	}
+	return filepath.Join(r.configDir, "agents", name+".yaml")
+}
+
+// agentForConfigPathLocked returns the agent name bound to path, if any.
+// Must be called with r.mu held.
+func (r *Registry) agentForConfigPathLocked(path string) (string, bool) {
+	cleaned := filepath.Clean(path)
+	for agentName, recordedPath := range r.configPaths {
+		if filepath.Clean(recordedPath) == cleaned {
+			return agentName, true
+		}
+	}
+	return "", false
+}
+
+// OwnsRuntimeAgent reports whether the registry built the active agent instance.
+func (r *Registry) OwnsRuntimeAgent(ag *Agent) bool {
+	if ag == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.agents[ag.GetName()] == ag
+}
+
 // ReloadAgent hot-reloads an agent's configuration by name or GUID
 func (r *Registry) ReloadAgent(ctx context.Context, nameOrID string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
 
 	// Try GUID lookup first
 	info, exists := r.agentInfo[nameOrID]
@@ -1802,40 +2529,88 @@ func (r *Registry) ReloadAgent(ctx context.Context, nameOrID string) error {
 		// Fall back to name lookup
 		agentID, nameExists := r.agentsByName[nameOrID]
 		if !nameExists {
+			r.mu.RUnlock()
 			return fmt.Errorf("agent not found: %s", nameOrID)
 		}
 		info, exists = r.agentInfo[agentID]
 		if !exists {
+			r.mu.RUnlock()
 			return fmt.Errorf("agent not found: %s", nameOrID)
 		}
 	}
+	configPath := r.agentConfigPathLocked(info.Name)
+	r.mu.RUnlock()
 
 	// Reload config from file
-	configPath := filepath.Join(r.configDir, "agents", info.Name+".yaml")
 	config, err := LoadAgentConfig(configPath)
 	if err != nil {
 		return fmt.Errorf("failed to reload config: %w", err)
 	}
 
+	return r.reloadAgentWithConfig(ctx, nameOrID, config)
+}
+
+// reloadAgentWithConfig validates config and atomically rebuilds and replaces
+// the registered agent identified by nameOrID.
+func (r *Registry) reloadAgentWithConfig(ctx context.Context, nameOrID string, config *loomv1.AgentConfig) error {
+	r.mu.RLock()
+	info, exists := r.agentInfo[nameOrID]
+	if !exists {
+		agentID, nameExists := r.agentsByName[nameOrID]
+		if !nameExists {
+			r.mu.RUnlock()
+			return fmt.Errorf("agent not found: %s", nameOrID)
+		}
+		info, exists = r.agentInfo[agentID]
+		if !exists {
+			r.mu.RUnlock()
+			return fmt.Errorf("agent not found: %s", nameOrID)
+		}
+	}
+	name, id := info.Name, info.ID
+	wasRunning := info.Status == "running"
+	previousAgent := r.agents[name]
+	previousConfig := r.configs[name]
+	r.mu.RUnlock()
+
 	if err := ValidateAgentConfig(config); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}
+	if config.Name != name {
+		return fmt.Errorf("reloaded config name %q differs from agent %q", config.Name, name)
+	}
 
-	r.configs[info.Name] = config
-	info.UpdatedAt = time.Now()
-
-	// If agent is running, rebuild it
-	if info.Status == "running" {
-		agent, err := r.buildAgent(ctx, config)
+	var replacement *Agent
+	if previousAgent != nil || wasRunning {
+		var err error
+		replacement, err = r.buildAgent(ctx, config)
 		if err != nil {
 			return fmt.Errorf("failed to rebuild agent: %w", err)
 		}
-		r.agents[info.Name] = agent
+		replacement.SetID(id)
 	}
 
+	r.mu.Lock()
+	current, exists := r.agentInfo[id]
+	if !exists || current.Name != name || r.agentsByName[name] != id ||
+		r.agents[name] != previousAgent || r.configs[name] != previousConfig {
+		r.mu.Unlock()
+		return fmt.Errorf("agent %q: %w", name, ErrAgentChanged)
+	}
+	if current.Status == "running" && replacement == nil {
+		r.mu.Unlock()
+		return fmt.Errorf("agent %q is running without a runtime instance", name)
+	}
+	r.configs[name] = config
+	current.UpdatedAt = time.Now()
+	if replacement != nil {
+		r.agents[name] = replacement
+	}
+	r.mu.Unlock()
+
 	r.logger.Info("Agent config reloaded",
-		zap.String("name", info.Name),
-		zap.String("id", info.ID))
+		zap.String("name", name),
+		zap.String("id", id))
 
 	return nil
 }
@@ -1846,6 +2621,13 @@ func (r *Registry) SetReloadCallback(cb ReloadCallback) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.onReload = cb
+}
+
+// HasReloadCallback reports whether file reloads are handled by the host server.
+func (r *Registry) HasReloadCallback() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.onReload != nil
 }
 
 // SetSharedMemory sets the SharedMemoryStore for agents created by this registry.
@@ -1862,8 +2644,15 @@ func (r *Registry) SetSharedMemory(sharedMemory interface{}) {
 // Useful for programmatic reloads (e.g., after metaagent creates an agent) or
 // when file watchers are unreliable (e.g., macOS fsnotify issues).
 func (r *Registry) ForceReload(ctx context.Context, name string) error {
+	r.mu.RLock()
+	if info, exists := r.agentInfo[name]; exists {
+		name = info.Name
+	}
+	configPath := r.agentConfigPathLocked(name)
+	callback := r.onReload
+	r.mu.RUnlock()
+
 	// Load config from file
-	configPath := filepath.Join(r.configDir, "agents", name+".yaml")
 	config, err := LoadAgentConfig(configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
@@ -1873,39 +2662,44 @@ func (r *Registry) ForceReload(ctx context.Context, name string) error {
 	if err := ValidateAgentConfig(config); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}
-
-	// Update registry's configs map
-	r.mu.Lock()
-	r.configs[name] = config
-	r.mu.Unlock()
-
-	// Call reload callback if set
-	r.mu.RLock()
-	callback := r.onReload
-	r.mu.RUnlock()
-
-	if callback != nil {
-		// Get agent GUID for callback
-		agentGUID := ""
-		if info, err := r.GetAgentInfo(name); err == nil {
-			agentGUID = info.ID
-		} else {
-			r.logger.Warn("Could not get GUID for force-reload callback",
-				zap.String("agent", name),
-				zap.Error(err))
-		}
-
-		if err := callback(name, agentGUID, config); err != nil {
-			return fmt.Errorf("reload callback failed: %w", err)
-		}
-		r.logger.Info("Agent force-reloaded successfully", zap.String("agent", name))
-	} else {
-		// Fallback to internal reload if no callback set
-		if err := r.ReloadAgent(ctx, name); err != nil {
-			return fmt.Errorf("failed to reload agent: %w", err)
-		}
+	if config.Name != name {
+		return fmt.Errorf("reloaded config name %q differs from agent %q", config.Name, name)
 	}
 
+	// Without a host callback the registry rebuilds the agent itself and
+	// commits the config together with the rebuilt agent.
+	if callback == nil {
+		if err := r.reloadAgentWithConfig(ctx, name, config); err != nil {
+			return fmt.Errorf("failed to reload agent: %w", err)
+		}
+		r.mu.Lock()
+		r.configPaths[name] = configPath
+		r.mu.Unlock()
+		r.recordSourceFile(ctx, configPath, []string{name}, nil)
+		return nil
+	}
+
+	// Get agent GUID for callback
+	agentGUID := ""
+	if info, err := r.GetAgentInfo(name); err == nil {
+		agentGUID = info.ID
+	} else {
+		r.logger.Warn("Could not get GUID for force-reload callback",
+			zap.String("agent", name),
+			zap.Error(err))
+	}
+
+	if err := callback(name, agentGUID, config); err != nil {
+		return fmt.Errorf("reload callback failed: %w", err)
+	}
+	// Record the config only once the callback has replaced the agent, so a
+	// failed reload leaves the config that matches the agent still running.
+	r.mu.Lock()
+	r.configs[name] = config
+	r.configPaths[name] = configPath
+	r.mu.Unlock()
+	r.recordSourceFile(ctx, configPath, []string{name}, nil)
+	r.logger.Info("Agent force-reloaded successfully", zap.String("agent", name))
 	return nil
 }
 
@@ -2030,11 +2824,6 @@ func (r *Registry) WatchConfigs(ctx context.Context) error {
 							continue
 						}
 
-						// Update registry's configs map
-						r.mu.Lock()
-						r.configs[config.Name] = config
-						r.mu.Unlock()
-
 						// Call reload callback if set
 						if callback != nil {
 							// Get agent GUID for callback
@@ -2050,14 +2839,24 @@ func (r *Registry) WatchConfigs(ctx context.Context) error {
 									zap.String("guid", agentGUID),
 									zap.Error(err))
 							} else {
+								r.mu.Lock()
+								r.configs[config.Name] = config
+								r.mu.Unlock()
 								r.logger.Info("Workflow agent reloaded successfully",
 									zap.String("workflow", name),
 									zap.String("agent", config.Name),
 									zap.String("guid", agentGUID))
 							}
 						} else {
-							// Fallback to internal reload if no callback set
-							if err := r.ReloadAgent(ctx, config.Name); err != nil {
+							if _, err := r.GetAgentInfo(config.Name); err != nil {
+								r.mu.Lock()
+								r.configs[config.Name] = config
+								r.mu.Unlock()
+								continue
+							}
+							// Fallback to internal reload if no callback set:
+							// commits the config together with the rebuilt agent.
+							if err := r.reloadAgentWithConfig(ctx, config.Name, config); err != nil {
 								r.logger.Error("Failed to reload workflow agent",
 									zap.String("workflow", name),
 									zap.String("agent", config.Name),
@@ -2066,99 +2865,7 @@ func (r *Registry) WatchConfigs(ctx context.Context) error {
 						}
 					}
 				} else {
-					// Load single agent config
-					config, err := LoadAgentConfig(event.Name)
-					if err != nil {
-						r.logger.Error("Failed to load config file",
-							zap.String("agent", name),
-							zap.Error(err))
-						continue
-					}
-
-					// Validate config
-					if err := ValidateAgentConfig(config); err != nil {
-						r.logger.Error("Invalid agent config",
-							zap.String("agent", name),
-							zap.Error(err))
-						continue
-					}
-
-					// Update registry's configs map
-					r.mu.Lock()
-					r.configs[name] = config
-					r.mu.Unlock()
-
-					// Call reload callback if set
-					r.mu.RLock()
-					callback := r.onReload
-					r.mu.RUnlock()
-
-					if callback != nil {
-						// Get agent GUID for callback
-						agentGUID := ""
-						info, err := r.GetAgentInfo(name)
-						if err == nil {
-							// Agent exists in database, use its stable GUID
-							agentGUID = info.ID
-						} else {
-							// Agent is NEW (just created), generate and persist stable GUID
-							r.logger.Info("New agent detected, generating stable GUID",
-								zap.String("agent", name))
-
-							// Generate new stable GUID
-							agentGUID = uuid.New().String()
-
-							// Create agent info
-							now := time.Now()
-							newInfo := &AgentInstanceInfo{
-								ID:             agentGUID,
-								Name:           name,
-								Status:         "initializing",
-								CreatedAt:      now,
-								UpdatedAt:      now,
-								ActiveSessions: 0,
-								TotalMessages:  0,
-							}
-
-							// Persist to database BEFORE callback
-							// This ensures GetAgentInfo will work correctly for subsequent operations
-							if err := r.persistAgentInfo(newInfo, config); err != nil {
-								r.logger.Error("Failed to persist new agent info",
-									zap.String("agent", name),
-									zap.String("guid", agentGUID),
-									zap.Error(err))
-								// Continue anyway with the GUID we generated
-							} else {
-								r.logger.Info("New agent persisted to registry",
-									zap.String("agent", name),
-									zap.String("guid", agentGUID))
-
-								// Update in-memory maps so GetAgentInfo can find it
-								r.mu.Lock()
-								r.agentInfo[agentGUID] = newInfo
-								r.agentsByName[name] = agentGUID
-								r.mu.Unlock()
-							}
-						}
-
-						if err := callback(name, agentGUID, config); err != nil {
-							r.logger.Error("Reload callback failed",
-								zap.String("agent", name),
-								zap.String("guid", agentGUID),
-								zap.Error(err))
-						} else {
-							r.logger.Info("Agent reloaded successfully",
-								zap.String("agent", name),
-								zap.String("guid", agentGUID))
-						}
-					} else {
-						// Fallback to internal reload if no callback set
-						if err := r.ReloadAgent(ctx, name); err != nil {
-							r.logger.Error("Failed to reload agent",
-								zap.String("agent", name),
-								zap.Error(err))
-						}
-					}
+					r.reloadAgentFile(ctx, event.Name, name)
 				}
 			}
 
@@ -2173,6 +2880,159 @@ func (r *Registry) WatchConfigs(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+// reloadAgentFile applies a changed agent YAML file. The registry config is
+// updated only after the reload succeeds (by the host's reload callback, or by
+// reloadAgentWithConfig, which commits the config together with the rebuilt
+// agent), so a failed reload leaves the config that matches the agent still
+// running. A file for an agent that is not registered yet only records its
+// config, which CreateAgent builds from.
+func (r *Registry) reloadAgentFile(ctx context.Context, path, name string) {
+	config, err := LoadAgentConfig(path)
+	if err != nil {
+		r.logger.Error("Failed to load config file",
+			zap.String("agent", name),
+			zap.Error(err))
+		return
+	}
+
+	if err := ValidateAgentConfig(config); err != nil {
+		r.logger.Error("Invalid agent config",
+			zap.String("agent", name),
+			zap.Error(err))
+		return
+	}
+
+	r.mu.RLock()
+	boundAgent, hasBoundAgent := r.agentForConfigPathLocked(path)
+	boundPathForConfigName := r.configPaths[config.Name]
+	_, stemRegistered := r.configs[name]
+	if !stemRegistered {
+		_, stemRegistered = r.agentsByName[name]
+	}
+	_, configNameRegistered := r.configs[config.Name]
+	if !configNameRegistered {
+		_, configNameRegistered = r.agentsByName[config.Name]
+	}
+	callback := r.onReload
+	r.mu.RUnlock()
+
+	boundFileExists := false
+	if boundPathForConfigName != "" && filepath.Clean(boundPathForConfigName) != filepath.Clean(path) {
+		_, statErr := os.Stat(boundPathForConfigName)
+		boundFileExists = statErr == nil
+	}
+
+	if hasBoundAgent {
+		if config.Name != boundAgent {
+			r.logger.Error("Agent config name differs from registered agent for file",
+				zap.String("file", path),
+				zap.String("agent", boundAgent),
+				zap.String("config_name", config.Name))
+			return
+		}
+		name = boundAgent
+	} else if boundFileExists {
+		r.logger.Error("Agent config name is already bound to another file",
+			zap.String("file", path),
+			zap.String("bound_file", boundPathForConfigName),
+			zap.String("config_name", config.Name))
+		return
+	} else if config.Name != name && stemRegistered && !configNameRegistered {
+		r.logger.Error("Agent config name differs from its file name",
+			zap.String("file", path),
+			zap.String("agent", name),
+			zap.String("config_name", config.Name))
+		return
+	} else {
+		name = config.Name
+	}
+
+	if callback == nil {
+		if _, err := r.GetAgentInfo(name); err != nil {
+			// No row yet: CreateAgent records the file when it stores one.
+			r.mu.Lock()
+			r.configs[name] = config
+			r.configPaths[name] = path
+			r.mu.Unlock()
+			return
+		}
+		if err := r.reloadAgentWithConfig(ctx, name, config); err != nil {
+			r.logger.Error("Failed to reload agent",
+				zap.String("agent", name),
+				zap.Error(err))
+			return
+		}
+		r.mu.Lock()
+		r.configPaths[name] = path
+		r.mu.Unlock()
+		r.recordSourceFile(ctx, path, []string{name}, nil)
+		return
+	}
+
+	// Get agent GUID for callback
+	agentGUID := ""
+	info, err := r.GetAgentInfo(name)
+	if err == nil {
+		// Agent exists in database, use its stable GUID
+		agentGUID = info.ID
+	} else {
+		// Agent is NEW (just created), generate and persist stable GUID
+		r.logger.Info("New agent detected, generating stable GUID",
+			zap.String("agent", name))
+
+		// Generate new stable GUID
+		agentGUID = uuid.New().String()
+
+		// Create agent info
+		now := time.Now()
+		newInfo := &AgentInstanceInfo{
+			ID:             agentGUID,
+			Name:           name,
+			Status:         "initializing",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			ActiveSessions: 0,
+			TotalMessages:  0,
+		}
+
+		// Persist to database BEFORE callback
+		// This ensures GetAgentInfo will work correctly for subsequent operations
+		if err := r.persistAgentInfo(newInfo, config); err != nil {
+			r.logger.Error("Failed to persist new agent info",
+				zap.String("agent", name),
+				zap.String("guid", agentGUID),
+				zap.Error(err))
+			// Continue anyway with the GUID we generated
+		} else {
+			r.logger.Info("New agent persisted to registry",
+				zap.String("agent", name),
+				zap.String("guid", agentGUID))
+
+			// Update in-memory maps so GetAgentInfo can find it
+			r.mu.Lock()
+			r.agentInfo[agentGUID] = newInfo
+			r.agentsByName[name] = agentGUID
+			r.mu.Unlock()
+		}
+	}
+
+	if err := callback(name, agentGUID, config); err != nil {
+		r.logger.Error("Reload callback failed",
+			zap.String("agent", name),
+			zap.String("guid", agentGUID),
+			zap.Error(err))
+		return
+	}
+	r.mu.Lock()
+	r.configs[name] = config
+	r.configPaths[name] = path
+	r.mu.Unlock()
+	r.recordSourceFile(ctx, path, []string{name}, nil)
+	r.logger.Info("Agent reloaded successfully",
+		zap.String("agent", name),
+		zap.String("guid", agentGUID))
 }
 
 // persistAgentInfo persists agent info to the database.
@@ -2212,7 +3072,7 @@ func (r *Registry) persistAgentInfo(info *AgentInstanceInfo, config *loomv1.Agen
 // This is called during registry initialization to restore agent GUIDs.
 func (r *Registry) loadAgentsFromDB() error {
 	rows, err := r.db.Query(`
-		SELECT id, name, config_json, status, created_at, updated_at, active_sessions, total_messages
+		SELECT id, name, config_json, status, created_at, updated_at, active_sessions, total_messages, source_file
 		FROM agents
 	`)
 	if err != nil {
@@ -2222,7 +3082,7 @@ func (r *Registry) loadAgentsFromDB() error {
 
 	for rows.Next() {
 		var info AgentInstanceInfo
-		var configJSON string
+		var configJSON, sourceFile string
 		var createdAt, updatedAt int64
 
 		err := rows.Scan(
@@ -2234,6 +3094,7 @@ func (r *Registry) loadAgentsFromDB() error {
 			&updatedAt,
 			&info.ActiveSessions,
 			&info.TotalMessages,
+			&sourceFile,
 		)
 		if err != nil {
 			r.logger.Warn("Failed to scan agent row", zap.Error(err))
@@ -2256,6 +3117,10 @@ func (r *Registry) loadAgentsFromDB() error {
 		r.agentInfo[info.ID] = &info
 		r.agentsByName[info.Name] = info.ID
 		r.configs[info.Name] = &config
+		r.storedConfigs[info.Name] = &config
+		if sourceFile != "" {
+			r.storedSources[info.Name] = sourceFile
+		}
 
 		r.logger.Debug("Loaded agent from database",
 			zap.String("name", info.Name),
@@ -2268,6 +3133,25 @@ func (r *Registry) loadAgentsFromDB() error {
 // Close closes the registry and cleans up resources
 func (r *Registry) Close() error {
 	return errors.Join(r.watcher.Close(), r.db.Close())
+}
+
+// WaitDecisionShadows blocks until every registered agent's in-flight
+// decision shadow evaluations have been recorded. Shadows run in background
+// goroutines detached from the turn that produced them, so a short-lived
+// process (looms workflow run) calls this before exit or it loses the rows
+// its last turn produced. A long-lived server never needs to.
+func (r *Registry) WaitDecisionShadows() {
+	r.mu.RLock()
+	agents := make([]*Agent, 0, len(r.agents))
+	for _, a := range r.agents {
+		if a != nil {
+			agents = append(agents, a)
+		}
+	}
+	r.mu.RUnlock()
+	for _, a := range agents {
+		a.WaitDecisionShadows()
+	}
 }
 
 // DB returns the registry's underlying SQLite handle. Exported so peer
@@ -2570,6 +3454,11 @@ func BuildSkillsOptions(deps SkillsWiringDeps) []Option {
 			skilldiscovery.WithRouter(skillRouter),
 			skilldiscovery.WithCache(skillCache),
 		)
+		// skill.route: this router belongs to this agent. The agent's
+		// decision router does not exist yet (NewAgent builds it after the
+		// options run), so hand the skill router to the agent and let it
+		// attach its own decision layer then (Agent.attachSkillRouteDecision).
+		out = append(out, withSkillRouteDecision(skillRouter))
 
 		// context.Background is intentional inside warm: the index build
 		// outlives the caller. A cancelled boot must not abandon a
@@ -2732,14 +3621,44 @@ func initRegistryDB(db *sql.DB) error {
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL,
 		active_sessions INTEGER DEFAULT 0,
-		total_messages INTEGER DEFAULT 0
+		total_messages INTEGER DEFAULT 0,
+		source_file TEXT NOT NULL DEFAULT ''
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(status);
 	`
 
-	_, err := db.Exec(schema)
-	return err
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	return ensureAgentsSourceFileColumn(db)
+}
+
+// ensureAgentsSourceFileColumn adds the source_file column to an agents table
+// that a version without it created. initRegistryDB calls it. source_file is
+// the file the row's config was last loaded from, as sourceFileKey writes it;
+// it is empty for an agent with no file and for every row of such a table
+// until the file loads again.
+func ensureAgentsSourceFileColumn(db *sql.DB) error {
+	const hasColumn = `SELECT COUNT(*) FROM pragma_table_info('agents') WHERE name = 'source_file'`
+
+	var count int
+	if err := db.QueryRow(hasColumn).Scan(&count); err != nil {
+		return fmt.Errorf("failed to read the agents table columns: %w", err)
+	}
+	if count > 0 {
+		return nil
+	}
+	_, alterErr := db.Exec(`ALTER TABLE agents ADD COLUMN source_file TEXT NOT NULL DEFAULT ''`)
+	if alterErr == nil {
+		return nil
+	}
+	// Another process that opened the same database may have added the
+	// column between the check and the ALTER.
+	if err := db.QueryRow(hasColumn).Scan(&count); err == nil && count > 0 {
+		return nil
+	}
+	return fmt.Errorf("failed to add the source_file column to the agents table: %w", alterErr)
 }
 
 // Helper functions
@@ -2755,4 +3674,83 @@ func removeFile(path string) error {
 		return nil
 	}
 	return err
+}
+
+// registerRunLua registers run_lua on an agent whose config lists it. It
+// stays unregistered when the server has Lua disabled, when the agent
+// suppresses it, and when the agent has no admission guard at all (fail
+// closed); each case is logged with its reason.
+func (r *Registry) registerRunLua(ag *Agent, agentName string) {
+	if r.runLuaTool == nil {
+		r.logger.Info("run_lua listed but tools.lua.enabled is false; not registered",
+			zap.String("agent", agentName))
+		return
+	}
+	err := ag.RegisterRunLuaTool(*r.runLuaTool)
+	switch {
+	case err == nil:
+		r.logger.Info("Registered run_lua", zap.String("agent", agentName))
+	case errors.Is(err, ErrLuaNoGuards):
+		r.logger.Warn("run_lua not registered: the agent has no admission chain and no permission checker, "+
+			"so scripts would run unguarded; configure tools.hooks or tools.permissions",
+			zap.String("agent", agentName))
+	case errors.Is(err, ErrLuaToolSuppressed):
+		r.logger.Info("run_lua suppressed on this agent; not registered", zap.String("agent", agentName))
+	default:
+		r.logger.Warn("run_lua not registered", zap.String("agent", agentName), zap.Error(err))
+	}
+}
+
+// LuaScriptFromImplementation returns the script name of a lua://<name>
+// custom-tool implementation.
+func LuaScriptFromImplementation(impl string) (string, bool) {
+	name, ok := strings.CutPrefix(impl, "lua://")
+	if !ok || name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+// luaCustomScripts returns the script names an agent config's lua:// custom
+// tools name.
+func luaCustomScripts(config *loomv1.AgentConfig) []string {
+	if config == nil || config.Tools == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range config.Tools.Custom {
+		if name, ok := LuaScriptFromImplementation(c.GetImplementation()); ok {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// registerLuaScripts wires saved scripts into a registry-built agent and logs
+// what it registered and skipped.
+func (r *Registry) registerLuaScripts(ctx context.Context, ag *Agent, config *loomv1.AgentConfig) {
+	wantManage := false
+	if config.Tools != nil {
+		for _, n := range config.Tools.Builtin {
+			if n == ManageLuaScriptsToolName {
+				wantManage = true
+			}
+		}
+	}
+	custom := luaCustomScripts(config)
+	if r.luaScripts == nil || r.runLuaTool == nil {
+		if wantManage || len(custom) > 0 {
+			r.logger.Info("Saved Lua scripts are not available (tools.lua disabled or no script store); "+
+				"manage_lua_scripts and lua:// tools not registered", zap.String("agent", config.Name))
+		}
+		return
+	}
+	rep := ag.RegisterLuaScriptTools(ctx, *r.luaScripts, wantManage, custom)
+	for _, name := range rep.Registered {
+		r.logger.Info("Registered Lua script tool", zap.String("agent", config.Name), zap.String("tool", name))
+	}
+	for name, reason := range rep.Skipped {
+		r.logger.Warn("Lua script tool not registered", zap.String("agent", config.Name),
+			zap.String("tool", name), zap.String("reason", reason))
+	}
 }

@@ -7,6 +7,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/communication"
 	"github.com/teradata-labs/loom/pkg/evals"
 	"github.com/teradata-labs/loom/pkg/llm/factory"
+	luastore "github.com/teradata-labs/loom/pkg/luasandbox/store"
 	"github.com/teradata-labs/loom/pkg/mcp/manager"
 	"github.com/teradata-labs/loom/pkg/metaagent"
 	"github.com/teradata-labs/loom/pkg/metaagent/learning"
@@ -151,9 +153,10 @@ type MultiAgentServer struct {
 	spawnedAgentsMu sync.RWMutex
 
 	// LLM concurrency control to prevent rate limiting
-	llmSemaphore        chan struct{} // Semaphore to limit concurrent LLM calls
-	weaveDedupe         *weaveDeduper // Idempotency-key dedupe for Weave/StreamWeave (MCP 2026-07-28, D1)
-	llmConcurrencyLimit int           // Max concurrent LLM calls (configurable)
+	llmSemaphore        chan struct{}    // Semaphore to limit concurrent LLM calls
+	injectBusy          injectBusyPolicy // How long injected messages wait for a busy session (zero fields: defaults)
+	weaveDedupe         *weaveDeduper    // Idempotency-key dedupe for Weave/StreamWeave (MCP 2026-07-28, D1)
+	llmConcurrencyLimit int              // Max concurrent LLM calls (configurable)
 
 	// Agent lifecycle state tracking (created_at, status, config, etc.)
 	agentStates map[string]*agentState
@@ -163,6 +166,9 @@ type MultiAgentServer struct {
 
 	// UI App compiler for CreateUIApp/UpdateUIApp RPCs
 	appCompiler AppCompiler
+
+	// luaScripts backs the Lua script RPCs; nil when tools.lua is disabled.
+	luaScripts luastore.ScriptStore
 
 	// Storage backend for health checks and migration RPCs
 	storageBackend     backend.StorageBackend
@@ -609,6 +615,8 @@ func (s *MultiAgentServer) findAgentBySession(sessionID, callerUserID string) (*
 // reporting existence and accessibility separately so callers can
 // distinguish does-not-exist (safe to create) from exists-but-foreign
 // (must not be resumed, re-created, or fallen through to another agent).
+// Weave, StreamWeave and sessionAgent (CompactSession, ResumeSession,
+// ResolveExecutionGap) call it before they select an agent.
 //
 // Sessions that live only in the store — after a restart, after memory
 // eviction, or not yet loaded by this process — count (round-3 finding 1):
@@ -616,44 +624,114 @@ func (s *MultiAgentServer) findAgentBySession(sessionID, callerUserID string) (*
 // in-memory session under a persisted id and squat it. The owner-scoped
 // load resumes the caller's own session; when it misses, an unscoped
 // existence probe distinguishes foreign (deny) from absent (safe to
-// create), and store errors fail closed as inaccessible.
-func (s *MultiAgentServer) findSessionOwner(ctx context.Context, sessionID, callerUserID string) (ag *agent.Agent, agentID string, exists, accessible bool) {
+// create).
+//
+// A non-nil err is the UNAVAILABLE status of errSessionStoreUnavailable: the
+// store could not say whose the session is, or the session is the caller's
+// own and the store cannot read it. (When the request's own context ended,
+// it is that context's CANCELLED or DEADLINE_EXCEEDED status.) The caller
+// returns it as it is, so the client retries and does not take the
+// conversation as gone. The status must never tell a caller whether another
+// user's session exists, so it is returned in two cases only:
+//
+//   - the store failed a query that does not depend on who owns the id (the
+//     ownership probe or the existence probe failed): every id, the caller's
+//     own, a foreign one and a missing one, gets the same answer;
+//   - the load failed and the store's ownership probe (sessionOwnershipProbe,
+//     a query scoped to the caller) says the row is the caller's own.
+//
+// A load that failed on a store with no ownership probe cannot be told from
+// a foreign session, so an existing row stays "foreign" there (NOT_FOUND, as
+// before), and a row that does not exist stays "safe to create".
+func (s *MultiAgentServer) findSessionOwner(ctx context.Context, sessionID, callerUserID string) (ag *agent.Agent, agentID string, exists, accessible bool, err error) {
 	s.mu.RLock()
 	for id, candidate := range s.agents {
 		if session, ok := candidate.GetSession(sessionID); ok {
 			ok := s.sessionAccessibleBy(callerUserID, session)
 			s.mu.RUnlock()
 			if !ok {
-				return nil, "", true, false
+				return nil, "", true, false, nil
 			}
-			return candidate, id, true, true
+			return candidate, id, true, true, nil
 		}
 	}
 	s.mu.RUnlock()
 
 	if s.sessionStore == nil {
-		return nil, "", false, false
+		return nil, "", false, false, nil
 	}
-	if stored, err := s.sessionStore.LoadSession(ctx, sessionID); err == nil && stored != nil {
+	stored, loadErr := s.sessionStore.LoadSession(ctx, sessionID)
+	if loadErr == nil && stored != nil {
 		// The load is owner-scoped, so a hit is the caller's own persisted
 		// session; route to its recorded agent when that agent is registered.
 		// Stored sessions record the agent's config name, so resolution goes
 		// through getAgent (GUID, registry, or name), never a raw map read.
 		if stored.AgentID == "" {
-			return nil, "", true, true // unbound session: caller's own, route by request
+			return nil, "", true, true, nil // unbound session: caller's own, route by request
 		}
 		ownerAg, resolvedID, aerr := s.getAgent(stored.AgentID)
 		if aerr != nil {
-			return nil, stored.AgentID, true, true // owned, but its agent is not registered
+			return nil, stored.AgentID, true, true, nil // owned, but its agent is not registered
 		}
-		return ownerAg, resolvedID, true, true
+		return ownerAg, resolvedID, true, true, nil
 	}
-	existsUnscoped, err := s.sessionStore.SessionExists(ctx, sessionID)
-	if err != nil || existsUnscoped {
-		// Foreign, or unverifiable (fail closed): never creatable.
-		return nil, "", true, false
+	if loadErr != nil && !errors.Is(loadErr, agent.ErrSessionNotFound) {
+		// The load failed for a reason other than "no such session for this
+		// caller". Ask the store, in a query scoped to the caller that reads
+		// no session data, whether the row is the caller's own.
+		if probe, ok := s.sessionStore.(sessionOwnershipProbe); ok {
+			owned, probeErr := probe.CallerOwnsSession(ctx, sessionID)
+			if probeErr != nil {
+				return nil, "", false, false, s.sessionStoreUnavailable(ctx, sessionID, "the store answered neither the load nor the ownership probe", errors.Join(loadErr, probeErr))
+			}
+			if owned {
+				return nil, "", false, false, s.sessionStoreUnavailable(ctx, sessionID, "the store cannot read the caller's own session", loadErr)
+			}
+		}
+		// Not the caller's own, or a store that cannot say: the existence
+		// probe decides, as it does for a load that missed.
 	}
-	return nil, "", false, false
+	existsUnscoped, existsErr := s.sessionStore.SessionExists(ctx, sessionID)
+	if existsErr != nil {
+		return nil, "", false, false, s.sessionStoreUnavailable(ctx, sessionID, "the store did not answer the existence probe", existsErr)
+	}
+	if existsUnscoped {
+		// Foreign. Or, on a store with no ownership probe, a row whose load
+		// failed and whose owner is unknown (fail closed): never creatable.
+		return nil, "", true, false, nil
+	}
+	return nil, "", false, false, nil
+}
+
+// errSessionStoreUnavailable is the one status findSessionOwner returns when
+// the session store cannot answer. The message is fixed and is the text of
+// agent.ErrSessionNotLoaded, the refusal the agent gives for the same
+// condition: it carries no store error and no session detail, so every case
+// reads the same to the caller.
+var errSessionStoreUnavailable = status.Error(codes.Unavailable, agent.ErrSessionNotLoaded.Error())
+
+// sessionStoreUnavailable logs why findSessionOwner could not resolve
+// sessionID, with the store's error, and returns the status for the caller
+// to return: errSessionStoreUnavailable, logged at error level. A store
+// query that failed because the request's own context ended is not a store
+// fault: it is logged as a warning and answered with the context's status
+// (CANCELLED or DEADLINE_EXCEEDED), which is the same for every session id.
+func (s *MultiAgentServer) sessionStoreUnavailable(ctx context.Context, sessionID, reason string, cause error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if s.logger != nil {
+			s.logger.Warn("session lookup stopped: the request context ended",
+				zap.String("session_id", sessionID),
+				zap.Error(ctxErr))
+		}
+		return status.FromContextError(ctxErr).Err()
+	}
+	if s.logger != nil {
+		s.logger.Error("session store unavailable: the session RPC is refused as UNAVAILABLE",
+			zap.String("session_id", sessionID),
+			zap.String("reason", reason),
+			zap.Error(cause))
+	}
+	return errSessionStoreUnavailable
 }
 
 // sessionAccessibleBy is the per-user isolation predicate shared by every
@@ -702,6 +780,12 @@ func (s *MultiAgentServer) selfOwnedAccessible(callerUserID string) bool {
 // interface is implemented outside this repo, so adding a method to it would
 // break those implementations. A store that does not implement this simply
 // keeps the fail-closed behaviour below.
+//
+// findSessionOwner uses it for a second question: after a load that failed,
+// is the unreadable row the caller's own? Only a store that answers it can
+// have such a session reported as UNAVAILABLE and not as NOT_FOUND. The
+// query must be scoped to the caller and must read no session data, so its
+// answer never depends on what another user's row holds.
 type sessionOwnershipProbe interface {
 	CallerOwnsSession(ctx context.Context, sessionID string) (bool, error)
 }
@@ -709,8 +793,12 @@ type sessionOwnershipProbe interface {
 // The postgres store is the reason this capability exists — it is the backend
 // that soft-deletes sessions. Asserting the match here means a signature drift
 // fails the build instead of silently reverting the type assertion to false and
-// locking owners out again.
-var _ sessionOwnershipProbe = (*postgres.SessionStore)(nil)
+// locking owners out again. The SQLite store implements it for
+// findSessionOwner.
+var (
+	_ sessionOwnershipProbe = (*postgres.SessionStore)(nil)
+	_ sessionOwnershipProbe = (*agent.SessionStore)(nil)
+)
 
 // authorizeSessionScope authorizes a session id that arrived in a REQUEST
 // rather than in the call context.
@@ -984,7 +1072,8 @@ func (s *MultiAgentServer) ListAgents(ctx context.Context, req *loomv1.ListAgent
 	}
 
 	return &loomv1.ListAgentsResponse{
-		Agents: agents,
+		Agents:     agents,
+		TotalCount: types.SafeInt32(len(agents)),
 	}, nil
 }
 
@@ -1037,7 +1126,10 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	// fall through to the explicit or default agent, which would resume a
 	// foreign session under whatever agent happens to hold it next.
 	if req.SessionId != "" {
-		ownerAg, ownerID, exists, accessible := s.findSessionOwner(ctx, req.SessionId, postgres.UserIDFromContext(ctx))
+		ownerAg, ownerID, exists, accessible, ownerErr := s.findSessionOwner(ctx, req.SessionId, postgres.UserIDFromContext(ctx))
+		if ownerErr != nil {
+			return nil, ownerErr
+		}
 		if exists {
 			if !accessible {
 				return nil, status.Error(codes.NotFound, "session not found")
@@ -1200,6 +1292,7 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 				CostUsd:                  resp.Usage.CostUSD,
 				CacheReadInputTokens:     types.SafeInt32(resp.Usage.CacheReadInputTokens),
 				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
+				CostEstimated:            resp.Usage.CostEstimated,
 			},
 			TotalCostUsd: resp.Usage.CostUSD,
 		},
@@ -1272,7 +1365,10 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	// selection — an inaccessible session is not-found, never a fallback to
 	// the explicit or default agent (see Weave).
 	if req.SessionId != "" {
-		ownerAg, ownerID, exists, accessible := s.findSessionOwner(stream.Context(), req.SessionId, postgres.UserIDFromContext(stream.Context()))
+		ownerAg, ownerID, exists, accessible, ownerErr := s.findSessionOwner(stream.Context(), req.SessionId, postgres.UserIDFromContext(stream.Context()))
+		if ownerErr != nil {
+			return ownerErr
+		}
 		if exists {
 			if !accessible {
 				return status.Error(codes.NotFound, "session not found")
@@ -1424,15 +1520,11 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 				TtftMs:         event.TTFT,
 			}
 
-			// Include HITL request if present
+			// Include HITL request if present. The shared converter keeps this
+			// stream's card identical to Weave's, context_json included — an
+			// ask hold's joined reason travels there.
 			if event.HITLRequest != nil {
-				protoProgress.HitlRequest = &loomv1.HITLRequestInfo{
-					RequestId:      event.HITLRequest.RequestID,
-					Question:       event.HITLRequest.Question,
-					RequestType:    event.HITLRequest.RequestType,
-					Priority:       event.HITLRequest.Priority,
-					TimeoutSeconds: types.SafeInt32(int(event.HITLRequest.Timeout.Seconds())),
-				}
+				protoProgress.HitlRequest = convertHITLRequestToProto(event.HITLRequest)
 			}
 
 			// Include tool lifecycle fields if present
@@ -1517,6 +1609,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 				CostUsd:                  resp.Usage.CostUSD,
 				CacheReadInputTokens:     types.SafeInt32(resp.Usage.CacheReadInputTokens),
 				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
+				CostEstimated:            resp.Usage.CostEstimated,
 			},
 		},
 	}
@@ -1883,27 +1976,36 @@ func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinat
 					zap.String("message_type", queueMsg.MessageType),
 					zap.Int("content_length", len(messageContent)))
 
-				// Acquire semaphore to limit concurrent LLM calls
-				s.logger.Info("Coordinator acquiring LLM semaphore for message injection",
-					zap.String("coordinator", coordinatorID))
-				s.llmSemaphore <- struct{}{}
-				s.logger.Info("Coordinator acquired LLM semaphore",
-					zap.String("coordinator", coordinatorID))
-
 				// Inject the actual message content into coordinator's session
-				// This triggers the coordinator to process the sub-agent's response and generate a synthesis
+				// This triggers the coordinator to process the sub-agent's response and generate a synthesis.
+				// chatInjected holds an LLM slot only while Chat runs, and waits
+				// out a session another turn is driving (the user's own turn on
+				// the coordinator, or a lease left by a crashed process).
 				s.logger.Info("Coordinator calling Chat() for sub-agent response",
 					zap.String("coordinator", coordinatorID))
-				_, err = coordinatorAgent.Chat(turnIdentityCtx, sessionID, injectedPrompt) // #nosec -- intentional: background worker goroutine that must outlive request context; carries tenant identity only
+				err = s.chatInjected(coordinatorCtx, turnIdentityCtx, coordinatorAgent, sessionID, injectedPrompt, 0) // #nosec -- intentional: background worker goroutine that must outlive request context; carries tenant identity only
 				s.logger.Info("Coordinator Chat() completed",
 					zap.String("coordinator", coordinatorID),
 					zap.Bool("has_error", err != nil))
 
-				// Release semaphore
-				<-s.llmSemaphore
-				s.logger.Info("Coordinator released LLM semaphore",
-					zap.String("coordinator", coordinatorID))
-
+				if injectNotDelivered(err) {
+					// The prompt never reached the session. Acknowledging would
+					// lose the sub-agent's reply for good; put it back so the
+					// queue monitor offers it again. The queue's retry limit
+					// bounds how often that happens.
+					s.logger.Warn("Coordinator session unavailable; leaving sub-agent response for redelivery",
+						zap.String("coordinator", coordinatorID),
+						zap.String("from_agent", queueMsg.FromAgent),
+						zap.String("message_id", queueMsg.ID),
+						zap.Error(err))
+					if reqErr := s.messageQueue.Requeue(turnIdentityCtx, queueMsg.ID); reqErr != nil { // #nosec -- intentional: background worker goroutine that must outlive request context
+						s.logger.Error("Sub-agent response could not be requeued and is lost",
+							zap.String("coordinator", coordinatorID),
+							zap.String("message_id", queueMsg.ID),
+							zap.Error(reqErr))
+					}
+					continue
+				}
 				if err != nil {
 					s.logger.Warn("Failed to inject sub-agent response to coordinator",
 						zap.String("coordinator", coordinatorID),
@@ -2240,28 +2342,27 @@ func (s *MultiAgentServer) processCoordinatorBroadcastMessages(
 			zap.String("topic", busMsg.topic),
 			zap.Int("content_length", len(content)))
 
-		// Acquire semaphore with timeout
-		select {
-		case s.llmSemaphore <- struct{}{}:
-			// Acquired
-		case <-time.After(30 * time.Second):
-			s.logger.Error("Timeout acquiring semaphore for broadcast injection",
-				zap.String("coordinator", coordinatorID))
-			continue
-		case <-ctx.Done():
-			s.logger.Info("Context canceled while waiting for semaphore",
-				zap.String("coordinator", coordinatorID))
-			return
-		}
-
 		// Inject message on a context carrying the worker's tenant identity but
 		// not its cancellation, so a worker shutdown cannot kill a turn mid-flight
 		// while tenant-scoped stores (the postgres HITL store) stay reachable.
-		_, err := coordinatorAgent.Chat(turnIdentityContext(ctx), sessionID, injectedPrompt)
+		// A busy session (the user's turn on the coordinator) is waited out; the
+		// LLM slot is held only while a Chat runs.
+		err := s.chatInjected(ctx, turnIdentityContext(ctx), coordinatorAgent, sessionID, injectedPrompt, 30*time.Second)
 
-		// Release semaphore
-		<-s.llmSemaphore
-
+		if injectNotDelivered(err) {
+			if ctx.Err() != nil {
+				s.logger.Info("Context canceled while delivering broadcast injection",
+					zap.String("coordinator", coordinatorID))
+				return
+			}
+			// A broadcast has no queue behind it to redeliver from.
+			s.logger.Error("Broadcast message dropped: the coordinator's session stayed unavailable",
+				zap.String("coordinator", coordinatorID),
+				zap.String("from_agent", msg.FromAgent),
+				zap.String("topic", busMsg.topic),
+				zap.Error(err))
+			continue
+		}
 		if err != nil {
 			s.logger.Warn("Failed to inject broadcast message",
 				zap.String("coordinator", coordinatorID),
@@ -2376,27 +2477,24 @@ done:
 			"[BROADCAST on topic '%s' FROM %s]:\n\n%s",
 			sub.Topic, msg.FromAgent, content)
 
-		// Acquire semaphore with timeout
-		select {
-		case s.llmSemaphore <- struct{}{}:
-			// Acquired
-		case <-time.After(30 * time.Second):
-			s.logger.Error("Timeout acquiring semaphore for broadcast injection",
-				zap.String("sub_agent", subAgentID))
-			continue
-		case <-ctx.Done():
-			s.logger.Info("Context canceled while waiting for semaphore",
-				zap.String("sub_agent", subAgentID))
-			return
-		}
-
 		// Inject message on a context carrying the worker's tenant identity but
-		// not its cancellation (see processCoordinatorBroadcastMessages).
-		_, err := subAgent.Chat(turnIdentityContext(ctx), sessionID, injectedPrompt)
+		// not its cancellation, and wait out a busy session (see
+		// processCoordinatorBroadcastMessages).
+		err := s.chatInjected(ctx, turnIdentityContext(ctx), subAgent, sessionID, injectedPrompt, 30*time.Second)
 
-		// Release semaphore
-		<-s.llmSemaphore
-
+		if injectNotDelivered(err) {
+			if ctx.Err() != nil {
+				s.logger.Info("Context canceled while delivering broadcast injection",
+					zap.String("sub_agent", subAgentID))
+				return
+			}
+			s.logger.Error("Broadcast message dropped: the sub-agent's session stayed unavailable",
+				zap.String("sub_agent", subAgentID),
+				zap.String("from_agent", msg.FromAgent),
+				zap.String("topic", sub.Topic),
+				zap.Error(err))
+			continue
+		}
 		if err != nil {
 			s.logger.Warn("Failed to inject broadcast message to sub-agent",
 				zap.String("sub_agent", subAgentID),
@@ -2745,14 +2843,9 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 			s.logger.Info("Workflow sub-agent notified of pending message",
 				zap.String("agent", agentID))
 
-			// Acquire semaphore to limit concurrent LLM calls (prevents rate limiting)
-			s.logger.Info("Sub-agent acquiring LLM semaphore",
-				zap.String("agent", agentID))
-			s.llmSemaphore <- struct{}{}
-			s.logger.Info("Sub-agent acquired LLM semaphore",
-				zap.String("agent", agentID))
-
-			// Dequeue and inject pending queue messages
+			// Dequeue and inject pending queue messages. The LLM concurrency
+			// slot (prevents rate limiting) is taken inside chatInjected, only
+			// while a Chat runs.
 			var err error
 			if s.messageQueue != nil {
 				var queuedMessages []string
@@ -2797,7 +2890,27 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 
 					// Use the parent context directly (no timeout) to allow sub-agent full time to process
 					// The agent's own config has max_turns and timeout_seconds configured
-					_, err = ag.Chat(ctx, sessionID, allMessages)
+					err = s.chatInjected(ctx, ctx, ag, sessionID, allMessages, 0)
+
+					if injectNotDelivered(err) {
+						// The prompt never reached the session (busy, or the
+						// worker is stopping). The messages are in flight and
+						// nothing else returns them, so put them back for the
+						// queue monitor to offer again.
+						requeueCtx := turnIdentityContext(ctx)
+						for _, msgID := range messageIDs {
+							if reqErr := s.messageQueue.Requeue(requeueCtx, msgID); reqErr != nil {
+								s.logger.Error("Message could not be requeued and is lost",
+									zap.String("agent", agentID),
+									zap.String("message_id", msgID),
+									zap.Error(reqErr))
+							}
+						}
+						s.logger.Warn("Sub-agent session unavailable; left messages for redelivery",
+							zap.String("agent", agentID),
+							zap.Int("count", len(messageIDs)),
+							zap.Error(err))
+					}
 
 					// Acknowledge all messages after successful processing
 					if err == nil {
@@ -2825,11 +2938,6 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 			s.logger.Info("Sub-agent Chat() completed",
 				zap.String("agent", agentID),
 				zap.Bool("has_error", err != nil))
-
-			// Release semaphore immediately after LLM call completes
-			<-s.llmSemaphore
-			s.logger.Info("Sub-agent released LLM semaphore",
-				zap.String("agent", agentID))
 
 			if err != nil {
 				s.logger.Warn("Workflow sub-agent message check failed",

@@ -13,8 +13,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/decision"
+	"github.com/teradata-labs/loom/pkg/llm"
+	"github.com/teradata-labs/loom/pkg/llm/vercelgateway"
 	"github.com/teradata-labs/loom/pkg/skills"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
@@ -67,6 +71,10 @@ func convertLLMConfigYAMLToProto(y *LLMConfigYAML) (*loomv1.LLMConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	maxModelContextTokens, err := safeInt32(y.MaxModelContextTokens, "LLM.MaxModelContextTokens")
+	if err != nil {
+		return nil, err
+	}
 	var rateLimit *loomv1.LLMRateLimitConfig
 	if y.RateLimit != nil {
 		rateLimit = &loomv1.LLMRateLimitConfig{
@@ -81,17 +89,21 @@ func convertLLMConfigYAMLToProto(y *LLMConfigYAML) (*loomv1.LLMConfig, error) {
 		}
 	}
 	return &loomv1.LLMConfig{
-		Provider:             y.Provider,
-		Model:                y.Model,
-		Temperature:          float32(y.Temperature),
-		MaxTokens:            maxTokens,
-		StopSequences:        y.StopSequences,
-		TopP:                 float32(y.TopP),
-		TopK:                 topK,
-		MaxContextTokens:     maxContextTokens,
-		ReservedOutputTokens: reservedOutputTokens,
-		RateLimit:            rateLimit,
-		Seed:                 copyInt64Ptr(y.Seed),
+		// Aliases ("vercel") become canonical names at load, so limiter keys,
+		// the catalog namespace and span attributes never see an alias.
+		Provider:              llm.NormalizeProviderName(y.Provider),
+		Model:                 y.Model,
+		Temperature:           float32(y.Temperature),
+		MaxTokens:             maxTokens,
+		StopSequences:         y.StopSequences,
+		TopP:                  float32(y.TopP),
+		TopK:                  topK,
+		MaxContextTokens:      maxContextTokens,
+		ReservedOutputTokens:  reservedOutputTokens,
+		MaxModelContextTokens: maxModelContextTokens,
+		RateLimit:             rateLimit,
+		Seed:                  copyInt64Ptr(y.Seed),
+		GatewayRouting:        gatewayRoutingYAMLToProto(y.GatewayRouting),
 	}, nil
 }
 
@@ -101,32 +113,192 @@ func convertProtoToLLMConfigYAML(pb *loomv1.LLMConfig) *LLMConfigYAML {
 	if pb == nil || pb.Provider == "" {
 		return nil
 	}
-	var rateLimit *LLMRateLimitYAML
-	if pb.RateLimit != nil {
-		rateLimit = &LLMRateLimitYAML{
-			Disabled:            pb.RateLimit.Disabled,
-			RequestsPerSecond:   pb.RateLimit.RequestsPerSecond,
-			TokensPerMinute:     pb.RateLimit.TokensPerMinute,
-			BurstCapacity:       pb.RateLimit.BurstCapacity,
-			MinDelayMs:          pb.RateLimit.MinDelayMs,
-			MaxRetries:          pb.RateLimit.MaxRetries,
-			RetryBackoffMs:      pb.RateLimit.RetryBackoffMs,
-			QueueTimeoutSeconds: pb.RateLimit.QueueTimeoutSeconds,
-		}
-	}
 	return &LLMConfigYAML{
-		Provider:             pb.Provider,
-		Model:                pb.Model,
-		Temperature:          float64(pb.Temperature),
-		MaxTokens:            int(pb.MaxTokens),
-		StopSequences:        pb.StopSequences,
-		TopP:                 float64(pb.TopP),
-		TopK:                 int(pb.TopK),
-		MaxContextTokens:     int(pb.MaxContextTokens),
-		ReservedOutputTokens: int(pb.ReservedOutputTokens),
-		RateLimit:            rateLimit,
-		Seed:                 copyInt64Ptr(pb.Seed),
+		Provider:              pb.Provider,
+		Model:                 pb.Model,
+		Temperature:           float64(pb.Temperature),
+		MaxTokens:             int(pb.MaxTokens),
+		StopSequences:         pb.StopSequences,
+		TopP:                  float64(pb.TopP),
+		TopK:                  int(pb.TopK),
+		MaxContextTokens:      int(pb.MaxContextTokens),
+		ReservedOutputTokens:  int(pb.ReservedOutputTokens),
+		MaxModelContextTokens: int(pb.MaxModelContextTokens),
+		RateLimit:             rateLimitProtoToYAML(pb.RateLimit),
+		Seed:                  copyInt64Ptr(pb.Seed),
+		GatewayRouting:        gatewayRoutingProtoToYAML(pb.GatewayRouting),
 	}
+}
+
+// DecisionConfigYAML mirrors proto DecisionConfig (pkg/decision) for agent
+// YAML files.
+//
+//	decision:
+//	  provider: llm          # off | llm | mock | jev
+//	  llm_role: classifier   # which role LLM the "llm" provider adapts
+//	  model: jev-1.13.0      # pinned; aliases rejected unless allow_alias
+//	                         # (jev via the Vercel AI Gateway: typesafe-ai/jev + allow_alias: true;
+//	                         #  credentials from TYPESAFE_API_KEY / AI_GATEWAY_API_KEY, never YAML;
+//	                         #  the endpoint from looms.yaml decision.base_url, never agent YAML)
+//	  timeout_ms: 2000
+//	  max_per_session: 200
+//	  max_cost_usd_per_session: 0.05
+//	  bands:
+//	    - site: recall.rerank
+//	      act_min: 0.9
+//	      mode: replace        # replace | tighten_only; unset = tighten_only at the gate
+//	                           # sites (stage.validation, debate.consensus), replace elsewhere
+//	      shadow: true         # record only, never act
+type DecisionConfigYAML struct {
+	Provider   string `yaml:"provider"`
+	Model      string `yaml:"model"`
+	AllowAlias bool   `yaml:"allow_alias"`
+	TimeoutMs  int64  `yaml:"timeout_ms"`
+	// BaseURL is parsed only so that setting it fails loudly: the decider
+	// endpoint is server-level (decision.ValidateConfig rejects it here).
+	// omitempty keeps SaveAgentConfig from ever writing the key.
+	BaseURL              string  `yaml:"base_url,omitempty"`
+	MaxPerSession        int64   `yaml:"max_per_session"`
+	MaxCostUSDPerSession float64 `yaml:"max_cost_usd_per_session"`
+	LLMRole              string  `yaml:"llm_role"`
+	// RequestsPerMinute is the process-wide decider budget, from the tier in
+	// use (gateway free tier: 30). Agents with identical decider settings
+	// share one client, so this is a fleet figure, not a per-agent one.
+	RequestsPerMinute int64 `yaml:"requests_per_minute"`
+	// ExposeTool registers the "decide" builtin so the agent can ask the
+	// decider directly. Off by default.
+	ExposeTool bool `yaml:"expose_tool"`
+	// MaxQuestionsPerRequest splits larger requests into concurrent chunks
+	// (0 = the decider's default; Jev 16).
+	MaxQuestionsPerRequest int64                    `yaml:"max_questions_per_request"`
+	Bands                  []DecisionBandConfigYAML `yaml:"bands"`
+}
+
+// DecisionBandConfigYAML mirrors proto DecisionBand.
+type DecisionBandConfigYAML struct {
+	Site   string  `yaml:"site"`
+	ActMin float64 `yaml:"act_min"`
+	Mode   string  `yaml:"mode,omitempty"`
+	Shadow bool    `yaml:"shadow"`
+	// Aggregate: min (default) | per_question. Fan-out sites such as the
+	// reranks use per_question so one uncertain candidate cannot veto the rest.
+	Aggregate string `yaml:"aggregate"`
+	// TrueMin is the probability at or above which a yes/no answer counts as
+	// true at this site: the keep threshold at a rerank, "valid" at a stage
+	// gate. 0 means the site default (0.5). It is not act_min, which asks
+	// how decisive an answer must be before the site acts at all.
+	TrueMin float64 `yaml:"true_min"`
+}
+
+// convertProtoToDecisionConfigYAML is the inverse of
+// convertDecisionConfigYAMLToProto, used by SaveAgentConfig. base_url is never
+// written (the endpoint is server-level), and an UNSPECIFIED band mode is left
+// out so the file stays unset; the loader and the router both read that as
+// replace. A nil config converts to nil (no decision block).
+func convertProtoToDecisionConfigYAML(cfg *loomv1.DecisionConfig) *DecisionConfigYAML {
+	if cfg == nil {
+		return nil
+	}
+	y := &DecisionConfigYAML{
+		Provider:               cfg.Provider,
+		Model:                  cfg.Model,
+		AllowAlias:             cfg.AllowAlias,
+		TimeoutMs:              cfg.TimeoutMs,
+		MaxPerSession:          cfg.MaxPerSession,
+		MaxCostUSDPerSession:   cfg.MaxCostUsdPerSession,
+		LLMRole:                cfg.LlmRole,
+		RequestsPerMinute:      cfg.RequestsPerMinute,
+		ExposeTool:             cfg.ExposeTool,
+		MaxQuestionsPerRequest: cfg.MaxQuestionsPerRequest,
+	}
+	for _, b := range cfg.Bands {
+		if b == nil {
+			continue
+		}
+		var mode string
+		switch b.Mode {
+		case loomv1.DecisionBandMode_DECISION_BAND_MODE_REPLACE:
+			mode = "replace"
+		case loomv1.DecisionBandMode_DECISION_BAND_MODE_TIGHTEN_ONLY:
+			mode = "tighten_only"
+		}
+		var agg string
+		if b.Aggregate == loomv1.DecisionBandAggregate_DECISION_BAND_AGGREGATE_PER_QUESTION {
+			agg = "per_question"
+		}
+		y.Bands = append(y.Bands, DecisionBandConfigYAML{
+			Site:      b.Site,
+			ActMin:    b.ActMin,
+			TrueMin:   b.TrueMin,
+			Mode:      mode,
+			Shadow:    b.Shadow,
+			Aggregate: agg,
+		})
+	}
+	return y
+}
+
+// convertDecisionConfigYAMLToProto normalises the YAML spellings (provider
+// case, mode aliases) and converts the decision block; the rules themselves
+// are decision.ValidateConfig, which every other config path runs too. A nil
+// block converts to nil (layer off).
+func convertDecisionConfigYAMLToProto(y *DecisionConfigYAML) (*loomv1.DecisionConfig, error) {
+	if y == nil {
+		return nil, nil
+	}
+	provider := strings.ToLower(strings.TrimSpace(y.Provider))
+	if provider == "" {
+		provider = DecisionProviderOff
+	}
+	cfg := &loomv1.DecisionConfig{
+		Provider:               provider,
+		Model:                  y.Model,
+		AllowAlias:             y.AllowAlias,
+		TimeoutMs:              y.TimeoutMs,
+		BaseUrl:                y.BaseURL,
+		MaxPerSession:          y.MaxPerSession,
+		MaxCostUsdPerSession:   y.MaxCostUSDPerSession,
+		LlmRole:                y.LLMRole,
+		RequestsPerMinute:      y.RequestsPerMinute,
+		ExposeTool:             y.ExposeTool,
+		MaxQuestionsPerRequest: y.MaxQuestionsPerRequest,
+	}
+	for i, b := range y.Bands {
+		var mode loomv1.DecisionBandMode
+		switch strings.ToLower(strings.TrimSpace(b.Mode)) {
+		case "":
+			// Unset: the site's default applies (tighten-only at the gate
+			// sites, replace elsewhere; decision.Band.ModeOr).
+			mode = loomv1.DecisionBandMode_DECISION_BAND_MODE_UNSPECIFIED
+		case "replace":
+			mode = loomv1.DecisionBandMode_DECISION_BAND_MODE_REPLACE
+		case "tighten_only", "tighten-only", "tighten":
+			mode = loomv1.DecisionBandMode_DECISION_BAND_MODE_TIGHTEN_ONLY
+		default:
+			return nil, fmt.Errorf("decision.bands[%d] (%s): mode %q must be replace or tighten_only", i, b.Site, b.Mode)
+		}
+		var agg loomv1.DecisionBandAggregate
+		switch strings.ToLower(strings.TrimSpace(b.Aggregate)) {
+		case "", "min":
+			agg = loomv1.DecisionBandAggregate_DECISION_BAND_AGGREGATE_MIN
+		case "per_question", "per-question", "each":
+			agg = loomv1.DecisionBandAggregate_DECISION_BAND_AGGREGATE_PER_QUESTION
+		default:
+			return nil, fmt.Errorf("decision.bands[%d] (%s): aggregate %q must be min or per_question", i, b.Site, b.Aggregate)
+		}
+		cfg.Bands = append(cfg.Bands, &loomv1.DecisionBand{
+			Site:      b.Site,
+			ActMin:    b.ActMin,
+			TrueMin:   b.TrueMin,
+			Mode:      mode,
+			Shadow:    b.Shadow,
+			Aggregate: agg,
+		})
+	}
+	if err := decision.ValidateConfig(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 // AgentConfigYAML represents the YAML structure for agent configuration.
@@ -142,6 +314,7 @@ type AgentConfigYAML struct {
 		OrchestratorLLM  *LLMConfigYAML         `yaml:"orchestrator_llm"`
 		ClassifierLLM    *LLMConfigYAML         `yaml:"classifier_llm"`
 		CompressorLLM    *LLMConfigYAML         `yaml:"compressor_llm"`
+		Decision         *DecisionConfigYAML    `yaml:"decision"`
 		ActiveProvider   string                 `yaml:"active_provider"`
 		AllowedProviders []string               `yaml:"allowed_providers"`
 		SystemPrompt     string                 `yaml:"system_prompt"`
@@ -177,6 +350,7 @@ type K8sStyleAgentConfig struct {
 		OrchestratorLLM  *LLMConfigYAML         `yaml:"orchestrator_llm"`
 		ClassifierLLM    *LLMConfigYAML         `yaml:"classifier_llm"`
 		CompressorLLM    *LLMConfigYAML         `yaml:"compressor_llm"`
+		Decision         *DecisionConfigYAML    `yaml:"decision"`
 		ActiveProvider   string                 `yaml:"active_provider"`
 		AllowedProviders []string               `yaml:"allowed_providers"`
 		Tools            interface{}            `yaml:"tools"` // Can be ToolsConfigYAML or []interface{}
@@ -190,22 +364,91 @@ type K8sStyleAgentConfig struct {
 
 // LLMConfigYAML represents LLM configuration in YAML
 type LLMConfigYAML struct {
-	Provider             string            `yaml:"provider"`
-	Model                string            `yaml:"model"`
-	Temperature          float64           `yaml:"temperature"`
-	MaxTokens            int               `yaml:"max_tokens"`
-	StopSequences        []string          `yaml:"stop_sequences"`
-	TopP                 float64           `yaml:"top_p"`
-	TopK                 int               `yaml:"top_k"`
-	MaxContextTokens     int               `yaml:"max_context_tokens"`
-	ReservedOutputTokens int               `yaml:"reserved_output_tokens"`
-	RateLimit            *LLMRateLimitYAML `yaml:"rate_limit"`
+	Provider             string   `yaml:"provider"`
+	Model                string   `yaml:"model"`
+	Temperature          float64  `yaml:"temperature"`
+	MaxTokens            int      `yaml:"max_tokens"`
+	StopSequences        []string `yaml:"stop_sequences"`
+	TopP                 float64  `yaml:"top_p"`
+	TopK                 int      `yaml:"top_k"`
+	MaxContextTokens     int      `yaml:"max_context_tokens"`
+	ReservedOutputTokens int      `yaml:"reserved_output_tokens"`
+	// MaxModelContextTokens is the window the model is served with, when it
+	// is below the model's listed window; see Config.MaxModelContextTokens.
+	MaxModelContextTokens int               `yaml:"max_model_context_tokens"`
+	RateLimit             *LLMRateLimitYAML `yaml:"rate_limit"`
 
 	// Seed pins the sampling seed for reproducible generations.
 	// A pointer so that an omitted key (nil → provider samples randomly) is
 	// distinguishable from an explicit `seed: 0`, which some providers accept
 	// as a real seed. Honored by the ollama provider; others ignore it.
 	Seed *int64 `yaml:"seed"`
+
+	// GatewayRouting mirrors proto LLMGatewayRouting: upstream selection for a
+	// multi-provider gateway. Honored by vercel-ai-gateway; others ignore it.
+	GatewayRouting *LLMGatewayRoutingYAML `yaml:"gateway_routing"`
+}
+
+// LLMGatewayRoutingYAML mirrors proto LLMGatewayRouting for agent YAML.
+//
+//	llm:
+//	  provider: vercel-ai-gateway
+//	  model: anthropic/claude-sonnet-4.5
+//	  gateway_routing:
+//	    order: [bedrock, anthropic]
+//	    fallback_models: [openai/gpt-5]
+type LLMGatewayRoutingYAML struct {
+	Order             []string `yaml:"order,omitempty"`
+	Only              []string `yaml:"only,omitempty"`
+	Sort              string   `yaml:"sort,omitempty"`
+	FallbackModels    []string `yaml:"fallback_models,omitempty"`
+	ZeroDataRetention bool     `yaml:"zero_data_retention,omitempty"`
+	Caching           string   `yaml:"caching,omitempty"`
+}
+
+func gatewayRoutingYAMLToProto(y *LLMGatewayRoutingYAML) *loomv1.LLMGatewayRouting {
+	if y == nil {
+		return nil
+	}
+	return &loomv1.LLMGatewayRouting{
+		Order:             append([]string(nil), y.Order...),
+		Only:              append([]string(nil), y.Only...),
+		Sort:              y.Sort,
+		FallbackModels:    append([]string(nil), y.FallbackModels...),
+		ZeroDataRetention: y.ZeroDataRetention,
+		Caching:           y.Caching,
+	}
+}
+
+func gatewayRoutingProtoToYAML(p *loomv1.LLMGatewayRouting) *LLMGatewayRoutingYAML {
+	if p == nil {
+		return nil
+	}
+	return &LLMGatewayRoutingYAML{
+		Order:             append([]string(nil), p.GetOrder()...),
+		Only:              append([]string(nil), p.GetOnly()...),
+		Sort:              p.GetSort(),
+		FallbackModels:    append([]string(nil), p.GetFallbackModels()...),
+		ZeroDataRetention: p.GetZeroDataRetention(),
+		Caching:           p.GetCaching(),
+	}
+}
+
+// rateLimitProtoToYAML converts proto LLMRateLimitConfig; nil in, nil out.
+func rateLimitProtoToYAML(p *loomv1.LLMRateLimitConfig) *LLMRateLimitYAML {
+	if p == nil {
+		return nil
+	}
+	return &LLMRateLimitYAML{
+		Disabled:            p.Disabled,
+		RequestsPerSecond:   p.RequestsPerSecond,
+		TokensPerMinute:     p.TokensPerMinute,
+		BurstCapacity:       p.BurstCapacity,
+		MinDelayMs:          p.MinDelayMs,
+		MaxRetries:          p.MaxRetries,
+		RetryBackoffMs:      p.RetryBackoffMs,
+		QueueTimeoutSeconds: p.QueueTimeoutSeconds,
+	}
 }
 
 // LLMRateLimitYAML mirrors proto LLMRateLimitConfig for agent YAML files.
@@ -317,6 +560,7 @@ type GraphMemoryConfigYAML struct {
 	MaxEntitiesPerExtraction      int     `yaml:"max_entities_per_extraction"`
 	ConversationExtractionCadence int     `yaml:"conversation_extraction_cadence"`
 	ExtractionTimeoutSeconds      int     `yaml:"extraction_timeout_seconds"`
+	FleetLessonSharing            bool    `yaml:"fleet_lesson_sharing"` // opt-in: share mined lessons across all agents
 }
 
 // MemoryCompressionConfigYAML represents memory compression configuration in YAML
@@ -326,7 +570,12 @@ type MemoryCompressionConfigYAML struct {
 	MinL1Messages            int                              `yaml:"min_l1_messages"`
 	WarningThresholdPercent  int                              `yaml:"warning_threshold_percent"`
 	CriticalThresholdPercent int                              `yaml:"critical_threshold_percent"`
+	ProtectedRecentTurns     int                              `yaml:"protected_recent_turns"`
+	MaxFailedFoldRounds      *int                             `yaml:"max_failed_fold_rounds"`
 	BatchSizes               *MemoryCompressionBatchSizesYAML `yaml:"batch_sizes"`
+	// DisableAutoFold turns the automatic fold off (proto disable_auto_fold).
+	// Absent or false keeps it on.
+	DisableAutoFold bool `yaml:"disable_auto_fold"`
 }
 
 // MemoryCompressionBatchSizesYAML represents compression batch sizes in YAML
@@ -348,6 +597,13 @@ type BehaviorConfigYAML struct {
 	Skills                 SkillsConfigYAML   `yaml:"skills"`
 	OutputTokenCBThreshold int                `yaml:"output_token_cb_threshold"`
 	EnableSelfHealing      *bool              `yaml:"enable_self_healing"`
+	// RepeatCallHint opts the agent into the repeat-call note (default off).
+	RepeatCallHint *bool `yaml:"repeat_call_hint"`
+	// ToolChangeNote opts the agent into the tool-change note (default off).
+	ToolChangeNote bool `yaml:"tool_change_note"`
+	// ParallelReadTools opts the agent into running consecutive
+	// concurrency-safe tool calls of one response in parallel (default off).
+	ParallelReadTools bool `yaml:"parallel_read_tools"`
 }
 
 // SkillsConfigYAML represents skills configuration in YAML
@@ -404,6 +660,44 @@ func LoadAgentConfig(path string) (*loomv1.AgentConfig, error) {
 	return LoadConfigFromString(string(data))
 }
 
+// declaredAgentName returns the agent name that the config file at path
+// declares, for a file that LoadAgentConfig refused, and whether it could be
+// read. It reads only the name, from the place LoadConfigFromString reads it
+// (metadata.name in a k8s-style file, agent.name otherwise), so a bad value
+// elsewhere in the file does not hide it. It reports false when the file
+// cannot be read or parsed, or declares no name. It does not guess from the
+// file name, which is often not the agent name
+// (examples/reference/agents/sql_expert.yaml declares sql-expert).
+// Registry.rejectAgentFile calls it to find the stored config that a failed
+// file must not leave serving.
+func declaredAgentName(path string) (string, bool) {
+	path = filepath.Clean(path)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	yamlOnly := strings.SplitN(expandEnvVars(string(data)), "\n...\n", 2)[0]
+
+	var declared struct {
+		APIVersion string `yaml:"apiVersion"`
+		Metadata   struct {
+			Name string `yaml:"name"`
+		} `yaml:"metadata"`
+		Agent struct {
+			Name string `yaml:"name"`
+		} `yaml:"agent"`
+	}
+	if err := yaml.Unmarshal([]byte(yamlOnly), &declared); err != nil {
+		return "", false
+	}
+	name := declared.Agent.Name
+	if declared.APIVersion != "" {
+		name = declared.Metadata.Name
+	}
+	return name, name != ""
+}
+
 // LoadConfigFromString loads agent configuration from a YAML string and converts it to proto.
 // This is used by the meta-agent factory to spawn agents from generated YAML configs.
 // Supports both legacy format (agent:) and k8s-style format (apiVersion/kind/metadata/spec).
@@ -444,6 +738,7 @@ func LoadConfigFromString(yamlContent string) (*loomv1.AgentConfig, error) {
 	}
 
 	warnMisnestedTaskBoard(yamlOnly)
+	warnRemovedKeys(yamlOnly)
 
 	// Validate required fields
 	if yamlConfig.Agent.Name == "" {
@@ -500,6 +795,7 @@ func convertK8sToLegacy(k8s *K8sStyleAgentConfig) AgentConfigYAML {
 	legacy.Agent.OrchestratorLLM = k8s.Spec.OrchestratorLLM
 	legacy.Agent.ClassifierLLM = k8s.Spec.ClassifierLLM
 	legacy.Agent.CompressorLLM = k8s.Spec.CompressorLLM
+	legacy.Agent.Decision = k8s.Spec.Decision
 	legacy.Agent.ActiveProvider = k8s.Spec.ActiveProvider
 	legacy.Agent.AllowedProviders = k8s.Spec.AllowedProviders
 
@@ -690,6 +986,13 @@ func yamlToProto(yaml *AgentConfigYAML) (*loomv1.AgentConfig, error) {
 		config.CompressorLlm = compressorLLM
 	}
 
+	// Decision layer (pkg/decision); nil means off.
+	decisionCfg, err := convertDecisionConfigYAMLToProto(yaml.Agent.Decision)
+	if err != nil {
+		return nil, err
+	}
+	config.Decision = decisionCfg
+
 	// Provider pool fields
 	config.ActiveProvider = yaml.Agent.ActiveProvider
 	config.AllowedProviders = yaml.Agent.AllowedProviders
@@ -740,7 +1043,11 @@ func yamlToProto(yaml *AgentConfigYAML) (*loomv1.AgentConfig, error) {
 
 	// Convert memory compression config if specified
 	if yaml.Agent.Memory.MemoryCompression != nil {
-		config.Memory.MemoryCompression = parseMemoryCompressionConfig(yaml.Agent.Memory.MemoryCompression)
+		mc, err := parseMemoryCompressionConfig(yaml.Agent.Memory.MemoryCompression)
+		if err != nil {
+			return nil, err
+		}
+		config.Memory.MemoryCompression = mc
 	}
 
 	// Convert graph memory config if specified
@@ -900,41 +1207,141 @@ func yamlToProto(yaml *AgentConfigYAML) (*loomv1.AgentConfig, error) {
 		config.Metadata["_enable_self_healing"] = "false"
 	}
 
+	// Stash the repeat-call opt-in the same way; registry.go turns it into
+	// RecoveryConfig thresholds. Off unless the YAML sets it true.
+	if yaml.Agent.Behavior.RepeatCallHint != nil && *yaml.Agent.Behavior.RepeatCallHint {
+		if config.Metadata == nil {
+			config.Metadata = make(map[string]string)
+		}
+		config.Metadata["_repeat_call_hint"] = "true"
+	}
+
+	// The tool-change note is opt-in the same way.
+	if yaml.Agent.Behavior.ToolChangeNote {
+		if config.Metadata == nil {
+			config.Metadata = make(map[string]string)
+		}
+		config.Metadata["_tool_change_note"] = "true"
+	}
+
+	// Parallel dispatch of read-only tool calls is opt-in the same way.
+	if yaml.Agent.Behavior.ParallelReadTools {
+		if config.Metadata == nil {
+			config.Metadata = make(map[string]string)
+		}
+		config.Metadata["_parallel_read_tools"] = "true"
+	}
+
 	return config, nil
 }
 
-// parseMemoryCompressionConfig converts YAML memory compression config to proto
-func parseMemoryCompressionConfig(yaml *MemoryCompressionConfigYAML) *loomv1.MemoryCompressionConfig {
+// ApplyMetadataBehavior maps the behavior flags yamlToProto encodes in an
+// agent's metadata onto cfg. Every place that builds a Config from a
+// loomv1.AgentConfig calls it, so a YAML key cannot work in one host and be
+// ignored in another. It maps only _parallel_read_tools for now; the sibling
+// flags (_tool_change_note, _repeat_call_hint) are
+// tracked in issue #526.
+//
+// A stored AgentConfig can still carry _preflight_fit or
+// _auto_compact_percent: the loader of an earlier loom wrote them for
+// behavior.preflight_fit and behavior.auto_compact_percent. They are not
+// read; warnRetiredMetadataKeys reports each one once per process.
+func ApplyMetadataBehavior(cfg *Config, md map[string]string) {
+	cfg.ParallelReadTools = md["_parallel_read_tools"] == "true"
+	warnRetiredMetadataKeys(cfg.Name, md)
+}
+
+// retiredMetadataKeys are the AgentConfig.Metadata keys an earlier loader
+// wrote and this one no longer reads, each with the behavior key it came
+// from. The warning text is that key's entry in removedBehaviorKeys.
+var retiredMetadataKeys = []struct{ metadataKey, behaviorKey string }{
+	{"_preflight_fit", "preflight_fit"},
+	{"_auto_compact_percent", "auto_compact_percent"},
+}
+
+// retiredMetadataWarned holds the retired metadata keys already reported,
+// so a host that rebuilds agents per turn logs each key once.
+var retiredMetadataWarned sync.Map
+
+// warnRetiredMetadataKeys logs, once per process for each key, that a stored
+// AgentConfig sets a metadata key this loader no longer reads.
+// ApplyMetadataBehavior calls it. The log names the key and the agent, never
+// the value.
+func warnRetiredMetadataKeys(agentName string, md map[string]string) {
+	for _, k := range retiredMetadataKeys {
+		if _, set := md[k.metadataKey]; !set {
+			continue
+		}
+		if _, seen := retiredMetadataWarned.LoadOrStore(k.metadataKey, true); seen {
+			continue
+		}
+		for _, r := range removedBehaviorKeys {
+			if r.key == k.behaviorKey {
+				zap.L().Warn("stored agent config sets a retired key: "+r.warning,
+					zap.String("metadata_key", k.metadataKey),
+					zap.String("agent", agentName))
+			}
+		}
+	}
+}
+
+// memoryCompressionInt converts one memory_compression integer to int32. It
+// fails when the value is outside int32 or negative: every key in the block
+// uses 0 for "the profile default", so a negative value is always a mistake.
+// parseMemoryCompressionConfig calls it for each key; the error names the
+// YAML key and the value so the operator can find the line.
+func memoryCompressionInt(val int, key string) (int32, error) {
+	if val < 0 {
+		return 0, fmt.Errorf("memory_compression.%s: value %d must not be negative", key, val)
+	}
+	v, err := safeInt32(val, "memory_compression."+key)
+	if err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// parseMemoryCompressionConfig converts the YAML memory_compression block to
+// proto. yamlToProto calls it. It returns an error, never a partial or nil
+// block, when a value is out of range, negative or unknown: before, one bad
+// value made the whole block nil and the agent ran on the balanced defaults
+// with no log line.
+func parseMemoryCompressionConfig(yaml *MemoryCompressionConfigYAML) (*loomv1.MemoryCompressionConfig, error) {
 	if yaml == nil {
-		return nil
+		return nil, nil
 	}
 
-	// Safe integer conversions for memory compression config
-	maxL1, err := safeInt32(yaml.MaxL1Messages, "MaxL1Messages")
-	if err != nil {
-		return nil
+	config := &loomv1.MemoryCompressionConfig{}
+	for _, f := range []struct {
+		key string
+		val int
+		dst *int32
+	}{
+		{"max_l1_messages", yaml.MaxL1Messages, &config.MaxL1Messages},
+		{"min_l1_messages", yaml.MinL1Messages, &config.MinL1Messages},
+		{"warning_threshold_percent", yaml.WarningThresholdPercent, &config.WarningThresholdPercent},
+		{"critical_threshold_percent", yaml.CriticalThresholdPercent, &config.CriticalThresholdPercent},
+		{"protected_recent_turns", yaml.ProtectedRecentTurns, &config.ProtectedRecentTurns},
+	} {
+		v, err := memoryCompressionInt(f.val, f.key)
+		if err != nil {
+			return nil, err
+		}
+		*f.dst = v
 	}
-	minL1, err := safeInt32(yaml.MinL1Messages, "MinL1Messages")
-	if err != nil {
-		return nil
-	}
-	warningThreshold, err := safeInt32(yaml.WarningThresholdPercent, "WarningThresholdPercent")
-	if err != nil {
-		return nil
-	}
-	criticalThreshold, err := safeInt32(yaml.CriticalThresholdPercent, "CriticalThresholdPercent")
-	if err != nil {
-		return nil
+	// max_failed_fold_rounds keeps its presence: unset means the default
+	// (1), and an explicit 0 means never stop.
+	if yaml.MaxFailedFoldRounds != nil {
+		rounds, err := memoryCompressionInt(*yaml.MaxFailedFoldRounds, "max_failed_fold_rounds")
+		if err != nil {
+			return nil, err
+		}
+		config.MaxFailedFoldRounds = &rounds
 	}
 
-	config := &loomv1.MemoryCompressionConfig{
-		MaxL1Messages:            maxL1,
-		MinL1Messages:            minL1,
-		WarningThresholdPercent:  warningThreshold,
-		CriticalThresholdPercent: criticalThreshold,
-	}
+	// The fold switch: absent or false keeps the automatic fold on.
+	config.DisableAutoFold = yaml.DisableAutoFold
 
-	// Parse workload profile string to enum
 	switch strings.ToLower(yaml.WorkloadProfile) {
 	case "data_intensive":
 		config.WorkloadProfile = loomv1.WorkloadProfile_WORKLOAD_PROFILE_DATA_INTENSIVE
@@ -943,35 +1350,111 @@ func parseMemoryCompressionConfig(yaml *MemoryCompressionConfigYAML) *loomv1.Mem
 	case "balanced":
 		config.WorkloadProfile = loomv1.WorkloadProfile_WORKLOAD_PROFILE_BALANCED
 	case "":
-		// Unspecified means use balanced as default
+		// Unset resolves to the balanced profile.
 		config.WorkloadProfile = loomv1.WorkloadProfile_WORKLOAD_PROFILE_UNSPECIFIED
 	default:
-		// Unknown profile, default to unspecified (will use balanced)
-		config.WorkloadProfile = loomv1.WorkloadProfile_WORKLOAD_PROFILE_UNSPECIFIED
+		return nil, fmt.Errorf("memory_compression.workload_profile: unknown value %q (use balanced, data_intensive or conversational)", yaml.WorkloadProfile)
 	}
 
-	// Parse batch sizes if specified with safe conversions
 	if yaml.BatchSizes != nil {
-		normal, err := safeInt32(yaml.BatchSizes.Normal, "BatchSizes.Normal")
-		if err != nil {
-			return nil
-		}
-		warning, err := safeInt32(yaml.BatchSizes.Warning, "BatchSizes.Warning")
-		if err != nil {
-			return nil
-		}
-		critical, err := safeInt32(yaml.BatchSizes.Critical, "BatchSizes.Critical")
-		if err != nil {
-			return nil
-		}
-		config.BatchSizes = &loomv1.MemoryCompressionBatchSizes{
-			Normal:   normal,
-			Warning:  warning,
-			Critical: critical,
+		config.BatchSizes = &loomv1.MemoryCompressionBatchSizes{}
+		for _, f := range []struct {
+			key string
+			val int
+			dst *int32
+		}{
+			{"batch_sizes.normal", yaml.BatchSizes.Normal, &config.BatchSizes.Normal},
+			{"batch_sizes.warning", yaml.BatchSizes.Warning, &config.BatchSizes.Warning},
+			{"batch_sizes.critical", yaml.BatchSizes.Critical, &config.BatchSizes.Critical},
+		} {
+			v, err := memoryCompressionInt(f.val, f.key)
+			if err != nil {
+				return nil, err
+			}
+			*f.dst = v
 		}
 	}
 
-	return config
+	// The block must also resolve to a valid profile (for example critical
+	// above warning). The agent builders run the same check; doing it here
+	// makes the load fail instead of the build.
+	if _, err := ResolveCompressionProfile(config); err != nil {
+		return nil, fmt.Errorf("memory_compression: %w", err)
+	}
+
+	return config, nil
+}
+
+// validateMemoryCompressionValues rejects a negative value in each integer
+// key of a proto memory_compression block, with the error the YAML loader
+// gives (memoryCompressionInt), which names the key and the value.
+// ValidateAgentConfig calls it for a config that did not come through the
+// loader (an RPC config, a stored config). ResolveCompressionProfile alone
+// does not catch these: it reads a value that is not above zero as "unset"
+// and uses the profile default. Zero keeps its meaning in every key (the
+// profile default; for max_failed_fold_rounds, never stop).
+func validateMemoryCompressionValues(mc *loomv1.MemoryCompressionConfig) error {
+	fields := []struct {
+		key string
+		val int32
+	}{
+		{"max_l1_messages", mc.GetMaxL1Messages()},
+		{"min_l1_messages", mc.GetMinL1Messages()},
+		{"warning_threshold_percent", mc.GetWarningThresholdPercent()},
+		{"critical_threshold_percent", mc.GetCriticalThresholdPercent()},
+		{"protected_recent_turns", mc.GetProtectedRecentTurns()},
+		{"max_failed_fold_rounds", mc.GetMaxFailedFoldRounds()},
+		{"batch_sizes.normal", mc.GetBatchSizes().GetNormal()},
+		{"batch_sizes.warning", mc.GetBatchSizes().GetWarning()},
+		{"batch_sizes.critical", mc.GetBatchSizes().GetCritical()},
+	}
+	for _, f := range fields {
+		if _, err := memoryCompressionInt(int(f.val), f.key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// memoryCompressionProtoToYAML converts proto MemoryCompressionConfig for
+// SaveAgentConfig; nil in, nil out. Before this existed a saved agent file had
+// no memory_compression block, so an agent saved with the fold turned off
+// (disable_auto_fold), or with a failed-round cap (max_failed_fold_rounds),
+// loaded without it. max_failed_fold_rounds keeps its presence: unset is
+// written as no key, and an explicit 0 (never stop) as 0.
+func memoryCompressionProtoToYAML(p *loomv1.MemoryCompressionConfig) *MemoryCompressionConfigYAML {
+	if p == nil {
+		return nil
+	}
+	out := &MemoryCompressionConfigYAML{
+		MaxL1Messages:            int(p.GetMaxL1Messages()),
+		MinL1Messages:            int(p.GetMinL1Messages()),
+		WarningThresholdPercent:  int(p.GetWarningThresholdPercent()),
+		CriticalThresholdPercent: int(p.GetCriticalThresholdPercent()),
+		ProtectedRecentTurns:     int(p.GetProtectedRecentTurns()),
+		DisableAutoFold:          p.GetDisableAutoFold(),
+	}
+	if p.MaxFailedFoldRounds != nil {
+		rounds := int(p.GetMaxFailedFoldRounds())
+		out.MaxFailedFoldRounds = &rounds
+	}
+	// The names parseMemoryCompressionConfig reads; unspecified stays empty.
+	switch p.GetWorkloadProfile() {
+	case loomv1.WorkloadProfile_WORKLOAD_PROFILE_DATA_INTENSIVE:
+		out.WorkloadProfile = "data_intensive"
+	case loomv1.WorkloadProfile_WORKLOAD_PROFILE_CONVERSATIONAL:
+		out.WorkloadProfile = "conversational"
+	case loomv1.WorkloadProfile_WORKLOAD_PROFILE_BALANCED:
+		out.WorkloadProfile = "balanced"
+	}
+	if b := p.GetBatchSizes(); b != nil {
+		out.BatchSizes = &MemoryCompressionBatchSizesYAML{
+			Normal:   int(b.GetNormal()),
+			Warning:  int(b.GetWarning()),
+			Critical: int(b.GetCritical()),
+		}
+	}
+	return out
 }
 
 // DefaultGraphMemoryConfig returns a GraphMemoryConfig with sane defaults.
@@ -1063,6 +1546,7 @@ func parseGraphMemoryConfig(yaml *GraphMemoryConfigYAML) *loomv1.GraphMemoryConf
 		MaxEntitiesPerExtraction:      maxEntitiesPerExtraction,
 		ConversationExtractionCadence: conversationExtractionCadence,
 		ExtractionTimeoutSeconds:      extractionTimeoutSeconds,
+		FleetLessonSharing:            yaml.FleetLessonSharing,
 	}
 }
 
@@ -1171,6 +1655,42 @@ func parseImplicitTasksConfig(yaml *ImplicitTasksConfigYAML) *loomv1.ImplicitTas
 	return cfg
 }
 
+// removedBehaviorKeys are the behavior keys the loader once read and no longer
+// does, each with the warning a file that still sets it gets.
+// context_relief_warning went with the relief note. preflight_fit and
+// auto_compact_percent are superseded by the in-loop fold and the step check
+// (fitStepToWindow), which keep every send inside the provider's window; their
+// warnings name the setting that does the job now.
+var removedBehaviorKeys = []struct{ key, warning string }{
+	{"context_relief_warning", "behavior.context_relief_warning is no longer read; the setting has no effect"},
+	{"preflight_fit", "behavior.preflight_fit is no longer read; to hold every request under the context window, set llm.max_model_context_tokens to it"},
+	{"auto_compact_percent", "behavior.auto_compact_percent is no longer read; the in-loop fold compacts at memory.memory_compression.critical_threshold_percent"},
+}
+
+// warnRemovedKeys reports a key the loader once read and no longer does, so a
+// file that still sets it learns the setting has no effect. LoadAgentConfig
+// calls it; the file still loads.
+func warnRemovedKeys(yamlOnly string) {
+	var probe struct {
+		Agent struct {
+			Behavior map[string]any `yaml:"behavior"`
+		} `yaml:"agent"`
+		Spec struct {
+			Behavior map[string]any `yaml:"behavior"`
+		} `yaml:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(yamlOnly), &probe); err != nil {
+		return
+	}
+	for _, b := range []map[string]any{probe.Agent.Behavior, probe.Spec.Behavior} {
+		for _, k := range removedBehaviorKeys {
+			if _, set := b[k.key]; set {
+				zap.L().Warn(k.warning)
+			}
+		}
+	}
+}
+
 // warnMisnestedTaskBoard reports a task_board block written where the loader
 // does not read it.
 //
@@ -1245,10 +1765,48 @@ func expandEnvVars(s string) string {
 	})
 }
 
+// validateGatewayRouting rejects a gateway_routing block that would be
+// ignored or is malformed. Only vercel-ai-gateway reads it, so a block on any
+// other provider, or on a role that names no provider (and so runs on
+// whatever the server's default is), would be accepted and silently dropped;
+// for a block that requires zero data retention that is a policy bypass.
+func validateGatewayRouting(role string, l *loomv1.LLMConfig) error {
+	if l == nil || l.GetGatewayRouting() == nil {
+		return nil
+	}
+	if !llm.IsVercelAIGateway(l.GetProvider()) {
+		return fmt.Errorf("%s.gateway_routing is honoured only by provider %s (got provider %q); set provider: %s or remove the block", role, llm.ProviderVercelAIGateway, l.GetProvider(), llm.ProviderVercelAIGateway)
+	}
+	if err := vercelgateway.RoutingFromProto(l.GetGatewayRouting()).Validate(); err != nil {
+		return fmt.Errorf("%s.gateway_routing: %w", role, err)
+	}
+	return nil
+}
+
 // ValidateAgentConfig validates an agent configuration
 func ValidateAgentConfig(config *loomv1.AgentConfig) error {
+	for _, r := range []struct {
+		role string
+		cfg  *loomv1.LLMConfig
+	}{
+		{"llm", config.GetLlm()}, {"judge_llm", config.GetJudgeLlm()}, {"orchestrator_llm", config.GetOrchestratorLlm()},
+		{"classifier_llm", config.GetClassifierLlm()}, {"compressor_llm", config.GetCompressorLlm()},
+	} {
+		if err := validateGatewayRouting(r.role, r.cfg); err != nil {
+			return err
+		}
+	}
+
 	if config.Name == "" {
 		return fmt.Errorf("agent name is required")
+	}
+
+	// A stored or RPC-supplied config reaches here without the YAML loader,
+	// so the memory_compression block is checked again: a negative value or
+	// a block that does not resolve fails the config instead of falling
+	// back to the defaults.
+	if err := validateMemoryCompressionBlock(config.GetMemory().GetMemoryCompression()); err != nil {
+		return err
 	}
 
 	// LLM config is optional - agents inherit server's LLM provider if not specified
@@ -1265,20 +1823,28 @@ func ValidateAgentConfig(config *loomv1.AgentConfig) error {
 
 		// Validate provider is supported
 		validProviders := map[string]bool{
-			"anthropic":    true,
-			"bedrock":      true,
-			"litellm":      true,
-			"ollama":       true,
-			"openai":       true,
-			"azure-openai": true,
-			"azureopenai":  true,
-			"mistral":      true,
-			"gemini":       true,
-			"huggingface":  true,
+			"anthropic":                      true,
+			"bedrock":                        true,
+			"bedrock-mantle":                 true,
+			"litellm":                        true,
+			llm.ProviderVercelAIGateway:      true,
+			llm.ProviderVercelAIGatewayAlias: true,
+			"ollama":                         true,
+			"openai":                         true,
+			"azure-openai":                   true,
+			"azureopenai":                    true,
+			"mistral":                        true,
+			"gemini":                         true,
+			"huggingface":                    true,
 		}
 		provider := strings.ToLower(config.Llm.Provider)
 		if !validProviders[provider] {
-			return fmt.Errorf("unsupported LLM provider: %s (must be one of: anthropic, bedrock, litellm, ollama, openai, azure-openai, mistral, gemini, huggingface)", config.Llm.Provider)
+			return fmt.Errorf("unsupported LLM provider: %s (must be one of: anthropic, bedrock, bedrock-mantle, litellm, ollama, openai, azure-openai, mistral, gemini, huggingface, vercel-ai-gateway)", config.Llm.Provider)
+		}
+		if llm.IsVercelAIGateway(provider) {
+			if err := vercelgateway.ValidateModelID(config.Llm.Model); err != nil {
+				return err
+			}
 		}
 
 		// Validate temperature range
@@ -1299,11 +1865,44 @@ func ValidateAgentConfig(config *loomv1.AgentConfig) error {
 		}
 	}
 
+	// Decision layer: the same rules as the YAML loader, so an inline
+	// AgentConfig (CreateAgentFromConfig, loom-mcp create_agent) cannot
+	// carry what a YAML file could not (an agent-chosen endpoint, an
+	// unacknowledged alias, an out-of-range band).
+	if err := decision.ValidateConfig(config.GetDecision()); err != nil {
+		return err
+	}
+
 	return nil
 }
 
-// SaveAgentConfig saves an agent configuration to a YAML file
+// validateMemoryCompressionBlock is the check of a proto memory_compression
+// block: no negative value (validateMemoryCompressionValues) and a block that
+// resolves to a valid profile (ResolveCompressionProfile). A nil block passes.
+// ValidateAgentConfig calls it for every config that is loaded, and
+// SaveAgentConfig calls it before it writes, so the two cannot disagree: a
+// file that SaveAgentConfig writes is a file LoadAgentConfig accepts.
+func validateMemoryCompressionBlock(mc *loomv1.MemoryCompressionConfig) error {
+	if mc == nil {
+		return nil
+	}
+	if err := validateMemoryCompressionValues(mc); err != nil {
+		return err
+	}
+	if _, err := ResolveCompressionProfile(mc); err != nil {
+		return fmt.Errorf("memory_compression: %w", err)
+	}
+	return nil
+}
+
+// SaveAgentConfig saves an agent configuration to a YAML file. It writes the
+// memory_compression block, so it first checks that block with the function
+// the loader uses (validateMemoryCompressionBlock): a block LoadAgentConfig
+// would refuse is an error here, and nothing is written.
 func SaveAgentConfig(config *loomv1.AgentConfig, path string) error {
+	if err := validateMemoryCompressionBlock(config.GetMemory().GetMemoryCompression()); err != nil {
+		return fmt.Errorf("agent config not saved: %w", err)
+	}
 	yamlConfig := protoToYAML(config)
 
 	data, err := yaml.Marshal(yamlConfig)
@@ -1325,21 +1924,27 @@ func protoToYAML(config *loomv1.AgentConfig) *AgentConfigYAML {
 	yaml.Agent.Name = config.Name
 	yaml.Agent.Description = config.Description
 	yaml.Agent.SystemPrompt = config.SystemPrompt
+	yaml.Agent.ROM = config.Rom
 	yaml.Agent.Metadata = convertMetadataToInterface(config.Metadata)
 
 	// Convert LLM config
 	if config.Llm != nil {
 		yaml.Agent.LLM = LLMConfigYAML{
-			Provider:             config.Llm.Provider,
-			Model:                config.Llm.Model,
-			Temperature:          float64(config.Llm.Temperature),
-			MaxTokens:            int(config.Llm.MaxTokens),
-			StopSequences:        config.Llm.StopSequences,
-			TopP:                 float64(config.Llm.TopP),
-			TopK:                 int(config.Llm.TopK),
-			MaxContextTokens:     int(config.Llm.MaxContextTokens),
-			ReservedOutputTokens: int(config.Llm.ReservedOutputTokens),
-			Seed:                 copyInt64Ptr(config.Llm.Seed),
+			Provider:              config.Llm.Provider,
+			Model:                 config.Llm.Model,
+			Temperature:           float64(config.Llm.Temperature),
+			MaxTokens:             int(config.Llm.MaxTokens),
+			StopSequences:         config.Llm.StopSequences,
+			TopP:                  float64(config.Llm.TopP),
+			TopK:                  int(config.Llm.TopK),
+			MaxContextTokens:      int(config.Llm.MaxContextTokens),
+			ReservedOutputTokens:  int(config.Llm.ReservedOutputTokens),
+			MaxModelContextTokens: int(config.Llm.MaxModelContextTokens),
+			// rate_limit used to be dropped here for the main LLM (the role
+			// LLMs below kept it), so a save/load round trip lost it.
+			RateLimit:      rateLimitProtoToYAML(config.Llm.RateLimit),
+			Seed:           copyInt64Ptr(config.Llm.Seed),
+			GatewayRouting: gatewayRoutingProtoToYAML(config.Llm.GatewayRouting),
 		}
 	}
 
@@ -1378,6 +1983,7 @@ func protoToYAML(config *loomv1.AgentConfig) *AgentConfigYAML {
 			DSN:        config.Memory.Dsn,
 			MaxHistory: int(config.Memory.MaxHistory),
 		}
+		yaml.Agent.Memory.MemoryCompression = memoryCompressionProtoToYAML(config.Memory.MemoryCompression)
 		if config.Memory.GraphMemory != nil {
 			enabled := config.Memory.GraphMemory.Enabled
 			enableExtraction := config.Memory.GraphMemory.EnableExtraction
@@ -1395,6 +2001,7 @@ func protoToYAML(config *loomv1.AgentConfig) *AgentConfigYAML {
 				MaxEntitiesPerExtraction:      int(config.Memory.GraphMemory.MaxEntitiesPerExtraction),
 				ConversationExtractionCadence: int(config.Memory.GraphMemory.ConversationExtractionCadence),
 				ExtractionTimeoutSeconds:      int(config.Memory.GraphMemory.ExtractionTimeoutSeconds),
+				FleetLessonSharing:            config.Memory.GraphMemory.FleetLessonSharing,
 			}
 		}
 	}
@@ -1411,6 +2018,9 @@ func protoToYAML(config *loomv1.AgentConfig) *AgentConfigYAML {
 			OutputTokenCBThreshold: int(config.Behavior.GetOutputTokenCbThreshold()),
 		}
 	}
+
+	// Decision layer; nil leaves the block out.
+	yaml.Agent.Decision = convertProtoToDecisionConfigYAML(config.Decision)
 
 	return yaml
 }

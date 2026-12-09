@@ -115,9 +115,12 @@ type Message struct {
 	Thinking string
 
 	// ThinkingBlocks carries the assistant's extended-thinking blocks for
-	// in-turn replay (tool-loop continuations). Opaque: signatures are
-	// provider-signed and never interpreted. Never persisted — the compile
-	// strips settled turns and the persist seam drops them entirely.
+	// replay: always within the turn (tool-loop continuations), and on a
+	// settled turn only while the compiled context before the message — with
+	// the model ID and the advertised tool schemas — fingerprints as it did
+	// when the model wrote them (pkg/agent thinkingPrefix). Opaque: signatures
+	// are provider-signed and never interpreted. Never persisted — the persist
+	// seam drops them, so a reloaded session has none to replay.
 	ThinkingBlocks []ThinkingBlock
 
 	// ToolUseID is the ID of the tool_use block this result corresponds to (if role is tool)
@@ -135,6 +138,12 @@ type Message struct {
 	// Optional - may be empty for messages created before this field was added
 	AgentID string
 
+	// Model is the model that answered, on a message an LLM call billed; empty
+	// on every other message and on rows written before it was recorded.
+	Model string
+	// Effort is the effort that call was made at, on the same messages.
+	Effort string
+
 	// UserID identifies which user owns this message (for RLS multi-tenancy).
 	// Set from context via interceptor for PostgreSQL backends.
 	// Defaults to "default-user" for SQLite backends.
@@ -145,8 +154,10 @@ type Message struct {
 	// Chat()-entry persist site is the only turn-incrementing event.
 	Turn int64
 
-	// Evicted marks a tool row whose payload was shed under context pressure.
-	// Write-once true, set only inside releasePressure; no code path clears it.
+	// Evicted is a legacy flag. Eviction (shedding a tool payload by rewriting
+	// the row in place) was removed: nothing sets it, and a row that carries it
+	// from an older run renders its full stored content. Kept so historical
+	// rows round-trip and the 000019 column still maps onto a field.
 	Evicted bool
 
 	// Folded marks a row folded into the session summary. Write-once true, set
@@ -173,6 +184,23 @@ type Message struct {
 
 	// CostUSD for cost tracking
 	CostUSD float64
+
+	// Per-turn token breakdown recorded from the LLM response that produced
+	// this message. Zero on rows written before the accounting rewrite
+	// (schema default) and on non-assistant rows (tool results, user
+	// messages) whose LLM call is attributed to the adjacent assistant row.
+	// Every cost/token roll-up in the product sums these columns — no other
+	// source is authoritative.
+	InputTokens       int
+	OutputTokens      int
+	CacheReadTokens   int
+	CacheCreateTokens int
+	// CacheCreateTokens split by how long the cache entry lives, and the part
+	// of OutputTokens spent thinking, as the provider reported them; zero when
+	// it did not and on rows written before they were recorded.
+	CacheCreate1hTokens int
+	CacheCreate5mTokens int
+	ThinkingTokens      int
 }
 
 // Usage tracks LLM token usage and costs.
@@ -208,6 +236,21 @@ type Usage struct {
 	CacheReadInputTokens int
 	// CacheCreationInputTokens: tokens written to prompt cache (billed at 1.25x for Anthropic).
 	CacheCreationInputTokens int
+	// CacheCreation1hInputTokens and CacheCreation5mInputTokens split the cache
+	// write by how long the entry lives, as the provider reports it; both 0
+	// when it does not. The Anthropic client, the Bedrock SDK client and the
+	// Bedrock InvokeModel non-streaming path fill them; Bedrock Converse, the
+	// InvokeModel streaming path and the OpenAI-shaped and Gemini clients do
+	// not (no split is reported, or the API has no cache-write lifetime).
+	CacheCreation1hInputTokens int
+	CacheCreation5mInputTokens int
+	// ThinkingTokens is the part of OutputTokens the model spent thinking, as
+	// the provider reports it; 0 when it does not. Only the Bedrock SDK
+	// client fills it.
+	ThinkingTokens int
+	// Effort is the effort the call was made at; empty when the provider has
+	// no such setting. Only the Bedrock SDK client fills it.
+	Effort string
 	// RateLimitTokens is the figure capacity accounting charges for this call
 	// when it differs from TotalTokens. The OpenAI-compatible and Gemini clients
 	// set it to the provider's raw, cache-inclusive total. OpenAI and Gemini
@@ -218,6 +261,12 @@ type Usage struct {
 	// Zero means TotalTokens is the charged figure. Read it through
 	// ThroughputTokens.
 	RateLimitTokens int
+	// CostEstimated is true when CostUSD includes an estimate rather than a
+	// reported or published price: a call whose model had neither was priced
+	// at the median rate of the same creator's catalog models
+	// (catalog.CreatorMedianPricing). Summing usage keeps it set if any call
+	// set it. Shown to users as an asterisk on the cost.
+	CostEstimated bool
 }
 
 // ThroughputTokens returns the tokens the provider metered against its
@@ -262,9 +311,17 @@ type LLMResponse struct {
 // carried opaquely: Signature is provider-signed and never interpreted;
 // redacted blocks keep their encrypted payload in Thinking.
 type ThinkingBlock struct {
-	Type      string // "thinking" | "redacted_thinking"
+	// Type is "thinking" | "redacted_thinking" (Anthropic), or a
+	// "reasoning.*" detail type ("reasoning.text", "reasoning.summary",
+	// "reasoning.encrypted") from an OpenAI-compatible gateway's
+	// reasoning_details.
+	Type      string
 	Thinking  string
 	Signature string
+	// Format is the gateway's opaque format tag for a reasoning detail
+	// (for example "anthropic-claude-v1"), replayed unchanged. Empty for
+	// Anthropic-native blocks.
+	Format string
 }
 
 // LLMProvider defines the interface for LLM providers.
@@ -290,6 +347,73 @@ type LLMProvider interface {
 // loading on providers such as Ollama.
 type HealthChecker interface {
 	HealthCheck(ctx context.Context) error
+}
+
+// MaxTokensReporter is an optional interface a provider implements to report
+// the max_tokens it puts on each request. A provider accepts a prompt up to
+// its window less that figure, so the agent fits a step in flight against it
+// before the send. The agent asks the client in use, because the figure in
+// the agent's own config is not that client's when the agent runs on a pool
+// entry or after a runtime model switch. A provider that does not implement
+// it, or reports 0, leaves the agent with its configured figure.
+type MaxTokensReporter interface {
+	// MaxTokens returns the max_tokens sent on each request, or 0 when the
+	// provider does not know it.
+	MaxTokens() int
+}
+
+// Thinking forms that ThinkingSuppressionReporter.ThinkingForm returns. They
+// name the field of a request that asks the model to think, as it is on the
+// wire, not the model: a budget-form model with thinking off, or with a
+// max_tokens too small for a valid budget, sends ThinkingFormNone.
+const (
+	// ThinkingFormNone: the request carries no thinking field and no
+	// reasoning object.
+	ThinkingFormNone = "none"
+	// ThinkingFormAdaptive: the request carries adaptive thinking.
+	ThinkingFormAdaptive = "adaptive"
+	// ThinkingFormBudget: the request carries enabled thinking with a
+	// budget_tokens figure.
+	ThinkingFormBudget = "budget"
+	// ThinkingFormReasoning: the request carries a reasoning object
+	// ("reasoning": {"enabled": true, "effort": ...}) and no thinking field.
+	// The OpenAI-shaped client sends it on the Vercel AI Gateway Chat
+	// surface. It carries an effort, not a budget, so it is not
+	// ThinkingFormBudget. A marked request leaves it out only for a
+	// Claude-family model that does not take adaptive thinking;
+	// ThinkingOffWhenSuppressed says which.
+	ThinkingFormReasoning = "reasoning"
+	// ThinkingFormUnknown: the provider does not say what it sends. A
+	// forwarding wrapper whose inner provider does not report returns it,
+	// and the agent records it for a provider that does not report.
+	ThinkingFormUnknown = "unknown"
+)
+
+// ThinkingSuppressionReporter is an optional interface a provider implements
+// to report what it does with a request marked by llm.ContextSuppressThinking.
+// Only a client that sends the enabled+budget thinking form, or the reasoning
+// object for a Claude-family model that does not take adaptive thinking,
+// reads the mark; an adaptive model and a provider that never reads the mark
+// keep doing what they did. The agent asks before it records a send it marked (the
+// llm.thinking_suppressed span event), so a trace says which thinking form
+// the request carries and that thinking was off only when it really was. A
+// provider that does not implement it is recorded with ThinkingFormUnknown
+// and as "the mark changes nothing".
+//
+// The loom clients answer both methods from the builders that write the
+// request's thinking field and reasoning object
+// (llm.SuppressionTurnsThinkingOff), so the answer cannot differ from the
+// wire.
+type ThinkingSuppressionReporter interface {
+	// ThinkingOffWhenSuppressed reports whether a marked request goes out
+	// with thinking off: the unmarked request carries ThinkingFormBudget or
+	// ThinkingFormReasoning and the marked one carries ThinkingFormNone.
+	ThinkingOffWhenSuppressed() bool
+	// ThinkingForm returns the thinking form an unmarked request carries:
+	// ThinkingFormNone, ThinkingFormAdaptive, ThinkingFormBudget or
+	// ThinkingFormReasoning, or ThinkingFormUnknown from a wrapper whose
+	// inner provider does not report.
+	ThinkingForm() string
 }
 
 // TokenCallback is called for each token/chunk during streaming.
@@ -418,6 +542,33 @@ func (s *Session) AddMessage(ctx context.Context, msg Message) {
 	s.TotalTokens += msg.TokenCount
 }
 
+// AddRowUsage adds u to the session's totals (TotalCostUSD, TotalTokens) and
+// to the message with ID messageID in the flat list, when one has it. The
+// agent calls it when a turn ends on an error after calls that the provider
+// billed but no message holds: their cost goes on the turn's last stored row
+// (agent.RowUsageAdder), and the session must report the same figure. The
+// message gets the figures a carried row gets: cost, TokenCount (TotalTokens),
+// output and thinking tokens. An empty messageID changes only the totals.
+func (s *Session) AddRowUsage(messageID string, u Usage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.TotalCostUSD += u.CostUSD
+	s.TotalTokens += u.TotalTokens
+	if messageID == "" {
+		return
+	}
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if s.Messages[i].ID == messageID {
+			m := &s.Messages[i]
+			m.CostUSD += u.CostUSD
+			m.TokenCount += u.TotalTokens
+			m.OutputTokens += u.OutputTokens
+			m.ThinkingTokens += u.ThinkingTokens
+			return
+		}
+	}
+}
+
 // GetMessages returns a copy of the conversation history.
 // If SegmentedMem is configured, returns the optimized context window (ROM + Kernel + L1 + L2).
 // Otherwise returns the flat message list.
@@ -436,6 +587,19 @@ func (s *Session) GetMessages() []Message {
 	messages := make([]Message, len(s.Messages))
 	copy(messages, s.Messages)
 	return messages
+}
+
+// FindMessage returns the newest message, in the flat history, for which match
+// holds. The history is read under the session's lock.
+func (s *Session) FindMessage(match func(Message) bool) (Message, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if match(s.Messages[i]) {
+			return s.Messages[i], true
+		}
+	}
+	return Message{}, false
 }
 
 // MessageCount returns the total number of messages in the session.
@@ -466,6 +630,11 @@ const (
 	StageSelfCorrection   ExecutionStage = "self_correction"
 	StageCompleted        ExecutionStage = "completed"
 	StageFailed           ExecutionStage = "failed"
+	// StageContextFold reports that the agent folded its context during the
+	// turn. The conversation loop sends one event with this stage for each
+	// fold the turn commits, when it commits: an in-loop fold, or a relief
+	// pass after a provider refusal that shed. The turn goes on after it.
+	StageContextFold ExecutionStage = "context_fold"
 )
 
 // HITLRequestInfo carries information about a HITL request during streaming.
@@ -560,6 +729,34 @@ type ProgressEvent struct {
 	// far; set only on IsToolInputStream events. Events are throttled, so the
 	// last value a consumer sees can lag the final size until tool-started.
 	ToolInputBytes int64
+
+	// ToolCallIndex is the provider's stream index for this tool call; set
+	// only on IsToolInputStream events. OpenAI-compatible providers (OpenAI,
+	// Azure, LiteLLM, Mistral, HuggingFace) return their tool calls in stream
+	// index order, so the index is monotonic with position but not
+	// necessarily equal to it: the OpenAI client (and so LiteLLM, Mistral and
+	// HuggingFace) drops an incomplete call with no id or name, and later
+	// calls keep their stream index while shifting position. The Azure OpenAI
+	// client keeps such a call, with whichever of id and name is missing left
+	// empty. Match a progress event to
+	// its tool-started event by ToolCallID. On providers that deliver calls
+	// in order (Anthropic, Bedrock, Gemini, Ollama) the index matches
+	// position when nothing is dropped. The Gemini client makes the
+	// ToolCallID of every call, and the Ollama client makes one for a call
+	// that Ollama returns without an id ("loomcall_" and 24 hex characters);
+	// a made id is not repeated. Every other ToolCallID is the provider's
+	// id, passed through unchecked, so it is as unique as the provider makes
+	// it. Two parallel calls to the same tool differ in this index on every
+	// provider, and in ToolCallID where the ids are unique. The index
+	// is still what orders the calls of a response, and what identifies a
+	// call whose id has not arrived yet (an OpenAI-compatible proxy can send
+	// arguments before the id). The agent's throttling keys on the same
+	// index, so events for one call never interleave with another's. A
+	// session stored before Gemini calls had their own ids holds the
+	// function name as the id of each of its Gemini calls. A bare
+	// activity pulse (no ToolCallID, no ToolName, 0 bytes) carries index 0
+	// without being call 0; skip pulses.
+	ToolCallIndex int32
 
 	// TokenCount is the running count of tokens received
 	TokenCount int32

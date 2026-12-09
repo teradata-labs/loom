@@ -16,9 +16,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/storage"
@@ -49,8 +54,29 @@ func (f MemoryObserverFunc) OnMessageAdded(agentID string, sessionID string, msg
 // Memory manages conversation sessions and history.
 // Supports optional persistent storage via SessionStorage interface.
 type Memory struct {
-	mu                   sync.RWMutex
-	sessions             map[string]*Session
+	mu       sync.RWMutex
+	sessions map[string]*Session
+	// reloadPending holds the ids of cached sessions that were created empty
+	// because the store failed to load them. The next ReloadPendingSession
+	// call (a turn start, under the session lease) retries the load instead
+	// of serving the empty session for the rest of the process life.
+	// Guarded by mu; nil until first used.
+	reloadPending map[string]bool
+	// standIns marks every session object created empty after a failed load,
+	// by identity, for as long as anything holds it. A turn may still hold a
+	// stand-in after another caller replaced it in the cache (no session lease
+	// without an execution log), and a save of it must still be skipped.
+	// Weak keys: a stand-in nothing references is pruned. Guarded by mu.
+	standIns map[weak.Pointer[Session]]struct{}
+	// rowPending holds the ids of cached sessions that are new (the store
+	// answered that there is no such session) and whose first save failed,
+	// so the store has no row for them. They are real sessions, not
+	// stand-ins: turns run on them and saves write them. The session lease
+	// row and the message rows reference the session row, so
+	// ensurePendingSessionRow creates the row before the lease is taken and
+	// before the turn's first message save; a PersistSession save that
+	// succeeds also clears the mark. Guarded by mu; nil until first used.
+	rowPending           map[string]bool
 	store                SessionStorage             // Optional persistent storage (SQLite, PostgreSQL, etc.)
 	sharedMemory         *storage.SharedMemoryStore // Optional shared memory for large data
 	systemPromptFunc     SystemPromptFunc           // Optional function to generate system prompts
@@ -62,7 +88,8 @@ type Memory struct {
 	compressionProfile   *CompressionProfile        // Optional compression profile for new sessions (nil = use defaults)
 	compressor           MemoryCompressor           // Optional LLM compressor for L2 compaction (nil = fold drops with an "(unsummarized)" marker)
 	thresholdBytes       int64                      // Offload / row / page bound in bytes (0 = default; HLD §5.1)
-	offloadExemptTools   []string                   // Tool names whose current-turn results render whole (§5.2 step 6 carve-out)
+	exemptTools          map[string]bool            // Tools whose results enter whole: the arrival bound does not apply to them
+	turnPayloads         map[string]turnPayloads    // Per session: whole bytes of this turn's bounded tool results, by message id
 
 	// Real-time observers for cross-session updates
 	// Map of agentID -> list of observers
@@ -85,6 +112,108 @@ type Memory struct {
 
 	// protectedRecentTurns is K (HLD §5.1), forwarded to each SegmentedMemory.
 	protectedRecentTurns int
+
+	// ownerMaxContextTokens and ownerReservedOutputTokens are the limits the
+	// Memory's owner set through SetContextLimits (NewAgent applies the agent
+	// Config's limits through it too). maxContextTokens and
+	// reservedOutputTokens are what sessions use: the owner's values, until a
+	// limits rule derives the values of the agent's model from them. A
+	// runtime model switch sets one (applyModelUpdate), and NewAgent sets one
+	// when it derives the window of a Vercel AI Gateway model
+	// (setLimitsRule). The rule computes its values from these, so it never
+	// erases what the owner set, and a switch back restores it. Guarded by
+	// mu.
+	ownerMaxContextTokens     int
+	ownerReservedOutputTokens int
+
+	// limitsRule is the rule of the last runtime model switch
+	// (memoryModelUpdate.limits), or the one NewAgent set for a derived
+	// gateway window (setLimitsRule): it gives the window and reply
+	// reservation of the model the Memory is on now from the owner's pair.
+	// SetContextLimits applies it to a new pair, so limits set later follow
+	// the model the agent is on. nil when neither set one, and after
+	// forgetModelSwitch: the owner's pair then applies as it is. Guarded by
+	// mu, and called under it, so it takes no lock of the Memory or the
+	// agent. The rules read the model catalog under the catalog's own read
+	// lock, which is a leaf lock.
+	limitsRule func(ownerWindow, ownerReserved int) (window, reserved int)
+
+	// modelGen counts the changes to what a session takes from the agent's
+	// model (llmProvider, compressor, maxContextTokens,
+	// reservedOutputTokens). getOrCreate builds a session from a snapshot
+	// outside the lock; a session built across a change is brought up to
+	// date before it is cached. Guarded by mu.
+	modelGen uint64
+}
+
+// memoryModelUpdate is what a runtime model switch changes in a Memory.
+// Agent.switchAgentLLM and the compressor role switch build it. A nil llm
+// or compressor keeps the current one; compressor replaces the current one
+// only where the current one is replaces (the compressor the agent built),
+// so a compressor an embedder set is never replaced.
+//
+// limits, when set, gives the window and reply reservation of the new model
+// from the limits the Memory's owner set (0 = not set). applyModelUpdate
+// calls it under the Memory's lock, so it must not take a lock of the
+// Memory or the agent (the catalog's read lock, a leaf lock, is taken); nil
+// keeps the limits.
+type memoryModelUpdate struct {
+	llm        LLMProvider
+	compressor MemoryCompressor
+	replaces   MemoryCompressor
+	limits     func(ownerWindow, ownerReserved int) (window, reserved int)
+}
+
+// memoryLimitsChange is the window and reply reservation of a Memory before
+// and after a model update, as sessions apply them (normalizeContextLimits).
+// applyModelUpdate returns it for the caller's log line.
+type memoryLimitsChange struct {
+	windowBefore, reservedBefore int
+	window, reserved             int
+}
+
+// applyModelUpdate applies u to the Memory and to every cached session.
+// Each session changes in one critical section (adoptModel), and new
+// sessions take the new values. It holds mu for the whole update, so a
+// session cannot be cached between the Memory's change and the sessions'.
+// It returns the limits before and after, which are equal when u sets none.
+func (m *Memory) applyModelUpdate(u memoryModelUpdate) memoryLimitsChange {
+	var heading, caveat string
+	if u.compressor != nil {
+		heading, caveat = compressorFraming(u.compressor)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var change memoryLimitsChange
+	change.windowBefore, change.reservedBefore = normalizeContextLimits(m.maxContextTokens, m.reservedOutputTokens)
+	if u.llm != nil {
+		m.llmProvider = u.llm
+	}
+	newCompressor := u.compressor
+	if newCompressor != nil {
+		// Interface ==: the types differ (no panic) unless the current one is
+		// also the agent's own *LLMCompressor.
+		if m.compressor == u.replaces {
+			m.compressor = newCompressor
+		} else {
+			newCompressor = nil
+		}
+	}
+	setLimits := u.limits != nil
+	if setLimits {
+		m.limitsRule = u.limits
+		m.maxContextTokens, m.reservedOutputTokens = u.limits(m.ownerMaxContextTokens, m.ownerReservedOutputTokens)
+	}
+	m.modelGen++
+	for _, session := range m.sessions {
+		segMem, ok := session.SegmentedMem.(*SegmentedMemory)
+		if !ok || segMem == nil {
+			continue
+		}
+		segMem.adoptModel(u.llm, newCompressor, heading, caveat, setLimits, m.maxContextTokens, m.reservedOutputTokens)
+	}
+	change.window, change.reserved = normalizeContextLimits(m.maxContextTokens, m.reservedOutputTokens)
+	return change
 }
 
 // NewMemory creates a new in-memory session manager.
@@ -122,6 +251,47 @@ func (m *Memory) SetLogger(logger *zap.Logger) {
 	m.logger = logger
 }
 
+// log returns the logger set with SetLogger, or the global logger when none
+// is set. The session-row and lease paths log through it, so an embedder that
+// gave the Memory a logger sees those lines in it.
+func (m *Memory) log() *zap.Logger {
+	m.mu.RLock()
+	logger := m.logger
+	m.mu.RUnlock()
+	if logger == nil {
+		return zap.L()
+	}
+	return logger
+}
+
+// markRowPending records that session, a new session, has no stored row
+// because its save failed. getOrCreate calls it. The mark is set only while
+// session is the cached one for its id.
+func (m *Memory) markRowPending(session *Session) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions[session.ID] != session {
+		return
+	}
+	if m.rowPending == nil {
+		m.rowPending = make(map[string]bool)
+	}
+	m.rowPending[session.ID] = true
+}
+
+// clearRowPending removes the mark of markRowPending: the store has the row.
+func (m *Memory) clearRowPending(sessionID string) {
+	m.mu.RLock()
+	marked := m.rowPending[sessionID]
+	m.mu.RUnlock()
+	if !marked {
+		return
+	}
+	m.mu.Lock()
+	delete(m.rowPending, sessionID)
+	m.mu.Unlock()
+}
+
 // SetSystemPromptFunc sets a function to generate system prompts for new sessions.
 // This allows dynamic prompt loading from PromptRegistry or other sources.
 func (m *Memory) SetSystemPromptFunc(fn SystemPromptFunc) {
@@ -133,17 +303,80 @@ func (m *Memory) SetSystemPromptFunc(fn SystemPromptFunc) {
 // SetContextLimits sets the context window size and output reservation for new sessions.
 // If maxContextTokens is 0, defaults will be used (200K for backwards compatibility).
 // If reservedOutputTokens is 0, it will be calculated as 10% of maxContextTokens.
+//
+// The Memory remembers these as its owner's limits. A runtime model switch
+// of the agent computes the new model's limits from them and a switch back
+// to the configured model restores them (Agent.switchLimitsLocked).
+//
+// The pair is always the owner's setting for the configured model. When the
+// agent is on another model after a runtime switch, new sessions do not get
+// the pair as it is: they get what that switch derives from it (the window
+// capped at the model's listed window, and that model's reservation), and
+// the next switch derives from the pair again.
 func (m *Memory) SetContextLimits(maxContextTokens, reservedOutputTokens int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.maxContextTokens = maxContextTokens
+	m.modelGen++
+	m.ownerMaxContextTokens = maxContextTokens
 	// 0 means "unset" — it must not erase a reservation an earlier caller
 	// computed. Agent construction re-applies these limits from its config, and
 	// a zero there would silently drop the reserve back to window/10, putting
 	// the relief marks above the provider's refusal line (HLD §5.1 "usable").
 	if reservedOutputTokens > 0 {
+		m.ownerReservedOutputTokens = reservedOutputTokens
+	}
+	if m.limitsRule != nil {
+		// The Memory is on the model of a runtime switch. The owner's window
+		// as it is can be above that model's window, and the reservation in
+		// use is that model's, not the owner's.
+		m.maxContextTokens, m.reservedOutputTokens = m.limitsRule(m.ownerMaxContextTokens, m.ownerReservedOutputTokens)
+		return
+	}
+	m.maxContextTokens = maxContextTokens
+	if reservedOutputTokens > 0 {
 		m.reservedOutputTokens = reservedOutputTokens
 	}
+}
+
+// setLimitsRule sets rule as the Memory's limits rule and gives new sessions
+// what it derives from the owner's limits. NewAgent calls it when the window
+// of the agent's model is derived (a Vercel AI Gateway model with no
+// max_context_tokens, Agent.applyGatewayBudgetWindow): the owner's pair then
+// stays what the owner set, and limits set later pass through the rule, as
+// after a runtime model switch. Cached sessions keep their limits, as with
+// SetContextLimits. rule is called under the Memory's lock, so it must not
+// take a lock.
+func (m *Memory) setLimitsRule(rule func(ownerWindow, ownerReserved int) (window, reserved int)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.limitsRule = rule
+	m.maxContextTokens, m.reservedOutputTokens = rule(m.ownerMaxContextTokens, m.ownerReservedOutputTokens)
+	m.modelGen++
+}
+
+// forgetModelSwitch drops the limits rule (of a runtime model switch, or of
+// an earlier agent's derived gateway window) and gives new sessions the
+// owner's limits again. NewAgent calls it: a new agent runs on its
+// configured client, so a Memory handed on from an agent that switched
+// models must not keep that switch's limits, and limits the new agent sets
+// must not pass through an earlier agent's rule. It does nothing on a Memory
+// that has no rule.
+func (m *Memory) forgetModelSwitch() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.limitsRule == nil {
+		return
+	}
+	m.limitsRule = nil
+	m.maxContextTokens, m.reservedOutputTokens = m.ownerMaxContextTokens, m.ownerReservedOutputTokens
+	m.modelGen++
+}
+
+// contextWindow returns the window set for new sessions, 0 when none is set.
+func (m *Memory) contextWindow() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.maxContextTokens
 }
 
 // SetCompressionProfile sets the compression profile for new sessions.
@@ -197,18 +430,87 @@ func (m *Memory) SetThresholdBytes(bytes int64) {
 	}
 }
 
-// SetOffloadExemptTools replaces the set of tool names whose current-turn
-// results always render whole regardless of the threshold (§5.2 step 6
-// carve-out), for existing and future sessions. An empty slice clears the set.
+// SetOffloadExemptTools names the tools whose results enter the conversation
+// whole: the arrival bound does not apply to them. It is for a tool whose whole
+// output is the point of the call — a reference the model reads inline in the
+// turn that asked. The set replaces the previous one. A stored row is bounded
+// by the store regardless.
 func (m *Memory) SetOffloadExemptTools(names []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.offloadExemptTools = append([]string(nil), names...)
-	for _, session := range m.sessions {
-		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
-			segMem.SetOffloadExemptTools(m.offloadExemptTools)
+	m.exemptTools = make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			m.exemptTools[n] = true
 		}
 	}
+}
+
+func (m *Memory) exempt(tool string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.exemptTools[tool]
+}
+
+// turnPayloads is one session's whole tool results for the turn in hand.
+type turnPayloads struct {
+	turn  int64
+	whole map[int64]string
+	byUse map[string]string // the same bytes by tool_use_id, the id the model sees
+}
+
+// keepWhole records a bounded tool result's whole bytes under its message id
+// (when the store assigned one) and its tool_use_id (when it has one), for
+// this turn only: a later turn's first record replaces the set.
+func (m *Memory) keepWhole(sessionID string, turn, id int64, toolUseID, content string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.turnPayloads == nil {
+		m.turnPayloads = map[string]turnPayloads{}
+	}
+	tp := m.turnPayloads[sessionID]
+	if tp.whole == nil || tp.turn != turn {
+		tp = turnPayloads{turn: turn, whole: map[int64]string{}, byUse: map[string]string{}}
+	}
+	if id > 0 {
+		tp.whole[id] = content
+	}
+	if toolUseID != "" {
+		tp.byUse[toolUseID] = content
+	}
+	m.turnPayloads[sessionID] = tp
+}
+
+// dropWhole frees a session's whole results: a new turn has started, and a
+// result does not outlive its turn.
+func (m *Memory) dropWhole(sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.turnPayloads, sessionID)
+}
+
+// wholeOfUse is a tool result's whole bytes by tool_use_id if it is one of turn's.
+func (m *Memory) wholeOfUse(sessionID string, turn int64, toolUseID string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tp, ok := m.turnPayloads[sessionID]
+	if !ok || tp.turn != turn {
+		return "", false
+	}
+	content, ok := tp.byUse[toolUseID]
+	return content, ok
+}
+
+// wholeOf is a tool result's whole bytes if it is one of turn's.
+func (m *Memory) wholeOf(sessionID string, turn, id int64) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tp, ok := m.turnPayloads[sessionID]
+	if !ok || tp.turn != turn {
+		return "", false
+	}
+	content, ok := tp.whole[id]
+	return content, ok
 }
 
 // thresholdOrDefault returns the configured threshold, else the default bound.
@@ -258,12 +560,51 @@ func (m *Memory) GetOrCreateSession(ctx context.Context, sessionID string) *Sess
 //   - agentID: Agent identity (e.g., "coordinator", "analyzer-sub-agent")
 //   - parentSessionID: Parent session ID (for sub-agents to access coordinator session)
 func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, agentID, parentSessionID string) *Session {
+	return m.getOrCreate(ctx, sessionID, agentID, parentSessionID, false)
+}
+
+// ReloadPendingSession is GetOrCreateSessionWithAgent for the caller that holds
+// the session's turn (after holdSessionLease). It also retries the load of a
+// session whose earlier load failed (reloadPending): a success replaces the
+// cached empty stand-in with the stored session. Only the turn holder retries,
+// so a session is never swapped out from under a running turn, and the stored
+// rows it loads include everything the previous turn saved.
+func (m *Memory) ReloadPendingSession(ctx context.Context, sessionID, agentID string) *Session {
+	m.mu.RLock()
+	pending := m.reloadPending[sessionID]
+	cached := m.sessions[sessionID]
+	store := m.store
+	m.mu.RUnlock()
+	if pending && cached != nil && store != nil {
+		// Probe the store without holding mu: during an outage the load (and
+		// its timeout) must not stall every other session of this Memory. Only
+		// a store that answers takes the lock and replaces the stand-in.
+		if _, err := store.LoadSession(ctx, sessionID); err != nil && !errors.Is(err, ErrSessionNotFound) &&
+			!loadErrorMeansMissing(ctx, store, sessionID) {
+			zap.L().Warn("reload: the store still cannot load the session; it stays an empty stand-in",
+				zap.String("session_id", sessionID), zap.Error(err))
+			// What is cached now: another caller may have replaced the
+			// stand-in while the probe waited on the store.
+			m.mu.RLock()
+			current := m.sessions[sessionID]
+			m.mu.RUnlock()
+			if current != nil {
+				return current
+			}
+			return cached
+		}
+	}
+	return m.getOrCreate(ctx, sessionID, agentID, "", true)
+}
+
+func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSessionID string, retry bool) *Session {
 	// Fast path: read-lock check for existing session (most common case in
 	// multi-turn conversations). No write lock needed if session already exists
 	// and doesn't need metadata updates.
 	m.mu.RLock()
 	if session, ok := m.sessions[sessionID]; ok {
-		needsUpdate := (agentID != "" && session.AgentID == "") ||
+		needsUpdate := (retry && m.reloadPending[sessionID]) ||
+			(agentID != "" && session.AgentID == "") ||
 			(parentSessionID != "" && session.ParentSessionID == "") ||
 			session.SegmentedMem == nil ||
 			session.FailureTracker == nil
@@ -287,21 +628,28 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 	compProfile := m.compressionProfile
 	compressor := m.compressor
 	thresholdBytes := m.thresholdBytes
-	offloadExemptTools := append([]string(nil), m.offloadExemptTools...)
 	logger := m.logger
 	ctxDebug := m.ctxDebug
 	skillDeactivation := m.skillDeactivation
 	protectedTurns := m.protectedRecentTurns
+	gen := m.modelGen
 	m.mu.RUnlock()
 
 	// Check write-lock path: existing session that needs metadata update
 	m.mu.Lock()
+	// What the sessions take from the agent's model may have changed since
+	// the snapshot (a runtime model switch): the paths below that build a
+	// session under this lock read the current values.
+	llmProv, compressor = m.llmProvider, m.compressor
+	maxCtx, reservedOut = m.maxContextTokens, m.reservedOutputTokens
+	gen = m.modelGen
 
 	// Double-check: another goroutine may have created it while we waited for the write lock.
 	// Defensive: also ensure SegmentedMem/FailureTracker are present — in the common
 	// case they already are (ensureSessionMemory is a no-op), but this protects against
 	// edge cases where a cached session has been stripped of these fields.
-	if session, ok := m.sessions[sessionID]; ok {
+	cached, hasCached := m.sessions[sessionID]
+	if session := cached; hasCached && !(retry && m.reloadPending[sessionID]) {
 		m.updateSessionMetadata(session, agentID, parentSessionID, store, ctx, logger)
 		m.ensureSessionMemory(session, sessionID, sysFn, compProfile, maxCtx, reservedOut,
 			sharedMem, store, tracer, llmProv, compressor, ctx)
@@ -313,10 +661,34 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 	}
 
 	// Try loading from persistent store (still under write lock to prevent
-	// duplicate loads, but store.LoadSession is typically fast for cache misses)
+	// duplicate loads, but store.LoadSession is typically fast for cache misses).
+	// A cached session reaches here only when an earlier load failed: the
+	// load is tried again, and a success replaces the empty session.
+	loadFailed := false
 	if store != nil {
 		session, err := store.LoadSession(ctx, sessionID)
+		if err != nil && !errors.Is(err, ErrSessionNotFound) && loadErrorMeansMissing(ctx, store, sessionID) {
+			// A store that does not wrap ErrSessionNotFound (a host store with
+			// its own not-found error) and has no row for the id: a new
+			// session, created and saved below as before.
+			err = ErrSessionNotFound
+		}
+		if err != nil && !errors.Is(err, ErrSessionNotFound) {
+			// A store that failed is not a new session: the session is served
+			// as an empty stand-in, which no turn runs on. Say so, so a refused
+			// turn can be traced to the failed read. The next turn tries the
+			// load again.
+			loadFailed = true
+			zap.L().Error("reload: the store could not load the session; it is served as an empty stand-in, the next turn loads it again",
+				zap.String("session_id", sessionID), zap.Bool("retry", hasCached), zap.Error(err))
+		}
 		if err == nil && session != nil {
+			if m.reloadPending[sessionID] {
+				zap.L().Info("reload: the store loaded the session after an earlier failed load; the stand-in is replaced",
+					zap.String("session_id", sessionID))
+			}
+			delete(m.reloadPending, sessionID)
+			session.Messages = dropFoldedCalls(ctx, store, sessionID, session.Messages)
 			m.updateSessionMetadata(session, agentID, parentSessionID, store, ctx, logger)
 			// Sessions loaded from DB don't have SegmentedMem/FailureTracker
 			// (they aren't persisted). Recreate them so compression and error
@@ -360,6 +732,32 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 		}
 	}
 
+	if hasCached {
+		// The retry of a failed load: still failing, keep serving the
+		// stand-in; or the store now
+		// says the session does not exist, so the cached one is the session.
+		if loadFailed {
+			m.mu.Unlock()
+			return cached
+		}
+		// The store answered that there is no such session: the stand-in
+		// is the session from now on. Clear its mark and create its row,
+		// which was never saved (messages need it).
+		delete(m.reloadPending, sessionID)
+		delete(m.standIns, weak.Make(cached))
+		m.mu.Unlock()
+		if store != nil {
+			if err := store.SaveSession(ctx, cached); err != nil {
+				// The same state as a failed first save of a new session:
+				// cached with no row. Same logger, same level.
+				m.log().Error("reload: the store has no such session, and creating its row failed; its row is created before the session's next write, or by the next save",
+					zap.String("session_id", sessionID), zap.Error(err))
+				m.markRowPending(cached)
+			}
+		}
+		return cached
+	}
+
 	// Not found in cache or store. Release the lock so other goroutines
 	// working on different sessions aren't blocked while we build the
 	// SegmentedMemory (which involves tiktoken calls).
@@ -397,9 +795,6 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 	if thresholdBytes > 0 {
 		segMem.SetThreshold(thresholdBytes)
 	}
-	if len(offloadExemptTools) > 0 {
-		segMem.SetOffloadExemptTools(offloadExemptTools)
-	}
 	segMem.SetContextDebug(ctxDebug)
 	segMem.SetSkillDeactivationHook(skillDeactivation)
 	if protectedTurns > 0 {
@@ -427,17 +822,56 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 	// Double-check: another goroutine may have created the same session
 	// while we were building SegmentedMemory.
 	m.mu.Lock()
-	if existing, ok := m.sessions[sessionID]; ok {
-		// Another goroutine beat us — use theirs, discard ours.
+	for {
+		if existing, ok := m.sessions[sessionID]; ok {
+			// Another goroutine beat us — use theirs, discard ours.
+			m.mu.Unlock()
+			return existing
+		}
+		if m.modelGen == gen {
+			break
+		}
+		// The agent's model changed while the session was built from the
+		// snapshot: it takes the current values before anyone can see it.
+		// The compressor's framing text is a prompt-registry lookup, so it
+		// is resolved without mu, as applyModelUpdate does; the generation
+		// is then checked again.
+		nowLLM, nowCompressor := m.llmProvider, m.compressor
+		nowWindow, nowReserved := m.maxContextTokens, m.reservedOutputTokens
+		gen = m.modelGen
 		m.mu.Unlock()
-		return existing
+		segMem.SetLLMProvider(nowLLM)
+		var heading, caveat string
+		if nowCompressor != nil {
+			heading, caveat = compressorFraming(nowCompressor)
+		}
+		segMem.adoptModel(nil, nowCompressor, heading, caveat, true, nowWindow, nowReserved)
+		m.mu.Lock()
 	}
 	m.sessions[sessionID] = session
+	if loadFailed {
+		if m.reloadPending == nil {
+			m.reloadPending = make(map[string]bool)
+		}
+		m.reloadPending[sessionID] = true
+		m.markStandInLocked(session)
+	}
 	m.mu.Unlock()
 
-	// Persist to store if configured (outside lock)
-	if store != nil {
-		_ = store.SaveSession(ctx, session)
+	// Persist to store if configured (outside lock). Not after a failed
+	// load: the session most likely exists in the store, and an empty
+	// placeholder must not overwrite its row.
+	if store != nil && !loadFailed {
+		if err := store.SaveSession(ctx, session); err != nil {
+			// The session is cached with no stored row. Say so and mark it:
+			// the session lease (with the execution log on) and the message
+			// rows need the row. Without the mark every later turn failed on
+			// the lease, and without the lease this turn's messages were not
+			// stored.
+			m.log().Error("the first save of a new session failed; its row is created before the session's next write, or by the next save",
+				zap.String("session_id", sessionID), zap.Error(err))
+			m.markRowPending(session)
+		}
 	}
 
 	return session
@@ -456,36 +890,18 @@ func (m *Memory) reFireOnRestore(sessionID string, messages []Message,
 ) {
 	// The durable re-fire key (HLD §8, blueprint A8): an assistant row's
 	// tool_calls entry with name=manage_skills, input.action=load, paired by
-	// tool_use_id with a tool row whose content starts with "Skill loaded: " —
-	// the confirmation manage_skills already emits. This key survives cloud
-	// persistence, which never stores ToolResult metadata.
-	loadCalls := make(map[string]string) // tool_use_id → skill name
-	for i := range messages {
-		for _, c := range messages[i].ToolCalls {
-			if c.Name != "manage_skills" || c.ID == "" {
-				continue
-			}
-			if action, _ := c.Input["action"].(string); action != "load" {
-				continue
-			}
-			if name, _ := c.Input["name"].(string); name != "" {
-				loadCalls[c.ID] = name
-			}
-		}
-	}
-
+	// position (pairToolResults: tool-call IDs repeat on Gemini) with a tool
+	// row whose content starts with "Skill loaded: " — the confirmation
+	// manage_skills already emits. This key survives cloud persistence, which
+	// never stores ToolResult metadata.
 	loadsReactivated := 0
 	refired := make(map[string]bool)
-	for i := range messages {
-		msg := messages[i]
-		if msg.Role != "tool" || msg.ToolUseID == "" || activateSkill == nil {
-			continue
-		}
-		name := loadCalls[msg.ToolUseID]
-		if name == "" || refired[name] {
-			continue
-		}
-		if strings.HasPrefix(msg.Content, "Skill loaded: ") {
+	if activateSkill != nil {
+		for _, p := range pairToolResults(messages) {
+			name := skillLoadName(messages[p.row].ToolCalls[p.call])
+			if name == "" || refired[name] || !strings.HasPrefix(messages[p.result].Content, "Skill loaded: ") {
+				continue
+			}
 			refired[name] = true
 			activateSkill(sessionID, name)
 			loadsReactivated++
@@ -502,22 +918,135 @@ func (m *Memory) reFireOnRestore(sessionID string, messages []Message,
 	}
 }
 
+// errNoRowUsageAdder is addRowUsage's answer for a store without
+// RowUsageAdder.
+var errNoRowUsageAdder = errors.New("the store cannot add usage to a row: it has no RowUsageAdder")
+
+// addRowUsage adds u to row seq of the session through the store's
+// RowUsageAdder. Agent.billOnLastRow calls it when a turn ends on an error
+// with cost that no row holds. A store without the operation answers
+// errNoRowUsageAdder.
+func (m *Memory) addRowUsage(ctx context.Context, sessionID string, seq int64, u Usage) error {
+	adder, ok := m.store.(RowUsageAdder)
+	if !ok {
+		return errNoRowUsageAdder
+	}
+	return adder.AddRowUsage(ctx, sessionID, seq, u)
+}
+
+// dropFoldedCalls removes, from the assistant rows of a session read from the
+// store, each tool call whose result row is stored folded. GetOrCreateSession
+// calls it on reload, before the rows are replayed.
+//
+// The in-loop fold keeps the last turns' words and removes their tool
+// traffic: in memory the kept assistant rows lose their calls
+// (foldSplitLocked), and in the store their results are flagged folded, but
+// the rows keep tool_calls_json. The reload read leaves folded rows out, so
+// without this step the compile gave each such call the synthetic "did not
+// complete" result, which tells the model to run again a call that ran. The
+// reload then sends what the live session sends.
+//
+// A call with no stored result (the process stopped before the result was
+// written) is kept: the compile gives it the synthetic result, which is the
+// re-run door. The extra read runs only when a loaded call has no loaded
+// result, and starts at the first such row. A read that fails leaves the rows
+// as they are and logs; the synthetic results then stand.
+func dropFoldedCalls(ctx context.Context, store SessionStorage, sessionID string, msgs []Message) []Message {
+	// Calls with no loaded result, paired by position (pairToolResults):
+	// tool-call IDs repeat (Gemini) or are empty (older Ollama), so a result
+	// answers one call, not every call that shares its ID.
+	answered := make(map[[2]int]bool)
+	for _, p := range pairToolResults(msgs) {
+		answered[[2]int{p.row, p.call}] = true
+	}
+	var lo int64 = math.MaxInt64
+	for i := range msgs {
+		if msgs[i].Role != "assistant" {
+			continue
+		}
+		for j := range msgs[i].ToolCalls {
+			if answered[[2]int{i, j}] {
+				continue
+			}
+			if seq, err := strconv.ParseInt(msgs[i].ID, 10, 64); err == nil && seq < lo {
+				lo = seq
+			}
+		}
+	}
+	if lo == math.MaxInt64 {
+		return msgs // every call has its result, or no row has a durable seq
+	}
+	rows, err := store.ListMessagesBySeqRange(ctx, sessionID, lo, math.MaxInt64)
+	if err != nil {
+		zap.L().Warn("reload: cannot read the folded results; calls without a loaded result are sent as not completed",
+			zap.String("session_id", sessionID), zap.Error(err))
+		return msgs
+	}
+	// The stored rows, folded ones included, paired the same way: a call is
+	// dropped when its own result is stored folded. Keyed by the assistant
+	// row's seq and the call's index, which are the same in msgs and rows.
+	type callKey struct {
+		seq  string
+		call int
+	}
+	folded := make(map[callKey]bool)
+	for _, p := range pairToolResults(rows) {
+		if rows[p.result].Folded {
+			folded[callKey{rows[p.row].ID, p.call}] = true
+		}
+	}
+	if len(folded) == 0 {
+		return msgs
+	}
+	out := make([]Message, len(msgs))
+	copy(out, msgs)
+	for i := range out {
+		if out[i].Role != "assistant" || len(out[i].ToolCalls) == 0 {
+			continue
+		}
+		var calls []ToolCall
+		changed := false
+		for j, c := range out[i].ToolCalls {
+			if folded[callKey{out[i].ID, j}] && !answered[[2]int{i, j}] {
+				changed = true
+				continue
+			}
+			calls = append(calls, c)
+		}
+		if changed {
+			out[i].ToolCalls = calls
+		}
+	}
+	return out
+}
+
 // loadSummary installs the newest 'fold' summary version from the snapshot
-// table (HLD §4.6, §8): rows are {"n","text"} JSON under snapshot_type='fold';
-// the renderer reads max(n).
+// table (HLD §4.6, §8).
 func (m *Memory) loadSummary(ctx context.Context, store SessionStorage, sessionID string, segMem *SegmentedMemory) {
 	if store == nil || segMem == nil {
 		return
 	}
-	snapshots, err := store.LoadMemorySnapshots(ctx, sessionID, "fold", 0)
+	n, text, err := newestFold(ctx, store, sessionID)
 	if err != nil {
 		m.logger.Warn("Failed to load summary versions",
 			zap.String("session_id", sessionID),
 			zap.Error(err))
 		return
 	}
-	bestN := 0
-	bestText := ""
+	if n > 0 {
+		segMem.setSummary(n, text)
+	}
+}
+
+// newestFold is a session's newest summary version: rows are {"n","text"}
+// JSON under snapshot_type='fold', and the newest is max(n). n is 0 when the
+// session never folded.
+func newestFold(ctx context.Context, store SessionStorage, sessionID string) (int, string, error) {
+	snapshots, err := store.LoadMemorySnapshots(ctx, sessionID, "fold", 0)
+	if err != nil {
+		return 0, "", err
+	}
+	bestN, bestText := 0, ""
 	for _, snap := range snapshots {
 		var v struct {
 			N    int    `json:"n"`
@@ -527,17 +1056,15 @@ func (m *Memory) loadSummary(ctx context.Context, store SessionStorage, sessionI
 			continue
 		}
 		if v.N > bestN {
-			bestN = v.N
-			bestText = v.Text
+			bestN, bestText = v.N, v.Text
 		}
 	}
-	if bestN > 0 {
-		segMem.setSummary(bestN, bestText)
-	}
+	return bestN, bestText, nil
 }
 
-// SetProtectedRecentTurns configures K — protected newest user turns (HLD
-// §5.1; config ProtectedRecentTurns) — for existing and future sessions.
+// SetProtectedRecentTurns configures K (config ProtectedRecentTurns) — the
+// recent turns of either role the in-loop fold keeps, the user turns the
+// pressure ladder starts from — for existing and future sessions.
 func (m *Memory) SetProtectedRecentTurns(k int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -629,9 +1156,6 @@ func (m *Memory) ensureSessionMemory(session *Session, sessionID string,
 		if m.thresholdBytes > 0 {
 			segMem.SetThreshold(m.thresholdBytes)
 		}
-		if len(m.offloadExemptTools) > 0 {
-			segMem.SetOffloadExemptTools(m.offloadExemptTools)
-		}
 		segMem.SetContextDebug(m.ctxDebug)
 		segMem.SetSkillDeactivationHook(m.skillDeactivation)
 		if m.protectedRecentTurns > 0 {
@@ -655,6 +1179,9 @@ func (m *Memory) DeleteSession(sessionID string) {
 	defer m.mu.Unlock()
 
 	delete(m.sessions, sessionID)
+	delete(m.turnPayloads, sessionID)
+	delete(m.reloadPending, sessionID)
+	delete(m.rowPending, sessionID)
 }
 
 // ListSessions returns all active sessions.
@@ -684,6 +1211,7 @@ func (m *Memory) ClearAll() {
 	defer m.mu.Unlock()
 
 	m.sessions = make(map[string]*Session)
+	m.turnPayloads = nil
 }
 
 // HasStore reports whether a persistent session store is configured. Every
@@ -699,7 +1227,166 @@ func (m *Memory) PersistSession(ctx context.Context, session *Session) error {
 	if m.store == nil {
 		return nil // No-op if no store configured
 	}
-	return m.store.SaveSession(ctx, session)
+	if m.isLoadPlaceholder(session) {
+		// The store failed to load this session, so the cached session is an
+		// empty stand-in: saving it would overwrite the stored row's name,
+		// context and totals. Its messages are still saved row by row; the
+		// next turn's ReloadPendingSession loads the real session again.
+		zap.L().Info("persist: the session was not loaded from the store; its row is left as stored",
+			zap.String("session_id", session.ID))
+		return nil
+	}
+	if err := m.store.SaveSession(ctx, session); err != nil {
+		return err
+	}
+	// A new session whose first save failed has its row now.
+	m.clearRowPending(session.ID)
+	return nil
+}
+
+// loadErrorMeansMissing asks the store whether a session it failed to load
+// exists at all. Only a definite "no row" makes the failure a missing session:
+// a session that exists, or a store that cannot answer, is a failed load.
+// On the SQLite store SessionExists counts rows of any owner, so another
+// user's session is a failed load here too. The Postgres store answers under
+// the caller's row security, so there another user's session reads as
+// missing; it is still never created over, because the row's id is taken
+// (CreateSessionIfAbsent and SaveSession insert nothing over it).
+func loadErrorMeansMissing(ctx context.Context, store SessionStorage, sessionID string) bool {
+	exists, err := store.SessionExists(ctx, sessionID)
+	return err == nil && !exists
+}
+
+// ensurePendingSessionRow creates the stored row of a cached session that has
+// none, in two cases. Agent.holdSessionLease calls it at every entry into the
+// conversation loop, with or without the execution log. With the log, the
+// lease row references the session row: without the row no turn could take
+// the lease, and the session stayed wedged. Without the log, the message rows
+// reference it: every message save of the turn failed on the foreign key, and
+// the turn's messages were never stored.
+//
+// A stand-in (an earlier load failed, reloadPending): a new session first
+// seen during an outage has no row, and no turn could retry the load
+// (ReloadPendingSession). The stand-in stays marked; the turn that then holds
+// the lease reloads the session and replaces the stand-in with the stored
+// one.
+//
+// A new session whose first save failed (rowPending): the session is real
+// and has no row. The mark is cleared when the row exists.
+//
+// Both cases ask the store with SessionExists, the cheap check, not with a
+// full load (the lease holder loads the session once, afterwards). A row
+// that exists is left alone. A store that cannot answer is left alone for a
+// stand-in (the lease attempt reports it) and is an error for a session
+// with no row. Only "no row" creates one, with
+// SessionRowCreator.CreateSessionIfAbsent when the store has it, so nothing
+// is written over a row. A store without it is saved with SaveSession, which
+// does write over a row; on that path only, the session is loaded first and
+// nothing is saved when it loads, so a SessionExists that wrongly answered
+// "no row" costs a load and not the stored session.
+//
+// On the SQLite store SessionExists counts rows of any owner, so an id that
+// another user owns is never taken as missing. The Postgres store answers
+// under the caller's row security: such an id reads as missing,
+// CreateSessionIfAbsent then inserts nothing (the id is taken), and the
+// lease table's policy refuses the lease. With the execution log, no turn
+// can run on the session meanwhile: none can hold its lease while its row is
+// missing.
+func (m *Memory) ensurePendingSessionRow(ctx context.Context, sessionID string) error {
+	m.mu.RLock()
+	pending := m.reloadPending[sessionID]
+	noRow := m.rowPending[sessionID]
+	cached := m.sessions[sessionID]
+	store := m.store
+	m.mu.RUnlock()
+	if (!pending && !noRow) || cached == nil || store == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Ask without the lock, as ReloadPendingSession does.
+	exists, err := store.SessionExists(ctx, sessionID)
+	if err != nil {
+		if noRow {
+			return fmt.Errorf("checking the row of session %s: %w", sessionID, err)
+		}
+		return nil // The store still cannot answer; the lease attempt reports it.
+	}
+	if exists {
+		m.clearRowPending(sessionID)
+		return nil // The row is there; the lease can be taken.
+	}
+	// Copy what the row needs under the lock: the session is shared.
+	m.mu.RLock()
+	row := &Session{
+		ID: cached.ID, AgentID: cached.AgentID, UserID: cached.UserID,
+		ParentSessionID: cached.ParentSessionID, Context: map[string]interface{}{},
+		CreatedAt: cached.CreatedAt, UpdatedAt: cached.UpdatedAt, Incarnation: cached.Incarnation,
+	}
+	m.mu.RUnlock()
+	logger := m.log()
+	if c, ok := store.(SessionRowCreator); ok {
+		created, err := c.CreateSessionIfAbsent(ctx, row)
+		if err != nil {
+			return fmt.Errorf("creating the row of session %s: %w", sessionID, err)
+		}
+		if created {
+			logger.Info("the store had no row for the session; created it before the session's next write",
+				zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
+		} else {
+			logger.Info("the session's row was already taken when the store was asked to create it; nothing was written before the session's next write",
+				zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
+		}
+		m.clearRowPending(sessionID)
+		return nil
+	}
+	// A store without CreateSessionIfAbsent: SaveSession writes over a row,
+	// and only SessionExists said there is none. An answer that is wrong (an
+	// embedder's store), or a row inserted since, would get this empty row
+	// saved over the stored session. So on this path the session is loaded
+	// first: a session that loads has a row, and nothing is saved.
+	if loaded, err := store.LoadSession(ctx, sessionID); err == nil && loaded != nil {
+		logger.Warn("the store answered that the session has no row, but it loads the session; nothing was written before the session's next write",
+			zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
+		m.clearRowPending(sessionID)
+		return nil
+	}
+	if err := store.SaveSession(ctx, row); err != nil {
+		return fmt.Errorf("creating the row of session %s: %w", sessionID, err)
+	}
+	logger.Info("the store had no row for the session; created it before the session's next write",
+		zap.String("session_id", sessionID), zap.Bool("load_pending", pending))
+	m.clearRowPending(sessionID)
+	return nil
+}
+
+// isLoadPlaceholder reports whether session is an empty stand-in created after
+// a failed load, which must never be saved over the stored row. It holds for
+// the object itself, cached or not: a turn can still hold a stand-in after the
+// recovered session replaced it in the cache.
+func (m *Memory) isLoadPlaceholder(session *Session) bool {
+	if session == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.standIns[weak.Make(session)]
+	return ok
+}
+
+// markStandInLocked records session as a stand-in and prunes the marks of
+// stand-ins nothing references any more. Must hold mu for writing.
+func (m *Memory) markStandInLocked(session *Session) {
+	if m.standIns == nil {
+		m.standIns = make(map[weak.Pointer[Session]]struct{})
+	}
+	for wp := range m.standIns {
+		if wp.Value() == nil {
+			delete(m.standIns, wp)
+		}
+	}
+	m.standIns[weak.Make(session)] = struct{}{}
 }
 
 // PersistMessage saves a message's durable row, once, applying the fixed write
@@ -711,11 +1398,7 @@ func (m *Memory) PersistSession(ctx context.Context, session *Session) error {
 // Write rules applied here (loom's single persist seam):
 //   - §4.1 truncation: every tool result row is bounded at the threshold,
 //     tail included (core cut backward to a rune boundary + normative tail).
-//   - §4.3 retrieval pairs are not persisted: query_tool_result entries are
-//     filtered from an assistant row's calls; tool rows whose tool_use_id
-//     matches a filtered entry are not persisted; an assistant message left
-//     with no text and no calls is not persisted. Both sides always — an
-//     orphaned pair breaks replay at the API.
+//   - an assistant message with no text and no calls is not persisted.
 func (m *Memory) PersistMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool) error {
 	if m.store == nil {
 		return nil // No-op if no store configured
@@ -725,20 +1408,12 @@ func (m *Memory) PersistMessage(ctx context.Context, sessionID string, msg *Mess
 
 	switch msg.Role {
 	case "assistant":
-		filtered := make([]types.ToolCall, 0, len(msg.ToolCalls))
-		for _, c := range msg.ToolCalls {
-			if c.Name == "query_tool_result" {
-				continue
-			}
-			filtered = append(filtered, c)
-		}
-		if msg.Content == "" && len(filtered) == 0 && len(msg.ContentBlocks) == 0 {
-			// §4.3: an assistant message left with no text and no calls is not
-			// persisted. In memory the message stays intact for the turn.
+		if msg.Content == "" && len(msg.ToolCalls) == 0 && len(msg.ContentBlocks) == 0 {
+			// An assistant message with no text and no calls is not persisted.
+			// In memory the message stays intact for the turn.
 			return nil
 		}
 		stored := *msg
-		stored.ToolCalls = filtered
 		// Thinking blocks never persist (signatures are turn-scoped replay
 		// material); the plain Thinking text rides the stored copy for
 		// display (thinking_content).
@@ -751,12 +1426,9 @@ func (m *Memory) PersistMessage(ctx context.Context, sessionID string, msg *Mess
 		return nil
 
 	case "tool":
-		if m.isRetrievalPairResult(sessionID, msg.ToolUseID) {
-			// §4.3: the result side of a filtered query_tool_result pair is not
-			// persisted; in memory the pair stays intact for the producing turn.
-			return nil
-		}
 		stored := *msg
+		// Snapshot spill + truncation (§4.1): persist is the last moment the
+		// full bytes exist — the stored row below IS the truncation.
 		stored.Content = truncateToolRowContent(stored.Content, threshold)
 		// The raw ToolResult record rides the row as tool_result_json; a payload
 		// copy above the threshold would defeat the §4.1 row bound, so it is
@@ -777,39 +1449,6 @@ func (m *Memory) PersistMessage(ctx context.Context, sessionID string, msg *Mess
 	default:
 		return m.store.SaveMessage(ctx, sessionID, msg, turnStart)
 	}
-}
-
-// isRetrievalPairResult reports whether the tool row identified by toolUseID is
-// the result side of a query_tool_result pair (§4.3). The pairing assistant
-// message is already in the session's in-memory history — calls persist after
-// their assistant row and within the producing turn.
-func (m *Memory) isRetrievalPairResult(sessionID, toolUseID string) bool {
-	if toolUseID == "" {
-		return false
-	}
-	m.mu.RLock()
-	session := m.sessions[sessionID]
-	m.mu.RUnlock()
-	if session == nil {
-		return false
-	}
-	var msgs []Message
-	if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
-		msgs = segMem.GetMessages()
-	} else {
-		msgs = session.GetMessages()
-	}
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != "assistant" {
-			continue
-		}
-		for _, c := range msgs[i].ToolCalls {
-			if c.ID == toolUseID {
-				return c.Name == "query_tool_result"
-			}
-		}
-	}
-	return false
 }
 
 // PersistToolExecution saves a tool execution to persistent storage if configured.
@@ -874,6 +1513,7 @@ func (m *Memory) SetCompressor(compressor MemoryCompressor) {
 	defer m.mu.Unlock()
 
 	m.compressor = compressor
+	m.modelGen++
 
 	// Inject into all existing sessions
 	for _, session := range m.sessions {
@@ -892,6 +1532,7 @@ func (m *Memory) SetLLMProvider(llm LLMProvider) {
 	defer m.mu.Unlock()
 
 	m.llmProvider = llm
+	m.modelGen++
 
 	// Inject into all existing sessions
 	for _, session := range m.sessions {
