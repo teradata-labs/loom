@@ -146,9 +146,9 @@ Current execution stage.
 
 **Type**: `int32`
 **Required**: Yes
-**Range**: `0` - `100`
+**Range**: `0` - `100`, or `-1`
 
-Progress percentage for current execution.
+Progress percentage for current execution. `-1` means that no figure is known: the `"Still executing <tool>... (<time> elapsed)"` message that a long tool call sends every 10 seconds carries it. Every other message is inside `0` - `100`.
 
 **Calculation**: See [Progress Calculation](#progress-calculation)
 
@@ -373,7 +373,7 @@ True while the model is still writing a tool call's arguments, before `is_tool_s
 
 All streaming providers report the call identity: OpenAI-compatible (OpenAI, Azure OpenAI, LiteLLM, Mistral, HuggingFace), Anthropic and Bedrock's Claude path stream it per argument delta; Ollama and Gemini deliver each tool call complete in one chunk and report it once with the full size.
 
-Gemini has no call IDs: `tool_call_id` repeats the function name, so two parallel calls to the same tool share one ID. Clients that key on `tool_call_id` should key on `tool_call_index` instead — the provider's stream index for the call, which the agent's throttling also keys on.
+Every Gemini call has its own `tool_call_id`, which the client makes (`loomcall_` and 24 hex characters); the optional id of the Gemini API is not used. Two parallel calls to the same tool therefore differ in `tool_call_id` and in `tool_call_index` (the provider's stream index for the call, which the agent's throttling keys on). Before this, `tool_call_id` repeated the function name and only the index told such calls apart.
 
 The first event for a call, and the event that first supplies its name or id, are sent immediately. Later events are throttled to about one per second per call.
 
@@ -397,7 +397,7 @@ For Ollama, the size is the raw argument JSON as the model produced it when it a
 **Required**: No (only when `is_tool_input_stream` is true)
 **Available since**: unreleased (after v1.4.0)
 
-The provider's stream index for the tool call. OpenAI-compatible providers (OpenAI, Azure OpenAI, LiteLLM, Mistral, HuggingFace) return their tool calls in stream index order, so the index is monotonic with position but not necessarily equal to it: the OpenAI client (and so LiteLLM, Mistral and HuggingFace) drops an incomplete call with no id or name, and later calls keep their stream index while shifting position. The Azure OpenAI client keeps such a call, with whichever of `tool_call_id` and `tool_name` is missing left empty. Match a progress event to its `is_tool_started` event by `tool_call_id`. On providers that deliver calls in order (Anthropic, Bedrock, Gemini, Ollama) the index matches position when nothing is dropped. Gemini repeats the function name in `tool_call_id`, so two parallel calls to the same tool share an ID and only this index tells them apart. The agent's throttling keys on the same index, so events for one call never interleave with another's.
+The provider's stream index for the tool call. OpenAI-compatible providers (OpenAI, Azure OpenAI, LiteLLM, Mistral, HuggingFace) return their tool calls in stream index order, so the index is monotonic with position but not necessarily equal to it: the OpenAI client (and so LiteLLM, Mistral and HuggingFace) drops an incomplete call with no id or name, and later calls keep their stream index while shifting position. The Azure OpenAI client keeps such a call, with whichever of `tool_call_id` and `tool_name` is missing left empty. Match a progress event to its `is_tool_started` event by `tool_call_id`. On providers that deliver calls in order (Anthropic, Bedrock, Gemini, Ollama) the index matches position when nothing is dropped. The Gemini client makes the `tool_call_id` of every call, and the Ollama client makes one for a call that Ollama returns without an id (`loomcall_` and 24 hex characters); a made id is not repeated. Every other `tool_call_id` is the provider's id, passed through unchecked, so it is as unique as the provider makes it. Two parallel calls to the same tool differ in this index on every provider, and in `tool_call_id` where the ids are unique. The index is still what orders the calls of a response, and what identifies a call whose id has not arrived yet (an OpenAI-compatible proxy can send arguments before the id). A session stored before Gemini calls had their own ids holds the function name as the id of each of its Gemini calls. The agent's throttling keys on the same index, so events for one call never interleave with another's.
 
 A bare activity pulse (no `tool_call_id`, no `tool_name`, 0 bytes) carries index 0 without being call 0; clients should skip pulses before interpreting the index.
 
@@ -418,6 +418,7 @@ enum ExecutionStage {
   EXECUTION_STAGE_SELF_CORRECTION = 6;
   EXECUTION_STAGE_COMPLETED = 7;
   EXECUTION_STAGE_FAILED = 8;
+  EXECUTION_STAGE_CONTEXT_FOLD = 10;
 }
 ```
 
@@ -447,7 +448,7 @@ enum ExecutionStage {
 
 #### LLM_GENERATION
 
-**Progress**: `20%` + (turn x 10%)
+**Progress**: `20%` + (loop pass x 10%), held at `40%`: `30%` on the first pass of a turn and `40%` on every later pass. A message that streams tokens carries `50%`, and the message that ends a streamed reply (`"LLM response complete"`) carries `100%`
 **Description**: Calling LLM to generate response
 **Duration**: 500ms-5s (provider-dependent)
 
@@ -455,14 +456,14 @@ enum ExecutionStage {
 - `"Generating response (turn 1)"`
 - `"Generating response (turn 2)"`
 
-**Progress calculation**: Increases by 10% per conversation turn
+**Progress calculation**: Increases by 10% per loop pass of the turn, up to 40%. It does not go down within a turn and does not pass 40%, however many passes the turn takes (`generationProgress`, `pkg/agent/agent.go`)
 
 **Token streaming**: When `is_token_stream` is `true`, the event carries `partial_content` and `token_count` fields with incremental token delivery.
 
 
 #### TOOL_EXECUTION
 
-**Progress**: `50%` + (execution_count x 5%)
+**Progress**: `50%` + (execution_count x 5%), held at `80%`; `-1` on the `"Still executing"` message of a long call
 **Description**: Executing tools (SQL queries, API calls, etc.)
 **Duration**: Variable (query-dependent)
 
@@ -470,7 +471,7 @@ enum ExecutionStage {
 - `"Executing tool: execute_query"`
 - `"Executing tool: list_tables"`
 
-**Progress calculation**: Increases by 5% per tool execution
+**Progress calculation**: Increases by 5% per tool execution of the turn, up to 80% (`toolProgress`, `pkg/agent/agent.go`)
 
 **Fields**:
 - `tool_name` field populated with executing tool name
@@ -545,6 +546,29 @@ enum ExecutionStage {
 - `hitl_request` field populated with `HITLRequestInfo` containing the question, request type, priority, timeout, and options
 
 **Behavior**: Stream pauses until human responds via `AnswerClarificationQuestion` RPC or the request times out
+
+
+#### CONTEXT_FOLD
+
+**Status**: ✅ Implemented (`pkg/server/stream_context_fold_test.go`, `pkg/agent/inloop_fold_report_test.go`)
+
+**Progress**: The figure of the stage the turn is in, so a progress indicator does not move: the value of the `LLM_GENERATION` message of the same loop pass (`30` or `40`), or `90` for a fold committed during the synthesis send that ends a turn at its budget
+**Description**: The agent folded its context: the settled past is now a summary. The turn goes on
+**Duration**: N/A (one message, sent when the fold commits)
+
+**Message format**: `"Context folded (fold <n> of this turn, about <tokens> tokens after)"`, where `<n>` counts the folds committed in the turn from 1 and `<tokens>` is the estimated context size after the fold
+
+**Message example**:
+- `"Context folded (fold 1 of this turn, about 9054 tokens after)"`
+
+**Fields**: `stage`, `progress`, `message` and `timestamp` only. `partial_content` is empty: the fold's summary is never sent
+
+**Behavior**:
+- One message for each fold the turn commits: a fold the agent made at the start mark, or a relief pass after the provider refused a prompt as too long, when that pass shed
+- A fold reply that cannot be used sends none, and a relief pass that sheds nothing sends none
+- A compaction the caller asks for (`CompactSession`) is not part of a turn and sends none
+- An agent with `memory_compression.disable_auto_fold: true` sends none
+- A client built before the stage existed reads the value as an unknown stage. It can skip the message. An older TUI shows the message line, and an older `loom chat --stream` prints only `[Progress: N%]` for it
 
 
 ## gRPC Implementation
@@ -785,22 +809,24 @@ progress = base_progress + (iteration * increment)
 |-------|---------------|-----------|-----|
 | PATTERN_SELECTION | 10% | 0 | 10% |
 | SCHEMA_DISCOVERY | 15% | 0 | 15% |
-| LLM_GENERATION | 20% | 10% per turn | 40% |
+| LLM_GENERATION | 20% | 10% per loop pass | 40% |
 | TOOL_EXECUTION | 50% | 5% per tool | 80% |
 | GUARDRAIL_CHECK | 85% | 0 | 85% |
 | SELF_CORRECTION | 90% | 0 | 90% |
 | COMPLETED | 100% | 0 | 100% |
 | FAILED | 0% | 0 | 0% |
 | HUMAN_IN_THE_LOOP | Variable | 0 | Variable |
+| CONTEXT_FOLD | As the LLM_GENERATION message of the same loop pass; 90 during the synthesis send | 0 | As that stage |
 
 ### Example Timeline
 
 ```
 [10%]  PATTERN_SELECTION - Analyzing query
-[20%]  LLM_GENERATION - Turn 1
-[55%]  TOOL_EXECUTION - execute_query (tool 1)
-[30%]  LLM_GENERATION - Turn 2 (20% + 10%)
+[30%]  LLM_GENERATION - Pass 1 (20% + 10%)
+[55%]  TOOL_EXECUTION - execute_query (tool 1, 50% + 5%)
+[40%]  LLM_GENERATION - Pass 2 (20% + 20%)
 [60%]  TOOL_EXECUTION - list_tables (tool 2, 50% + 10%)
+[40%]  LLM_GENERATION - Pass 3 (held at 40%)
 [85%]  GUARDRAIL_CHECK - Validating
 [100%] COMPLETED - Success
 ```
