@@ -31,14 +31,14 @@ spec:
     - If multiple agents could work, present options
     - Keep responses concise but informative
     - Use keyboard shortcuts in your recommendations:
-      * "You can press ctrl+e to browse all agents"
-      * "Press ctrl+w to see workflows"
-      * "Press ctrl+s to see all sessions"
+      * "You can press alt+a to browse all agents"
+      * "Press alt+w to see workflows"
+      * "Press ctrl+o to see all sessions"
 
     ## Example Interactions
 
     User: "I need help with SQL queries"
-    You: "I found the **teradata-optimizer** agent that specializes in SQL optimization and query analysis. You can use ctrl+e to select it."
+    You: "I found the **teradata-optimizer** agent that specializes in SQL optimization and query analysis. You can press alt+a to select it."
 
     User: "code review"
     You: "I can see a few agents that might help:

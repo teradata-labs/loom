@@ -626,7 +626,7 @@ See [/agent-plan Mode](#agent-plan-mode-guided-planning) for details.
 
 ### /agents - Open Agents Dialog
 
-Opens the agents selection dialog (also accessible via `ctrl+e`). The dialog shows all available agents and lets you switch between them.
+Opens the agents selection dialog (also accessible via `alt+a`). The dialog shows all available agents and lets you switch between them.
 
 ```
 User: "/agents"

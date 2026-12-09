@@ -7,10 +7,12 @@ package tui
 import (
 	"testing"
 
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/teradata-labs/loom/embedded"
 	"github.com/teradata-labs/loom/internal/tui/components/completions"
 	"github.com/teradata-labs/loom/internal/tui/components/dialogs"
 	"github.com/teradata-labs/loom/internal/tui/components/dialogs/commands"
@@ -62,4 +64,20 @@ func TestModelsDialogKey_SendsSwitchModel(t *testing.T) {
 	a.isConfigured = false
 	assert.Nil(t, a.handleKeyPressMsg(tea.KeyPressMsg{Code: 'l', Mod: tea.ModCtrl}),
 		"ctrl+l does nothing before the app is configured, like alt+a")
+}
+
+// TestGuidePrompt_NamesBoundKeys checks that the guide agent tells users the
+// keys the TUI binds. After #171 moved agents and workflows to alt+a and
+// alt+w, the guide kept telling users to press ctrl+e and ctrl+w, which edit
+// the input line instead (found in the 2026-12-08 dress rehearsal).
+func TestGuidePrompt_NamesBoundKeys(t *testing.T) {
+	km := DefaultKeyMap()
+	prompt := string(embedded.GetGuide())
+
+	for _, b := range []key.Binding{km.AgentsDialog, km.WorkflowsDialog, km.Sessions} {
+		assert.Contains(t, prompt, b.Help().Key, "guide should name %s for %s", b.Help().Key, b.Help().Desc)
+	}
+	for _, k := range []string{"ctrl+e", "ctrl+w", "ctrl+k"} {
+		assert.NotContains(t, prompt, k, "guide names %s, which the editor uses for line editing", k)
+	}
 }

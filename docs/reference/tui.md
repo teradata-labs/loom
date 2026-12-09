@@ -58,11 +58,11 @@ loom --tls --tls-ca-file /path/to/ca.crt
 | `Ctrl+C` / `Ctrl+Q` | Quit |
 | `Ctrl+D` | Toggle details panel |
 | `Ctrl+N` | New session |
-| `Ctrl+E` | Open agents dialog |
-| `Ctrl+W` | Open workflows dialog |
+| `Alt+A` | Open agents dialog |
+| `Alt+W` | Open workflows dialog |
 | `Ctrl+F` | Add file attachment |
 | `Ctrl+G` / `Ctrl+/` | Toggle help |
-| `Ctrl+K` / `Ctrl+P` | Open command palette |
+| `Ctrl+P` | Open command palette |
 | `↑` / `↓` | Scroll chat history |
 | `PgUp` / `PgDn` | Scroll page up/down |
 | `Home` / `End` | Scroll to top/bottom |
@@ -146,8 +146,8 @@ Available agents (3):
 - **Syntax Highlighting**: Colored output for user/agent messages
 - **Help System**: Built-in help with keybinding reference
 - **Timestamps**: Message timestamps for all interactions
-- **Agent Switching**: Switch agents via dialog (`Ctrl+E`) or `/agents` command
-- **Workflow Support**: Open workflows dialog via `Ctrl+W` or `/workflows` command
+- **Agent Switching**: Switch agents via dialog (`Alt+A`) or `/agents` command
+- **Workflow Support**: Open workflows dialog via `Alt+W` or `/workflows` command
 - **Model Switching**: Switch LLM model/provider via command palette or `/model` command
 - **File Attachments**: Add file attachments via `Ctrl+F` or file picker
 - **Multiline Input**: Insert newlines with `Shift+Enter` / `Ctrl+J`
@@ -263,7 +263,7 @@ loom --thread sql-optimizer
 loom --thread sql-optimizer-abc123
 ```
 
-**Agent Switching**: Use `Ctrl+E` or `/agents` command to open the agents dialog at any time.
+**Agent Switching**: Use `Alt+A` or `/agents` command to open the agents dialog at any time.
 
 
 ### Session Management
@@ -299,12 +299,13 @@ loom --thread sql-optimizer --session sess_abc123def456
 |-----|--------|-------------|
 | `Ctrl+C` / `Ctrl+Q` | Quit | Exit TUI (opens quit dialog) |
 | `Ctrl+G` / `Ctrl+/` | Toggle Help | Show/hide help bar |
-| `Ctrl+K` / `Ctrl+P` | Commands | Open command palette |
+| `Ctrl+P` | Commands | Open command palette |
 | `Ctrl+D` | Toggle Details | Show/hide detail panel (chat page) |
 | `Ctrl+N` | New Session | Clear session and start fresh |
 | `Ctrl+O` / `Ctrl+S` | Switch Sessions | Open session switcher |
-| `Ctrl+E` | Agents | Open agents dialog |
-| `Ctrl+W` | Workflows | Open workflows dialog |
+| `Alt+A` | Agents | Open agents dialog |
+| `Alt+W` | Workflows | Open workflows dialog |
+| `Ctrl+L` | Switch Model | Open the model/provider switcher (same as `/model`) |
 | `Ctrl+F` | Add Attachment | Open file picker for attachments |
 | `Ctrl+Z` | Suspend | Suspend TUI process |
 

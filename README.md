@@ -248,7 +248,7 @@ The terminal UI (`loom`) is built on [Bubbletea](https://github.com/charmbracele
 - **Multi-agent colors** (6 predefined + golden-ratio generation for 50+ agents)
 - **Streaming** with animated progress, tool execution states, cost tracking
 
-**Shortcuts**: `ctrl+e` agents | `ctrl+w` workflows | `ctrl+p` command palette | `ctrl+o` sessions | `ctrl+n` new session
+**Shortcuts**: `alt+a` agents | `alt+w` workflows | `ctrl+p` command palette | `ctrl+o` sessions | `ctrl+n` new session
 
 ---
 

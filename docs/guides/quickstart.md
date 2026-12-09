@@ -258,10 +258,11 @@ ollama serve
 |-----|--------|
 | `Ctrl+C` or `Ctrl+Q` | Quit |
 | `Ctrl+G` or `Ctrl+/` | Help / more info |
-| `Ctrl+K` or `Ctrl+P` | Command palette |
+| `Ctrl+P` | Command palette |
 | `Ctrl+O` or `Ctrl+S` | Sessions |
-| `Ctrl+E` | Agents dialog |
-| `Ctrl+W` | Workflows dialog |
+| `Alt+A` | Agents dialog |
+| `Alt+W` | Workflows dialog |
+| `Ctrl+L` | Switch model |
 | `Ctrl+Z` | Suspend |
 
 ### Chat Shortcuts

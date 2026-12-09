@@ -33,19 +33,19 @@ The Guide:
 There are three ways to select an agent in the TUI:
 
 1. **Ask the Guide**: Natural language query → Guide suggests agents via clarification dialog
-2. **Keyboard Shortcut** (`ctrl+e`): Opens agent selection modal with fuzzy search
+2. **Keyboard Shortcut** (`alt+a`): Opens agent selection modal with fuzzy search
 3. **Sidebar Navigation**: Click "Weaver" in the sidebar to switch to weaver agent
 
 ### Workflow Selection
 
 Workflows (multi-agent orchestrations) can be selected via:
 
-1. **Keyboard Shortcut** (`ctrl+w`): Opens workflow selection modal with fuzzy search
+1. **Keyboard Shortcut** (`alt+w`): Opens workflow selection modal with fuzzy search
 2. **Slash Command**: Type `/workflows` in the editor and press enter
 
 Workflow format: `workflow-name:sub-agent-name` (e.g., `dnd-campaign-workflow:session-planner`)
 
-> **Note**: Workflow coordinators are excluded from the agent modal (`ctrl+e`). Use `ctrl+w` to browse workflows.
+> **Note**: Workflow coordinators are excluded from the agent modal (`alt+a`). Use `alt+w` to browse workflows.
 
 ## Keyboard Shortcuts
 
@@ -54,9 +54,9 @@ Workflow format: `workflow-name:sub-agent-name` (e.g., `dnd-campaign-workflow:se
 | Shortcut | Action | Description |
 |----------|--------|-------------|
 | `ctrl+c` or `ctrl+q` | Quit | Exit the TUI |
-| `ctrl+e` | Agents | Open agent selection modal with fuzzy search |
-| `ctrl+w` | Workflows | Open workflow selection modal |
-| `ctrl+k` or `ctrl+p` | Commands | Open command palette |
+| `alt+a` | Agents | Open agent selection modal with fuzzy search |
+| `alt+w` | Workflows | Open workflow selection modal |
+| `ctrl+p` | Commands | Open command palette |
 | `ctrl+o` or `ctrl+s` | Sessions | Open session switcher |
 | `ctrl+g` or `ctrl+/` | Help | Show more keyboard shortcuts |
 | `ctrl+z` | Suspend | Suspend TUI (Unix systems) |
@@ -168,7 +168,7 @@ When weaver creates a new agent, the TUI automatically switches to it:
 
 **Total wait time**: 200ms initial + up to 300ms retries = max 500ms
 
-**If auto-switch fails**: Warning message suggests using `ctrl+e` to manually select the agent.
+**If auto-switch fails**: Warning message suggests using `alt+a` to manually select the agent.
 
 ## Session Persistence
 
@@ -185,21 +185,21 @@ Each agent maintains its own conversation session:
 loom
 > "Show me SQL agents"
 
-# Switch to weaver (ctrl+e or sidebar)
+# Switch to weaver (alt+a or sidebar)
 # Previous guide conversation is saved
 
 # Switch back to guide
 # Guide conversation is restored exactly where you left off
 ```
 
-## Agent Selection Modal (ctrl+e)
+## Agent Selection Modal (alt+a)
 
 **Features:**
 - Fuzzy search by agent name or description
 - Filters out: weaver, guide, workflow coordinators, sub-agents
 - Shows only regular agents
 - Keyboard navigation (up/down/enter/esc)
-- Toggle: Press `ctrl+e` again to close
+- Toggle: Press `alt+a` again to close
 
 **Display Format:**
 ```
@@ -215,7 +215,7 @@ loom
 └─────────────────────────────────────┘
 ```
 
-## Workflow Selection Modal (ctrl+w)
+## Workflow Selection Modal (alt+w)
 
 **Features:**
 - Shows workflow coordinators with sub-agent counts
@@ -305,7 +305,7 @@ The available models are configured in your `looms.yaml` provider pool. Loom sup
 - Provider pool: Configured in `looms.yaml`, switchable at runtime via `ctrl+l`
 - Provider diversity: Mix and match providers in the same conversation
 
-## Command Palette (ctrl+k or ctrl+p)
+## Command Palette (ctrl+p)
 
 Quick access to TUI actions:
 
@@ -333,8 +333,8 @@ Don't remember agent names? Just launch `loom` and ask the Guide:
 ### 2. Use Keyboard Shortcuts
 
 Faster workflow with keyboard-first navigation:
-- `ctrl+e` to quickly switch agents
-- `ctrl+w` to browse workflows
+- `alt+a` to quickly switch agents
+- `alt+w` to browse workflows
 - `tab` to cycle focus between editor, chat, and sidebar
 
 ### 3. Leverage Fuzzy Search
@@ -354,7 +354,7 @@ No need to save or manage sessions manually:
 
 When creating agents with weaver, no manual action needed:
 - Weaver creates agent → TUI switches automatically
-- If it doesn't switch, wait a moment or use `ctrl+e` to select manually
+- If it doesn't switch, wait a moment or use `alt+a` to select manually
 
 ### 6. Compact Mode for Small Terminals
 
@@ -388,13 +388,13 @@ looms serve
 
 **Problem**: Weaver creates an agent, but auto-switch doesn't happen.
 
-**Solution**: Wait a few seconds for hot-reload, or manually select with `ctrl+e`.
+**Solution**: Wait a few seconds for hot-reload, or manually select with `alt+a`.
 
 **Why**: File system watcher may have a delay. Auto-switch retries 3 times (500ms total).
 
 ### Keyboard Shortcuts Not Working
 
-**Problem**: `ctrl+e`, `ctrl+w`, or other shortcuts don't respond.
+**Problem**: `alt+a`, `alt+w`, or other shortcuts don't respond.
 
 **Possible Causes:**
 1. Terminal doesn't support keyboard enhancements (older terminals)
@@ -408,19 +408,19 @@ looms serve
 
 ### Modal Search Not Finding Agent
 
-**Problem**: Fuzzy search in `ctrl+e` modal doesn't show expected agent.
+**Problem**: Fuzzy search in `alt+a` modal doesn't show expected agent.
 
 **Check:**
 1. Agent file exists in `$LOOM_DATA_DIR/agents/`
 2. Agent YAML is valid (check server logs)
-3. Agent is not a workflow coordinator (use `ctrl+w` instead)
+3. Agent is not a workflow coordinator (use `alt+w` instead)
 4. File watcher has detected the agent (restart server if needed)
 
 ### Sidebar Navigation Stuck
 
 **Problem**: Can't navigate past certain sidebar section.
 
-**Solution**: Use mouse to click desired section, or press `ctrl+e` for direct agent selection.
+**Solution**: Use mouse to click desired section, or press `alt+a` for direct agent selection.
 
 ## Advanced Usage
 
@@ -447,13 +447,13 @@ Create specialized agents via weaver, then use workflows to orchestrate them:
 
 1. Create agents: "Create a schema analyzer" → "Create a query optimizer"
 2. Create workflow: "Create a workflow that uses schema-analyzer and query-optimizer"
-3. Select workflow: `ctrl+w` → Select your new workflow
+3. Select workflow: `alt+w` → Select your new workflow
 
 ### Pattern Development Workflow
 
 1. Switch to weaver: Click "Weaver" in sidebar
 2. Create pattern-aware agent: "Create an agent that uses SQL optimization patterns"
-3. Test agent: Switch to new agent via `ctrl+e`, verify it calls `load_pattern` for the referenced patterns
+3. Test agent: Switch to new agent via `alt+a`, verify it calls `load_pattern` for the referenced patterns
 
 ## Keyboard Shortcut Reference Card
 
@@ -464,8 +464,8 @@ Print this for quick reference:
 │                    LOOM TUI SHORTCUTS                       │
 ├─────────────────────────────────────────────────────────────┤
 │ GLOBAL                                                      │
-│  ctrl+e       Agents       │  ctrl+w       Workflows        │
-│  ctrl+k       Commands     │  ctrl+o       Sessions         │
+│  alt+a        Agents       │  alt+w        Workflows        │
+│  ctrl+p       Commands     │  ctrl+o       Sessions         │
 │  ctrl+g       Help         │  ctrl+c       Quit             │
 ├─────────────────────────────────────────────────────────────┤
 │ CHAT                                                        │
