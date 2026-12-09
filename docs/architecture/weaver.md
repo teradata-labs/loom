@@ -248,7 +248,7 @@ if agentID != "weaver" && agentID != "guide" {
 **Legacy Actions** (require `type` parameter: `agent`, `workflow`, or `skill`):
 - `read`: Read existing configuration
 - `list`: List all agents, workflows, or skills
-- `validate`: Validate YAML content
+- `validate`: Check YAML without writing it. Pass the YAML as `content`, or pass `name` to check a saved config of that `type` (`content` wins when both are given)
 - `delete`: Remove configuration
 
 **Scaffolding Actions** (presets and templates):

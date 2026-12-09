@@ -149,10 +149,13 @@ func (t *AgentManagementTool) InputSchema() *shuttle.JSONSchema {
 			"type": shuttle.NewStringSchema(
 				"Resource kind for read/list/validate/delete: 'agent', 'workflow', or 'skill'.",
 			).WithEnum("agent", "workflow", "skill"),
+			"content": shuttle.NewStringSchema(
+				"YAML to check (for validate). Or give name to check a saved one.",
+			),
 
 			// apply_preset-specific.
 			"preset": shuttle.NewStringSchema(
-				"Preset id for apply_preset. One of: personal_assistant, research_analyst, teradata_analyst, creative_writer, ui_specialist, task_automator, quick_chat, coordinator.",
+				"Preset id for apply_preset.",
 			).WithEnum(
 				"personal_assistant", "research_analyst", "teradata_analyst",
 				"creative_writer", "ui_specialist", "task_automator",
@@ -525,43 +528,9 @@ func (t *AgentManagementTool) executeRead(ctx context.Context, configType string
 		}, nil
 	}
 
-	// Determine target directory
-	var dir string
-	if configType == "agent" {
-		dir = config.GetLoomSubDir("agents")
-	} else if configType == "skill" {
-		dir = config.GetLoomSubDir("skills")
-	} else {
-		dir = config.GetLoomSubDir("workflows")
-	}
-
-	// Construct file path: name must be one plain file name in dir.
-	filePath, perr := configPath(dir, name)
-	if perr != nil {
-		return invalidConfigName(perr, start), nil
-	}
-
-	// Read file - path validated and restricted to $LOOM_DATA_DIR/agents/, $LOOM_DATA_DIR/skills/, or $LOOM_DATA_DIR/workflows/
-	content, err := os.ReadFile(filePath) // #nosec G304 -- Path is validated and sanitized above
-	if err != nil {
-		if os.IsNotExist(err) {
-			return &shuttle.Result{
-				Success: false,
-				Error: &shuttle.Error{
-					Code:    "FILE_NOT_FOUND",
-					Message: fmt.Sprintf("%s not found: %s", configType, filePath),
-				},
-				ExecutionTimeMs: time.Since(start).Milliseconds(),
-			}, nil
-		}
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:    "READ_ERROR",
-				Message: fmt.Sprintf("failed to read file: %v", err),
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+	filePath, content, fail := readSavedConfig(configType, name, start)
+	if fail != nil {
+		return fail, nil
 	}
 
 	return &shuttle.Result{
@@ -571,23 +540,63 @@ func (t *AgentManagementTool) executeRead(ctx context.Context, configType string
 			"type":    configType,
 			"name":    name,
 			"path":    filePath,
-			"content": string(content),
+			"content": content,
 		},
 		ExecutionTimeMs: time.Since(start).Milliseconds(),
 	}, nil
 }
 
+// configTypeDir returns the folder that holds configs of one type:
+// $LOOM_DATA_DIR/agents, /skills or /workflows.
+func configTypeDir(configType string) string {
+	switch configType {
+	case "agent":
+		return config.GetLoomSubDir("agents")
+	case "skill":
+		return config.GetLoomSubDir("skills")
+	default:
+		return config.GetLoomSubDir("workflows")
+	}
+}
+
+// readSavedConfig reads the saved config called name from the folder for
+// configType. On failure it returns the tool result to send back instead.
+func readSavedConfig(configType, name string, start time.Time) (string, string, *shuttle.Result) {
+	// name must be one plain file name in the folder.
+	filePath, perr := configPath(configTypeDir(configType), name)
+	if perr != nil {
+		return "", "", invalidConfigName(perr, start)
+	}
+
+	// Path validated and restricted to $LOOM_DATA_DIR/agents/, skills/ or workflows/.
+	content, err := os.ReadFile(filePath) // #nosec G304 -- Path is validated and sanitized above
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", "", &shuttle.Result{
+				Success: false,
+				Error: &shuttle.Error{
+					Code:    "FILE_NOT_FOUND",
+					Message: fmt.Sprintf("%s not found: %s", configType, filePath),
+				},
+				ExecutionTimeMs: time.Since(start).Milliseconds(),
+			}
+		}
+		return "", "", &shuttle.Result{
+			Success: false,
+			Error: &shuttle.Error{
+				Code:    "READ_ERROR",
+				Message: fmt.Sprintf("failed to read file: %v", err),
+			},
+			ExecutionTimeMs: time.Since(start).Milliseconds(),
+		}
+	}
+	return filePath, string(content), nil
+}
+
 // executeList lists all agents or workflows.
 func (t *AgentManagementTool) executeList(ctx context.Context, configType string, params map[string]interface{}, start time.Time) (*shuttle.Result, error) {
 	// Determine target directory
-	var dir string
-	if configType == "agent" {
-		dir = config.GetLoomSubDir("agents")
-	} else if configType == "skill" {
-		dir = config.GetLoomSubDir("skills")
-	} else {
-		dir = config.GetLoomSubDir("workflows")
-	}
+	dir := configTypeDir(configType)
 
 	// Read directory
 	entries, err := os.ReadDir(dir)
@@ -651,33 +660,51 @@ func (t *AgentManagementTool) executeList(ctx context.Context, configType string
 	}, nil
 }
 
-// executeValidate validates YAML content without writing to disk.
+// executeValidate validates YAML content, or a saved config named by name,
+// without writing to disk.
 func (t *AgentManagementTool) executeValidate(ctx context.Context, configType string, params map[string]interface{}, start time.Time) (*shuttle.Result, error) {
-	content, ok := params["content"].(string)
-	if !ok || content == "" {
-		return &shuttle.Result{
-			Success: false,
-			Error: &shuttle.Error{
-				Code:    "INVALID_PARAMS",
-				Message: "content parameter is required for validate action",
-			},
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}, nil
+	// validate takes either YAML text (content) or the name of a saved
+	// config, which it reads the way read does. content wins when both are
+	// given, so a draft can be checked before it overwrites the saved file.
+	content, _ := params["content"].(string)
+	name, _ := params["name"].(string)
+	var filePath string
+	if content == "" {
+		if name == "" {
+			return &shuttle.Result{
+				Success: false,
+				Error: &shuttle.Error{
+					Code:    "INVALID_PARAMS",
+					Message: "validate needs content (the YAML to check) or name (a saved " + configType + " to check)",
+				},
+				ExecutionTimeMs: time.Since(start).Milliseconds(),
+			}, nil
+		}
+		var fail *shuttle.Result
+		filePath, content, fail = readSavedConfig(configType, name, start)
+		if fail != nil {
+			return fail, nil
+		}
 	}
 
-	// Validate YAML content
 	validationResult := validation.ValidateYAMLContent(content, "")
 
+	data := map[string]interface{}{
+		"action":     "validate",
+		"type":       configType,
+		"valid":      validationResult.Valid,
+		"validation": validationResult.FormatForWeaver(),
+		"errors":     validationResult.Errors,
+		"warnings":   validationResult.Warnings,
+	}
+	if filePath != "" {
+		data["name"] = name
+		data["path"] = filePath
+	}
+
 	return &shuttle.Result{
-		Success: validationResult.Valid,
-		Data: map[string]interface{}{
-			"action":     "validate",
-			"type":       configType,
-			"valid":      validationResult.Valid,
-			"validation": validationResult.FormatForWeaver(),
-			"errors":     validationResult.Errors,
-			"warnings":   validationResult.Warnings,
-		},
+		Success:         validationResult.Valid,
+		Data:            data,
 		ExecutionTimeMs: time.Since(start).Milliseconds(),
 	}, nil
 }
@@ -697,14 +724,7 @@ func (t *AgentManagementTool) executeDelete(ctx context.Context, configType stri
 	}
 
 	// Determine target directory
-	var dir string
-	if configType == "agent" {
-		dir = config.GetLoomSubDir("agents")
-	} else if configType == "skill" {
-		dir = config.GetLoomSubDir("skills")
-	} else {
-		dir = config.GetLoomSubDir("workflows")
-	}
+	dir := configTypeDir(configType)
 
 	// Construct file path: name must be one plain file name in dir.
 	filePath, perr := configPath(dir, name)
