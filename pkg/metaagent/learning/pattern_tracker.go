@@ -142,7 +142,10 @@ func (t *PatternEffectivenessTracker) Start(ctx context.Context) error {
 }
 
 // Stop gracefully stops the background goroutine and flushes remaining data.
-// Blocks until all pending data is flushed to database.
+// Blocks until all pending data is flushed to database. That includes the
+// usage of a background flush that failed: it is back in the buffer, and the
+// final flush writes it. When the final flush fails, Stop returns its error
+// and the usage is not stored.
 func (t *PatternEffectivenessTracker) Stop(ctx context.Context) error {
 	t.mu.Lock()
 	if !t.started {
@@ -301,11 +304,18 @@ func (t *PatternEffectivenessTracker) flushLoop() {
 // The background loop calls it on every tick and Stop calls it once more after
 // the loop has ended. Flushes run one at a time: a call that starts while
 // another flush is in flight waits for that flush to commit or fail, then
-// writes what is in the buffer. When flush returns nil, no usage recorded
-// before the call is left in the buffer or in an open transaction. If ctx
-// ends while the call waits for the flush in flight, flush returns the
-// context's error and leaves the buffer as it is.
-func (t *PatternEffectivenessTracker) flush(ctx context.Context) error {
+// writes what is in the buffer.
+//
+// A flush that fails puts the usage it took back into the buffer and returns
+// the error, so the next flush writes that usage again. When flush returns
+// nil, every usage recorded before the call is committed. Metrics go to the
+// MessageBus after the commit, for committed rows only. If ctx ends while the
+// call waits for the flush in flight, flush returns the context's error and
+// leaves the buffer as it is.
+//
+// Limit: while every flush fails, the buffer keeps one entry for each
+// pattern, variant, agent and window that was used, with no cap.
+func (t *PatternEffectivenessTracker) flush(ctx context.Context) (err error) {
 	ctx, span := t.tracer.StartSpan(ctx, "metaagent.learning.pattern_tracker.flush")
 	defer t.tracer.EndSpan(span)
 
@@ -329,6 +339,14 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) error {
 		span.Status = observability.Status{Code: observability.StatusOK, Message: "No data to flush"}
 		return nil
 	}
+
+	// A failed flush gives back what it took. This runs before the deferred
+	// release of flushSem, so the flush that waits finds the usage in the buffer.
+	defer func() {
+		if err != nil {
+			t.restoreBuffer(snapshot)
+		}
+	}()
 
 	// Begin transaction for batch insert
 	tx, err := t.db.BeginTx(ctx, nil)
@@ -359,6 +377,7 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) error {
 
 	// Insert all buffered stats
 	recordsWritten := 0
+	written := make([]writtenMetric, 0, len(snapshot))
 	for _, stats := range snapshot {
 		// Calculate success rate
 		successRate := 0.0
@@ -444,14 +463,12 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) error {
 		}
 
 		recordsWritten++
-
-		// Publish to MessageBus if available
-		if t.bus != nil {
-			if err := t.publishMetric(ctx, stats, successRate, avgCost, avgLatency); err != nil {
-				// Log error but don't fail the flush
-				span.RecordError(err)
-			}
-		}
+		written = append(written, writtenMetric{
+			stats:       stats,
+			successRate: successRate,
+			avgCost:     avgCost,
+			avgLatency:  avgLatency,
+		})
 	}
 
 	// Commit transaction
@@ -460,11 +477,73 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) error {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
+	// Publish to MessageBus if available. Only now: a subscriber must not
+	// get a metric for a row that a failed commit did not store, and a flush
+	// that is tried again must not publish the same row twice.
+	if t.bus != nil {
+		for _, m := range written {
+			if err := t.publishMetric(ctx, m.stats, m.successRate, m.avgCost, m.avgLatency); err != nil {
+				// Log error but don't fail the flush
+				span.RecordError(err)
+			}
+		}
+	}
+
 	span.SetAttribute("records_written", recordsWritten)
 	span.Status = observability.Status{Code: observability.StatusOK, Message: "Flush completed"}
 	t.tracer.RecordMetric("metaagent.pattern_tracker.records_flushed", float64(recordsWritten), nil)
 
 	return nil
+}
+
+// writtenMetric is one row that flush wrote in its transaction, kept until
+// the commit so that flush can publish it afterwards.
+type writtenMetric struct {
+	stats       *patternStats
+	successRate float64
+	avgCost     float64
+	avgLatency  int64
+}
+
+// restoreBuffer puts the usage that a failed flush took back into the buffer.
+// flush calls it while it still holds flushSem, so no other flush has taken
+// the buffer in between. An entry that RecordUsage created for the same key
+// during the flush is merged into the older one.
+func (t *PatternEffectivenessTracker) restoreBuffer(snapshot map[string]*patternStats) {
+	t.bufferMu.Lock()
+	defer t.bufferMu.Unlock()
+
+	for key, taken := range snapshot {
+		if recorded, exists := t.buffer[key]; exists {
+			taken.merge(recorded)
+		}
+		t.buffer[key] = taken
+	}
+}
+
+// merge adds the usage in later to s. Both hold the same pattern, variant,
+// agent and window, and s is the older one: the values that the first usage of
+// a window sets (domain, LLM provider and model) stay those of s, as they
+// would in a buffer that no flush had taken.
+func (s *patternStats) merge(later *patternStats) {
+	s.TotalUsages += later.TotalUsages
+	s.SuccessCount += later.SuccessCount
+	s.FailureCount += later.FailureCount
+	s.TotalCostUSD += later.TotalCostUSD
+	s.TotalLatencyMS += later.TotalLatencyMS
+	for errorType, count := range later.ErrorTypes {
+		s.ErrorTypes[errorType] += count
+	}
+
+	s.JudgeEvaluationsCount += later.JudgeEvaluationsCount
+	s.JudgePassCount += later.JudgePassCount
+	s.JudgeTotalScore += later.JudgeTotalScore
+	for criterion, score := range later.JudgeCriterionScores {
+		s.JudgeCriterionScores[criterion] += score
+	}
+	for criterion, count := range later.JudgeCriterionCounts {
+		s.JudgeCriterionCounts[criterion] += count
+	}
 }
 
 // publishMetric publishes an aggregated metric to the MessageBus.

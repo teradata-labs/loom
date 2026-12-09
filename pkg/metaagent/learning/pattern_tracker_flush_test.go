@@ -17,7 +17,9 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -28,6 +30,8 @@ import (
 	"github.com/stretchr/testify/require"
 	_ "github.com/teradata-labs/loom/internal/sqlitedriver"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/communication"
 	"github.com/teradata-labs/loom/pkg/observability"
 )
 
@@ -41,11 +45,13 @@ type commitGate struct {
 }
 
 // commitHold is one armed stop. The commit that takes it closes reached,
-// then waits for release.
+// then waits for release. When err is set, the commit then rolls the
+// transaction back and returns err, as a commit that the database refused.
 type commitHold struct {
 	reached chan struct{}
 	release chan struct{}
 	once    sync.Once
+	err     error // written before release is closed, read after
 }
 
 // holdNextCommit arms the gate: the next commit on the database stops before
@@ -56,6 +62,12 @@ func (g *commitGate) holdNextCommit() *commitHold {
 	g.next = h
 	g.mu.Unlock()
 	return h
+}
+
+// failNextCommit makes the next commit on the database fail with err, without
+// a stop.
+func (g *commitGate) failNextCommit(err error) {
+	g.holdNextCommit().letGoFailing(err)
 }
 
 // take hands the armed stop to the commit that calls it, and disarms the gate.
@@ -77,9 +89,18 @@ func (h *commitHold) isReached() bool {
 	}
 }
 
-// letGo lets the stopped commit continue. It is safe to call more than once.
+// letGo lets the stopped commit continue. It is safe to call more than once;
+// the first call of letGo or letGoFailing decides.
 func (h *commitHold) letGo() {
 	h.once.Do(func() { close(h.release) })
+}
+
+// letGoFailing lets the stopped commit continue and fail with err.
+func (h *commitHold) letGoFailing(err error) {
+	h.once.Do(func() {
+		h.err = err
+		close(h.release)
+	})
 }
 
 // gatedConnector opens connections of the wrapped driver and puts the gate in
@@ -130,6 +151,10 @@ func (tx *gatedTx) Commit() error {
 	if h := tx.gate.take(); h != nil {
 		close(h.reached)
 		<-h.release
+		if h.err != nil {
+			_ = tx.Tx.Rollback()
+			return h.err
+		}
 	}
 	return tx.Tx.Commit()
 }
@@ -168,6 +193,9 @@ func committedUsages(t *testing.T, db *sql.DB) int {
 	return total
 }
 
+// errCommitRefused stands for a commit that the database refused.
+var errCommitRefused = errors.New("commit refused by the test's gate")
+
 // recordOneUsage records one usage of the same pattern, variant and agent.
 func recordOneUsage(tracker *PatternEffectivenessTracker) {
 	tracker.RecordUsage(context.Background(), "sql.joins.optimize", "control", "sql", "agent-1",
@@ -191,23 +219,26 @@ func recordOneUsage(tracker *PatternEffectivenessTracker) {
 func TestPatternEffectivenessTracker_WaitsForFlushInFlight(t *testing.T) {
 	const flushInterval = 100 * time.Millisecond
 
+	explicitFlush := func(ctx context.Context, tracker *PatternEffectivenessTracker) error {
+		return tracker.flush(ctx)
+	}
+	stop := func(ctx context.Context, tracker *PatternEffectivenessTracker) error {
+		return tracker.Stop(ctx)
+	}
+
 	tests := []struct {
 		name string
 		// second is the call that runs while the loop's flush is in flight.
 		second func(ctx context.Context, tracker *PatternEffectivenessTracker) error
+		// inFlightFails makes the loop's commit fail when it is let go. The
+		// loop has no caller to give the error to, so the second call must
+		// write the usage: it is the first caller that can report on it.
+		inFlightFails bool
 	}{
-		{
-			name: "explicit flush",
-			second: func(ctx context.Context, tracker *PatternEffectivenessTracker) error {
-				return tracker.flush(ctx)
-			},
-		},
-		{
-			name: "stop",
-			second: func(ctx context.Context, tracker *PatternEffectivenessTracker) error {
-				return tracker.Stop(ctx)
-			},
-		},
+		{name: "explicit flush", second: explicitFlush},
+		{name: "stop", second: stop},
+		{name: "explicit flush, the flush in flight fails", second: explicitFlush, inFlightFails: true},
+		{name: "stop, the flush in flight fails", second: stop, inFlightFails: true},
 	}
 
 	for _, tt := range tests {
@@ -243,7 +274,11 @@ func TestPatternEffectivenessTracker_WaitsForFlushInFlight(t *testing.T) {
 				}
 				committedAtReturn := committedUsages(t, db)
 
-				hold.letGo()
+				if tt.inFlightFails {
+					hold.letGoFailing(errCommitRefused)
+				} else {
+					hold.letGo()
+				}
 				if !returnedEarly {
 					earlyErr = <-done
 				}
@@ -253,7 +288,7 @@ func TestPatternEffectivenessTracker_WaitsForFlushInFlight(t *testing.T) {
 				assert.False(t, returnedEarly,
 					"the call returned success while the flush in flight had not committed the usage recorded before it (committed usages at return: %d, want 1)",
 					committedAtReturn)
-				assert.Equal(t, 1, committedUsages(t, db), "the usage must be committed once both flushes are done")
+				assert.Equal(t, 1, committedUsages(t, db), "the usage must be committed once both calls are done")
 			})
 		})
 	}
@@ -299,4 +334,272 @@ func TestPatternEffectivenessTracker_FlushWaitEndsWithContext(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, 1, committedUsages(t, db), "the flush in flight must commit after the waiter gave up")
 	})
+}
+
+// storedUsage is the row of pattern_effectiveness for one pattern.
+type storedUsage struct {
+	totalUsages, successCount, failureCount int
+	avgCostUSD                              float64
+	avgLatencyMS                            int64
+	errorTypes                              map[string]int
+	judgePassRate, judgeAvgScore            sql.NullFloat64
+	judgeCriterionScores                    map[string]float64
+	llmModel                                string
+}
+
+// readStoredUsage reads the only row of patternName. It fails the test when
+// the pattern has no row or more than one.
+func readStoredUsage(t *testing.T, db *sql.DB, patternName string) storedUsage {
+	t.Helper()
+	var rows int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM pattern_effectiveness WHERE pattern_name = ?", patternName).Scan(&rows),
+		"count the rows of %s", patternName)
+	require.Equal(t, 1, rows, "%s must have one row", patternName)
+
+	var (
+		u              storedUsage
+		errorTypesJSON string
+		criterionJSON  sql.NullString
+	)
+	require.NoError(t, db.QueryRow(`
+		SELECT total_usages, success_count, failure_count, avg_cost_usd, avg_latency_ms,
+		       error_types_json, judge_pass_rate, judge_avg_score, judge_criterion_scores_json, llm_model
+		FROM pattern_effectiveness WHERE pattern_name = ?`, patternName).
+		Scan(&u.totalUsages, &u.successCount, &u.failureCount, &u.avgCostUSD, &u.avgLatencyMS,
+			&errorTypesJSON, &u.judgePassRate, &u.judgeAvgScore, &criterionJSON, &u.llmModel),
+		"read the row of %s", patternName)
+	require.NoError(t, json.Unmarshal([]byte(errorTypesJSON), &u.errorTypes), "decode error_types_json")
+	if criterionJSON.Valid {
+		require.NoError(t, json.Unmarshal([]byte(criterionJSON.String), &u.judgeCriterionScores),
+			"decode judge_criterion_scores_json")
+	}
+	return u
+}
+
+// A flush that fails must not drop the usage it took. The usage goes back to
+// the buffer, the caller gets the error, and the next flush writes it together
+// with the usage recorded after the failure.
+func TestPatternEffectivenessTracker_FailedFlushKeepsUsage(t *testing.T) {
+	tests := []struct {
+		name string
+		// breakStore makes the next flush fail; repair undoes it.
+		breakStore func(t *testing.T, db *sql.DB, gate *commitGate)
+		repair     func(t *testing.T, db *sql.DB)
+		// wantErr, when set, is the error the failed flush must wrap.
+		wantErr error
+	}{
+		{
+			name:       "commit fails",
+			breakStore: func(_ *testing.T, _ *sql.DB, gate *commitGate) { gate.failNextCommit(errCommitRefused) },
+			repair:     func(*testing.T, *sql.DB) {},
+			wantErr:    errCommitRefused,
+		},
+		{
+			name: "insert statement fails",
+			breakStore: func(t *testing.T, db *sql.DB, _ *commitGate) {
+				_, err := db.Exec("ALTER TABLE pattern_effectiveness RENAME TO pattern_effectiveness_away")
+				require.NoError(t, err, "move the table away")
+			},
+			repair: func(t *testing.T, db *sql.DB) {
+				_, err := db.Exec("ALTER TABLE pattern_effectiveness_away RENAME TO pattern_effectiveness")
+				require.NoError(t, err, "move the table back")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, gate := openGatedTrackerDB(t)
+			tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+
+			tracker.RecordUsage(ctx, "sql.joins.optimize", "control", "sql", "agent-1",
+				false, 0.01, 100*time.Millisecond, "timeout", "anthropic", "claude-3", nil)
+
+			tt.breakStore(t, db, gate)
+			err := tracker.flush(ctx)
+			require.Error(t, err, "the flush must report the failed write")
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr, "the flush must wrap the store's error")
+			}
+			tt.repair(t, db)
+			require.Equal(t, 0, committedUsages(t, db), "the failed flush must commit nothing")
+
+			tracker.RecordUsage(ctx, "sql.joins.optimize", "control", "sql", "agent-1",
+				true, 0.01, 100*time.Millisecond, "", "anthropic", "claude-3",
+				&loomv1.EvaluateResponse{Passed: true, FinalScore: 90})
+
+			require.NoError(t, tracker.flush(ctx), "the next flush must succeed")
+
+			got := readStoredUsage(t, db, "sql.joins.optimize")
+			assert.Equal(t, 2, got.totalUsages, "the row must hold the usage of the failed flush and the later one")
+			assert.Equal(t, 1, got.successCount, "success count")
+			assert.Equal(t, 1, got.failureCount, "failure count")
+			assert.Equal(t, map[string]int{"timeout": 1}, got.errorTypes, "error types of the failed flush's usage")
+			assert.True(t, got.judgePassRate.Valid, "the judge result recorded after the failure must be stored")
+		})
+	}
+}
+
+// A usage recorded while a flush is in flight goes to a new buffer entry. When
+// that flush fails, the usage it took is merged with the new entry, and the
+// values that the first usage of a window sets (the LLM model here) stay those
+// of the first usage.
+func TestPatternEffectivenessTracker_FailedFlushMergesWithUsageRecordedMeanwhile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		db, gate := openGatedTrackerDB(t)
+		tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+
+		tracker.RecordUsage(ctx, "sql.joins.optimize", "control", "sql", "agent-1",
+			false, 0.01, 100*time.Millisecond, "timeout", "anthropic", "first-model",
+			&loomv1.EvaluateResponse{Passed: false, FinalScore: 60, DimensionScores: map[string]float64{"safety": 0.6}})
+
+		hold := gate.holdNextCommit()
+		t.Cleanup(hold.letGo)
+		done := make(chan error, 1)
+		go func() { done <- tracker.flush(ctx) }()
+		synctest.Wait()
+		require.True(t, hold.isReached(), "the flush must be stopped at its commit")
+
+		// Recorded while the flush is in flight: the same key, and another pattern.
+		tracker.RecordUsage(ctx, "sql.joins.optimize", "control", "sql", "agent-1",
+			false, 0.03, 300*time.Millisecond, "timeout", "anthropic", "later-model",
+			&loomv1.EvaluateResponse{Passed: true, FinalScore: 80, DimensionScores: map[string]float64{"safety": 0.8}})
+		tracker.RecordUsage(ctx, "sql.window.rank", "control", "sql", "agent-1",
+			true, 0.01, 100*time.Millisecond, "", "anthropic", "later-model", nil)
+
+		hold.letGoFailing(errCommitRefused)
+		require.ErrorIs(t, <-done, errCommitRefused, "the flush must report the refused commit")
+		require.Equal(t, 0, committedUsages(t, db), "the failed flush must commit nothing")
+
+		require.NoError(t, tracker.flush(ctx), "the next flush must succeed")
+
+		joins := readStoredUsage(t, db, "sql.joins.optimize")
+		assert.Equal(t, 2, joins.totalUsages, "the usage of the failed flush and the one recorded meanwhile")
+		assert.Equal(t, 2, joins.failureCount, "failure count")
+		assert.Equal(t, map[string]int{"timeout": 2}, joins.errorTypes, "error types are summed")
+		assert.InDelta(t, 0.02, joins.avgCostUSD, 1e-9, "the average cost is over both usages")
+		assert.Equal(t, int64(200), joins.avgLatencyMS, "the average latency is over both usages")
+		assert.InDelta(t, 0.5, joins.judgePassRate.Float64, 1e-9, "the judge pass rate is over both evaluations")
+		assert.InDelta(t, 70.0, joins.judgeAvgScore.Float64, 1e-9, "the judge score is over both evaluations")
+		assert.InDelta(t, 0.7, joins.judgeCriterionScores["safety"], 1e-9, "the criterion score is over both evaluations")
+		assert.Equal(t, "first-model", joins.llmModel, "the first usage of the window sets the model")
+
+		rank := readStoredUsage(t, db, "sql.window.rank")
+		assert.Equal(t, 1, rank.totalUsages, "the pattern recorded meanwhile")
+	})
+}
+
+// A metric goes to the MessageBus only for a row that is committed. A failed
+// flush publishes nothing, and the retry publishes the row once.
+func TestPatternEffectivenessTracker_PublishesOnlyCommittedMetrics(t *testing.T) {
+	ctx := context.Background()
+	db, gate := openGatedTrackerDB(t)
+	bus := communication.NewMessageBus(nil, nil, nil, nil)
+	t.Cleanup(func() { _ = bus.Close() })
+	tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), bus, time.Hour, time.Hour)
+
+	sub, err := bus.Subscribe(ctx, "test-subscriber", "meta.pattern.effectiveness", nil, 10)
+	require.NoError(t, err, "subscribe to the metrics topic")
+
+	recordOneUsage(tracker)
+
+	gate.failNextCommit(errCommitRefused)
+	require.ErrorIs(t, tracker.flush(ctx), errCommitRefused, "the flush must report the refused commit")
+	assert.Equal(t, 0, len(sub.Channel), "a flush that committed nothing must publish nothing")
+
+	require.NoError(t, tracker.flush(ctx), "the next flush must succeed")
+	require.Len(t, sub.Channel, 1, "the committed row must be published once")
+	msg := <-sub.Channel
+	var metric loomv1.PatternMetric
+	require.NoError(t, json.Unmarshal(msg.Payload.GetValue(), &metric), "decode the published metric")
+	assert.Equal(t, int32(1), metric.TotalUsages, "the published metric is the committed row")
+}
+
+// Stop gives its caller the error of a final flush that failed.
+func TestPatternEffectivenessTracker_StopReportsFailedFinalFlush(t *testing.T) {
+	ctx := context.Background()
+	db, gate := openGatedTrackerDB(t)
+	tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+	require.NoError(t, tracker.Start(ctx), "start the background loop")
+
+	recordOneUsage(tracker)
+
+	gate.failNextCommit(errCommitRefused)
+	require.ErrorIs(t, tracker.Stop(ctx), errCommitRefused, "Stop must report the failed final flush")
+	assert.Equal(t, 0, committedUsages(t, db), "the failed flush must commit nothing")
+}
+
+// Recorders and flushes run at the same time, and some commits fail. Every
+// usage must be stored exactly once. Each usage has its own pattern name, so
+// each row is written by one successful flush; run under -race.
+//
+// Every flusher arms a failure before its first flush (and before every
+// second one after it), and a flush with an empty buffer does not commit. The
+// first commit of the test therefore always fails, with usage in it.
+func TestPatternEffectivenessTracker_ConcurrentRecordAndFlush(t *testing.T) {
+	const (
+		recorders       = 8
+		usagesPerRecord = 50
+		flushers        = 4
+	)
+
+	ctx := context.Background()
+	db, gate := openGatedTrackerDB(t)
+	tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+
+	recording := make(chan struct{})
+	var recordWG sync.WaitGroup
+	for r := range recorders {
+		recordWG.Add(1)
+		go func() {
+			defer recordWG.Done()
+			for u := range usagesPerRecord {
+				tracker.RecordUsage(ctx, fmt.Sprintf("pattern-%d-%d", r, u), "control", "sql", "agent-1",
+					true, 0.01, time.Millisecond, "", "anthropic", "claude-3", nil)
+			}
+		}()
+	}
+
+	var flushWG sync.WaitGroup
+	unexpected := make(chan error, flushers)
+	for range flushers {
+		flushWG.Add(1)
+		go func() {
+			defer flushWG.Done()
+			for pass := 1; ; pass++ {
+				select {
+				case <-recording:
+					return
+				default:
+				}
+				if pass%2 == 1 {
+					gate.failNextCommit(errCommitRefused)
+				}
+				if err := tracker.flush(ctx); err != nil && !errors.Is(err, errCommitRefused) {
+					unexpected <- err
+					return
+				}
+			}
+		}()
+	}
+
+	recordWG.Wait()
+	close(recording)
+	flushWG.Wait()
+	close(unexpected)
+	for err := range unexpected {
+		require.NoError(t, err, "a flush failed with an error the test did not inject")
+	}
+
+	// A failure that a flusher armed and no commit took is still armed.
+	_ = gate.take()
+	require.NoError(t, tracker.flush(ctx), "the last flush must succeed")
+
+	var rows, usages int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*), COALESCE(SUM(total_usages), 0) FROM pattern_effectiveness").Scan(&rows, &usages),
+		"read the stored rows")
+	assert.Equal(t, recorders*usagesPerRecord, rows, "every usage must have its row")
+	assert.Equal(t, recorders*usagesPerRecord, usages, "every usage must be stored once")
 }

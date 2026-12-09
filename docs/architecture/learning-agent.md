@@ -382,6 +382,9 @@ type PatternEffectivenessTracker struct {
     buffer   map[string]*patternStats
     bufferMu sync.RWMutex
 
+    // One flush at a time (a channel, so that a wait ends with the context)
+    flushSem chan struct{}
+
     // Background goroutine control
     stopChan chan struct{}
     wg       sync.WaitGroup
@@ -409,6 +412,12 @@ func (t *PatternEffectivenessTracker) RecordUsage(
     // ... accumulate into buffer map keyed by "pattern:variant:agent:window_start"
 }
 ```
+
+**Flush** (`flush`, unexported): the background loop calls it every `flushInterval`, and `Stop` calls it once more after the loop has ended.
+- Flushes run one at a time. A flush that starts while another is in flight waits for it to commit or fail, or until its context ends.
+- A flush that fails returns the error and puts the usage it took back into the buffer, merged with the usage recorded in the meantime. The next flush writes it again. `Stop` returns the error of a final flush that failed; that usage is then not stored.
+- Metrics go to the MessageBus after the commit, for committed rows only.
+- Limit: while every flush fails, the buffer keeps one entry for each pattern, variant, agent and window that was used. It has no cap.
 
 **Recommendation Logic** (implemented in `pkg/metaagent/learning/learning_agent.go:1713`):
 ```go
