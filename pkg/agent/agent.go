@@ -3011,6 +3011,22 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 			"max_tool_executions": a.config.MaxToolExecutions,
 		})
 
+		// The model answered but its record did not land: the tool calls must
+		// not run. All three record-result sites end the turn through this one
+		// closure so the failure is NAMED the same way everywhere — the span
+		// event + warn a failed call gets, then the error that stops the turn.
+		stopOnRecordErr := func(recErr error) error {
+			span.AddEvent("turn.llm_result_record_failed", map[string]interface{}{
+				"turn":  turnCount,
+				"error": recErr.Error(),
+			})
+			zap.L().Warn("failed to record llm_call_result; ending the turn before its tool calls",
+				zap.String("session_id", session.ID),
+				zap.Int("step", thisStep),
+				zap.Error(recErr))
+			return recErr
+		}
+
 		// Build messages for LLM (will use segmented memory if configured).
 		messages := session.GetMessages()
 
@@ -3267,16 +3283,8 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 			if err == nil {
 				if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
 					// The model answered but its record did not land: the tool
-					// calls must not run. Name it the way a failed call is named below.
-					span.AddEvent("turn.llm_result_record_failed", map[string]interface{}{
-						"turn":  turnCount,
-						"error": recErr.Error(),
-					})
-					zap.L().Warn("failed to record llm_call_result; ending the turn before its tool calls",
-						zap.String("session_id", session.ID),
-						zap.Int("step", thisStep),
-						zap.Error(recErr))
-					return nil, recErr
+					// calls must not run.
+					return nil, stopOnRecordErr(recErr)
 				}
 			}
 		}
@@ -3311,16 +3319,8 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 				if err == nil {
 					if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
 						// The model answered but its record did not land: the tool
-						// calls must not run. Name it the way a failed call is named below.
-						span.AddEvent("turn.llm_result_record_failed", map[string]interface{}{
-							"turn":  turnCount,
-							"error": recErr.Error(),
-						})
-						zap.L().Warn("failed to record llm_call_result; ending the turn before its tool calls",
-							zap.String("session_id", session.ID),
-							zap.Int("step", thisStep),
-							zap.Error(recErr))
-						return nil, recErr
+						// calls must not run.
+						return nil, stopOnRecordErr(recErr)
 					}
 				}
 				// Still refused, and the step in flight has results: they are
@@ -3342,7 +3342,7 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 							llmResp, err = sendChat(tools)
 							if err == nil {
 								if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
-									return nil, recErr
+									return nil, stopOnRecordErr(recErr)
 								}
 							}
 						}
