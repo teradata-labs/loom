@@ -323,16 +323,32 @@ vet:
 lint:
     golangci-lint run ./...
 
+# NUL-separated Go files the fmt recipes cover: tracked and untracked files
+# git does not ignore, outside vendor/, gen/ and third_party/ (CI's gofmt step
+# excludes the same three). Listing through git keeps out ignored paths such
+# as .claude/worktrees/, where agent worktrees of other branches live: `find .`
+# walked into them, so fmt-check failed on their files and fmt rewrote them.
+_go-files:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git ls-files -z --cached --others --exclude-standard -- '*.go' \
+        ':(exclude)vendor/' ':(exclude)gen/' ':(exclude)third_party/' |
+    while IFS= read -r -d '' f; do
+        [ -f "$f" ] && printf '%s\0' "$f"   # skip tracked files deleted in the worktree
+    done
+
 # Format code
 fmt:
-    find . -name '*.go' -not -path './vendor/*' -not -path './gen/*' -not -path './third_party/*' -exec gofmt -s -w {} +
-    find . -name '*.go' -not -path './vendor/*' -not -path './gen/*' -not -path './third_party/*' -exec goimports -w {} +
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just _go-files | xargs -0 gofmt -s -w
+    just _go-files | xargs -0 goimports -w
 
 # Check code formatting (fails if unformatted files exist)
 fmt-check:
     #!/usr/bin/env bash
     set -euo pipefail
-    unformatted=$(find . -name '*.go' -not -path './vendor/*' -not -path './gen/*' -not -path './third_party/*' -exec gofmt -l {} +)
+    unformatted=$(just _go-files | xargs -0 gofmt -l)
     if [ -n "$unformatted" ]; then
         echo "The following files need formatting:"
         echo "$unformatted"
