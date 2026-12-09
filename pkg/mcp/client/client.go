@@ -56,6 +56,12 @@ type Client struct {
 	nextID    int64
 	pending   map[string]chan *protocol.Response
 	pendingMu sync.RWMutex
+	// abandoned holds the IDs of requests this client gave up on (caller
+	// cancellation, a cancelled subscription) while their pending slot was
+	// dropped. The server may still answer one; MCP says the side that
+	// cancelled ignores that answer, so handleResponse logs it at debug
+	// rather than warning about an unknown request. Guarded by pendingMu.
+	abandoned abandonedIDs
 
 	// Tool cache. toolHeaderParams holds the validated x-mcp-header
 	// annotations per tool, refreshed together with tools by ListTools.
@@ -581,9 +587,15 @@ func (c *Client) dispatchAndWait(ctx context.Context, req *protocol.Request) (*p
 	// (a select default does not protect a send on a closed channel). Without
 	// the close, a late response lands in the orphaned channel's buffer and
 	// is collected with it; the only receiver has already returned.
+	answered := false
 	defer func() {
 		c.pendingMu.Lock()
 		delete(c.pending, reqIDStr)
+		if !answered {
+			// Given up on (cancelled, or the send failed): a late answer
+			// from the server is expected, not an unknown request.
+			c.abandoned.add(reqIDStr)
+		}
 		c.pendingMu.Unlock()
 	}()
 
@@ -617,6 +629,7 @@ func (c *Client) dispatchAndWait(ctx context.Context, req *protocol.Request) (*p
 			zap.String("method", req.Method))
 		return nil, ctx.Err()
 	case resp := <-respChan:
+		answered = true
 		c.logger.Debug("Received response",
 			zap.String("method", req.Method),
 			zap.String("id", reqIDStr))
@@ -706,10 +719,17 @@ func (c *Client) receiveLoop() {
 func (c *Client) handleResponse(resp *protocol.Response) {
 	reqIDStr := resp.ID.String()
 
-	c.pendingMu.RLock()
+	c.pendingMu.Lock()
 	respChan, exists := c.pending[reqIDStr]
-	c.pendingMu.RUnlock()
+	wasAbandoned := !exists && c.abandoned.take(reqIDStr)
+	c.pendingMu.Unlock()
 
+	if wasAbandoned {
+		// MCP cancellation: the sender of a cancellation ignores any
+		// response that arrives for the request afterwards.
+		c.logger.Debug("ignored response to a request the client gave up on", zap.String("id", reqIDStr))
+		return
+	}
 	if !exists {
 		c.logger.Warn("received response for unknown request", zap.String("id", reqIDStr))
 		return

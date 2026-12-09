@@ -124,7 +124,7 @@ func (c *Client) Subscribe(ctx context.Context, filter protocol.NotificationFilt
 	c.pending[subID] = respChan
 	c.pendingMu.Unlock()
 
-	cleanup := func(endErr error) {
+	cleanup := func(endErr error, abandoned bool) {
 		// The terminal error is published before anything externally visible
 		// closes: a consumer that observes the closed Notifications channel
 		// (or Done) must never read Err() == nil for an abnormal end.
@@ -140,13 +140,18 @@ func (c *Client) Subscribe(ctx context.Context, filter protocol.NotificationFilt
 		c.subsMu.Unlock()
 		c.pendingMu.Lock()
 		delete(c.pending, subID)
+		if abandoned {
+			// The server may still close the listen request after our
+			// notifications/cancelled; that answer is expected.
+			c.abandoned.add(subID)
+		}
 		c.pendingMu.Unlock()
 		close(sub.done)
 	}
 
 	ctx = transport.WithExtraHeaders(ctx, map[string]string{"MCP-Protocol-Version": version})
 	if err := c.transport.Send(ctx, reqJSON); err != nil {
-		cleanup(err)
+		cleanup(err, true)
 		return nil, fmt.Errorf("failed to open subscriptions/listen: %w", err)
 	}
 
@@ -164,11 +169,11 @@ func (c *Client) Subscribe(ctx context.Context, filter protocol.NotificationFilt
 				c.logger.Warn("subscription ended abnormally",
 					zap.String("subscription_id", subID),
 					zap.String("error", resp.Error.Error()))
-				cleanup(adaptResponseError(resp.Error))
+				cleanup(adaptResponseError(resp.Error), false)
 				return
 			}
 			c.logger.Debug("subscription closed gracefully", zap.String("subscription_id", subID))
-			cleanup(nil)
+			cleanup(nil, false)
 		case <-ctx.Done():
 			// Caller cancellation must reach the server, not just local
 			// state. On Streamable HTTP the request context's cancellation
@@ -176,11 +181,11 @@ func (c *Client) Subscribe(ctx context.Context, filter protocol.NotificationFilt
 			// cancellation signal; on other transports (stdio) the protocol
 			// requires notifications/cancelled naming the listen request.
 			c.cancelSubscriptionUpstream(req.ID)
-			cleanup(ctx.Err())
+			cleanup(ctx.Err(), true)
 		case <-c.ctx.Done():
 			// Client shutdown tears the whole transport down; no
 			// per-subscription cancellation is needed.
-			cleanup(c.ctx.Err())
+			cleanup(c.ctx.Err(), true)
 		}
 	}()
 

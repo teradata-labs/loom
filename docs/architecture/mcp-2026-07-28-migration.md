@@ -170,6 +170,8 @@ A new `Subscribe` method opens the single long-lived POST whose response stream 
 
 A dropped `subscriptions/listen` stream is re-opened with backoff. There is no resumption; missed notifications are reconciled by refetching the affected list, which the `ttlMs` freshness hints make cheap.
 
+When the client gives up on a request (the caller's context ends, or a subscription is cancelled and `notifications/cancelled` sent on stdio), it remembers the request's ID, up to the 256 most recent. A response the server sends for one of those IDs afterwards is dropped with a debug log, as the cancellation rules say the sender of a cancellation should. Only a response to an ID the client never sent, or one already answered, is logged as a warning ("received response for unknown request").
+
 ### 4.4 Ping and health
 
 `Client.Ping` becomes legacy-gated. On stateless connections, connection health is a transport property (an HTTP request either completes or fails), so the manager's health checks issue a lightweight `tools/list` bounded by `ttlMs` caching, or simply drop protocol-level health checking for HTTP transports.
