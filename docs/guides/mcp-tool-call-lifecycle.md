@@ -1,10 +1,10 @@
-# MCP Tool-Call Lifecycle: Park-and-Wake and Session-Handle Auto-Release
+# MCP Tool-Call Lifecycle: Park-and-Wake, Session-Handle Auto-Release and Argument Coercion
 
 **Version**: v1.4.0
 **Status**: ✅ Implemented
 
-Two runtime behaviors of Loom's MCP tool adapter that manage the lifecycle of
-a tool call beyond the single request/response exchange:
+Runtime behaviors of Loom's MCP tool adapter that manage a tool call beyond
+the single request/response exchange:
 
 - **Park-and-wake** (issue #343): a failed tool call that links a resource
   waits for that resource to update, then retries — one agent-visible call
@@ -12,9 +12,14 @@ a tool call beyond the single request/response exchange:
 - **Session-handle auto-release** (issue #345): session handles minted by MCP
   tools during a conversation are released by the runtime when the
   conversation ends, instead of relying on the agent to clean up.
+- **Argument coercion**: a quoted scalar the model sends (`"true"`, `"10"`)
+  where the tool's schema declares a boolean, integer or number is converted
+  before the call, instead of failing schema validation and costing a retry.
 
-Both behaviors are conventions the **server opts into**. A server that does
-not follow either convention sees exactly the pre-existing behavior.
+Park-and-wake and auto-release are conventions the **server opts into**. A
+server that does not follow either convention sees exactly the pre-existing
+behavior. Argument coercion applies to every MCP tool and changes only values
+that would otherwise fail the tool's own schema.
 
 ## Table of Contents
 
@@ -27,6 +32,7 @@ not follow either convention sees exactly the pre-existing behavior.
   - [The Convention (Schema-Gated)](#the-convention-schema-gated)
   - [Release Semantics](#release-semantics)
   - [Scope: Per Chat, Not Per Session](#scope-per-chat-not-per-session)
+- [Argument Coercion](#argument-coercion)
 - [Observability](#observability)
 - [Limitations](#limitations)
 
@@ -171,6 +177,31 @@ session-end hook, which does not exist yet.
 Workflow paths and direct executor use do not plant a collector, so their
 behavior is unchanged: no tracking, no auto-release.
 
+## Argument Coercion
+
+Models sometimes quote scalars: `{"express": "true", "max_rows": "10"}` for a
+schema that declares `express` a `boolean` and `max_rows` an `integer`. The
+MCP client validates arguments against the tool's schema, so such a call
+failed with `Invalid type. Expected: boolean, given: string` and the agent
+had to retry. In a 2026-12-08 demo rehearsal (Claude Opus 5.5 on Bedrock,
+Teradata MCP server), three of seven calls in one turn failed this way.
+
+Before each call the adapter converts a string argument when **all** of
+these hold:
+
+- The tool's schema declares the property with exactly one non-null type
+  (`"integer"`, or `["integer", "null"]`). `anyOf`/`oneOf`, untyped `enum`s
+  and multi-type unions are left alone.
+- That type is `boolean`, `integer` or `number`.
+- The string is an unambiguous spelling of it: `true`/`false` (any case,
+  surrounding spaces ignored) for `boolean`, a base-10 integer for
+  `integer`, a finite decimal number for `number`.
+
+Anything else (`"yes"`, `"10.5"` for an integer, `"Inf"`) reaches the
+server unchanged, so the server's own error still explains it. Properties
+of nested objects are converted the same way. The model's argument map is
+not modified; only the values sent on the wire change.
+
 ## Observability
 
 The adapter logs every lifecycle event with `server`, `tool`, and (for
@@ -180,6 +211,8 @@ releases) `handle` fields:
   with `uri` and `budget`), every retry outcome, and every park exit with
   its reason (budget exhausted, subscription declined, stream ended,
   context cancelled).
+- Every coerced call, at debug level (`Coerced quoted scalar arguments to
+  their schema types`, with `params` naming the converted arguments).
 - Every release attempt outcome: success (`session handle auto-released at
   conversation end`), failure (best-effort warning), and every skip with
   the reason (no release property; required fields beyond the release

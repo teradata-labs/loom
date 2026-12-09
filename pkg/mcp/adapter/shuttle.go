@@ -301,6 +301,17 @@ func (a *MCPToolAdapter) Execute(ctx context.Context, params map[string]interfac
 	// lenient servers silently drop.
 	restoredParams := a.restoreParameterNames(params)
 
+	// Quoted scalars ("true", "10") where the schema wants a boolean or an
+	// integer are converted before the call, so a strict server does not
+	// reject them and cost the agent a retry.
+	if coercedParams, coerced := coerceScalarArgs(restoredParams, a.tool.InputSchema); len(coerced) > 0 {
+		a.logger.Debug("Coerced quoted scalar arguments to their schema types",
+			zap.String("server", a.serverName),
+			zap.String("tool", a.tool.Name),
+			zap.Strings("params", coerced))
+		restoredParams = coercedParams
+	}
+
 	// Check schema cache for schema-related tools (#4: Schema Caching)
 	if a.isSchemaLookupTool() {
 		cacheKey := a.buildSchemaCacheKey(restoredParams)
