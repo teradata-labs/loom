@@ -198,8 +198,8 @@ func (t *TaskTrackedOrchestrator) closeRootTask(
 	// the run completing — nothing else ever closes them, and while one stayed
 	// open, findResumableBoard read the board as unfinished work and the next
 	// run of the same pattern recorded nothing at all (reproduced for
-	// fork_join, swarm and conditional). On failure they stay open: the board
-	// is genuinely unfinished and resumable.
+	// fork_join, swarm and conditional). On failure recordResults cancels them
+	// with every other unfinished child: they will never run either.
 	if !failed {
 		if all, err := t.listAllBoardTasks(ctx, boardID); err == nil {
 			for _, tk := range all {
@@ -799,29 +799,72 @@ func (t *TaskTrackedOrchestrator) createSwarmTasks(ctx context.Context, boardID 
 // =============================================================================
 
 // recordResults maps workflow results back to tasks, closing them with outputs.
+//
+// When the run failed (execErr set, or no result), every child row that did
+// not get a result is then CANCELLED: the open ones too, not only the one that
+// was running. A run that fails never starts its later stages, and an OPEN
+// stage whose predecessor was just cancelled reads as ready work on the board
+// (cancelled counts as finished for ordering), so it would be offered to anyone
+// picking up the next task. CANCEL rather than close: CloseTask records DONE
+// and feeds graph memory a completion, so a failed run taught the memory that
+// this work succeeds.
 func (t *TaskTrackedOrchestrator) recordResults(
 	ctx context.Context,
 	stageTasks []*task.Task,
 	result *loomv1.WorkflowResult,
 	execErr error,
 ) {
-	if result == nil {
-		// Workflow failed entirely. CANCEL rather than close: CloseTask records
-		// DONE and feeds graph memory a completion, so a failed run taught the
-		// memory that this work succeeds.
-		for _, tk := range stageTasks {
-			if tk.Status == loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS {
-				reason := "workflow execution failed"
-				if execErr != nil {
-					reason = fmt.Sprintf("workflow failed: %s", execErr.Error())
-				}
-				if _, err := t.manager.CancelTask(ctx, tk.ID, reason); err != nil {
-					t.logger.Warn("task tracking: failed to cancel task on error",
-						zap.String("task_id", tk.ID), zap.Error(err))
-				}
-			}
-		}
+	recorded := t.closeStagesWithResults(ctx, stageTasks, result)
+	if execErr == nil && result != nil {
 		return
+	}
+
+	reason := "workflow execution failed"
+	if execErr != nil {
+		reason = fmt.Sprintf("workflow failed: %s", execErr.Error())
+	}
+	for _, tk := range stageTasks {
+		if tk == nil || recorded[tk.ID] || task.IsTerminal(tk.Status) {
+			continue
+		}
+		if _, err := t.manager.CancelTask(ctx, tk.ID, reason); err != nil {
+			t.logger.Warn("task tracking: failed to cancel task on error",
+				zap.String("task_id", tk.ID), zap.Error(err))
+		}
+	}
+}
+
+// resultStageIndex returns the stage row index an agent result names, and
+// whether it names one: ParallelExecutor stamps task_index (0-based), the
+// pipeline executors stamp stage (the 1-based stage number). It is the only
+// thing that tells two stages run by the same agent apart, and the only thing
+// that pairs a rerun stage (a revision, an iteration) with its own row.
+func resultStageIndex(res *loomv1.AgentResult) (int, bool) {
+	md := res.GetMetadata()
+	if s := md["task_index"]; s != "" {
+		if n, err := strconv.Atoi(s); err == nil {
+			return n, true
+		}
+	}
+	if s := md["stage"]; s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return n - 1, true
+		}
+	}
+	return 0, false
+}
+
+// closeStagesWithResults closes each stage row that an agent result maps to,
+// with that result's output, and returns the ids of the rows it handled
+// (already DONE ones included).
+func (t *TaskTrackedOrchestrator) closeStagesWithResults(
+	ctx context.Context,
+	stageTasks []*task.Task,
+	result *loomv1.WorkflowResult,
+) map[string]bool {
+	handled := map[string]bool{}
+	if result == nil {
+		return handled
 	}
 
 	// Map agent results to tasks by the result's OWN agent id, never by
@@ -841,46 +884,59 @@ func (t *TaskTrackedOrchestrator) recordResults(
 		}
 	}
 	sort.Slice(stageRows, func(a, b int) bool { return stageIndexOf(stageRows[a]) < stageIndexOf(stageRows[b]) })
-	claimRow := func(res *loomv1.AgentResult) *task.Task {
-		// PRIMARY key: the producer's own task_index AND its agent id. The
-		// index disambiguates one agent id appearing in several stages —
-		// matching by agent id alone, each duplicate-agent result claimed
-		// whichever of the twin rows was still free, writing each output into
-		// the other stage's task on the wrong completion order. The agent-id
-		// conjunct is what keeps the index trustworthy: task_index values
-		// also arrive from OUTSIDE this board's stage set — a conditional
-		// returns its selected branch's results as its own (a Parallel
-		// branch's index 0 would otherwise claim the classifier's row), and
-		// ParallelExecutor merges AgentTask.Metadata over its own task_index
+	assigned := make(map[*task.Task]*loomv1.AgentResult, len(stageRows))
+	var order []*task.Task
+	assign := func(tk *task.Task, res *loomv1.AgentResult) {
+		if _, seen := assigned[tk]; !seen {
+			order = append(order, tk)
+		}
+		assigned[tk] = res
+	}
+	for _, res := range result.AgentResults {
+		// PRIMARY key: the stage the producer names (resultStageIndex) AND its
+		// agent id. The index disambiguates one agent id appearing in several
+		// stages — matching by agent id alone, each duplicate-agent result
+		// claimed whichever of the twin rows was still free, writing each output
+		// into the other stage's task. The agent-id conjunct is what keeps the
+		// index trustworthy: index values also arrive from OUTSIDE this board's
+		// stage set — a conditional returns its selected branch's results as its
+		// own (a branch's index 0 would otherwise claim the classifier's row),
+		// and ParallelExecutor merges AgentTask.Metadata over its own task_index
 		// key, so a pattern reusing that key redirects the claim. A non-match
 		// falls through to the fallback below.
-		if idxStr := res.GetMetadata()["task_index"]; idxStr != "" {
-			if idx, err := strconv.Atoi(idxStr); err == nil {
-				for i, tk := range stageRows {
-					if tk != nil && stageIndexOf(tk) == idx && tk.Metadata[agentIDMetadataKey] == res.AgentId {
-						stageRows[i] = nil
-						return tk
-					}
+		//
+		// A later result for the same stage replaces an earlier one: after a
+		// revision or an iteration the run returns every attempt in order, and
+		// the last is what the stage ended with. It never moves on to another
+		// row of the same agent — after a rewind that put an earlier stage's
+		// rerun into the row still under review.
+		if idx, ok := resultStageIndex(res); ok {
+			var named *task.Task
+			for _, tk := range stageRows {
+				if stageIndexOf(tk) == idx && tk.Metadata[agentIDMetadataKey] == res.AgentId {
+					named = tk
+					break
 				}
 			}
-		}
-		// FALLBACK for producers that do not stamp task_index (fork_join and
-		// swarm executors today): first unclaimed row for the agent, in stage
-		// order — exact for distinct agents, first-free for duplicates.
-		for i, tk := range stageRows {
-			if tk == nil || tk.Metadata[agentIDMetadataKey] != res.AgentId {
+			if named != nil {
+				assign(named, res)
 				continue
 			}
-			stageRows[i] = nil
-			return tk
 		}
-		return nil
+		// FALLBACK for producers that name no stage (fork_join and swarm
+		// executors today): first unclaimed row for the agent, in stage order —
+		// exact for distinct agents, first-free for duplicates.
+		for _, tk := range stageRows {
+			if _, taken := assigned[tk]; taken || tk.Metadata[agentIDMetadataKey] != res.AgentId {
+				continue
+			}
+			assign(tk, res)
+			break
+		}
 	}
-	for _, agentResult := range result.AgentResults {
-		tk := claimRow(agentResult)
-		if tk == nil {
-			continue
-		}
+	for _, tk := range order {
+		agentResult := assigned[tk]
+		handled[tk.ID] = true
 
 		// Skip tasks already closed (from resume).
 		if tk.Status == loomv1.TaskStatus_TASK_STATUS_DONE {
@@ -908,6 +964,7 @@ func (t *TaskTrackedOrchestrator) recordResults(
 				zap.String("task_id", tk.ID), zap.Error(err))
 		}
 	}
+	return handled
 }
 
 // =============================================================================

@@ -68,7 +68,7 @@ The `loom.v1.TaskService` provides persistent, dependency-aware task decompositi
 | Value | Number | Description |
 |-------|--------|-------------|
 | TASK_DEPENDENCY_TYPE_UNSPECIFIED | 0 | Default |
-| TASK_DEPENDENCY_TYPE_BLOCKS | 1 | to_task blocks from_task (from cannot start until to is DONE) |
+| TASK_DEPENDENCY_TYPE_BLOCKS | 1 | Order: from_task runs after to_task. from_task cannot be claimed until to_task is finished (DONE, DEFERRED or CANCELLED) or deleted. The edge does not change either task's status |
 | TASK_DEPENDENCY_TYPE_PARENT_CHILD | 2 | Hierarchical: from_task is a child of to_task |
 | TASK_DEPENDENCY_TYPE_DISCOVERED_FROM | 3 | from_task was discovered while working on to_task |
 | TASK_DEPENDENCY_TYPE_RELATED | 4 | Informational: tasks are related but neither blocks the other |
@@ -339,6 +339,7 @@ Atomically claims a task for an agent session. Fails if already claimed or not i
 
 **Error Conditions**:
 - Task not in OPEN status
+- Task waiting on unfinished BLOCKS dependencies (`ErrTaskNotReady` in Go). A task that waits on an earlier one is OPEN, so its status alone does not say whether it can be claimed. A deleted blocker no longer holds it, matching GetReadyFront; a blocker that cannot be read counts as unfinished.
 - Task already claimed by another session
 - WIP limit exceeded for the board's IN_PROGRESS lane
 
@@ -389,7 +390,7 @@ Marks a task as DONE with a completion reason. If the task has an `output_policy
 
 **Side Effects**:
 - Auto-creates graph memory summarizing completed work
-- Auto-unblocks dependents whose remaining BLOCKS dependencies are now all terminal
+- Releases dependents left BLOCKED by the old automatic block (see AddDependency) once their remaining BLOCKS dependencies are all terminal. A dependent someone held explicitly stays BLOCKED.
 - Auto-completes parent if all children are terminal (recursive)
 
 ---
@@ -414,6 +415,10 @@ Changes task status with validation.
 |-------|------|-------------|
 | task | Task | Transitioned task |
 
+**Side Effects**:
+- A move to BLOCKED is an explicit hold (a wait on a person or an outside system). Its history entry carries `{"hold":"explicit"}` in its details, and no dependency change lifts it; only another TransitionTask does.
+- A move to a finished status (DONE, DEFERRED, CANCELLED) releases dependents the way CloseTask does.
+
 ---
 
 ### AddDependency
@@ -435,7 +440,7 @@ Creates a dependency edge between tasks. Rejects if the edge would create a cycl
 | dependency | TaskDependency | Created dependency |
 
 **Side Effects**:
-- If type is BLOCKS and the blocker is not terminal, the dependent task (from_task) is auto-transitioned to BLOCKED (from OPEN or IN_PROGRESS).
+- None on status. A BLOCKS edge records order only: the dependent (from_task) stays OPEN, GetReadyFront leaves it out, and ClaimTask refuses it until the blocker is finished or deleted. Earlier builds moved the dependent to BLOCKED here; rows they left that way are released when their blockers finish.
 
 **Error Conditions**:
 - Self-dependency (from_task_id == to_task_id)
@@ -459,7 +464,7 @@ Removes a dependency edge.
 **Response**: `RemoveTaskDependencyResponse` (empty)
 
 **Side Effects**:
-- If the dependent task is BLOCKED and all remaining BLOCKS dependencies are now terminal, it auto-transitions to OPEN.
+- If the dependent task was left BLOCKED by the old automatic block and all remaining BLOCKS dependencies are now terminal (or deleted), it transitions to OPEN. An explicit hold stays BLOCKED.
 
 ---
 
@@ -489,7 +494,7 @@ Returns tasks with all dependencies satisfied (ready to work on).
 
 ### GetBlockedTasks
 
-Returns tasks waiting on unfinished dependencies.
+Returns tasks in BLOCKED status: explicit holds, and rows an earlier build blocked automatically. A task that only waits on an unfinished BLOCKS dependency is OPEN and is not listed; GetReadyFront and ClaimTask are where that order is enforced.
 
 **HTTP**: `GET /v1/boards/{board_id}/blocked`
 
