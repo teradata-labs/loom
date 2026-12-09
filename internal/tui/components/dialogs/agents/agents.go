@@ -148,17 +148,31 @@ func (d *agentsDialogCmp) View() string {
 	listView := d.agentList
 
 	header := t.S().Base.Padding(0, 1, 1, 1).Render(core.Title("Select Agent", d.width-4))
+	body := listView.View()
+	if len(d.agents) == 0 {
+		// weaver and guide are filtered out of this list, so a fresh install
+		// opened a blank box that looked broken. Say why, and what to do.
+		body = t.S().Base.Padding(0, 1).Width(d.width - 4).Render(emptyAgentsText)
+	}
 	content := lipgloss.JoinVertical(
 		lipgloss.Left,
 		header,
-		listView.View(),
+		body,
 		"",
 		t.S().Base.Width(d.width-2).PaddingLeft(1).AlignHorizontal(lipgloss.Left).Render(d.help.View(d.keyMap)),
 	)
 	return d.style().Render(content)
 }
 
+// emptyAgentsText is shown when there are no agents to pick. The built-in
+// weaver and guide are never listed here.
+const emptyAgentsText = "No agents yet. weaver and guide are built in and not listed here.\n\n" +
+	"Ask weaver to create one, for example: \"Create a SQL analyst agent for PostgreSQL\"."
+
 func (d *agentsDialogCmp) Cursor() *tea.Cursor {
+	if len(d.agents) == 0 {
+		return nil // no filter input to type into
+	}
 	if cursor, ok := d.agentList.(util.Cursor); ok {
 		cursor := cursor.Cursor()
 		if cursor != nil {
