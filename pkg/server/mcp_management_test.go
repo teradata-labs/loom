@@ -829,23 +829,26 @@ func TestTestMCPServerConnectionStreamableHTTP(t *testing.T) {
 		assert.Equal(t, int32(2), resp.ToolCount)
 		assert.Positive(t, requests.Load())
 
-		var tested []manager.ServerInfo
-		for _, info := range mgr.ListServers() {
-			if strings.HasPrefix(info.Name, "__test__") {
-				tested = append(tested, info)
-			}
-		}
-		require.Len(t, tested, 1)
-		cfg, err := mgr.GetServerConfig(tested[0].Name)
-		require.NoError(t, err)
-		assert.Equal(t, url, cfg.URL)
-		assert.True(t, cfg.EnableSessions)
-		assert.True(t, cfg.EnableResumption)
-		assert.False(t, tested[0].Connected, "test server must be stopped after the probe")
+		// The probe's temporary server must be gone, not just stopped: a
+		// stopped one stayed in `loom mcp list` as "__test__<n> stopped"
+		// (2026-12-08 dress rehearsal).
+		assert.Empty(t, testServers(mgr), "connection test must remove its temporary server")
 
 		raw, err := os.ReadFile(configPath)
 		require.NoError(t, err)
 		assert.NotContains(t, string(raw), "__test__", "connection test must not persist config")
+	})
+
+	t.Run("failed_start_leaves_no_server", func(t *testing.T) {
+		srv, mgr, _ := newManagementTestServer(t)
+		// /usr/bin/true exits at once, so the MCP handshake fails after
+		// the manager has already recorded the server's config.
+		resp, err := srv.TestMCPServerConnection(ctx, &loomv1.TestMCPServerConnectionRequest{
+			Transport: "stdio", Command: "/usr/bin/true", TimeoutSeconds: 5,
+		})
+		require.NoError(t, err)
+		assert.False(t, resp.Success)
+		assert.Empty(t, testServers(mgr), "a failed connection test must remove its temporary server")
 	})
 
 	t.Run("missing_url_rejected_locally", func(t *testing.T) {
@@ -888,4 +891,16 @@ func TestTestMCPServerConnectionStreamableHTTP(t *testing.T) {
 		assert.False(t, resp.Success)
 		assert.Contains(t, resp.Error, "command not found")
 	})
+}
+
+// testServers returns the connection test's temporary servers still known
+// to mgr.
+func testServers(mgr *manager.Manager) []string {
+	var names []string
+	for _, info := range mgr.ListServers() {
+		if strings.HasPrefix(info.Name, "__test__") {
+			names = append(names, info.Name)
+		}
+	}
+	return names
 }

@@ -714,8 +714,9 @@ func (s *MultiAgentServer) TestMCPServerConnection(ctx context.Context, req *loo
 	s.mu.Lock()
 	// Ensure cleanup happens regardless of success or failure
 	defer func() {
-		// Always stop and remove the test server
-		_ = s.mcpManager.StopServer(testServerName)
+		// Always remove the test server: stopping it left its config in the
+		// manager, so it showed up as a stopped server in `loom mcp list`.
+		_ = s.mcpManager.RemoveServer(testServerName)
 		s.mu.Unlock()
 	}()
 
