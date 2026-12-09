@@ -205,7 +205,7 @@ build-minimal: proto
 install-patterns:
     #!/usr/bin/env bash
     set -euo pipefail
-    LOOM_DIR="${LOOM_DATA_DIR:-~/.loom}"
+    LOOM_DIR="${LOOM_DATA_DIR:-${HOME}/.loom}"
     echo "Installing patterns to $LOOM_DIR/patterns..."
     mkdir -p "$LOOM_DIR/patterns"
     # Copy all pattern directories and their contents
@@ -217,7 +217,7 @@ install-patterns:
 install-docs:
     #!/usr/bin/env bash
     set -euo pipefail
-    LOOM_DIR="${LOOM_DATA_DIR:-~/.loom}"
+    LOOM_DIR="${LOOM_DATA_DIR:-${HOME}/.loom}"
     echo "Installing documentation to $LOOM_DIR/documentation..."
     mkdir -p "$LOOM_DIR/documentation"
     # Copy entire docs directory (architecture, guides, reference, etc.)
@@ -236,12 +236,25 @@ install-docs:
 install: build install-patterns install-docs
     #!/usr/bin/env bash
     set -euo pipefail
-    BIN_DIR="${LOOM_BIN_DIR:-~/.local/bin}"
+    BIN_DIR="${LOOM_BIN_DIR:-${HOME}/.local/bin}"
     echo "Installing Loom binaries to $BIN_DIR..."
     mkdir -p "$BIN_DIR"
-    cp bin/looms "$BIN_DIR/"
-    cp bin/loom "$BIN_DIR/"
-    chmod +x "$BIN_DIR/looms" "$BIN_DIR/loom"
+    # A binary already linked to bin/ (a dev symlink) is current: cp would
+    # refuse to copy a file onto itself. Anything else at the target is
+    # replaced, never written through, so a symlink elsewhere is not followed.
+    install_bin() {
+        local src="$1" dst="$BIN_DIR/$(basename "$1")"
+        if [ "$dst" -ef "$src" ]; then
+            echo "   $dst already points at $src"
+            return
+        fi
+        rm -f "$dst"
+        cp "$src" "$dst"
+        chmod +x "$dst"
+        echo "   installed $dst"
+    }
+    install_bin bin/looms
+    install_bin bin/loom
     echo "✅ Binaries installed to $BIN_DIR"
     echo ""
     echo "Make sure $BIN_DIR is in your PATH:"
@@ -598,12 +611,25 @@ version-sync:
 upgrade: build install-patterns install-docs
     #!/usr/bin/env bash
     set -euo pipefail
-    BIN_DIR="${LOOM_BIN_DIR:-~/.local/bin}"
+    BIN_DIR="${LOOM_BIN_DIR:-${HOME}/.local/bin}"
     echo "Installing updated binaries to $BIN_DIR..."
     mkdir -p "$BIN_DIR"
-    cp bin/looms "$BIN_DIR/"
-    cp bin/loom "$BIN_DIR/"
-    chmod +x "$BIN_DIR/looms" "$BIN_DIR/loom"
+    # A binary already linked to bin/ (a dev symlink) is current: cp would
+    # refuse to copy a file onto itself. Anything else at the target is
+    # replaced, never written through, so a symlink elsewhere is not followed.
+    install_bin() {
+        local src="$1" dst="$BIN_DIR/$(basename "$1")"
+        if [ "$dst" -ef "$src" ]; then
+            echo "   $dst already points at $src"
+            return
+        fi
+        rm -f "$dst"
+        cp "$src" "$dst"
+        chmod +x "$dst"
+        echo "   installed $dst"
+    }
+    install_bin bin/looms
+    install_bin bin/loom
     echo "Running database upgrade (backup + migrate)..."
     "$BIN_DIR/looms" upgrade --yes
     echo ""
@@ -619,7 +645,7 @@ backup:
     elif [ -f bin/looms ]; then
         bin/looms upgrade --backup-only
     else
-        LOOM_DIR="${LOOM_DATA_DIR:-~/.loom}"
+        LOOM_DIR="${LOOM_DATA_DIR:-${HOME}/.loom}"
         DB_PATH="$LOOM_DIR/loom.db"
         if [ -f "$DB_PATH" ]; then
             BACKUP_PATH="${DB_PATH}.backup.$(date +%Y%m%dT%H%M%S)"
