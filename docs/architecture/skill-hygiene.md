@@ -145,6 +145,10 @@ The pass is live: when the skill and task subsystems are both wired, it runs at 
 - When `retryCount >= maxRetries` under `REQUIRE_FIX`, the policy is silently downgraded to `AUTO_FIX` so the loop terminates. The outcome records the fallthrough reason.
 - HITL spawning is best-effort: when no `HITLSpawner` is wired, `BLOCKED` violations under `AUTO_FIX` are logged and the task is left in `BLOCKED` (still a violation but at least transparent).
 
+### Agents without the `task_board` tool (opt-in)
+
+By default an agent without the `task_board` tool gets the configured policy like any other agent. A host can set `HygieneConfig.settle_without_task_tool: true` for such an agent (it cannot act on a `REQUIRE_FIX` request). Then, unless the policy is `WARN_ONLY`, the agent is not asked to fix its board: at the end of a turn the runtime (`Agent.settleSkillPlan`) moves each unfinished `OPEN` or `IN_PROGRESS` skill step to `DEFERRED` with a `[hygiene]` note saying the turn ended before the step ran. Nothing is marked `DONE`, no "closed" history entry and no completion memory are written, and a `BLOCKED` step is left for a person (unless deferring its predecessor released a legacy auto-block). `DEFERRED` keeps the plan resumable: the auditor treats it as settled, and the step can be reopened. The setting is ignored for agents that have the tool.
+
 ### Report
 
 **Responsibility**: A passive value type carrying the list of `Violation` records, the resolved `Policy`, and helpers for formatting (`FormatToolMessage`) and counting (`CountByKind`).

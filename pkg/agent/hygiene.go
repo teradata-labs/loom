@@ -23,6 +23,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/skills/hygiene"
+	"github.com/teradata-labs/loom/pkg/task"
 )
 
 // runEndOfTurnHygiene audits the active skill's tasks for hygiene
@@ -60,13 +61,13 @@ func (a *Agent) runEndOfTurnHygiene(ctx context.Context, session *Session, retry
 	}
 
 	// An agent without the task_board tool cannot act on a fix-up request:
-	// asking it to update tasks it has no tool to touch cost a full LLM round
-	// per retry and ended with the agent claiming it had, then with AUTO_FIX
-	// deferring the first step and leaving the rest as they were. Its skill
-	// plan is settled by the runtime instead, the way the runtime closes the
-	// per-turn tasks it records (ImplicitEmitter.CompleteForTurn). WARN_ONLY
-	// still means "never change task state", so it falls through as before.
-	if !a.canUpdateTasks() && report.Policy != loomv1.HygienePolicy_HYGIENE_POLICY_WARN_ONLY {
+	// asking it to update tasks it has no tool to touch costs a full LLM round
+	// per retry. A host can opt such an agent out of being asked
+	// (HygieneConfig.settle_without_task_tool); its unfinished steps are then
+	// deferred, never closed, because the agent did not do them. Off by
+	// default, so every other agent gets the configured policy as before.
+	// WARN_ONLY still means "never change task state".
+	if cfg.GetSettleWithoutTaskTool() && !a.canUpdateTasks() && report.Policy != loomv1.HygienePolicy_HYGIENE_POLICY_WARN_ONLY {
 		return false, a.settleSkillPlan(ctx, report)
 	}
 
@@ -121,17 +122,24 @@ func (a *Agent) canUpdateTasks() bool {
 	return ok
 }
 
-// skillPlanSettledReason is the close reason on a skill step the runtime closed.
-const skillPlanSettledReason = "Closed at the end of the turn that ran the %s skill. This agent has no task tool, so it could not report the steps one by one."
+// skillPlanDeferredNote is the note on a skill step the runtime deferred.
+const skillPlanDeferredNote = "[hygiene] deferred at the end of the turn: the turn ended before this step ran. The %s skill planned it and this agent has no task tool to report steps one by one, so it was set aside, not done. Reopen it to carry on."
 
-// settleSkillPlan closes the unfinished steps of an active skill's plan at the
-// end of a turn, for an agent that has no task_board tool.
+// settleSkillPlan sets aside the unfinished steps of an active skill's plan at
+// the end of a turn, for an agent that has no task_board tool and whose host
+// opted in (HygieneConfig.settle_without_task_tool).
 //
-// Reached only from runEndOfTurnHygiene, which runs only when the model ended
-// its turn normally. A turn that parked for a person or failed never gets
-// here, so its steps stay as they are. That is the line between "the run that
-// carried out this plan finished" and "the state is unknown": a person can
-// still reopen a step from the board.
+// It never records a step as done: the runtime cannot know the agent did it,
+// and CloseTask would write DONE, "Completed task" history and a completion
+// memory. An OPEN or IN_PROGRESS step moves to DEFERRED with a note saying the
+// turn ended before it ran. DEFERRED rather than CANCELLED because the plan is
+// not abandoned: the auditor treats DEFERRED as settled, so the next turn is
+// not nagged, and a person (or an agent with the tool) can reopen the step,
+// while the skill's idempotent emitter hands the same rows back when the skill
+// runs again in the session.
+//
+// A BLOCKED step is waiting on someone and is left as it is, unless deferring
+// its predecessor released it (a legacy auto-block); then it is deferred too.
 func (a *Agent) settleSkillPlan(ctx context.Context, report *hygiene.Report) *hygiene.EnforcementOutcome {
 	outcome := &hygiene.EnforcementOutcome{
 		Policy:           report.Policy,
@@ -141,19 +149,52 @@ func (a *Agent) settleSkillPlan(ctx context.Context, report *hygiene.Report) *hy
 	if a.taskManager == nil {
 		return outcome
 	}
+	var blocked []hygiene.Violation
 	for _, v := range report.Violations {
 		if v.Task == nil {
 			continue
 		}
-		reason := fmt.Sprintf(skillPlanSettledReason, v.SkillName)
-		if _, err := a.taskManager.CloseTask(ctx, v.Task.ID, reason); err != nil {
-			zap.L().Warn("could not settle a skill step at the end of the turn",
-				zap.String("task_id", v.Task.ID),
-				zap.String("skill", v.SkillName),
-				zap.Error(err))
+		if v.Kind == hygiene.ViolationBlockedNoHITL {
+			blocked = append(blocked, v)
 			continue
 		}
-		outcome.Resolved++
+		if a.deferSkillStep(ctx, v.Task, v.SkillName) {
+			outcome.Resolved++
+		}
+	}
+	for _, v := range blocked {
+		current, err := a.taskManager.GetTask(ctx, v.Task.ID)
+		if err != nil || current == nil {
+			continue
+		}
+		if current.Status != loomv1.TaskStatus_TASK_STATUS_OPEN &&
+			current.Status != loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS {
+			continue
+		}
+		if a.deferSkillStep(ctx, current, v.SkillName) {
+			outcome.Resolved++
+		}
 	}
 	return outcome
+}
+
+// deferSkillStep notes why a skill step is being set aside and moves it to
+// DEFERRED. Reports whether it moved.
+func (a *Agent) deferSkillStep(ctx context.Context, t *task.Task, skillName string) bool {
+	note := fmt.Sprintf(skillPlanDeferredNote, skillName)
+	if t.Notes == "" {
+		t.Notes = note
+	} else {
+		t.Notes = t.Notes + "\n" + note
+	}
+	if _, err := a.taskManager.UpdateTask(ctx, t, []string{"notes"}); err != nil {
+		zap.L().Warn("could not note a deferred skill step at the end of the turn",
+			zap.String("task_id", t.ID), zap.String("skill", skillName), zap.Error(err))
+	}
+	if _, err := a.taskManager.TransitionTask(ctx, t.ID, loomv1.TaskStatus_TASK_STATUS_DEFERRED); err != nil {
+		zap.L().Warn("could not defer a skill step at the end of the turn",
+			zap.String("task_id", t.ID), zap.String("skill", skillName), zap.Error(err))
+		return false
+	}
+	return true
 }
