@@ -3321,7 +3321,9 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 							messages = session.GetMessages()
 							llmResp, err = sendChat(tools)
 							if err == nil {
-								a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+								if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
+									return nil, recErr
+								}
 							}
 						}
 					}
