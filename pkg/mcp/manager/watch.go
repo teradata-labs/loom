@@ -105,6 +105,14 @@ func (m *Manager) watchToolLists(name string, cl *client.Client, stop <-chan str
 			continue
 		}
 
+		if ctx.Err() != nil {
+			// Stopped on purpose (StopServer, RemoveServer, manager Stop):
+			// the subscription ended because we cancelled it. Every /mcp
+			// connection test logged "subscription ended; reconnecting"
+			// here, though nothing reconnects.
+			logger.Debug("stopped watching tool-list changes")
+			return
+		}
 		if err := sub.Err(); err != nil {
 			// MethodNotFound arrives asynchronously (the listen request's
 			// JSON-RPC error response ends the subscription), so a server

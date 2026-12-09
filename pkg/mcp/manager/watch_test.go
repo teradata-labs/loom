@@ -26,6 +26,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/teradata-labs/loom/pkg/mcp/client"
 	"github.com/teradata-labs/loom/pkg/mcp/protocol"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // watchFakeTransport simulates a stateless 2026-07-28 server with optional
@@ -229,6 +232,31 @@ func TestStopServerStopsWatcher(t *testing.T) {
 	m.mu.RUnlock()
 	assert.False(t, watcherLeft, "watcher registration must be removed")
 	assert.False(t, clientLeft, "client must be removed")
+}
+
+// Removing a server (as the /mcp connection test does with its temporary
+// server) cancels the watcher's subscription. That is a deliberate stop, not
+// a lost subscription: it used to log "tool-list subscription ended;
+// reconnecting" at warn level on every connection test.
+func TestRemoveServer_WatcherStopsWithoutWarning(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	ft := newWatchFakeTransport(true)
+	m, err := NewManager(Config{}, zap.New(core))
+	require.NoError(t, err)
+	h := registerFakeServer(t, m, "fake", ft)
+
+	require.Eventually(t, func() bool {
+		ft.mu.Lock()
+		defer ft.mu.Unlock()
+		return len(ft.listenIDs) == 1
+	}, 3*time.Second, 10*time.Millisecond, "watcher must subscribe before the removal")
+
+	require.NoError(t, m.RemoveServer("fake"))
+	waitWatcher(t, h)
+
+	assert.Zero(t, logs.FilterMessage("tool-list subscription ended; reconnecting").Len())
+	assert.Zero(t, logs.FilterMessage("tool-list subscription closed by server; reconnecting").Len())
+	assert.Equal(t, 1, logs.FilterMessage("stopped watching tool-list changes").Len())
 }
 
 // TestRemoveServerStopsWatcher mirrors TestStopServerStopsWatcher for
