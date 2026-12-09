@@ -53,21 +53,30 @@ const (
 	ExecutionStage_EXECUTION_STAGE_SELF_CORRECTION   ExecutionStage = 6
 	ExecutionStage_EXECUTION_STAGE_COMPLETED         ExecutionStage = 7
 	ExecutionStage_EXECUTION_STAGE_FAILED            ExecutionStage = 8
+	// The agent folded its context during the turn: the settled past is now a
+	// summary. One message is sent for each fold the turn commits, when it
+	// commits: a fold the agent made at the start mark, or a relief pass after
+	// the provider refused a prompt as too long. message gives the fold's
+	// number in the turn and the estimated context size after it. The turn goes
+	// on with the next stage. A compaction the caller asks for (CompactSession)
+	// is not part of a turn and sends no message.
+	ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD ExecutionStage = 10
 )
 
 // Enum value maps for ExecutionStage.
 var (
 	ExecutionStage_name = map[int32]string{
-		0: "EXECUTION_STAGE_UNSPECIFIED",
-		1: "EXECUTION_STAGE_PATTERN_SELECTION",
-		2: "EXECUTION_STAGE_SCHEMA_DISCOVERY",
-		3: "EXECUTION_STAGE_LLM_GENERATION",
-		4: "EXECUTION_STAGE_TOOL_EXECUTION",
-		9: "EXECUTION_STAGE_HUMAN_IN_THE_LOOP",
-		5: "EXECUTION_STAGE_GUARDRAIL_CHECK",
-		6: "EXECUTION_STAGE_SELF_CORRECTION",
-		7: "EXECUTION_STAGE_COMPLETED",
-		8: "EXECUTION_STAGE_FAILED",
+		0:  "EXECUTION_STAGE_UNSPECIFIED",
+		1:  "EXECUTION_STAGE_PATTERN_SELECTION",
+		2:  "EXECUTION_STAGE_SCHEMA_DISCOVERY",
+		3:  "EXECUTION_STAGE_LLM_GENERATION",
+		4:  "EXECUTION_STAGE_TOOL_EXECUTION",
+		9:  "EXECUTION_STAGE_HUMAN_IN_THE_LOOP",
+		5:  "EXECUTION_STAGE_GUARDRAIL_CHECK",
+		6:  "EXECUTION_STAGE_SELF_CORRECTION",
+		7:  "EXECUTION_STAGE_COMPLETED",
+		8:  "EXECUTION_STAGE_FAILED",
+		10: "EXECUTION_STAGE_CONTEXT_FOLD",
 	}
 	ExecutionStage_value = map[string]int32{
 		"EXECUTION_STAGE_UNSPECIFIED":       0,
@@ -80,6 +89,7 @@ var (
 		"EXECUTION_STAGE_SELF_CORRECTION":   6,
 		"EXECUTION_STAGE_COMPLETED":         7,
 		"EXECUTION_STAGE_FAILED":            8,
+		"EXECUTION_STAGE_CONTEXT_FOLD":      10,
 	}
 )
 
@@ -685,7 +695,11 @@ type WeaveProgress struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Current stage
 	Stage ExecutionStage `protobuf:"varint,1,opt,name=stage,proto3,enum=loom.v1.ExecutionStage" json:"stage,omitempty"`
-	// Progress percentage (0-100)
+	// Progress percentage (0-100). Each stage has its own figures inside that
+	// range, and a stage a turn repeats is held at the top of its band: LLM
+	// generation at 40 and tool execution at 80, however long the turn runs.
+	// The one value outside the range is -1, on the "Still executing" message a
+	// long tool call sends every 10 seconds: it means that no figure is known.
 	Progress int32 `protobuf:"varint,2,opt,name=progress,proto3" json:"progress,omitempty"`
 	// Current operation description
 	Message string `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
@@ -767,10 +781,19 @@ type WeaveProgress struct {
 	// progress event to its tool-started event
 	// by tool_call_id. On providers that deliver calls in order (Anthropic,
 	// Bedrock, Gemini, Ollama) the index matches position when nothing is
-	// dropped. Gemini repeats the function name in tool_call_id, so two
-	// parallel calls to the same tool share an ID and only this index tells
-	// them apart. The agent's throttling keys on the same index, so events for
-	// one call never interleave with another's. A bare activity pulse (no
+	// dropped. The Gemini client makes the tool_call_id of every call, and
+	// the Ollama client makes one for a call that Ollama returns without an
+	// id ("loomcall_" and 24 hex characters); a made id is not repeated. Every
+	// other tool_call_id is the provider's id, passed through unchecked, so
+	// it is as unique as the provider makes it. Two parallel calls to the
+	// same tool differ in this index on every provider, and in tool_call_id
+	// where the ids are unique. The index is still what orders the
+	// calls of a response, and what identifies a call whose id has not
+	// arrived yet (an OpenAI-compatible proxy can send arguments before the
+	// id). The agent's throttling keys on the same index, so events for
+	// one call never interleave with another's. A session stored before
+	// Gemini calls had their own ids holds the function name as the id of
+	// each of its Gemini calls. A bare activity pulse (no
 	// tool_call_id, no tool_name, 0 bytes) carries index 0 without being call
 	// 0; skip pulses.
 	ToolCallIndex int32 `protobuf:"varint,24,opt,name=tool_call_index,json=toolCallIndex,proto3" json:"tool_call_index,omitempty"`
@@ -4417,7 +4440,10 @@ type CompactSessionResponse struct {
 	ToolResultsStubbed bool `protobuf:"varint,2,opt,name=tool_results_stubbed,json=toolResultsStubbed,proto3" json:"tool_results_stubbed,omitempty"`
 	// Older turns were folded into the running summary.
 	TurnsFolded bool `protobuf:"varint,3,opt,name=turns_folded,json=turnsFolded,proto3" json:"turns_folded,omitempty"`
-	// Newest turns left verbatim.
+	// Newest turns left verbatim. A long region is folded in chunks; when a
+	// later chunk cannot be summarized or saved, the earlier chunks stay folded
+	// and this counts every turn still verbatim, which can be more than
+	// keep_turns. The call still succeeds.
 	TurnsKept int32 `protobuf:"varint,4,opt,name=turns_kept,json=turnsKept,proto3" json:"turns_kept,omitempty"`
 	// Estimated context size before the compaction.
 	TokensBefore int64 `protobuf:"varint,5,opt,name=tokens_before,json=tokensBefore,proto3" json:"tokens_before,omitempty"`
@@ -12642,7 +12668,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\vtotal_users\x18\x04 \x01(\x05R\n" +
 	"totalUsers\x12$\n" +
 	"\x0etotal_cost_usd\x18\x05 \x01(\x01R\ftotalCostUsd\x12!\n" +
-	"\ftotal_tokens\x18\x06 \x01(\x03R\vtotalTokens*\xf2\x02\n" +
+	"\ftotal_tokens\x18\x06 \x01(\x03R\vtotalTokens*\x94\x03\n" +
 	"\x0eExecutionStage\x12\x1f\n" +
 	"\x1bEXECUTION_STAGE_UNSPECIFIED\x10\x00\x12%\n" +
 	"!EXECUTION_STAGE_PATTERN_SELECTION\x10\x01\x12$\n" +
@@ -12653,7 +12679,9 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x1fEXECUTION_STAGE_GUARDRAIL_CHECK\x10\x05\x12#\n" +
 	"\x1fEXECUTION_STAGE_SELF_CORRECTION\x10\x06\x12\x1d\n" +
 	"\x19EXECUTION_STAGE_COMPLETED\x10\a\x12\x1a\n" +
-	"\x16EXECUTION_STAGE_FAILED\x10\b*\x8a\x01\n" +
+	"\x16EXECUTION_STAGE_FAILED\x10\b\x12 \n" +
+	"\x1cEXECUTION_STAGE_CONTEXT_FOLD\x10\n" +
+	"*\x8a\x01\n" +
 	"\x0fStorageLocation\x12 \n" +
 	"\x1cSTORAGE_LOCATION_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17STORAGE_LOCATION_MEMORY\x10\x01\x12\x19\n" +

@@ -50,6 +50,7 @@ import (
 	"strings"
 	"time"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/anthropic"
 	"github.com/teradata-labs/loom/pkg/llm/openai"
@@ -326,8 +327,60 @@ func (c *Client) Name() string { return ProviderName }
 // Model returns the configured gateway model id.
 func (c *Client) Model() string { return c.model }
 
+// MaxTokens returns the max_tokens the inner client sends on each request
+// (types.MaxTokensReporter), or 0 when the inner client does not report it.
+// The agent reads it to fit a step in flight against the prompt the gateway
+// accepts, also when the agent was moved onto this client by a provider pool
+// entry or a runtime model switch.
+func (c *Client) MaxTokens() int {
+	if r, ok := c.inner.(types.MaxTokensReporter); ok {
+		return r.MaxTokens()
+	}
+	return 0
+}
+
+// ThinkingOffWhenSuppressed forwards the inner client's answer
+// (types.ThinkingSuppressionReporter), or false when the inner client does
+// not report it. The gateway passes the request context through, so the
+// inner client reads the llm.ContextSuppressThinking mark itself; the agent
+// asks here before it records a marked send, so the trace names what the
+// request carried. True for a Claude id on the budget form (the mark removes
+// the thinking field) and for a Claude-family id of another creator on the
+// Chat surface that does not take adaptive thinking (the mark removes the
+// reasoning object).
+func (c *Client) ThinkingOffWhenSuppressed() bool {
+	if r, ok := c.inner.(types.ThinkingSuppressionReporter); ok {
+		return r.ThinkingOffWhenSuppressed()
+	}
+	return false
+}
+
+// ThinkingForm forwards the inner client's thinking form
+// (types.ThinkingSuppressionReporter), or types.ThinkingFormUnknown when the
+// inner client does not report it. An "anthropic/" id is on the Messages
+// surface and reports the thinking field it sends (none, adaptive or
+// budget). Every other id is on the Chat surface: it reports
+// types.ThinkingFormReasoning when the request carries the gateway's
+// reasoning object (a thinking level is set and the model reasons), and
+// types.ThinkingFormNone when it does not.
+func (c *Client) ThinkingForm() string {
+	if r, ok := c.inner.(types.ThinkingSuppressionReporter); ok {
+		return r.ThinkingForm()
+	}
+	return types.ThinkingFormUnknown
+}
+
 // BaseURL returns the gateway base URL in use.
 func (c *Client) BaseURL() string { return c.baseURL }
+
+// CatalogModel returns the entry for this client's model in the catalog of
+// this client's own endpoint, or nil when that endpoint's catalog is not
+// registered (the first fetch has not landed, or failed) or does not list the
+// model. Unlike catalog.Lookup it never answers from another endpoint's
+// catalog.
+func (c *Client) CatalogModel() *loomv1.ModelInfo {
+	return EndpointCatalogModel(c.baseURL, c.model)
+}
 
 // Surface returns the API surface this model is sent on: SurfaceMessages for
 // Claude ids, SurfaceChat for every other id.

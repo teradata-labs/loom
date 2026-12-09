@@ -264,11 +264,12 @@ func verifyItemBinding(hr *shuttle.HumanRequest, batch Message) error {
 			}
 		}
 		// The ARGUMENTS the human saw must be the arguments about to run.
-		// Tool and seq alone can carry no information at all: on Gemini
-		// ToolCall.ID IS the function name (pkg/llm/gemini/client.go —
-		// "Gemini doesn't provide call IDs"), so for a single-call batch id,
-		// tool and seq collapse into one fact and every same-tool batch looks
-		// identical. Without this a spent decision — which still loads, since
+		// Tool and seq alone can carry no information at all: in a Gemini
+		// session stored before its calls had their own ids, ToolCall.ID IS
+		// the function name, so for a single-call batch id, tool and seq
+		// collapse into one fact and every same-tool batch looks identical.
+		// A provider id that repeats across responses does the same.
+		// Without this a spent decision — which still loads, since
 		// the embedder-recorded flow accepts a decided row — re-binds to a
 		// LATER batch of the same tool and executes arguments nobody approved.
 		if !sameParkedParams(desc, batch.ToolCalls[idx]) {
@@ -814,9 +815,10 @@ func (a *Agent) parkItems(ctx Context, sess *Session, items []parkItem, usage, t
 	// The card is keyed by ToolCall.ID, so an empty or duplicated ID makes the
 	// binding unrepresentable: buildParkParams would collapse two calls into
 	// ONE descriptor (the human approves one action, two run), and an empty ID
-	// can never be matched back to its call. Providers really do produce both
-	// — Ollama can omit the id, and Gemini parallel calls reuse the function
-	// name as the id. Refuse to park; the batch then dispatches inline, where
+	// can never be matched back to its call. Sessions really do hold both
+	// — Ollama can omit the id, and a Gemini batch stored before its calls
+	// had their own ids holds the function name as the id of each parallel
+	// call. Refuse to park; the batch then dispatches inline, where
 	// an Ask with no resolver fails closed.
 	if err := checkParkItemIDs(items); err != nil {
 		zap.L().Warn("not parking a batch whose call IDs cannot bind a decision; dispatching inline",
@@ -1139,7 +1141,15 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 
 	// The session is loaded only once the request has been validated: a bogus
 	// or foreign RequestID must not create and persist a session row.
-	sess := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	sess := a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
+	if a.memory.isLoadPlaceholder(sess) {
+		// The decision stays pending (nothing is closed): the parked turn is
+		// in the store, which cannot be read yet.
+		err := fmt.Errorf("resume parked turn in session %s: %w", sessionID, ErrSessionNotLoaded)
+		span.RecordError(err)
+		span.AddEvent("resume.refused", map[string]interface{}{"reason": "session_not_loaded"})
+		return nil, err
+	}
 
 	// The parked turn's index and opening message, from the same tail rows
 	// locateParkedBatch anchors on — so the two cannot disagree about which turn
@@ -1342,26 +1352,31 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 				Timestamp: time.Now(),
 			})
 		}
+		a.persistAfterFailure(ctx, sess, span)
 		return nil, fmt.Errorf("conversation loop failed: %w", err)
 	}
 
+	row := response.rowUsage() // the final call's usage, with what the turn left unbilled
 	_, replyPersisted := a.appendMessage(ctx, sess, Message{
 		Role:              "assistant",
 		Content:           response.Content,
 		AgentID:           a.GetID(),
 		Timestamp:         time.Now(),
-		TokenCount:        response.Usage.TotalTokens,
-		CostUSD:           response.Usage.CostUSD,
-		InputTokens:       response.Usage.InputTokens,
-		OutputTokens:      response.Usage.OutputTokens,
-		CacheReadTokens:   response.Usage.CacheReadInputTokens,
-		CacheCreateTokens: response.Usage.CacheCreationInputTokens,
+		TokenCount:        row.TotalTokens,
+		CostUSD:           row.CostUSD,
+		InputTokens:       row.InputTokens,
+		OutputTokens:      row.OutputTokens,
+		CacheReadTokens:   row.CacheReadInputTokens,
+		CacheCreateTokens: row.CacheCreationInputTokens,
 
-		CacheCreate1hTokens: response.Usage.CacheCreation1hInputTokens,
-		CacheCreate5mTokens: response.Usage.CacheCreation5mInputTokens,
-		ThinkingTokens:      response.Usage.ThinkingTokens,
-		Effort:              response.Usage.Effort,
+		CacheCreate1hTokens: row.CacheCreation1hInputTokens,
+		CacheCreate5mTokens: row.CacheCreation5mInputTokens,
+		ThinkingTokens:      row.ThinkingTokens,
+		Effort:              row.Effort,
 	}, false)
+	if !replyPersisted {
+		a.moveRefusedRowCost(ctx, sess, row, span)
+	}
 	a.pruneFinishedTurn(ctx, sess.ID, replyPersisted)
 
 	if err := a.memory.PersistSession(ctx, sess); err != nil {
@@ -1456,8 +1471,9 @@ func parkedTurnIdentity(sess *Session) (turnIndex int64, userMessage string) {
 // The third return value is parallel to the second: positions[i] is
 // rowless[i]'s TRUE index in the returned batch's ToolCalls. Callers MUST use
 // it and must never re-derive a call's batch position from ToolCall.ID —
-// providers really do produce IDs that cannot serve as a key. Ollama can omit
-// the id entirely, and Gemini parallel calls reuse the function name as the id
+// sessions really do hold IDs that cannot serve as a key. Ollama can omit
+// the id entirely, and a Gemini batch stored before its calls had their own
+// ids holds the function name as the id of each parallel call
 // (see parkItems' own comment and verifyItemBinding). A map keyed by
 // ToolCall.ID collapses every colliding or empty-id call onto whichever one
 // was written last, so every one of them reads back the SAME wrong index —
@@ -1481,8 +1497,9 @@ func locateParkedBatch(sess *Session, itemIDs []string) (Message, []ToolCall, []
 	parkedTurn := msgs[k].Turn
 
 	// rowCount[id] is how many tool rows follow the batch for that ToolUseID.
-	// A count, not a set: two calls can share an ID (Gemini reuses the function
-	// name for parallel calls to one tool) and a provider can omit it entirely
+	// A count, not a set: two calls can share an ID (a Gemini batch stored
+	// before its calls had their own ids holds the function name for parallel
+	// calls to one tool) and a provider can omit it entirely
 	// (Ollama), so "an ID has a row" cannot say WHICH call the row belongs to.
 	rowCount := make(map[string]int)
 	finalReply := false
