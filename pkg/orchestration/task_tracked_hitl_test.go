@@ -184,7 +184,7 @@ func TestTrackedGate_RejectCancelsWhatWillNeverRun(t *testing.T) {
 // pipeline run adopted the paused board and recorded nothing of its own.
 func TestTrackedGate_PausedBoardIsNotAdoptedByAnotherRun(t *testing.T) {
 	orch, mgr := newGatedTrackedRig(t)
-	suspendGated(t, orch, gatedPipelinePattern(&loomv1.HITLGate{}))
+	_ = suspendGated(t, orch, gatedPipelinePattern(&loomv1.HITLGate{}))
 
 	plain := &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Pipeline{Pipeline: &loomv1.PipelinePattern{
 		InitialPrompt: "x",

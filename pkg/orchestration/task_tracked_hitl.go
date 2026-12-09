@@ -213,7 +213,7 @@ func gatedResult(res *loomv1.AgentResult, gate *loomv1.HITLGateRequest) bool {
 		return false
 	}
 	if idx, err := strconv.Atoi(res.GetMetadata()["task_index"]); err == nil {
-		return int32(idx) == gate.GetStageNumber()-1
+		return idx == int(gate.GetStageNumber())-1
 	}
 	return res.GetAgentId() == gate.GetStageAgentId()
 }
