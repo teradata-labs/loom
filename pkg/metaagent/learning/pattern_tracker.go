@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -306,10 +307,17 @@ func (t *PatternEffectivenessTracker) flushLoop() {
 // another flush is in flight waits for that flush to commit or fail, then
 // writes what is in the buffer.
 //
+// The buffer holds the usage since the last flush, and the table holds one
+// row for each pattern, variant, agent and window. A write therefore adds to
+// the row that is stored (see mergeIntoStoredRow); it never replaces it. A
+// second flush in a window, the retry of a failed flush, a tracker that starts
+// again and another tracker on the same file all add to the same row.
+//
 // A flush that fails puts the usage it took back into the buffer and returns
 // the error, so the next flush writes that usage again. When flush returns
-// nil, every usage recorded before the call is committed. Metrics go to the
-// MessageBus after the commit, for committed rows only. If ctx ends while the
+// nil, every usage recorded before the call is committed, and it stays in its
+// row. The metric of each written row goes to the MessageBus after the
+// commit: it is the row as stored, the window so far. If ctx ends while the
 // call waits for the flush in flight, flush returns the context's error and
 // leaves the buffer as it is.
 //
@@ -325,7 +333,7 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) (err error) {
 		defer func() { <-t.flushSem }()
 	case <-ctx.Done():
 		err := fmt.Errorf("wait for the flush in flight: %w", ctx.Err())
-		span.RecordError(err)
+		span.RecordError(err) // also sets the span's status to error
 		return err
 	}
 
@@ -345,141 +353,18 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
 			t.restoreBuffer(snapshot)
+			span.RecordError(err) // also sets the span's status to error
 		}
 	}()
 
-	// Begin transaction for batch insert
-	tx, err := t.db.BeginTx(ctx, nil)
+	written, err := t.writeSnapshot(ctx, snapshot)
 	if err != nil {
-		span.RecordError(err)
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback() // Rollback is safe to call even after commit
-	}()
-
-	// Prepare statement
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT OR REPLACE INTO pattern_effectiveness (
-			pattern_name, variant, domain, agent_id,
-			window_start, window_end,
-			total_usages, success_count, failure_count, success_rate,
-			avg_cost_usd, avg_latency_ms, error_types_json,
-			judge_pass_rate, judge_avg_score, judge_criterion_scores_json,
-			llm_provider, llm_model
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`)
-	if err != nil {
-		span.RecordError(err)
-		return fmt.Errorf("failed to prepare statement: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
-
-	// Insert all buffered stats
-	recordsWritten := 0
-	written := make([]writtenMetric, 0, len(snapshot))
-	for _, stats := range snapshot {
-		// Calculate success rate
-		successRate := 0.0
-		if stats.TotalUsages > 0 {
-			successRate = float64(stats.SuccessCount) / float64(stats.TotalUsages)
-		}
-
-		// Calculate averages
-		avgCost := 0.0
-		if stats.TotalUsages > 0 {
-			avgCost = stats.TotalCostUSD / float64(stats.TotalUsages)
-		}
-
-		avgLatency := int64(0)
-		if stats.TotalUsages > 0 {
-			avgLatency = stats.TotalLatencyMS / int64(stats.TotalUsages)
-		}
-
-		// Serialize error types to JSON
-		errorTypesJSON, err := json.Marshal(stats.ErrorTypes)
-		if err != nil {
-			span.RecordError(err)
-			return fmt.Errorf("failed to marshal error types: %w", err)
-		}
-
-		// Calculate judge metrics
-		var judgePassRate *float64
-		var judgeAvgScore *float64
-		var judgeCriterionScoresJSON *string
-
-		if stats.JudgeEvaluationsCount > 0 {
-			// Judge pass rate
-			passRate := float64(stats.JudgePassCount) / float64(stats.JudgeEvaluationsCount)
-			judgePassRate = &passRate
-
-			// Judge average score
-			avgScore := stats.JudgeTotalScore / float64(stats.JudgeEvaluationsCount)
-			judgeAvgScore = &avgScore
-
-			// Average criterion scores
-			avgCriterionScores := make(map[string]float64)
-			for criterion, sum := range stats.JudgeCriterionScores {
-				count := stats.JudgeCriterionCounts[criterion]
-				if count > 0 {
-					avgCriterionScores[criterion] = sum / float64(count)
-				}
-			}
-
-			// Serialize to JSON
-			criterionJSON, err := json.Marshal(avgCriterionScores)
-			if err != nil {
-				span.RecordError(err)
-				return fmt.Errorf("failed to marshal judge criterion scores: %w", err)
-			}
-			criterionJSONStr := string(criterionJSON)
-			judgeCriterionScoresJSON = &criterionJSONStr
-		}
-
-		// Execute insert
-		_, err = stmt.ExecContext(ctx,
-			stats.PatternName,
-			stats.Variant,
-			stats.Domain,
-			stats.AgentID,
-			stats.WindowStart.Unix(),
-			stats.WindowEnd.Unix(),
-			stats.TotalUsages,
-			stats.SuccessCount,
-			stats.FailureCount,
-			successRate,
-			avgCost,
-			avgLatency,
-			string(errorTypesJSON),
-			judgePassRate,
-			judgeAvgScore,
-			judgeCriterionScoresJSON,
-			stats.LLMProvider,
-			stats.LLMModel,
-		)
-		if err != nil {
-			span.RecordError(err)
-			return fmt.Errorf("failed to insert pattern effectiveness: %w", err)
-		}
-
-		recordsWritten++
-		written = append(written, writtenMetric{
-			stats:       stats,
-			successRate: successRate,
-			avgCost:     avgCost,
-			avgLatency:  avgLatency,
-		})
-	}
-
-	// Commit transaction
-	if err := tx.Commit(); err != nil {
-		span.RecordError(err)
-		return fmt.Errorf("failed to commit transaction: %w", err)
+		return err
 	}
 
 	// Publish to MessageBus if available. Only now: a subscriber must not
 	// get a metric for a row that a failed commit did not store, and a flush
-	// that is tried again must not publish the same row twice.
+	// that is tried again must not publish the same write twice.
 	if t.bus != nil {
 		for _, m := range written {
 			if err := t.publishMetric(ctx, m.stats, m.successRate, m.avgCost, m.avgLatency); err != nil {
@@ -489,20 +374,365 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) (err error) {
 		}
 	}
 
-	span.SetAttribute("records_written", recordsWritten)
+	span.SetAttribute("records_written", len(written))
 	span.Status = observability.Status{Code: observability.StatusOK, Message: "Flush completed"}
-	t.tracer.RecordMetric("metaagent.pattern_tracker.records_flushed", float64(recordsWritten), nil)
+	t.tracer.RecordMetric("metaagent.pattern_tracker.records_flushed", float64(len(written)), nil)
 
 	return nil
 }
 
-// writtenMetric is one row that flush wrote in its transaction, kept until
-// the commit so that flush can publish it afterwards.
+// The three statements that add the usage of one buffer entry to its row.
+const (
+	// ensurePatternRowSQL creates an empty row for a key and window that has
+	// none. A row that exists is left as it is.
+	ensurePatternRowSQL = `
+		INSERT INTO pattern_effectiveness (
+			pattern_name, variant, domain, agent_id,
+			window_start, window_end,
+			total_usages, success_count, failure_count, success_rate,
+			avg_cost_usd, avg_latency_ms, error_types_json,
+			total_cost_usd, total_latency_ms,
+			judge_evaluations_count, judge_pass_count, judge_total_score,
+			judge_criterion_sums_json, judge_criterion_counts_json,
+			llm_provider, llm_model
+		) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, '{}', 0, 0, 0, 0, 0, '{}', '{}', ?, ?)
+		ON CONFLICT(pattern_name, variant, agent_id, window_start) DO NOTHING
+	`
+
+	readPatternRowSQL = `
+		SELECT
+			domain, llm_provider, llm_model,
+			total_usages, success_count, failure_count,
+			avg_cost_usd, avg_latency_ms, error_types_json,
+			judge_pass_rate, judge_avg_score, judge_criterion_scores_json,
+			total_cost_usd, total_latency_ms,
+			judge_evaluations_count, judge_pass_count, judge_total_score,
+			judge_criterion_sums_json, judge_criterion_counts_json
+		FROM pattern_effectiveness
+		WHERE pattern_name = ? AND variant = ? AND agent_id = ? AND window_start = ?
+	`
+
+	// writePatternRowSQL leaves the columns that the first write of the window
+	// set (domain, window end, LLM provider and model) as they are.
+	writePatternRowSQL = `
+		UPDATE pattern_effectiveness SET
+			total_usages = ?, success_count = ?, failure_count = ?, success_rate = ?,
+			avg_cost_usd = ?, avg_latency_ms = ?, error_types_json = ?,
+			judge_pass_rate = ?, judge_avg_score = ?, judge_criterion_scores_json = ?,
+			total_cost_usd = ?, total_latency_ms = ?,
+			judge_evaluations_count = ?, judge_pass_count = ?, judge_total_score = ?,
+			judge_criterion_sums_json = ?, judge_criterion_counts_json = ?
+		WHERE pattern_name = ? AND variant = ? AND agent_id = ? AND window_start = ?
+	`
+)
+
+// patternRowStatements are the prepared statements of one flush transaction.
+type patternRowStatements struct {
+	ensure, read, write *sql.Stmt
+}
+
+// writeSnapshot adds every entry of snapshot to its row, in one transaction.
+// It returns the rows as they are stored after the commit. On an error nothing
+// is stored; flush then puts snapshot back into the buffer, so writeSnapshot
+// must not change the entries.
+func (t *PatternEffectivenessTracker) writeSnapshot(
+	ctx context.Context,
+	snapshot map[string]*patternStats,
+) ([]writtenMetric, error) {
+	tx, err := t.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback() // Rollback is safe to call even after commit
+	}()
+
+	var stmts patternRowStatements
+	for _, prepare := range []struct {
+		stmt **sql.Stmt
+		sql  string
+	}{
+		{&stmts.ensure, ensurePatternRowSQL},
+		{&stmts.read, readPatternRowSQL},
+		{&stmts.write, writePatternRowSQL},
+	} {
+		stmt, err := tx.PrepareContext(ctx, prepare.sql)
+		if err != nil {
+			return nil, fmt.Errorf("failed to prepare statement: %w", err)
+		}
+		defer func() { _ = stmt.Close() }()
+		*prepare.stmt = stmt
+	}
+
+	written := make([]writtenMetric, 0, len(snapshot))
+	for _, stats := range snapshot {
+		metric, err := mergeIntoStoredRow(ctx, stmts, stats)
+		if err != nil {
+			return nil, err
+		}
+		written = append(written, metric)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	return written, nil
+}
+
+// mergeIntoStoredRow adds the usage in recorded (one buffer entry: the usage
+// of its key since the last flush) to the row of that key and window, and
+// returns the row as it now is. It does not change recorded.
+//
+// The row holds the sums and counts of the window, and the rates and averages
+// that the readers use are worked out from them on every write. So two writes
+// of a key give the same row as one write of all their usage.
+//
+// The first statement is a write on purpose. It takes the database's write
+// lock, where a tracker on another connection waits for its busy timeout. A
+// transaction that read the row first would fail with "database is locked",
+// with no wait, when another writer got in between its read and its write.
+func mergeIntoStoredRow(ctx context.Context, stmts patternRowStatements, recorded *patternStats) (writtenMetric, error) {
+	key := []any{recorded.PatternName, recorded.Variant, recorded.AgentID, recorded.WindowStart.Unix()}
+
+	if _, err := stmts.ensure.ExecContext(ctx,
+		recorded.PatternName, recorded.Variant, recorded.Domain, recorded.AgentID,
+		recorded.WindowStart.Unix(), recorded.WindowEnd.Unix(),
+		recorded.LLMProvider, recorded.LLMModel,
+	); err != nil {
+		return writtenMetric{}, fmt.Errorf("failed to insert pattern effectiveness: %w", err)
+	}
+
+	var row storedPatternRow
+	if err := stmts.read.QueryRowContext(ctx, key...).Scan(
+		&row.domain, &row.llmProvider, &row.llmModel,
+		&row.totalUsages, &row.successCount, &row.failureCount,
+		&row.avgCostUSD, &row.avgLatencyMS, &row.errorTypesJSON,
+		&row.judgePassRate, &row.judgeAvgScore, &row.judgeCriterionScoresJSON,
+		&row.totalCostUSD, &row.totalLatencyMS,
+		&row.judgeEvaluationsCount, &row.judgePassCount, &row.judgeTotalScore,
+		&row.judgeCriterionSumsJSON, &row.judgeCriterionCountsJSON,
+	); err != nil {
+		return writtenMetric{}, fmt.Errorf("failed to read pattern effectiveness: %w", err)
+	}
+
+	merged, err := row.stats(recorded)
+	if err != nil {
+		return writtenMetric{}, err
+	}
+	merged.merge(recorded)
+
+	metric, err := merged.metric()
+	if err != nil {
+		return writtenMetric{}, err
+	}
+
+	args := append([]any{
+		merged.TotalUsages, merged.SuccessCount, merged.FailureCount, metric.successRate,
+		metric.avgCost, metric.avgLatency, metric.errorTypesJSON,
+		metric.judgePassRate, metric.judgeAvgScore, metric.judgeCriterionScoresJSON,
+		merged.TotalCostUSD, merged.TotalLatencyMS,
+		merged.JudgeEvaluationsCount, merged.JudgePassCount, merged.JudgeTotalScore,
+		metric.judgeCriterionSumsJSON, metric.judgeCriterionCountsJSON,
+	}, key...)
+	if _, err := stmts.write.ExecContext(ctx, args...); err != nil {
+		return writtenMetric{}, fmt.Errorf("failed to update pattern effectiveness: %w", err)
+	}
+	return metric, nil
+}
+
+// storedPatternRow is the row of one key and window as the database holds it.
+// A column that can be NULL is a Null type. The sums and counts (from
+// totalCostUSD on) are NULL in a row that a version before them wrote.
+type storedPatternRow struct {
+	domain, llmProvider, llmModel sql.NullString
+
+	totalUsages, successCount, failureCount int64
+	avgCostUSD                              sql.NullFloat64
+	avgLatencyMS                            sql.NullInt64
+	errorTypesJSON                          sql.NullString
+
+	judgePassRate, judgeAvgScore sql.NullFloat64
+	judgeCriterionScoresJSON     sql.NullString
+
+	totalCostUSD             sql.NullFloat64
+	totalLatencyMS           sql.NullInt64
+	judgeEvaluationsCount    sql.NullInt64
+	judgePassCount           sql.NullInt64
+	judgeTotalScore          sql.NullFloat64
+	judgeCriterionSumsJSON   sql.NullString
+	judgeCriterionCountsJSON sql.NullString
+}
+
+// stats returns the row as the sums and counts that merge adds to. key gives
+// the pattern, variant, agent and window, which the caller read the row by.
+//
+// Old-row rule. A row that a version before the sums wrote has averages and
+// rates only. Its missing figures are taken to be:
+//   - cost sum and latency sum: the average times the row's usages. The
+//     average was the sum over those usages, so this is the sum again (the
+//     latency average was an integer division; up to one millisecond for each
+//     usage is lost).
+//   - judge evaluations: the row's usages when the row has a judge figure,
+//     otherwise none. The row does not say how many of its usages were judged.
+//     The only recorder that shipped with that version, the eval runner,
+//     judges every usage it records, so for its rows this is the true count.
+//     For a row where fewer usages were judged, the old judge figures weigh
+//     more in the merged averages than they should; taking fewer would make
+//     the rows of the eval runner wrong instead.
+//   - judge passes and score sum: the pass rate and the average score times
+//     the evaluations.
+//   - sum and count of each criterion: its average times the evaluations, and
+//     the evaluations.
+func (r *storedPatternRow) stats(key *patternStats) (*patternStats, error) {
+	s := &patternStats{
+		PatternName: key.PatternName,
+		Variant:     key.Variant,
+		AgentID:     key.AgentID,
+		WindowStart: key.WindowStart,
+		WindowEnd:   key.WindowEnd,
+
+		Domain:      r.domain.String,
+		LLMProvider: r.llmProvider.String,
+		LLMModel:    r.llmModel.String,
+
+		TotalUsages:  int(r.totalUsages),
+		SuccessCount: int(r.successCount),
+		FailureCount: int(r.failureCount),
+
+		ErrorTypes:           make(map[string]int),
+		JudgeCriterionScores: make(map[string]float64),
+		JudgeCriterionCounts: make(map[string]int),
+	}
+	usages := float64(r.totalUsages)
+
+	s.TotalCostUSD = r.avgCostUSD.Float64 * usages
+	if r.totalCostUSD.Valid {
+		s.TotalCostUSD = r.totalCostUSD.Float64
+	}
+	s.TotalLatencyMS = r.avgLatencyMS.Int64 * r.totalUsages
+	if r.totalLatencyMS.Valid {
+		s.TotalLatencyMS = r.totalLatencyMS.Int64
+	}
+	if r.errorTypesJSON.Valid && r.errorTypesJSON.String != "" {
+		if err := json.Unmarshal([]byte(r.errorTypesJSON.String), &s.ErrorTypes); err != nil {
+			return nil, fmt.Errorf("failed to decode stored error types of %s: %w", key.PatternName, err)
+		}
+	}
+
+	// The averages of each criterion, for a row without their sums and counts.
+	criterionAverages := make(map[string]float64)
+	if r.judgeCriterionScoresJSON.Valid && r.judgeCriterionScoresJSON.String != "" {
+		if err := json.Unmarshal([]byte(r.judgeCriterionScoresJSON.String), &criterionAverages); err != nil {
+			return nil, fmt.Errorf("failed to decode stored judge criterion scores of %s: %w", key.PatternName, err)
+		}
+	}
+
+	evaluations := int64(0)
+	if r.judgePassRate.Valid || r.judgeAvgScore.Valid || len(criterionAverages) > 0 {
+		evaluations = r.totalUsages
+	}
+	if r.judgeEvaluationsCount.Valid {
+		evaluations = r.judgeEvaluationsCount.Int64
+	}
+	s.JudgeEvaluationsCount = int(evaluations)
+
+	s.JudgePassCount = int(math.Round(r.judgePassRate.Float64 * float64(evaluations)))
+	if r.judgePassCount.Valid {
+		s.JudgePassCount = int(r.judgePassCount.Int64)
+	}
+	s.JudgeTotalScore = r.judgeAvgScore.Float64 * float64(evaluations)
+	if r.judgeTotalScore.Valid {
+		s.JudgeTotalScore = r.judgeTotalScore.Float64
+	}
+
+	if r.judgeCriterionSumsJSON.Valid && r.judgeCriterionCountsJSON.Valid {
+		if err := json.Unmarshal([]byte(r.judgeCriterionSumsJSON.String), &s.JudgeCriterionScores); err != nil {
+			return nil, fmt.Errorf("failed to decode stored judge criterion sums of %s: %w", key.PatternName, err)
+		}
+		if err := json.Unmarshal([]byte(r.judgeCriterionCountsJSON.String), &s.JudgeCriterionCounts); err != nil {
+			return nil, fmt.Errorf("failed to decode stored judge criterion counts of %s: %w", key.PatternName, err)
+		}
+	} else {
+		for criterion, average := range criterionAverages {
+			s.JudgeCriterionScores[criterion] = average * float64(evaluations)
+			s.JudgeCriterionCounts[criterion] = int(evaluations)
+		}
+	}
+
+	return s, nil
+}
+
+// writtenMetric is one row as flush stored it: the sums and counts in stats,
+// and the columns that are worked out from them. flush keeps it until the
+// commit and then publishes it.
 type writtenMetric struct {
 	stats       *patternStats
 	successRate float64
 	avgCost     float64
 	avgLatency  int64
+
+	errorTypesJSON string
+
+	// nil when the row has no judge evaluation
+	judgePassRate            *float64
+	judgeAvgScore            *float64
+	judgeCriterionScoresJSON *string
+
+	judgeCriterionSumsJSON   string
+	judgeCriterionCountsJSON string
+}
+
+// metric works out the rates, averages and JSON columns of a row from its
+// sums and counts.
+func (s *patternStats) metric() (writtenMetric, error) {
+	m := writtenMetric{stats: s}
+
+	if s.TotalUsages > 0 {
+		m.successRate = float64(s.SuccessCount) / float64(s.TotalUsages)
+		m.avgCost = s.TotalCostUSD / float64(s.TotalUsages)
+		m.avgLatency = s.TotalLatencyMS / int64(s.TotalUsages)
+	}
+
+	errorTypesJSON, err := json.Marshal(s.ErrorTypes)
+	if err != nil {
+		return writtenMetric{}, fmt.Errorf("failed to marshal error types: %w", err)
+	}
+	m.errorTypesJSON = string(errorTypesJSON)
+
+	sumsJSON, err := json.Marshal(s.JudgeCriterionScores)
+	if err != nil {
+		return writtenMetric{}, fmt.Errorf("failed to marshal judge criterion sums: %w", err)
+	}
+	m.judgeCriterionSumsJSON = string(sumsJSON)
+
+	countsJSON, err := json.Marshal(s.JudgeCriterionCounts)
+	if err != nil {
+		return writtenMetric{}, fmt.Errorf("failed to marshal judge criterion counts: %w", err)
+	}
+	m.judgeCriterionCountsJSON = string(countsJSON)
+
+	if s.JudgeEvaluationsCount > 0 {
+		passRate := float64(s.JudgePassCount) / float64(s.JudgeEvaluationsCount)
+		m.judgePassRate = &passRate
+
+		avgScore := s.JudgeTotalScore / float64(s.JudgeEvaluationsCount)
+		m.judgeAvgScore = &avgScore
+
+		avgCriterionScores := make(map[string]float64)
+		for criterion, sum := range s.JudgeCriterionScores {
+			if count := s.JudgeCriterionCounts[criterion]; count > 0 {
+				avgCriterionScores[criterion] = sum / float64(count)
+			}
+		}
+		criterionJSON, err := json.Marshal(avgCriterionScores)
+		if err != nil {
+			return writtenMetric{}, fmt.Errorf("failed to marshal judge criterion scores: %w", err)
+		}
+		criterionJSONStr := string(criterionJSON)
+		m.judgeCriterionScoresJSON = &criterionJSONStr
+	}
+
+	return m, nil
 }
 
 // restoreBuffer puts the usage that a failed flush took back into the buffer.

@@ -1,0 +1,519 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package learning
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/internal/sqlitedriver"
+	"github.com/teradata-labs/loom/pkg/communication"
+	"github.com/teradata-labs/loom/pkg/observability"
+)
+
+// mergeUsage is one usage of the pattern, variant and agent that the merge
+// tests write.
+type mergeUsage struct {
+	success   bool
+	costUSD   float64
+	latency   time.Duration
+	errorType string
+	llmModel  string
+	judge     *loomv1.EvaluateResponse
+}
+
+// mergeUsages are four usages of one key. The tests write the first three and
+// the fourth in two flushes. Each figure of the fourth differs from the
+// average of the first three, so a row that holds only one of the two flushes
+// fails every assertion of assertMergedRow.
+var mergeUsages = []mergeUsage{
+	{
+		success: true, costUSD: 0.01, latency: 100 * time.Millisecond, llmModel: "first-model",
+		judge: &loomv1.EvaluateResponse{Passed: true, FinalScore: 90, DimensionScores: map[string]float64{"safety": 0.9}},
+	},
+	{
+		success: true, costUSD: 0.02, latency: 200 * time.Millisecond, llmModel: "first-model",
+		judge: &loomv1.EvaluateResponse{Passed: true, FinalScore: 80, DimensionScores: map[string]float64{"safety": 0.8}},
+	},
+	{
+		success: false, costUSD: 0.03, latency: 300 * time.Millisecond, errorType: "timeout", llmModel: "first-model",
+		judge: &loomv1.EvaluateResponse{Passed: false, FinalScore: 40, DimensionScores: map[string]float64{"safety": 0.4}},
+	},
+	{
+		success: false, costUSD: 0.06, latency: 600 * time.Millisecond, errorType: "timeout", llmModel: "later-model",
+		judge: &loomv1.EvaluateResponse{Passed: false, FinalScore: 30, DimensionScores: map[string]float64{"safety": 0.3, "cost": 0.5}},
+	},
+}
+
+const mergePattern = "sql.joins.optimize"
+
+// recordMergeUsages records mergeUsages[from:to] on tracker.
+func recordMergeUsages(tracker *PatternEffectivenessTracker, from, to int) {
+	for _, u := range mergeUsages[from:to] {
+		tracker.RecordUsage(context.Background(), mergePattern, "control", "sql", "agent-1",
+			u.success, u.costUSD, u.latency, u.errorType, "anthropic", u.llmModel, u.judge)
+	}
+}
+
+// assertMergedRow checks that the one row of mergePattern holds all four
+// mergeUsages: the counts, and every derived column over the four.
+func assertMergedRow(t *testing.T, db *sql.DB) {
+	t.Helper()
+	got := readStoredUsage(t, db, mergePattern)
+	assert.Equal(t, 4, got.totalUsages, "the row must hold the usage of both writes")
+	assert.Equal(t, 2, got.successCount, "success count")
+	assert.Equal(t, 2, got.failureCount, "failure count")
+	assert.InDelta(t, 0.5, got.successRate, 1e-9, "the success rate is over the four usages")
+	assert.InDelta(t, 0.03, got.avgCostUSD, 1e-9, "the average cost is over the four usages")
+	assert.Equal(t, int64(300), got.avgLatencyMS, "the average latency is over the four usages")
+	assert.Equal(t, map[string]int{"timeout": 2}, got.errorTypes, "error types are summed")
+	assert.InDelta(t, 0.5, got.judgePassRate.Float64, 1e-9, "the judge pass rate is over the four evaluations")
+	assert.InDelta(t, 60.0, got.judgeAvgScore.Float64, 1e-9, "the judge score is over the four evaluations")
+	assert.InDelta(t, 0.6, got.judgeCriterionScores["safety"], 1e-9, "a criterion of all four evaluations")
+	assert.InDelta(t, 0.5, got.judgeCriterionScores["cost"], 1e-9, "a criterion of one evaluation is over that one")
+	assert.Equal(t, "first-model", got.llmModel, "the first usage of the window sets the model")
+}
+
+// A write of a key that already has a row in the window must add to that row.
+// The buffer holds only the usage since the last flush, and the readers sum
+// the rows, so a write that replaces the row drops the usage of every earlier
+// flush of the window.
+//
+// Each case runs on the fake clock of testing/synctest, which stands still
+// while the test runs: every usage is in the same window.
+func TestPatternEffectivenessTracker_WritesAddToStoredRow(t *testing.T) {
+	tests := []struct {
+		name string
+		// write stores the four mergeUsages in two writes of the same key.
+		write func(t *testing.T, ctx context.Context, path string)
+	}{
+		{
+			// The default settings (1 h window, 5 min flush) do this in every
+			// run that records for longer than one flush interval.
+			name: "second flush in the window",
+			write: func(t *testing.T, ctx context.Context, path string) {
+				db, _ := openGatedTrackerDBAt(t, path)
+				tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+				recordMergeUsages(tracker, 0, 3)
+				require.NoError(t, tracker.flush(ctx), "the first flush")
+				recordMergeUsages(tracker, 3, 4)
+				require.NoError(t, tracker.flush(ctx), "the second flush")
+			},
+		},
+		{
+			name: "retry of a failed flush after a committed row",
+			write: func(t *testing.T, ctx context.Context, path string) {
+				db, gate := openGatedTrackerDBAt(t, path)
+				tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+				recordMergeUsages(tracker, 0, 3)
+				require.NoError(t, tracker.flush(ctx), "the first flush")
+				recordMergeUsages(tracker, 3, 4)
+				gate.failNextCommit(errCommitRefused)
+				require.ErrorIs(t, tracker.flush(ctx), errCommitRefused, "the second flush must fail")
+				require.NoError(t, tracker.flush(ctx), "the retry")
+			},
+		},
+		{
+			// A second process on the same file, or the same one after a restart.
+			name: "second tracker on the same file after the first stopped",
+			write: func(t *testing.T, ctx context.Context, path string) {
+				first, _ := openGatedTrackerDBAt(t, path)
+				before := NewPatternEffectivenessTracker(first, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+				require.NoError(t, before.Start(ctx), "start the first tracker")
+				recordMergeUsages(before, 0, 3)
+				require.NoError(t, before.Stop(ctx), "stop the first tracker")
+				require.NoError(t, first.Close(), "close the first handle")
+
+				second, _ := openGatedTrackerDBAt(t, path)
+				after := NewPatternEffectivenessTracker(second, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+				require.NoError(t, after.Start(ctx), "start the second tracker")
+				recordMergeUsages(after, 3, 4)
+				require.NoError(t, after.Stop(ctx), "stop the second tracker")
+			},
+		},
+		{
+			// Two processes. The second flushes while the first holds the
+			// write lock: it must fail (its busy timeout is 1 ms), keep its
+			// usage, and add it to the row of the first on its next flush.
+			name: "second tracker flushes while the flush of the first is in flight",
+			write: func(t *testing.T, ctx context.Context, path string) {
+				dbA, gateA := openGatedTrackerDBAt(t, path)
+				trackerA := NewPatternEffectivenessTracker(dbA, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+				dbB, _ := openGatedTrackerDBAt(t, sqlitedriver.DSN(path, sqlitedriver.Options{BusyTimeoutMS: 1}))
+				trackerB := NewPatternEffectivenessTracker(dbB, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+
+				recordMergeUsages(trackerA, 0, 3)
+				hold := gateA.holdNextCommit()
+				t.Cleanup(hold.letGo)
+				doneA := make(chan error, 1)
+				go func() { doneA <- trackerA.flush(ctx) }()
+				synctest.Wait()
+				require.True(t, hold.isReached(), "the first tracker's flush must be stopped at its commit")
+
+				recordMergeUsages(trackerB, 3, 4)
+				require.Error(t, trackerB.flush(ctx), "the second tracker must not write while the first holds the write lock")
+
+				hold.letGo()
+				require.NoError(t, <-doneA, "the first tracker's flush")
+				require.NoError(t, trackerB.flush(ctx), "the second tracker's next flush")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "tracker.db")
+				tt.write(t, context.Background(), path)
+
+				db, _ := openGatedTrackerDBAt(t, path)
+				assertMergedRow(t, db)
+			})
+		})
+	}
+}
+
+// Two trackers on one file (two processes) record and flush the same key at
+// the same time, each from several goroutines. The table must hold every
+// usage of both. A flush that loses the write lock to the other tracker may
+// fail with "database is locked"; its usage then stays in the buffer for the
+// next flush. Run under -race.
+//
+// The test runs on the real clock, not in a testing/synctest bubble: the
+// pure-Go SQLite driver waits for a lock with time.Sleep, and a fake clock
+// does not move while another goroutine runs. The assertions add up over the
+// rows, so they also hold when the clock passes a window boundary during the
+// test and the key gets a second row.
+func TestPatternEffectivenessTracker_ConcurrentTrackersShareOneKey(t *testing.T) {
+	const (
+		trackers        = 2
+		recorders       = 4
+		usagesPerRecord = 50
+		flushers        = 2
+	)
+
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "tracker.db")
+	// The busy timeout that looms serve and looms eval open the file with.
+	dsn := sqlitedriver.DSN(path, sqlitedriver.Options{BusyTimeoutMS: 5000})
+
+	all := make([]*PatternEffectivenessTracker, 0, trackers)
+	for range trackers {
+		db, _ := openGatedTrackerDBAt(t, dsn)
+		all = append(all, NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour))
+	}
+
+	recording := make(chan struct{})
+	var recordWG, flushWG sync.WaitGroup
+	unexpected := make(chan error, trackers*flushers)
+	for _, tracker := range all {
+		for range recorders {
+			recordWG.Add(1)
+			go func() {
+				defer recordWG.Done()
+				for u := range usagesPerRecord {
+					// Every second usage fails, costs three times as much and
+					// does not pass its judge.
+					success, cost, errorType := true, 0.01, ""
+					if u%2 == 1 {
+						success, cost, errorType = false, 0.03, "timeout"
+					}
+					tracker.RecordUsage(ctx, "shared-pattern", "control", "sql", "agent-1",
+						success, cost, 100*time.Millisecond, errorType, "anthropic", "claude-3",
+						&loomv1.EvaluateResponse{Passed: success, FinalScore: 50})
+				}
+			}()
+		}
+		for range flushers {
+			flushWG.Add(1)
+			go func() {
+				defer flushWG.Done()
+				for {
+					select {
+					case <-recording:
+						return
+					default:
+					}
+					if err := tracker.flush(ctx); err != nil && !strings.Contains(err.Error(), "database is locked") {
+						unexpected <- err
+						return
+					}
+				}
+			}()
+		}
+	}
+
+	recordWG.Wait()
+	close(recording)
+	flushWG.Wait()
+	close(unexpected)
+	for err := range unexpected {
+		require.NoError(t, err, "a flush failed for a reason other than the write lock")
+	}
+
+	// No flush is in flight now: each tracker writes what it still holds.
+	for i, tracker := range all {
+		require.NoError(t, tracker.flush(ctx), "the last flush of tracker %d", i)
+	}
+
+	const usages = trackers * recorders * usagesPerRecord
+	db, _ := openGatedTrackerDBAt(t, dsn)
+	var (
+		total, successes, failures int
+		rateSum, cost, passSum     float64
+	)
+	require.NoError(t, db.QueryRow(`
+		SELECT COALESCE(SUM(total_usages), 0), COALESCE(SUM(success_count), 0), COALESCE(SUM(failure_count), 0),
+		       COALESCE(SUM(success_rate * total_usages), 0), COALESCE(SUM(avg_cost_usd * total_usages), 0),
+		       COALESCE(SUM(judge_pass_rate * total_usages), 0)
+		FROM pattern_effectiveness WHERE pattern_name = 'shared-pattern'`).
+		Scan(&total, &successes, &failures, &rateSum, &cost, &passSum), "read the stored rows")
+	assert.Equal(t, usages, total, "every usage of both trackers must be stored once")
+	assert.Equal(t, usages/2, successes, "every success must be stored once")
+	assert.Equal(t, usages/2, failures, "every failure must be stored once")
+	assert.InDelta(t, float64(usages/2), rateSum, 1e-6, "the stored success rates must give the successes")
+	assert.InDelta(t, float64(usages/2)*(0.01+0.03), cost, 1e-6, "the stored average costs must give the cost of all usages")
+	assert.InDelta(t, float64(usages/2), passSum, 1e-6, "the stored judge pass rates must give the passed evaluations")
+}
+
+// The metric that goes to the MessageBus after a write is the row as it is
+// stored: the whole window so far, not only the usage of that flush.
+func TestPatternEffectivenessTracker_PublishesTheStoredRow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		db, _ := openGatedTrackerDB(t)
+		bus := communication.NewMessageBus(nil, nil, nil, nil)
+		t.Cleanup(func() { _ = bus.Close() })
+		tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), bus, time.Hour, time.Hour)
+
+		sub, err := bus.Subscribe(ctx, "test-subscriber", "meta.pattern.effectiveness", nil, 10)
+		require.NoError(t, err, "subscribe to the metrics topic")
+
+		recordMergeUsages(tracker, 0, 3)
+		require.NoError(t, tracker.flush(ctx), "the first flush")
+		recordMergeUsages(tracker, 3, 4)
+		require.NoError(t, tracker.flush(ctx), "the second flush")
+
+		require.Len(t, sub.Channel, 2, "one metric for each flush")
+		var first, second loomv1.PatternMetric
+		require.NoError(t, json.Unmarshal((<-sub.Channel).Payload.GetValue(), &first), "decode the first metric")
+		require.NoError(t, json.Unmarshal((<-sub.Channel).Payload.GetValue(), &second), "decode the second metric")
+
+		assert.Equal(t, int32(3), first.TotalUsages, "the first metric is the row after the first flush")
+		assert.Equal(t, int32(4), second.TotalUsages, "the second metric is the row after the second flush")
+		assert.Equal(t, int32(2), second.SuccessCount, "success count of the stored row")
+		assert.Equal(t, int32(2), second.FailureCount, "failure count of the stored row")
+		assert.InDelta(t, 0.5, second.SuccessRate, 1e-9, "success rate of the stored row")
+		assert.InDelta(t, 0.03, second.AvgCostUsd, 1e-9, "average cost of the stored row")
+		assert.Equal(t, int64(300), second.AvgLatencyMs, "average latency of the stored row")
+		assert.Equal(t, map[string]int32{"timeout": 2}, second.ErrorTypes, "error types of the stored row")
+		assert.Equal(t, "first-model", second.LlmModel, "model of the stored row")
+	})
+}
+
+// The reader of the learning loop gets the figures of the whole window from a
+// row that two flushes wrote.
+func TestLearningAgent_AnalyzesRowOfTwoFlushes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		db, _ := openGatedTrackerDB(t)
+		tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+		learningAgent := setupLearningAgent(t, db, tracker)
+
+		recordMergeUsages(tracker, 0, 3)
+		require.NoError(t, tracker.flush(ctx), "the first flush")
+		recordMergeUsages(tracker, 3, 4)
+		require.NoError(t, tracker.flush(ctx), "the second flush")
+
+		resp, err := learningAgent.AnalyzePatternEffectiveness(ctx, &loomv1.AnalyzePatternEffectivenessRequest{
+			Domain:      "sql",
+			AgentId:     "agent-1",
+			WindowHours: 24,
+		})
+		require.NoError(t, err, "analyze the pattern")
+		require.Len(t, resp.Patterns, 1, "the pattern has one row")
+
+		got := resp.Patterns[0]
+		assert.Equal(t, mergePattern, got.PatternName, "pattern name")
+		assert.Equal(t, int32(4), got.TotalUsages, "usages of both flushes")
+		assert.Equal(t, int32(2), got.SuccessCount, "success count")
+		assert.Equal(t, int32(2), got.FailureCount, "failure count")
+		assert.InDelta(t, 0.5, got.SuccessRate, 1e-9, "success rate over the four usages")
+		assert.InDelta(t, 0.03, got.AvgCostUsd, 1e-9, "average cost over the four usages")
+		assert.Equal(t, int64(300), got.AvgLatencyMs, "average latency over the four usages")
+		assert.InDelta(t, 0.5, got.JudgePassRate, 1e-9, "judge pass rate over the four evaluations")
+		assert.InDelta(t, 60.0, got.JudgeAvgScore, 1e-9, "judge score over the four evaluations")
+		assert.InDelta(t, 0.6, got.JudgeCriterionScores["safety"], 1e-9, "criterion score over the four evaluations")
+		assert.InDelta(t, 0.12, resp.Summary.TotalCostUsd, 1e-9, "cost of the four usages")
+	})
+}
+
+// patternEffectivenessSchemaBeforeSums is the table as InitSelfImprovementSchema
+// created it before the row held sums and counts (schema.go at c2e66bce).
+const patternEffectivenessSchemaBeforeSums = `
+	CREATE TABLE IF NOT EXISTS pattern_effectiveness (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		pattern_name TEXT NOT NULL,
+		variant TEXT DEFAULT 'default',  -- A/B testing variant (default, control, treatment, etc.)
+		domain TEXT NOT NULL,
+		agent_id TEXT NOT NULL,
+		window_start INTEGER NOT NULL,  -- Unix timestamp
+		window_end INTEGER NOT NULL,
+
+		-- Usage metrics
+		total_usages INTEGER NOT NULL,
+		success_count INTEGER NOT NULL,
+		failure_count INTEGER NOT NULL,
+		success_rate REAL NOT NULL,
+
+		-- Performance metrics
+		avg_cost_usd REAL,
+		avg_latency_ms INTEGER,
+		error_types_json TEXT,  -- JSON map of error type → count
+
+		-- Judge evaluation metrics (from multi-judge evaluation)
+		judge_pass_rate REAL,  -- Percentage that passed judges (0-1)
+		judge_avg_score REAL,  -- Average score across evaluations (0-100)
+		judge_criterion_scores_json TEXT,  -- JSON map: "safety" -> 0.92, "cost" -> 0.85, etc.
+
+		-- Context
+		llm_provider TEXT,
+		llm_model TEXT,
+		created_at INTEGER DEFAULT (strftime('%s', 'now')),
+
+		UNIQUE(pattern_name, variant, agent_id, window_start)
+	)`
+
+// patternEffectivenessInsertBeforeSums is the write of flush at c2e66bce.
+const patternEffectivenessInsertBeforeSums = `
+	INSERT OR REPLACE INTO pattern_effectiveness (
+		pattern_name, variant, domain, agent_id,
+		window_start, window_end,
+		total_usages, success_count, failure_count, success_rate,
+		avg_cost_usd, avg_latency_ms, error_types_json,
+		judge_pass_rate, judge_avg_score, judge_criterion_scores_json,
+		llm_provider, llm_model
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+// A database file from before the row held sums and counts must open, keep
+// its rows as they are, and take a later write of the same key and window as
+// an addition. The old row has averages and rates only. What its sums and
+// counts are taken to be is the old-row rule of storedStats: every usage was
+// judged when the row has judge figures, and each sum is the average times
+// its count.
+func TestInitSelfImprovementSchema_UpgradesFileBeforeSums(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		tracer := observability.NewNoOpTracer()
+		path := filepath.Join(t.TempDir(), "old.db")
+
+		db, err := sql.Open("sqlite3", path)
+		require.NoError(t, err, "open the old file")
+		t.Cleanup(func() { _ = db.Close() })
+		_, err = db.Exec(patternEffectivenessSchemaBeforeSums)
+		require.NoError(t, err, "create the table of the old schema")
+
+		// Two rows of the window that is open now, as the old flush wrote them.
+		windowStart := time.Now().Truncate(time.Hour)
+		windowEnd := windowStart.Add(time.Hour)
+		passRate, avgScore, criteria := 0.75, 80.0, `{"safety":0.8}`
+		_, err = db.Exec(patternEffectivenessInsertBeforeSums,
+			"judged-pattern", "control", "sql", "agent-1", windowStart.Unix(), windowEnd.Unix(),
+			4, 3, 1, 0.75, 0.02, 150, `{"timeout":1}`, &passRate, &avgScore, &criteria, "anthropic", "old-model")
+		require.NoError(t, err, "insert the old row with judge figures")
+		_, err = db.Exec(patternEffectivenessInsertBeforeSums,
+			"plain-pattern", "control", "sql", "agent-1", windowStart.Unix(), windowEnd.Unix(),
+			2, 2, 0, 1.0, 0.01, 100, `{}`, nil, nil, nil, "anthropic", "old-model")
+		require.NoError(t, err, "insert the old row without judge figures")
+
+		judgedBefore := readStoredUsage(t, db, "judged-pattern")
+		plainBefore := readStoredUsage(t, db, "plain-pattern")
+
+		// The upgrade, twice: the second run must find nothing to do.
+		require.NoError(t, InitSelfImprovementSchema(ctx, db, tracer), "open the old file with the new schema")
+		require.NoError(t, InitSelfImprovementSchema(ctx, db, tracer), "open it again")
+
+		for _, column := range []string{
+			"total_cost_usd", "total_latency_ms", "judge_evaluations_count", "judge_pass_count",
+			"judge_total_score", "judge_criterion_sums_json", "judge_criterion_counts_json",
+		} {
+			var n int
+			require.NoError(t, db.QueryRow(
+				"SELECT COUNT(*) FROM pragma_table_info('pattern_effectiveness') WHERE name = ?", column).Scan(&n),
+				"look for column %s", column)
+			assert.Equal(t, 1, n, "the upgrade must add column %s once", column)
+		}
+		assert.Equal(t, judgedBefore, readStoredUsage(t, db, "judged-pattern"), "the upgrade must leave the old row as it is")
+		assert.Equal(t, plainBefore, readStoredUsage(t, db, "plain-pattern"), "the upgrade must leave the old row as it is")
+		var unknownSums int
+		require.NoError(t, db.QueryRow(
+			"SELECT COUNT(*) FROM pattern_effectiveness WHERE total_cost_usd IS NULL AND judge_evaluations_count IS NULL").Scan(&unknownSums),
+			"count the rows without sums")
+		assert.Equal(t, 2, unknownSums, "the upgrade must not invent sums for the old rows")
+
+		// One more usage of each key, in the same window.
+		tracker := NewPatternEffectivenessTracker(db, tracer, nil, time.Hour, time.Hour)
+		tracker.RecordUsage(ctx, "judged-pattern", "control", "sql", "agent-1",
+			false, 0.07, 400*time.Millisecond, "timeout", "anthropic", "new-model",
+			&loomv1.EvaluateResponse{Passed: false, FinalScore: 30, DimensionScores: map[string]float64{"safety": 0.3, "cost": 0.5}})
+		tracker.RecordUsage(ctx, "plain-pattern", "control", "sql", "agent-1",
+			false, 0.04, 400*time.Millisecond, "rate_limit", "anthropic", "new-model",
+			&loomv1.EvaluateResponse{Passed: true, FinalScore: 90, DimensionScores: map[string]float64{"safety": 0.9}})
+		require.NoError(t, tracker.flush(ctx), "write into the upgraded file")
+
+		// The old row had 4 usages, all taken as judged: 3 passed (0.75 x 4),
+		// score sum 320 (80 x 4), safety sum 3.2 over 4, cost sum 0.08, latency sum 600.
+		judged := readStoredUsage(t, db, "judged-pattern")
+		assert.Equal(t, 5, judged.totalUsages, "old usages plus the new one")
+		assert.Equal(t, 3, judged.successCount, "success count")
+		assert.Equal(t, 2, judged.failureCount, "failure count")
+		assert.InDelta(t, 0.6, judged.successRate, 1e-9, "success rate over five usages")
+		assert.InDelta(t, 0.03, judged.avgCostUSD, 1e-9, "(0.02 x 4 + 0.07) / 5")
+		assert.Equal(t, int64(200), judged.avgLatencyMS, "(150 x 4 + 400) / 5")
+		assert.Equal(t, map[string]int{"timeout": 2}, judged.errorTypes, "error types are summed")
+		assert.InDelta(t, 0.6, judged.judgePassRate.Float64, 1e-9, "3 of 5 evaluations passed")
+		assert.InDelta(t, 70.0, judged.judgeAvgScore.Float64, 1e-9, "(80 x 4 + 30) / 5")
+		assert.InDelta(t, 0.7, judged.judgeCriterionScores["safety"], 1e-9, "(0.8 x 4 + 0.3) / 5")
+		assert.InDelta(t, 0.5, judged.judgeCriterionScores["cost"], 1e-9, "a criterion the old row did not have")
+		assert.Equal(t, "old-model", judged.llmModel, "the stored row keeps its model")
+		var evaluations, passes int
+		require.NoError(t, db.QueryRow(
+			"SELECT judge_evaluations_count, judge_pass_count FROM pattern_effectiveness WHERE pattern_name = 'judged-pattern'").
+			Scan(&evaluations, &passes), "read the stored counts")
+		assert.Equal(t, 5, evaluations, "the old row's evaluations are taken as its usages")
+		assert.Equal(t, 3, passes, "the old row's passes are its pass rate times its usages")
+
+		// The old row had no judge figures: no evaluation is taken from it.
+		plain := readStoredUsage(t, db, "plain-pattern")
+		assert.Equal(t, 3, plain.totalUsages, "old usages plus the new one")
+		assert.InDelta(t, 2.0/3.0, plain.successRate, 1e-9, "success rate over three usages")
+		assert.InDelta(t, 0.02, plain.avgCostUSD, 1e-9, "(0.01 x 2 + 0.04) / 3")
+		assert.Equal(t, int64(200), plain.avgLatencyMS, "(100 x 2 + 400) / 3")
+		assert.Equal(t, map[string]int{"rate_limit": 1}, plain.errorTypes, "error types")
+		assert.InDelta(t, 1.0, plain.judgePassRate.Float64, 1e-9, "the one evaluation passed")
+		assert.InDelta(t, 90.0, plain.judgeAvgScore.Float64, 1e-9, "the score of the one evaluation")
+		assert.InDelta(t, 0.9, plain.judgeCriterionScores["safety"], 1e-9, "the criterion of the one evaluation")
+	})
+}

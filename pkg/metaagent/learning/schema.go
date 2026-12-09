@@ -21,9 +21,66 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 )
 
+// patternEffectivenessSumColumns are the columns that pattern_effectiveness got
+// after its first shape shipped: the sums and counts that let a write add to a
+// stored row. The CREATE TABLE text below has them too, for a new file.
+var patternEffectivenessSumColumns = []struct{ name, ddl string }{
+	{"total_cost_usd", "ALTER TABLE pattern_effectiveness ADD COLUMN total_cost_usd REAL"},
+	{"total_latency_ms", "ALTER TABLE pattern_effectiveness ADD COLUMN total_latency_ms INTEGER"},
+	{"judge_evaluations_count", "ALTER TABLE pattern_effectiveness ADD COLUMN judge_evaluations_count INTEGER"},
+	{"judge_pass_count", "ALTER TABLE pattern_effectiveness ADD COLUMN judge_pass_count INTEGER"},
+	{"judge_total_score", "ALTER TABLE pattern_effectiveness ADD COLUMN judge_total_score REAL"},
+	{"judge_criterion_sums_json", "ALTER TABLE pattern_effectiveness ADD COLUMN judge_criterion_sums_json TEXT"},
+	{"judge_criterion_counts_json", "ALTER TABLE pattern_effectiveness ADD COLUMN judge_criterion_counts_json TEXT"},
+}
+
+// addPatternEffectivenessSumColumns upgrades a pattern_effectiveness table that
+// an earlier version created. CREATE TABLE IF NOT EXISTS does nothing to a
+// table that exists, so each missing column is added with a pragma_table_info
+// guard, as pkg/shuttle/human_store_sqlite.go does for its store.
+//
+// The upgrade adds columns only. The rows keep their values, and the new
+// columns of an old row stay NULL: "not known". The tracker works out what
+// they are taken to be when it next adds to such a row (the old-row rule of
+// storedPatternRow.stats), so the rule is in one place and the upgrade does
+// not rewrite the table.
+//
+// Two processes can open the same file at the same time and both find a
+// column missing. The one whose ALTER TABLE then fails looks again, and goes
+// on when the column is there.
+func addPatternEffectivenessSumColumns(ctx context.Context, db *sql.DB) error {
+	hasColumn := func(name string) (bool, error) {
+		var n int
+		err := db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM pragma_table_info('pattern_effectiveness') WHERE name = ?`, name).Scan(&n)
+		return n > 0, err
+	}
+
+	for _, column := range patternEffectivenessSumColumns {
+		present, err := hasColumn(column.name)
+		if err != nil {
+			return fmt.Errorf("look for column %s: %w", column.name, err)
+		}
+		if present {
+			continue
+		}
+		if _, addErr := db.ExecContext(ctx, column.ddl); addErr != nil {
+			present, err := hasColumn(column.name)
+			if err != nil {
+				return fmt.Errorf("look for column %s: %w", column.name, err)
+			}
+			if !present {
+				return fmt.Errorf("add column %s: %w", column.name, addErr)
+			}
+		}
+	}
+	return nil
+}
+
 // InitSelfImprovementSchema creates database tables for self-improvement tracking.
 // This extends the existing metaagent_deployments table with runtime metrics
-// and improvement history tracking.
+// and improvement history tracking. It also upgrades a pattern_effectiveness
+// table of an earlier version; see addPatternEffectivenessSumColumns.
 func InitSelfImprovementSchema(ctx context.Context, db *sql.DB, tracer observability.Tracer) error {
 	ctx, span := tracer.StartSpan(ctx, "metaagent.learning.init_self_improvement_schema")
 	defer tracer.EndSpan(span)
@@ -61,6 +118,18 @@ func InitSelfImprovementSchema(ctx context.Context, db *sql.DB, tracer observabi
 		llm_provider TEXT,
 		llm_model TEXT,
 		created_at INTEGER DEFAULT (strftime('%s', 'now')),
+
+		-- Sums and counts of the window. The rates and averages above are
+		-- worked out from them on every write, so that a write can add to the
+		-- row. NULL in a row written before these columns existed.
+		-- Keep in step with patternEffectivenessSumColumns.
+		total_cost_usd REAL,                -- sum that avg_cost_usd is over total_usages
+		total_latency_ms INTEGER,           -- sum that avg_latency_ms is over total_usages
+		judge_evaluations_count INTEGER,    -- usages that had a judge result
+		judge_pass_count INTEGER,           -- evaluations that passed
+		judge_total_score REAL,             -- sum that judge_avg_score is over the evaluations
+		judge_criterion_sums_json TEXT,     -- JSON map: criterion -> sum of its scores
+		judge_criterion_counts_json TEXT,   -- JSON map: criterion -> evaluations that scored it
 
 		UNIQUE(pattern_name, variant, agent_id, window_start)
 	);
@@ -160,6 +229,11 @@ func InitSelfImprovementSchema(ctx context.Context, db *sql.DB, tracer observabi
 	if err != nil {
 		span.RecordError(err)
 		return fmt.Errorf("failed to initialize self-improvement schema: %w", err)
+	}
+
+	if err := addPatternEffectivenessSumColumns(ctx, db); err != nil {
+		span.RecordError(err)
+		return fmt.Errorf("failed to upgrade pattern_effectiveness: %w", err)
 	}
 
 	span.Status = observability.Status{Code: observability.StatusOK, Message: "Self-improvement schema initialized"}

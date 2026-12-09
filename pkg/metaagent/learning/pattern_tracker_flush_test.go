@@ -165,8 +165,14 @@ func (tx *gatedTx) Commit() error {
 // open, and every connection of ":memory:" is its own database.
 func openGatedTrackerDB(t *testing.T) (*sql.DB, *commitGate) {
 	t.Helper()
+	return openGatedTrackerDBAt(t, filepath.Join(t.TempDir(), "tracker.db"))
+}
 
-	dsn := filepath.Join(t.TempDir(), "tracker.db")
+// openGatedTrackerDBAt is openGatedTrackerDB for the database that dsn names.
+// A test opens the same file twice with it to stand for two processes, or for
+// one process before and after a restart.
+func openGatedTrackerDBAt(t *testing.T, dsn string) (*sql.DB, *commitGate) {
+	t.Helper()
 
 	// The schema is one multi-statement Exec, which needs the driver's own
 	// Exec path; create it through a plain handle.
@@ -339,6 +345,7 @@ func TestPatternEffectivenessTracker_FlushWaitEndsWithContext(t *testing.T) {
 // storedUsage is the row of pattern_effectiveness for one pattern.
 type storedUsage struct {
 	totalUsages, successCount, failureCount int
+	successRate                             float64
 	avgCostUSD                              float64
 	avgLatencyMS                            int64
 	errorTypes                              map[string]int
@@ -362,10 +369,10 @@ func readStoredUsage(t *testing.T, db *sql.DB, patternName string) storedUsage {
 		criterionJSON  sql.NullString
 	)
 	require.NoError(t, db.QueryRow(`
-		SELECT total_usages, success_count, failure_count, avg_cost_usd, avg_latency_ms,
+		SELECT total_usages, success_count, failure_count, success_rate, avg_cost_usd, avg_latency_ms,
 		       error_types_json, judge_pass_rate, judge_avg_score, judge_criterion_scores_json, llm_model
 		FROM pattern_effectiveness WHERE pattern_name = ?`, patternName).
-		Scan(&u.totalUsages, &u.successCount, &u.failureCount, &u.avgCostUSD, &u.avgLatencyMS,
+		Scan(&u.totalUsages, &u.successCount, &u.failureCount, &u.successRate, &u.avgCostUSD, &u.avgLatencyMS,
 			&errorTypesJSON, &u.judgePassRate, &u.judgeAvgScore, &criterionJSON, &u.llmModel),
 		"read the row of %s", patternName)
 	require.NoError(t, json.Unmarshal([]byte(errorTypesJSON), &u.errorTypes), "decode error_types_json")
@@ -532,12 +539,18 @@ func TestPatternEffectivenessTracker_StopReportsFailedFinalFlush(t *testing.T) {
 }
 
 // Recorders and flushes run at the same time, and some commits fail. Every
-// usage must be stored exactly once. Each usage has its own pattern name, so
-// each row is written by one successful flush; run under -race.
+// usage must be stored exactly once; run under -race.
+//
+// With a pattern name of its own for every usage, each row is written by one
+// successful flush. With one shared name, every flush writes the same row, so
+// the row must add up over all flushes and retries.
 //
 // Every flusher arms a failure before its first flush (and before every
 // second one after it), and a flush with an empty buffer does not commit. The
-// first commit of the test therefore always fails, with usage in it.
+// first commit of each phase therefore always fails, with usage in it.
+//
+// The assertions add up over the rows, so they also hold when the clock passes
+// a window boundary during the test and the shared name gets a second row.
 func TestPatternEffectivenessTracker_ConcurrentRecordAndFlush(t *testing.T) {
 	const (
 		recorders       = 8
@@ -545,61 +558,111 @@ func TestPatternEffectivenessTracker_ConcurrentRecordAndFlush(t *testing.T) {
 		flushers        = 4
 	)
 
-	ctx := context.Background()
-	db, gate := openGatedTrackerDB(t)
-	tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+	tests := []struct {
+		name string
+		// patternName names the pattern of usage u of recorder r.
+		patternName func(r, u int) string
+		// wantRows is the number of rows, 0 when it depends on the clock.
+		wantRows int
+	}{
+		{
+			name:        "a pattern name for every usage",
+			patternName: func(r, u int) string { return fmt.Sprintf("pattern-%d-%d", r, u) },
+			wantRows:    recorders * usagesPerRecord,
+		},
+		{
+			name:        "one shared pattern name",
+			patternName: func(int, int) string { return "shared-pattern" },
+		},
+	}
 
-	recording := make(chan struct{})
-	var recordWG sync.WaitGroup
-	for r := range recorders {
-		recordWG.Add(1)
-		go func() {
-			defer recordWG.Done()
-			for u := range usagesPerRecord {
-				tracker.RecordUsage(ctx, fmt.Sprintf("pattern-%d-%d", r, u), "control", "sql", "agent-1",
-					true, 0.01, time.Millisecond, "", "anthropic", "claude-3", nil)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, gate := openGatedTrackerDB(t)
+			tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+
+			// phase records usages [from, to) of every recorder while the
+			// flushers run, then flushes what is left.
+			phase := func(from, to int) {
+				recording := make(chan struct{})
+				var recordWG sync.WaitGroup
+				for r := range recorders {
+					recordWG.Add(1)
+					go func() {
+						defer recordWG.Done()
+						for u := from; u < to; u++ {
+							// Every second usage fails and costs three times as much.
+							success, cost, latency, errorType := true, 0.01, 100*time.Millisecond, ""
+							if u%2 == 1 {
+								success, cost, latency, errorType = false, 0.03, 300*time.Millisecond, "timeout"
+							}
+							tracker.RecordUsage(ctx, tt.patternName(r, u), "control", "sql", "agent-1",
+								success, cost, latency, errorType, "anthropic", "claude-3", nil)
+						}
+					}()
+				}
+
+				var flushWG sync.WaitGroup
+				unexpected := make(chan error, flushers)
+				for range flushers {
+					flushWG.Add(1)
+					go func() {
+						defer flushWG.Done()
+						for pass := 1; ; pass++ {
+							select {
+							case <-recording:
+								return
+							default:
+							}
+							if pass%2 == 1 {
+								gate.failNextCommit(errCommitRefused)
+							}
+							if err := tracker.flush(ctx); err != nil && !errors.Is(err, errCommitRefused) {
+								unexpected <- err
+								return
+							}
+						}
+					}()
+				}
+
+				recordWG.Wait()
+				close(recording)
+				flushWG.Wait()
+				close(unexpected)
+				for err := range unexpected {
+					require.NoError(t, err, "a flush failed with an error the test did not inject")
+				}
+
+				// A failure that a flusher armed and no commit took is still armed.
+				_ = gate.take()
+				require.NoError(t, tracker.flush(ctx), "the flush after the phase must succeed")
 			}
-		}()
-	}
 
-	var flushWG sync.WaitGroup
-	unexpected := make(chan error, flushers)
-	for range flushers {
-		flushWG.Add(1)
-		go func() {
-			defer flushWG.Done()
-			for pass := 1; ; pass++ {
-				select {
-				case <-recording:
-					return
-				default:
-				}
-				if pass%2 == 1 {
-					gate.failNextCommit(errCommitRefused)
-				}
-				if err := tracker.flush(ctx); err != nil && !errors.Is(err, errCommitRefused) {
-					unexpected <- err
-					return
-				}
+			// Two phases, so that the usage is committed in two successful
+			// flushes at least, whatever the schedule.
+			phase(0, usagesPerRecord/2)
+			phase(usagesPerRecord/2, usagesPerRecord)
+
+			const usages = recorders * usagesPerRecord
+			var (
+				rows, total, successes, failures int
+				rateSum, cost                    float64
+			)
+			require.NoError(t, db.QueryRow(`
+				SELECT COUNT(*), COALESCE(SUM(total_usages), 0), COALESCE(SUM(success_count), 0),
+				       COALESCE(SUM(failure_count), 0), COALESCE(SUM(success_rate * total_usages), 0),
+				       COALESCE(SUM(avg_cost_usd * total_usages), 0)
+				FROM pattern_effectiveness`).Scan(&rows, &total, &successes, &failures, &rateSum, &cost),
+				"read the stored rows")
+			if tt.wantRows > 0 {
+				assert.Equal(t, tt.wantRows, rows, "number of rows")
 			}
-		}()
+			assert.Equal(t, usages, total, "every usage must be stored once")
+			assert.Equal(t, usages/2, successes, "every success must be stored once")
+			assert.Equal(t, usages/2, failures, "every failure must be stored once")
+			assert.InDelta(t, float64(usages/2), rateSum, 1e-6, "the stored success rates must give the successes")
+			assert.InDelta(t, float64(usages/2)*(0.01+0.03), cost, 1e-6, "the stored average costs must give the cost of all usages")
+		})
 	}
-
-	recordWG.Wait()
-	close(recording)
-	flushWG.Wait()
-	close(unexpected)
-	for err := range unexpected {
-		require.NoError(t, err, "a flush failed with an error the test did not inject")
-	}
-
-	// A failure that a flusher armed and no commit took is still armed.
-	_ = gate.take()
-	require.NoError(t, tracker.flush(ctx), "the last flush must succeed")
-
-	var rows, usages int
-	require.NoError(t, db.QueryRow("SELECT COUNT(*), COALESCE(SUM(total_usages), 0) FROM pattern_effectiveness").Scan(&rows, &usages),
-		"read the stored rows")
-	assert.Equal(t, recorders*usagesPerRecord, rows, "every usage must have its row")
-	assert.Equal(t, recorders*usagesPerRecord, usages, "every usage must be stored once")
 }

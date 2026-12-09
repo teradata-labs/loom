@@ -368,7 +368,7 @@ enum PatternRecommendation {
 
 **Responsibility**: Track and analyze runtime pattern performance and generate recommendations.
 
-**Core Structure** (`pkg/metaagent/learning/pattern_tracker.go:35`):
+**Core Structure** (`pkg/metaagent/learning/pattern_tracker.go:36`):
 ```go
 type PatternEffectivenessTracker struct {
     db     *sql.DB
@@ -415,9 +415,11 @@ func (t *PatternEffectivenessTracker) RecordUsage(
 
 **Flush** (`flush`, unexported): the background loop calls it every `flushInterval`, and `Stop` calls it once more after the loop has ended.
 - Flushes run one at a time. A flush that starts while another is in flight waits for it to commit or fail, or until its context ends.
-- A flush that fails returns the error and puts the usage it took back into the buffer, merged with the usage recorded in the meantime. The next flush writes it again. `Stop` returns the error of a final flush that failed; that usage is then not stored.
-- Metrics go to the MessageBus after the commit, for committed rows only.
+- A write adds to the stored row. The buffer holds the usage since the last flush, and the table holds one row for each pattern, variant, agent and window. For each buffer entry the flush creates the row when there is none, reads it, adds the entry's sums and counts to it, works out the rates and averages again, and writes the row back, all in one transaction. A second flush in a window, the retry of a failed flush, a tracker that starts again and another tracker on the same file all add to the same row. The domain, LLM provider and LLM model of a row are those of its first write.
+- A flush that fails returns the error and puts the usage it took back into the buffer, merged with the usage recorded in the meantime. The next flush adds that usage to its row. `Stop` returns the error of a final flush that failed; that usage is then not stored.
+- Metrics go to the MessageBus after the commit, for committed rows only. A metric is the row as stored (the window so far), not only the usage of that flush.
 - Limit: while every flush fails, the buffer keeps one entry for each pattern, variant, agent and window that was used. It has no cap.
+- Limit: a `looms` binary from before the sums existed still replaces the row when it writes to the same file.
 
 **Recommendation Logic** (implemented in `pkg/metaagent/learning/learning_agent.go:1713`):
 ```go
@@ -881,9 +883,38 @@ CREATE TABLE IF NOT EXISTS pattern_effectiveness (
     judge_criterion_scores_json TEXT,
     llm_provider TEXT,
     llm_model TEXT,
+    created_at INTEGER DEFAULT (strftime('%s', 'now')),
+    -- Sums and counts of the window; NULL in a row from before they existed
+    total_cost_usd REAL,
+    total_latency_ms INTEGER,
+    judge_evaluations_count INTEGER,
+    judge_pass_count INTEGER,
+    judge_total_score REAL,
+    judge_criterion_sums_json TEXT,
+    judge_criterion_counts_json TEXT,
     UNIQUE(pattern_name, variant, agent_id, window_start)
 );
 ```
+
+**Sums and derived columns of `pattern_effectiveness`.** The row stores what an exact merge of two writes needs, and the tracker works out the derived columns from it on every write:
+
+| Derived column (read by the learning agent) | Stored sum or count it is worked out from |
+|---|---|
+| `success_rate` | `success_count` / `total_usages` |
+| `avg_cost_usd` | `total_cost_usd` / `total_usages` |
+| `avg_latency_ms` | `total_latency_ms` / `total_usages` (integer division) |
+| `error_types_json` | itself: a map of counts, added per error type |
+| `judge_pass_rate` | `judge_pass_count` / `judge_evaluations_count`; NULL with no evaluation |
+| `judge_avg_score` | `judge_total_score` / `judge_evaluations_count`; NULL with no evaluation |
+| `judge_criterion_scores_json` | per criterion: `judge_criterion_sums_json` / `judge_criterion_counts_json` |
+
+**Upgrade of an existing file.** `InitSelfImprovementSchema` adds the seven sum and count columns to a table that an earlier version created (`ALTER TABLE ... ADD COLUMN` behind a `pragma_table_info` check, as `pkg/shuttle/human_store_sqlite.go` does). It changes no row: the new columns of an old row stay NULL. When the tracker next adds to such a row, it takes the missing figures to be (`storedPatternRow.stats`):
+- cost sum and latency sum: the average times `total_usages`. For the latency, up to one millisecond for each usage is lost, because the stored average was an integer division.
+- judge evaluations: `total_usages` when the row has a judge figure, otherwise 0. The old row does not say how many of its usages were judged. The eval runner, the only recorder that shipped with the old schema, judges every usage it records, so for its rows this is the true count. For a row where fewer usages were judged, the old judge figures weigh more in the merged averages than they should.
+- judge passes and score sum: `judge_pass_rate` and `judge_avg_score` times the evaluations.
+- sum and count of each criterion: its average times the evaluations, and the evaluations.
+
+An old row that gets no later write keeps its values and its NULL sums; the readers use the derived columns only.
 
 **Metrics Collection** (`pkg/metaagent/learning/collector.go`):
 
