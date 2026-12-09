@@ -3266,6 +3266,16 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 			llmResp, err = sendChat(tools)
 			if err == nil {
 				if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
+					// The model answered but its record did not land: the tool
+					// calls must not run. Name it the way a failed call is named below.
+					span.AddEvent("turn.llm_result_record_failed", map[string]interface{}{
+						"turn":  turnCount,
+						"error": recErr.Error(),
+					})
+					zap.L().Warn("failed to record llm_call_result; ending the turn before its tool calls",
+						zap.String("session_id", session.ID),
+						zap.Int("step", thisStep),
+						zap.Error(recErr))
 					return nil, recErr
 				}
 			}
@@ -3300,6 +3310,16 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 				llmResp, err = sendChat(tools)
 				if err == nil {
 					if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
+						// The model answered but its record did not land: the tool
+						// calls must not run. Name it the way a failed call is named below.
+						span.AddEvent("turn.llm_result_record_failed", map[string]interface{}{
+							"turn":  turnCount,
+							"error": recErr.Error(),
+						})
+						zap.L().Warn("failed to record llm_call_result; ending the turn before its tool calls",
+							zap.String("session_id", session.ID),
+							zap.Int("step", thisStep),
+							zap.Error(recErr))
 						return nil, recErr
 					}
 				}
