@@ -27,17 +27,21 @@ var (
 	globalMemoryOnce   sync.Once
 )
 
-// GetGlobalSharedMemory returns a singleton shared memory store with disk persistence.
-// This ensures that tool result references work across agent instances and survive restarts.
+// GetGlobalSharedMemory returns a singleton shared memory store with disk overflow.
+// This ensures that tool result references work across agent instances in one
+// process.
 //
 // The global store uses a two-tier architecture:
 // 1. Hot data (frequently accessed) stays in memory (fast, up to MaxMemoryBytes)
-// 2. Cold data (LRU evicted) overflows to disk (persistent, up to MaxDiskSize)
+// 2. Cold data (LRU evicted) overflows to disk (up to MaxDiskSize)
 //
 // This design solves the reference-not-found problem where:
 // - Multiple agent instances share the same reference store
-// - References survive agent restarts (disk-backed)
 // - References survive memory pressure (disk overflow)
+//
+// References do not survive a process restart: the overflow index lives in
+// memory, so files spilled before a restart cannot be looked up after it.
+// The overflow directory is created on the first spill, not here.
 //
 // Observability: The store automatically tracks hits, misses, evictions, and compressions.
 // Use the Stats() method to retrieve metrics for monitoring.

@@ -37,6 +37,7 @@ func getDefaultDiskCachePath() string {
 type DiskOverflowManager struct {
 	mu          sync.RWMutex
 	cachePath   string
+	dirReady    bool // cachePath exists; set by the first Store (guarded by mu)
 	maxDiskSize int64
 	currentSize int64
 	metadata    map[string]*DiskMetadata
@@ -83,10 +84,10 @@ func NewDiskOverflowManager(config *DiskOverflowConfig) (*DiskOverflowManager, e
 		ttl = DefaultTTLSeconds * time.Second
 	}
 
-	// Create cache directory
-	if err := os.MkdirAll(cachePath, 0750); err != nil {
-		return nil, fmt.Errorf("failed to create cache directory: %w", err)
-	}
+	// The cache directory is created by the first Store, not here. Every
+	// agent opens the global store, and most never spill to disk; creating
+	// the directory up front made every process that built an agent, test
+	// binaries included, create $LOOM_DATA_DIR/tool_results.
 
 	manager := &DiskOverflowManager{
 		cachePath:   cachePath,
@@ -115,6 +116,13 @@ func (d *DiskOverflowManager) Store(id string, data []byte, ref *loomv1.DataRefe
 			return fmt.Errorf("disk cache full: current=%d, need=%d, max=%d",
 				d.currentSize, dataSize, d.maxDiskSize)
 		}
+	}
+
+	if !d.dirReady {
+		if err := os.MkdirAll(d.cachePath, 0750); err != nil {
+			return fmt.Errorf("failed to create cache directory: %w", err)
+		}
+		d.dirReady = true
 	}
 
 	// Generate file path

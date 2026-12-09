@@ -304,3 +304,40 @@ func TestDiskOverflowManager_AccessTimeUpdate(t *testing.T) {
 	_, err = manager.Retrieve("test1")
 	assert.NoError(t, err)
 }
+
+// TestDiskOverflowManager_CreatesDirOnFirstStore checks that opening the
+// manager does not touch the disk. Every agent opens the global store, so a
+// directory made at open time meant every test binary that built an agent
+// created $LOOM_DATA_DIR/tool_results, the developer's real data dir included.
+func TestDiskOverflowManager_CreatesDirOnFirstStore(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "data", "tool_results")
+	manager, err := NewDiskOverflowManager(&DiskOverflowConfig{CachePath: cacheDir, TTLSeconds: 3600})
+	require.NoError(t, err)
+
+	_, err = os.Stat(cacheDir)
+	assert.True(t, os.IsNotExist(err), "opening the manager should not create %s", cacheDir)
+
+	require.NoError(t, manager.Store("first", []byte("spilled"), &loomv1.DataReference{Id: "first"}))
+	info, err := os.Stat(cacheDir)
+	require.NoError(t, err, "the first Store should create the directory")
+	assert.True(t, info.IsDir())
+
+	got, err := manager.Retrieve("first")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("spilled"), got)
+}
+
+// TestDiskOverflowManager_StoreReportsUncreatableDir checks that a cache path
+// that cannot be created fails the Store with a clear error, now that the
+// directory is no longer made (and checked) when the manager opens.
+func TestDiskOverflowManager_StoreReportsUncreatableDir(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+
+	manager, err := NewDiskOverflowManager(&DiskOverflowConfig{CachePath: filepath.Join(blocker, "tool_results")})
+	require.NoError(t, err)
+
+	err = manager.Store("id", []byte("data"), &loomv1.DataReference{Id: "id"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to create cache directory")
+}

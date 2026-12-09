@@ -1119,6 +1119,11 @@ type SharedData struct {
 The disk tier is implemented as a separate `DiskOverflowManager` that implements the `OverflowHandler` interface.
 Default disk cache path: `{os.TempDir()}/loom/cache/`, max 10GB (`DefaultMaxDiskBytes`).
 
+The global store every agent shares (`storage.GetGlobalSharedMemory`) uses `$LOOM_TOOL_CACHE_DIR`, or `$LOOM_DATA_DIR/tool_results` when that is unset, with a 1GB cap. Limits:
+
+- The directory is created by the first spill to disk, not when the store opens, so a process whose results stay in memory never creates it.
+- The index of spilled files is held in memory. Spilled results cannot be looked up after the process restarts.
+
 
 ## Algorithms
 
