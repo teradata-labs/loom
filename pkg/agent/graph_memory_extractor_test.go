@@ -686,11 +686,15 @@ func TestBuildConversationBlock_RendersPerTurnDates(t *testing.T) {
 // network-backed providers do.
 type ctxAwareExtractionLLM struct {
 	extractionMockLLM
+	observeContext func(context.Context)
 }
 
 func (m *ctxAwareExtractionLLM) Chat(ctx context.Context, msgs []types.Message, tools []shuttle.Tool) (*types.LLMResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if m.observeContext != nil {
+		m.observeContext(ctx)
 	}
 	return m.extractionMockLLM.Chat(ctx, msgs, tools)
 }
@@ -705,11 +709,6 @@ func newCadenceTestAgent(t *testing.T, cadence int) (*Agent, *ctxAwareExtraction
 	llm := &ctxAwareExtractionLLM{extractionMockLLM: extractionMockLLM{response: string(responseJSON)}}
 
 	mem := NewMemory()
-	session := mem.GetOrCreateSession(context.Background(), "cadence-session")
-	segMem := NewSegmentedMemory("", 200000, 20000)
-	segMem.AddMessage(context.Background(), types.Message{Role: "user", Content: "Why did the volatile table overflow?"})
-	segMem.AddMessage(context.Background(), types.Message{Role: "tool", Content: `{"rows": 1000000}`})
-	session.SegmentedMem = segMem
 
 	a := &Agent{
 		llm:                         llm,
@@ -723,36 +722,92 @@ func newCadenceTestAgent(t *testing.T, cadence int) (*Agent, *ctxAwareExtraction
 	return a, llm, store
 }
 
+func newCadenceTestSession(a *Agent, id string) *Session {
+	ctx := context.Background()
+	session := a.memory.GetOrCreateSession(ctx, id)
+	segMem := NewSegmentedMemory("", 200000, 20000)
+	segMem.AddMessage(ctx, types.Message{Role: "user", Content: "Why did the volatile table overflow?"})
+	segMem.AddMessage(ctx, types.Message{Role: "tool", Content: `{"rows": 1000000}`})
+	session.SegmentedMem = segMem
+	return session
+}
+
 // TestMaybeExtractAfterTool_SurvivesCancelledTurnContext covers the tool-cadence
 // extraction started late in a turn: the Weave RPC's context is cancelled when
 // the RPC returns, and the extraction must still run to completion.
 func TestMaybeExtractAfterTool_SurvivesCancelledTurnContext(t *testing.T) {
 	a, llm, store := newCadenceTestAgent(t, 1)
+	session := newCadenceTestSession(a, "cadence-session")
+	const userID = "extraction-user"
+	const timeout = 5 * time.Second
+	a.graphMemoryConfig.ExtractionTimeoutSeconds = int32(timeout / time.Second)
+	llm.observeContext = func(ctx context.Context) {
+		assert.Equal(t, userID, types.UserIDFromContext(ctx))
+		deadline, ok := ctx.Deadline()
+		if assert.True(t, ok, "extraction must have its own deadline") {
+			assert.Positive(t, time.Until(deadline))
+			assert.LessOrEqual(t, time.Until(deadline), timeout)
+		}
+	}
 
-	turnCtx, cancel := context.WithCancel(context.Background())
+	turnCtx, cancel := context.WithCancel(types.ContextWithUserID(context.Background(), userID))
 	cancel() // the RPC has returned
-	a.maybeExtractAfterTool(turnCtx, "cadence-session", "file_read")
+	a.maybeExtractAfterTool(turnCtx, session, "file_read")
 	a.FlushGraphMemoryExtraction()
 
 	assert.Equal(t, 1, llm.getCalls(), "the extraction LLM call must run after the turn context is cancelled")
-	_, err := store.GetEntity(context.Background(), "test-agent", "volatile_table")
+	_, err := store.GetEntity(types.ContextWithUserID(context.Background(), userID), "test-agent", "volatile_table")
 	require.NoError(t, err, "the extracted entity must be stored")
 }
 
 func TestMaybeExtractAfterTool_Cadence(t *testing.T) {
 	a, llm, _ := newCadenceTestAgent(t, 2)
+	session := newCadenceTestSession(a, "cadence-session")
 	ctx := context.Background()
 
-	a.maybeExtractAfterTool(ctx, "cadence-session", "file_read")
+	a.maybeExtractAfterTool(ctx, session, "file_read")
 	a.FlushGraphMemoryExtraction()
 	assert.Equal(t, 0, llm.getCalls(), "below the cadence nothing is extracted")
 
-	a.maybeExtractAfterTool(ctx, "cadence-session", "graph_memory")
+	a.maybeExtractAfterTool(ctx, session, "graph_memory")
 	a.FlushGraphMemoryExtraction()
 	assert.Equal(t, 0, llm.getCalls(), "the graph_memory tool does not count")
 
-	a.maybeExtractAfterTool(ctx, "cadence-session", "file_read")
+	a.maybeExtractAfterTool(ctx, session, "file_read")
 	a.FlushGraphMemoryExtraction()
 	assert.Equal(t, 1, llm.getCalls(), "the second counted tool reaches the cadence")
-	assert.Equal(t, 0, a.graphToolExecutionsSinceExtraction, "the counter resets after an extraction starts")
+
+	a.maybeExtractAfterTool(ctx, session, "file_read")
+	a.FlushGraphMemoryExtraction()
+	assert.Equal(t, 1, llm.getCalls(), "the counter resets after an extraction starts")
+}
+
+func TestMaybeExtractAfterTool_ConcurrentSessionCadence(t *testing.T) {
+	a, llm, _ := newCadenceTestAgent(t, 4)
+	first := newCadenceTestSession(a, "first")
+	second := newCadenceTestSession(a, "second")
+	ctx := context.Background()
+
+	runConcurrent := func(sessions ...*Session) {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, session := range sessions {
+			wg.Go(func() {
+				<-start
+				a.maybeExtractAfterTool(ctx, session, "file_read")
+			})
+		}
+		close(start)
+		wg.Wait()
+		a.FlushGraphMemoryExtraction()
+	}
+
+	runConcurrent(first, second, first, second)
+	require.Zero(t, llm.getCalls(), "four combined calls must not trigger either session")
+
+	runConcurrent(first, first)
+	require.Equal(t, 1, llm.getCalls(), "the first session has reached the cadence")
+
+	runConcurrent(second, second)
+	assert.Equal(t, 2, llm.getCalls(), "the second session retained its own progress")
 }

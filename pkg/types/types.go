@@ -450,6 +450,8 @@ func SupportsStreaming(provider LLMProvider) bool {
 type Session struct {
 	mu sync.RWMutex
 
+	graphToolExecutionsSinceExtraction int
+
 	// ID is the unique session identifier
 	ID string
 
@@ -510,6 +512,20 @@ type Session struct {
 
 	// TotalTokens is the accumulated token usage
 	TotalTokens int
+}
+
+// RecordGraphExtractionToolExecution reports whether this tool execution reaches
+// the session's graph extraction cadence and resets the count when it does.
+func (s *Session) RecordGraphExtractionToolExecution(cadence int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.graphToolExecutionsSinceExtraction++
+	if s.graphToolExecutionsSinceExtraction < cadence {
+		return false
+	}
+	s.graphToolExecutionsSinceExtraction = 0
+	return true
 }
 
 // SegmentedMemoryInterface defines the interface for segmented memory.
