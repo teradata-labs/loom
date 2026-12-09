@@ -26,10 +26,31 @@ import (
 	"github.com/teradata-labs/loom/internal/tui/util"
 )
 
+const SlashHelpDialogID dialogs.DialogID = "slash-help"
+
+// Layout of a /help row: padding, command column, description column, gap,
+// shortcut column. The columns are sized from slashHelpEntries so a row never
+// wraps; a fixed width once pushed the /model shortcut onto its own line.
 const (
-	SlashHelpDialogID dialogs.DialogID = "slash-help"
-	slashHelpWidth    int              = 58
+	slashHelpRowPad = 1 // left and right padding of each row
+	slashHelpGap    = 2 // space between description and shortcut
+	slashHelpBorder = 2 // left + right border
 )
+
+var (
+	slashHelpCmdCol   = maxEntryWidth(func(e slashHelpEntry) string { return e.cmd }) + slashHelpGap
+	slashHelpDescCol  = maxEntryWidth(func(e slashHelpEntry) string { return e.desc })
+	slashHelpShortCol = maxEntryWidth(func(e slashHelpEntry) string { return e.shortcut })
+	slashHelpWidth    = slashHelpBorder + 2*slashHelpRowPad + slashHelpCmdCol + slashHelpDescCol + slashHelpGap + slashHelpShortCol
+)
+
+func maxEntryWidth(field func(slashHelpEntry) string) int {
+	w := 0
+	for _, e := range slashHelpEntries {
+		w = max(w, lipgloss.Width(field(e)))
+	}
+	return w
+}
 
 // SlashHelpDialog shows all available slash commands with descriptions and shortcuts.
 type SlashHelpDialog interface {
@@ -90,9 +111,6 @@ func (d *slashHelpDialogCmp) Update(msg tea.Msg) (util.Model, tea.Cmd) {
 func (d *slashHelpDialogCmp) View() string {
 	t := styles.CurrentTheme()
 
-	const cmdCol = 22  // width of left (command) column
-	const shortCol = 9 // width of right (shortcut) column
-
 	header := t.S().Base.Padding(0, 1, 1, 1).
 		Render(core.Title("Slash Commands", slashHelpWidth-4))
 
@@ -101,19 +119,13 @@ func (d *slashHelpDialogCmp) View() string {
 
 	var rows []string
 	for _, e := range slashHelpEntries {
-		cmdStyled := t.S().Base.Foreground(t.Primary).Width(cmdCol).Render(e.cmd)
-		descStyled := t.S().Base.Foreground(t.FgBase).Render(e.desc)
-
-		var shortStyled string
-		if e.shortcut != "" {
-			shortStyled = t.S().Base.Foreground(t.FgMuted).
-				Width(shortCol).Align(lipgloss.Right).Render(e.shortcut)
-		} else {
-			shortStyled = t.S().Base.Width(shortCol).Render("")
-		}
+		cmdStyled := t.S().Base.Foreground(t.Primary).Width(slashHelpCmdCol).Render(e.cmd)
+		descStyled := t.S().Base.Foreground(t.FgBase).Width(slashHelpDescCol + slashHelpGap).Render(e.desc)
+		shortStyled := t.S().Base.Foreground(t.FgMuted).
+			Width(slashHelpShortCol).Align(lipgloss.Right).Render(e.shortcut)
 
 		row := lipgloss.JoinHorizontal(lipgloss.Top, cmdStyled, descStyled, shortStyled)
-		rows = append(rows, t.S().Base.PaddingLeft(1).Render(row))
+		rows = append(rows, t.S().Base.Padding(0, slashHelpRowPad).Render(row))
 	}
 
 	closeHint := t.S().Base.Foreground(t.FgSubtle).PaddingLeft(1).
