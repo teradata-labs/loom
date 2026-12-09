@@ -37,7 +37,13 @@ func NewStorageBackend(ctx context.Context, cfg *loomv1.StorageConfig, tracer ob
 	switch cfg.Backend {
 	case loomv1.StorageBackendType_STORAGE_BACKEND_TYPE_UNSPECIFIED,
 		loomv1.StorageBackendType_STORAGE_BACKEND_TYPE_SQLITE:
-		return NewSQLiteBackend(cfg.GetSqlite(), tracer)
+		sqliteBackend, err := NewSQLiteBackend(cfg.GetSqlite(), tracer)
+		if err != nil {
+			// Return an untyped nil: a nil *SQLiteBackend in the interface
+			// would make the result compare non-nil.
+			return nil, err
+		}
+		return sqliteBackend, nil
 
 	case loomv1.StorageBackendType_STORAGE_BACKEND_TYPE_POSTGRES:
 		pgCfg := cfg.GetPostgres()
