@@ -78,10 +78,13 @@ func TestChatStreamUsageProvenancePerCounter(t *testing.T) {
 			typesIn: 0, typesOut: 4, typesTot: 4,
 		},
 		{
-			name:   "total missing alone: input and output reported, so the sum is reported",
+			// Gemini's total also counts thinking and tool-use prompt tokens,
+			// which the response does not give separately, so the sum of the
+			// reported input and output is not the total: it stays estimated.
+			name:   "total missing alone: input and output reported, total not synthesized",
 			usage:  `{"promptTokenCount":9,"candidatesTokenCount":4,"cachedContentTokenCount":2}`,
-			prov:   llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep},
-			wantIn: 7, wantOut: 4, wantTot: 11, wantCache: intp(2),
+			prov:   llm.UsageProvenance{Input: rep, Output: rep, Total: est, CacheRead: rep},
+			wantIn: 7, wantOut: 4, wantTot: 0, wantCache: intp(2),
 			typesIn: 0, typesOut: 2, typesTot: 2, // the two-chunk fallback, as before
 		},
 	}

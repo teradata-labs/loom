@@ -174,10 +174,7 @@ func (c *Client) markCost(prov llm.UsageProvenance, md map[string]interface{}) m
 	if !prov.Declared() {
 		return md
 	}
-	rate := llm.CostRatePublished
-	if _, _, known := c.rates(); !known {
-		rate = llm.CostRateSubstitute
-	}
+	_, _, rate := c.rates()
 	return llm.MarkCostProvenance(md, rate, prov.Missing(llm.UsageInput, llm.UsageOutput))
 }
 
@@ -393,20 +390,24 @@ func newToolCallID() string {
 //
 // Note: Prices may vary. Check https://ai.google.dev/pricing for current rates.
 // rates returns the per-million input/output rates calculateCost uses, and
-// whether they are known for this model rather than the 2.5 Flash default.
-func (c *Client) rates() (inputCostPerM, outputCostPerM float64, known bool) {
+// how they are classified: published (the catalog or a published rate), estimated
+// (a client average over pricing tiers), or substitute (a default for a model
+// with no listed rate).
+func (c *Client) rates() (inputCostPerM, outputCostPerM float64, rate llm.CostRate) {
 	// The catalog (pkg/llm/catalog) is the source of truth for pricing. Fall back
 	// to the provider-local rates below only for model ids it does not list.
 	inputCostPerM, outputCostPerM, ok := catalog.LookupPricing("gemini", c.model)
 	if ok {
-		return inputCostPerM, outputCostPerM, true
+		return inputCostPerM, outputCostPerM, llm.CostRatePublished
 	}
-	known = true
+	rate = llm.CostRatePublished
 	switch c.model {
 	case "gemini-3-pro-preview", "gemini-3-pro":
-		// Use mid-range pricing (average of ≤200k and >200k tiers)
+		// Mid-range average of the ≤200k and >200k tiers: a client estimate,
+		// not a published rate. The value is unchanged.
 		inputCostPerM = 3.00
 		outputCostPerM = 15.00
+		rate = llm.CostRateEstimated
 
 	case "gemini-3-flash-preview", "gemini-3-flash":
 		// Free during preview
@@ -414,9 +415,11 @@ func (c *Client) rates() (inputCostPerM, outputCostPerM float64, known bool) {
 		outputCostPerM = 0.0
 
 	case "gemini-2.5-pro":
-		// Use mid-range pricing
+		// Mid-range average of the ≤200k and >200k tiers: a client estimate.
+		// The value is unchanged.
 		inputCostPerM = 1.875
 		outputCostPerM = 12.50
+		rate = llm.CostRateEstimated
 
 	case "gemini-2.5-flash":
 		inputCostPerM = 0.30
@@ -430,9 +433,9 @@ func (c *Client) rates() (inputCostPerM, outputCostPerM float64, known bool) {
 		// Default to 2.5 Flash pricing for unknown models
 		inputCostPerM = 0.30
 		outputCostPerM = 2.50
-		known = false
+		rate = llm.CostRateSubstitute
 	}
-	return inputCostPerM, outputCostPerM, known
+	return inputCostPerM, outputCostPerM, rate
 }
 
 func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
@@ -1011,7 +1014,6 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		// read them), and the provenance says what they are. A counter the
 		// provider reported without a total keeps its reported value in the
 		// report.
-		streamReport.ReportComputedTotal()
 		streamReport.MarkChunkCountFallback(tokenCount, llm.UsageOutput, llm.UsageTotal)
 	}
 	// Cost and the rate limiter take the raw promptTokenCount: calculateCost is
