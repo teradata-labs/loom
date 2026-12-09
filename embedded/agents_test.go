@@ -1,6 +1,7 @@
 package embedded
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -60,4 +61,17 @@ func TestWeaverCreationSkill_ChatCommandGuidance(t *testing.T) {
 		"must document the correct interactive TUI invocation")
 	assert.Contains(t, of, "--thread flag is required",
 		"must call out that --thread is required, not a positional agent argument")
+}
+
+// TestWeaverPrompt_RunCommands pins how weaver tells users to use a new
+// agent. In the 2026-12-08 dress rehearsal weaver told the user to run
+// `loom run td-analyst`, a command that does not exist; the guidance lived
+// only in the weaver-creation skill, which a turn may not load.
+func TestWeaverPrompt_RunCommands(t *testing.T) {
+	prompt := string(GetWeaver())
+	for _, want := range []string{"alt+a", "loom --thread <name>", `loom chat --thread <name> "message"`, "There is no `loom run`"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("weaver prompt should contain %q", want)
+		}
+	}
 }
