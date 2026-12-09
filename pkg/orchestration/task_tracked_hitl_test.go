@@ -198,6 +198,69 @@ func TestTrackedGate_PausedBoardIsNotAdoptedByAnotherRun(t *testing.T) {
 	require.Len(t, boards, 2, "the second run adopted the paused run's board")
 }
 
+// A scheduled workflow reuses its workflow id on every execution, so two
+// boards carry it. The first execution finished; the second is paused at the
+// gate. Resuming the second must settle the second board and leave the first,
+// finished one exactly as it was (ListBoards is oldest first, and the resume
+// used to take the first match).
+func TestTrackedGate_ResumeWithReusedWorkflowIDUsesTheSuspendedRunsBoard(t *testing.T) {
+	ctx := context.Background()
+	orch, mgr := newGatedTrackedRig(t)
+	pattern := gatedPipelinePattern(&loomv1.HITLGate{})
+	pattern.WorkflowId = "nightly-orders"
+
+	first := suspendGated(t, orch, pattern)
+	_, err := orch.ResumeWorkflow(ctx, pattern, first.Checkpoint,
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.NoError(t, err)
+
+	boards, err := mgr.ListBoards(ctx)
+	require.NoError(t, err)
+	require.Len(t, boards, 1)
+	firstBoard := boards[0].ID
+
+	snapshot := func(boardID string) map[string]string {
+		rows, _, err := mgr.ListTasks(ctx, task.ListTasksOpts{BoardID: boardID, Limit: 100})
+		require.NoError(t, err)
+		out := map[string]string{}
+		for _, tk := range rows {
+			history, err := mgr.GetHistory(ctx, tk.ID)
+			require.NoError(t, err)
+			out[tk.ID] = fmt.Sprintf("%s|%s|%s|%d", task.StatusName(tk.Status), tk.Notes, tk.CloseReason, len(history))
+		}
+		return out
+	}
+	finishedBefore := snapshot(firstBoard)
+
+	second := suspendGated(t, orch, pattern)
+	require.Equal(t, "nightly-orders", second.Checkpoint.GetWorkflowId())
+	boards, err = mgr.ListBoards(ctx)
+	require.NoError(t, err)
+	require.Len(t, boards, 2, "the second execution has its own board")
+	var secondBoard string
+	for _, b := range boards {
+		if b.ID != firstBoard {
+			secondBoard = b.ID
+		}
+	}
+	require.Equal(t, finishedBefore, snapshot(firstBoard), "suspending the second run must not touch the first board")
+
+	_, err = orch.ResumeWorkflow(ctx, pattern, second.Checkpoint,
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.NoError(t, err)
+
+	require.Equal(t, finishedBefore, snapshot(firstBoard), "the finished run's board must be left untouched")
+
+	rows, _, err := mgr.ListTasks(ctx, task.ListTasksOpts{BoardID: secondBoard, Limit: 100})
+	require.NoError(t, err)
+	require.Len(t, rows, 4)
+	for _, tk := range rows {
+		require.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, tk.Status,
+			"%s on the suspended run's board must be settled by its resume", tk.Title)
+		require.NotEqual(t, awaitingReviewNote, tk.Notes, "%s still says it waits for review", tk.Title)
+	}
+}
+
 // Stages are ordered by a BLOCKS edge but stay OPEN, and only the first one is
 // claimed when the run starts.
 func TestTrackedPipeline_LaterStagesWaitOpenAndOnlyTheFirstIsClaimed(t *testing.T) {

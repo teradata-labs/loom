@@ -6236,6 +6236,10 @@
           "type": "integer",
           "format": "int32",
           "description": "Maximum number of REQUIRE_FIX retries per turn before falling through\nto AUTO_FIX. \u003c=0 falls back to the default of 2."
+        },
+        "settleWithoutTaskTool": {
+          "type": "boolean",
+          "description": "Opt-in for agents that have no task_board tool. Such an agent cannot act\non a REQUIRE_FIX request, so with this set the runtime settles its skill\nplan at the end of a turn instead of asking: an unfinished OPEN or\nIN_PROGRESS step is moved to DEFERRED with a note saying the turn ended\nbefore the step ran. Nothing is marked DONE and no completion is recorded,\nso the plan can be picked up again. BLOCKED steps are left for a person.\nIgnored under WARN_ONLY and for agents that have the task_board tool.\nDefault false: the configured policy applies as it does to every agent."
         }
       },
       "description": "HygieneConfig governs end-of-turn task-board hygiene enforcement for\nskill-emitted tasks. The auditor only inspects tasks tied to currently\nactive skills via SkillIdempotencyKey; agent-created tasks without that\nkey are out of scope."

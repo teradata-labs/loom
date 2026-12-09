@@ -127,14 +127,14 @@ The task system provides persistent, dependency-aware work decomposition and kan
 **Key Design Decisions**:
 - Cycle detection uses DFS from `toTaskID` following outgoing BLOCKS edges, checking if `fromTaskID` is reachable. O(V+E) worst case.
 - Auto-completion cascades: when a task closes, if all siblings under the same parent are terminal, the parent auto-closes recursively.
-- Order without status: a BLOCKS edge does not change either task's status. The dependent stays OPEN; the ready front leaves it out and `ClaimTask` refuses it (`ErrTaskNotReady`) until every blocker is terminal or deleted. `IsReady` and the stores' ready-front queries apply the same rule, so whatever the ready front offers can be claimed; a blocker that cannot be read counts as unfinished.
-- Legacy release: rows an earlier build moved to BLOCKED when the edge was added are moved back to OPEN once their blockers finish (close, cancel, defer) or the edge is removed. An explicit hold (`TransitionTask` to BLOCKED, marked `{"hold":"explicit"}` in its history details) is never released this way.
+- Auto-unblock: when a blocker completes, all its dependents are checked. If their remaining BLOCKS dependencies are all satisfied, they transition from BLOCKED to OPEN.
+- Workflow stage order: the task-tracked orchestrator chains a run's stages with `AddSequenceDependency`, the same BLOCKS edge without the auto-block, because the next stage is not waiting on a person. Those stages stay OPEN while they wait and are claimed only once `IsReady` reports their earlier stages finished. `AddDependency` keeps its auto-block for every other caller.
 - Graph memory integration: on task close, a memory entity is created summarizing the completed work (salience 0.6, type "experience"). Best-effort.
 - Event publishing is best-effort via `communication.MessageBus`. Failures are logged, not returned.
 
 **Invariants**:
 - The dependency graph is always a DAG (no cycles in BLOCKS edges).
-- A task can only be claimed if it is in OPEN status and its BLOCKS dependencies are finished or deleted.
+- A task can only be claimed if it is in OPEN status.
 - WIP limits are enforced at claim time per-lane on the board.
 - Terminal states are DONE, DEFERRED, CANCELLED. A task in terminal state cannot be claimed.
 
@@ -224,17 +224,17 @@ Full design — three violation kinds, bounded retry, fallthrough semantics — 
             │                                                       │
             │  ┌───────┐    ClaimTask    ┌─────────────┐           │
             │  │ OPEN  │────────────────▶│ IN_PROGRESS │           │
-            │  └───┬───┘ (blockers done) └──────┬──────┘           │
+            │  └───┬───┘                 └──────┬──────┘           │
             │      │                            │                  │
-            │      │ TransitionTask             │ CloseTask        │
-            │      │ (explicit hold)            │                  │
+            │      │ AddDependency              │ CloseTask        │
+            │      │ (blocker not done)         │                  │
             │      ▼                            ▼                  │
             │  ┌─────────┐               ┌──────────┐             │
             │  │ BLOCKED │               │   DONE   │             │
             │  └────┬────┘               └──────────┘             │
             │       │                                              │
-            │       │ TransitionTask; or tryUnblock for a          │
-            │       │ legacy auto-block (all blockers done)        │
+            │       │ tryUnblock                                   │
+            │       │ (all blockers done)                          │
             │       ▼                                              │
             │  ┌───────┐                 ┌──────────────┐          │
             │  │ OPEN  │                 │  DEFERRED    │          │
@@ -246,16 +246,16 @@ Full design — three violation kinds, bounded retry, fallthrough semantics — 
 ```
 
 **Transitions**:
-- OPEN → IN_PROGRESS: via `ClaimTask` (atomic, checks WIP limit, refuses a task whose BLOCKS dependencies are unfinished)
+- OPEN → IN_PROGRESS: via `ClaimTask` (atomic, checks WIP limit)
 - IN_PROGRESS → OPEN: via `ReleaseTask` (releases claim)
-- OPEN/IN_PROGRESS → BLOCKED: via `TransitionTask` only (an explicit hold). Adding a BLOCKS dependency no longer changes status.
-- BLOCKED → OPEN: via `TransitionTask`; automatic only for a row an earlier build auto-blocked, once all its BLOCKS dependencies are terminal or deleted
+- OPEN/IN_PROGRESS → BLOCKED: automatic when a BLOCKS dependency is added whose blocker is not terminal
+- BLOCKED → OPEN: automatic when all BLOCKS dependencies become terminal
 - IN_PROGRESS → DONE: via `CloseTask`
 - Any → DEFERRED/CANCELLED: via `TransitionTask`
 
 **Properties**:
 - Claim is atomic: status, assignee, session, and timestamp are set in a single store operation.
-- Finishing a task (close, cancel, defer) checks all its dependents for a legacy auto-block to release.
+- Auto-unblock is cascading: closing one task checks all its dependents.
 - Auto-complete is recursive: closing the last child completes the parent, which may cascade up.
 
 ### Context Rendering at Session Creation
@@ -318,7 +318,7 @@ Agent.buildTaskContext()          Manager.ListTasks()          Store
 - `Type`: {BLOCKS, PARENT_CHILD, DISCOVERED_FROM, RELATED}
 
 **Invariants**:
-- Only BLOCKS edges affect scheduling (ready-front computation, claim readiness). They never change a task's status.
+- Only BLOCKS edges affect scheduling (ready-front computation, auto-blocking).
 - PARENT_CHILD, DISCOVERED_FROM, RELATED are informational.
 - No cycles in the BLOCKS subgraph (enforced at AddDependency time).
 

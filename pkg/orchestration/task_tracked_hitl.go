@@ -205,9 +205,18 @@ func (t *TaskTrackedOrchestrator) withWorkflowID(pattern *loomv1.WorkflowPattern
 	return pinned
 }
 
-// findBoardByWorkflowID returns the board a run with this workflow id created,
-// or "" when there is none (a run started before boards recorded the id, or one
-// whose board could not be created).
+// findBoardByWorkflowID returns the board of the suspended run with this
+// workflow id, or "" when there is none (a run started before boards recorded
+// the id, one whose board could not be created, or one whose board's run has
+// already finished).
+//
+// A workflow id is not one run: a scheduled workflow reuses it on every
+// execution (WorkflowPattern.workflow_id), so several boards can carry it.
+// ListBoards is oldest first, and taking the first match attached a resume to
+// a previous execution's finished board. The checkpoint names no board or run,
+// so the run's own state decides: the newest board whose root is waiting on a
+// review (BLOCKED) wins, else the newest whose root has not finished. A board
+// whose run is over is never resumed onto.
 func (t *TaskTrackedOrchestrator) findBoardByWorkflowID(ctx context.Context, workflowID string) string {
 	if workflowID == "" {
 		return ""
@@ -217,12 +226,24 @@ func (t *TaskTrackedOrchestrator) findBoardByWorkflowID(ctx context.Context, wor
 		t.logger.Warn("task tracking: could not list boards to resume", zap.Error(err))
 		return ""
 	}
-	for _, b := range boards {
-		if b.WorkflowID == workflowID && b.Metadata["created_by"] == "task_tracked_orchestrator" {
+	unfinished := ""
+	for i := len(boards) - 1; i >= 0; i-- {
+		b := boards[i]
+		if b.WorkflowID != workflowID || b.Metadata["created_by"] != "task_tracked_orchestrator" {
+			continue
+		}
+		root := t.findRootTask(ctx, b.ID)
+		if root == nil || task.IsTerminal(root.Status) {
+			continue
+		}
+		if root.Status == loomv1.TaskStatus_TASK_STATUS_BLOCKED {
 			return b.ID
 		}
+		if unfinished == "" {
+			unfinished = b.ID
+		}
 	}
-	return ""
+	return unfinished
 }
 
 // gatedResult reports whether an agent result belongs to the stage the
