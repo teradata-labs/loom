@@ -451,6 +451,19 @@ type Config struct {
 	// newest K user turns, then K/2 … 1. 0 = default (16).
 	ProtectedRecentTurns int
 
+	// DisableAutoFold turns the automatic fold off. The zero value keeps it
+	// on. A registry agent takes it from
+	// memory.memory_compression.disable_auto_fold (RegistryAgentConfig); a Go
+	// embedder sets it here. The conversation loop reads it (autoFoldOff):
+	// when true the loop does not arm the in-loop fold at the start mark and
+	// runs no relief pass after a provider refuses a prompt as too long, so
+	// that turn ends with the recoverable context_exhausted error. The
+	// failed-round cap (max_failed_fold_rounds) then has nothing to count.
+	// The step check (fitStepToWindow), a requested compaction
+	// (CompactSession) and the load of a session that already holds folds do
+	// not read it.
+	DisableAutoFold bool
+
 	// PatternConfig controls pattern injection (nil = use defaults)
 	PatternConfig *PatternConfig
 
@@ -613,6 +626,7 @@ const (
 	StageSelfCorrection   = types.StageSelfCorrection
 	StageCompleted        = types.StageCompleted
 	StageFailed           = types.StageFailed
+	StageContextFold      = types.StageContextFold
 )
 
 // agentContext implements Context

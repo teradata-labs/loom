@@ -171,6 +171,8 @@ func TestThinkingBinding_ARefusedBlockIsDroppedAndTheRequestResentOnce(t *testin
 		after := sm.GetMessagesForLLM()
 		assert.Zero(t, thinkingCount(after), "the context lets the block go too, or every later call of the turn is refused")
 		assert.True(t, hasToolCall(after, "c1"), "the row keeps its call")
+		assert.True(t, sm.FoldedThisTurn(), "the turn is recorded as one whose blocks went")
+		assert.Equal(t, "provider_refusal", sm.ThinkingDropReason(), "the reason the trace reports is the refusal, not a fold")
 	}
 }
 

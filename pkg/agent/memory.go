@@ -1210,15 +1210,14 @@ func (m *Memory) DeleteSession(sessionID string) {
 
 // staleCopy is whether this object holds a copy of a session that may be
 // older than the session: one from a number of turns other than the
-// session's own, or one whose number it never saw. Agent.beginTurnCount asks
-// it under the session lease, and drops a copy that is stale.
+// session's own, or one whose number it never saw.
 //
-// A stand-in is not a copy of the session (an earlier load failed,
-// reloadPending), so it is never stale: the turn holder's
-// ReloadPendingSession replaces it, with a load made outside mu. A stand-in
-// dropped here would be loaded as a session never seen, which getOrCreate
-// does under mu: a store that is slow to fail would then stall every other
-// session of this Memory, and the turn would ask the store twice.
+// A stand-in for a session the store failed to load (reloadPending) is not a
+// copy of the session, so it is never stale: the turn holder replaces it with
+// the stored session (ReloadPendingSession), which loads outside this lock.
+// Dropped here, the turn would load it as a session never seen, which
+// getOrCreate does under the lock, and a store slow to fail would stall every
+// other session of the agent for the whole load.
 func (m *Memory) staleCopy(sessionID string, turns int64) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

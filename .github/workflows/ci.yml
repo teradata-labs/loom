@@ -253,8 +253,12 @@ jobs:
           #
           # test/sessionlease holds the session lease on the real stores; this
           # is the job that runs it under -race.
+          #
+          # -timeout is per package. pkg/agent has run in 358s and in more than
+          # 600s on the same tests, by the runner it landed on, so the limit
+          # is 20m; the job's own timeout-minutes still bounds a hang.
           set -euo pipefail
-          go test -tags fts5 -race -v -timeout=10m \
+          go test -tags fts5 -race -v -timeout=20m \
             -coverprofile=coverage.out \
             -covermode=atomic \
             -coverpkg=./pkg/...,./internal/...,./cmd/... \

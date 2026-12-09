@@ -3155,6 +3155,55 @@ func extractHITLInfo(input map[string]interface{}) *HITLRequestInfo {
 	return info
 }
 
+// The progress figures of the two stages a turn repeats. A turn's loop
+// alternates between them, so each has a band of its own inside 0-100 and
+// stays in it however long the turn runs: generation below the token-stream
+// figure (50), tool execution above it and below the synthesis stage.
+const (
+	generationProgressBase int32 = 20 // before the first pass
+	generationProgressStep int32 = 10 // for each loop pass
+	generationProgressMax  int32 = 40 // held from the second pass on
+	toolProgressBase       int32 = 50 // before the first tool execution
+	toolProgressStep       int32 = 5  // for each tool execution of the turn
+	toolProgressMax        int32 = 80 // held from the sixth execution on
+)
+
+// loopProgress is the progress figure of a stage on its n-th repeat within a
+// turn: base plus step for each repeat, held at max. It never goes down as n
+// grows and never leaves base..max, so a long turn cannot report a figure
+// over 100 (before, the loop added step with no bound: 140 at pass 12).
+// generationProgress and toolProgress are its two callers.
+func loopProgress(base, step, max int32, n int) int32 {
+	if n <= 0 || step <= 0 || max <= base {
+		return base
+	}
+	if n >= int((max-base)/step)+1 {
+		return max
+	}
+	return min(base+step*clampInt32(n), max)
+}
+
+// generationProgress is the progress figure of the LLM generation stage on
+// loop pass pass (from 1): 30, then 40 for every later pass. The loop sends it
+// with the pass's "Generating response" event, and a fold committed in that
+// pass carries the same figure (foldNotice.announce).
+func generationProgress(pass int) int32 {
+	return loopProgress(generationProgressBase, generationProgressStep, generationProgressMax, pass)
+}
+
+// toolProgress is the progress figure of the tool execution stage when the
+// turn has started executions tool calls: 50 plus 5 for each, held at 80.
+// prepareCall and commitToolRow send it with a call's started and completed
+// events.
+func toolProgress(executions int) int32 {
+	return loopProgress(toolProgressBase, toolProgressStep, toolProgressMax, executions)
+}
+
+// synthesisStageProgress is the completion percentage of the synthesis stage
+// that ends a turn at its budget. A fold announced during that stage carries
+// the same figure, so a progress indicator does not move.
+const synthesisStageProgress int32 = 90
+
 // runConversationLoop executes the LLM-driven conversation loop.
 // This implements the core agent behavior: LLM generates tool calls,
 // we execute them, feed results back to LLM, repeat until completion.
@@ -3165,8 +3214,9 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 
 	session := ctx.Session()
 
-	// folds records the in-loop folds this turn committed; a turn that ends
-	// with a response reports them in Response.Metadata["auto_compaction"].
+	// folds records the folds this turn committed, by the in-loop fold or by a
+	// relief pass, and its unusable fold replies; a turn that ends with a
+	// response reports them in Response.Metadata[MetadataAutoCompaction].
 	var folds foldNotice
 	defer func() {
 		if retErr == nil {
@@ -3174,6 +3224,10 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		}
 	}()
 
+	// A trace of a turn that did not fold says why: the switch is off.
+	if a.autoFoldOff() {
+		span.SetAttribute("fold.auto_disabled", true)
+	}
 	// unbilled is what the provider billed for calls that have no row yet: fold
 	// calls, which write none, and a reply the loop asks again for. The next
 	// row the loop writes carries it, so the session's rows sum to what the
@@ -3197,6 +3251,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	turnCalls := 0                              // count of the calls in turnUsage → Response.TurnLLMCalls
 	emptyRetried := false                       // one-shot flag: retry empty LLM response at most once per conversation
 	foldPending := false                        // in-loop fold: this call carries the fold instruction; its reply is the summary
+	foldOffWarned := false                      // automatic fold off: the turn's first send above the usable window is logged once
 	foldRetries := 0                            // unusable fold replies asked again once; then the step goes on unfolded
 	foldRoundsFailed := 0                       // fold rounds that ended with two unusable replies; at the cap (SegmentedMemory.MaxFailedFoldRounds) the fold stays off for the turn
 	hygieneRetries := 0                         // capped count of REQUIRE_FIX retries the end-of-turn auditor has triggered
@@ -3337,7 +3392,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		}
 
 		// Emit LLM generation progress
-		emitProgress(ctx, StageLLMGeneration, 20+clampInt32(turnCount*10), fmt.Sprintf("Generating response (turn %d)", turnCount), "")
+		emitProgress(ctx, StageLLMGeneration, generationProgress(turnCount), fmt.Sprintf("Generating response (turn %d)", turnCount), "")
 
 		// Re-derive the advertised tools for this provider call so a mid-turn
 		// registration (skill load, progressive disclosure) surfaces on the
@@ -3379,7 +3434,8 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// A prompt the provider still refuses as too long is answered where the
 		// refusal happens: one relief pass and one resend, then the step's
 		// results replaced and one more.
-		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldPending && foldRetries < 2 && !foldRoundsExhausted(foldRoundsFailed, segMem.MaxFailedFoldRounds()) && !scriptedTurn(ctx) && segMem.NeedsFold() {
+		// With the automatic fold off (Config.DisableAutoFold) no fold arms.
+		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !a.autoFoldOff() && !foldPending && foldRetries < 2 && !foldRoundsExhausted(foldRoundsFailed, segMem.MaxFailedFoldRounds()) && !scriptedTurn(ctx) && segMem.NeedsFold() {
 			foldPending = true
 			armedAt := segMem.estimate()
 			folds.armed(armedAt)
@@ -3388,6 +3444,29 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 				zap.Int("attempt", foldRetries+1),
 				zap.Int("estimate_tokens", armedAt))
 			span.AddEvent("fold.armed", map[string]interface{}{"turn": turnCount, "attempt": foldRetries + 1, "estimate_tokens": armedAt})
+		}
+
+		// With the automatic fold off nothing sheds before a send. A provider
+		// that refuses an over-long prompt ends the turn with
+		// context_exhausted; one that cuts the prompt to its window instead
+		// (Ollama) answers from what is left and reports nothing. The first
+		// send of the turn whose estimate is above the usable window is
+		// logged, so the cause can be found. The line is the smaller of the
+		// window the memory budgets against and the one the provider serves
+		// (promptCeiling: max_model_context_tokens, else the model's listing):
+		// an agent that states only the served window, with the memory at
+		// its 200,000 default, is warned too.
+		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil && !foldOffWarned && a.autoFoldOff() {
+			ceiling, _, _ := a.promptCeiling(segMem)
+			if estimate, usable, over := segMem.overUsableWindow(ceiling); over {
+				foldOffWarned = true
+				zap.L().Warn("automatic fold is off and the context estimate is above the usable window; a provider that does not refuse an over-long prompt cuts it",
+					zap.String("agent", a.config.Name),
+					zap.String("session_id", session.ID),
+					zap.Int("estimate_tokens", estimate),
+					zap.Int("usable_window_tokens", usable))
+				span.AddEvent("fold.off_over_window", map[string]interface{}{"turn": turnCount, "estimate_tokens": estimate, "usable_window_tokens": usable})
+			}
 		}
 
 		// withReminder adds the reminder notes — the graph memory recall note,
@@ -3506,28 +3585,53 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		}
 		if err != nil && errors.Is(err, llm.ErrContextTooLong) {
 			if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
-				_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
-				zap.L().Info("context too long: relief pass complete, resending once",
-					zap.String("session_id", session.ID),
-					zap.Int("estimate_tokens", estimate),
-					zap.Int("target_tokens", target))
-				// Relief can deactivate a skill whose load pair was folded
-				// (HLD §4.5): its tools leave KERNEL. The resend is a recompile,
-				// so recompute BOTH messages and the advertised tool set.
-				messages = session.GetMessages()
-				tools = a.advertisedTools(session)
-				tools = recovery.activeTools(tools)
-				if segMem2, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem2 != nil {
-					a.setAdvertisedTools(segMem2, tools)
-				}
-				// Same logical step: a resend after ErrContextTooLong is the
-				// same LLM call with a shorter context, so it reuses the
-				// intent already recorded at thisStep (re-recording it with
-				// the new message count would conflict) and records only
-				// the result.
-				llmResp, err = sendChat(tools)
-				if err == nil {
-					a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+				var estimate, target int
+				if a.autoFoldOff() {
+					// The relief pass is a fold, so with the automatic fold off
+					// it does not run, and the same context is not sent again:
+					// nothing has shortened it. A step in flight is still
+					// replaced below; otherwise the turn ends with
+					// context_exhausted, the error a refusal ended with before
+					// the in-loop fold existed.
+					estimate, target = segMem.pressureFigures(pressureRecoveryPenalty)
+					zap.L().Warn("context too long: the automatic fold is off, no relief pass",
+						zap.String("session_id", session.ID),
+						zap.Int("estimate_tokens", estimate),
+						zap.Int("target_tokens", target))
+					span.AddEvent("turn.relief_skipped", map[string]interface{}{"turn": turnCount, "reason": "auto_fold_disabled", "at": "loop"})
+				} else {
+					beforeRelief := segMem.estimate()
+					var shed bool
+					shed, estimate, target = segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
+					zap.L().Info("context too long: relief pass complete, resending once",
+						zap.String("session_id", session.ID),
+						zap.Int("estimate_tokens", estimate),
+						zap.Int("target_tokens", target))
+					// A relief pass that shed committed a fold: it is counted
+					// and announced like an in-loop fold.
+					if shed {
+						span.AddEvent("fold.relief_applied", map[string]interface{}{"turn": turnCount, "before_tokens": beforeRelief, "estimate_tokens": estimate})
+						folds.armed(beforeRelief)
+						folds.announce(ctx, generationProgress(turnCount), estimate)
+					}
+					// Relief can deactivate a skill whose load pair was folded
+					// (HLD §4.5): its tools leave KERNEL. The resend is a recompile,
+					// so recompute BOTH messages and the advertised tool set.
+					messages = session.GetMessages()
+					tools = a.advertisedTools(session)
+					tools = recovery.activeTools(tools)
+					if segMem2, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem2 != nil {
+						a.setAdvertisedTools(segMem2, tools)
+					}
+					// Same logical step: a resend after ErrContextTooLong is the
+					// same LLM call with a shorter context, so it reuses the
+					// intent already recorded at thisStep (re-recording it with
+					// the new message count would conflict) and records only
+					// the result.
+					llmResp, err = sendChat(tools)
+					if err == nil {
+						a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+					}
 				}
 				// Still refused, and the step in flight has results: they are
 				// what does not fit, and no relief may remove them. They are
@@ -3553,7 +3657,11 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 					}
 				}
 				if err != nil && errors.Is(err, llm.ErrContextTooLong) {
-					zap.L().Error("context too long after relief: turn ends",
+					endMsg := "context too long after relief: turn ends"
+					if a.autoFoldOff() {
+						endMsg = "context too long and the automatic fold is off: turn ends"
+					}
+					zap.L().Error(endMsg,
 						zap.String("session_id", session.ID),
 						zap.Int("estimate_tokens", estimate),
 						zap.Int("target_tokens", target),
@@ -3768,7 +3876,10 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 					if summary, okParse := parseFoldReply(llmResp.Content); okParse {
 						if applied, estimate := segMem.ApplyFoldReply(ctx, summary); applied {
 							foldRetries = 0
-							folds.applied(estimate)
+							// Counted and announced in one step, on the turn's
+							// own callback (ctx; callCtx is the quiet one of
+							// the fold call).
+							folds.announce(ctx, generationProgress(turnCount), estimate)
 							zap.L().Info("inloopFold: applied",
 								zap.String("session_id", session.ID),
 								zap.Int("estimate_tokens", estimate))
@@ -3787,6 +3898,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 					zap.Int("fold_retries", foldRetries),
 					zap.Bool("tool_calls", len(llmResp.ToolCalls) > 0))
 				span.AddEvent("fold.unusable", map[string]interface{}{"turn": turnCount, "fold_retries": foldRetries})
+				folds.unusableReply()
 				if foldRetries >= 2 {
 					foldRoundsFailed++
 					if foldRoundsExhausted(foldRoundsFailed, segMem.MaxFailedFoldRounds()) {
@@ -4053,8 +4165,8 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 
 	// If we hit max turns/executions, make one final LLM call to synthesize results
 	// This ensures the agent provides meaningful output instead of a generic error message
-	emitProgress(ctx, StageSynthesis, 90, "Synthesizing tool execution results", "")
-	resp, err := a.synthesizeFinalResponse(ctx, session, span, memoryNote, turnCount, toolExecutionCount, allToolExecutions, turnUsage, turnCalls, unbilled)
+	emitProgress(ctx, StageSynthesis, synthesisStageProgress, "Synthesizing tool execution results", "")
+	resp, err := a.synthesizeFinalResponse(ctx, session, span, memoryNote, turnCount, toolExecutionCount, allToolExecutions, turnUsage, turnCalls, unbilled, &folds)
 	if err == nil {
 		unbilled = Usage{} // the final row carries it (synthesizeFinalResponse)
 	}
@@ -4336,7 +4448,7 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 		// would race the two triggers for the same turn's first mint.
 		a.maybeRecordImplicitTask(ctx, loomv1.ImplicitTaskTrigger_IMPLICIT_TASK_TRIGGER_TOOL_CALL)
 		// Emit tool-started progress event
-		emitToolStarted(ctx, 50+clampInt32(*st.toolExecutionCount*5), toolCall)
+		emitToolStarted(ctx, toolProgress(*st.toolExecutionCount), toolCall)
 	}
 
 	// Execute tool with tracing — always created
@@ -4536,7 +4648,7 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 	}
 
 	// Emit tool-completed progress event
-	emitToolCompleted(ctx, 50+clampInt32(*st.toolExecutionCount*5), toolCall, result, err)
+	emitToolCompleted(ctx, toolProgress(*st.toolExecutionCount), toolCall, result, err)
 
 	// Persist tool execution
 	if persistErr := a.memory.PersistToolExecution(ctx, session.ID, execution); persistErr != nil {
@@ -4665,8 +4777,9 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 // with unbilled: what the loop's calls cost that no row holds yet (a fold call
 // on the last pass). The returned Response holds it (rowUsage), so the final
 // row holds it, on the synthesis fallback too; Usage stays the synthesis
-// call's own.
-func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *observability.Span, memoryNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int, unbilled Usage) (*Response, error) {
+// call's own. folds is the turn's notice: a relief pass of this send that
+// sheds is counted in it and announced (foldNotice.announce); nil skips that.
+func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *observability.Span, memoryNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int, unbilled Usage, folds *foldNotice) (*Response, error) {
 	// Add a synthesis request to the conversation
 	// Include explicit format instructions since they may have been compressed in context
 	synthesisPrompt := "You must provide your final answer NOW with whatever information you have gathered so far. Summarize your findings: what actions were taken, what results were produced, and any remaining steps the user would need to complete manually. Be concise and actionable. You MUST respond with text — do not return an empty response."
@@ -4703,12 +4816,32 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 		return a.chatWithRetry(a.foldedTurnCtx(ctx, session, msgs, span), msgs, nil)
 	}
 	finalResp, err := sendSynthesis()
-	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil {
-		_, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
+	// With the automatic fold off there is no relief pass here either: the
+	// refusal falls through to the guidance message below.
+	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil && a.autoFoldOff() {
+		zap.L().Warn("context too long at synthesis: the automatic fold is off, no relief pass",
+			zap.String("session_id", session.ID))
+		// The same event the loop adds when it skips its relief pass.
+		if span != nil {
+			span.AddEvent("turn.relief_skipped", map[string]interface{}{"turn": turnCount, "reason": "auto_fold_disabled", "at": "synthesis"})
+		}
+	}
+	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil && !a.autoFoldOff() {
+		beforeRelief := segMem.estimate()
+		shed, estimate, target := segMem.ReleasePressure(ctx, pressureRecoveryPenalty)
 		zap.L().Info("context too long at synthesis: relief pass complete, resending once",
 			zap.String("session_id", session.ID),
 			zap.Int("estimate_tokens", estimate),
 			zap.Int("target_tokens", target))
+		// A relief pass that shed committed a fold: the turn's notice counts
+		// it and the host is told, at the synthesis stage's own figure.
+		if shed && folds != nil {
+			if span != nil {
+				span.AddEvent("fold.relief_applied", map[string]interface{}{"turn": turnCount, "before_tokens": beforeRelief, "estimate_tokens": estimate, "at": "synthesis"})
+			}
+			folds.armed(beforeRelief)
+			folds.announce(ctx, synthesisStageProgress, estimate)
+		}
 		finalResp, err = sendSynthesis()
 	}
 	if err == nil {
@@ -4812,6 +4945,16 @@ func advertisedToolsBytes(tools []shuttle.Tool) int {
 		}
 	}
 	return bytes
+}
+
+// autoFoldOff reports whether this agent's Config turns the automatic fold off
+// (Config.DisableAutoFold; memory_compression.disable_auto_fold for a registry
+// agent). The conversation loop asks it where the in-loop fold would arm and
+// where a provider refusal would run the relief pass, and
+// synthesizeFinalResponse asks it for its own relief pass. Nothing else reads
+// the switch: fitStepToWindow, CompactSession and the session load do not.
+func (a *Agent) autoFoldOff() bool {
+	return a.config != nil && a.config.DisableAutoFold
 }
 
 // foldedTurnCtx returns the context for one provider call of the conversation
@@ -4918,22 +5061,20 @@ func (a *Agent) wireMaxTokens(client LLMProvider) int {
 // are replaced with the note named by noteKey, as on a refusal. Every provider
 // is covered, whether or not it labels its refusal. Reports whether it
 // replaced them.
-func (a *Agent) fitStepToWindow(ctx Context, session *Session, noteKey string, extraBytes int, span *observability.Span, turnCount int) bool {
-	segMem, ok := session.SegmentedMem.(*SegmentedMemory)
-	if !ok || segMem == nil {
-		return false
-	}
-	n := segMem.InFlightResults()
-	if n == 0 {
-		return false
-	}
-	// The reply reservation is the max_tokens the client sends: the provider
-	// accepts the prompt up to its window less that. The client in use states
-	// it (wireMaxTokens), else the builder's figure stands. When neither
-	// states one, it is the fold's reservation, the larger of the config's and
-	// the memory's.
-	// One read of the client and its served window: a runtime model switch
-	// must not give this check one model's max_tokens and another's window.
+// promptCeiling is the largest prompt the provider accepts for the client in
+// use (ProviderPromptCeiling), with that client's provider and model. It is 0
+// when no window is known: a model nothing lists, with no window configured,
+// has no ceiling, because the memory's default window is loom's own figure
+// and not the provider's.
+//
+// The reply reservation is the max_tokens the client sends: the provider
+// accepts the prompt up to its window less that. The client in use states it
+// (wireMaxTokens), else the builder's figure stands. When neither states
+// one, it is the fold's reservation, the larger of the config's and the
+// memory's. The client and its served window are read once: a runtime model
+// switch must not give the caller one model's max_tokens and another's
+// window.
+func (a *Agent) promptCeiling(segMem *SegmentedMemory) (ceiling int, provider, model string) {
 	a.mu.RLock()
 	client := a.llm
 	servedWindow := a.servedWindowLocked(client)
@@ -4945,14 +5086,22 @@ func (a *Agent) fitStepToWindow(ctx Context, session *Session, noteKey string, e
 			reserved = r
 		}
 	}
-	provider, model := "", ""
 	if client != nil {
 		provider, model = client.Name(), client.Model()
 	}
-	// A model nothing lists, with no window configured, has no ceiling here:
-	// the memory's default window is loom's own figure, not the provider's,
-	// and the refusal path answers as it did before this change.
-	ceiling := ProviderPromptCeiling(provider, model, reserved, a.config.MaxContextTokens, servedWindow)
+	return ProviderPromptCeiling(provider, model, reserved, a.config.MaxContextTokens, servedWindow), provider, model
+}
+
+func (a *Agent) fitStepToWindow(ctx Context, session *Session, noteKey string, extraBytes int, span *observability.Span, turnCount int) bool {
+	segMem, ok := session.SegmentedMem.(*SegmentedMemory)
+	if !ok || segMem == nil {
+		return false
+	}
+	n := segMem.InFlightResults()
+	if n == 0 {
+		return false
+	}
+	ceiling, provider, model := a.promptCeiling(segMem)
 	count := segMem.StepSendCount(extraBytes, ceiling, unsampledStepCalibration(provider, model))
 	if ceiling <= 0 || count <= ceiling {
 		return false

@@ -1060,7 +1060,11 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 		// A store that cannot answer is not a "no": the resume goes on, and
 		// is refused below with ErrSessionNotLoaded if the session cannot be
 		// loaded either, with the decision left pending.
-		if exists, err := store.SessionExists(ctx, sessionID); err == nil && !exists {
+		exists, err := store.SessionExists(ctx, sessionID)
+		if err != nil {
+			zap.L().Warn("could not ask the store whether the session exists; the resume goes on",
+				zap.String("session_id", sessionID), zap.Error(err))
+		} else if !exists {
 			return nil, ErrNothingParked
 		}
 	}
@@ -1393,9 +1397,15 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 	replyPersisted := false
 	if _, ended := response.Metadata["ended_by"]; !ended {
 		row := response.rowUsage() // the final call's usage, with what the turn left unbilled
+		// The closing row of a resumed turn keeps what the closing row of an
+		// uninterrupted turn keeps (Chat): the thinking text of the reply it
+		// was made from, and why the provider ended it.
+		stopReason, _ := response.Metadata["stop_reason"].(string)
 		_, replyPersisted = a.appendMessage(ctx, sess, Message{
 			Role:              "assistant",
 			Content:           response.Content,
+			Thinking:          response.Thinking,
+			StopReason:        stopReason,
 			AgentID:           a.GetID(),
 			Timestamp:         time.Now(),
 			TokenCount:        row.TotalTokens,
