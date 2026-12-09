@@ -37,6 +37,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -142,6 +143,35 @@ func (sm *SegmentedMemory) NeedsFold() bool {
 	return len(excised) > 0
 }
 
+// overUsableWindow reports whether the context estimate is above the usable
+// window, with both figures. The usable window is the memory's (its window
+// less the reply reservation), or ceiling when that is set and smaller:
+// ceiling is the largest prompt the provider accepts (Agent.promptCeiling),
+// which is below the memory's figure when the model is served or listed with
+// a smaller window than the memory budgets against. With the automatic fold
+// off nothing sheds before that line; the conversation loop logs the first
+// send of a turn that passes it.
+//
+// The estimate is the tokenized count whenever it decides or is reported.
+// estimateLocked tokenizes only near the memory's own start mark; far under
+// it, it returns a byte bound that counts about twice the real tokens. With
+// the memory at its 200,000 default and a ceiling of a few thousand, that
+// bound would pass the ceiling at half the real window. So a figure over
+// the line is counted again with the tokenizer before it is believed.
+func (sm *SegmentedMemory) overUsableWindow(ceiling int) (estimate, usable int, over bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	estimate, usable = sm.estimateLocked(), sm.usableLocked()
+	if ceiling > 0 && ceiling < usable {
+		usable = ceiling
+	}
+	if usable <= 0 || estimate <= usable {
+		return estimate, usable, false
+	}
+	estimate = sm.estimateTierLocked(false, true)
+	return estimate, usable, estimate > usable
+}
+
 // estimate is the context estimate the pressure path compares with the
 // window: the compiled context, summary included, without the step in flight.
 // The conversation loop reads it when a fold arms (foldNotice), so the figure
@@ -153,16 +183,42 @@ func (sm *SegmentedMemory) estimate() int {
 	return sm.estimateLocked()
 }
 
-// foldNotice is what the in-loop folds of one turn did, for the host:
-// runConversationLoop fills it and reports it on the response
-// (Response.Metadata["auto_compaction"]). The keys are the ones the
-// end-of-turn auto-compaction of the nightly-20261117 build set, so a host
-// that read them reads the in-loop fold the same way.
+// MetadataAutoCompaction is the Response.Metadata key that tells a host the
+// turn compacted its context. It is set only on a turn in which a fold
+// committed, so a host reads its presence as "the context was compacted". Its
+// value is a map[string]interface{} with seven entries:
+//
+//   - "tokens_before" (int): the estimate when the first fold of the turn
+//     armed, or before the relief pass when that was the first.
+//   - "tokens_after" (int): the estimate after the last fold of the turn.
+//   - "tokens_saved" (int): tokens_before less tokens_after, never below 0.
+//   - "turns_folded" (bool): always true.
+//   - "tool_results_stubbed" (bool): always false; a fold stubs no result.
+//   - "folds_applied" (int): the folds that committed in the turn: each
+//     in-loop fold, and each relief pass after a provider refusal that shed.
+//   - "folds_unusable" (int): the fold replies of the turn that were not a
+//     usable summary. Each was a billed call that folded nothing.
+//
+// The first five are the keys the end-of-turn auto-compaction of the
+// nightly-20261117 build set, with the same meaning. A turn whose fold
+// replies were all unusable, and in which no relief pass shed, has no key;
+// the fold.unusable and fold.disarmed span events say what happened. A
+// requested compaction (CompactSession) is not part of a turn and reports
+// through its own CompactResult.
+const MetadataAutoCompaction = "auto_compaction"
+
+// foldNotice is what the folds of one turn did, for the host:
+// runConversationLoop fills it, synthesizeFinalResponse adds a relief pass of
+// the synthesis send to it, and the loop reports it on the response
+// (Response.Metadata[MetadataAutoCompaction]). A fold that commits is counted
+// and announced whatever path committed it: announce is the one place that
+// does both.
 type foldNotice struct {
 	pendingBefore int  // the estimate when the latest fold armed
 	before, after int  // first fold's armed estimate; last fold's estimate after it
 	count         int  // folds committed this turn
 	hasBefore     bool // before is set (the first committed fold)
+	unusable      int  // fold replies of the turn that could not be used
 }
 
 // armed records the estimate as a fold arms. Only a fold that commits uses
@@ -180,10 +236,32 @@ func (n *foldNotice) applied(estimate int) {
 	n.count++
 }
 
-// record puts the folds on resp: tokens_before (the estimate when the first
-// fold armed), tokens_after (the estimate after the last fold), tokens_saved,
-// turns_folded (true) and tool_results_stubbed (false: a fold stubs no tool
-// result). A turn with no committed fold adds nothing.
+// unusableReply records one fold reply that was not a usable summary. The
+// loop calls it where it adds the fold.unusable span event.
+func (n *foldNotice) unusableReply() { n.unusable++ }
+
+// announce records a fold that committed (applied) and tells the host at
+// once: one ProgressEvent with Stage StageContextFold on the turn's progress
+// callback, which StreamWeave sends as EXECUTION_STAGE_CONTEXT_FOLD. The
+// loop calls it for an in-loop fold and for a relief pass that shed, and
+// synthesizeFinalResponse for a relief pass of the synthesis send. ctx must
+// be the turn's own context, not the quiet one of a fold call. progress is
+// the figure of the stage the turn is in, so a progress indicator does not
+// move.
+func (n *foldNotice) announce(ctx Context, progress int32, estimate int) {
+	n.applied(estimate)
+	emitProgress(ctx, StageContextFold, progress, foldProgressMessage(n.count, estimate), "")
+}
+
+// foldProgressMessage is the Message of the progress event for the n-th fold
+// committed in a turn, with the estimate after it.
+func foldProgressMessage(n, estimate int) string {
+	return fmt.Sprintf("Context folded (fold %d of this turn, about %d tokens after)", n, estimate)
+}
+
+// record puts the folds on resp under MetadataAutoCompaction: the seven
+// entries that constant documents. A turn with no committed fold adds
+// nothing.
 func (n *foldNotice) record(resp *Response) {
 	if n.count == 0 || resp == nil {
 		return
@@ -191,12 +269,14 @@ func (n *foldNotice) record(resp *Response) {
 	if resp.Metadata == nil {
 		resp.Metadata = map[string]interface{}{}
 	}
-	resp.Metadata["auto_compaction"] = map[string]interface{}{
+	resp.Metadata[MetadataAutoCompaction] = map[string]interface{}{
 		"tokens_before":        n.before,
 		"tokens_after":         n.after,
 		"tokens_saved":         max(n.before-n.after, 0),
 		"turns_folded":         true,
 		"tool_results_stubbed": false,
+		"folds_applied":        n.count,
+		"folds_unusable":       n.unusable,
 	}
 }
 

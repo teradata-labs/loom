@@ -15,11 +15,13 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -326,4 +328,54 @@ func TestThinkingBinding_TheSynthesisCallWithNoToolsIsNeverRefused(t *testing.T)
 			assert.Zero(t, model.replayed[last], "the synthesis call sends no tools, so no block made under the tool list is sent")
 		})
 	}
+}
+
+// refusingOnceProvider is toolBoundProvider behind something the agent cannot
+// see change — a gateway that rewrites the request, a binding rule the
+// provider adds: the first request that replays a thinking block is refused in
+// the provider's own words, and every other request is answered as usual.
+type refusingOnceProvider struct {
+	*toolBoundProvider
+	refusals atomic.Int32
+}
+
+func (p *refusingOnceProvider) Chat(ctx context.Context, msgs []Message, tools []shuttle.Tool) (*LLMResponse, error) {
+	if thinkingCount(msgs) > 0 && p.refusals.CompareAndSwap(0, 1) {
+		return nil, errors.New(thinkingRefusals[1])
+	}
+	return p.toolBoundProvider.Chat(ctx, msgs, tools)
+}
+
+// A refusal the agent did not cause is recovered inside the turn, and the
+// trace says so: the sends that follow report provider_refusal as the reason
+// the turn's blocks went, not a fold and not a tool change.
+func TestThinkingBinding_ARefusalInTheLoopIsTracedAsAProviderRefusal(t *testing.T) {
+	inner := &toolBoundProvider{calls: []string{"step", "step", "step"}}
+	model := &refusingOnceProvider{toolBoundProvider: inner}
+	tracer := observability.NewMockTracer()
+	ag := toolChangeAgent(t, model, tracer, nil)
+
+	resp, err := ag.Chat(context.Background(), "s-refused", "do the job")
+	require.NoError(t, err, "the refusal must not end the turn")
+	assert.Equal(t, "final answer", resp.Content, "the turn must reach its answer")
+	require.Equal(t, int32(1), model.refusals.Load(), "the provider did not refuse; the test does not reach the refusal")
+
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	assert.Empty(t, inner.refused, "nothing the agent did was refused: the tool list never changed")
+	require.Len(t, inner.toolSets, 4, "three steps and the answer; the refused request was resent once")
+	assert.Zero(t, inner.replayed[1], "the resend carries no block")
+	assert.Equal(t, 1, inner.replayed[2], "thinking goes on: the block made after the drop is replayed")
+
+	reasons := map[string]int{}
+	for _, s := range tracer.GetSpansByName("agent.conversation_loop") {
+		for _, e := range s.Events {
+			if e.Name == "llm.thinking_suppressed" {
+				reasons[fmt.Sprint(e.Attributes["reason"])]++
+			}
+		}
+	}
+	assert.Positive(t, reasons["provider_refusal"], "the trace does not say the provider's refusal took the turn's blocks")
+	assert.Zero(t, reasons["tools_or_model_changed"], "the tool list and the model did not change in this turn")
+	assert.Zero(t, reasons["fold"], "no fold happened in this turn")
 }

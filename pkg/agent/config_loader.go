@@ -573,6 +573,9 @@ type MemoryCompressionConfigYAML struct {
 	ProtectedRecentTurns     int                              `yaml:"protected_recent_turns"`
 	MaxFailedFoldRounds      *int                             `yaml:"max_failed_fold_rounds"`
 	BatchSizes               *MemoryCompressionBatchSizesYAML `yaml:"batch_sizes"`
+	// DisableAutoFold turns the automatic fold off (proto disable_auto_fold).
+	// Absent or false keeps it on.
+	DisableAutoFold bool `yaml:"disable_auto_fold"`
 }
 
 // MemoryCompressionBatchSizesYAML represents compression batch sizes in YAML
@@ -1336,6 +1339,9 @@ func parseMemoryCompressionConfig(yaml *MemoryCompressionConfigYAML) (*loomv1.Me
 		config.MaxFailedFoldRounds = &rounds
 	}
 
+	// The fold switch: absent or false keeps the automatic fold on.
+	config.DisableAutoFold = yaml.DisableAutoFold
+
 	switch strings.ToLower(yaml.WorkloadProfile) {
 	case "data_intensive":
 		config.WorkloadProfile = loomv1.WorkloadProfile_WORKLOAD_PROFILE_DATA_INTENSIVE
@@ -1408,6 +1414,47 @@ func validateMemoryCompressionValues(mc *loomv1.MemoryCompressionConfig) error {
 		}
 	}
 	return nil
+}
+
+// memoryCompressionProtoToYAML converts proto MemoryCompressionConfig for
+// SaveAgentConfig; nil in, nil out. Before this existed a saved agent file had
+// no memory_compression block, so an agent saved with the fold turned off
+// (disable_auto_fold), or with a failed-round cap (max_failed_fold_rounds),
+// loaded without it. max_failed_fold_rounds keeps its presence: unset is
+// written as no key, and an explicit 0 (never stop) as 0.
+func memoryCompressionProtoToYAML(p *loomv1.MemoryCompressionConfig) *MemoryCompressionConfigYAML {
+	if p == nil {
+		return nil
+	}
+	out := &MemoryCompressionConfigYAML{
+		MaxL1Messages:            int(p.GetMaxL1Messages()),
+		MinL1Messages:            int(p.GetMinL1Messages()),
+		WarningThresholdPercent:  int(p.GetWarningThresholdPercent()),
+		CriticalThresholdPercent: int(p.GetCriticalThresholdPercent()),
+		ProtectedRecentTurns:     int(p.GetProtectedRecentTurns()),
+		DisableAutoFold:          p.GetDisableAutoFold(),
+	}
+	if p.MaxFailedFoldRounds != nil {
+		rounds := int(p.GetMaxFailedFoldRounds())
+		out.MaxFailedFoldRounds = &rounds
+	}
+	// The names parseMemoryCompressionConfig reads; unspecified stays empty.
+	switch p.GetWorkloadProfile() {
+	case loomv1.WorkloadProfile_WORKLOAD_PROFILE_DATA_INTENSIVE:
+		out.WorkloadProfile = "data_intensive"
+	case loomv1.WorkloadProfile_WORKLOAD_PROFILE_CONVERSATIONAL:
+		out.WorkloadProfile = "conversational"
+	case loomv1.WorkloadProfile_WORKLOAD_PROFILE_BALANCED:
+		out.WorkloadProfile = "balanced"
+	}
+	if b := p.GetBatchSizes(); b != nil {
+		out.BatchSizes = &MemoryCompressionBatchSizesYAML{
+			Normal:   int(b.GetNormal()),
+			Warning:  int(b.GetWarning()),
+			Critical: int(b.GetCritical()),
+		}
+	}
+	return out
 }
 
 // DefaultGraphMemoryConfig returns a GraphMemoryConfig with sane defaults.
@@ -1758,13 +1805,8 @@ func ValidateAgentConfig(config *loomv1.AgentConfig) error {
 	// so the memory_compression block is checked again: a negative value or
 	// a block that does not resolve fails the config instead of falling
 	// back to the defaults.
-	if mc := config.GetMemory().GetMemoryCompression(); mc != nil {
-		if err := validateMemoryCompressionValues(mc); err != nil {
-			return err
-		}
-		if _, err := ResolveCompressionProfile(mc); err != nil {
-			return fmt.Errorf("memory_compression: %w", err)
-		}
+	if err := validateMemoryCompressionBlock(config.GetMemory().GetMemoryCompression()); err != nil {
+		return err
 	}
 
 	// LLM config is optional - agents inherit server's LLM provider if not specified
@@ -1834,8 +1876,33 @@ func ValidateAgentConfig(config *loomv1.AgentConfig) error {
 	return nil
 }
 
-// SaveAgentConfig saves an agent configuration to a YAML file
+// validateMemoryCompressionBlock is the check of a proto memory_compression
+// block: no negative value (validateMemoryCompressionValues) and a block that
+// resolves to a valid profile (ResolveCompressionProfile). A nil block passes.
+// ValidateAgentConfig calls it for every config that is loaded, and
+// SaveAgentConfig calls it before it writes, so the two cannot disagree: a
+// file that SaveAgentConfig writes is a file LoadAgentConfig accepts.
+func validateMemoryCompressionBlock(mc *loomv1.MemoryCompressionConfig) error {
+	if mc == nil {
+		return nil
+	}
+	if err := validateMemoryCompressionValues(mc); err != nil {
+		return err
+	}
+	if _, err := ResolveCompressionProfile(mc); err != nil {
+		return fmt.Errorf("memory_compression: %w", err)
+	}
+	return nil
+}
+
+// SaveAgentConfig saves an agent configuration to a YAML file. It writes the
+// memory_compression block, so it first checks that block with the function
+// the loader uses (validateMemoryCompressionBlock): a block LoadAgentConfig
+// would refuse is an error here, and nothing is written.
 func SaveAgentConfig(config *loomv1.AgentConfig, path string) error {
+	if err := validateMemoryCompressionBlock(config.GetMemory().GetMemoryCompression()); err != nil {
+		return fmt.Errorf("agent config not saved: %w", err)
+	}
 	yamlConfig := protoToYAML(config)
 
 	data, err := yaml.Marshal(yamlConfig)
@@ -1916,6 +1983,7 @@ func protoToYAML(config *loomv1.AgentConfig) *AgentConfigYAML {
 			DSN:        config.Memory.Dsn,
 			MaxHistory: int(config.Memory.MaxHistory),
 		}
+		yaml.Agent.Memory.MemoryCompression = memoryCompressionProtoToYAML(config.Memory.MemoryCompression)
 		if config.Memory.GraphMemory != nil {
 			enabled := config.Memory.GraphMemory.Enabled
 			enableExtraction := config.Memory.GraphMemory.EnableExtraction

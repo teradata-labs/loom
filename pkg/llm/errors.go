@@ -42,13 +42,18 @@ var ErrContextTooLong = errors.New("context too long")
 // A thinking block is signed over what preceded it when the model made it:
 // the system prompt, the tool list and every message before it. Replayed on
 // top of anything else it is refused with a 400, and the remedy is the one
-// the refusal names — remove the block. Models up to claude-opus-5 do not
-// check the binding; claude-fable-5 does, on all three.
+// the refusal names — remove the block. claude-fable-5 checks the binding, on
+// all three. Sent a kept block after a tool was added and after the system
+// prompt changed, claude-opus-5 and claude-sonnet-4-5 accepted it; no other
+// model was asked.
 //
 // The agent drops the blocks itself for the changes it makes — a fold, a
 // tool list or model that changed between two calls of a turn — so this
-// refusal is not expected from them. The matcher is the backup for a change
-// the agent did not see.
+// refusal is not expected from them. It drops them for every model, without
+// asking which one checks: a request without an earlier block is accepted by
+// all of them, the block was reasoning made before the change, and a list of
+// the models that check would be one more thing to get wrong. The matcher is
+// the backup for a change the agent did not see.
 //
 // The wording is the provider's own and reaches every client verbatim — in
 // anthropic's error body, in the Bedrock SDK's stream error, in a gateway's
