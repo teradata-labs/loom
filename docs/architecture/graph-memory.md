@@ -406,7 +406,7 @@ Uses multiplicative combination (`CombineScores` in `pkg/memory/salience.go:122`
 
 When automatic graph extraction is enabled, each in-memory session counts its own tool executions across turns, excluding `graph_memory`. Reaching the cadence resets that session's count and starts extraction against its recent conversation. Extraction preserves the request's identity for row-level security and can outlive request cancellation, but remains bounded by its extraction timeout. The count is not persisted with session history.
 
-Extraction reads only the session instance that reached the cadence, and runs only while that instance is still registered under its ID. A session deleted during the turn is not extracted; a session recreated under the same ID does not receive the extraction of its predecessor.
+Extraction reads only the session instance that reached the cadence. It begins only if that instance is still registered under its ID when it starts: a session deleted before then is not extracted, and a session recreated under the same ID does not receive the extraction of its predecessor. Deleting a session after extraction has started does not cancel the in-flight extraction.
 
 ## Key Interactions
 

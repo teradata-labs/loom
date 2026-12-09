@@ -255,9 +255,11 @@ Rules:
 // recent conversation turns and stores them in graph memory. This function is
 // called asynchronously after N tool executions (cadence).
 //
-// session is the instance that reached the trigger. Extraction runs only while
-// that same instance is still registered: a session deleted mid-turn is not
-// extracted, and a session ID recreated since then does not stand in for it.
+// session is the instance that reached the trigger. Extraction begins only if
+// that same instance is still registered under its ID when it starts: a session
+// deleted before then is not extracted, and a session ID recreated since then
+// does not stand in for it. Deleting the session after extraction has started
+// does not cancel the in-flight extraction.
 func (a *Agent) extractGraphMemoryAsync(ctx context.Context, session *Session) {
 	if !a.enableGraphMemoryExtraction || a.graphMemoryStore == nil {
 		return

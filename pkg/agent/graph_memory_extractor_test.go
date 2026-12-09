@@ -815,6 +815,33 @@ func TestMaybeExtractAfterTool_Cadence(t *testing.T) {
 	assert.Equal(t, 1, llm.getCalls(), "the counter resets after an extraction starts")
 }
 
+// TestMaybeExtractAfterTool_PartialProgressIsPerSession runs the sessions one
+// call at a time, with a flush after each, so each step's outcome is fixed. A
+// counter shared between sessions would extract at the second call of either
+// session, which this test rejects.
+func TestMaybeExtractAfterTool_PartialProgressIsPerSession(t *testing.T) {
+	a, llm, _ := newCadenceTestAgent(t, 2)
+	first := newCadenceTestSession(a, "first-session")
+	second := newCadenceTestSession(a, "second-session")
+	ctx := context.Background()
+
+	step := func(session *Session, wantCalls int, wantMarker string, note string) {
+		t.Helper()
+		a.maybeExtractAfterTool(ctx, session, "file_read")
+		a.FlushGraphMemoryExtraction()
+		prompts := llm.promptsSeen()
+		require.Len(t, prompts, wantCalls, note)
+		if wantMarker != "" {
+			assert.Contains(t, prompts[len(prompts)-1], wantMarker, note)
+		}
+	}
+
+	step(first, 0, "", "first session executes one tool: below the cadence")
+	step(second, 0, "", "second session executes one tool: below the cadence")
+	step(first, 1, "[first-session]", "first session reaches its cadence: only first is extracted")
+	step(second, 2, "[second-session]", "second session reaches its cadence: only second is extracted")
+}
+
 func TestMaybeExtractAfterTool_ConcurrentSessionCadence(t *testing.T) {
 	a, llm, _ := newCadenceTestAgent(t, 2)
 	first := newCadenceTestSession(a, "first-session")
