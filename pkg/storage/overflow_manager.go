@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -126,7 +127,7 @@ func (d *DiskOverflowManager) Store(id string, data []byte, ref *loomv1.DataRefe
 	}
 
 	// Generate file path
-	filePath := filepath.Join(d.cachePath, id+".dat")
+	filePath := filepath.Join(d.cachePath, id+overflowFileSuffix)
 
 	// Write to disk
 	if err := os.WriteFile(filePath, data, 0600); err != nil {
@@ -166,8 +167,13 @@ func (d *DiskOverflowManager) Retrieve(id string) ([]byte, error) {
 		return nil, fmt.Errorf("failed to read from disk: %w", err)
 	}
 
-	// Update access time
-	meta.AccessedAt = time.Now()
+	// Update access time. The file's mtime follows it, so another process
+	// sharing the directory sees the file as live when it sweeps orphans.
+	now := time.Now()
+	meta.AccessedAt = now
+	// #nosec G104 -- best effort: a stale mtime only makes an orphan sweep
+	// elsewhere treat the file as idle since its last write
+	_ = os.Chtimes(meta.FilePath, now, now)
 
 	return data, nil
 }
@@ -194,9 +200,11 @@ func (d *DiskOverflowManager) Delete(id string) error {
 	return nil
 }
 
-// cleanupExpired removes expired data. Must be called with lock held.
+// cleanupExpired removes expired data, and orphaned files idle past the TTL.
+// Must be called with lock held.
 func (d *DiskOverflowManager) cleanupExpired() {
 	now := time.Now()
+	defer d.sweepOrphans(now)
 	toDelete := []string{}
 
 	for id, meta := range d.metadata {
@@ -211,6 +219,39 @@ func (d *DiskOverflowManager) cleanupExpired() {
 		_ = os.Remove(meta.FilePath)
 		delete(d.metadata, id)
 		d.currentSize -= meta.Size
+	}
+}
+
+// overflowFileSuffix names the files Store writes: <id>.dat.
+const overflowFileSuffix = ".dat"
+
+// sweepOrphans removes <id>.dat files in the cache directory that this
+// manager has no index entry for and that nobody has written or read for
+// longer than the TTL. The index lives in memory, so every file spilled
+// before a restart is unreachable afterwards; without the sweep those files
+// stayed on disk forever, uncounted by the size cap. The TTL bound leaves
+// alone files a live process sharing the directory still uses (Store writes
+// and Retrieve touches their mtime). Only names ending in .dat are touched.
+// Must be called with lock held.
+func (d *DiskOverflowManager) sweepOrphans(now time.Time) {
+	entries, err := os.ReadDir(d.cachePath)
+	if err != nil {
+		return // not created yet (no spill so far), or unreadable
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !e.Type().IsRegular() || !strings.HasSuffix(name, overflowFileSuffix) {
+			continue
+		}
+		if _, indexed := d.metadata[strings.TrimSuffix(name, overflowFileSuffix)]; indexed {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || now.Sub(info.ModTime()) <= d.ttl {
+			continue
+		}
+		// #nosec G104 -- best-effort cleanup of unreachable overflow files
+		_ = os.Remove(filepath.Join(d.cachePath, name))
 	}
 }
 

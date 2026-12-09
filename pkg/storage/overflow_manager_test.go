@@ -341,3 +341,67 @@ func TestDiskOverflowManager_StoreReportsUncreatableDir(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to create cache directory")
 }
+
+// Files spilled by an earlier process are unreachable (the index is in
+// memory) and used to stay on disk forever. The cleanup pass now removes
+// unindexed <id>.dat files idle past the TTL, and keeps recent ones (a live
+// process sharing the directory), indexed ones, and anything not named .dat.
+func TestDiskOverflowManager_SweepsOrphansPastTTL(t *testing.T) {
+	cacheDir := t.TempDir()
+	manager, err := NewDiskOverflowManager(&DiskOverflowConfig{CachePath: cacheDir, TTLSeconds: 3600})
+	require.NoError(t, err)
+
+	old := time.Now().Add(-2 * time.Hour)
+	write := func(name string, mtime time.Time) string {
+		p := filepath.Join(cacheDir, name)
+		require.NoError(t, os.WriteFile(p, []byte("x"), 0o600))
+		require.NoError(t, os.Chtimes(p, mtime, mtime))
+		return p
+	}
+	orphan := write("from-last-run.dat", old)
+	recent := write("other-process.dat", time.Now())
+	notOurs := write("notes.txt", old)
+
+	require.NoError(t, manager.Store("live", []byte("data"), &loomv1.DataReference{Id: "live"}))
+	live := filepath.Join(cacheDir, "live.dat")
+	// Indexed and still within the TTL by access time, though its file is old.
+	require.NoError(t, os.Chtimes(live, old, old))
+
+	manager.mu.Lock()
+	manager.cleanupExpired()
+	manager.mu.Unlock()
+
+	assert.NoFileExists(t, orphan, "unindexed file idle past the TTL is removed")
+	assert.FileExists(t, recent, "recently written file may belong to a live process")
+	assert.FileExists(t, notOurs, "only .dat files are touched")
+	assert.FileExists(t, live, "indexed file is kept")
+	got, err := manager.Retrieve("live")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("data"), got)
+}
+
+// Retrieve refreshes the file's mtime, so another process's orphan sweep sees
+// a file this process still reads as live.
+func TestDiskOverflowManager_RetrieveTouchesFile(t *testing.T) {
+	cacheDir := t.TempDir()
+	manager, err := NewDiskOverflowManager(&DiskOverflowConfig{CachePath: cacheDir, TTLSeconds: 3600})
+	require.NoError(t, err)
+	require.NoError(t, manager.Store("id", []byte("data"), &loomv1.DataReference{Id: "id"}))
+	p := filepath.Join(cacheDir, "id.dat")
+	old := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(p, old, old))
+
+	_, err = manager.Retrieve("id")
+	require.NoError(t, err)
+	info, err := os.Stat(p)
+	require.NoError(t, err)
+	assert.WithinDuration(t, time.Now(), info.ModTime(), time.Minute)
+
+	// A second manager on the same directory (another process) keeps it.
+	other, err := NewDiskOverflowManager(&DiskOverflowConfig{CachePath: cacheDir, TTLSeconds: 3600})
+	require.NoError(t, err)
+	other.mu.Lock()
+	other.cleanupExpired()
+	other.mu.Unlock()
+	assert.FileExists(t, p)
+}

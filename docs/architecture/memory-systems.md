@@ -1123,6 +1123,7 @@ The global store every agent shares (`storage.GetGlobalSharedMemory`) uses `$LOO
 
 - The directory is created by the first spill to disk, not when the store opens, so a process whose results stay in memory never creates it.
 - The index of spilled files is held in memory. Spilled results cannot be looked up after the process restarts.
+- Files nobody can look up any more (left by an earlier process) are deleted by the five-minute cleanup pass once they have gone unwritten and unread for longer than the TTL. Recent files are kept, because another process may share the directory, and `Retrieve` refreshes a file's modification time for the same reason. Only `<id>.dat` files are touched.
 
 
 ## Algorithms
