@@ -44,6 +44,15 @@ type PatternEffectivenessTracker struct {
 	buffer   map[string]*patternStats
 	bufferMu sync.RWMutex
 
+	// flushSem lets one flush run at a time. A flush holds it from before it
+	// takes the buffer until its transaction is committed or has failed. A
+	// flush that starts while another is in flight (the background loop's
+	// tick against an explicit flush) therefore waits for it, and does not
+	// find the buffer empty and report success while the usage it was asked
+	// to flush is still uncommitted. It is a channel, not a sync.Mutex, so
+	// that the wait ends when the caller's context does.
+	flushSem chan struct{}
+
 	// Background goroutine control
 	stopChan chan struct{}
 	wg       sync.WaitGroup
@@ -106,6 +115,7 @@ func NewPatternEffectivenessTracker(
 		windowSize:    windowSize,
 		flushInterval: flushInterval,
 		buffer:        make(map[string]*patternStats),
+		flushSem:      make(chan struct{}, 1),
 		stopChan:      make(chan struct{}),
 	}
 }
@@ -287,10 +297,27 @@ func (t *PatternEffectivenessTracker) flushLoop() {
 }
 
 // flush writes buffered metrics to database and publishes to MessageBus.
-// Clears buffer after successful flush.
+//
+// The background loop calls it on every tick and Stop calls it once more after
+// the loop has ended. Flushes run one at a time: a call that starts while
+// another flush is in flight waits for that flush to commit or fail, then
+// writes what is in the buffer. When flush returns nil, no usage recorded
+// before the call is left in the buffer or in an open transaction. If ctx
+// ends while the call waits for the flush in flight, flush returns the
+// context's error and leaves the buffer as it is.
 func (t *PatternEffectivenessTracker) flush(ctx context.Context) error {
 	ctx, span := t.tracer.StartSpan(ctx, "metaagent.learning.pattern_tracker.flush")
 	defer t.tracer.EndSpan(span)
+
+	// One flush at a time; see flushSem.
+	select {
+	case t.flushSem <- struct{}{}:
+		defer func() { <-t.flushSem }()
+	case <-ctx.Done():
+		err := fmt.Errorf("wait for the flush in flight: %w", ctx.Err())
+		span.RecordError(err)
+		return err
+	}
 
 	// Snapshot and clear buffer
 	t.bufferMu.Lock()
