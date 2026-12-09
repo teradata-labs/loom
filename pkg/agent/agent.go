@@ -3171,7 +3171,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		a.graphExtractionWG.Add(1)
 		go func() {
 			defer a.graphExtractionWG.Done()
-			a.extractGraphMemoryAsync(extractCtx, session.ID)
+			a.extractGraphMemoryAsync(extractCtx, session)
 		}()
 	}
 
@@ -4530,10 +4530,10 @@ func (a *Agent) maybeExtractAfterTool(ctx context.Context, session *Session, too
 	}
 	extractCtx := context.WithoutCancel(ctx)
 	a.graphExtractionWG.Add(1)
-	go func(sessionID string) {
+	go func(triggered *Session) {
 		defer a.graphExtractionWG.Done()
-		a.extractGraphMemoryAsync(extractCtx, sessionID)
-	}(session.ID)
+		a.extractGraphMemoryAsync(extractCtx, triggered)
+	}(session)
 }
 
 // synthesizeFinalResponse makes the final tool-free LLM call after the

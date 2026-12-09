@@ -215,7 +215,7 @@ func TestGraphMemory_ExtractionWritesUnderKey(t *testing.T) {
 	ctx := context.Background()
 	a := graphKeyTestAgent(t, store, "old", "u1")
 
-	a.extractGraphMemoryAsync(ctx, "key-session")
+	a.extractGraphMemoryAsync(ctx, extractionSession(a, "key-session"))
 
 	entity, err := store.GetEntity(ctx, "u1", "ilsun")
 	require.NoError(t, err)
@@ -256,12 +256,14 @@ func TestGraphMemory_RenameKeepsMemoryWhenIDSet(t *testing.T) {
 	ctx := context.Background()
 
 	withID := newTestGraphMemoryStore(t)
-	graphKeyTestAgent(t, withID, "A", "u1").extractGraphMemoryAsync(ctx, "key-session")
+	writer := graphKeyTestAgent(t, withID, "A", "u1")
+	writer.extractGraphMemoryAsync(ctx, extractionSession(writer, "key-session"))
 	assert.Contains(t, graphKeyInject(graphKeyReader(withID, "B", "u1")), "fraud patterns",
 		"renamed agent with the same ID must still recall")
 
 	noID := newTestGraphMemoryStore(t)
-	graphKeyTestAgent(t, noID, "A", "").extractGraphMemoryAsync(ctx, "key-session")
+	noIDWriter := graphKeyTestAgent(t, noID, "A", "")
+	noIDWriter.extractGraphMemoryAsync(ctx, extractionSession(noIDWriter, "key-session"))
 	assert.Contains(t, graphKeyInject(graphKeyReader(noID, "A", "")), "fraud patterns", "same Name still recalls")
 	assert.Empty(t, graphKeyInject(graphKeyReader(noID, "B", "")),
 		"without an ID, a rename orphans the memory (unchanged behaviour)")
