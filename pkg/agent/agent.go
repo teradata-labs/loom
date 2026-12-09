@@ -3829,6 +3829,14 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 						span.AddEvent("fold.disarmed", map[string]interface{}{"turn": turnCount, "failed_rounds": foldRoundsFailed})
 					}
 				}
+				// The discarded reply is dead: it was never appended and its tool
+				// calls never ran, so the step must not stay replayable — a resume
+				// would run calls the turn never ran. Nothing needs a durability
+				// check here (the reply was consumed by design, no tool rows
+				// exist), so the rowsDurable argument is the same `true` the
+				// text-only step below passes; pruneStepIfResolved still verifies
+				// the step's intents are paired before deleting anything.
+				a.pruneStepIfResolved(ctx, session.ID, thisStep, true)
 				continue
 			}
 		} else {
