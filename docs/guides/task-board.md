@@ -188,7 +188,7 @@ Mark a task as done with a completion reason.
 
 **Side effects**:
 - Creates a graph memory entity summarizing the completed work
-- Auto-unblocks dependent tasks whose remaining blockers are all now terminal
+- Makes dependents claimable once their remaining blockers are all terminal (a dependent an earlier build left BLOCKED returns to OPEN; one held explicitly stays BLOCKED)
 - Auto-completes parent task if all siblings are also terminal
 
 #### create
@@ -251,7 +251,7 @@ Add a BLOCKS dependency between tasks.
 }
 ```
 
-Rejects if the edge would create a cycle. If the blocker is not terminal, the dependent task auto-transitions to BLOCKED.
+Rejects if the edge would create a cycle. The edge records order only: the dependent task stays OPEN, but it is left out of the ready front and cannot be claimed until the blocker is finished (DONE, DEFERRED or CANCELLED) or deleted. BLOCKED is kept for a wait on a person or an outside system, set explicitly.
 
 #### board
 

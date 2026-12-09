@@ -210,13 +210,75 @@ All fields are optional. If `spec.llm` is omitted entirely, the agent inherits t
 | `provider` | `string` | (server default) | Provider name. See [LLM Providers](#llm-providers). |
 | `model` | `string` | (server default) | Model identifier |
 | `temperature` | `float64` | `0.7` | Sampling temperature (0.0 - 1.0) |
-| `max_tokens` | `int` | `4096` | Maximum response tokens. Sent by the agent's client when the agent names a `provider`; an agent on the server's client sends the server's `llm.max_tokens`. An agent registered through the API with none set also sends the server's. It is the reply reservation a step in flight is fitted against |
+| `max_tokens` | `int` | `4096` | Maximum response tokens. Sent by the agent's client when the agent names a `provider`; an agent on the server's client sends the server's `llm.max_tokens`. An agent registered through the API with none set also sends the server's. It is the reply reservation a step in flight is fitted against. An agent on a provider pool entry, or after a runtime model switch, is fitted against the `max_tokens` that client sends |
 | `stop_sequences` | `[]string` | `[]` | Stop generation sequences |
 | `top_p` | `float64` | `0.0` | Nucleus sampling (0.0 - 1.0) |
 | `top_k` | `int` | `0` | Top-k sampling |
 | `max_context_tokens` | `int` | 200000; on `vercel-ai-gateway`, `max_model_context_tokens` when set, else the gateway catalog's window for the model when it is below 200000 | The window loom budgets against: the fold keeps the settled conversation under the profile's threshold of it. May sit below the model's window to bound cost |
 | `reserved_output_tokens` | `int` | 10% of context, or `max_tokens` when larger; with `max_tokens` unset, the catalog's max output for the model when larger | Tokens reserved for model output |
-| `max_model_context_tokens` | `int` | the model's listed window | The window the model is served with, when below its listed one (vLLM `--max-model-len`, TGI `--max-total-tokens`, Ollama `num_ctx`). A step in flight is fitted to it before the send |
+| `max_model_context_tokens` | `int` | the model's listed window | The window the model is served with, when below its listed one (vLLM `--max-model-len`, TGI `--max-total-tokens`, Ollama `num_ctx`). A step in flight is fitted to it before the send. It describes this `provider` and `model` only: after a runtime model switch to another model it does not apply |
+
+**Runtime model switch.** `SwitchModel` (and a provider pool switch) changes the
+agent's client. Memory follows the new model in the same call:
+
+- for a model of any provider except `vercel-ai-gateway`, the window is
+  `max_context_tokens` (or the memory default, 200,000) capped at the new
+  model's listed window. The reply reservation is 10% of that window, or the
+  `max_tokens` the new client sends when that is larger, or the model's
+  catalog output limit when the client does not report one;
+- for a `vercel-ai-gateway` model, the window is `max_context_tokens` when
+  set, capped at the window that the catalog of the new client's own endpoint
+  lists for the model; else that listed window, when it is below 200,000;
+  else the default. The reply reservation is that of a new agent on that
+  model with that window (the defaults in the table above). A new agent
+  differs in one point: at construction a `max_context_tokens` above the
+  model's listing is used as is. A window that was derived for the first model
+  when the agent was built is not a setting, and it is not carried to the
+  next model. `max_model_context_tokens` is not applied;
+- `reserved_output_tokens` is not applied to another model;
+- the compressor the agent built on its own model is rebuilt on the new client.
+  A dedicated `compressor_llm` stays as it is, and so does a compressor an
+  embedder set on the memory;
+- a switch back to the configured `provider` and `model` restores the
+  configured limits and `max_model_context_tokens`. For a `vercel-ai-gateway`
+  agent with no `max_context_tokens`, it restores the window and reservation
+  derived when the agent was built.
+
+On the other providers a switched agent and a new agent can differ. A new
+agent with no `max_context_tokens` budgets against 200,000 on every model. An
+agent switched to a model listed below 200,000 budgets against the listing.
+
+The configured model is recognised by its `provider` and `model` names. Two
+endpoints with the same names (for example two vLLM servers with different
+`--max-model-len` values) are the same model to the agent: after a switch from
+one to the other, `max_model_context_tokens` and the configured limits still
+apply.
+
+For an embedder: the limits are the ones set on the agent's `Memory` with
+`Memory.SetContextLimits`. `NewAgent` applies `max_context_tokens` and
+`reserved_output_tokens` from the agent `Config` through that call, and an
+embedder can also set them on the `Memory` alone and leave the `Config` at
+zero. A switch never erases them. A switch to the configured model restores
+that pair, also when the switch is to the same model. For another model, the
+window is that window capped at the model's listed window (for a
+`vercel-ai-gateway` model, the window its own endpoint lists), and the
+reservation follows the rule above.
+
+The pair is always the setting for the configured model. `SetContextLimits`
+called while the agent is on another model stores the pair, and new sessions
+get what the switch derives from it (the capped window and that model's
+reservation), not the pair as it is. The next switch derives from the pair
+again. The same holds on a `vercel-ai-gateway` agent whose window was derived
+when it was built: the `Memory` keeps the pair that was set, and new sessions
+get what the gateway rule derives from it. A `Memory` given to a new agent (`WithMemory`) after its earlier agent
+switched models starts on the pair: `NewAgent` drops the earlier switch. It
+does so before it reads the gateway catalog window, so a new
+`vercel-ai-gateway` agent with no window set takes the window of its own model.
+
+Cached sessions and new sessions take the new values. Each session changes in
+one step, so a fold sees the old values or the new ones, never a mix. A turn in
+flight uses the new client from its next LLM call. A switch of the
+`compressor` role rebuilds the compressor on the new compressor model.
 
 ---
 
@@ -233,6 +295,25 @@ Fallback chain: role-specific LLM -> agent default LLM -> server default LLM.
 | `spec.compressor_llm` | Memory compression / reranking | Cost-effective model (Haiku) for compression |
 
 Each accepts the same `LLMConfigYAML` schema as the main `llm` field.
+
+**Compressor served window.** `compressor_llm.max_model_context_tokens` is the
+window the compressor model is served with when its server caps it below the
+listing (vLLM `--max-model-len`). A fold sends the compressor no more than this
+window less the compressor's `max_tokens`; a larger region is folded in chunks.
+Unset, the compressor model's listed window applies. The YAML loader, the agent
+registry and `looms serve` (start and hot reload) read it. It applies to the
+configured compressor model only: after a runtime switch of the `compressor`
+role to another model, that model's listing applies, and a switch back applies
+the setting again.
+
+```yaml
+spec:
+  compressor_llm:
+    provider: openai
+    model: qwen2.5-7b-instruct
+    max_tokens: 1024
+    max_model_context_tokens: 32768   # vLLM --max-model-len
+```
 
 ```yaml
 spec:
@@ -466,7 +547,7 @@ Under `spec.memory` (k8s-style) or `agent.memory` (legacy).
 | `path` | `string` | `""` | SQLite database file path |
 | `dsn` | `string` | `""` | PostgreSQL connection string |
 | `max_history` | `int` | `50` | Max conversation messages to retain |
-| `shared_memory_threshold_bytes` | `int64` | `16384` (16 KiB) | One byte threshold, three roles: arrival bound (a tool result strictly over it enters as its first bytes plus a tail), stored-row bound, and retrieval page bound — plus the tool executor's large-parameter offload. `>0` sets the bound (the arrival and stored-row bounds floor it at 256 bytes); `-1` keeps the 16 KiB default; `0` in YAML is indistinguishable from unset. `0` through the Go API `SetSharedMemoryThreshold` makes the executor store every tool parameter by reference and leaves the arrival bound at its default. |
+| `shared_memory_threshold_bytes` | `int64` | `16384` (16 KiB) | One byte threshold, three roles: arrival bound (a tool result strictly over it enters as its first bytes plus a tail), stored-row bound, and retrieval page bound — plus the tool executor's large-parameter offload. `>0` sets the bound (the arrival and stored-row bounds floor it at 256 bytes); `-1` keeps the 16 KiB default; `0` in YAML is indistinguishable from unset. `0` through the Go API `SetSharedMemoryThreshold` makes the executor store every tool parameter by reference and leaves the arrival bound at its default. A tool named in `Agent.SetOffloadExemptTools` is not bounded: its result enters whole and stays whole in the conversation for every later turn, until a fold summarises it, so an exempt tool with large results makes every later turn larger. |
 | `max_tool_results` | `int` | `5` | Max tool results kept in conversation kernel |
 | `memory_compression` | object | optional | See [Memory Compression](#memory-compression-configuration) |
 | `graph_memory` | object | optional | See [Graph Memory](#graph-memory-configuration) |
@@ -478,7 +559,7 @@ redacted `AgentInfo`. `ListAgents` omits `config` entirely. Agent YAML is
 environment-expanded before loading; arbitrary fields such as `system_prompt`
 and metadata are not secret-filtered, so do not embed credentials there.
 
-**Large tool results**: a result is bounded once, at arrival. Above the threshold it enters the conversation as its first bytes plus a tail that says how much was cut and names the result's `tool_use_id`, with which `query_tool_result` pages the whole of it this turn (registered by default, as on main; when it is suppressed, the tail says to narrow the call and re-run). What enters memory, what is stored and what the model is sent are the same bytes, so a compiled prefix stays valid for the whole session and the fold — not the threshold — is what controls context size. The one exception: a step whose results together do not fit the window the model is served with has them replaced, before the send, by a note telling the model to call fewer tools at once. That window is `max_model_context_tokens` when set, else the model's listed window (catalog, then prefix table; `max_context_tokens` only when nothing lists the model). No provider has a rule of its own: an Ollama server running a smaller `num_ctx` states it in `max_model_context_tokens`.
+**Large tool results**: a result is bounded once, at arrival. Above the threshold it enters the conversation as its first bytes plus a tail that says how much was cut and names the result's `tool_use_id`, with which `query_tool_result` pages the whole of it this turn (registered by default; when it is suppressed, the tail says to narrow the call and re-run). What enters memory, what is stored and what the model is sent are the same bytes, so a compiled prefix stays valid for the whole session and the fold — not the threshold — is what controls context size. The one exception: a step whose results together do not fit the window the model is served with has them replaced, before the send, by a note telling the model to call fewer tools at once. That window is `max_model_context_tokens` when set, else the model's listed window (catalog, then prefix table; `max_context_tokens` only when nothing lists the model). No provider has a rule of its own: an Ollama server running a smaller `num_ctx` states it in `max_model_context_tokens`.
 
 ---
 
@@ -553,9 +634,11 @@ Under `spec.memory.memory_compression`.
 | `warning_threshold_percent` | `int` | profile-dependent | Warning threshold (0-100) |
 | `critical_threshold_percent` | `int` | profile-dependent | Critical threshold (0-100) |
 | `protected_recent_turns` | `int` | `16` | Recent turns a fold keeps, user messages and assistant steps alike; the fold summarises everything before them. Also the top rung of the pressure ladder |
+| `max_failed_fold_rounds` | `int` | `1` | In-loop fold rounds that may fail in one turn (two replies in a row that are not a usable summary) before the fold stops arming for the rest of the turn. `0` means never stop. A new turn arms the fold again. Raise it for a model that sometimes answers the fold ask badly; each failed round costs two full-context calls |
 | `batch_sizes.normal` | `int` | profile-dependent | Messages per batch (normal) |
 | `batch_sizes.warning` | `int` | profile-dependent | Messages per batch (warning) |
 | `batch_sizes.critical` | `int` | profile-dependent | Messages per batch (critical) |
+| `disable_auto_fold` | `bool` | `false` | Turns the automatic fold off. See [Turning the automatic fold off](#turning-the-automatic-fold-off) |
 
 **Workload profiles**:
 
@@ -574,6 +657,199 @@ while `conversational` starts late and sheds shallow to keep recency.
 
 The L1 token target is a reporting figure only.
 
+**Load errors.** A bad value in this block fails the agent config; it does not
+fall back to the `balanced` defaults. The error names the key and the value.
+These values fail:
+
+- an integer outside the int32 range (for example `max_l1_messages: 9999999999`);
+- a negative integer in any key (`0` means "the profile default" everywhere,
+  and for `max_failed_fold_rounds` it means "never stop");
+- a value of the wrong type (`max_l1_messages: lots`);
+- a `workload_profile` other than `balanced`, `data_intensive` or `conversational`;
+- values that do not form a valid profile, for example
+  `critical_threshold_percent` not above `warning_threshold_percent`, or
+  `min_l1_messages` above 20.
+
+Before this change only a value of the wrong type failed the load. The others
+did not fail the config:
+
+- an integer outside the int32 range made the loader drop the whole block. The
+  agent ran on the `balanced` defaults, and nothing was logged;
+- values that do not form a valid profile, and a negative
+  `max_failed_fold_rounds`, loaded. The registry and `looms serve` then logged
+  a warning and used the `balanced` defaults for the whole block;
+- a negative value in another integer key was accepted. That key took the
+  profile default, and the rest of the block applied;
+- an unknown `workload_profile` was accepted. It was read as `balanced`, and
+  the rest of the block applied.
+
+The last two were accepted with no log line and are now errors. A file that
+loaded before can fail after the upgrade.
+
+The YAML loader refuses all of these. `ValidateAgentConfig` refuses the same
+values in a config that did not come from a file (the `CreateAgentFromConfig` and
+`ReloadAgent` RPCs, and every file after it loads): a negative integer in any
+key, an unknown profile, and values that do not form a valid profile. The
+error names the key. The registry build and `looms serve` (start and hot
+reload) resolve the profile again, which refuses an unknown profile and values
+that do not form a valid profile. At start, `looms serve` skips the agent and
+logs the error; a hot reload is refused and the running agent keeps its old
+config.
+
+One case is not refused. A config that an earlier version stored in
+`agents.db` for an agent with no file reaches the registry build without the
+loader and without `ValidateAgentConfig`. A negative value in it is read as
+unset, and the profile default applies, as before.
+
+**An agent file that fails at start.** This applies to every load or
+validation failure of a file under `$LOOM_DATA_DIR/agents`, not only to
+`memory_compression`. The registry keeps the last loaded config of each agent
+in `agents.db`. When the agent's file fails, that stored config is not used:
+the agent is not built, it is not in the server's `ListAgents` answer, and one
+error line names the agent, the file and the error
+(`stored_config_dropped: true`).
+Before this change the stored config kept serving, with one error line, so an
+agent could run on the previous prompt or on the defaults. The agent keeps its
+ID; when the file is fixed, a hot reload or a restart serves it again under
+the same ID. The same rule applies to the agents of a workflow file under
+`$LOOM_DATA_DIR/workflows`.
+
+The rule applies at start only. A file named `.reload` written to
+`$LOOM_DATA_DIR/agents` makes a running server read every file again. A file
+that fails then is logged (`stored_config_dropped: false`), and the
+registered config and the running agent stay as they are. The next start
+applies the rule.
+
+**Which agent a failed file belongs to.** Every good load of a file at start, every
+hot reload of an agent file, and `ForceReload` record the file on the
+agent's row in `agents.db`, in the `source_file` column. The hot reload of a
+workflow file does not; its agents keep the record of the last start. The path is relative
+to `$LOOM_DATA_DIR`, so a data directory that moved still matches. A failed
+file is matched to:
+
+1. the agent whose row records that file, and
+2. the agent the file names (`metadata.name`, or `agent.name` in the legacy
+   layout), when the name can be read. A name does not match an agent whose
+   row records another file that exists.
+
+When neither gives an agent (the file does not parse and no row records it),
+the file name without the extension is tried, and only for an agent whose row
+records no file. An agent that is matched by a name or by a file name gets
+the file recorded on its row at that start. The error line says how the file
+was matched in `matched_by`: `file`, `declared_name`, `file_name`, or
+`workflow_file` (below).
+
+These configs are kept: an agent that has no file (created over RPC), a
+config that another file loaded, and an agent that is already built. One case
+drops an agent with no file: a file that does not parse, was never loaded,
+and has that agent's name as its file name.
+
+**First start on a database from an older version.** The registry adds the
+`source_file` column when it opens the database. No row records a file until
+its file loads once on this version. Until then:
+
+- A file that parses is matched by the name it declares.
+- A file that does not parse is matched by its file name only. When the file
+  name is not the agent name (`sql_expert.yaml` declares `sql-expert`),
+  nothing is matched: the error line has `stored_config_dropped: false`, and
+  the agent runs on its stored config.
+- A workflow file that does not parse is matched by the `workflow_file` path
+  that its stored agents carry (`matched_by: workflow_file`). That path names
+  the data directory of the earlier run. When the data directory moved before
+  this start, nothing is matched.
+
+Run the check below before the upgrade to find these files.
+
+To find the agent files the server will refuse to load, run the check with
+the binary you are about to start, in the server's environment (the loader
+expands environment variables):
+
+```bash
+looms validate dir $LOOM_DATA_DIR/agents
+```
+
+For `kind: Agent` and for the legacy `agent:` layout, `looms validate` runs the
+same loader and `ValidateAgentConfig` as the server.
+
+The check does not cover three cases:
+
+- An agent whose file loads can still be skipped at start, when its LLM
+  client cannot be built and its provider allows no fallback. The server
+  logs that skip.
+- For a `kind: Workflow` file, `looms validate` checks only the structure.
+  The server's workflow-agent loader takes the server's LLM provider and
+  resolves agent references in `$LOOM_DATA_DIR/agents`; `looms validate` has
+  neither. A workflow file under `$LOOM_DATA_DIR/workflows` that the server
+  refuses to load is in the server log at start (`Failed to load workflow
+  agents` or `Invalid workflow agent config`, with `stored_config_dropped`).
+  A workflow that references an agent file fails with that file, which the
+  check of `agents` reports.
+- An agent that has no file (created over the API with
+  `CreateAgentFromConfig`, `POST /v1/agents`). `looms validate` reads files,
+  and the config of such an agent is only in the registry database. When the
+  `memory_compression` block of that stored config does not resolve (for
+  example a `critical_threshold_percent` that is not above
+  `warning_threshold_percent`), the server skips the agent at start and does
+  not serve it. The server log at start is where this shows: one error line,
+  `Invalid memory_compression block; skipping agent`, with the agent's name
+  and the error.
+
+  No loom command lists the stored agents with their block. To find such
+  agents before the upgrade, read the registry database. It is the SQLite
+  file that `database.path` names (this page calls it `agents.db`; under
+  `looms serve` the default is `$LOOM_DATA_DIR/loom.db`):
+
+  ```bash
+  sqlite3 -readonly "$LOOM_DATA_DIR/loom.db" \
+    "SELECT name, json_extract(config_json, '$.memory.memory_compression')
+     FROM agents
+     WHERE json_extract(config_json, '$.memory.memory_compression') IS NOT NULL"
+  ```
+
+  The answer has every stored agent that has a block. Check the blocks of
+  the agents that have no file under `$LOOM_DATA_DIR/agents`. On a running
+  server, `GET /v1/agents/{id}` (`GetAgent`) returns one agent's block as
+  `config.memory.memoryCompression`.
+
+#### Turning the automatic fold off
+
+**Status**: ✅ Implemented (`pkg/agent/fold_switch_test.go`, `pkg/agent/fold_switch_config_test.go`)
+
+`disable_auto_fold` is a `bool`. The default is `false`: the fold is on, and an agent file that does not set the key behaves as before. A Go embedder sets `agent.Config.DisableAutoFold`; `agent.RegistryAgentConfig` sets it from this key.
+
+```yaml
+spec:
+  memory:
+    memory_compression:
+      disable_auto_fold: true
+```
+
+| Where loom folds on its own | `disable_auto_fold: false` (default) | `disable_auto_fold: true` |
+|---|---|---|
+| The estimate reaches `critical_threshold_percent` of the usable window | The next call is a fold call; its reply becomes the summary. `max_failed_fold_rounds` limits how often it is asked again | No fold call is made, so `max_failed_fold_rounds` has no effect. The context grows |
+| The provider refuses a prompt as too long | One relief pass (a fold through the compressor) and one resend | No relief pass and no resend. The turn ends with the recoverable `context_exhausted` error |
+| The provider refuses the synthesis send that ends a turn at its budget | One relief pass and one resend | No relief pass and no resend. The response is the budget message, with `synthesis_error` in its metadata |
+
+The switch does not change these:
+
+- **The step check.** A step whose results together do not fit the provider's window is replaced with a note before the send. After a refusal, a step in flight is replaced with the same note and sent once more; with the switch on, that happens after the relief pass.
+- **A compaction the caller asks for.** `CompactSession` (`loom sessions compact`, `Agent.CompactSession`) folds as before.
+- **The load of a session that holds folds.** The reload drops the calls whose results are folded, as before. Turning the switch on or off does not change what a stored session sends.
+
+`context_exhausted` is an `*agent.RecoverableError` with `ErrorType` `context_exhausted`. Its cause is `llm.ErrContextTooLong`, and its payload has `estimate` and `target` (tokens). A host that gets it can ask for a compaction of the session (`CompactSession`, which the switch does not stop), or start a new session.
+
+**Hot reload.** The registry rebuilds the agent when its file is reloaded (`Registry.ReloadAgent`), and the rebuilt agent has the new value. `looms serve` builds its agents' config with the same `RegistryAgentConfig`. A turn in flight ends with the value it started with.
+
+**Downgrade.** A loom older than this change does not know the key and ignores it without a word: the agent file loader is not strict, and proto3 drops an unknown field. After a rollback to such a build the fold is on again, and a newer client that sends the field to an older server over gRPC gets an agent with the fold on. Over the HTTP gateway an older server refuses such a request with `unknown field` and creates or reloads no agent, because the gateway decodes JSON strictly. To check a running agent, look for the `fold.armed` span event on the `agent.conversation_loop` span or the `inloopFold: armed` log line: either one means the fold is on.
+
+**Limits.**
+
+- With the switch off nothing shortens the settled context during a turn, so it can pass the provider's window. From then on the step check replaces the results of every step with the note (the model no longer reads its tool results), and a refusal by the provider ends the turn.
+- A provider that does not refuse an over-long prompt gives no such end. Ollama cuts the prompt to its window (`num_ctx`) and answers from what is left: the oldest context is gone, the answer looks normal, and the turn reports no error. The only sign is one warning per turn in the server log, at the first send whose estimate is above the usable window (`automatic fold is off and the context estimate is above the usable window`, with `estimate_tokens` and `usable_window_tokens`), and the `fold.off_over_window` span event. The usable window of the warning is the smaller of two figures, each less the reply reservation: the window loom budgets against (`llm.max_context_tokens`, 200,000 when not set) and the window the provider serves (`llm.max_model_context_tokens`, else the model's listed window). The warning needs one of them to be right. An Ollama model that nothing lists, served with a `num_ctx` that neither key states, gets no warning: loom then knows no window below 200,000. Keep the fold on for an agent on such a provider. If the fold must be off, set `llm.max_model_context_tokens` to the window the server really serves; that gives the warning its line and fits a step in flight to it. Neither setting shortens the settled context.
+- The switch is one key of the `memory_compression` block, so the load errors above apply: a bad value in another key of the block fails the agent config, and the agent is not built with the fold on.
+
+**What a turn reports of its folds** (switch on): `Response.Metadata["auto_compaction"]` and the `CONTEXT_FOLD` progress stage. The metadata key is on the Go `Response` only, for an embedder: `Weave` and `StreamWeave` do not send it. Over gRPC or HTTP, `StreamWeave` carries the stage and unary `Weave` carries neither. See [Memory Systems](../architecture/memory-systems.md#the-automatic-fold-its-switch-and-its-notice) for the seven entries of the key and for which fold is counted.
+
 ---
 
 ### Behavior Configuration
@@ -586,7 +862,7 @@ Under `spec.config` (k8s-style) or `agent.behavior` (legacy).
 | `timeout_seconds` | `int` | `300` | Timeout per message (seconds) |
 | `allow_code_execution` | `bool` | `false` | Allow shell execution |
 | `allowed_domains` | `[]string` | `[]` | Domain whitelist for web access |
-| `max_turns` | `int` | `25` | Max conversation turns |
+| `max_turns` | `int` | `25` | Max loop passes for one user message: the LLM calls before the final synthesis call. Each in-loop fold call uses one pass, whether its reply is usable or not. |
 | `max_tool_executions` | `int` | `50` | Max tool calls per conversation |
 | `output_token_cb_threshold` | `int` | `8` | Consecutive truncated-tool-call turns before circuit breaker fires. `0` = default (8). `-1` = disabled. |
 | `patterns` | object | optional | See [Pattern Configuration](#pattern-configuration) |

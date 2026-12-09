@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
@@ -137,9 +136,15 @@ func (t *TaskTrackedOrchestrator) createStage(ctx context.Context, tk *task.Task
 // rejected run as completed before closeRootTask could say otherwise. On
 // success the order is the old one, so the root closes only once its stages
 // carry their outputs.
+//
+// On a bounded context detached from the caller's cancellation, as
+// closeRootTask is: a run that ended because its caller cancelled must still
+// settle its stages, and the request context is dead by then.
 func (t *TaskTrackedOrchestrator) settleRun(
 	ctx context.Context, boardID string, stageTasks []*task.Task, result *loomv1.WorkflowResult, execErr error,
 ) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rootCloseDeadline)
+	defer cancel()
 	if execErr != nil || result == nil {
 		t.closeRootTask(ctx, boardID, result, execErr)
 		t.recordResults(ctx, stageTasks, result, execErr)
@@ -221,16 +226,19 @@ func (t *TaskTrackedOrchestrator) findBoardByWorkflowID(ctx context.Context, wor
 }
 
 // gatedResult reports whether an agent result belongs to the stage the
-// checkpoint is waiting on. Matched by the producer's task_index when it has
-// one (an agent can appear in several stages), else by agent id.
+// checkpoint is waiting on: the gate's agent, at the gate's stage when the
+// result names its stage (pipeline results carry "stage"). An agent can run
+// several stages, and by agent id alone an earlier stage's result read as the
+// gated one — the earlier stage was then never recorded at the suspension, and
+// the approval wrote the gated output into the earlier stage's row.
 func gatedResult(res *loomv1.AgentResult, gate *loomv1.HITLGateRequest) bool {
-	if gate == nil {
+	if gate == nil || res.GetAgentId() != gate.GetStageAgentId() {
 		return false
 	}
-	if idx, err := strconv.Atoi(res.GetMetadata()["task_index"]); err == nil {
+	if idx, ok := resultStageIndex(res); ok {
 		return idx == int(gate.GetStageNumber())-1
 	}
-	return res.GetAgentId() == gate.GetStageAgentId()
+	return true
 }
 
 // gatedStageRow returns the stage row the checkpoint is waiting on, or nil.
@@ -296,7 +304,26 @@ func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID 
 // ResumeWorkflow wraps the inner orchestrator's ResumeWorkflow with the same
 // task tracking ExecutePattern has, on the board the suspended run created.
 // With no such board the resume runs untracked, exactly as before.
+//
+// The request is validated before the board is touched: a refused resume (an
+// edited definition, a corrupt checkpoint, a revision without feedback) leaves
+// the run waiting exactly as it was, so a valid retry finds it there.
 func (t *TaskTrackedOrchestrator) ResumeWorkflow(
+	ctx context.Context,
+	pattern *loomv1.WorkflowPattern,
+	ckpt *loomv1.WorkflowCheckpoint,
+	decision *loomv1.GateDecision,
+) (*loomv1.WorkflowResult, error) {
+	if err := t.inner.validateResume(ctx, pattern, ckpt, decision); err != nil {
+		return nil, err
+	}
+	return t.resume(ctx, pattern, ckpt, decision)
+}
+
+// resume is ResumeWorkflow after validation. Every path, the fallbacks
+// included, runs the executors through resumeUntracked, which cannot re-enter
+// this wrapper.
+func (t *TaskTrackedOrchestrator) resume(
 	ctx context.Context,
 	pattern *loomv1.WorkflowPattern,
 	ckpt *loomv1.WorkflowCheckpoint,
@@ -304,16 +331,18 @@ func (t *TaskTrackedOrchestrator) ResumeWorkflow(
 ) (*loomv1.WorkflowResult, error) {
 	ctx, span := t.tracer.StartSpan(ctx, "task_tracked.resume_workflow")
 	defer t.tracer.EndSpan(span)
+	// As ExecutePattern does: nothing the resumed run starts is tracked again.
+	ctx = context.WithValue(ctx, taskTrackingKey{}, true)
 
 	boardID := t.findBoardByWorkflowID(ctx, ckpt.GetWorkflowId())
 	if boardID == "" {
-		return t.inner.ResumeWorkflow(ctx, pattern, ckpt, decision)
+		return t.inner.resumeUntracked(ctx, pattern, ckpt, decision)
 	}
 	stageTasks, err := t.loadStageTasks(ctx, boardID)
 	if err != nil {
 		t.logger.Warn("task tracking: could not load the suspended run's tasks; resuming untracked",
 			zap.String("board_id", boardID), zap.Error(err))
-		return t.inner.ResumeWorkflow(ctx, pattern, ckpt, decision)
+		return t.inner.resumeUntracked(ctx, pattern, ckpt, decision)
 	}
 
 	gate := ckpt.GetPendingGate()
@@ -349,7 +378,7 @@ func (t *TaskTrackedOrchestrator) ResumeWorkflow(
 		})
 	}
 
-	result, runErr := t.inner.ResumeWorkflow(context.WithValue(ctx, taskTrackingKey{}, true), pattern, ckpt, decision)
+	result, runErr := t.inner.resumeUntracked(ctx, pattern, ckpt, decision)
 
 	// Settle against fresh rows: the steps above changed statuses.
 	if fresh, err := t.loadStageTasks(ctx, boardID); err == nil {

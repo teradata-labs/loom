@@ -2272,7 +2272,7 @@
     },
     "/v1/sessions/{sessionId}:compact": {
       "post": {
-        "summary": "CompactSession compacts a session's context on request, between turns:\nolder tool results become re-fetchable stubs and older turns fold into the\nrunning summary, while the system prompt, the summary and the newest\nkeep_turns turns stay verbatim. Folding makes an LLM call. Refused while a\nturn runs on the session (ABORTED) or while it waits for a human decision\n(FAILED_PRECONDITION); UNAVAILABLE when no summary could be produced or the\nresult could not be saved, in which case history is unchanged.",
+        "summary": "CompactSession compacts a session's context on request, between turns:\nolder turns fold into the running summary, while the system prompt, the\nsummary and the newest keep_turns turns stay verbatim. It folds only; no\ntool result is stubbed. Folding makes an LLM call, and it never drops a\nturn without a summary. Refused while a turn runs on the session (ABORTED)\nor while it waits for a human decision (FAILED_PRECONDITION); UNAVAILABLE\nwhen no summary could be produced, the result could not be saved, or the\nsession store cannot load the caller's own session or cannot answer at\nall; in each case history is unchanged. A session that is missing or\nanother user's is NOT_FOUND, with no difference between the two.",
         "operationId": "LoomService_CompactSession",
         "responses": {
           "200": {
@@ -2312,7 +2312,7 @@
     },
     "/v1/sessions/{sessionId}:resolveExecutionGap": {
       "post": {
-        "summary": "ResolveExecutionGap records an operator's finding for the tool call that\nResumeSession reported as an execution gap, so ResumeSession can continue\nthe turn.",
+        "summary": "ResolveExecutionGap records an operator's finding for the tool call that\nResumeSession reported as an execution gap, so ResumeSession can continue\nthe turn. A session that is missing or another user's is NOT_FOUND, with\nno difference between the two. UNAVAILABLE when the session store cannot\nload the caller's own session, or cannot answer at all.",
         "description": "The recorded result is the caller's assertion, not tool output, but the\nagent treats it as real tool output. It is stored marked as manually\nresolved with the caller's user id. Any caller who can open the session may\ncall this; there is no operator-only role. Do not expose it to session\nowners you would not trust to set a tool's result.",
         "operationId": "LoomService_ResolveExecutionGap",
         "responses": {
@@ -2353,7 +2353,7 @@
     },
     "/v1/sessions/{sessionId}:resume": {
       "post": {
-        "summary": "ResumeSession finishes a conversation turn that a crash interrupted, using\nthe durable execution log (execution_log.enabled must have been on while\nthe turn ran). Calls recorded as complete are backfilled from the log,\ncalls never started are dispatched, and the turn's reply is produced. A\ncall whose outcome is unknown is reported as an execution gap, to be\nsettled with ResolveExecutionGap before resuming again.",
+        "summary": "ResumeSession finishes a conversation turn that a crash interrupted, using\nthe durable execution log (execution_log.enabled must have been on while\nthe turn ran). Calls recorded as complete are backfilled from the log,\ncalls never started are dispatched, and the turn's reply is produced. A\ncall whose outcome is unknown is reported as an execution gap, to be\nsettled with ResolveExecutionGap before resuming again. A session that is\nmissing or another user's is NOT_FOUND, with no difference between the\ntwo. UNAVAILABLE when the session store cannot load the caller's own\nsession, or cannot answer at all (retry once it answers).",
         "operationId": "LoomService_ResumeSession",
         "responses": {
           "200": {
@@ -2980,6 +2980,7 @@
     "/v1/weave": {
       "post": {
         "summary": "Weave executes a user query by selecting patterns, executing tools,\nand weaving LLM intelligence with domain knowledge.",
+        "description": "With a session_id, the session is resolved for the caller before an\nagent is selected. An id the session store does not have starts a new\nsession. A session of another user is NOT_FOUND. UNAVAILABLE when the\nsession store cannot load the caller's own session, or cannot answer at\nall: no turn runs and nothing is stored, so retry once the store\nanswers.",
         "operationId": "LoomService_Weave",
         "responses": {
           "200": {
@@ -3013,7 +3014,7 @@
     },
     "/v1/weave:stream": {
       "post": {
-        "summary": "StreamWeave executes a query and streams incremental progress updates.",
+        "summary": "StreamWeave executes a query and streams incremental progress updates.\nIt resolves a session_id as Weave does, with the same NOT_FOUND and\nUNAVAILABLE statuses.",
         "operationId": "LoomService_StreamWeave",
         "responses": {
           "200": {
@@ -4841,7 +4842,7 @@
         "turnsKept": {
           "type": "integer",
           "format": "int32",
-          "description": "Newest turns left verbatim."
+          "description": "Newest turns left verbatim. A long region is folded in chunks; when a\nlater chunk cannot be summarized or saved, the earlier chunks stay folded\nand this counts every turn still verbatim, which can be more than\nkeep_turns. The call still succeeds."
         },
         "tokensBefore": {
           "type": "string",
@@ -5813,10 +5814,11 @@
         "EXECUTION_STAGE_GUARDRAIL_CHECK",
         "EXECUTION_STAGE_SELF_CORRECTION",
         "EXECUTION_STAGE_COMPLETED",
-        "EXECUTION_STAGE_FAILED"
+        "EXECUTION_STAGE_FAILED",
+        "EXECUTION_STAGE_CONTEXT_FOLD"
       ],
       "default": "EXECUTION_STAGE_UNSPECIFIED",
-      "description": "ExecutionStage enum for tracking progress.\n\n - EXECUTION_STAGE_HUMAN_IN_THE_LOOP: Waiting for human response"
+      "description": "ExecutionStage enum for tracking progress.\n\n - EXECUTION_STAGE_HUMAN_IN_THE_LOOP: Waiting for human response\n - EXECUTION_STAGE_CONTEXT_FOLD: The agent folded its context during the turn: the settled past is now a\nsummary. One message is sent for each fold the turn commits, when it\ncommits: a fold the agent made at the start mark, or a relief pass after\nthe provider refused a prompt as too long. message gives the fold's\nnumber in the turn and the estimated context size after it. The turn goes\non with the next stage. A compaction the caller asks for (CompactSession)\nis not part of a turn and sends no message."
     },
     "v1ForkJoinPattern": {
       "type": "object",
@@ -6395,7 +6397,7 @@
         "maxModelContextTokens": {
           "type": "integer",
           "format": "int32",
-          "description": "The context window the model is served with, when it is below the\nmodel's listed window: a vLLM --max-model-len, a TGI --max-total-tokens,\nan Ollama num_ctx. A step whose results together would exceed it, less\nthe reply reservation, has them replaced before the send. Taken as given,\nabove or below the listing. If not set, the model's listed window is the\nlimit, on every provider."
+          "description": "The context window the model is served with, when it is below the\nmodel's listed window: a vLLM --max-model-len, a TGI --max-total-tokens,\nan Ollama num_ctx. A step whose results together would exceed it, less\nthe reply reservation, has them replaced before the send. Taken as given,\nabove or below the listing. If not set, the model's listed window is the\nlimit, on every provider. On compressor_llm it is the compressor model's\nserved window: a fold sends the compressor no more than it, less the\ncompressor's max_tokens, and chunks a larger region. It applies to the\nconfigured model only, not to a model set by a runtime switch."
         },
         "gatewayRouting": {
           "$ref": "#/definitions/v1LLMGatewayRouting",
@@ -7331,6 +7333,15 @@
           "type": "integer",
           "format": "int32",
           "description": "Recent turns a fold keeps, counting user messages and assistant steps\nalike; the fold summarises everything before them. It is also the top rung\nof the pressure ladder. 0 means the default, 16."
+        },
+        "maxFailedFoldRounds": {
+          "type": "integer",
+          "format": "int32",
+          "description": "In-loop fold rounds that may fail in one turn before the fold stops\narming for the rest of it. A round fails when two replies in a row are not\na usable summary; each failed round costs two full-context calls. Unset\nmeans 1. 0 means never stop (a model that cannot fold then spends most of\nits loop passes on the ask). A new turn arms the fold again."
+        },
+        "disableAutoFold": {
+          "type": "boolean",
+          "description": "Turns the automatic fold off for this agent. The default, false, keeps it\non, so a config that does not set the field behaves as before.\n\nWhen true, loom does not fold on its own: the turn does not ask the model\nfor a fold when the estimate reaches critical_threshold_percent, and a\nprompt the provider refuses as too long gets no relief pass. The turn\nthen ends with the recoverable context_exhausted error, unless the step\nin flight has results: those are replaced with a note and sent once more.\nmax_failed_fold_rounds has no effect then: no fold is asked for.\n\nIt does not change the step check that keeps one step's results inside\nthe provider's window, a compaction the caller asks for (CompactSession),\nor how a session that already holds folds is loaded."
         }
       },
       "title": "MemoryCompressionConfig defines conversation history compression behavior"
@@ -10972,7 +10983,7 @@
         "progress": {
           "type": "integer",
           "format": "int32",
-          "title": "Progress percentage (0-100)"
+          "description": "Progress percentage (0-100). Each stage has its own figures inside that\nrange, and a stage a turn repeats is held at the top of its band: LLM\ngeneration at 40 and tool execution at 80, however long the turn runs.\nThe one value outside the range is -1, on the \"Still executing\" message a\nlong tool call sends every 10 seconds: it means that no figure is known."
         },
         "message": {
           "type": "string",
@@ -11065,7 +11076,7 @@
         "toolCallIndex": {
           "type": "integer",
           "format": "int32",
-          "description": "The provider's stream index for this tool call (when\nis_tool_input_stream). OpenAI-compatible providers (OpenAI, Azure,\nLiteLLM, Mistral, HuggingFace) return their tool calls in stream index\norder, so the index is monotonic with position but not necessarily equal\nto it: the OpenAI client (and so LiteLLM, Mistral and HuggingFace) drops\nan incomplete call with no id or name, and later calls keep their stream\nindex while shifting position. The Azure OpenAI client keeps such a\ncall, with whichever of id and name is missing left empty. Match a\nprogress event to its tool-started event\nby tool_call_id. On providers that deliver calls in order (Anthropic,\nBedrock, Gemini, Ollama) the index matches position when nothing is\ndropped. Gemini repeats the function name in tool_call_id, so two\nparallel calls to the same tool share an ID and only this index tells\nthem apart. The agent's throttling keys on the same index, so events for\none call never interleave with another's. A bare activity pulse (no\ntool_call_id, no tool_name, 0 bytes) carries index 0 without being call\n0; skip pulses."
+          "description": "The provider's stream index for this tool call (when\nis_tool_input_stream). OpenAI-compatible providers (OpenAI, Azure,\nLiteLLM, Mistral, HuggingFace) return their tool calls in stream index\norder, so the index is monotonic with position but not necessarily equal\nto it: the OpenAI client (and so LiteLLM, Mistral and HuggingFace) drops\nan incomplete call with no id or name, and later calls keep their stream\nindex while shifting position. The Azure OpenAI client keeps such a\ncall, with whichever of id and name is missing left empty. Match a\nprogress event to its tool-started event\nby tool_call_id. On providers that deliver calls in order (Anthropic,\nBedrock, Gemini, Ollama) the index matches position when nothing is\ndropped. The Gemini client makes the tool_call_id of every call, and\nthe Ollama client makes one for a call that Ollama returns without an\nid (\"loomcall_\" and 24 hex characters); a made id is not repeated. Every\nother tool_call_id is the provider's id, passed through unchecked, so\nit is as unique as the provider makes it. Two parallel calls to the\nsame tool differ in this index on every provider, and in tool_call_id\nwhere the ids are unique. The index is still what orders the\ncalls of a response, and what identifies a call whose id has not\narrived yet (an OpenAI-compatible proxy can send arguments before the\nid). The agent's throttling keys on the same index, so events for\none call never interleave with another's. A session stored before\nGemini calls had their own ids holds the function name as the id of\neach of its Gemini calls. A bare activity pulse (no\ntool_call_id, no tool_name, 0 bytes) carries index 0 without being call\n0; skip pulses."
         }
       },
       "description": "WeaveProgress streams incremental updates during execution."
