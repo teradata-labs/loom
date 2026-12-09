@@ -138,8 +138,7 @@ const skillPlanDeferredNote = "[hygiene] deferred at the end of the turn: the tu
 // while the skill's idempotent emitter hands the same rows back when the skill
 // runs again in the session.
 //
-// A BLOCKED step is waiting on someone and is left as it is, unless deferring
-// its predecessor released it (a legacy auto-block); then it is deferred too.
+// A BLOCKED step is waiting on someone and is left as it is.
 func (a *Agent) settleSkillPlan(ctx context.Context, report *hygiene.Report) *hygiene.EnforcementOutcome {
 	outcome := &hygiene.EnforcementOutcome{
 		Policy:           report.Policy,
@@ -149,29 +148,11 @@ func (a *Agent) settleSkillPlan(ctx context.Context, report *hygiene.Report) *hy
 	if a.taskManager == nil {
 		return outcome
 	}
-	var blocked []hygiene.Violation
 	for _, v := range report.Violations {
-		if v.Task == nil {
-			continue
-		}
-		if v.Kind == hygiene.ViolationBlockedNoHITL {
-			blocked = append(blocked, v)
+		if v.Task == nil || v.Kind == hygiene.ViolationBlockedNoHITL {
 			continue
 		}
 		if a.deferSkillStep(ctx, v.Task, v.SkillName) {
-			outcome.Resolved++
-		}
-	}
-	for _, v := range blocked {
-		current, err := a.taskManager.GetTask(ctx, v.Task.ID)
-		if err != nil || current == nil {
-			continue
-		}
-		if current.Status != loomv1.TaskStatus_TASK_STATUS_OPEN &&
-			current.Status != loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS {
-			continue
-		}
-		if a.deferSkillStep(ctx, current, v.SkillName) {
 			outcome.Resolved++
 		}
 	}
