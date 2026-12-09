@@ -218,6 +218,18 @@ func TestRegisterYAMLBuiltinTools_SkipsLuaTools(t *testing.T) {
 	assert.False(t, hasTool(ag, agent.RunLuaToolName))
 }
 
+// The weaver lists task_board, which the task board subsystem wires
+// (memory.task_board.enabled), so every boot logged "Unknown builtin tool"
+// for it. graph_memory is wired the same way, through its store.
+func TestRegisterYAMLBuiltinTools_SkipsSubsystemTools(t *testing.T) {
+	withViperMinimalMode(t, false, false)
+	core, logs := observer.New(zapcore.DebugLevel)
+	ag := agent.NewAgent(nil, nil)
+	registerYAMLBuiltinTools(ag, newCfg("task_board", "graph_memory"), nil, zap.New(core), "  ", "agent_management")
+	assert.Empty(t, logs.FilterMessage("  Unknown builtin tool").All())
+	assert.Len(t, logs.FilterMessage("  YAML lists subsystem-wired tool; skipping YAML registration").All(), 2)
+}
+
 // The switch is reachable from the environment, as the config docs say.
 func TestLuaTools_EnvSwitch(t *testing.T) {
 	viper.Reset()

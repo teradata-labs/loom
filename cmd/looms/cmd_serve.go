@@ -174,7 +174,8 @@ func builtinToolsToSuppress() []string {
 //     auto path, the YAML mention IS honoured (fall through and register).
 //
 //  2. otherMechanismTools — wired through their own subsystems (memory/swap,
-//     communication, presentation, UI app, visualization, HITL). They cannot
+//     communication, presentation, UI app, visualization, HITL, task board,
+//     graph memory). They cannot
 //     be constructed from builtin.ByName alone because they need subsystem
 //     references. The YAML mention is metadata only; logged at debug so the
 //     skip is traceable rather than silent.
@@ -221,6 +222,8 @@ func registerYAMLBuiltinTools(
 		"contact_human":                   "HITL store (registerContactHumanFromYAML)",
 		"run_lua":                         "Lua subsystem (tools.lua.enabled, registerLuaTools)",
 		"manage_lua_scripts":              "Lua subsystem (saved scripts; not available yet)",
+		"task_board":                      "task board (memory.task_board.enabled; Agent.checkAndRegisterTaskBoardTool)",
+		"graph_memory":                    "graph memory store (WithGraphMemoryStore)",
 	}
 
 	logger.Info(indent+"Registering builtin tools", zap.Int("count", len(cfg.Tools.Builtin)))
