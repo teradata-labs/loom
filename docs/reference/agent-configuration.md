@@ -34,6 +34,7 @@ definitions (in `looms.yaml`) and the **standalone agent YAML** files loaded by 
   - [Ephemeral Agents](#ephemeral-agents)
   - [Backend (Inline or Path)](#backend-inline-or-path)
 - [Server-Level Agent Configuration](#server-level-agent-configuration)
+- [Execution Log](#execution-log)
 - [LLM Providers](#llm-providers)
 - [Backend Types](#backend-types)
 - [Environment Variable Expansion](#environment-variable-expansion)
@@ -784,6 +785,34 @@ agents:
         provider: anthropic
         anthropic_model: claude-sonnet-4-5-20250929
 ```
+
+---
+
+## Execution Log
+
+Server-level setting in `looms.yaml` (`execution_log`). While on, every agent
+built by `looms serve` records an event before and after every LLM call and
+every tool call, so a crashed turn can be finished with
+`loom sessions resume`. Events of finished turns are deleted once the reply is
+saved.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `bool` | `false` | Record write-ahead execution events for crash resume. Requires a storage backend with execution-log support (SQLite or Postgres); the server exits at startup otherwise, and turns that ran with it off are refused, not resumed. |
+| `unknown_outcome` | `string` | `stop` | What a resume does with a call whose intent is recorded but whose result is not: `stop` ends with an execution gap for an operator to settle with `loom sessions resolve-gap`; `fail` records the call as failed with "outcome unknown" and lets the turn go on, for agents nobody is watching. Anything else stops `looms serve` at startup. |
+
+```yaml
+# looms.yaml
+execution_log:
+  enabled: true
+  # "stop" (the default) reports an execution gap for an operator to resolve;
+  # "fail" records the call as failed with "outcome unknown" and lets the turn
+  # go on.
+  unknown_outcome: stop
+```
+
+See the [Crash Resume guide](../guides/crash-resume.md) for what resume does
+with a recorded turn.
 
 ---
 
