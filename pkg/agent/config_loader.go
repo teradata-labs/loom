@@ -831,7 +831,7 @@ func convertK8sToLegacy(k8s *K8sStyleAgentConfig) AgentConfigYAML {
 		if builtin, ok := tools["builtin"].([]interface{}); ok {
 			for _, b := range builtin {
 				if builtinStr, ok := b.(string); ok {
-					legacy.Agent.Tools.Builtin = append(legacy.Agent.Tools.Builtin, builtinStr)
+					addToolName(&legacy.Agent.Tools, builtinStr)
 				}
 			}
 		}
@@ -848,10 +848,11 @@ func convertK8sToLegacy(k8s *K8sStyleAgentConfig) AgentConfigYAML {
 			}
 		}
 	case []interface{}:
-		// New simplified format - array of tool names (assume builtin)
+		// New simplified format - array of tool names: builtin names, and
+		// "server:tool" MCP references (see addToolName)
 		for _, tool := range tools {
 			if toolStr, ok := tool.(string); ok {
-				legacy.Agent.Tools.Builtin = append(legacy.Agent.Tools.Builtin, toolStr)
+				addToolName(&legacy.Agent.Tools, toolStr)
 			}
 		}
 	}
@@ -2691,4 +2692,26 @@ func LoadWorkflowCoordinator(path string, llmProvider LLMProvider) (*loomv1.Agen
 	}
 
 	return nil, fmt.Errorf("no coordinator found in workflow")
+}
+
+// addToolName files one tool name from an agent's tool list. A name of the
+// form "server:tool" is an MCP reference (the convention agent_management
+// validates against) and joins that server's MCP entry, so the tool is
+// registered when the agent is built; "server:*" asks for all of the server's
+// tools. Any other name is a builtin. Before this, MCP references in a flat
+// list landed in Builtin, matched no builtin, and the agent reached them only
+// through tool_search, one extra model call per fresh session.
+func addToolName(tools *ToolsConfigYAML, name string) {
+	server, tool, ok := strings.Cut(name, ":")
+	if !ok || server == "" || tool == "" {
+		tools.Builtin = append(tools.Builtin, name)
+		return
+	}
+	for i := range tools.MCP {
+		if tools.MCP[i].Server == server {
+			tools.MCP[i].Tools = append(tools.MCP[i].Tools, tool)
+			return
+		}
+	}
+	tools.MCP = append(tools.MCP, MCPToolConfigYAML{Server: server, Tools: []string{tool}})
 }

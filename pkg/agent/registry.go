@@ -2052,20 +2052,21 @@ func (r *Registry) registerMCPTools(ctx context.Context, agent *Agent, mcpConfig
 		if shouldRegisterAll {
 			// Register all tools from server
 			if err := agent.RegisterMCPServer(ctx, r.mcpMgr, mcpConfig.Server); err != nil {
-				r.logger.Error("Failed to register MCP server",
+				// A server that is down or not configured yet must not stop
+				// the agent from loading; its tools stay reachable through
+				// tool_search once the server is up.
+				r.logger.Warn("MCP server tools not registered; agent loads without them",
 					zap.String("server", mcpConfig.Server),
 					zap.Error(err))
-				return err
 			}
 		} else {
 			// Register specific tools
 			for _, toolName := range mcpConfig.Tools {
 				if err := agent.RegisterMCPTool(ctx, r.mcpMgr, mcpConfig.Server, toolName); err != nil {
-					r.logger.Error("Failed to register MCP tool",
+					r.logger.Warn("MCP tool not registered; agent loads without it",
 						zap.String("server", mcpConfig.Server),
 						zap.String("tool", toolName),
 						zap.Error(err))
-					return err
 				}
 			}
 		}
