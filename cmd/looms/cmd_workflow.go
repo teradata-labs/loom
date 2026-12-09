@@ -1006,6 +1006,21 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 	return rt, nil
 }
 
+// sqliteBackendAt is whether the storage backend built from cfg is the SQLite
+// file at dbPath. Both are open by the time it is asked, so both files exist.
+func sqliteBackendAt(cfg *loomv1.StorageConfig, dbPath string) bool {
+	if cfg.GetBackend() != loomv1.StorageBackendType_STORAGE_BACKEND_TYPE_SQLITE {
+		return false
+	}
+	backendPath := cfg.GetSqlite().GetPath()
+	if backendPath == "" {
+		backendPath = filepath.Join(loomconfig.GetLoomDataDir(), "loom.db")
+	}
+	a, errA := os.Stat(backendPath)
+	b, errB := os.Stat(dbPath)
+	return errA == nil && errB == nil && os.SameFile(a, b)
+}
+
 // startOrchestrator creates the LLM provider, session store, agent registry,
 // communication infrastructure and orchestrator for the pattern, then creates
 // and registers every referenced agent with the standard auto-injected tools.
@@ -1063,25 +1078,14 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		mcpManager = mcpMgr.GetManager()
 	}
 
-	registry, err := agent.NewRegistry(workflowRegistryConfig(agent.RegistryConfig{
-		ConfigDir:    configDir,
-		DBPath:       dbPath,
-		MCPManager:   mcpManager,
-		LLMProvider:  llmProvider,
-		Logger:       logger,
-		Tracer:       tracer,
-		SessionStore: sessionStore,
-	}, config))
-	if err != nil {
-		return fmt.Errorf("failed to create agent registry: %w", err)
-	}
-	rt.registry = registry
-
-	// Decision-layer shadow store: the same storage backend `looms serve`
-	// uses, so shadow rows from workflow runs land where `loom decision
-	// report` reads. Without this an agent's decision layer would evaluate
-	// and trace its comparisons but persist none of them.
-	if storageBackend, sbErr := backend.NewStorageBackend(context.Background(), config.BuildProtoStorageConfig(), tracer); sbErr != nil {
+	// The same storage backend `looms serve` uses: its decision shadow store
+	// is where `loom decision report` reads, and with session_lease.enabled
+	// its session lease is the lock that keeps a workflow turn and a served
+	// turn on one session from running together. Without the backend shadow
+	// rows are not persisted, and that is said once.
+	storageConfig := config.BuildProtoStorageConfig()
+	storageBackend, sbErr := openWorkflowBackend(context.Background(), storageConfig, tracer)
+	if sbErr != nil {
 		logger.Warn("Storage backend unavailable; decision shadow rows will not be persisted", zap.Error(sbErr))
 	} else {
 		rt.closers = append(rt.closers, func() { _ = storageBackend.Close() })
@@ -1090,6 +1094,30 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		if mErr := storageBackend.Migrate(context.Background()); mErr != nil {
 			logger.Warn("Storage migration failed; decision shadow rows may not be persisted", zap.Error(mErr))
 		}
+	}
+	// Opt-in (session_lease.enabled). Asked for and not to be had, the
+	// workflow still runs, unlocked, and says so.
+	sessionLeases, leaseErr := workflowLeaseStore(context.Background(), config, storageConfig, storageBackend, dbPath)
+	if leaseErr != nil {
+		logger.Warn("session_lease.enabled is set, but the session lease is not available; turns run unlocked", zap.Error(leaseErr))
+	}
+
+	registry, err := agent.NewRegistry(workflowRegistryConfig(agent.RegistryConfig{
+		ConfigDir:         configDir,
+		DBPath:            dbPath,
+		MCPManager:        mcpManager,
+		LLMProvider:       llmProvider,
+		Logger:            logger,
+		Tracer:            tracer,
+		SessionStore:      sessionStore,
+		SessionLeaseStore: sessionLeases,
+	}, config))
+	if err != nil {
+		return fmt.Errorf("failed to create agent registry: %w", err)
+	}
+	rt.registry = registry
+
+	if storageBackend != nil {
 		if dsp, ok := storageBackend.(backend.DecisionShadowProvider); ok {
 			registry.SetDecisionShadowStore(dsp.DecisionShadowStore())
 		}
@@ -1749,4 +1777,16 @@ func extractMetadata(path string) *struct {
 		Name:        config.Metadata.Name,
 		Description: config.Metadata.Description,
 	}
+}
+
+// openWorkflowBackend opens the storage backend `looms workflow run` uses.
+// A backend that cannot be opened comes back as a nil interface, so the
+// caller's `!= nil` holds: NewStorageBackend's own error return can carry a
+// nil *SQLiteBackend, which is not == nil and panics on its first call.
+func openWorkflowBackend(ctx context.Context, cfg *loomv1.StorageConfig, tracer observability.Tracer) (backend.StorageBackend, error) {
+	sb, err := backend.NewStorageBackend(ctx, cfg, tracer)
+	if err != nil {
+		return nil, err
+	}
+	return sb, nil
 }

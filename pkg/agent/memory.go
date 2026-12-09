@@ -56,6 +56,9 @@ func (f MemoryObserverFunc) OnMessageAdded(agentID string, sessionID string, msg
 type Memory struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session
+	// turnsSeen is, per session held in sessions, how many turns it had when
+	// this object's copy was last current (session_turns.go).
+	turnsSeen map[string]int64
 	// reloadPending holds the ids of cached sessions that were created empty
 	// because the store failed to load them. The next ReloadPendingSession
 	// call (a turn start, under the session lease) retries the load instead
@@ -101,6 +104,7 @@ type Memory struct {
 	// the restore walk calls these to reconstruct a session's runtime state
 	// from its durable messages. nil hooks disable the corresponding re-fire.
 	restoreActivateSkill func(sessionID, skillName string) // re-activate a loaded skill + wire its required tools
+	restoreResetSkills   func(sessionID string)            // clear a session's active skills before the re-fire rebuilds them
 
 	// Per-mutation debug carrier, forwarded to each SegmentedMemory this manager
 	// builds and read by the restore re-fire pass. nil or off is a no-op.
@@ -399,6 +403,18 @@ func (m *Memory) SetRestoreReFireHooks(activateSkill func(sessionID, skillName s
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.restoreActivateSkill = activateSkill
+}
+
+// SetRestoreSkillResetHook wires the callback the restore replay calls before
+// it re-fires a session's load markers: resetSkills clears the session's
+// active skills. Active skills are a function of the live history, so a reload
+// rebuilds them rather than adding to what an earlier copy left: a skill whose
+// load was undone does not survive. With no hook set the replay only adds, as
+// it did before the hook existed.
+func (m *Memory) SetRestoreSkillResetHook(resetSkills func(sessionID string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.restoreResetSkills = resetSkills
 }
 
 // SetContextDebug injects the per-mutation debug carrier. It is forwarded to
@@ -707,6 +723,7 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 			var restoreSnapshot []Message
 			var replayInto *SegmentedMemory
 			var activateSkill func(sessionID, skillName string)
+			var resetSkills func(sessionID string)
 			if needsReplay {
 				if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok {
 					replayInto = segMem
@@ -714,6 +731,7 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 				restoreSnapshot = make([]Message, len(session.Messages))
 				copy(restoreSnapshot, session.Messages)
 				activateSkill = m.restoreActivateSkill
+				resetSkills = m.restoreResetSkills
 			}
 			m.sessions[sessionID] = session
 			m.mu.Unlock()
@@ -724,7 +742,12 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 			}
 
 			// Restore re-fire runs after replay and outside the lock,
-			// reconstructing skill activations from the durable snapshot.
+			// reconstructing skill activations from the durable snapshot:
+			// first cleared, so a skill whose load is no longer in the live
+			// history (an undone turn) is not kept from an earlier copy.
+			if resetSkills != nil {
+				resetSkills(sessionID)
+			}
 			if activateSkill != nil {
 				m.reFireOnRestore(sessionID, restoreSnapshot, activateSkill, ctxDebug)
 			}
@@ -1038,9 +1061,9 @@ func (m *Memory) loadSummary(ctx context.Context, store SessionStorage, sessionI
 	}
 }
 
-// newestFold is a session's newest summary version: rows are {"n","text"}
-// JSON under snapshot_type='fold', and the newest is max(n). n is 0 when the
-// session never folded.
+// newestFold is a session's newest summary version: rows are FoldRecord JSON
+// (fold_record.go) under snapshot_type='fold', and the newest is max(n). n is
+// 0 when the session never folded.
 func newestFold(ctx context.Context, store SessionStorage, sessionID string) (int, string, error) {
 	snapshots, err := store.LoadMemorySnapshots(ctx, sessionID, "fold", 0)
 	if err != nil {
@@ -1179,9 +1202,44 @@ func (m *Memory) DeleteSession(sessionID string) {
 	defer m.mu.Unlock()
 
 	delete(m.sessions, sessionID)
+	delete(m.turnsSeen, sessionID)
 	delete(m.turnPayloads, sessionID)
 	delete(m.reloadPending, sessionID)
 	delete(m.rowPending, sessionID)
+}
+
+// staleCopy is whether this object holds a copy of a session that may be
+// older than the session: one from a number of turns other than the
+// session's own, or one whose number it never saw.
+//
+// A stand-in for a session the store failed to load (reloadPending) is not a
+// copy of the session, so it is never stale: the turn holder replaces it with
+// the stored session (ReloadPendingSession), which loads outside this lock.
+// Dropped here, the turn would load it as a session never seen, which
+// getOrCreate does under the lock, and a store slow to fail would stall every
+// other session of the agent for the whole load.
+func (m *Memory) staleCopy(sessionID string, turns int64) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, held := m.sessions[sessionID]; !held {
+		return false
+	}
+	if m.reloadPending[sessionID] {
+		return false
+	}
+	seen, known := m.turnsSeen[sessionID]
+	return !known || seen != turns
+}
+
+// sawTurns records that this object's copy of a session is current as of a
+// number of turns.
+func (m *Memory) sawTurns(sessionID string, turns int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.turnsSeen == nil {
+		m.turnsSeen = map[string]int64{}
+	}
+	m.turnsSeen[sessionID] = turns
 }
 
 // ListSessions returns all active sessions.
@@ -1211,6 +1269,7 @@ func (m *Memory) ClearAll() {
 	defer m.mu.Unlock()
 
 	m.sessions = make(map[string]*Session)
+	m.turnsSeen = nil
 	m.turnPayloads = nil
 }
 

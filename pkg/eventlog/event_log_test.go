@@ -53,6 +53,8 @@ func (f *fakeEventLogStore) PruneStepsBefore(ctx context.Context, sessionID stri
 	return nil
 }
 
+// The fake has no SessionLeaseHolder: a store written against EventLogStore
+// before SessionLeaseInspector existed still satisfies it.
 var _ EventLogStore = (*fakeEventLogStore)(nil)
 
 // The lease must outlive several renewal intervals (TTL/3) so one slow

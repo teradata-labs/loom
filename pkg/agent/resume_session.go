@@ -178,6 +178,12 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// decision, so the turn just continues, exactly like ResumeChat. (The
 	// batch's step may already be pruned, since its rows are durable.)
 	if len(rowless) == 0 {
+		// A batch a tool ended has no reply to wait for: that turn finished
+		// when the tool ended it, and there is nothing to resume.
+		if batchEndedBy(sess) != "" {
+			span.AddEvent("resume_session.turn_ended", nil)
+			return nil, ErrNothingParked
+		}
 		span.AddEvent("resume_session.batch_complete", nil)
 		return a.finishResumedTurn(ctx, agentCtx, sess, handleCollector, &parkedAgain)
 	}
@@ -287,7 +293,13 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// ResumeChat. dispatchOneCall fills st.errTexts on every path that shares
 	// it, so without this drain a crash-resumed batch's failures would collect
 	// lesson evidence and silently drop it before the model's retry turn.
-	if len(st.errTexts) > 0 {
+	// A batch that ended the turn (EndsTurnKey), whether the call ran now or
+	// before the crash, has no retry to deliver a lesson to, as in the loop.
+	endedBy := st.endedBy
+	if endedBy == "" {
+		endedBy = batchEndedBy(sess)
+	}
+	if len(st.errTexts) > 0 && endedBy == "" {
 		a.injectErrorLessons(agentCtx, sess, st.errTexts)
 	}
 
@@ -295,6 +307,26 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// dispatched), so the step carries no further replay value once its rows
 	// are durable.
 	a.pruneStepIfResolved(ctx, sessionID, step, !st.rowNotPersisted)
+
+	// A call of the batch that ended the turn ends it here, as on the parked
+	// path: the model is not asked for anything more, and the turn's words
+	// are the ones said with the batch.
+	if endedBy != "" {
+		span.AddEvent("resume_session.turn_ended", map[string]interface{}{"ended_by": endedBy})
+		response := &Response{
+			Content: batch.Content,
+			Metadata: map[string]interface{}{
+				"turns":           0,
+				"tool_executions": len(rowless),
+				"ended_by":        endedBy,
+			},
+		}
+		a.pruneFinishedTurn(ctx, sessionID, false)
+		if perr := a.memory.PersistSession(ctx, sess); perr != nil {
+			zap.L().Warn("failed to persist session after resume", zap.String("session_id", sessionID), zap.Error(perr))
+		}
+		return response, nil
+	}
 
 	return a.finishResumedTurn(ctx, agentCtx, sess, handleCollector, &parkedAgain)
 }
@@ -321,26 +353,39 @@ func (a *Agent) finishResumedTurn(ctx context.Context, agentCtx *agentContext, s
 	// runConversationLoop never appends its own final assistant message, so
 	// every caller must (as Chat and ResumeChat do). Without it the batch
 	// never reaches a terminal state and a second resume would re-run the loop.
-	row := response.rowUsage() // the final call's usage, with what the turn left unbilled
-	_, replyPersisted := a.appendMessage(ctx, sess, Message{
-		Role:              "assistant",
-		Content:           response.Content,
-		AgentID:           a.id,
-		Timestamp:         time.Now(),
-		TokenCount:        row.TotalTokens,
-		CostUSD:           row.CostUSD,
-		InputTokens:       row.InputTokens,
-		OutputTokens:      row.OutputTokens,
-		CacheReadTokens:   row.CacheReadInputTokens,
-		CacheCreateTokens: row.CacheCreationInputTokens,
+	// A turn a tool ended is the exception on every path: it has no final
+	// call, its words and its cost were stored with the call that ended it,
+	// and that step was pruned when its rows proved durable. It writes no
+	// reply row, so no cost is moved.
+	replyPersisted := false
+	if _, ended := response.Metadata["ended_by"]; !ended {
+		row := response.rowUsage() // the final call's usage, with what the turn left unbilled
+		// The closing row of a resumed turn keeps what the closing row of an
+		// uninterrupted turn keeps (Chat): the thinking text of the reply it
+		// was made from, and why the provider ended it.
+		stopReason, _ := response.Metadata["stop_reason"].(string)
+		_, replyPersisted = a.appendMessage(ctx, sess, Message{
+			Role:              "assistant",
+			Content:           response.Content,
+			Thinking:          response.Thinking,
+			StopReason:        stopReason,
+			AgentID:           a.id,
+			Timestamp:         time.Now(),
+			TokenCount:        row.TotalTokens,
+			CostUSD:           row.CostUSD,
+			InputTokens:       row.InputTokens,
+			OutputTokens:      row.OutputTokens,
+			CacheReadTokens:   row.CacheReadInputTokens,
+			CacheCreateTokens: row.CacheCreationInputTokens,
 
-		CacheCreate1hTokens: row.CacheCreation1hInputTokens,
-		CacheCreate5mTokens: row.CacheCreation5mInputTokens,
-		ThinkingTokens:      row.ThinkingTokens,
-		Effort:              row.Effort,
-	}, false)
-	if !replyPersisted {
-		a.moveRefusedRowCost(ctx, sess, row, observability.SpanFromContext(ctx))
+			CacheCreate1hTokens: row.CacheCreation1hInputTokens,
+			CacheCreate5mTokens: row.CacheCreation5mInputTokens,
+			ThinkingTokens:      row.ThinkingTokens,
+			Effort:              row.Effort,
+		}, false)
+		if !replyPersisted {
+			a.moveRefusedRowCost(ctx, sess, row, observability.SpanFromContext(ctx))
+		}
 	}
 	a.pruneFinishedTurn(ctx, sess.ID, replyPersisted)
 

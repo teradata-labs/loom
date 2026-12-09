@@ -377,6 +377,10 @@ storage:
 interrupted, without running a tool call again when its result was recorded.
 See the [Crash Resume Guide](crash-resume.md).
 
+✅ With `session_lease.enabled: true` (off by default), one turn at a time
+runs in a session and a second is refused as busy, without recording
+anything. See [One driver per session](crash-resume.md#one-driver-per-session).
+
 ## Vision and Document Parsing
 
 ✅ Analyze images and parse documents using built-in tools.
