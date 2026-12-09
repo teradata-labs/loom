@@ -30,6 +30,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/catalog"
 	"github.com/teradata-labs/loom/pkg/metaagent"
 	"github.com/teradata-labs/loom/pkg/tui/client"
+	"github.com/teradata-labs/loom/pkg/types"
 )
 
 // sessionAccumulator tracks cumulative cost/token data across turns for a session.
@@ -89,8 +90,8 @@ type AgentResult struct {
 // CostInfo represents cost information.
 type CostInfo struct {
 	TotalCost    float64
-	Estimated    bool // TotalCost includes an estimate
-	InputTokens  int32
+	Estimated    bool  // TotalCost includes an estimate
+	InputTokens  int32 // the whole prompt: uncached input plus the prompt-cache buckets
 	OutputTokens int32
 	Provider     string
 	Model        string
@@ -257,7 +258,7 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 				result.Cost = &CostInfo{
 					TotalCost:    progress.Cost.TotalCostUsd,
 					Estimated:    progress.Cost.LlmCost.GetCostEstimated(),
-					InputTokens:  progress.Cost.LlmCost.GetInputTokens(),
+					InputTokens:  types.SafeInt32FromInt64(client.PromptTokens(progress.Cost.LlmCost)),
 					OutputTokens: progress.Cost.LlmCost.GetOutputTokens(),
 					Provider:     progress.Cost.LlmCost.GetProvider(),
 					Model:        progress.Cost.LlmCost.GetModel(),
@@ -272,7 +273,9 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 				}
 				accum.totalCost += progress.Cost.TotalCostUsd
 				accum.costEstimated = accum.costEstimated || progress.Cost.LlmCost.GetCostEstimated()
-				accum.totalInputTokens += int64(progress.Cost.LlmCost.GetInputTokens())
+				// The whole prompt, cache buckets included: input_tokens alone
+				// left a cached 8K-token prompt counted as 3 tokens.
+				accum.totalInputTokens += client.PromptTokens(progress.Cost.LlmCost)
 				accum.totalOutputTokens += int64(progress.Cost.LlmCost.GetOutputTokens())
 
 				// Snapshot cumulative values under lock

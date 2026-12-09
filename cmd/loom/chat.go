@@ -171,7 +171,7 @@ func stageNotice(progress *loomv1.WeaveProgress) string {
 
 func streamChat(ctx context.Context, c *client.Client, message string) error {
 	var lastMessage string
-	var totalTokens int32
+	var turnLLMCost *loomv1.LLMCost // the turn's tokens, cache buckets included
 	var totalCost float64
 	var costEstimated bool
 	// Track streamed content length so we only print new tokens incrementally
@@ -181,13 +181,14 @@ func streamChat(ctx context.Context, c *client.Client, message string) error {
 	err := c.StreamWeave(ctx, message, sessionID, agentID, func(progress *loomv1.WeaveProgress) {
 		// Capture the turn's cost and tokens from the cost report. (TokenCount
 		// counts streamed chunks, not tokens: printing it showed "Tokens: 1"
-		// for a 13K-token call.)
+		// for a 13K-token call. total_tokens leaves the prompt cache out:
+		// printing it showed "Tokens: 93" next to $0.04.)
 		if progress.Cost != nil && progress.Cost.TotalCostUsd > 0 {
 			totalCost = progress.Cost.TotalCostUsd
 			costEstimated = costEstimated || progress.Cost.GetLlmCost().GetCostEstimated()
 		}
-		if t := progress.GetCost().GetLlmCost().GetTotalTokens(); t > 0 {
-			totalTokens = t
+		if lc := progress.GetCost().GetLlmCost(); client.TurnTokens(lc) > 0 {
+			turnLLMCost = lc
 		}
 
 		// Only show progress if --stream flag is set
@@ -274,13 +275,22 @@ func streamChat(ctx context.Context, c *client.Client, message string) error {
 	}
 
 	// Print cost and token count if available
-	if totalTokens > 0 {
-		if costEstimated {
-			fmt.Fprintf(os.Stderr, "[Cost: $%.6f* | Tokens: %d] (* includes an estimate: a model had no published price)\n", totalCost, totalTokens)
-		} else {
-			fmt.Fprintf(os.Stderr, "[Cost: $%.6f | Tokens: %d]\n", totalCost, totalTokens)
-		}
+	if line := costLine(totalCost, costEstimated, turnLLMCost); line != "" {
+		fmt.Fprintln(os.Stderr, line)
 	}
 
 	return nil
+}
+
+// costLine is the summary loom chat prints after a turn: its cost and every
+// token it used, prompt cache included. Empty when the turn reported no tokens.
+func costLine(cost float64, estimated bool, lc *loomv1.LLMCost) string {
+	tokens := client.FormatTurnTokens(lc)
+	if tokens == "" {
+		return ""
+	}
+	if estimated {
+		return fmt.Sprintf("[Cost: $%.6f* | Tokens: %s] (* includes an estimate: a model had no published price)", cost, tokens)
+	}
+	return fmt.Sprintf("[Cost: $%.6f | Tokens: %s]", cost, tokens)
 }

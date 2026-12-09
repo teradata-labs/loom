@@ -1211,10 +1211,15 @@ message CostInfo {
 // LLMCost tracks token usage and costs.
 message LLMCost {
   // Total tokens used (input + output). Same scope as CostInfo: the whole
-  // turn on a Weave response or a completed WeaveProgress.
+  // turn on a Weave response or a completed WeaveProgress. Like input_tokens
+  // it leaves out the prompt-cache buckets, so with caching on it can be a
+  // small fraction of what the turn sent: the full count is input_tokens +
+  // cache_read_input_tokens + cache_creation_input_tokens + output_tokens.
   int32 total_tokens = 1;
 
-  // Input tokens
+  // Input tokens that were neither read from nor written to the prompt cache
+  // (Anthropic/Bedrock convention; see types.Usage). The whole prompt is
+  // input_tokens + cache_read_input_tokens + cache_creation_input_tokens.
   int32 input_tokens = 2;
 
   // Output tokens

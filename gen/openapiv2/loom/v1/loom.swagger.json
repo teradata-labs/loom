@@ -6424,12 +6424,12 @@
         "totalTokens": {
           "type": "integer",
           "format": "int32",
-          "description": "Total tokens used (input + output). Same scope as CostInfo: the whole\nturn on a Weave response or a completed WeaveProgress."
+          "description": "Total tokens used (input + output). Same scope as CostInfo: the whole\nturn on a Weave response or a completed WeaveProgress. Like input_tokens\nit leaves out the prompt-cache buckets, so with caching on it can be a\nsmall fraction of what the turn sent: the full count is input_tokens +\ncache_read_input_tokens + cache_creation_input_tokens + output_tokens."
         },
         "inputTokens": {
           "type": "integer",
           "format": "int32",
-          "title": "Input tokens"
+          "description": "Input tokens that were neither read from nor written to the prompt cache\n(Anthropic/Bedrock convention; see types.Usage). The whole prompt is\ninput_tokens + cache_read_input_tokens + cache_creation_input_tokens."
         },
         "outputTokens": {
           "type": "integer",

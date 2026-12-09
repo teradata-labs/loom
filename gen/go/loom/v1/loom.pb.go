@@ -1718,9 +1718,14 @@ func (x *CostInfo) GetBackendCostUsd() float64 {
 type LLMCost struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Total tokens used (input + output). Same scope as CostInfo: the whole
-	// turn on a Weave response or a completed WeaveProgress.
+	// turn on a Weave response or a completed WeaveProgress. Like input_tokens
+	// it leaves out the prompt-cache buckets, so with caching on it can be a
+	// small fraction of what the turn sent: the full count is input_tokens +
+	// cache_read_input_tokens + cache_creation_input_tokens + output_tokens.
 	TotalTokens int32 `protobuf:"varint,1,opt,name=total_tokens,json=totalTokens,proto3" json:"total_tokens,omitempty"`
-	// Input tokens
+	// Input tokens that were neither read from nor written to the prompt cache
+	// (Anthropic/Bedrock convention; see types.Usage). The whole prompt is
+	// input_tokens + cache_read_input_tokens + cache_creation_input_tokens.
 	InputTokens int32 `protobuf:"varint,2,opt,name=input_tokens,json=inputTokens,proto3" json:"input_tokens,omitempty"`
 	// Output tokens
 	OutputTokens int32 `protobuf:"varint,3,opt,name=output_tokens,json=outputTokens,proto3" json:"output_tokens,omitempty"`
