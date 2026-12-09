@@ -14,9 +14,9 @@ the options. Use it for provenance, classification or routing tags that must
 survive compaction and a restart.
 
 ```go
-agent := loom.NewAgent(client,
-    loom.WithMessageLabeler(labelMessages),
-    loom.WithLabelJoin(nil), // nil keeps the default join
+agent := agent.NewAgent(backend, llm,
+    agent.WithMessageLabeler(labelMessages),
+    agent.WithLabelJoin(nil), // nil keeps the default join
 )
 ```
 

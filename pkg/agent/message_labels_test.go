@@ -966,3 +966,55 @@ func TestMessageLabels_InloopFoldPlainStoreReportsDroppedLabels(t *testing.T) {
 	require.NotNil(t, span)
 	require.Equal(t, "false", span.Attributes["labels_persisted"])
 }
+
+// A caller-supplied Labels map must not alias the stored row: the memory owns
+// its rows' label maps, so a caller mutating the map after AddMessage cannot
+// reach live state — and through the next fold, the persisted summary's
+// labels. Dropping the clone on the pass-through path turns this red.
+func TestMessageLabels_CallerLabelsDoNotAliasStoredRows(t *testing.T) {
+	sm := labeledFoldFixture(t, nil)
+	ctx := context.Background()
+
+	caller := map[string]string{"owner": "me"}
+	sm.AddMessage(ctx, Message{Role: "assistant",
+		Content: strings.Repeat("caller-labelled prose row; ", 120), Labels: caller})
+	// The caller keeps and edits its own map after the call.
+	caller["probe"] = "MUTATED-BY-CALLER"
+	// Extra prose pressure so the fold must reach past the pre-labelled row.
+	for i := 5; i < 8; i++ {
+		sm.AddMessage(ctx, Message{Role: "assistant",
+			Content: strings.Repeat(fmt.Sprintf("analysis %d of models io=17 cpu=23; ", i), 120)})
+	}
+
+	shed, _, _ := sm.ReleasePressure(ctx, 0)
+	require.True(t, shed, "pressure must shed via fold")
+	for _, m := range sm.GetMessages() {
+		require.NotContains(t, m.Content, "caller-labelled",
+			"the pre-labelled row must be inside the fold region")
+	}
+	summary := summaryMessageOf(t, sm)
+	require.NotContains(t, summary.Labels, "probe",
+		"a caller's post-call edit of its own map must not reach the persisted summary")
+	require.Equal(t, "me", summary.Labels["owner"],
+		"the fold still joins the row's labels as they were at arrival")
+}
+
+// The same rule on the restore seam: ReplayMessages stores a caller-supplied
+// Labels map by value, so the caller's map is never the stored row's map.
+func TestMessageLabels_ReplayedCallerLabelsDoNotAliasStoredRows(t *testing.T) {
+	sm := NewSegmentedMemory("ROM", 6000, 600)
+	sm.SetMessageLabeler(labelProseRow)
+
+	caller := map[string]string{"owner": "me"}
+	sm.ReplayMessages(context.Background(), []Message{
+		{Role: "assistant", Content: "restored prose row", Labels: caller}})
+	// The caller keeps and edits its own map after the call.
+	caller["probe"] = "MUTATED-BY-CALLER"
+
+	messages := sm.GetMessages()
+	require.Len(t, messages, 1)
+	require.NotContains(t, messages[0].Labels, "probe",
+		"a replayed row must not alias the caller's map")
+	require.Equal(t, "me", messages[0].Labels["owner"],
+		"the row keeps the labels it arrived with")
+}

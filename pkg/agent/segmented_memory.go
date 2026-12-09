@@ -404,6 +404,10 @@ func (sm *SegmentedMemory) AddMessage(ctx context.Context, msg Message) {
 		// Cloned: the labeler may hold onto the map it returns, and the row's
 		// labels are live state it must not reach after the call.
 		msg.Labels = maps.Clone(sm.messageLabeler(&msg))
+	} else if msg.Labels != nil {
+		// Cloned too: a caller-supplied map stays the caller's, so a later
+		// mutation of it cannot reach live state or the next fold's summary.
+		msg.Labels = maps.Clone(msg.Labels)
 	}
 	sm.recordThinkingPrefixLocked(&msg)
 	sm.contextMessages = append(sm.contextMessages, msg)
@@ -544,11 +548,15 @@ func (sm *SegmentedMemory) ReplayMessages(ctx context.Context, messages []Messag
 		return
 	}
 
-	if sm.messageLabeler != nil {
-		for i := range messages {
-			if messages[i].Labels == nil {
-				messages[i].Labels = maps.Clone(sm.messageLabeler(&messages[i]))
-			}
+	for i := range messages {
+		if messages[i].Labels != nil {
+			// Cloned: a caller-supplied map stays the caller's, so a later
+			// mutation of it cannot reach live state or the next fold.
+			messages[i].Labels = maps.Clone(messages[i].Labels)
+		} else if sm.messageLabeler != nil {
+			// Cloned: the labeler may hold onto the map it returns, and the
+			// row's labels are live state it must not reach after the call.
+			messages[i].Labels = maps.Clone(sm.messageLabeler(&messages[i]))
 		}
 	}
 	sm.contextMessages = append(sm.contextMessages, messages...)
