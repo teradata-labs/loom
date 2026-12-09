@@ -46,6 +46,7 @@ import (
 	"github.com/teradata-labs/loom/internal/tui/components/dialogs/commands"
 	"github.com/teradata-labs/loom/internal/tui/components/dialogs/errordetail"
 	"github.com/teradata-labs/loom/internal/tui/components/dialogs/filepicker"
+	"github.com/teradata-labs/loom/internal/tui/components/dialogs/models"
 	"github.com/teradata-labs/loom/internal/tui/components/dialogs/permissions"
 	"github.com/teradata-labs/loom/internal/tui/components/dialogs/quit"
 	"github.com/teradata-labs/loom/internal/tui/components/dialogs/sessions"
@@ -673,6 +674,19 @@ func (a *appModel) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				Model: workflows.NewWorkflowsDialog(workflowsList, weaverAgent),
 			}
 		}
+	case key.Matches(msg, a.keyMap.ModelsDialog):
+		// The palette, /help and /model all name ctrl+l; the chat page opens
+		// the provider switcher when it gets SwitchModelMsg.
+		if !a.isConfigured {
+			return nil
+		}
+		if a.dialog.ActiveDialogID() == models.ModelsDialogID {
+			return util.CmdHandler(dialogs.CloseDialogMsg{})
+		}
+		if a.dialog.HasDialogs() {
+			return nil
+		}
+		return util.CmdHandler(commands.SwitchModelMsg{})
 	case key.Matches(msg, a.keyMap.Suspend):
 		if a.app.AgentCoordinator != nil && a.app.AgentCoordinator.IsBusy(a.app.AgentCoordinator.GetAgentID()) {
 			return util.ReportWarn("Agent is busy, please wait...")

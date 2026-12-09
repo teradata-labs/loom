@@ -1638,6 +1638,12 @@ func (p *chatPage) Help() help.KeyMap {
 				key.WithHelp("alt+w", "workflows"),
 			),
 		)
+		globalBindings = append(globalBindings,
+			key.NewBinding(
+				key.WithKeys("ctrl+l"),
+				key.WithHelp("ctrl+l", "model"),
+			),
+		)
 		if p.session.ID != "" {
 			globalBindings = append(globalBindings,
 				key.NewBinding(

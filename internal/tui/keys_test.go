@@ -7,7 +7,13 @@ package tui
 import (
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/internal/tui/components/completions"
+	"github.com/teradata-labs/loom/internal/tui/components/dialogs"
+	"github.com/teradata-labs/loom/internal/tui/components/dialogs/commands"
 )
 
 // TestDefaultKeyMap_ReadlineKeysFreed is a regression test for #171: the global
@@ -33,4 +39,27 @@ func TestDefaultKeyMap_ReadlineKeysFreed(t *testing.T) {
 			assert.Falsef(t, readline[k], "%s must not bind editor readline key %q", name, k)
 		}
 	}
+}
+
+// TestModelsDialogKey_SendsSwitchModel covers ctrl+l. The command palette,
+// /help and the docs have named ctrl+l for "switch model" since v1.0.0, but
+// no keymap bound it, so pressing it did nothing (found in the 2026-12-08
+// dress rehearsal).
+func TestModelsDialogKey_SendsSwitchModel(t *testing.T) {
+	km := DefaultKeyMap()
+	assert.Equal(t, []string{"ctrl+l"}, km.ModelsDialog.Keys())
+
+	a := &appModel{
+		keyMap:       km,
+		dialog:       dialogs.NewDialogCmp(),
+		completions:  completions.New(),
+		isConfigured: true,
+	}
+	cmd := a.handleKeyPressMsg(tea.KeyPressMsg{Code: 'l', Mod: tea.ModCtrl})
+	require.NotNil(t, cmd, "ctrl+l should do something")
+	assert.IsType(t, commands.SwitchModelMsg{}, cmd())
+
+	a.isConfigured = false
+	assert.Nil(t, a.handleKeyPressMsg(tea.KeyPressMsg{Code: 'l', Mod: tea.ModCtrl}),
+		"ctrl+l does nothing before the app is configured, like alt+a")
 }

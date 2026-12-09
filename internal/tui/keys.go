@@ -25,6 +25,7 @@ type KeyMap struct {
 	Sessions        key.Binding
 	AgentsDialog    key.Binding
 	WorkflowsDialog key.Binding
+	ModelsDialog    key.Binding
 
 	pageBindings []key.Binding
 }
@@ -58,6 +59,10 @@ func DefaultKeyMap() KeyMap {
 		WorkflowsDialog: key.NewBinding(
 			key.WithKeys("alt+w"), // moved off ctrl+w (readline: delete-word-backward) — #171
 			key.WithHelp("alt+w", "workflows"),
+		),
+		ModelsDialog: key.NewBinding(
+			key.WithKeys("ctrl+l"), // readline ctrl+l clears the screen; the editor does not use it
+			key.WithHelp("ctrl+l", "model"),
 		),
 	}
 }
