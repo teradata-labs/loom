@@ -16,16 +16,19 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -104,7 +107,7 @@ func (f *foldingStream) ChatStream(_ context.Context, msgs []Message, _ []shuttl
 		ToolCalls: []ToolCall{{ID: fmt.Sprintf("s%d", f.taken), Name: "step", Input: map[string]interface{}{}}}}, nil
 }
 
-func foldingAgent(t *testing.T, model *foldingStream) (*Agent, *SessionStore) {
+func foldingAgent(t *testing.T, model *foldingStream, opts ...Option) (*Agent, *SessionStore) {
 	t.Helper()
 	store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
 	require.NoError(t, err)
@@ -117,7 +120,7 @@ func foldingAgent(t *testing.T, model *foldingStream) (*Agent, *SessionStore) {
 	cfg.MaxIterations = 100
 	cfg.MaxTurns = 200 // fold calls are loop passes too: the long jobs here must not hit the turn cap
 	cfg.MaxToolExecutions = 100
-	ag := NewAgent(&mockBackend{}, model, WithConfig(cfg), WithMemory(NewMemoryWithStore(store)))
+	ag := NewAgent(&mockBackend{}, model, append([]Option{WithConfig(cfg), WithMemory(NewMemoryWithStore(store))}, opts...)...)
 	ag.RegisterTool(&shuttle.MockTool{
 		MockName: "step",
 		MockExecute: func(context.Context, map[string]interface{}) (*shuttle.Result, error) {
@@ -385,4 +388,55 @@ func TestInloopFold_AFoldCallDoesNotFitTheStepItDoesNotCarry(t *testing.T) {
 			assert.NotContains(t, m.Content, "together too large for the context", "a fold call fitted, and replaced, a step it does not carry")
 		}
 	}
+}
+
+// failIntentAfterMarkerLog fails the intent-write attempts that follow a
+// recorded result whose payload carries the marker — the store going away
+// right after a discarded reply.
+type failIntentAfterMarkerLog struct {
+	*recordingEventLog
+	marker   string
+	armed    atomic.Bool
+	failures atomic.Int32
+}
+
+func (f *failIntentAfterMarkerLog) RecordResult(ctx context.Context, sessionID string, stepIndex, batchPosition int, eventType eventlog.EventType, toolUseID string, payload []byte) error {
+	if strings.Contains(string(payload), f.marker) {
+		f.armed.Store(true)
+	}
+	return f.recordingEventLog.RecordResult(ctx, sessionID, stepIndex, batchPosition, eventType, toolUseID, payload)
+}
+
+func (f *failIntentAfterMarkerLog) RecordIntent(ctx context.Context, sessionID string, stepIndex, batchPosition int, eventType eventlog.EventType, toolUseID string, payload []byte) error {
+	if f.armed.Load() && f.failures.Add(1) <= recordIntentMaxAttempts {
+		return errors.New("event log unavailable")
+	}
+	return f.recordingEventLog.RecordIntent(ctx, sessionID, stepIndex, batchPosition, eventType, toolUseID, payload)
+}
+
+// A discarded fold reply is dead — it was never appended and its tool calls
+// never ran — so its step must not stay replayable: with the step kept in the
+// log, a resume replays the reply and runs tool calls the turn never ran.
+func TestResumeSession_ADiscardedFoldReplyIsNotReplayed(t *testing.T) {
+	log := &failIntentAfterMarkerLog{recordingEventLog: &recordingEventLog{}, marker: "fold-tool"}
+	model := &foldingStream{steps: 24, toolFolds: 1}
+	ag, _ := foldingAgent(t, model, WithEventLog(log))
+	var stepRuns int
+	ag.RegisterTool(&shuttle.MockTool{
+		MockName: "step",
+		MockExecute: func(_ context.Context, _ map[string]interface{}) (*shuttle.Result, error) {
+			stepRuns++
+			return &shuttle.Result{Success: true, Data: "ok"}, nil
+		},
+	})
+
+	// The fold reply comes back as tool calls and is discarded; the next
+	// intent write fails, so the turn ends right after the discard.
+	_, err := ag.Chat(context.Background(), "s-fold-discard", "do the long job")
+	require.Error(t, err, "the intent write after the discarded fold reply must fail for the test to reach the resume")
+	require.True(t, log.armed.Load(), "no fold reply carrying the marker was recorded; the test does not reach the case")
+
+	_, err = ag.ResumeSession(context.Background(), "s-fold-discard")
+	require.NoError(t, err)
+	assert.Equal(t, model.taken, stepRuns, "a discarded fold reply's tool call ran on resume")
 }
