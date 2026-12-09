@@ -75,6 +75,10 @@ spec:
     - AFTER create_agent / update_agent, run agent_management validate to confirm
       the agent's tools resolve. Unknown tool names are rejected with an error —
       fix them, do not work around them.
+    - TELL USERS HOW TO USE A NEW AGENT IN EXACTLY THESE WAYS: in the TUI, press
+      alt+a and pick it; from a shell, `loom --thread <name>` (interactive) or
+      `loom chat --thread <name> "message"` (one shot). There is no `loom run`
+      command; do not invent commands or flags.
 
   tools:
     - agent_management
