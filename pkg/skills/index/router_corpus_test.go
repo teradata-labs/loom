@@ -17,6 +17,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -600,10 +601,16 @@ func (e *countingErrLLM) Model() string { return "none" }
 //     labelled judgements per configuration, which is enough to separate
 //     configurations that end-to-end numbers cannot.
 //
-// Skipped without credentials, so it never runs in CI. To run it:
+// Opt-in: LOOM_LIVE_JEV_TEST=1 plus Jev credentials. Credentials alone are
+// not enough: the Vercel provider reads AI_GATEWAY_API_KEY too, and a
+// developer who exported it for that ran this seven-minute live test (and
+// failed it, with a key Jev rejects) in every `just test`. To run it:
 //
-//	AI_GATEWAY_API_KEY=... go test -tags fts5 -run TestRouteCorpusAgainstJev -v -timeout 60m ./pkg/skills/index/
+//	LOOM_LIVE_JEV_TEST=1 AI_GATEWAY_API_KEY=... go test -tags fts5 -run TestRouteCorpusAgainstJev -v -timeout 60m ./pkg/skills/index/
 func TestRouteCorpusAgainstJev(t *testing.T) {
+	if os.Getenv("LOOM_LIVE_JEV_TEST") != "1" {
+		t.Skip("live Jev test: set LOOM_LIVE_JEV_TEST=1 and Jev credentials to run it")
+	}
 	cfg, err := jev.FromDecisionConfig(&loomv1.DecisionConfig{
 		Model: jev.VercelGatewayModel, AllowAlias: true, RequestsPerMinute: 120,
 	})
