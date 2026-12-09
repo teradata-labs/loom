@@ -40,6 +40,11 @@ import (
 	"go.uber.org/zap"
 )
 
+// npxTestTimeout bounds a test that starts an MCP server through npx. On the
+// Windows CI runner the first start through npx can take longer than 30
+// seconds while other test packages run. A start that works returns at once.
+const npxTestTimeout = 150 * time.Second
+
 // skipIfNoNPX skips the test if npx is not available
 func skipIfNoNPX(t *testing.T) {
 	t.Helper()
@@ -51,7 +56,7 @@ func skipIfNoNPX(t *testing.T) {
 func TestMCPClient_Initialize_Integration(t *testing.T) {
 	skipIfNoNPX(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	logger := zap.NewNop()
@@ -88,7 +93,7 @@ func TestMCPClient_Initialize_Integration(t *testing.T) {
 func TestMCPClient_ListTools_Integration(t *testing.T) {
 	skipIfNoNPX(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	logger := zap.NewNop()
@@ -115,7 +120,7 @@ func TestMCPClient_ListTools_Integration(t *testing.T) {
 func TestMCPClient_CallTool_Integration(t *testing.T) {
 	skipIfNoNPX(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	logger := zap.NewNop()
@@ -169,7 +174,7 @@ func TestMCPClient_CallTool_Integration(t *testing.T) {
 func TestAdapter_Execute_Integration(t *testing.T) {
 	skipIfNoNPX(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	logger := zap.NewNop()
@@ -232,7 +237,7 @@ func TestAdapter_Execute_Integration(t *testing.T) {
 func TestAdaptMCPTools_Integration(t *testing.T) {
 	skipIfNoNPX(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	logger := zap.NewNop()
@@ -277,7 +282,7 @@ func TestAdaptMCPTools_Integration(t *testing.T) {
 func TestMCPClient_Ping_Integration(t *testing.T) {
 	skipIfNoNPX(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	logger := zap.NewNop()
@@ -293,7 +298,7 @@ func TestMCPClient_Ping_Integration(t *testing.T) {
 func TestMCPClient_ErrorHandling_Integration(t *testing.T) {
 	skipIfNoNPX(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	logger := zap.NewNop()

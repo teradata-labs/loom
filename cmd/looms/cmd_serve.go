@@ -1430,6 +1430,54 @@ func (s agentLLMSet) instrumented(tracer observability.Tracer) (primary, classif
 	return primary, classifier, opts
 }
 
+// compressionThenBackend resolves an agent's memory_compression block and
+// then opens its execution backend: the file that metadata backend_path
+// names (relative to configDir), or the mock backend when none is named or
+// the file fails to load. The `looms serve` start-up agent loop and the
+// hot-reload callback call it; open is fabricfactory.LoadFromYAML there.
+//
+// The order is the contract. A block that does not resolve returns an error
+// before anything is opened, so the caller that skips the agent or refuses
+// the reload has no backend to close. Before, both callers opened the
+// backend first and left it open. The profile is nil when the config has no
+// block.
+func compressionThenBackend(
+	cfg *loomv1.AgentConfig,
+	configDir string,
+	open func(path string) (fabric.ExecutionBackend, error),
+	logger *zap.Logger,
+) (*agent.CompressionProfile, fabric.ExecutionBackend, error) {
+	var profile *agent.CompressionProfile
+	if mc := cfg.GetMemory().GetMemoryCompression(); mc != nil {
+		resolved, err := agent.ResolveCompressionProfile(mc)
+		if err != nil {
+			return nil, nil, fmt.Errorf("memory_compression: %w", err)
+		}
+		profile = &resolved
+	}
+
+	backendPath := cfg.GetMetadata()["backend_path"]
+	if backendPath == "" {
+		return profile, &mockBackend{}, nil
+	}
+	// Resolve relative paths against $LOOM_DATA_DIR
+	if !filepath.IsAbs(backendPath) {
+		backendPath = filepath.Join(configDir, backendPath)
+	}
+	logger.Info("Loading agent backend",
+		zap.String("agent", cfg.GetName()),
+		zap.String("path", backendPath))
+	backend, err := open(backendPath)
+	if err != nil {
+		logger.Warn("Failed to load agent backend; using the mock backend",
+			zap.String("agent", cfg.GetName()),
+			zap.String("path", backendPath),
+			zap.Error(err))
+		return profile, &mockBackend{}, nil
+	}
+	return profile, backend, nil
+}
+
 // skipAgentForUnbuildableLLM is called by the `looms serve` startup agent loop
 // when customLLMFallbackAllowed refuses a fallback. It logs the refusal at error
 // level, so the operator sees that the agent did not start, and closes the
@@ -2309,21 +2357,17 @@ func runServe(cmd *cobra.Command, args []string) {
 					zap.String("name", cfg.Name),
 					zap.Int("system_prompt_len", len(cfg.SystemPrompt)))
 
-				// Load backend from backend_path if specified
-				var backend fabric.ExecutionBackend
-				if backendPath, ok := cfg.Metadata["backend_path"]; ok && backendPath != "" {
-					// Resolve relative paths against $LOOM_DATA_DIR
-					if !filepath.IsAbs(backendPath) {
-						backendPath = filepath.Join(configDir, backendPath)
-					}
-					logger.Info("    Backend path", zap.String("path", backendPath))
-					backend, err = fabricfactory.LoadFromYAML(backendPath)
-					if err != nil {
-						logger.Warn("    Failed to load backend", zap.Error(err))
-						backend = &mockBackend{} // Fallback to mock
-					}
-				} else {
-					backend = &mockBackend{}
+				// Resolve the memory_compression block, then load the backend
+				// from backend_path if specified. A block that does not
+				// resolve skips the agent; it must not run on defaults the
+				// operator did not set. It is checked before the backend is
+				// opened, so a skipped agent leaves no backend open.
+				profile, backend, compressionErr := compressionThenBackend(cfg, configDir, fabricfactory.LoadFromYAML, logger)
+				if compressionErr != nil {
+					logger.Error("    Invalid memory_compression block; skipping agent",
+						zap.String("agent", cfg.Name),
+						zap.Error(compressionErr))
+					continue
 				}
 
 				// Create memory instance for this agent
@@ -2331,18 +2375,12 @@ func runServe(cmd *cobra.Command, args []string) {
 				memory := agent.NewMemoryWithStore(store)
 
 				// Configure memory compression if specified
-				if cfg.Memory != nil && cfg.Memory.MemoryCompression != nil {
-					profile, err := agent.ResolveCompressionProfile(cfg.Memory.MemoryCompression)
-					if err != nil {
-						logger.Warn("    Failed to resolve compression profile, using defaults",
-							zap.Error(err))
-					} else {
-						memory.SetCompressionProfile(&profile)
-						logger.Info("    Compression profile configured",
-							zap.String("profile", profile.Name),
-							zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-							zap.Int("warning_threshold", profile.WarningThresholdPercent))
-					}
+				if profile != nil {
+					memory.SetCompressionProfile(profile)
+					logger.Info("    Compression profile configured",
+						zap.String("profile", profile.Name),
+						zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+						zap.Int("warning_threshold", profile.WarningThresholdPercent))
 				}
 
 				// Set context limits on memory if specified. The reservation
@@ -3591,23 +3629,18 @@ func runServe(cmd *cobra.Command, args []string) {
 				zap.String("agent", name),
 				zap.String("guid", guid))
 
-			// Load backend from backend_path if specified
-			var backend fabric.ExecutionBackend
-			if backendPath, ok := agentConfig.Metadata["backend_path"]; ok && backendPath != "" {
-				// Resolve relative paths against $LOOM_DATA_DIR
-				if !filepath.IsAbs(backendPath) {
-					backendPath = filepath.Join(configDir, backendPath)
-				}
-				logger.Info("  Loading backend", zap.String("path", backendPath))
-				loadedBackend, err := fabricfactory.LoadFromYAML(backendPath)
-				if err != nil {
-					logger.Warn("  Failed to load backend, using mock", zap.Error(err))
-					backend = &mockBackend{}
-				} else {
-					backend = loadedBackend
-				}
-			} else {
-				backend = &mockBackend{}
+			// Resolve the memory_compression block, then load the backend
+			// from backend_path if specified. A block that does not resolve
+			// fails the reload: the running agent keeps its old config
+			// rather than switching to the defaults. It is checked before
+			// the backend is opened, so a refused reload leaves no backend
+			// open.
+			profile, backend, err := compressionThenBackend(agentConfig, configDir, fabricfactory.LoadFromYAML, logger)
+			if err != nil {
+				logger.Error("  Invalid memory_compression block; reload refused",
+					zap.String("agent", name),
+					zap.Error(err))
+				return fmt.Errorf("agent %s: %w", name, err)
 			}
 
 			cfg := serveAgentConfig(agentConfig, config.Observability.Enabled)
@@ -3625,18 +3658,12 @@ func runServe(cmd *cobra.Command, args []string) {
 			memory := agent.NewMemoryWithStore(store)
 
 			// Configure memory compression if specified
-			if agentConfig.Memory != nil && agentConfig.Memory.MemoryCompression != nil {
-				profile, err := agent.ResolveCompressionProfile(agentConfig.Memory.MemoryCompression)
-				if err != nil {
-					logger.Warn("  Failed to resolve compression profile, using defaults",
-						zap.Error(err))
-				} else {
-					memory.SetCompressionProfile(&profile)
-					logger.Info("  Compression profile configured",
-						zap.String("profile", profile.Name),
-						zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-						zap.Int("warning_threshold", profile.WarningThresholdPercent))
-				}
+			if profile != nil {
+				memory.SetCompressionProfile(profile)
+				logger.Info("  Compression profile configured",
+					zap.String("profile", profile.Name),
+					zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+					zap.Int("warning_threshold", profile.WarningThresholdPercent))
 			}
 
 			// Set context limits on memory if specified. The reservation
