@@ -348,12 +348,16 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) (err error) {
 		return nil
 	}
 
-	// A failed flush gives back what it took. This runs before the deferred
-	// release of flushSem, so the flush that waits finds the usage in the buffer.
+	// A failed flush gives back what it took, and its span says how much is
+	// held for the next flush. This runs before the deferred release of
+	// flushSem, so the flush that waits finds the usage in the buffer.
 	defer func() {
 		if err != nil {
-			t.restoreBuffer(snapshot)
+			keys, usages := t.restoreBuffer(snapshot)
 			span.RecordError(err) // also sets the span's status to error
+			span.SetAttribute("restored_keys", keys)
+			span.SetAttribute("restored_usages", usages)
+			t.tracer.RecordMetric("metaagent.pattern_tracker.usages_restored", float64(usages), nil)
 		}
 	}()
 
@@ -738,17 +742,21 @@ func (s *patternStats) metric() (writtenMetric, error) {
 // restoreBuffer puts the usage that a failed flush took back into the buffer.
 // flush calls it while it still holds flushSem, so no other flush has taken
 // the buffer in between. An entry that RecordUsage created for the same key
-// during the flush is merged into the older one.
-func (t *PatternEffectivenessTracker) restoreBuffer(snapshot map[string]*patternStats) {
+// during the flush is merged into the older one. It returns what went back:
+// the number of entries and the usages in them.
+func (t *PatternEffectivenessTracker) restoreBuffer(snapshot map[string]*patternStats) (keys, usages int) {
 	t.bufferMu.Lock()
 	defer t.bufferMu.Unlock()
 
 	for key, taken := range snapshot {
+		keys++
+		usages += taken.TotalUsages
 		if recorded, exists := t.buffer[key]; exists {
 			taken.merge(recorded)
 		}
 		t.buffer[key] = taken
 	}
+	return keys, usages
 }
 
 // merge adds the usage in later to s. Both hold the same pattern, variant,

@@ -199,6 +199,9 @@ func committedUsages(t *testing.T, db *sql.DB) int {
 	return total
 }
 
+// flushSpanName is the name of the span of one flush.
+const flushSpanName = "metaagent.learning.pattern_tracker.flush"
+
 // errCommitRefused stands for a commit that the database refused.
 var errCommitRefused = errors.New("commit refused by the test's gate")
 
@@ -307,7 +310,8 @@ func TestPatternEffectivenessTracker_FlushWaitEndsWithContext(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		db, gate := openGatedTrackerDB(t)
-		tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, flushInterval)
+		tracer := observability.NewMockTracer()
+		tracker := NewPatternEffectivenessTracker(db, tracer, nil, time.Hour, flushInterval)
 		require.NoError(t, tracker.Start(context.Background()), "start the background loop")
 		t.Cleanup(func() { _ = tracker.Stop(context.Background()) })
 
@@ -335,6 +339,12 @@ func TestPatternEffectivenessTracker_FlushWaitEndsWithContext(t *testing.T) {
 		err := <-done
 		require.ErrorIs(t, err, context.Canceled, "the waiting flush must return its context's error")
 		assert.Equal(t, 0, committedUsages(t, db), "the flush in flight is still held")
+
+		// Only the waiting flush has ended; the trace shows its wait as an error.
+		ended := tracer.GetSpansByName(flushSpanName)
+		require.Len(t, ended, 1, "the waiting flush must have ended its span")
+		assert.Equal(t, observability.StatusError, ended[0].Status.Code, "status of the waiting flush's span")
+		assert.NotContains(t, ended[0].Attributes, "restored_usages", "a flush that took nothing gives nothing back")
 
 		hold.letGo()
 		synctest.Wait()
@@ -418,7 +428,8 @@ func TestPatternEffectivenessTracker_FailedFlushKeepsUsage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			db, gate := openGatedTrackerDB(t)
-			tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+			tracer := observability.NewMockTracer()
+			tracker := NewPatternEffectivenessTracker(db, tracer, nil, time.Hour, time.Hour)
 
 			tracker.RecordUsage(ctx, "sql.joins.optimize", "control", "sql", "agent-1",
 				false, 0.01, 100*time.Millisecond, "timeout", "anthropic", "claude-3", nil)
@@ -432,11 +443,22 @@ func TestPatternEffectivenessTracker_FailedFlushKeepsUsage(t *testing.T) {
 			tt.repair(t, db)
 			require.Equal(t, 0, committedUsages(t, db), "the failed flush must commit nothing")
 
+			// The trace says that the usage is held for the next flush.
+			failed := tracer.GetSpansByName(flushSpanName)
+			require.Len(t, failed, 1, "the failed flush must have one span")
+			assert.Equal(t, observability.StatusError, failed[0].Status.Code, "status of the failed flush's span")
+			assert.Equal(t, 1, failed[0].Attributes["restored_keys"], "buffer entries that went back")
+			assert.Equal(t, 1, failed[0].Attributes["restored_usages"], "usages that went back")
+
 			tracker.RecordUsage(ctx, "sql.joins.optimize", "control", "sql", "agent-1",
 				true, 0.01, 100*time.Millisecond, "", "anthropic", "claude-3",
 				&loomv1.EvaluateResponse{Passed: true, FinalScore: 90})
 
 			require.NoError(t, tracker.flush(ctx), "the next flush must succeed")
+			spans := tracer.GetSpansByName(flushSpanName)
+			require.Len(t, spans, 2, "each flush must have its span")
+			assert.Equal(t, observability.StatusOK, spans[1].Status.Code, "status of the next flush's span")
+			assert.NotContains(t, spans[1].Attributes, "restored_usages", "a flush that succeeds holds nothing back")
 
 			got := readStoredUsage(t, db, "sql.joins.optimize")
 			assert.Equal(t, 2, got.totalUsages, "the row must hold the usage of the failed flush and the later one")
