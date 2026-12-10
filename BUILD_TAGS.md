@@ -38,26 +38,29 @@ go build -tags "fts5,hawk" ./cmd/looms
 **Dependencies required**:
 - `modernc.org/sqlite` - Pure Go SQLite implementation
 
-### `hawk` - Hawk Service Export (Optional)
+### `hawk` - Hawk Service Export and Eval Suite Runner (Optional)
 
-**What it enables**:
+**What it enables** (the files behind `//go:build hawk`; `.github/scripts/hawk-packages.sh` lists their packages):
 - `observability.HawkTracer` - Export traces to Hawk service via HTTP
 - `observability.HawkJudgeExporter` - Export judge verdicts to Hawk for observability
-- `pkg/evals.ExportToHawk()` - Eval result export
+- Multi-judge orchestration in `pkg/evals/judges`: `Orchestrator`, `Aggregator` (the weighted average that uses judge weights), `Registry`, the retry wrapper and its circuit breaker, `JudgeAgentAdapter`
+- `evals.Runner` - Runs an eval suite, with the judges when the suite has a `multi_judge` block
+- The `looms eval` command (`run`, `list`, `show`)
 
 **When to use**:
 - You want to export observability traces to external Hawk service
 - You want to export judge evaluation results to Hawk for analysis
+- You want to run eval suites with `looms eval run`
 
 **Without this tag**:
-- Hawk HTTP export returns errors: "hawk support not compiled in"
+- `observability.NewHawkTracer` returns the error "hawk HTTP export not compiled in (rebuild with -tags hawk)", and `observability.NewHawkJudgeExporter` returns "hawk judge exporter not compiled in (rebuild with -tags hawk)"
 - Embedded observability still works (in-process storage)
 - Falls back to `observability.NoOpTracer` for service export
-- **Judge evaluation works fully** - judges are built-in, only export functionality requires this tag
-- Full agent and evaluation functionality works, just without external export
+- There is no `looms eval` command, no `evals.Runner` and no judge orchestrator or aggregator
+- These are compiled in every build: the judges themselves (`judges.NewLLMJudge`, `NewAgentJudge`, `NewDecisionJudge`, `NewJudgeFromConfig`), the eval suite loader (`evals.LoadEvalSuite`, used by `looms validate`), the eval store, `evals.ExportToHawk`, and the judge gRPC service behind `looms judge`. The judge service has its own aggregation, which counts every judge equally and does not read judge weights.
 
 **Dependencies required**:
-- `github.com/teradata-labs/hawk` - Hawk SDK (optional)
+- None. The tag selects files in this repository; `go.mod` has no Hawk module.
 
 ---
 
@@ -99,12 +102,17 @@ Run tests for specific builds:
 # Minimal tests (default)
 go test -tags fts5 ./...
 
-# Hawk tests
-go test -tags "fts5,hawk" ./pkg/observability/...
+# Hawk tests: the packages with hawk-tagged files, with the race detector
+just test-hawk
+
+# The same by hand
+go test -tags "fts5,hawk" -race $(.github/scripts/hawk-packages.sh)
 
 # All features
 go test -tags "fts5,hawk" ./...
 ```
+
+`just test` and most CI steps build with `fts5` only, so they compile no file behind `hawk` and run none of its tests. `just test-hawk` (part of `just check`) and the CI step "Run hawk-tagged tests with race detection" run them. `just lint` and the CI lint job run `golangci-lint` a second time with `--build-tags=fts5,hawk` for the same reason.
 
 ---
 
@@ -152,8 +160,7 @@ require (
     // Always available: Pure Go SQLite
     modernc.org/sqlite v1.29.5
 
-    // Optional: Only needed when building with -tags hawk
-    // github.com/teradata-labs/hawk v0.0.0 (not required)
+    // The hawk tag adds no entry: it selects files in this repository.
 )
 ```
 
@@ -170,12 +177,9 @@ go build -tags fts5 -o bin/looms ./cmd/looms
 
 ### Adding Hawk Service Export
 
-To enable Hawk service export:
+To enable Hawk service export (no module has to be added):
 
 ```bash
-# Add Hawk dependency (if not present)
-go get github.com/teradata-labs/hawk@latest
-
 # Build with hawk tag
 go build -tags fts5,hawk -o bin/looms ./cmd/looms
 ```
@@ -218,7 +222,7 @@ Approximate sizes (as of Jan 2026):
 | Build | looms | loom | Notes |
 |-------|-------|------|-------|
 | Minimal | 105 MB | 39 MB | No optional deps |
-| +Hawk | 106 MB | 39 MB | +Hawk SDK (~1MB) |
+| +Hawk | 106 MB | 39 MB | + the files behind the `hawk` tag |
 | Full | 106 MB | 39 MB | Same as +Hawk |
 
 ---
@@ -305,6 +309,12 @@ observability:
 **Service Export (Requires `-tags hawk`)**:
 - `pkg/observability/hawk.go` - HTTP export to Hawk service (`//go:build hawk`)
 - `pkg/observability/hawk_stub.go` - Stub implementation (`//go:build !hawk`)
+- `pkg/observability/hawk_judge_exporter.go` - Judge verdict export (`//go:build hawk`); `hawk_judge_exporter_stub.go` and `hawk_types.go` are its `!hawk` side
+
+**Eval Suite Runner and Judge Orchestration (Requires `-tags hawk`)**:
+- `cmd/looms/cmd_eval.go` - `looms eval`
+- `pkg/evals/runner.go` - `evals.Runner`
+- `pkg/evals/judges/orchestrator.go`, `aggregator.go`, `registry.go`, `retry.go`, `circuit_breaker.go`, `judge_agent_adapter.go`
 
 **Always Available**:
 - `pkg/observability/noop.go` - No-op tracer
