@@ -1247,6 +1247,22 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 			} else {
 				tracer = hawkTracer
 				logger.Info("Observability enabled for workflow", zap.String("endpoint", config.Observability.HawkEndpoint))
+				// The Hawk tracer keeps spans in a buffer and sends them on
+				// a timer; its Close sends what the buffer still holds.
+				// Without this closer, a command that ended before the next
+				// tick lost those spans, on every exit. Close has no
+				// deadline of its own: against an endpoint that refuses the
+				// connection it tries four times, about seven seconds in
+				// all. NewHawkTracer returns an interface in a build without
+				// the tag hawk and the tracer itself with it, so the closer
+				// is found through the interface in both.
+				if closer, ok := observability.Tracer(hawkTracer).(interface{ Close() error }); ok {
+					rt.closers = append(rt.closers, func() {
+						if err := closer.Close(); err != nil {
+							logger.Warn("Failed to close Hawk tracer: its last spans may not have been sent", zap.Error(err))
+						}
+					})
+				}
 			}
 
 		case "otel":

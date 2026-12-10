@@ -509,7 +509,7 @@ The detail is in [cli.md, "Running a state machine"](cli.md) and [Trust Model: S
 
 A refusal before any state runs, a refused child, `ErrChildRecordMissing` and `ErrRecordsTooLarge` mark the run's span with the error.
 
-**When the spans are exported.** `looms workflow run` and `looms workflow resume` export the spans when the command closes its runtime (in `mode: otel`, the tracer's shutdown). They close it on every way out: a run that completed, parked, was rejected, or failed with exit status 1. A run that fails exports the spans of the states that ran. For `run`, the `workflow.execution` span has the error. A resume has no `workflow.execution` span, and `workflow.state_machine.resume` is marked only for a refusal; see [Limitations](#limitations).
+**When the spans are exported.** `looms workflow run` and `looms workflow resume` export the spans when the command closes its runtime: in `mode: otel`, the tracer's shutdown; in `mode: service` (a build with the tag `hawk`), the close of the Hawk tracer, which sends what its buffer still holds. That close has no deadline of its own: when the endpoint refuses the connection, it tries four times, about seven seconds in all. They close it on every way out: a run that completed, parked, was rejected, or failed with exit status 1. A run that fails exports the spans of the states that ran. For `run`, the `workflow.execution` span has the error. A resume has no `workflow.execution` span, and `workflow.state_machine.resume` is marked only for a refusal; see [Limitations](#limitations).
 
 ## Example
 
