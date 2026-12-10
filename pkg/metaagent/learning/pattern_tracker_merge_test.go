@@ -201,9 +201,14 @@ func TestPatternEffectivenessTracker_WritesAddToStoredRow(t *testing.T) {
 
 // Two trackers on one file (two processes) record and flush the same key at
 // the same time, each from several goroutines. The table must hold every
-// usage of both. A flush that loses the write lock to the other tracker may
-// fail with "database is locked"; its usage then stays in the buffer for the
-// next flush. Run under -race.
+// usage of both, and no flush may fail. Run under -race.
+//
+// No flush may fail because the first statement of a write is the one that
+// takes the write lock (mergeIntoStoredRow): a tracker that finds the lock
+// taken waits there for its busy timeout, 5 s here. A write that read the row
+// first would hold a read lock when it asks for the write lock, and SQLite
+// refuses that at once with "database is locked" while the other tracker
+// waits to commit. This test pins that order.
 //
 // The test runs on the real clock, not in a testing/synctest bubble: the
 // pure-Go SQLite driver waits for a lock with time.Sleep, and a fake clock
@@ -231,7 +236,7 @@ func TestPatternEffectivenessTracker_ConcurrentTrackersShareOneKey(t *testing.T)
 
 	recording := make(chan struct{})
 	var recordWG, flushWG sync.WaitGroup
-	unexpected := make(chan error, trackers*flushers)
+	failed := make(chan error, trackers*flushers)
 	for _, tracker := range all {
 		for range recorders {
 			recordWG.Add(1)
@@ -260,8 +265,8 @@ func TestPatternEffectivenessTracker_ConcurrentTrackersShareOneKey(t *testing.T)
 						return
 					default:
 					}
-					if err := tracker.flush(ctx); err != nil && !strings.Contains(err.Error(), "database is locked") {
-						unexpected <- err
+					if err := tracker.flush(ctx); err != nil {
+						failed <- err
 						return
 					}
 				}
@@ -272,9 +277,9 @@ func TestPatternEffectivenessTracker_ConcurrentTrackersShareOneKey(t *testing.T)
 	recordWG.Wait()
 	close(recording)
 	flushWG.Wait()
-	close(unexpected)
-	for err := range unexpected {
-		require.NoError(t, err, "a flush failed for a reason other than the write lock")
+	close(failed)
+	for err := range failed {
+		require.NoError(t, err, "no flush may fail while the other tracker writes")
 	}
 
 	// No flush is in flight now: each tracker writes what it still holds.
