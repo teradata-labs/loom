@@ -90,23 +90,28 @@ func (s *scriptTools) called() map[string]int {
 // machine's tools; while refusing is set it has none, and the machine of the
 // child that starts then cannot be walked.
 //
-// The order is fixed by two channels and not by time. The child for x stays
-// in PRE until the child for b is inside `confirm`. Only then does x end and
-// free the slot in which the child for a starts, and that start is refused.
-// `confirm` returns once the refusal has happened, so the child for b stops
-// at its gate in the entry that also has a child that could not run.
+// The order is fixed by three channels and not by time. `confirm` for b
+// waits until the child for x is inside PRE, so that the machine of x was
+// walkable when it started; only then does the executor begin to refuse.
+// The child for x stays in PRE until then. When it ends, it frees the slot
+// in which the child for a starts, and that start is refused. `confirm`
+// returns once the refusal has happened, so the child for b stops at its
+// gate in the entry that also has a child that could not run.
 type besideTools struct {
 	mu        sync.Mutex
 	calls     map[string]int
 	refusing  bool
+	xInPre    chan struct{}
 	inConfirm chan struct{}
 	refused   chan struct{}
+	started   sync.Once
 	entered   sync.Once
 	turned    sync.Once
 }
 
 func newBesideTools() *besideTools {
-	return &besideTools{calls: map[string]int{}, inConfirm: make(chan struct{}), refused: make(chan struct{})}
+	return &besideTools{calls: map[string]int{}, xInPre: make(chan struct{}),
+		inConfirm: make(chan struct{}), refused: make(chan struct{})}
 }
 
 // awaitOrGiveUp waits for ch. It gives up after ten seconds, or when ctx is
@@ -153,10 +158,12 @@ func (b *besideTools) Execute(ctx context.Context, name string, params map[strin
 			said = "go"
 		}
 		if item == "x" {
+			b.started.Do(func() { close(b.xInPre) })
 			awaitOrGiveUp(ctx, b.inConfirm)
 		}
 	case "confirm":
 		if call == 1 {
+			awaitOrGiveUp(ctx, b.xInPre)
 			b.mu.Lock()
 			b.refusing = true
 			b.mu.Unlock()
