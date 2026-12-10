@@ -754,7 +754,9 @@ func (a *Aggregator) Aggregate(verdicts []*loomv1.JudgeResult, judges []Judge, s
 
 No judge that Loom builds returns a score that is not finite: the LLM judge refuses a component outside 0-100, and the decision judge averages probabilities. A `Judge` written in Go can. `TotalCostUsd` and `TotalExecutionTimeMs` are plain sums and are not checked. A finite score outside 0-100 is not refused; no judge that Loom builds returns one (the decision judge's probabilities are checked by `decision.CheckAnswers` in the decision router), and a `Judge` written in Go can. `MinScore` and `MaxScore` are the lowest and the highest score of the verdicts, whatever their range.
 
-The eval runner (`evals.Runner`) fails the test case when `Aggregate` refuses, with the refusal as the failure reason. Other errors of the judge step (for example a judge id that is not registered) are printed and do not fail the test case.
+The eval runner (`evals.Runner`) fails the test case when `Aggregate` refuses, with the refusal as the failure reason.
+
+Current behaviour, not a design statement: any other error of the judge step is printed and does not fail the test case, so the test case can pass with no judging. `looms eval run` reaches this when it cannot build or register one of the suite's judges (for example a judge with no `name`). It prints `⚠️  Failed to create judge <name>: <error>` on stderr and goes on without that judge. For every test case the orchestrator then cannot find that judge id, the runner prints `⚠️  Multi-judge evaluation failed: failed to get judges: judge <id> not found`, no judge runs, not even the ones that were built, and the test case keeps the result of its other checks. The run ends with `✅ EVALUATION COMPLETED` and exit status 0. Whether such a run should fail is an open question.
 
 **Aggregation Strategies** (`proto/loom/v1/judge.proto:301`):
 ```protobuf

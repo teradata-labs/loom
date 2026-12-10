@@ -106,10 +106,17 @@ func TestRunner_JudgeAggregation(t *testing.T) {
 			wantReason: []string{"Failed multi-judge evaluation", "invalid judge weight", `"quality judge"`, `"safety judge"`},
 		},
 		{
-			// Existing behaviour, pinned so that the case above is seen to be
-			// about aggregation only: a judge step that could not run (here
-			// an unknown judge) is printed and does not fail the test case.
-			name:       "a judge that is not registered: the judge step is skipped, as before",
+			// Current behaviour, recorded here; it is not a statement of
+			// what the runner should do. When the judge step cannot run
+			// (here a judge id that is not registered), the runner prints
+			// the error and the test case keeps the result of its other
+			// checks, so it can pass with no judging. `looms eval run` gets
+			// there when it cannot build a judge: it prints a warning,
+			// skips the judge, and the run exits 0. Whether such a test
+			// case should fail is an open question for the owner. The case
+			// is in this table to show that the refusal above is about
+			// aggregation only; change wantPassed with the decision.
+			name:       "a judge that is not registered: today the error is printed and the test case passes",
 			registered: []*fixedJudge{{id: "quality", weight: 1, score: 90}},
 			asked:      []string{"quality", "missing"},
 			wantPassed: true,
