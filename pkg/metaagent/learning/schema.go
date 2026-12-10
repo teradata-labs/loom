@@ -34,6 +34,11 @@ var patternEffectivenessSumColumns = []struct{ name, ddl string }{
 	{"judge_criterion_counts_json", "ALTER TABLE pattern_effectiveness ADD COLUMN judge_criterion_counts_json TEXT"},
 }
 
+// sumColumnsUpgradeHelp ends the error of a column upgrade that failed. It
+// says what the file is and what to do; the cause is the wrapped error.
+const sumColumnsUpgradeHelp = "the table is from an earlier version of loom, and usage cannot be added to its rows without this column; " +
+	"if another process holds the write lock of the database file, open the database file again when that process is done"
+
 // addPatternEffectivenessSumColumns upgrades a pattern_effectiveness table that
 // an earlier version created. CREATE TABLE IF NOT EXISTS does nothing to a
 // table that exists, so each missing column is added with a pragma_table_info
@@ -48,6 +53,13 @@ var patternEffectivenessSumColumns = []struct{ name, ddl string }{
 // Two processes can open the same file at the same time and both find a
 // column missing. The one whose ALTER TABLE then fails looks again, and goes
 // on when the column is there.
+//
+// Each ALTER TABLE needs the write lock of the file. When another process
+// holds that lock for longer than the connection's busy timeout, the upgrade
+// fails with SQLite's "database is locked" and the columns added so far stay.
+// The error is returned, not swallowed: the tracker cannot add to a row
+// without the columns. It carries sumColumnsUpgradeHelp, which says what to
+// do. The next open adds the columns that are still missing.
 func addPatternEffectivenessSumColumns(ctx context.Context, db *sql.DB) error {
 	hasColumn := func(name string) (bool, error) {
 		var n int
@@ -70,7 +82,7 @@ func addPatternEffectivenessSumColumns(ctx context.Context, db *sql.DB) error {
 				return fmt.Errorf("look for column %s: %w", column.name, err)
 			}
 			if !present {
-				return fmt.Errorf("add column %s: %w", column.name, addErr)
+				return fmt.Errorf("add column %s: %w (%s)", column.name, addErr, sumColumnsUpgradeHelp)
 			}
 		}
 	}

@@ -917,6 +917,8 @@ CREATE TABLE IF NOT EXISTS pattern_effectiveness (
 
 An old row that gets no later write keeps its values and its NULL sums; the readers use the derived columns only.
 
+Limit: the first open of an old file needs the write lock of the file for each of the seven `ALTER TABLE` statements; before, opening a file that had the table took no write lock. When another process holds the lock for longer than the busy timeout of the connection (5 s in `looms serve` and `looms eval`), `InitSelfImprovementSchema` returns an error such as `failed to upgrade pattern_effectiveness: add column total_cost_usd: database is locked (the table is from an earlier version of loom, and usage cannot be added to its rows without this column; if another process holds the write lock of the database file, open the database file again when that process is done)`. The error is not swallowed, because the tracker cannot add to a row without the columns: `looms serve` stops at startup with it, and `looms eval` prints it as a warning and records no judge metrics in that run. The columns added before the failure stay, and the next open adds the rest.
+
 **Metrics Collection** (`pkg/metaagent/learning/collector.go`):
 
 `RecordDeployment` inserts into `metaagent_deployments` with JSON-serialized templates, patterns, and metadata fields. `GetPatternPerformance` returns `map[string]*PatternMetrics` (keyed by pattern name), not a slice, and does not accept a `windowHours` parameter -- it queries all records for the given domain:

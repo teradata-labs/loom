@@ -671,3 +671,107 @@ func TestInitSelfImprovementSchema_UpgradesFileBeforeSums(t *testing.T) {
 		assert.InDelta(t, 0.9, plain.judgeCriterionScores["safety"], 1e-9, "the criterion of the one evaluation")
 	})
 }
+
+// sumColumns are the columns that the upgrade adds to pattern_effectiveness.
+var sumColumns = []string{
+	"total_cost_usd", "total_latency_ms", "judge_evaluations_count", "judge_pass_count",
+	"judge_total_score", "judge_criterion_sums_json", "judge_criterion_counts_json",
+}
+
+// countSumColumns returns how many of sumColumns the table has.
+func countSumColumns(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	present := 0
+	for _, column := range sumColumns {
+		var n int
+		require.NoError(t, db.QueryRow(
+			"SELECT COUNT(*) FROM pragma_table_info('pattern_effectiveness') WHERE name = ?", column).Scan(&n),
+			"look for column %s", column)
+		present += n
+	}
+	return present
+}
+
+// createFileBeforeSums creates a database file as a version before the sums
+// left it: every table and index of the schema, with pattern_effectiveness in
+// its old shape. Opening such a file needs a write for the column upgrade
+// only.
+func createFileBeforeSums(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", path)
+	require.NoError(t, err, "open the file")
+	defer func() { require.NoError(t, db.Close(), "close the file") }()
+	require.NoError(t, InitSelfImprovementSchema(context.Background(), db, observability.NewNoOpTracer()),
+		"create the tables and indexes")
+
+	// Put pattern_effectiveness back into its old shape, and its indexes with it.
+	rows, err := db.Query("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'pattern_effectiveness' AND sql IS NOT NULL")
+	require.NoError(t, err, "read the index definitions")
+	var indexes []string
+	for rows.Next() {
+		var ddl string
+		require.NoError(t, rows.Scan(&ddl), "read an index definition")
+		indexes = append(indexes, ddl)
+	}
+	require.NoError(t, rows.Err(), "read the index definitions")
+	require.NoError(t, rows.Close(), "close the index query")
+	require.NotEmpty(t, indexes, "the table must have indexes")
+
+	_, err = db.Exec("DROP TABLE pattern_effectiveness")
+	require.NoError(t, err, "drop the table of the new shape")
+	_, err = db.Exec(patternEffectivenessSchemaBeforeSums)
+	require.NoError(t, err, "create the table of the old schema")
+	for _, ddl := range indexes {
+		_, err = db.Exec(ddl)
+		require.NoError(t, err, "create an index again")
+	}
+	require.Equal(t, 0, countSumColumns(t, db), "the file must have the old shape")
+}
+
+// The first open of a file from before the sums needs the write lock for the
+// column upgrade. When another process holds that lock for longer than the
+// busy timeout, the open fails: without the columns the tracker cannot add to
+// a row, so the failure is not swallowed. The error must say what happened
+// and what to do, and the open must succeed once the other process is done.
+func TestInitSelfImprovementSchema_UpgradeWhileWriteLockHeld(t *testing.T) {
+	ctx := context.Background()
+	tracer := observability.NewNoOpTracer()
+	path := filepath.Join(t.TempDir(), "old.db")
+	createFileBeforeSums(t, path)
+
+	// Another process in a write transaction.
+	other, err := sql.Open("sqlite3", path)
+	require.NoError(t, err, "open the file as the other process")
+	t.Cleanup(func() { _ = other.Close() })
+	holder, err := other.Conn(ctx)
+	require.NoError(t, err, "take a connection for the write lock")
+	t.Cleanup(func() { _ = holder.Close() })
+	_, err = holder.ExecContext(ctx, "BEGIN IMMEDIATE")
+	require.NoError(t, err, "hold the write lock")
+
+	// This process waits 1 ms for a lock.
+	db, err := sql.Open("sqlite3", sqlitedriver.DSN(path, sqlitedriver.Options{BusyTimeoutMS: 1}))
+	require.NoError(t, err, "open the file")
+	t.Cleanup(func() { _ = db.Close() })
+
+	err = InitSelfImprovementSchema(ctx, db, tracer)
+	require.Error(t, err, "the open must fail while it cannot add the columns")
+	for _, part := range []string{
+		"pattern_effectiveness",        // which table
+		"total_cost_usd",               // which column
+		"database is locked",           // the cause, from SQLite
+		"earlier version",              // what the file is
+		"another process",              // what holds the lock
+		"open the database file again", // what to do
+	} {
+		assert.ErrorContains(t, err, part, "the error must say what happened and what to do")
+	}
+	assert.Equal(t, 0, countSumColumns(t, db), "the failed open must add no column")
+
+	// The other process is done.
+	_, err = holder.ExecContext(ctx, "ROLLBACK")
+	require.NoError(t, err, "release the write lock")
+
+	require.NoError(t, InitSelfImprovementSchema(ctx, db, tracer), "the next open must succeed")
+	assert.Equal(t, len(sumColumns), countSumColumns(t, db), "the next open must add every column")
+}
