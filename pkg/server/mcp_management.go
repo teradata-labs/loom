@@ -700,6 +700,15 @@ func (s *MultiAgentServer) TestMCPServerConnection(ctx context.Context, req *loo
 		Enabled:          true,
 		ToolFilter:       toolFilter,
 	}
+	// Apply the same local checks as Add and Update, so a bad config (for
+	// example a remote transport with no URL) fails here with a clear
+	// message instead of as a transport error from AddServer.
+	if err := serverConfig.Validate(); err != nil {
+		return &loomv1.TestMCPServerConnectionResponse{
+			Success: false,
+			Error:   fmt.Sprintf("invalid MCP server config: %v", err),
+		}, nil
+	}
 
 	// Set test timeout
 	testTimeout := 10 * time.Second
