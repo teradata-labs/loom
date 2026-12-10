@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -93,7 +94,7 @@ func TestOrchestrator_Evaluate_RefusesAnAggregateThatIsNotFinite(t *testing.T) {
 				}
 			},
 			strategy: weighted, mode: sync,
-			wantIs:   ErrInvalidWeight,
+			wantIs:   judgeweight.ErrInvalid,
 			wantText: []string{`"quality judge"`, `"safety judge"`, "weight 0"},
 		},
 		{
@@ -112,7 +113,7 @@ func TestOrchestrator_Evaluate_RefusesAnAggregateThatIsNotFinite(t *testing.T) {
 				}
 			},
 			strategy: weighted, mode: sync,
-			wantIs:   ErrInvalidWeight,
+			wantIs:   judgeweight.ErrInvalid,
 			wantText: []string{`"safety judge"`, "NaN given"},
 		},
 		{
@@ -130,7 +131,7 @@ func TestOrchestrator_Evaluate_RefusesAnAggregateThatIsNotFinite(t *testing.T) {
 				}
 			},
 			strategy: weighted, mode: sync,
-			wantIs:   ErrInvalidWeight,
+			wantIs:   judgeweight.ErrInvalid,
 			wantText: []string{`"safety judge"`, "-1 given"},
 		},
 		{

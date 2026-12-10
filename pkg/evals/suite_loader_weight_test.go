@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
-	"github.com/teradata-labs/loom/pkg/evals/judges"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 	"gopkg.in/yaml.v3"
 )
 
@@ -115,7 +115,7 @@ func TestLoadEvalSuite_JudgeWeights(t *testing.T) {
 
 			if tt.wantErr != nil {
 				require.Error(t, err, "a suite with this weight must not load")
-				require.ErrorIs(t, err, judges.ErrInvalidWeight, "the refusal must wrap judges.ErrInvalidWeight")
+				require.ErrorIs(t, err, judgeweight.ErrInvalid, "the refusal must wrap judgeweight.ErrInvalid")
 				for _, fragment := range tt.wantErr {
 					assert.Contains(t, err.Error(), fragment, "the refusal must name the judge, its place and the value")
 				}
@@ -181,7 +181,7 @@ func TestValidateEvalSuite_JudgeWeights(t *testing.T) {
 				return
 			}
 			require.Error(t, err, "a suite with this weight must be refused")
-			require.ErrorIs(t, err, judges.ErrInvalidWeight, "the refusal must wrap judges.ErrInvalidWeight")
+			require.ErrorIs(t, err, judgeweight.ErrInvalid, "the refusal must wrap judgeweight.ErrInvalid")
 			for _, fragment := range tt.wantErr {
 				assert.Contains(t, err.Error(), fragment, "the refusal must name the judge, its place and the value")
 			}

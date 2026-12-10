@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
-	"github.com/teradata-labs/loom/pkg/evals/judges"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 	"github.com/teradata-labs/loom/pkg/types"
 	"gopkg.in/yaml.v3"
 )
@@ -82,7 +82,7 @@ type JudgeConfigYAML struct {
 	Criteria string `yaml:"criteria"`
 	// Weight of the judge in the weighted average: a finite number that is 0
 	// or greater. 0 and a missing key mean the default, 1. Any other value
-	// stops the load (judges.ValidateWeight).
+	// stops the load (judgeweight.Validate).
 	Weight          float64  `yaml:"weight"`
 	MinPassingScore float64  `yaml:"min_passing_score"`
 	Criticality     string   `yaml:"criticality"`
@@ -91,7 +91,7 @@ type JudgeConfigYAML struct {
 
 // LoadEvalSuite loads an eval suite from a YAML file. It refuses a file whose
 // structure is not valid, including a judge weight that is not a finite
-// number of 0 or more (the error wraps judges.ErrInvalidWeight).
+// number of 0 or more (the error wraps judgeweight.ErrInvalid).
 func LoadEvalSuite(path string) (*loomv1.EvalSuite, error) {
 	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
@@ -166,11 +166,11 @@ func validateEvalSuiteYAML(yaml *EvalSuiteYAML) error {
 	}
 
 	// Validate judge weights. A weight is a finite number that is 0 or
-	// greater; 0 and a missing key mean the default, 1 (judges.ValidateWeight).
+	// greater; 0 and a missing key mean the default, 1 (judgeweight.Validate).
 	// YAML can write .nan, .inf and a negative number, and each of them made
 	// the weighted average wrong or not a number.
 	for i, judge := range yaml.Spec.MultiJudge.Judges {
-		if err := judges.ValidateWeight(judge.Name, judge.Weight); err != nil {
+		if err := judgeweight.Validate(judge.Name, judge.Weight); err != nil {
 			return fmt.Errorf("multi_judge.judges[%d]: %w", i, err)
 		}
 	}
@@ -379,7 +379,7 @@ func expandEnvVars(s string) string {
 }
 
 // ValidateEvalSuite validates an eval suite configuration, including the
-// weight of every judge in spec.multi_judge (judges.ValidateWeight).
+// weight of every judge in spec.multi_judge (judgeweight.Validate).
 func ValidateEvalSuite(suite *loomv1.EvalSuite) error {
 	if suite.Metadata == nil {
 		return fmt.Errorf("eval suite metadata is required")
@@ -411,9 +411,9 @@ func ValidateEvalSuite(suite *loomv1.EvalSuite) error {
 	}
 
 	// Validate judge weights, as the YAML loader does, for a suite that was
-	// built in Go (judges.ValidateWeight).
+	// built in Go (judgeweight.Validate).
 	for i, judge := range suite.Spec.GetMultiJudge().GetJudges() {
-		if err := judges.ValidateWeight(judge.GetName(), judge.GetWeight()); err != nil {
+		if err := judgeweight.Validate(judge.GetName(), judge.GetWeight()); err != nil {
 			return fmt.Errorf("multi_judge.judges[%d]: %w", i, err)
 		}
 	}

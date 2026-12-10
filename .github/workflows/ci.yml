@@ -479,7 +479,7 @@ jobs:
         run: |
           set -euo pipefail
           # A judge weight comes from an eval suite file or a gRPC request.
-          go test -tags fts5 -run=^$ -fuzz='^FuzzValidateWeight$' -fuzztime=30s ./pkg/evals/judges
+          go test -run=^$ -fuzz='^FuzzValidate$' -fuzztime=30s ./pkg/evals/judgeweight
           go test -tags fts5 -run=^$ -fuzz='^FuzzEvalSuiteJudgeWeight$' -fuzztime=30s ./pkg/evals
           # The aggregator is behind the hawk tag.
           go test -tags fts5,hawk -run=^$ -fuzz='^FuzzAggregate$' -fuzztime=30s ./pkg/evals/judges

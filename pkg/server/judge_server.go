@@ -28,6 +28,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/decision"
 	"github.com/teradata-labs/loom/pkg/evals/judges"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -87,7 +88,7 @@ func (s *JudgeServer) GetJudgeConfig(id string) (*loomv1.JudgeConfig, error) {
 // RegisterJudge stores a judge configuration. It answers InvalidArgument for
 // a missing config, a decision block that decision.ValidateConfig refuses,
 // and a weight that is not a finite number of 0 or more
-// (judges.ValidateWeight).
+// (judgeweight.Validate).
 func (s *JudgeServer) RegisterJudge(ctx context.Context, req *loomv1.RegisterJudgeRequest) (*loomv1.RegisterJudgeResponse, error) {
 	if req.Config == nil {
 		return nil, status.Error(codes.InvalidArgument, "config is required")
@@ -103,11 +104,8 @@ func (s *JudgeServer) RegisterJudge(ctx context.Context, req *loomv1.RegisterJud
 	// 1. Refuse anything else here, where the caller can correct it. Without
 	// this check the config is stored and every evaluation with the judge
 	// fails when the judge is built.
-	label := req.Config.GetName()
-	if label == "" {
-		label = req.Config.GetId()
-	}
-	if err := judges.ValidateWeight(label, req.Config.GetWeight()); err != nil {
+	label := judgeweight.Label(req.Config.GetName(), req.Config.GetId())
+	if err := judgeweight.Validate(label, req.Config.GetWeight()); err != nil {
 		s.logger.Error("judge registration refused: weight is not allowed",
 			zap.String("judge_id", req.Config.GetId()),
 			zap.String("judge_name", req.Config.GetName()),

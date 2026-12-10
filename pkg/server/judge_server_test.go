@@ -170,6 +170,37 @@ func TestJudgeServer_RegisterJudge_Weight(t *testing.T) {
 	}
 }
 
+// TestJudgeServer_RegisterJudge_WeightRefusalNamesTheJudge checks that the
+// service names a refused judge as every other entry point does
+// (judgeweight.Label): by its name, or by its id when it has no name.
+func TestJudgeServer_RegisterJudge_WeightRefusalNamesTheJudge(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		config    *loomv1.JudgeConfig
+		wantLabel string
+	}{
+		{name: "name and id", config: &loomv1.JudgeConfig{Id: "q-1", Name: "Quality Judge", Weight: -1}, wantLabel: `judge "Quality Judge"`},
+		{name: "id only", config: &loomv1.JudgeConfig{Id: "q-1", Weight: -1}, wantLabel: `judge "q-1"`},
+		{name: "neither", config: &loomv1.JudgeConfig{Weight: -1}, wantLabel: `judge ""`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestJudgeServer()
+
+			_, err := s.RegisterJudge(context.Background(), &loomv1.RegisterJudgeRequest{Config: tt.config})
+
+			st, ok := status.FromError(err)
+			require.True(t, ok, "the refusal must be a gRPC status")
+			require.Equal(t, codes.InvalidArgument, st.Code(), "a bad weight is the caller's error")
+			assert.Contains(t, st.Message(), tt.wantLabel, "the refusal must name the judge by its name, else by its id")
+		})
+	}
+}
+
 // TestJudgeServer_RegisterJudge_DuplicateOverwrites verifies that registering
 // the same ID twice overwrites the previous config.
 func TestJudgeServer_RegisterJudge_DuplicateOverwrites(t *testing.T) {

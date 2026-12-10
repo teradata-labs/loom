@@ -356,7 +356,7 @@ func (o *Orchestrator) evaluateInternal(
 // a finite score (a weight or a score that is not allowed). It writes one
 // error-level log line, records the error on the orchestration span, and
 // returns the error that Evaluate and EvaluateStream answer with. The
-// returned error wraps the aggregator's, so errors.Is finds ErrInvalidWeight
+// returned error wraps the aggregator's, so errors.Is finds judgeweight.ErrInvalid
 // and ErrInvalidVerdict through it. No response is built: there is no score
 // to report.
 func (o *Orchestrator) aggregationRefused(span *observability.Span, req *loomv1.EvaluateRequest, err error) error {

@@ -25,6 +25,7 @@ import (
 	"sync"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 )
 
 // Registry manages judge instances.
@@ -42,7 +43,7 @@ func NewRegistry() *Registry {
 }
 
 // Register adds a judge to the registry. It refuses a judge whose Weight()
-// is not a finite number of 0 or more (ValidateWeight), so a judge written
+// is not a finite number of 0 or more (judgeweight.Validate), so a judge written
 // in Go is held to the rule that the constructors apply to a JudgeConfig.
 // The weight is read once here; Aggregator.Aggregate checks it again when it
 // uses it, because an implementation can return another value later.
@@ -55,7 +56,7 @@ func (r *Registry) Register(judge Judge) error {
 	if id == "" {
 		return fmt.Errorf("judge ID cannot be empty")
 	}
-	if err := ValidateWeight(judgeLabel(judge.Name(), id), judge.Weight()); err != nil {
+	if err := judgeweight.Validate(judgeweight.Label(judge.Name(), id), judge.Weight()); err != nil {
 		return err
 	}
 

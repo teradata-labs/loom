@@ -30,6 +30,7 @@ import (
 	"strings"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 )
 
 // ErrInvalidVerdict marks a set of verdicts that Aggregator.Aggregate cannot
@@ -81,9 +82,9 @@ func NewAggregator(config *AggregatorConfig) *Aggregator {
 //     infinity, is refused for every strategy (ErrInvalidVerdict). No judge
 //     that loom builds produces one; a Judge written in Go can.
 //   - For the weighted average, which is also what an unspecified or unknown
-//     strategy means, every judge's Weight() must follow ValidateWeight, and
+//     strategy means, every judge's Weight() must follow judgeweight.Validate, and
 //     at least one judge that returned a verdict must have a weight above 0
-//     (ErrInvalidWeight). The other strategies do not read the weights and
+//     (judgeweight.ErrInvalid). The other strategies do not read the weights and
 //     do not check them.
 //   - Scores so large that their sum is not finite are refused
 //     (ErrInvalidVerdict).
@@ -151,7 +152,7 @@ func validateVerdicts(verdicts []*loomv1.JudgeResult) error {
 		if verdict == nil {
 			return fmt.Errorf("%w: verdict %d of %d is nil", ErrInvalidVerdict, i+1, len(verdicts))
 		}
-		label := judgeLabel(verdict.JudgeName, verdict.JudgeId)
+		label := judgeweight.Label(verdict.JudgeName, verdict.JudgeId)
 		if !isFinite(verdict.OverallScore) {
 			return fmt.Errorf("judge %q: %w: overall score %s is not a finite number",
 				label, ErrInvalidVerdict, formatNumber(verdict.OverallScore))
@@ -196,6 +197,13 @@ func checkFiniteScores(aggregated *loomv1.AggregatedJudgeMetrics, verdictCount i
 	return nil
 }
 
+// formatNumber prints a score in an error the way judgeweight.Validate
+// prints a weight: the shortest decimal that reads back as the same number,
+// and NaN, +Inf and -Inf by name.
+func formatNumber(value float64) string {
+	return strconv.FormatFloat(value, 'g', -1, 64)
+}
+
 // isFinite reports whether value is neither NaN nor an infinity.
 func isFinite(value float64) bool {
 	return !math.IsNaN(value) && !math.IsInf(value, 0)
@@ -210,7 +218,7 @@ func isFinite(value float64) bool {
 // (A judge built from a JudgeConfig never has weight 0; the constructors
 // read a config weight of 0 as 1.)
 //
-// It returns an error that wraps ErrInvalidWeight when a judge's weight is
+// It returns an error that wraps judgeweight.ErrInvalid when a judge's weight is
 // not a finite number of 0 or more, also for a judge that returned no
 // verdict, and when every verdict has weight 0, which leaves no divisor.
 func (a *Aggregator) weightedAverage(verdicts []*loomv1.JudgeResult, judges []Judge) (*loomv1.AggregatedJudgeMetrics, error) {
@@ -236,7 +244,7 @@ func (a *Aggregator) weightedAverage(verdicts []*loomv1.JudgeResult, judges []Ju
 			continue
 		}
 		weight := judge.Weight()
-		if err := ValidateWeight(judgeLabel(judge.Name(), judge.ID()), weight); err != nil {
+		if err := judgeweight.Validate(judgeweight.Label(judge.Name(), judge.ID()), weight); err != nil {
 			return nil, err
 		}
 		judgeWeights[judge.ID()] = weight
@@ -255,10 +263,10 @@ func (a *Aggregator) weightedAverage(verdicts []*loomv1.JudgeResult, judges []Ju
 	if largestWeight == 0 {
 		labels := make([]string, 0, len(verdicts))
 		for _, verdict := range verdicts {
-			labels = append(labels, strconv.Quote(judgeLabel(verdict.JudgeName, verdict.JudgeId)))
+			labels = append(labels, strconv.Quote(judgeweight.Label(verdict.JudgeName, verdict.JudgeId)))
 		}
 		return nil, fmt.Errorf("%w: every judge that returned a verdict has weight 0 (%s), so the weighted average has no divisor; at least one of them must have a weight above 0",
-			ErrInvalidWeight, strings.Join(labels, ", "))
+			judgeweight.ErrInvalid, strings.Join(labels, ", "))
 	}
 
 	// Scale the weights by a power of two that brings the largest into

@@ -48,7 +48,7 @@ type Judge interface {
 	Evaluate(ctx context.Context, evalCtx *loomv1.EvaluationContext) (*loomv1.JudgeResult, error)
 
 	// Weight returns the weight of this judge in the weighted average. It
-	// must be a finite number that is 0 or greater (see ValidateWeight). The
+	// must be a finite number that is 0 or greater (see judgeweight.Validate). The
 	// judges built from a JudgeConfig never return 0: they read a config
 	// weight of 0 as the default, 1. An implementation that returns 0 is
 	// reported with the others and counts for nothing in the weighted
@@ -90,7 +90,7 @@ type LLMJudge struct {
 //
 // config.Weight must be a finite number that is 0 or greater; 0 means the
 // default, 1. Any other weight is refused with an error that wraps
-// ErrInvalidWeight (see ValidateWeight).
+// judgeweight.ErrInvalid (see judgeweight.Validate).
 //
 // LLM resolution order:
 //  1. config.LlmConfig (full LLMConfig with provider/model/params) -- requires factory
@@ -132,7 +132,7 @@ func NewLLMJudge(llmProvider types.LLMProvider, config *loomv1.JudgeConfig, trac
 	}
 
 	// Refuse a weight that is not a finite number of 0 or more, before the
-	// default below turns 0 into 1 (see ValidateWeight).
+	// default below turns 0 into 1 (see judgeweight.Validate).
 	if err := validateConfigWeight(config); err != nil {
 		return nil, err
 	}
@@ -343,7 +343,7 @@ type AgentJudge struct {
 }
 
 // NewAgentJudge creates a new judge using a Loom agent. config.Weight follows
-// the rule of ValidateWeight: a finite number that is 0 or greater, with 0
+// the rule of judgeweight.Validate: a finite number that is 0 or greater, with 0
 // read as the default, 1.
 func NewAgentJudge(agent *agent.Agent, config *loomv1.JudgeConfig, tracer observability.Tracer) (*AgentJudge, error) {
 	if agent == nil {
@@ -359,7 +359,7 @@ func NewAgentJudge(agent *agent.Agent, config *loomv1.JudgeConfig, tracer observ
 	}
 
 	// Refuse a weight that is not a finite number of 0 or more, before the
-	// default below turns 0 into 1 (see ValidateWeight).
+	// default below turns 0 into 1 (see judgeweight.Validate).
 	if err := validateConfigWeight(config); err != nil {
 		return nil, err
 	}

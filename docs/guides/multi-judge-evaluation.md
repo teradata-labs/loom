@@ -138,7 +138,7 @@ Where the rule is applied:
 
 - `looms eval run` and `looms validate` refuse the eval suite file when they load it.
 - `looms judge register` (the `RegisterJudge` RPC) answers `InvalidArgument` and stores nothing.
-- The Go constructors (`judges.NewLLMJudge`, `judges.NewAgentJudge`, `judges.NewDecisionJudge`, `judges.NewJudgeFromConfig`) return an error that wraps `judges.ErrInvalidWeight`.
+- The Go constructors (`judges.NewLLMJudge`, `judges.NewAgentJudge`, `judges.NewDecisionJudge`, `judges.NewJudgeFromConfig`) return an error that wraps `judgeweight.ErrInvalid` (package `pkg/evals/judgeweight`).
 - In a `hawk` build, `judges.Registry.Register` and the aggregator apply the rule to a `Judge` written in Go. The aggregator returns an error instead of a score that is not a finite number, and the eval runner then fails the test case with that error as the reason. A Go judge may return weight 0: it is reported and counts for nothing in the weighted average. When every judge that answered has weight 0, there is no average and the evaluation is refused.
 
 Limit: the judge service behind `looms judge evaluate` and `looms judge evaluate-stream` checks the weight at registration but does not use it. Its `weighted-average` counts every judge equally. Only the eval suite runner (`looms eval run`, `hawk` build tag) applies the weights.

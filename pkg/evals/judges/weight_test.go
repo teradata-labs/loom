@@ -23,11 +23,12 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	decisionmock "github.com/teradata-labs/loom/pkg/decision/mock"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 )
 
-// weightCase is one weight and what the rule says about it. The same table
-// drives ValidateWeight and every constructor, so a constructor cannot
-// accept a weight that the rule refuses.
+// weightCase is one weight and what the rule (judgeweight.Validate, tested
+// in its own package) says about it. The table drives every constructor, so
+// a constructor cannot accept a weight that the rule refuses.
 type weightCase struct {
 	name   string
 	weight float64
@@ -61,26 +62,11 @@ func weightCases() []weightCase {
 func requireWeightRefusal(t *testing.T, err error, judge, shown string) {
 	t.Helper()
 	require.Error(t, err, "the weight must be refused")
-	require.ErrorIs(t, err, ErrInvalidWeight, "a weight refusal must wrap ErrInvalidWeight")
+	require.ErrorIs(t, err, judgeweight.ErrInvalid, "a weight refusal must wrap judgeweight.ErrInvalid")
 	assert.Contains(t, err.Error(), `"`+judge+`"`, "the error must name the judge")
 	assert.Contains(t, err.Error(), shown+" given", "the error must show the value")
 	assert.Contains(t, err.Error(), "a finite number that is 0 or greater", "the error must say what is allowed")
 	assert.Contains(t, err.Error(), "means the default, 1", "the error must say what 0 means")
-}
-
-func TestValidateWeight(t *testing.T) {
-	t.Parallel()
-	for _, tc := range weightCases() {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			err := ValidateWeight("safety-judge", tc.weight)
-			if tc.valid {
-				require.NoError(t, err, "the rule must accept this weight")
-				return
-			}
-			requireWeightRefusal(t, err, "safety-judge", tc.shown)
-		})
-	}
 }
 
 // TestJudgeConstructors_Weight builds a judge through every constructor with
@@ -188,36 +174,5 @@ func TestJudgeConstructors_WeightRefusalNamesTheIDWithoutAName(t *testing.T) {
 		judge, err := NewDecisionJudge(decisionmock.New(), &loomv1.JudgeConfig{Id: "decision-judge-7", Weight: math.NaN()}, nil)
 		requireWeightRefusal(t, err, "decision-judge-7", "NaN")
 		assert.Nil(t, judge, "a refused weight must not produce a judge")
-	})
-}
-
-// FuzzValidateWeight checks the rule against its definition for any float64
-// bit pattern: a weight is accepted exactly when it is finite and not
-// negative, and a refusal always carries the sentinel, the judge and the
-// rule. A weight reaches ValidateWeight from a YAML file or a gRPC request.
-func FuzzValidateWeight(f *testing.F) {
-	for _, tc := range weightCases() {
-		f.Add("judge", math.Float64bits(tc.weight))
-	}
-	f.Add("", math.Float64bits(1))
-	f.Add("a \"quoted\"\nname", uint64(0x7ff8000000000001)) // a NaN with a payload
-
-	f.Fuzz(func(t *testing.T, judge string, bits uint64) {
-		weight := math.Float64frombits(bits)
-		want := !math.IsNaN(weight) && !math.IsInf(weight, 0) && weight >= 0
-
-		err := ValidateWeight(judge, weight)
-
-		if want {
-			if err != nil {
-				t.Fatalf("ValidateWeight(%q, %v) refused a finite weight of 0 or more: %v", judge, weight, err)
-			}
-			return
-		}
-		if err == nil {
-			t.Fatalf("ValidateWeight(%q, %v) accepted a weight that is not a finite number of 0 or more", judge, weight)
-		}
-		require.ErrorIs(t, err, ErrInvalidWeight, "a refusal must wrap ErrInvalidWeight")
-		assert.Contains(t, err.Error(), "a finite number that is 0 or greater", "a refusal must say what is allowed")
 	})
 }

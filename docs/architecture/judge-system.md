@@ -319,7 +319,7 @@ type Judge interface {
 
 **Thread Safety**: Implementations must be safe for concurrent invocation (multiple goroutines evaluating different contexts).
 
-**Weight rule** (`pkg/evals/judges/weight.go`): a weight is a finite number that is 0 or greater. `judges.ValidateWeight` is the one statement of the rule; it refuses NaN, an infinity and a negative number with an error that wraps `judges.ErrInvalidWeight` and names the judge and the value. It clamps nothing. It is called where a weight enters:
+**Weight rule** (`pkg/evals/judgeweight`): a weight is a finite number that is 0 or greater. `judgeweight.Validate` is the one statement of the rule; it refuses NaN, an infinity and a negative number with an error that wraps `judgeweight.ErrInvalid` and names the judge and the value. It clamps nothing. The package imports only the standard library, so the suite loader in `pkg/evals` uses the rule without importing `pkg/evals/judges` (and through it `pkg/agent`) in a default build. It is called where a weight enters:
 
 | Entry point | Build | On a refused weight |
 |-------------|-------|---------------------|
@@ -748,8 +748,8 @@ func (a *Aggregator) Aggregate(verdicts []*loomv1.JudgeResult, judges []Judge, s
 | Condition | Strategies | Error wraps |
 |-----------|-----------|-------------|
 | A verdict is nil, or its overall score or a dimension score is NaN or an infinity | all | `judges.ErrInvalidVerdict` |
-| A judge's `Weight()` is NaN, an infinity or negative (also a judge that returned no verdict) | weighted average | `judges.ErrInvalidWeight` |
-| Every judge that returned a verdict has weight 0 | weighted average | `judges.ErrInvalidWeight` |
+| A judge's `Weight()` is NaN, an infinity or negative (also a judge that returned no verdict) | weighted average | `judgeweight.ErrInvalid` |
+| Every judge that returned a verdict has weight 0 | weighted average | `judgeweight.ErrInvalid` |
 | Finite scores so large that a sum of them is not finite | the strategies that add them | `judges.ErrInvalidVerdict` |
 
 No judge that Loom builds returns a score that is not finite: the LLM judge refuses a component outside 0-100, and the decision judge averages probabilities. A `Judge` written in Go can. `TotalCostUsd` and `TotalExecutionTimeMs` are plain sums and are not checked. The minimum and maximum start at 100 and 0, so they are wrong for a score outside 0-100; this is not checked.
@@ -1229,7 +1229,7 @@ func (a *Aggregator) weightedAverage(verdicts []*loomv1.JudgeResult, judges []Ju
     judgeWeights := make(map[string]float64, len(judges))
     for _, judge := range judges {
         weight := judge.Weight()
-        if err := ValidateWeight(judge.Name(), weight); err != nil { // NaN, infinity, negative
+        if err := judgeweight.Validate(judge.Name(), weight); err != nil { // NaN, infinity, negative
             return nil, err
         }
         judgeWeights[judge.ID()] = weight
@@ -1246,7 +1246,7 @@ func (a *Aggregator) weightedAverage(verdicts []*loomv1.JudgeResult, judges []Ju
         largestWeight = math.Max(largestWeight, weights[i])
     }
     if largestWeight == 0 {
-        return nil, fmt.Errorf("%w: every judge that returned a verdict has weight 0 ...", ErrInvalidWeight)
+        return nil, fmt.Errorf("%w: every judge that returned a verdict has weight 0 ...", judgeweight.ErrInvalid)
     }
 
     // 3. Scale the weights by a power of two so the largest is in [0.5, 1).

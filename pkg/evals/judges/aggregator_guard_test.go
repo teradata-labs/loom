@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 )
 
 // allStrategies lists every aggregation strategy, the unspecified one
@@ -141,7 +142,7 @@ func TestAggregator_WeightedAverage_Weights(t *testing.T) {
 
 				if tt.wantErr != nil {
 					require.Error(t, err, "these weights must be refused, not turned into a score")
-					require.ErrorIs(t, err, ErrInvalidWeight, "a weight refusal must wrap ErrInvalidWeight")
+					require.ErrorIs(t, err, judgeweight.ErrInvalid, "a weight refusal must wrap judgeweight.ErrInvalid")
 					for _, fragment := range tt.wantErr {
 						assert.Contains(t, err.Error(), fragment, "the refusal must name the judge and the value")
 					}
@@ -222,7 +223,7 @@ func TestAggregator_WeightedAverage_WeightSources(t *testing.T) {
 		t.Parallel()
 		judges := append(twoJudges(1, 1), &mockJudge{id: "cost", name: "Cost Judge", weight: math.NaN()})
 		got, err := agg.Aggregate(twoVerdicts(90, 60), judges, weighted)
-		require.ErrorIs(t, err, ErrInvalidWeight, "a judge set with a bad weight must be refused")
+		require.ErrorIs(t, err, judgeweight.ErrInvalid, "a judge set with a bad weight must be refused")
 		assert.Contains(t, err.Error(), `"Cost Judge"`, "the refusal must name the judge")
 		assert.Nil(t, got, "a refusal must carry no aggregate")
 	})
@@ -242,7 +243,7 @@ func TestAggregator_WeightedAverage_WeightSources(t *testing.T) {
 		// non-critical judge does in hybrid mode.
 		judges := append(twoJudges(0, 0), &mockJudge{id: "cost", name: "Cost Judge", weight: 2})
 		got, err := agg.Aggregate(twoVerdicts(90, 60), judges, weighted)
-		require.ErrorIs(t, err, ErrInvalidWeight, "verdicts that all carry weight 0 have no average")
+		require.ErrorIs(t, err, judgeweight.ErrInvalid, "verdicts that all carry weight 0 have no average")
 		assert.NotContains(t, err.Error(), "Cost Judge", "only the judges that returned a verdict are named")
 		assert.Nil(t, got, "a refusal must carry no aggregate")
 	})
@@ -499,9 +500,9 @@ func FuzzAggregate(f *testing.F) {
 			if got != nil {
 				t.Fatalf("Aggregate returned an aggregate with an error: %v", err)
 			}
-			isWeight, isVerdict := errors.Is(err, ErrInvalidWeight), errors.Is(err, ErrInvalidVerdict)
+			isWeight, isVerdict := errors.Is(err, judgeweight.ErrInvalid), errors.Is(err, ErrInvalidVerdict)
 			if !isWeight && !isVerdict {
-				t.Fatalf("the error wraps neither ErrInvalidWeight nor ErrInvalidVerdict: %v", err)
+				t.Fatalf("the error wraps neither judgeweight.ErrInvalid nor ErrInvalidVerdict: %v", err)
 			}
 			if isWeight && !weighted {
 				t.Fatalf("strategy %v does not read the weights and refused them: %v", strategy, err)

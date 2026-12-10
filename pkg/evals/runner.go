@@ -28,6 +28,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/evals/judges"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 )
 
 // Agent represents a generic agent interface for running evals
@@ -211,7 +212,7 @@ func (r *Runner) runTestCase(ctx context.Context, testCase *loomv1.TestCase) (*l
 	if r.suite.Spec.MultiJudge != nil && r.judgeOrchestrator != nil {
 		multiJudgeResult, err := r.evaluateWithJudges(ctx, testCase, response)
 		switch {
-		case errors.Is(err, judges.ErrInvalidWeight) || errors.Is(err, judges.ErrInvalidVerdict):
+		case errors.Is(err, judgeweight.ErrInvalid) || errors.Is(err, judges.ErrInvalidVerdict):
 			// The judges ran and their verdicts cannot be combined: the
 			// aggregator refused the weights or a score. This is not a judge
 			// step that could not run, which the next case only prints.
