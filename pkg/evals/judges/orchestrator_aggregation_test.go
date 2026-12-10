@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -170,7 +171,8 @@ func TestOrchestrator_Evaluate_RefusesAnAggregateThatIsNotFinite(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				core, logs := observer.New(zapcore.ErrorLevel)
-				orch := NewOrchestrator(&Config{Logger: zap.New(core)})
+				tracer := observability.NewMockTracer()
+				orch := NewOrchestrator(&Config{Logger: zap.New(core), Tracer: tracer})
 				ids := make([]string, 0, 2)
 				for _, judge := range tt.judges() {
 					require.NoError(t, orch.registry.Register(judge), "the judge must be registered")
@@ -212,6 +214,21 @@ func TestOrchestrator_Evaluate_RefusesAnAggregateThatIsNotFinite(t *testing.T) {
 				assert.Equal(t, tt.strategy.String(), fields["aggregation"], "the log line must carry the strategy")
 				assert.Contains(t, fields, "judge_ids", "the log line must carry the judge ids")
 				assert.Contains(t, fields, "error", "the log line must carry the error")
+
+				// The refusal is on the orchestration span, so a trace shows
+				// it and not only the log. Both calls of Aggregate (the
+				// hybrid early exit and the final one) go through here.
+				spans := tracer.GetSpansByName(observability.SpanJudgeOrchestration)
+				require.Len(t, spans, 1, "one evaluation has one orchestration span")
+				span := spans[0]
+				assert.Equal(t, observability.StatusError, span.Status.Code, "the span must have error status")
+				for _, fragment := range tt.wantText {
+					assert.Contains(t, span.Status.Message, fragment, "the span must carry the aggregator's error")
+				}
+				assert.Equal(t, span.Status.Message, span.Attributes[observability.AttrErrorMessage],
+					"the span must carry the error as an attribute")
+				assert.Equal(t, "failed to aggregate judge verdicts: "+span.Status.Message, err.Error(),
+					"the span and the returned error must carry the same refusal")
 			})
 		}
 	}
@@ -222,7 +239,8 @@ func TestOrchestrator_Evaluate_RefusesAnAggregateThatIsNotFinite(t *testing.T) {
 // does not move the weighted average.
 func TestOrchestrator_Evaluate_AJudgeWithWeightZeroCountsForNothing(t *testing.T) {
 	t.Parallel()
-	orch := NewOrchestrator(nil)
+	tracer := observability.NewMockTracer()
+	orch := NewOrchestrator(&Config{Tracer: tracer})
 	require.NoError(t, orch.registry.Register(scoredJudge("quality", "PASS", 90, constantWeight(0))), "weight 0 is allowed for a Go judge")
 	require.NoError(t, orch.registry.Register(scoredJudge("safety", "PASS", 84, constantWeight(2))), "the judge must be registered")
 
@@ -236,4 +254,10 @@ func TestOrchestrator_Evaluate_AJudgeWithWeightZeroCountsForNothing(t *testing.T
 	// Exact: the only verdict that counts has the score 84.
 	assert.Equal(t, 84.0, resp.FinalScore, "the judge with weight 0 must not move the average")
 	assert.True(t, resp.Passed, "84 passes the weighted average")
+
+	// The control for the span check of the refusal test: an evaluation that
+	// is not refused leaves no error on the orchestration span.
+	spans := tracer.GetSpansByName(observability.SpanJudgeOrchestration)
+	require.Len(t, spans, 1, "one evaluation has one orchestration span")
+	assert.NotEqual(t, observability.StatusError, spans[0].Status.Code, "an accepted evaluation must not mark the span as an error")
 }
