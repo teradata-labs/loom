@@ -551,3 +551,34 @@ func TestTrackedAgentQuestion_EarlierStageOfTheSameAgentStaysDone(t *testing.T) 
 	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, byIndex[0].Status)
 	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, byIndex[1].Status, "an answer is not an approval of the asking stage")
 }
+
+// The turn that parked returned no result, so its LLM calls were in no total.
+// The checkpoint carries them (carried_usage), and the resumed run adds them:
+// the run reports every call, the park included. The checkpoint also names the
+// human request, so a host need not parse the question text.
+func TestAgentQuestion_ParkedTurnIsInTheRunsCostAndNamesItsRequest(t *testing.T) {
+	r := newQuestionRig(t, false)
+	ckpt := r.suspend(t).Checkpoint
+
+	gate := ckpt.GetPendingGate()
+	require.NotEmpty(t, gate.GetParkedRequestId())
+	require.Contains(t, gate.GetQuestion(), gate.GetParkedRequestId(), "the id is the one the park notice names")
+	require.NotEmpty(t, gate.GetParkedSessionId())
+
+	carried := ckpt.GetCarriedUsage()
+	require.NotNil(t, carried, "the parked turn's usage rides in the checkpoint")
+	require.Equal(t, int32(1), carried.GetLlmCalls(), "the asker made one call before it parked")
+	require.InDelta(t, 0.001, carried.GetCostUsd(), 1e-9)
+
+	result, err := r.orch.ResumeWorkflow(context.Background(), r.pattern, roundTrip(t, ckpt), approve("use the sales schema"))
+	require.NoError(t, err)
+
+	var resultCalls int32
+	var resultCost float64
+	for _, res := range result.GetAgentResults() {
+		resultCalls += resultLLMCalls(res.GetCost())
+		resultCost += res.GetCost().GetCostUsd()
+	}
+	require.Equal(t, resultCalls+1, result.GetCost().GetLlmCalls(), "the run counts the parked call too")
+	require.InDelta(t, resultCost+0.001, result.GetCost().GetTotalCostUsd(), 1e-9)
+}

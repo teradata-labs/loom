@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -69,9 +70,9 @@ type pipelineState struct {
 
 	// One result per executed stage pass, in execution order. A stage
 	// attempt that a retry replaced is not here; its cost goes to the
-	// executor's aux collector (run_usage.go), which is not checkpointed. The
-	// exception is a failed attempt whose retry parked on a question: the run
-	// suspends, so that attempt is kept here to keep its cost.
+	// executor's aux collector (run_usage.go), which a checkpoint carries as
+	// carried_usage. A failed attempt whose retry parked on a question is
+	// still kept here as attempt history, as it was before carried_usage.
 	allResults []*loomv1.AgentResult
 
 	// Full output per completed stage of the current pass, index-aligned.
@@ -212,6 +213,9 @@ func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowChec
 	if err := e.checkResume(ctx, ckpt, decision); err != nil {
 		return nil, err
 	}
+	// What the run used before it suspended and no checkpointed result
+	// carries: the executor's own calls and a parked turn's (run_usage.go).
+	e.aux.seed(ckpt.GetCarriedUsage())
 
 	workflowID := ckpt.WorkflowId
 	if workflowID == "" {
@@ -237,9 +241,9 @@ func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowChec
 	state := &pipelineState{
 		allResults:         ckpt.AllResults,
 		stageOutputs:       make([]string, 0, len(e.pattern.Stages)),
-		modelsUsed:         ckpt.ModelsUsed,
+		modelsUsed:         maps.Clone(ckpt.ModelsUsed),
 		validationWarnings: ckpt.ValidationWarnings,
-		gateRevisions:      ckpt.GateRevisionCounts,
+		gateRevisions:      maps.Clone(ckpt.GateRevisionCounts),
 	}
 	if state.modelsUsed == nil {
 		state.modelsUsed = make(map[string]string)
@@ -317,9 +321,9 @@ func (e *PipelineExecutor) resumeAgentQuestion(ctx context.Context, startTime ti
 	state := &pipelineState{
 		allResults:         ckpt.AllResults,
 		stageOutputs:       make([]string, 0, len(e.pattern.Stages)),
-		modelsUsed:         ckpt.ModelsUsed,
+		modelsUsed:         maps.Clone(ckpt.ModelsUsed),
 		validationWarnings: ckpt.ValidationWarnings,
-		gateRevisions:      ckpt.GateRevisionCounts,
+		gateRevisions:      maps.Clone(ckpt.GateRevisionCounts),
 		startIndex:         idx,
 		revisionFeedback:   formatStageAnswers(answers),
 		revisionSource:     agentAnswerSource,
@@ -465,10 +469,11 @@ func (e *PipelineExecutor) buildCheckpoint(ctx context.Context, workflowID strin
 		NextStageIndex:     int32(gatedIndex + 1), // #nosec G115 -- stage counts are tiny
 		StageSnapshots:     snaps,
 		AllResults:         state.allResults,
-		ModelsUsed:         state.modelsUsed,
+		ModelsUsed:         maps.Clone(state.modelsUsed),
 		ValidationWarnings: state.validationWarnings,
-		GateRevisionCounts: state.gateRevisions,
+		GateRevisionCounts: maps.Clone(state.gateRevisions),
 		PendingGate:        gateReq,
+		CarriedUsage:       e.aux.snapshot(),
 		SharedMemory:       snapshotWorkflowMemory(ctx, e.orchestrator),
 		CreatedAtMs:        time.Now().UnixMilli(),
 	}, nil
@@ -506,6 +511,14 @@ func (e *PipelineExecutor) suspendOnAgentQuestion(
 		StageNumber:  int32(i + 1), // #nosec G115 -- stage counts are tiny
 		Question:     parkErr.Error(),
 		RequestType:  AgentQuestionRequestType,
+	}
+	// The parked turn returned no result, so its calls are counted here and
+	// carried in the checkpoint; the host reads the request by id, not text.
+	var parked *agent.TurnParkedError
+	if errors.As(parkErr, &parked) {
+		e.aux.addParked(parked)
+		gateReq.ParkedRequestId = parked.RequestID
+		gateReq.ParkedSessionId = parked.SessionID
 	}
 	// buildCheckpoint points at gatedIndex+1. The asking stage has no output,
 	// so name the stage before it: the checkpoint then points back at i.

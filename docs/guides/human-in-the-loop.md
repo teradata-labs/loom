@@ -412,9 +412,21 @@ on a review gate.
 No Loom binary enables `agent.WithHITLPark`, so `looms workflow run` never writes
 a question checkpoint: `--answer` is for checkpoints written by a host that enables park.
 
+A question checkpoint is answered once. If its resume asks again, the run writes
+a new checkpoint for the new question: answer that one. Resuming the earlier
+checkpoint a second time reuses its answer session, which is parked on the new
+question, and fails with `SessionParkedError`.
+
+The checkpoint names the human request it waits on: `pending_gate.parked_request_id`
+and `pending_gate.parked_session_id` (each ask, including a second one or a
+validation retry that asks, gets its own). Read them rather than parsing `question`.
+The run's usage before the suspension that no result carries, including the parked
+turn's calls, rides in `carried_usage` and is added to the totals on resume.
+
 The question itself is not in the checkpoint. It lives in the host's
-human-request store (the store passed to `agent.WithHITLPark`), keyed by the
-stage's session; `pending_gate.question` carries only the park notice.
+human-request store (the store passed to `agent.WithHITLPark`), under the id in
+`pending_gate.parked_request_id` (in the session `pending_gate.parked_session_id`);
+`pending_gate.question` carries only the park notice.
 
 A stage can ask again after it is answered, and each re-run starts a fresh
 session. So that the stage still sees its earlier answers, the new checkpoint
