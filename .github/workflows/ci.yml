@@ -582,10 +582,20 @@ jobs:
       - name: Generate weaver.yaml from template
         run: go run ./cmd/generate-weaver
 
+      # Same binary as `just security`: the version is gosec_version in the
+      # Justfile. Not the securego/gosec action: the action at tag vX runs the
+      # previous release's image, so it can't be matched locally.
       - name: Run Gosec Security Scanner
-        uses: securego/gosec@5eb1d104ef85ff2c905c877eb600e8c1dee33a22 # v2.30.0
-        with:
-          args: '-no-fail -fmt sarif -out results.sarif -exclude-dir=gen -exclude-dir=third_party ./...'
+        run: |
+          GOSEC_VERSION=$(sed -n 's/^gosec_version := "\([0-9][0-9.]*\)"$/\1/p' Justfile)
+          if [ -z "$GOSEC_VERSION" ]; then
+            echo "::error::gosec_version not found in Justfile"
+            exit 1
+          fi
+          echo "Running gosec v${GOSEC_VERSION}"
+          go run "github.com/securego/gosec/v2/cmd/gosec@v${GOSEC_VERSION}" \
+            -no-fail -fmt sarif -out results.sarif \
+            -exclude-dir=gen -exclude-dir=third_party ./...
 
       - name: Fix SARIF schema compliance
         run: |
