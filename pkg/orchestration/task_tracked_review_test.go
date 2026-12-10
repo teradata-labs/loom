@@ -75,6 +75,22 @@ func historyLen(t *testing.T, mgr *task.Manager, id string) int {
 	return len(h)
 }
 
+// closeCount counts a row's "closed" history entries. CloseTask writes one on
+// every close, together with its completion event and graph-memory record, so
+// a count of one proves the row was closed once.
+func closeCount(t *testing.T, mgr *task.Manager, id string) int {
+	t.Helper()
+	h, err := mgr.GetHistory(context.Background(), id)
+	require.NoError(t, err)
+	n := 0
+	for _, e := range h {
+		if e.Action == "closed" {
+			n++
+		}
+	}
+	return n
+}
+
 func pipeline(stages ...*loomv1.PipelineStage) *loomv1.WorkflowPattern {
 	return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Pipeline{Pipeline: &loomv1.PipelinePattern{
 		InitialPrompt: "Create an orders table", Stages: stages,
@@ -207,6 +223,10 @@ func TestTrackedGate_SameAgentInTwoStagesAndARewind(t *testing.T) {
 	stages, root = stagesInOrder(t, mgr)
 	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, stages[0].Status)
 	require.Equal(t, firstClose, stages[0].ClosedAt, "the rewound stage is not closed twice")
+	// The rerun's output replaces the first attempt's on the rewound row: the
+	// earlier "draft one" alone does not satisfy this.
+	require.Contains(t, stages[0].Notes, "draft one, revised", "the rewound stage shows what its rerun wrote")
+	require.Equal(t, 1, closeCount(t, mgr, stages[0].ID), "the rewound stage is closed exactly once")
 	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, stages[1].Status,
 		"the rerun of stage 1 must not be recorded on the stage under review")
 	require.Equal(t, awaitingReviewNote, stages[1].Notes)
@@ -225,12 +245,59 @@ func TestTrackedGate_SameAgentInTwoStagesAndARewind(t *testing.T) {
 		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
 	require.NoError(t, err)
 	stages, root = stagesInOrder(t, mgr)
-	require.Contains(t, stages[0].Notes, "draft one")
+	require.Contains(t, stages[0].Notes, "draft one, revised", "stage 1 keeps its rerun's output after the approval")
 	require.NotContains(t, stages[0].Notes, "draft two", "the approved output belongs to stage 2, not stage 1")
+	require.Equal(t, firstClose, stages[0].ClosedAt, "the rewound stage is not closed again by the approval")
+	require.Equal(t, 1, closeCount(t, mgr, stages[0].ID), "the rewound stage is closed exactly once")
 	require.Contains(t, stages[1].Notes, "draft two, revised", "stage 2 keeps the attempt the reviewer approved")
 	for i, st := range stages {
 		require.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, st.Status, "stage %d", i+1)
 	}
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, root.Status)
+}
+
+// Stages wait OPEN behind their predecessor (AddSequenceDependency), so the
+// store's OPEN-and-unclaimed check alone let another agent claim a later stage
+// by id while the run was paused at a review. On main those stages were
+// BLOCKED and refused. The claim is refused again; the stage stays OPEN and
+// unclaimed, with nothing recorded; and the run still finishes normally.
+func TestTrackedGate_WaitingStageCannotBeClaimedOutOfOrder(t *testing.T) {
+	orch, mgr := newReviewRig(t, map[string]agent.LLMProvider{
+		"analyst":  newRecordingLLMProvider("requirements: orders table"),
+		"designer": newRecordingLLMProvider("CREATE TABLE orders (...)"),
+		"executor": newRecordingLLMProvider("Table created successfully"),
+	})
+	pattern := pipeline(
+		&loomv1.PipelineStage{AgentId: "analyst", PromptTemplate: "Analyze: {{previous}}"},
+		&loomv1.PipelineStage{AgentId: "designer", PromptTemplate: "Design: {{previous}}", HitlGate: &loomv1.HITLGate{}},
+		&loomv1.PipelineStage{AgentId: "executor", PromptTemplate: "Execute: {{previous}}"},
+	)
+	ctx := context.Background()
+	suspended := suspendGated(t, orch, pattern)
+
+	stages, _ := stagesInOrder(t, mgr)
+	require.Len(t, stages, 3)
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, stages[1].Status, "stage 2 is under review")
+	waiting := stages[2]
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, waiting.Status, "stage 3 waits OPEN, not BLOCKED")
+	historyBefore := historyLen(t, mgr, waiting.ID)
+
+	_, err := mgr.ClaimTask(ctx, waiting.ID, "another-agent", "another-session")
+	require.ErrorIs(t, err, task.ErrTaskNotReady, "a stage whose predecessor is unfinished cannot be claimed")
+
+	stages, _ = stagesInOrder(t, mgr)
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, stages[2].Status)
+	require.Empty(t, stages[2].ClaimedBySession)
+	require.Equal(t, historyBefore, historyLen(t, mgr, waiting.ID), "a refused claim records nothing")
+
+	_, err = orch.ResumeWorkflow(ctx, pattern, suspended.Checkpoint,
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.NoError(t, err)
+	stages, root := stagesInOrder(t, mgr)
+	for i, st := range stages {
+		require.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, st.Status, "stage %d", i+1)
+	}
+	require.Contains(t, stages[2].Notes, "Table created successfully")
 	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_DONE, root.Status)
 }
 

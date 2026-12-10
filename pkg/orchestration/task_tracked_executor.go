@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -938,20 +939,36 @@ func (t *TaskTrackedOrchestrator) closeStagesWithResults(
 		agentResult := assigned[tk]
 		handled[tk.ID] = true
 
-		// Skip tasks already closed (from resume).
-		if tk.Status == loomv1.TaskStatus_TASK_STATUS_DONE {
-			continue
-		}
-
-		// Update notes with the stage output.
 		output := agentResult.Output
 		if len(output) > maxStageOutputNotes {
 			// Rune-safe: Notes is a proto string, and LLM output is far
 			// likelier than an agent id to carry multi-byte runes.
 			output = cutAtRuneBoundary(output, maxStageOutputNotes) + "\n[output truncated]"
 		}
-		tk.Notes = fmt.Sprintf("[%s] Stage completed\nOutput: %s",
-			time.Now().Format("2006-01-02 15:04"), output)
+		outputLine := "Output: " + output
+
+		// A row already DONE was closed by an earlier attempt (a resumed run, or
+		// a stage a reviewer's REVISE rewound and re-ran). It is never closed
+		// again: no second close history, completion event or graph-memory
+		// record. But its notes must show the output the stage ENDED with, so a
+		// rerun's newer output replaces the earlier one. An unchanged output (a
+		// resume replaying the same result) leaves the row untouched.
+		if tk.Status == loomv1.TaskStatus_TASK_STATUS_DONE {
+			if strings.HasSuffix(tk.Notes, "\n"+outputLine) {
+				continue
+			}
+			tk.Notes = fmt.Sprintf("[%s] Stage completed\n%s",
+				time.Now().Format("2006-01-02 15:04"), outputLine)
+			if _, err := t.manager.UpdateTask(ctx, tk, nil); err != nil {
+				t.logger.Warn("task tracking: failed to update task notes",
+					zap.String("task_id", tk.ID), zap.Error(err))
+			}
+			continue
+		}
+
+		// Update notes with the stage output.
+		tk.Notes = fmt.Sprintf("[%s] Stage completed\n%s",
+			time.Now().Format("2006-01-02 15:04"), outputLine)
 		if _, err := t.manager.UpdateTask(ctx, tk, nil); err != nil {
 			t.logger.Warn("task tracking: failed to update task notes",
 				zap.String("task_id", tk.ID), zap.Error(err))

@@ -128,13 +128,13 @@ The task system provides persistent, dependency-aware work decomposition and kan
 - Cycle detection uses DFS from `toTaskID` following outgoing BLOCKS edges, checking if `fromTaskID` is reachable. O(V+E) worst case.
 - Auto-completion cascades: when a task closes, if all siblings under the same parent are terminal, the parent auto-closes recursively.
 - Auto-unblock: when a blocker completes, all its dependents are checked. If their remaining BLOCKS dependencies are all satisfied, they transition from BLOCKED to OPEN.
-- Workflow stage order: the task-tracked orchestrator chains a run's stages with `AddSequenceDependency`, the same BLOCKS edge without the auto-block, because the next stage is not waiting on a person. Those stages stay OPEN while they wait and are claimed only once `IsReady` reports their earlier stages finished. `AddDependency` keeps its auto-block for every other caller.
+- Workflow stage order: the task-tracked orchestrator chains a run's stages with `AddSequenceDependency`, the same BLOCKS edge without the auto-block, because the next stage is not waiting on a person. Those stages stay OPEN while they wait. The edge is marked (`sequence` in the dependency metadata), and `ClaimTask` refuses a task with a marked edge whose blocker is unfinished or cannot be read (`ErrTaskNotReady`), so no agent can claim a stage out of turn. A task without a marked edge claims as before: `AddDependency` keeps its auto-block for every other caller, and the BLOCKED status is what holds those dependents. `IsReady` reports whether every BLOCKS blocker has finished; a deleted blocker counts as finished, as it does for the ready front, and any other read error counts as unfinished.
 - Graph memory integration: on task close, a memory entity is created summarizing the completed work (salience 0.6, type "experience"). Best-effort.
 - Event publishing is best-effort via `communication.MessageBus`. Failures are logged, not returned.
 
 **Invariants**:
 - The dependency graph is always a DAG (no cycles in BLOCKS edges).
-- A task can only be claimed if it is in OPEN status.
+- A task can only be claimed if it is in OPEN status. A task ordered by `AddSequenceDependency` must also have every marked predecessor finished.
 - WIP limits are enforced at claim time per-lane on the board.
 - Terminal states are DONE, DEFERRED, CANCELLED. A task in terminal state cannot be claimed.
 
