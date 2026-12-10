@@ -26,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/internal/sqlitedriver"
@@ -368,6 +370,154 @@ func TestLearningAgent_AnalyzesRowOfTwoFlushes(t *testing.T) {
 		assert.InDelta(t, 0.6, got.JudgeCriterionScores["safety"], 1e-9, "criterion score over the four evaluations")
 		assert.InDelta(t, 0.12, resp.Summary.TotalCostUsd, 1e-9, "cost of the four usages")
 	})
+}
+
+// A stored JSON column that cannot be decoded (a hand edit, a writer that is
+// not loom) must not stop the flush. A flush is one transaction over all keys,
+// so an error for one row would keep every key out of the table, on every
+// later flush, and the buffer would grow. The write takes the column as it
+// can (see storedPatternRow.stats), rebuilds it, and says so at error level
+// and in the trace, with the row's key. Every other figure of the row stays
+// exact.
+func TestPatternEffectivenessTracker_UndecodableStoredColumnDoesNotBlock(t *testing.T) {
+	const notJSON = `{"timeout": 1, not json`
+
+	tests := []struct {
+		name string
+		// damage maps a column to the text that replaces it in the stored row.
+		damage map[string]string
+		// wantReported are the columns that the log and the trace must name.
+		wantReported []string
+		// wantErrorTypes and wantCriteria are the two rebuilt columns.
+		wantErrorTypes map[string]int
+		wantCriteria   map[string]float64
+	}{
+		{
+			// The earlier counts cannot be read: the column holds this write's.
+			name:           "error types",
+			damage:         map[string]string{"error_types_json": notJSON},
+			wantReported:   []string{"error_types_json"},
+			wantErrorTypes: map[string]int{"timeout": 1},
+			wantCriteria:   map[string]float64{"safety": 0.6, "cost": 0.5},
+		},
+		{
+			// A map of the wrong type is as unreadable as broken text.
+			name:           "error types of the wrong type",
+			damage:         map[string]string{"error_types_json": `{"timeout": "many"}`},
+			wantReported:   []string{"error_types_json"},
+			wantErrorTypes: map[string]int{"timeout": 1},
+			wantCriteria:   map[string]float64{"safety": 0.6, "cost": 0.5},
+		},
+		{
+			// Without the sums, the stored averages give them, as for an old row.
+			name:           "criterion sums",
+			damage:         map[string]string{"judge_criterion_sums_json": notJSON},
+			wantReported:   []string{"judge_criterion_sums_json"},
+			wantErrorTypes: map[string]int{"timeout": 2},
+			wantCriteria:   map[string]float64{"safety": 0.6, "cost": 0.5},
+		},
+		{
+			name:           "criterion counts",
+			damage:         map[string]string{"judge_criterion_counts_json": notJSON},
+			wantReported:   []string{"judge_criterion_counts_json"},
+			wantErrorTypes: map[string]int{"timeout": 2},
+			wantCriteria:   map[string]float64{"safety": 0.6, "cost": 0.5},
+		},
+		{
+			// The averages are worked out from the sums on every write, so a
+			// damaged average with good sums loses nothing and is not reported.
+			name:           "criterion averages, sums intact",
+			damage:         map[string]string{"judge_criterion_scores_json": notJSON},
+			wantErrorTypes: map[string]int{"timeout": 2},
+			wantCriteria:   map[string]float64{"safety": 0.6, "cost": 0.5},
+		},
+		{
+			// Nothing of the earlier criterion scores can be read: the column
+			// holds this write's.
+			name: "criterion sums and averages",
+			damage: map[string]string{
+				"judge_criterion_sums_json":   notJSON,
+				"judge_criterion_scores_json": notJSON,
+			},
+			wantReported:   []string{"judge_criterion_sums_json", "judge_criterion_scores_json"},
+			wantErrorTypes: map[string]int{"timeout": 2},
+			wantCriteria:   map[string]float64{"safety": 0.3, "cost": 0.5},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				db, _ := openGatedTrackerDB(t)
+				tracer := observability.NewMockTracer()
+				tracker := NewPatternEffectivenessTracker(db, tracer, nil, time.Hour, time.Hour)
+
+				logs, restore := observeGlobalLogger()
+				t.Cleanup(restore)
+
+				recordMergeUsages(tracker, 0, 3)
+				require.NoError(t, tracker.flush(ctx), "the first flush")
+				for column, text := range tt.damage {
+					// The column names come from the test table.
+					_, err := db.Exec("UPDATE pattern_effectiveness SET "+column+" = ? WHERE pattern_name = ?", text, mergePattern)
+					require.NoError(t, err, "damage column %s", column)
+				}
+				tracer.Reset()
+
+				// The damaged key and another key, in one flush.
+				recordMergeUsages(tracker, 3, 4)
+				tracker.RecordUsage(ctx, "other-pattern", "control", "sql", "agent-1",
+					true, 0.01, 100*time.Millisecond, "", "anthropic", "claude-3", nil)
+				require.NoError(t, tracker.flush(ctx), "a row that cannot be decoded must not stop the flush")
+
+				assert.Equal(t, 1, readStoredUsage(t, db, "other-pattern").totalUsages, "the other key must be stored")
+
+				got := readStoredUsage(t, db, mergePattern)
+				assert.Equal(t, 4, got.totalUsages, "usages of both flushes")
+				assert.Equal(t, 2, got.successCount, "success count")
+				assert.Equal(t, 2, got.failureCount, "failure count")
+				assert.InDelta(t, 0.03, got.avgCostUSD, 1e-9, "average cost over the four usages")
+				assert.Equal(t, int64(300), got.avgLatencyMS, "average latency over the four usages")
+				assert.InDelta(t, 0.5, got.judgePassRate.Float64, 1e-9, "judge pass rate over the four evaluations")
+				assert.InDelta(t, 60.0, got.judgeAvgScore.Float64, 1e-9, "judge score over the four evaluations")
+				assert.Equal(t, tt.wantErrorTypes, got.errorTypes, "the error types column must be readable again")
+				assert.InDeltaMapValues(t, tt.wantCriteria, got.judgeCriterionScores, 1e-9, "the criterion scores column must be readable again")
+
+				// Reported once for each column, with the key of the row.
+				var logged, traced []string
+				for _, entry := range logs.FilterLevelExact(zap.ErrorLevel).All() {
+					fields := entry.ContextMap()
+					assert.Equal(t, mergePattern, fields["pattern_name"], "the log line must name the pattern")
+					assert.Equal(t, "control", fields["variant"], "the log line must name the variant")
+					assert.Equal(t, "agent-1", fields["agent_id"], "the log line must name the agent")
+					assert.Contains(t, fields, "window_start", "the log line must name the window")
+					assert.Contains(t, fields, "error", "the log line must carry the decode error")
+					logged = append(logged, fields["column"].(string))
+				}
+				flushSpans := tracer.GetSpansByName(flushSpanName)
+				require.Len(t, flushSpans, 1, "the flush must have one span")
+				assert.Equal(t, observability.StatusOK, flushSpans[0].Status.Code, "the flush succeeded")
+				for _, event := range flushSpans[0].Events {
+					if event.Name != "pattern_tracker.stored_column_undecodable" {
+						continue
+					}
+					assert.Equal(t, mergePattern, event.Attributes["pattern_name"], "the span event must name the pattern")
+					traced = append(traced, event.Attributes["column"].(string))
+				}
+				assert.ElementsMatch(t, tt.wantReported, logged, "columns in the error log")
+				assert.ElementsMatch(t, tt.wantReported, traced, "columns in the trace")
+			})
+		})
+	}
+}
+
+// observeGlobalLogger replaces zap's global logger, which the tracker logs
+// through, with one that records its lines. The returned function puts the
+// earlier logger back.
+func observeGlobalLogger() (*observer.ObservedLogs, func()) {
+	core, logs := observer.New(zap.DebugLevel)
+	return logs, zap.ReplaceGlobals(zap.New(core))
 }
 
 // patternEffectivenessSchemaBeforeSums is the table as InitSelfImprovementSchema

@@ -26,6 +26,7 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/communication"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"go.uber.org/zap"
 )
 
 // PatternEffectivenessTracker tracks pattern usage effectiveness in real-time.
@@ -366,6 +367,13 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) (err error) {
 		return err
 	}
 
+	// The columns that could not be decoded are rebuilt now, not before.
+	for _, m := range written {
+		for _, column := range m.undecodable {
+			t.reportUndecodableColumn(ctx, m.stats, column)
+		}
+	}
+
 	// Publish to MessageBus if available. Only now: a subscriber must not
 	// get a metric for a row that a failed commit did not store, and a flush
 	// that is tried again must not publish the same write twice.
@@ -495,6 +503,9 @@ func (t *PatternEffectivenessTracker) writeSnapshot(
 // lock, where a tracker on another connection waits for its busy timeout. A
 // transaction that read the row first would fail with "database is locked",
 // with no wait, when another writer got in between its read and its write.
+//
+// A JSON column of the stored row that cannot be decoded does not fail the
+// write; see storedPatternRow.stats. The returned metric names such columns.
 func mergeIntoStoredRow(ctx context.Context, stmts patternRowStatements, recorded *patternStats) (writtenMetric, error) {
 	key := []any{recorded.PatternName, recorded.Variant, recorded.AgentID, recorded.WindowStart.Unix()}
 
@@ -519,16 +530,14 @@ func mergeIntoStoredRow(ctx context.Context, stmts patternRowStatements, recorde
 		return writtenMetric{}, fmt.Errorf("failed to read pattern effectiveness: %w", err)
 	}
 
-	merged, err := row.stats(recorded)
-	if err != nil {
-		return writtenMetric{}, err
-	}
+	merged, undecodable := row.stats(recorded)
 	merged.merge(recorded)
 
 	metric, err := merged.metric()
 	if err != nil {
 		return writtenMetric{}, err
 	}
+	metric.undecodable = undecodable
 
 	args := append([]any{
 		merged.TotalUsages, merged.SuccessCount, merged.FailureCount, metric.successRate,
@@ -592,7 +601,23 @@ type storedPatternRow struct {
 //     the evaluations.
 //   - sum and count of each criterion: its average times the evaluations, and
 //     the evaluations.
-func (r *storedPatternRow) stats(key *patternStats) (*patternStats, error) {
+//
+// A JSON column that cannot be decoded. A flush is one transaction over all
+// keys, so an error here would keep every key out of the table on every later
+// flush, for as long as the buffer holds an entry of this row's window. The
+// column is therefore taken as far as it can be, and the write rebuilds it:
+//   - error types: taken as empty. The earlier counts are lost.
+//   - criterion sums or counts: the pair is taken as missing, and the stored
+//     averages give the sums as for an old row. When the averages cannot be
+//     decoded either, the criteria are taken as empty.
+//   - criterion averages of a row with good sums: not read. The write works
+//     them out again from the sums; nothing is lost.
+//
+// Every other figure of the row is a number column and stays exact. stats
+// returns the columns it could not decode; flush reports each one after the
+// commit (reportUndecodableColumn). No writer in loom stores such a column:
+// each one is json.Marshal output. A hand edit or another program can.
+func (r *storedPatternRow) stats(key *patternStats) (*patternStats, []undecodableColumn) {
 	s := &patternStats{
 		PatternName: key.PatternName,
 		Variant:     key.Variant,
@@ -612,6 +637,7 @@ func (r *storedPatternRow) stats(key *patternStats) (*patternStats, error) {
 		JudgeCriterionScores: make(map[string]float64),
 		JudgeCriterionCounts: make(map[string]int),
 	}
+	var undecodable []undecodableColumn
 	usages := float64(r.totalUsages)
 
 	s.TotalCostUSD = r.avgCostUSD.Float64 * usages
@@ -622,17 +648,39 @@ func (r *storedPatternRow) stats(key *patternStats) (*patternStats, error) {
 	if r.totalLatencyMS.Valid {
 		s.TotalLatencyMS = r.totalLatencyMS.Int64
 	}
-	if r.errorTypesJSON.Valid && r.errorTypesJSON.String != "" {
-		if err := json.Unmarshal([]byte(r.errorTypesJSON.String), &s.ErrorTypes); err != nil {
-			return nil, fmt.Errorf("failed to decode stored error types of %s: %w", key.PatternName, err)
+
+	if errorTypes, err := decodeStoredMap[int](r.errorTypesJSON); err != nil {
+		undecodable = append(undecodable, undecodableColumn{name: "error_types_json", err: err})
+	} else {
+		s.ErrorTypes = errorTypes
+	}
+
+	// The sums and counts of each criterion, when the row has both and both
+	// can be decoded.
+	haveCriterionSums := false
+	if r.judgeCriterionSumsJSON.Valid && r.judgeCriterionCountsJSON.Valid {
+		sums, sumsErr := decodeStoredMap[float64](r.judgeCriterionSumsJSON)
+		counts, countsErr := decodeStoredMap[int](r.judgeCriterionCountsJSON)
+		if sumsErr != nil {
+			undecodable = append(undecodable, undecodableColumn{name: "judge_criterion_sums_json", err: sumsErr})
+		}
+		if countsErr != nil {
+			undecodable = append(undecodable, undecodableColumn{name: "judge_criterion_counts_json", err: countsErr})
+		}
+		if sumsErr == nil && countsErr == nil {
+			s.JudgeCriterionScores, s.JudgeCriterionCounts = sums, counts
+			haveCriterionSums = true
 		}
 	}
 
-	// The averages of each criterion, for a row without their sums and counts.
+	// Otherwise the averages of each criterion stand in for them.
 	criterionAverages := make(map[string]float64)
-	if r.judgeCriterionScoresJSON.Valid && r.judgeCriterionScoresJSON.String != "" {
-		if err := json.Unmarshal([]byte(r.judgeCriterionScoresJSON.String), &criterionAverages); err != nil {
-			return nil, fmt.Errorf("failed to decode stored judge criterion scores of %s: %w", key.PatternName, err)
+	if !haveCriterionSums {
+		averages, err := decodeStoredMap[float64](r.judgeCriterionScoresJSON)
+		if err != nil {
+			undecodable = append(undecodable, undecodableColumn{name: "judge_criterion_scores_json", err: err})
+		} else {
+			criterionAverages = averages
 		}
 	}
 
@@ -654,21 +702,70 @@ func (r *storedPatternRow) stats(key *patternStats) (*patternStats, error) {
 		s.JudgeTotalScore = r.judgeTotalScore.Float64
 	}
 
-	if r.judgeCriterionSumsJSON.Valid && r.judgeCriterionCountsJSON.Valid {
-		if err := json.Unmarshal([]byte(r.judgeCriterionSumsJSON.String), &s.JudgeCriterionScores); err != nil {
-			return nil, fmt.Errorf("failed to decode stored judge criterion sums of %s: %w", key.PatternName, err)
-		}
-		if err := json.Unmarshal([]byte(r.judgeCriterionCountsJSON.String), &s.JudgeCriterionCounts); err != nil {
-			return nil, fmt.Errorf("failed to decode stored judge criterion counts of %s: %w", key.PatternName, err)
-		}
-	} else {
+	if !haveCriterionSums {
 		for criterion, average := range criterionAverages {
 			s.JudgeCriterionScores[criterion] = average * float64(evaluations)
 			s.JudgeCriterionCounts[criterion] = int(evaluations)
 		}
 	}
 
-	return s, nil
+	return s, undecodable
+}
+
+// undecodableColumn is a JSON column of a stored row that stats could not
+// decode, with the decoder's error.
+type undecodableColumn struct {
+	name string
+	err  error
+}
+
+// decodeStoredMap decodes a stored JSON map column. NULL and the empty string
+// are an empty map. On an error it returns no map: json.Unmarshal can fill a
+// map in part before it fails.
+func decodeStoredMap[V int | float64](column sql.NullString) (map[string]V, error) {
+	decoded := make(map[string]V)
+	if !column.Valid || column.String == "" {
+		return decoded, nil
+	}
+	if err := json.Unmarshal([]byte(column.String), &decoded); err != nil {
+		return nil, err
+	}
+	if decoded == nil { // the JSON text "null"
+		decoded = make(map[string]V)
+	}
+	return decoded, nil
+}
+
+// reportUndecodableColumn says, at error level and in the trace, that a write
+// rebuilt a stored JSON column it could not decode. flush calls it after the
+// commit for each such column. row gives the key of the row.
+//
+// The tracker has no logger of its own, so the line goes to zap's global
+// logger, as in pkg/llm/tool_schema.go. looms serve sets that logger; a
+// program that does not (looms eval) gets no line, and with a tracer that
+// drops spans it gets no span event either.
+func (t *PatternEffectivenessTracker) reportUndecodableColumn(ctx context.Context, row *patternStats, column undecodableColumn) {
+	zap.L().Error("pattern tracker: a stored column of pattern_effectiveness could not be decoded; the write rebuilt it without its earlier content",
+		zap.String("column", column.name),
+		zap.String("pattern_name", row.PatternName),
+		zap.String("variant", row.Variant),
+		zap.String("agent_id", row.AgentID),
+		zap.Int64("window_start", row.WindowStart.Unix()),
+		zap.Error(column.err),
+	)
+	if span := observability.SpanFromContext(ctx); span != nil {
+		span.AddEvent("pattern_tracker.stored_column_undecodable", map[string]interface{}{
+			"column":       column.name,
+			"pattern_name": row.PatternName,
+			"variant":      row.Variant,
+			"agent_id":     row.AgentID,
+			"window_start": row.WindowStart.Unix(),
+			"error":        column.err.Error(),
+		})
+	}
+	t.tracer.RecordMetric("metaagent.pattern_tracker.undecodable_columns", 1.0, map[string]string{
+		"column": column.name,
+	})
 }
 
 // writtenMetric is one row as flush stored it: the sums and counts in stats,
@@ -689,6 +786,10 @@ type writtenMetric struct {
 
 	judgeCriterionSumsJSON   string
 	judgeCriterionCountsJSON string
+
+	// undecodable are the JSON columns of the stored row that could not be
+	// decoded and that this write rebuilt.
+	undecodable []undecodableColumn
 }
 
 // metric works out the rates, averages and JSON columns of a row from its
