@@ -311,7 +311,7 @@ func (t *HawkTracer) flushNow() error {
 			}
 			continue
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 
 		// Check status code
 		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {

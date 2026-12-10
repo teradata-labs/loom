@@ -114,7 +114,7 @@ func TestRunner_Run_WithStore(t *testing.T) {
 	// Create store
 	store, err := NewStore(":memory:")
 	require.NoError(t, err)
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	// Create runner with store
 	runner := NewRunner(suite, agent, store, nil)
