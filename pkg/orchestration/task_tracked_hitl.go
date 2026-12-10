@@ -42,7 +42,13 @@ import (
 //     output the reviewer approved, and the run records the rest as
 //     ExecutePattern would.
 //   - Sent back for changes: the root is IN_PROGRESS while the stage reruns.
+//     When the rerun stops at an earlier gate, only the stages the current
+//     pass completed are recorded; a later stage that was under review stays
+//     IN_PROGRESS (claimed by the run) without the review note until it reruns.
 //   - Rejected: the root and every stage that did not finish are CANCELLED.
+//
+// A board waiting at a review is continued only by ResumeWorkflow: another
+// execution under the same workflow id gets a board of its own.
 
 // awaitingReviewNote is the note left on the root and the gated stage while a
 // run waits at a review.
@@ -272,19 +278,37 @@ func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID 
 	}
 	gate := ckpt.GetPendingGate()
 
+	// Only the stages the current pass has completed are done: the checkpoint's
+	// stage snapshots. all_results is attempt history, and after a revision (or
+	// an iterative restart) that rewinds to an earlier stage it still holds the
+	// superseded output of every stage after the rewind target, the stage that
+	// asked for the revision included. Recording those closed a stage that has
+	// not re-run as DONE with stale output, and when it was the last open stage
+	// the root auto-closed DONE while the run still waited for review. A gate's
+	// stage has finished, and its result is held back until the review.
+	completed := len(ckpt.GetStageSnapshots())
 	finished := make([]*loomv1.AgentResult, 0, len(ckpt.GetAllResults()))
 	for _, res := range ckpt.GetAllResults() {
-		if !gatedResult(res, gate) {
-			finished = append(finished, res)
+		if idx, ok := resultStageIndex(res); ok && idx >= completed {
+			continue
 		}
+		if gatedResult(res, gate) {
+			continue
+		}
+		finished = append(finished, res)
 	}
 	t.recordResults(ctx, stageTasks, &loomv1.WorkflowResult{AgentResults: finished}, nil)
+
+	// A rewind moves the review to an earlier stage: a later stage that was
+	// under review at the previous suspension is not any more.
+	row := gatedStageRow(stageTasks, gate)
+	t.clearStaleWaitNotes(ctx, stageTasks, row)
 
 	// The gated stage reads IN_PROGRESS: it ran, its output is waiting on the
 	// reviewer, and the root already says so. Only the root reads BLOCKED.
 	// Claimed here because only the stages ready at the start of a run are
 	// claimed then, so a later gated stage is still OPEN.
-	if row := gatedStageRow(stageTasks, gate); row != nil && !task.IsTerminal(row.Status) {
+	if row != nil && !task.IsTerminal(row.Status) {
 		if row.Status == loomv1.TaskStatus_TASK_STATUS_OPEN {
 			if claimed, err := t.manager.ClaimTask(ctx, row.ID, "workflow:"+ckpt.GetPatternType(), "workflow-executor"); err == nil && claimed != nil {
 				row = claimed
@@ -297,6 +321,29 @@ func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID 
 		if _, err := t.manager.UpdateTask(ctx, row, nil); err != nil {
 			t.logger.Warn("task tracking: could not note the review on the gated stage",
 				zap.String("task_id", row.ID), zap.Error(err))
+		}
+	}
+}
+
+// clearStaleWaitNotes removes the review note from every stage row other than
+// keep (the stage now under review, or nil). Each row is read again before the
+// write: the copies in stageTasks predate recordResults, and saving one back
+// would restore the status it had then. The row keeps its status: a stage the
+// rewind will run again stays claimed by the run, so it is not offered as
+// ready work while the run waits.
+func (t *TaskTrackedOrchestrator) clearStaleWaitNotes(ctx context.Context, stageTasks []*task.Task, keep *task.Task) {
+	for _, tk := range stageTasks {
+		if !isStageTask(tk) || tk.Notes != awaitingReviewNote || (keep != nil && tk.ID == keep.ID) {
+			continue
+		}
+		fresh, err := t.manager.GetTask(ctx, tk.ID)
+		if err != nil || fresh == nil || fresh.Notes != awaitingReviewNote {
+			continue
+		}
+		fresh.Notes = ""
+		if _, err := t.manager.UpdateTask(ctx, fresh, nil); err != nil {
+			t.logger.Warn("task tracking: could not clear the review note on a stage no longer under review",
+				zap.String("task_id", fresh.ID), zap.Error(err))
 		}
 	}
 }
@@ -392,9 +439,13 @@ func (t *TaskTrackedOrchestrator) resume(
 	var rejected *GateRejected
 	if errors.As(runErr, &rejected) {
 		// Root first: cancelling the last open stage would otherwise auto-close
-		// the root as DONE (see settleRun).
-		t.closeRootTask(ctx, boardID, nil, runErr)
-		t.cancelUnfinishedStages(ctx, stageTasks, rejectionReason(rejected))
+		// the root as DONE (see settleRun). On a context detached from the
+		// caller's cancellation, as settleRun's is: a caller that hangs up once
+		// the rejection is decided must not leave the stages open.
+		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rootCloseDeadline)
+		defer cancel()
+		t.closeRootTask(settleCtx, boardID, nil, runErr)
+		t.cancelUnfinishedStages(settleCtx, stageTasks, rejectionReason(rejected))
 		return result, runErr
 	}
 

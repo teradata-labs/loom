@@ -90,6 +90,9 @@ func TestSequenceOrder_DeletedFinishedPredecessorIsFinished(t *testing.T) {
 	}
 }
 
+// errStoreLocked is the storage failure the fakes below inject.
+var errStoreLocked = errors.New("database is locked")
+
 // unreadableTaskStore fails every read of one task with a storage error that
 // is not "not found".
 type unreadableTaskStore struct {
@@ -99,13 +102,34 @@ type unreadableTaskStore struct {
 
 func (s *unreadableTaskStore) GetTask(ctx context.Context, id string) (*task.Task, error) {
 	if id == s.failID {
-		return nil, errors.New("database is locked")
+		return nil, errStoreLocked
 	}
 	return s.TaskStore.GetTask(ctx, id)
 }
 
+// unreadableDepsStore fails every dependency read.
+type unreadableDepsStore struct {
+	*TaskStore
+}
+
+func (s *unreadableDepsStore) GetDependencies(context.Context, string) ([]*task.TaskDependency, error) {
+	return nil, errStoreLocked
+}
+
+// requireStorageRefusal asserts a claim was refused with the store's own error,
+// not as "not ready", and that the row was left as it was.
+func requireStorageRefusal(t *testing.T, plain *task.Manager, err error, id string) {
+	t.Helper()
+	require.ErrorIs(t, err, errStoreLocked, "the claim reports the storage failure it hit")
+	require.NotErrorIs(t, err, task.ErrTaskNotReady, "a read failure is not an unfinished predecessor")
+	require.Contains(t, err.Error(), id, "the refusal names the task")
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, seqStatus(t, plain, id))
+	require.NotContains(t, seqHistoryActions(t, plain, id), "claimed")
+}
+
 // Only a missing row counts as finished. A predecessor that cannot be read is
-// still unfinished: IsReady says no and a sequenced claim is refused.
+// still unfinished: IsReady says no and a sequenced claim is refused, with the
+// storage error rather than ErrTaskNotReady.
 func TestSequenceOrder_UnreadablePredecessorFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	plain, store := seqRig(t)
@@ -119,8 +143,27 @@ func TestSequenceOrder_UnreadablePredecessorFailsClosed(t *testing.T) {
 	mgr := task.NewManager(&unreadableTaskStore{TaskStore: store, failID: first.ID}, nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
 	require.False(t, mgr.IsReady(ctx, second.ID))
 	_, err = mgr.ClaimTask(ctx, second.ID, "agent", "sess")
-	require.ErrorIs(t, err, task.ErrTaskNotReady)
-	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, seqStatus(t, plain, second.ID))
+	requireStorageRefusal(t, plain, err, second.ID)
+}
+
+// The claim reads a task's dependencies before it can tell whether any edge is
+// a sequence edge, so a failed read refuses the claim even for a task with no
+// edges at all (fail closed: the order cannot be checked). It must say what
+// happened: reported as ErrTaskNotReady, an ordinary task looked as if it
+// waited on work that does not exist. Once the store answers, the same claim
+// goes through.
+func TestSequenceOrder_UnreadableDependenciesReportTheStorageError(t *testing.T) {
+	ctx := context.Background()
+	plain, store := seqRig(t)
+	lone := seqTask(t, plain, "", "no dependencies")
+
+	mgr := task.NewManager(&unreadableDepsStore{TaskStore: store}, nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
+	_, err := mgr.ClaimTask(ctx, lone.ID, "agent", "sess")
+	requireStorageRefusal(t, plain, err, lone.ID)
+
+	claimed, err := plain.ClaimTask(ctx, lone.ID, "agent", "sess")
+	require.NoError(t, err)
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, claimed.Status)
 }
 
 // A task ordered by AddSequenceDependency waits OPEN, so the store's

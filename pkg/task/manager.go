@@ -619,12 +619,21 @@ func (m *Manager) IsReady(ctx context.Context, taskID string) bool {
 }
 
 // checkSequenceOrder refuses, with ErrTaskNotReady, a claim on a task whose
-// sequence predecessor (an AddSequenceDependency edge) has not finished or
-// cannot be read. Edges without the sequence mark are not consulted, so every
-// other task claims as it did before.
+// sequence predecessor (an AddSequenceDependency edge) has not finished. Edges
+// without the sequence mark do not hold the claim.
+//
+// A failure to read the task's dependencies (or a sequence predecessor) also
+// refuses the claim: the order cannot be checked, and claiming would start the
+// work early. It is returned as the storage error it is, wrapped, and never as
+// ErrTaskNotReady: the task may have no sequence edges at all, and a caller
+// that retries "not ready" would wait forever on what is really a failing
+// store.
 func (m *Manager) checkSequenceOrder(ctx context.Context, taskID string) error {
 	finished, err := m.blockersFinished(ctx, taskID, true)
-	if err != nil || !finished {
+	if err != nil {
+		return fmt.Errorf("claim %s: check dependency order: %w", taskID, err)
+	}
+	if !finished {
 		return fmt.Errorf("claim %s: %w", taskID, ErrTaskNotReady)
 	}
 	return nil
