@@ -305,6 +305,8 @@ service LearningAgentService {
 }
 ```
 
+⚠️ **`looms serve` does not serve `TunePatterns`.** The server registers `server.LearningService` (`pkg/server/learning_service.go`), which forwards the six other RPCs and not this one, so the call fails with the gRPC code `Unimplemented`; `looms learning tune` fails with it. The tuning logic is `LearningAgent.TunePatterns` in `pkg/metaagent/learning`. It is reachable from a Go caller, or from a host that registers the learning agent itself. This applies wherever this page shows `TunePatterns` (the diagrams under "System Context" and "Architecture Overview" above).
+
 **AnalyzePatternEffectiveness Request** (`proto/loom/v1/learning.proto:53`):
 ```protobuf
 message AnalyzePatternEffectivenessRequest {
