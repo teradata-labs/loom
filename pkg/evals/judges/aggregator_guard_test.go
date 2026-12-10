@@ -528,7 +528,7 @@ func FuzzAggregate(f *testing.F) {
 		{4, math.NaN(), -1, 90, 70},
 		{5, 1, 1, -5, 120},
 		{6, 1, 1, 1e300, -1e300},
-		{7, 1, 1, 90, 70}, // not a strategy: weighted average
+		{7, 1, 1, 90, 70},   // not a strategy: weighted average
 		{5, 1, 1, 120, 110}, // minimum 100 before the seeds were fixed
 		{6, 1, 1, -5, -20},  // maximum 0 before the seeds were fixed
 	}
