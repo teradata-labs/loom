@@ -39,6 +39,12 @@ var patternEffectivenessSumColumns = []struct{ name, ddl string }{
 const sumColumnsUpgradeHelp = "the table is from an earlier version of loom, and usage cannot be added to its rows without this column; " +
 	"if another process holds the write lock of the database file, open the database file again when that process is done"
 
+// sumColumnsCheckHelp ends the error of a column check that failed. The check
+// reads the table's columns; it does not know yet whether the table is from
+// an earlier version.
+const sumColumnsCheckHelp = "the open could not read the columns of the table to see whether it is from an earlier version of loom; " +
+	"if another process holds a lock on the database file, open the database file again when that process is done"
+
 // addPatternEffectivenessSumColumns upgrades a pattern_effectiveness table that
 // an earlier version created. CREATE TABLE IF NOT EXISTS does nothing to a
 // table that exists, so each missing column is added with a pragma_table_info
@@ -61,6 +67,10 @@ const sumColumnsUpgradeHelp = "the table is from an earlier version of loom, and
 // without the columns. It carries sumColumnsUpgradeHelp, which says what to
 // do. The next open adds the columns that are still missing.
 //
+// The check for a column is a read, and it can fail on a lock too: in
+// rollback-journal mode a process that commits holds the file exclusively
+// for a moment. That error carries sumColumnsCheckHelp.
+//
 // It returns the number of columns that this call added: 0 for a file that
 // has them. A column that another process added first is not counted; span
 // gets the event pattern_effectiveness.column_added_by_another_process for it.
@@ -69,14 +79,17 @@ func addPatternEffectivenessSumColumns(ctx context.Context, db *sql.DB, span *ob
 		var n int
 		err := db.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM pragma_table_info('pattern_effectiveness') WHERE name = ?`, name).Scan(&n)
-		return n > 0, err
+		if err != nil {
+			return false, fmt.Errorf("look for column %s: %w (%s)", name, err, sumColumnsCheckHelp)
+		}
+		return n > 0, nil
 	}
 
 	added := 0
 	for _, column := range patternEffectivenessSumColumns {
 		present, err := hasColumn(column.name)
 		if err != nil {
-			return added, fmt.Errorf("look for column %s: %w", column.name, err)
+			return added, err
 		}
 		if present {
 			continue
@@ -84,7 +97,7 @@ func addPatternEffectivenessSumColumns(ctx context.Context, db *sql.DB, span *ob
 		if _, addErr := db.ExecContext(ctx, column.ddl); addErr != nil {
 			present, err := hasColumn(column.name)
 			if err != nil {
-				return added, fmt.Errorf("look for column %s: %w", column.name, err)
+				return added, err
 			}
 			if !present {
 				return added, fmt.Errorf("add column %s: %w (%s)", column.name, addErr, sumColumnsUpgradeHelp)

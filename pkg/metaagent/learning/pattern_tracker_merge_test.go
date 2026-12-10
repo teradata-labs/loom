@@ -819,6 +819,15 @@ func (c *racingConn) ExecContext(ctx context.Context, query string, args []drive
 	return execer.ExecContext(ctx, query, args)
 }
 
+func (c *racingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	queryer, ok := c.Conn.(driver.QueryerContext)
+	if !ok {
+		return nil, errors.New("racing connection: the wrapped driver has no QueryerContext")
+	}
+	c.before(query)
+	return queryer.QueryContext(ctx, query, args)
+}
+
 // The trace of the schema step says how many columns the upgrade added, and
 // names a column that another process added between this process's check and
 // its ALTER TABLE.
@@ -885,4 +894,60 @@ func TestInitSelfImprovementSchema_TracesTheColumnUpgrade(t *testing.T) {
 			assert.ElementsMatch(t, tt.wantEvents, events, "columns that another process added first")
 		})
 	}
+}
+
+// The upgrade reads the table's columns before it adds one. That read can
+// fail with "database is locked" too: in rollback-journal mode a process that
+// commits holds the file exclusively for a moment. The error of the read must
+// carry the same advice as the error of a failed ALTER TABLE, and the next
+// open must succeed.
+//
+// The other process takes the exclusive lock just before the first column
+// check of this open, through the hook of the driver wrapper, so the schema
+// statements before the check have passed.
+func TestInitSelfImprovementSchema_ColumnCheckWhileLocked(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "old.db")
+	createFileBeforeSums(t, path)
+
+	other, err := sql.Open("sqlite3", path)
+	require.NoError(t, err, "open the file as the other process")
+	t.Cleanup(func() { _ = other.Close() })
+	holder, err := other.Conn(ctx)
+	require.NoError(t, err, "take a connection for the lock")
+	t.Cleanup(func() { _ = holder.Close() })
+
+	locked := false
+	db := sql.OpenDB(&racingConnector{
+		drv: other.Driver(),
+		dsn: sqlitedriver.DSN(path, sqlitedriver.Options{BusyTimeoutMS: 1}),
+		before: func(query string) {
+			if !locked && strings.Contains(query, "pragma_table_info") {
+				_, err := holder.ExecContext(ctx, "BEGIN EXCLUSIVE")
+				require.NoError(t, err, "the other process takes the exclusive lock")
+				locked = true
+			}
+		},
+	})
+	t.Cleanup(func() { _ = db.Close() })
+
+	err = InitSelfImprovementSchema(ctx, db, observability.NewNoOpTracer())
+	require.Error(t, err, "the open must fail while it cannot read the columns")
+	require.True(t, locked, "the lock must have been taken at the column check")
+	for _, part := range []string{
+		"pattern_effectiveness",          // which table
+		"look for column total_cost_usd", // which step
+		"database is locked",             // the cause, from SQLite
+		"another process",                // what holds the lock
+		"open the database file again",   // what to do
+	} {
+		assert.ErrorContains(t, err, part, "the error must say what happened and what to do")
+	}
+
+	_, err = holder.ExecContext(ctx, "ROLLBACK")
+	require.NoError(t, err, "release the lock")
+	assert.Equal(t, 0, countSumColumns(t, other), "the failed open must add no column")
+
+	require.NoError(t, InitSelfImprovementSchema(ctx, db, observability.NewNoOpTracer()), "the next open must succeed")
+	assert.Equal(t, len(sumColumns), countSumColumns(t, other), "the next open must add every column")
 }
