@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -311,21 +312,26 @@ func (t *HawkTracer) flushNow() error {
 			}
 			continue
 		}
-		defer func() { _ = resp.Body.Close() }()
+		// Only the status is used. Close the body now, not with a defer: a
+		// defer in this loop runs when flushNow returns, so the body of
+		// every failed attempt stayed open through the backoff sleeps and
+		// the later attempts, and each retry opened a new connection.
+		statusCode := resp.StatusCode
+		drainAndCloseHawkResponse(resp.Body)
 
 		// Check status code
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
+		if statusCode == http.StatusOK || statusCode == http.StatusAccepted {
 			// Success!
 			return nil
 		}
 
 		// Non-retryable status codes (4xx client errors)
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-			return fmt.Errorf("hawk returned non-retryable status %d", resp.StatusCode)
+		if statusCode >= 400 && statusCode < 500 {
+			return fmt.Errorf("hawk returned non-retryable status %d", statusCode)
 		}
 
 		// Retryable status codes (5xx server errors)
-		lastErr = fmt.Errorf("hawk returned status %d (attempt %d/%d)", resp.StatusCode, attempt+1, t.config.MaxRetries+1)
+		lastErr = fmt.Errorf("hawk returned status %d (attempt %d/%d)", statusCode, attempt+1, t.config.MaxRetries+1)
 
 		// Exponential backoff before retry (except on last attempt)
 		if attempt < t.config.MaxRetries {
@@ -336,6 +342,21 @@ func (t *HawkTracer) flushNow() error {
 
 	// All retries exhausted
 	return fmt.Errorf("hawk export failed after %d attempts: %w", t.config.MaxRetries+1, lastErr)
+}
+
+// hawkResponseDrainLimit bounds what drainAndCloseHawkResponse reads from a
+// response body that flushNow does not use.
+const hawkResponseDrainLimit = 64 << 10
+
+// drainAndCloseHawkResponse reads what is left of a Hawk response body, up
+// to hawkResponseDrainLimit, and closes it. flushNow calls it after every
+// attempt, before a backoff sleep or a return. The transport can use a
+// connection again only when its response body was read to the end and
+// closed; a body longer than the limit is closed unread, and the transport
+// then drops that connection.
+func drainAndCloseHawkResponse(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, hawkResponseDrainLimit))
+	_ = body.Close()
 }
 
 // redact applies privacy rules to span before export.
