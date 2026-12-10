@@ -36,11 +36,21 @@ type askingLLM struct {
 	script  []askStep
 	calls   int
 	prompts []string
+	// sawToolCall[i] reports whether call i's history held a tool call or a
+	// tool result: a turn run in the session the stage parked in does.
+	sawToolCall []bool
 }
 
 func (m *askingLLM) Chat(_ context.Context, messages []llmtypes.Message, _ []shuttle.Tool) (*llmtypes.LLMResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	saw := false
+	for _, msg := range messages {
+		if len(msg.ToolCalls) > 0 || msg.Role == "tool" {
+			saw = true
+		}
+	}
+	m.sawToolCall = append(m.sawToolCall, saw)
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Role == "user" {
 			m.prompts = append(m.prompts, messages[i].Content)
@@ -300,12 +310,29 @@ func TestAgentQuestion_ParkOnValidationRetrySuspends(t *testing.T) {
 	ckpt := suspended.Checkpoint
 	require.Equal(t, int32(1), ckpt.NextStageIndex)
 	require.Len(t, ckpt.StageSnapshots, 1, "the failed first attempt is not a completed stage")
-	require.Len(t, ckpt.AllResults, 1)
+	require.Len(t, ckpt.AllResults, 2, "the failed first attempt stays in the attempt history")
+	require.Equal(t, "not json", ckpt.AllResults[1].GetOutput())
 	require.True(t, IsAgentQuestionCheckpoint(ckpt))
 
-	result, err := orch.ResumeWorkflow(context.Background(), pattern, ckpt, approve("sales"))
+	result, err := orch.ResumeWorkflow(context.Background(), pattern, roundTrip(t, ckpt), approve("sales"))
 	require.NoError(t, err)
 	require.Equal(t, `{"schema":"sales"}`, result.MergedOutput)
+
+	// The run's cost counts the failed first attempt (0.001) as well as the
+	// answered re-run (0.001); dropping it from the history lost it, since the
+	// run suspended before any collector could carry it.
+	var askerCost float64
+	var askerCalls int32
+	for _, r := range result.GetAgentResults() {
+		if r.GetAgentId() == "asker" {
+			askerCost += r.GetCost().GetCostUsd()
+			askerCalls += r.GetCost().GetLlmCalls()
+		}
+	}
+	require.InDelta(t, 0.002, askerCost, 1e-9, "both asker attempts are counted")
+	require.Equal(t, int32(2), askerCalls)
+	require.GreaterOrEqual(t, result.GetCost().GetTotalCostUsd(), askerCost-1e-9, "the run's total includes them")
+	require.InDelta(t, askerCost, result.GetCost().GetAgentCostsUsd()["asker"], 1e-9, "the per-agent cost includes the failed attempt")
 }
 
 // A parked primary under capability leveling goes through the validator's

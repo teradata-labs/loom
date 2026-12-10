@@ -406,6 +406,10 @@ Answer it with `Orchestrator.ResumeWorkflow`:
   board, so the run stays waiting and can be answered again.
 - **REJECT** ends the run with `*GateRejected`, as at a gate.
 
+From the CLI, answer with `looms workflow resume <workflow> <checkpoint> --answer "<text>"`
+(or `--reject`); `--approve` and `--revise` are refused on a question checkpoint, and `--answer`
+on a review gate.
+
 The question itself is not in the checkpoint. It lives in the host's
 human-request store (the store passed to `agent.WithHITLPark`), keyed by the
 stage's session; `pending_gate.question` carries only the park notice.
@@ -417,6 +421,19 @@ The next resume appends its answer and puts every answer into the stage's
 prompt. If an answered attempt fails output validation, each retry's prompt
 includes the answers again. A host that persists checkpoints must keep
 `stage_answers`; dropping it loses the earlier answers.
+
+`stage_answers` names only the stage the checkpoint is waiting on. Once an
+answered stage completes, its result in `all_results` records its answers and
+the session it ran in (metadata `stage_answers`, a JSON array, and
+`answer_session_salt`), so every later checkpoint, a gate's included, still
+carries them per stage. When a later gate's REVISE rewinds to that stage (or to
+a stage before it), the stage re-runs in that session, never the one it parked
+in, with its answers in the prompt next to the reviewer's feedback; if it asks
+again, the new checkpoint's `stage_answers` starts from them.
+
+If a stage's output fails validation and the retry asks the question, the
+failed attempt is not a completed stage, but it stays in `all_results` (as a
+revised stage's superseded attempt does) so the run's cost counts it.
 
 Limits:
 

@@ -7,6 +7,7 @@ package orchestration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -39,6 +40,13 @@ type PipelineExecutor struct {
 	askSalt       string
 	askStageIndex int
 
+	// answeredSalts maps the index of every stage that ran on a person's
+	// answer earlier in the run to the session salt it ran under (read from
+	// its result's metadata, see answerSaltMetadataKey). A stage rewound to by
+	// a later gate's REVISE re-runs under it: its unsalted session still ends
+	// in the parked tool call.
+	answeredSalts map[int]string
+
 	// aux collects the LLM calls this executor makes itself (run_usage.go).
 	aux auxUsage
 }
@@ -61,7 +69,9 @@ type pipelineState struct {
 
 	// One result per executed stage pass, in execution order. A stage
 	// attempt that a retry replaced is not here; its cost goes to the
-	// executor's aux collector (run_usage.go), which is not checkpointed.
+	// executor's aux collector (run_usage.go), which is not checkpointed. The
+	// exception is a failed attempt whose retry parked on a question: the run
+	// suspends, so that attempt is kept here to keep its cost.
 	allResults []*loomv1.AgentResult
 
 	// Full output per completed stage of the current pass, index-aligned.
@@ -90,6 +100,45 @@ type pipelineState struct {
 	// stage asks again carries them (WorkflowCheckpoint.stage_answers), since
 	// each answered re-run starts a fresh session.
 	stageAnswers []string
+}
+
+// Metadata keys recorded on the result of a stage that ran on a person's
+// answer: the session salt it ran under and every answer it had (a JSON array,
+// oldest first). They ride all_results into every later checkpoint, gate
+// checkpoints included, so a stage that a later REVISE rewinds to re-runs
+// outside its parked session and still sees its answers. Per stage: each
+// asking stage's answers are on its own result.
+const (
+	answerSaltMetadataKey    = "answer_session_salt"
+	answerAnswersMetadataKey = "stage_answers"
+)
+
+// recordedAnswers returns the session salt and answers recorded on the latest
+// result of stage idx that ran on an answer, or "" and nil.
+func recordedAnswers(results []*loomv1.AgentResult, idx int) (string, []string) {
+	for j := len(results) - 1; j >= 0; j-- {
+		res := results[j]
+		md := res.GetMetadata()
+		if si, ok := resultStageIndex(res); !ok || si != idx || md[answerSaltMetadataKey] == "" {
+			continue
+		}
+		var answers []string
+		if err := json.Unmarshal([]byte(md[answerAnswersMetadataKey]), &answers); err != nil {
+			answers = nil
+		}
+		return md[answerSaltMetadataKey], answers
+	}
+	return "", nil
+}
+
+// answersFor returns the session salt and the answers stage idx has had: the
+// stage being re-run on an answer now, or one that ran on an answer earlier
+// in the run (from results).
+func (e *PipelineExecutor) answersFor(idx int, state *pipelineState, results []*loomv1.AgentResult) (string, []string) {
+	if e.askSalt != "" && idx == e.askStageIndex {
+		return e.askSalt, state.stageAnswers
+	}
+	return recordedAnswers(results, idx)
 }
 
 // pipelineFingerprint returns the fingerprint recorded in checkpoints taken
@@ -429,8 +478,8 @@ func (e *PipelineExecutor) buildCheckpoint(ctx context.Context, workflowID strin
 // The checkpoint points back at stage index i (NextStageIndex = i) with only
 // the stages completed before it, so Resume re-runs the asking stage: the turn
 // never finished, so there is no output of its own to keep. The slices are the
-// executor's loop-local ones and must hold exactly the i stages that completed
-// before the asking stage.
+// executor's loop-local ones: stageOutputs must hold exactly the i stages that
+// completed before the asking stage; allResults is attempt history.
 func (e *PipelineExecutor) suspendOnAgentQuestion(
 	ctx context.Context,
 	workflowID string,
@@ -464,10 +513,11 @@ func (e *PipelineExecutor) suspendOnAgentQuestion(
 	if err != nil {
 		return err
 	}
-	// The stage asking again after an answer keeps the answers it already
-	// has; the next resume adds its own to them.
-	if e.askSalt != "" && i == e.askStageIndex {
-		ckpt.StageAnswers = append([]string(nil), state.stageAnswers...)
+	// The stage asking again after an answer (now, or in an earlier pass a
+	// later gate rewound) keeps the answers it already has; the next resume
+	// adds its own to them.
+	if _, answers := e.answersFor(i, state, allResults); len(answers) > 0 {
+		ckpt.StageAnswers = append([]string(nil), answers...)
 	}
 	e.orchestrator.logger.Info("Pipeline suspended on an agent question",
 		zap.String("workflow_id", workflowID),
@@ -493,6 +543,14 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 	modelsUsed := state.modelsUsed
 	validationWarnings := state.validationWarnings
 
+	// Stages that ran on an answer in an earlier pass keep their session salt.
+	e.answeredSalts = make(map[int]string)
+	for idx := range e.pattern.Stages {
+		if salt, _ := recordedAnswers(allResults, idx); salt != "" {
+			e.answeredSalts[idx] = salt
+		}
+	}
+
 	for i := state.startIndex; i < len(e.pattern.Stages); {
 		stage := e.pattern.Stages[i]
 		stageNum := i + 1
@@ -515,9 +573,19 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 		// The feedback is kept for this stage's output-validation retry,
 		// which builds its prompt afresh: a person's answer that the failed
 		// output never repeated would otherwise be lost to the retry.
+		// A stage that ran on a person's answer and is reached again (a later
+		// gate's REVISE rewound to it, or to a stage before it) gets its
+		// answers again: its re-run starts from its prompt alone.
 		stageFeedback, stageFeedbackSource := state.revisionFeedback, state.revisionSource
-		prompt := e.buildStagePrompt(stage, currentInput, stageOutputs)
-		prompt = injectRevisionFeedback(prompt, stageFeedback, stageFeedbackSource)
+		_, stageAnswers := e.answersFor(i, state, allResults)
+		addFeedback := func(p string) string {
+			p = injectRevisionFeedback(p, stageFeedback, stageFeedbackSource)
+			if len(stageAnswers) > 0 && (stageFeedback == "" || stageFeedbackSource != agentAnswerSource) {
+				p = injectRevisionFeedback(p, formatStageAnswers(stageAnswers), agentAnswerSource)
+			}
+			return p
+		}
+		prompt := addFeedback(e.buildStagePrompt(stage, currentInput, stageOutputs))
 		state.revisionFeedback = ""
 
 		// Execute stage with agent span. Capability leveling is opt-in per
@@ -611,12 +679,18 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 					// Pass prior stage outputs (excluding current failed output) to avoid
 					// leaking the failed output into {{history}} in the retry prompt.
 					priorOutputs := stageOutputs[:len(stageOutputs)-1]
-					retryResult, retryModel, retryErr := e.retryStage(ctx, workflowID, stage, currentInput, priorOutputs, stageNum, result.Output, validationFailure, stageFeedback, stageFeedbackSource)
+					retryResult, retryModel, retryErr := e.retryStage(ctx, workflowID, stage, currentInput, priorOutputs, stageNum, result.Output, validationFailure, addFeedback)
 					if retryErr != nil {
 						// The retry attempt parked on a question: the stage
 						// asks again, so it re-runs from scratch on the answer.
-						// The failed first attempt is not kept.
-						return nil, e.suspendOnAgentQuestion(ctx, workflowID, state, i, allResults[:len(allResults)-1], stageOutputs[:len(stageOutputs)-1], modelsUsed, validationWarnings, retryErr)
+						// The failed first attempt is not a completed stage
+						// (its output is dropped), but it stays in all_results
+						// as attempt history, as a revised stage's superseded
+						// attempt does: the run is about to suspend, and the
+						// aux collector a replaced attempt's cost goes to is
+						// not checkpointed, so this is the only way the run's
+						// cost still counts it.
+						return nil, e.suspendOnAgentQuestion(ctx, workflowID, state, i, allResults, stageOutputs[:len(stageOutputs)-1], modelsUsed, validationWarnings, retryErr)
 					}
 					if retryResult != nil {
 						// The retry replaces the failed attempt's result; keep
@@ -636,6 +710,18 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 				} else {
 					return nil, fmt.Errorf("stage %d output validation failed: %s", stageNum, validationFailure)
 				}
+			}
+		}
+
+		// Record the answers this stage ran on (see answerSaltMetadataKey).
+		if salt, answers := e.answersFor(i, state, allResults); salt != "" && len(answers) > 0 {
+			if encoded, err := json.Marshal(answers); err == nil {
+				if result.Metadata == nil {
+					result.Metadata = make(map[string]string, 2)
+				}
+				result.Metadata[answerSaltMetadataKey] = salt
+				result.Metadata[answerAnswersMetadataKey] = string(encoded)
+				e.answeredSalts[i] = salt
 			}
 		}
 
@@ -903,6 +989,9 @@ func (e *PipelineExecutor) stageSessionID(workflowID string, stage *loomv1.Pipel
 	id := fmt.Sprintf("%s-stage%d-%s", workflowID, stageNum, stage.AgentId)
 	if e.askSalt != "" && stageNum-1 == e.askStageIndex {
 		id += e.askSalt
+	} else if salt := e.answeredSalts[stageNum-1]; salt != "" {
+		// Ran on an answer in an earlier pass: never the parked session.
+		id += salt
 	}
 	return id
 }
@@ -1308,8 +1397,7 @@ func (e *PipelineExecutor) retryStage(
 	stageNum int,
 	failedOutput string,
 	validationFailure string,
-	feedback string,
-	feedbackSource string,
+	addFeedback func(string) string,
 ) (*loomv1.AgentResult, string, error) {
 	maxRetries := cappedRetries(stage.RetryPolicy.MaxRetries)
 
@@ -1320,7 +1408,7 @@ func (e *PipelineExecutor) retryStage(
 		// Build retry prompt with validation feedback. The feedback the failed
 		// attempt was given (a person's answer, a reviewer's revision) goes in
 		// again: nothing guarantees the failed output repeated it.
-		basePrompt := injectRevisionFeedback(e.buildStagePrompt(stage, previousInput, allOutputs), feedback, feedbackSource)
+		basePrompt := addFeedback(e.buildStagePrompt(stage, previousInput, allOutputs))
 		retryPrompt := e.buildStageRetryPrompt(basePrompt, failedOutput, validationFailure, stage.OutputSchema, stage.RetryPolicy.IncludeValidValues, attempt, maxRetries)
 
 		// Fresh session ID for retry
