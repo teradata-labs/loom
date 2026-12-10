@@ -1023,6 +1023,17 @@ func (t *TaskTrackedOrchestrator) markStagesInProgress(ctx context.Context, task
 	}
 }
 
+// waitingOnReview reports whether a board's run is paused at a review: its
+// root task is BLOCKED, the one status only a run waiting on a person has.
+func waitingOnReview(tasks []*task.Task) bool {
+	for _, tk := range tasks {
+		if isWorkflowRootTask(tk) && tk.Status == loomv1.TaskStatus_TASK_STATUS_BLOCKED {
+			return true
+		}
+	}
+	return false
+}
+
 // findResumableBoard looks for a board from a prior execution that has
 // incomplete tasks. Returns the board ID and the index of the first
 // non-DONE task (resume point), or ("", 0) if no resumable board exists.
@@ -1040,15 +1051,23 @@ func (t *TaskTrackedOrchestrator) findResumableBoard(ctx context.Context, patter
 		// A run paused at a review has DONE stages and OPEN ones, which is
 		// exactly what this scan calls resumable — so matching on pattern type
 		// alone handed the paused run's board to the next, unrelated run of any
-		// pipeline. Such a board is resumed by ResumeWorkflow, or by a run that
-		// names the same workflow id. Older boards without the id keep the
-		// pattern-type match.
+		// pipeline. Older boards without the id keep the pattern-type match.
 		if b.WorkflowID != "" && b.WorkflowID != workflowID {
 			continue
 		}
 
 		tasks, err := t.listAllBoardTasks(ctx, b.ID)
 		if err != nil || len(tasks) == 0 {
+			continue
+		}
+
+		// A run waiting at a review (its root BLOCKED) is not resumable here
+		// even under the same workflow id: a scheduled workflow reuses its id
+		// on every execution, so the next execution adopted the paused run's
+		// board, and when it failed it cancelled that run's rows while the run
+		// still waited for its reviewer. Only ResumeWorkflow continues a run
+		// paused at a review.
+		if waitingOnReview(tasks) {
 			continue
 		}
 
