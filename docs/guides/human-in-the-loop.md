@@ -349,7 +349,7 @@ spec:
       hitl_gate:
         prompt_template: "Review this DDL before execution:\n{{output}}"
         request_type: approval          # approval | decision | input | review
-        timeout_seconds: 1800           # advisory; hosts enforce expiry in suspend mode
+        timeout_seconds: 1800           # advisory; `looms workflow` does not enforce it, and warns when the run parks
         revise_target_stage_id: ddl-designer  # stage to restart on REVISE (default: this stage)
         max_revisions: 3                # REVISE decisions the gate takes; one more is refused
         on_timeout: fail                # fail | reject | approve

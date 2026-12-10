@@ -380,12 +380,14 @@ A placeholder the run cannot fill stays as written, except in `agent_dir`. A bin
 |-----|------|---------|----------------------|
 | `prompt_template` | string | a default text | What the person is asked; `{{output}}` is the state's output. |
 | `request_type` | string | `approval` | Passed to the host. |
-| `timeout_seconds` | int | 0 | Bounds an inline handler. No host in this repository enforces it on a parked gate. |
-| `on_timeout` | `fail`, `reject`, `approve` | `fail` | What an inline handler's timeout means. `fail` ends the run with an error. |
+| `timeout_seconds` | int | 0 | The engine bounds the context it gives an inline handler (`HITLHandler`) with it. No host in this repository enforces it: the terminal prompt of `looms workflow run` does not read that context, and nothing acts on a parked gate. Both say so; see below. |
+| `on_timeout` | `fail`, `reject`, `approve` | `fail` | What the engine does when an inline handler returns because that context's deadline passed. `fail` ends the run with an error. It is not applied where `timeout_seconds` is not enforced. |
 | `max_revisions` | int | 3 | REVISE decisions per state. One more is refused with `gate on state <STATE> exceeded max_revisions (<n>)`. From an inline handler, the refusal ends the run with that error. On a parked gate, the resume fails and the run stays parked as it was: nothing runs, the checkpoint is not changed, and the answer at the gate can still be approved or rejected. |
 | `revise_target_stage_id` | state name | the gated state | Where REVISE sends the walk. |
 
 With no inline handler (`HITLHandler`), the gate parks the run (`SUSPEND_REASON_GATE`). REJECT ends the run with `GateRejected`.
+
+**`timeout_seconds` on the hosts of this repository.** The key is for an embedder whose `HITLHandler` returns when its context is done; the engine then applies `on_timeout`. `looms workflow run` and `looms workflow resume` do not enforce it, and say so each time the key is set: when a run parks at a gate that names `timeout_seconds`, the command logs a warning (`The gate names timeout_seconds, and looms workflow does not enforce it on a parked gate ...`, with `workflow_id`, `parked_at` and `timeout_seconds`), and the terminal prompt prints `Note: this gate names timeout_seconds: <n>. This prompt does not time out, and on_timeout is not applied: it waits for your answer.` A parked run waits until `looms workflow resume` is run, however long that is. `looms serve` keeps no checkpoint, so a gate ends the run there.
 
 **Resume.** `Orchestrator.ResumeWorkflow(ctx, pattern, checkpoint, decision)` takes the run up on the machine `pattern` as it is now. The only change it refuses is a run that stands in a state the machine no longer has. REJECT ends the run; nothing runs. Its error is a `*GateRejected` that says what was rejected: `workflow rejected by human at gate on state WRITE` for a gate, and the state path with the reason for any other park, for example `workflow rejected by human at state DEV › BUILD, where it parked on the cost ceiling`; the feedback follows after a colon. For a run that parked around a child's park (`NESTED`), the path goes down to the child's state and the reason is the child's. `GateRejected.StatePath` and `GateRejected.Reason` hold the two. REVISE needs feedback, which reaches the next agent turn.
 
@@ -568,7 +570,7 @@ spec:
 - ⚠️ **Only the state-machine loader is strict.** The loaders of the other workflow patterns ignore a key they do not know.
 - ⚠️ **No host in this repository sets starting variables, an opening message, `fork:` or `session:`.** These are for embedders (`WithRunVars`, `WithInitialMessage`); on the repository's hosts a run's variables come from its states' `vars` and from `ExecuteWorkflow` `variables`.
 - ⚠️ **The engine does not create the top run's `dir`.** It creates children's folders only.
-- ⚠️ **Gate `timeout_seconds` is not enforced on a parked gate** by any host in this repository.
+- ⚠️ **Gate `timeout_seconds` and `on_timeout` are not enforced by any host in this repository**: not on a parked gate, and not at the terminal prompt of `looms workflow run`. `looms workflow` warns when a run parks at such a gate, and the prompt prints a note. The engine applies them only for an embedder's `HITLHandler` that returns when its context is done.
 - ⚠️ **Windows.** The unit tests run on the Windows CI job without `-race`. The live shell test (`TestLiveRun_PublishDeliverValidate`) is skipped there, because `shell_execute` on Windows runs PowerShell.
 - ⚠️ **The weaver's ROM (`pkg/agent/roms/WEAVER.rom`) does not describe this pattern.** It describes the other seven workflow types.
 

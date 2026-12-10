@@ -971,6 +971,7 @@ func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt 
 	if err != nil {
 		return printFailure("❌ Failed to persist checkpoint: %v\n", err)
 	}
+	warnGateTimeoutNotEnforced(rt.logger, ckpt)
 
 	// --user is part of every command when the run had one: a resume that
 	// leaves it out would look for the stored copy under another tenant.
@@ -981,6 +982,41 @@ func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt 
 		stored:         storedInBackend,
 	}))
 	return nil
+}
+
+// warnGateTimeoutNotEnforced logs a warning when the gate a run parked at
+// names timeout_seconds. writeCheckpointAndPrintGate calls it for every
+// park, of a state machine, a pipeline or an iterative workflow.
+//
+// This command keeps the checkpoint, so it is the host that would enforce
+// the gate's timeout, and it does not: nothing reads the checkpoint until a
+// person runs `looms workflow resume`, and that command applies the decision
+// it is given whenever it is run. Without the line, a gate with
+// `timeout_seconds: 60` and `on_timeout: approve` waits with no sign that
+// the two keys do nothing here.
+func warnGateTimeoutNotEnforced(logger *zap.Logger, ckpt *loomv1.WorkflowCheckpoint) {
+	park := orchestration.ParkOf(ckpt)
+	seconds := park.At.GetPendingGate().GetTimeoutSeconds()
+	if seconds <= 0 || logger == nil {
+		return
+	}
+	logger.Warn("The gate names timeout_seconds, and looms workflow does not enforce it on a parked gate: the run waits until it is resumed, and on_timeout is not applied",
+		zap.String("workflow_id", ckpt.GetWorkflowId()),
+		zap.String("parked_at", park.Where()),
+		zap.Int32("timeout_seconds", seconds))
+}
+
+// gateTimeoutNotice is the line the terminal prompt prints for a gate that
+// names timeout_seconds. The engine bounds the context it gives the prompt
+// with that timeout, and the prompt reads stdin without it, so the prompt
+// waits for an answer however long it takes. An empty string for a gate
+// with no timeout.
+func gateTimeoutNotice(req *loomv1.HITLGateRequest) string {
+	if req.GetTimeoutSeconds() <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("Note: this gate names timeout_seconds: %d. This prompt does not time out, and on_timeout is not applied: it waits for your answer.\n",
+		req.GetTimeoutSeconds())
 }
 
 // printWorkflowResult prints a completed workflow's results (shared by run
@@ -1018,7 +1054,9 @@ func stdinIsTTY() bool {
 // terminalGateHandler decides HITL gates interactively on the terminal.
 type terminalGateHandler struct{}
 
-// RequestDecision prompts the user on stdin for a gate decision.
+// RequestDecision prompts the user on stdin for a gate decision. It does not
+// read its context: a gate's timeout_seconds does not end the prompt, and
+// the prompt says so (gateTimeoutNotice).
 func (terminalGateHandler) RequestDecision(_ context.Context, req *loomv1.HITLGateRequest) (*loomv1.GateDecision, error) {
 	fmt.Println("\n" + strings.Repeat("=", 80))
 	fmt.Println("⏸  HUMAN REVIEW REQUIRED")
@@ -1031,6 +1069,7 @@ func (terminalGateHandler) RequestDecision(_ context.Context, req *loomv1.HITLGa
 	fmt.Println("\n--- Output under review " + strings.Repeat("-", 55))
 	fmt.Println(output)
 	fmt.Println(strings.Repeat("-", 80))
+	fmt.Print(gateTimeoutNotice(req))
 
 	reader := bufio.NewReader(os.Stdin)
 	for {
