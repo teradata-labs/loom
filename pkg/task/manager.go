@@ -16,6 +16,7 @@ package task
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -305,6 +306,14 @@ func (m *Manager) ClaimTask(ctx context.Context, taskID, agentID, sessionID stri
 	ctx, span := m.tracer.StartSpan(ctx, "task_manager.claim")
 	defer m.tracer.EndSpan(span)
 
+	// A task ordered by AddSequenceDependency waits OPEN, not BLOCKED, so its
+	// status no longer keeps it from being claimed out of turn. Every other
+	// task claims exactly as before: an ordinary BLOCKS edge still holds its
+	// dependent through the BLOCKED status AddDependency sets.
+	if err := m.checkSequenceOrder(ctx, taskID); err != nil {
+		return nil, err
+	}
+
 	// Check WIP limits before claiming.
 	if err := m.checkWIPLimit(ctx, taskID); err != nil {
 		return nil, err
@@ -578,27 +587,84 @@ func (m *Manager) AddSequenceDependency(ctx context.Context, dep *TaskDependency
 	if err := m.detectCycle(ctx, dep.FromTaskID, dep.ToTaskID); err != nil {
 		return err
 	}
+	if dep.Metadata == nil {
+		dep.Metadata = map[string]string{}
+	}
+	dep.Metadata[SequenceDependencyMetadataKey] = "true"
 	return m.store.AddDependency(ctx, dep)
 }
 
+// SequenceDependencyMetadataKey marks a dependency edge written by
+// AddSequenceDependency. ClaimTask enforces the order only on edges that carry
+// it: those dependents wait OPEN, so nothing else stops an early claim.
+const SequenceDependencyMetadataKey = "sequence"
+
+// ErrTaskNotReady reports a claim on a task that an AddSequenceDependency edge
+// orders after a task that has not finished. Such a task waits OPEN, not
+// BLOCKED, so its status alone does not keep it from being claimed out of
+// order.
+var ErrTaskNotReady = errors.New("task is waiting on unfinished dependencies")
+
 // IsReady reports whether every BLOCKS dependency of the task has finished.
-// A task with no BLOCKS dependencies is ready. A dependency that cannot be read
-// counts as unfinished, so an unknown state never starts work early.
+// A task with no BLOCKS dependencies is ready.
+//
+// A deleted blocker does not hold its dependent, the same policy the stores'
+// ready-front queries apply (they join only live blocker rows): a task the
+// ready front offers must also read as ready. Any other failure to read a
+// dependency counts as unfinished, so an unknown state never starts work
+// early.
 func (m *Manager) IsReady(ctx context.Context, taskID string) bool {
+	finished, err := m.blockersFinished(ctx, taskID, false)
+	return err == nil && finished
+}
+
+// checkSequenceOrder refuses, with ErrTaskNotReady, a claim on a task whose
+// sequence predecessor (an AddSequenceDependency edge) has not finished or
+// cannot be read. Edges without the sequence mark are not consulted, so every
+// other task claims as it did before.
+func (m *Manager) checkSequenceOrder(ctx context.Context, taskID string) error {
+	finished, err := m.blockersFinished(ctx, taskID, true)
+	if err != nil || !finished {
+		return fmt.Errorf("claim %s: %w", taskID, ErrTaskNotReady)
+	}
+	return nil
+}
+
+// blockersFinished reports whether every BLOCKS dependency of the task is
+// terminal or deleted; with sequenceOnly, only edges AddSequenceDependency
+// wrote are considered. A storage error is returned, never read as finished.
+func (m *Manager) blockersFinished(ctx context.Context, taskID string, sequenceOnly bool) (bool, error) {
 	deps, err := m.store.GetDependencies(ctx, taskID)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, dep := range deps {
 		if dep.Type != loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS {
 			continue
 		}
+		if sequenceOnly && dep.Metadata[SequenceDependencyMetadataKey] != "true" {
+			continue
+		}
 		blocker, err := m.store.GetTask(ctx, dep.ToTaskID)
-		if err != nil || !IsTerminal(blocker.Status) {
-			return false
+		if err != nil {
+			if isMissingTask(err) {
+				continue // deleted: it no longer orders anything
+			}
+			return false, err
+		}
+		if !IsTerminal(blocker.Status) {
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
+}
+
+// isMissingTask reports whether a GetTask error means the row does not exist
+// (or is soft-deleted, which both stores read as absent). Both stores wrap the
+// driver's no-rows error: database/sql's for SQLite, pgx's for PostgreSQL,
+// which matches sql.ErrNoRows.
+func isMissingTask(err error) bool {
+	return errors.Is(err, sql.ErrNoRows)
 }
 
 // RemoveDependency removes a dependency edge and checks if the dependent task

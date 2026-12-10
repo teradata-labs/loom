@@ -116,10 +116,16 @@ func TestTaskTrackedResume_RootTaskExcludedFromStageMapping(t *testing.T) {
 	require.Contains(t, []string{"workflow completed", "auto-completed: all 3 child tasks are done"}, rootAfter.CloseReason,
 		"root task was closed by a stage result instead of by the run")
 
-	// Stage 1 completed in the earlier run, so recordResults skips it and its
-	// slot in the mapping consumes result 0.
-	require.Empty(t, stage1.Notes)
+	// Stage 1 completed in the earlier run, so recordResults never closes it
+	// again (the earlier close stands, with its reason and a single "closed"
+	// history entry), but its notes show the output this run produced for it:
+	// alpha's, and no other agent's, so its slot in the mapping consumed
+	// alpha's result.
+	require.Contains(t, stage1.Notes, "ALPHA-OUTPUT")
+	require.NotContains(t, stage1.Notes, "BETA-OUTPUT")
+	require.NotContains(t, stage1.Notes, "GAMMA-OUTPUT")
 	require.Equal(t, "completed by agent alpha", stage1.CloseReason)
+	require.Equal(t, 1, closeCount(t, mgr, stage1.ID), "stage 1 is closed exactly once")
 
 	// Each stage records ITS OWN agent's output — the identity contract.
 	// Parallel results arrive in COMPLETION order, so the earlier positional
