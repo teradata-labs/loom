@@ -810,10 +810,11 @@ func (sm *SegmentedMemory) ObservePromptTokens(actual int) {
 const msgTokenCacheMax = 8192
 
 // contentTokensLocked returns tc's count of one message content, memoised by
-// the string in msgTokenCache. The arrival count (AddMessage), the estimate
-// (msgTokensLocked) and the L1 reporting recount (l1TokensLocked) all count
-// through it, so a string is tokenized once for the three. Must hold the
-// write lock.
+// the string in msgTokenCache. The arrival count (AddMessage), every accurate
+// count of the compiled context (msgTokensLocked) and the L1 reporting
+// recount (l1TokensLocked) count through it, so a string is tokenized once
+// while it stays in the memo. A row rendered with its time stamp in front is
+// another string. Must hold the write lock.
 func (sm *SegmentedMemory) contentTokensLocked(tc *TokenCounter, content string) int {
 	if n, ok := sm.msgTokenCache[content]; ok {
 		return n

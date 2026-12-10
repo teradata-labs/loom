@@ -93,12 +93,13 @@ type SegmentedMemory struct {
 	l1Dirty            bool
 
 	// msgTokenCache memoises the tiktoken count of a message content, so that
-	// a string is tokenized once for all three counts of it: the reporting
-	// count at arrival (AddMessage), the compile-time estimate (§5.1) on every
-	// provider call, and the L1 reporting recount (l1TokensLocked) after a
-	// fold, a replaced step or a session load. Keyed by the string, so a stub,
-	// a whole row, and a folded form each cache separately. Read and written
-	// only through contentTokensLocked.
+	// a string is tokenized once while it stays in the memo, whichever count
+	// asks: the reporting count at arrival (AddMessage), an accurate count of
+	// the compiled context (accurateTokensLocked), or the L1 reporting recount
+	// (l1TokensLocked) after a fold, a replaced step or a session load. Keyed
+	// by the string, not the row: a stub, a whole row, a folded form, and a
+	// user-role row rendered with its time stamp in front each cache
+	// separately. Read and written only through contentTokensLocked.
 	msgTokenCache map[string]int
 
 	// thinkingPrefix maps an assistant message's thinking blocks
