@@ -205,6 +205,36 @@ func (s *failingBlockerStore) GetTask(ctx context.Context, id string) (*task.Tas
 	return s.TaskStore.GetTask(ctx, id)
 }
 
+// nilBlockerStore reports one task as absent the way some stores do: (nil, nil).
+type nilBlockerStore struct {
+	*TaskStore
+	nilID string
+}
+
+func (s *nilBlockerStore) GetTask(ctx context.Context, id string) (*task.Task, error) {
+	if id == s.nilID {
+		return nil, nil
+	}
+	return s.TaskStore.GetTask(ctx, id)
+}
+
+// A store that answers (nil, nil) for a blocker means it is absent, the shape
+// CloseTask and CancelTask already allow for. The claim reads it as deleted
+// instead of dereferencing it.
+func TestDependencyOrder_NilBlockerReadsAsAbsent(t *testing.T) {
+	ctx := context.Background()
+	store := NewTaskStore(migratedDB(t), observability.NewNoOpTracer())
+	plain := task.NewManager(store, nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
+	first, second := openTask(t, plain, "first"), openTask(t, plain, "second")
+	blocks(t, plain, second.ID, first.ID)
+
+	mgr := task.NewManager(&nilBlockerStore{TaskStore: store, nilID: first.ID}, nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
+	require.True(t, mgr.IsReady(ctx, second.ID))
+	claimed, err := mgr.ClaimTask(ctx, second.ID, "agent", "sess")
+	require.NoError(t, err)
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, claimed.Status)
+}
+
 // Only a missing row releases the order. A blocker that cannot be read is
 // still unfinished, so its dependent is neither ready nor claimable.
 func TestDependencyOrder_UnreadableBlockerFailsClosed(t *testing.T) {

@@ -610,6 +610,11 @@ func (m *Manager) blockersFinished(ctx context.Context, taskID string) (bool, er
 			}
 			return false, err
 		}
+		if blocker == nil {
+			// Absent, reported the way some stores do: (nil, nil), the shape
+			// CloseTask and CancelTask already allow for. Same as deleted.
+			continue
+		}
 		if !IsTerminal(blocker.Status) {
 			return false, nil
 		}
@@ -646,7 +651,9 @@ func (m *Manager) GetReadyFront(ctx context.Context, boardID string, opts ReadyF
 	return m.store.GetReadyFront(ctx, boardID, opts)
 }
 
-// GetBlockedTasks returns tasks waiting on unfinished dependencies.
+// GetBlockedTasks returns tasks in BLOCKED status: explicit holds, and rows an earlier build
+// blocked automatically. A task that only waits on an unfinished BLOCKS dependency is OPEN and
+// is not listed; GetReadyFront and ClaimTask enforce that order.
 func (m *Manager) GetBlockedTasks(ctx context.Context, boardID string) ([]*Task, error) {
 	return m.store.GetBlockedTasks(ctx, boardID)
 }

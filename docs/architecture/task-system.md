@@ -249,7 +249,7 @@ Full design — three violation kinds, bounded retry, fallthrough semantics — 
 - OPEN → IN_PROGRESS: via `ClaimTask` (atomic, checks WIP limit, refuses a task whose BLOCKS dependencies are unfinished)
 - IN_PROGRESS → OPEN: via `ReleaseTask` (releases claim)
 - OPEN/IN_PROGRESS → BLOCKED: via `TransitionTask` only (an explicit hold). Adding a BLOCKS dependency no longer changes status.
-- BLOCKED → OPEN: via `TransitionTask`; automatic only for a row an earlier build auto-blocked, once all its BLOCKS dependencies are terminal or deleted
+- BLOCKED → OPEN: via `TransitionTask`; automatic only for a row an earlier build auto-blocked, when closing, cancelling or deferring a blocker, or `RemoveDependency`, leaves all its BLOCKS dependencies terminal. Deleting the last blocker does not release it
 - IN_PROGRESS → DONE: via `CloseTask`
 - Any → DEFERRED/CANCELLED: via `TransitionTask`
 
