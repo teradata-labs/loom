@@ -13,7 +13,10 @@
 // limitations under the License.
 // Package conformance provides MCP protocol conformance tests.
 // These tests verify that our implementation complies with the official
-// Model Context Protocol specification (version 2024-11-05).
+// Model Context Protocol specification. The client targets the 2026-07-28
+// revision and keeps compatibility with the handshake-based revisions; these
+// tests connect through the initialize handshake, which requests 2025-11-25
+// (protocol.LatestLegacyVersion).
 //
 // Test coverage:
 // - JSON-RPC 2.0 compliance
@@ -195,7 +198,9 @@ func TestConformance_Initialize(t *testing.T) {
 }
 
 // TestConformance_ProtocolVersion verifies protocol version negotiation.
-// Spec: Client and server must agree on protocol version (2024-11-05).
+// Spec: Client and server must agree on a protocol version. Initialize
+// requests 2025-11-25 (protocol.LatestLegacyVersion) and accepts any revision
+// the client supports that the server answers with.
 func TestConformance_ProtocolVersion(t *testing.T) {
 	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 45*time.Second)
 
