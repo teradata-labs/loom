@@ -1,7 +1,7 @@
 # Learning Agent Guide
 
 **Version**: v1.3.0
-**Status**: ✅ Implemented
+**Status**: ⚠️ Partial. `looms learning tune` is not served by `looms serve` (see the warning below); the other `looms learning` subcommands are.
 
 ## Table of Contents
 
@@ -43,6 +43,13 @@ autonomy levels, rollback support).
 - Sufficient usage data (50+ samples per pattern recommended for MEDIUM confidence)
 
 > **Note:** All `looms learning` subcommands connect to the Loom gRPC server at `localhost:60051` by default. Use `--server` to override.
+
+> ⚠️ **`looms learning tune` does not work against `looms serve`.** The command calls the
+> `TunePatterns` RPC, and the server's learning service (`pkg/server/learning_service.go`)
+> does not forward it, so every `looms learning tune` call in this guide fails with the gRPC
+> code `Unimplemented`. The tuning logic exists (`LearningAgent.TunePatterns` in
+> `pkg/metaagent/learning`) and is reachable only from a host that registers the learning
+> agent itself. The examples below show the command's flags and intended output.
 
 ## Quick Start
 
