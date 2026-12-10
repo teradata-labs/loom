@@ -1215,6 +1215,11 @@ type JudgeConfig struct {
 	// refused when an eval suite is loaded, when a judge is registered and
 	// when a judge is constructed. The other aggregation strategies do not
 	// read the weight.
+	//
+	// Limit: JudgeService (RegisterJudge, EvaluateWithJudges,
+	// EvaluateWithJudgesStream) checks the weight and does not use it. Its
+	// weighted average counts every judge as 1. The weights are applied by
+	// the judge orchestrator of a build with the hawk tag (`looms eval run`).
 	Weight float64 `protobuf:"fixed64,4,opt,name=weight,proto3" json:"weight,omitempty"`
 	// Minimum passing score (0-100, default: 80)
 	MinPassingScore int32 `protobuf:"varint,5,opt,name=min_passing_score,json=minPassingScore,proto3" json:"min_passing_score,omitempty"`

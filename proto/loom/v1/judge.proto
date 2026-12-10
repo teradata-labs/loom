@@ -263,6 +263,11 @@ message JudgeConfig {
   // refused when an eval suite is loaded, when a judge is registered and
   // when a judge is constructed. The other aggregation strategies do not
   // read the weight.
+  //
+  // Limit: JudgeService (RegisterJudge, EvaluateWithJudges,
+  // EvaluateWithJudgesStream) checks the weight and does not use it. Its
+  // weighted average counts every judge as 1. The weights are applied by
+  // the judge orchestrator of a build with the hawk tag (`looms eval run`).
   double weight = 4;
 
   // Minimum passing score (0-100, default: 80)
