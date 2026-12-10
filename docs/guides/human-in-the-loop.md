@@ -409,6 +409,8 @@ Answer it with `Orchestrator.ResumeWorkflow`:
 From the CLI, answer with `looms workflow resume <workflow> <checkpoint> --answer "<text>"`
 (or `--reject`); `--approve` and `--revise` are refused on a question checkpoint, and `--answer`
 on a review gate.
+No Loom binary enables `agent.WithHITLPark`, so `looms workflow run` never writes
+a question checkpoint: `--answer` is for checkpoints written by a host that enables park.
 
 The question itself is not in the checkpoint. It lives in the host's
 human-request store (the store passed to `agent.WithHITLPark`), keyed by the
@@ -442,7 +444,12 @@ Limits:
 - With the iterative restart policy enabled, and in every other pattern
   (parallel, fork-join, conditional, swarm, and the debate-style
   collaboration patterns), a parked turn is not a suspension: it is handled
-  as an ordinary agent error, which fails the run.
+  as an ordinary agent error, and the run does whatever that pattern does
+  with one. Parallel and fork-join fail only when every task fails; otherwise
+  the run completes, the parked task's output is the error text
+  (`Error: agent chat failed: turn parked awaiting human decision (request …)`),
+  and the question stays pending with no run waiting on it. Do not enable
+  park for agents in those patterns.
 
 ### CLI
 
