@@ -95,7 +95,7 @@ type SegmentedMemory struct {
 	// msgTokenCache memoises the tiktoken count of a message content, so that
 	// a string is tokenized once while it stays in the memo, whichever count
 	// asks: the reporting count at arrival (AddMessage), an accurate count of
-	// the compiled context (accurateTokensLocked), or the L1 reporting recount
+	// the compiled context (msgTokensLocked), or the L1 reporting recount
 	// (l1TokensLocked) after a fold, a replaced step or a session load. Keyed
 	// by the string, not the row: a stub, a whole row, a folded form, and a
 	// user-role row rendered with its time stamp in front each cache

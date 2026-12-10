@@ -829,8 +829,9 @@ func (sm *SegmentedMemory) contentTokensLocked(tc *TokenCounter, content string)
 }
 
 // msgTokensLocked returns one compiled message's token count, memoising the
-// (large) content tokenization by its rendered string. Tool-call bytes are small
-// and counted each time. Must hold lock.
+// (large) content tokenization by its rendered string. The text of thinking
+// blocks and the tool-call bytes are not memoised and are counted each time.
+// Must hold lock.
 func (sm *SegmentedMemory) msgTokensLocked(tc *TokenCounter, m *Message) int {
 	n := sm.contentTokensLocked(tc, m.Content)
 	for _, tb := range m.ThinkingBlocks {
