@@ -1209,7 +1209,12 @@ type JudgeConfig struct {
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	// Evaluation criteria description
 	Criteria string `protobuf:"bytes,3,opt,name=criteria,proto3" json:"criteria,omitempty"`
-	// Weight for aggregation (default: 1.0)
+	// Weight of this judge in the weighted average. A weight is a finite
+	// number that is 0 or greater. 0 (the proto3 default, and an omitted YAML
+	// key) means the default, 1.0. A negative weight, NaN or an infinity is
+	// refused when an eval suite is loaded, when a judge is registered and
+	// when a judge is constructed. The other aggregation strategies do not
+	// read the weight.
 	Weight float64 `protobuf:"fixed64,4,opt,name=weight,proto3" json:"weight,omitempty"`
 	// Minimum passing score (0-100, default: 80)
 	MinPassingScore int32 `protobuf:"varint,5,opt,name=min_passing_score,json=minPassingScore,proto3" json:"min_passing_score,omitempty"`

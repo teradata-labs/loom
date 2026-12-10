@@ -567,7 +567,7 @@
         "weight": {
           "type": "number",
           "format": "double",
-          "title": "Weight for aggregation (default: 1.0)"
+          "description": "Weight of this judge in the weighted average. A weight is a finite\nnumber that is 0 or greater. 0 (the proto3 default, and an omitted YAML\nkey) means the default, 1.0. A negative weight, NaN or an infinity is\nrefused when an eval suite is loaded, when a judge is registered and\nwhen a judge is constructed. The other aggregation strategies do not\nread the weight."
         },
         "minPassingScore": {
           "type": "integer",

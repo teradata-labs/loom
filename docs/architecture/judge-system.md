@@ -319,6 +319,18 @@ type Judge interface {
 
 **Thread Safety**: Implementations must be safe for concurrent invocation (multiple goroutines evaluating different contexts).
 
+**Weight rule** (`pkg/evals/judges/weight.go`): a weight is a finite number that is 0 or greater. `judges.ValidateWeight` is the one statement of the rule; it refuses NaN, an infinity and a negative number with an error that wraps `judges.ErrInvalidWeight` and names the judge and the value. It clamps nothing. It is called where a weight enters:
+
+| Entry point | Build | On a refused weight |
+|-------------|-------|---------------------|
+| `evals.LoadEvalSuite` (YAML suite; also `looms validate`) | default | The load fails |
+| `evals.ValidateEvalSuite` (suite built in Go) | default | Returns the error |
+| `JudgeServer.RegisterJudge` (gRPC, `looms judge register`) | default | `InvalidArgument`; the config is not stored |
+| `NewLLMJudge`, `NewAgentJudge`, `NewDecisionJudge` (and `NewDecisionJudgeFromConfig`, `NewJudgeFromConfig`, which call them) | default | Returns the error; no judge is built |
+| `Registry.Register` (a `Judge` written in Go) | `hawk` | Returns the error; the judge is not registered |
+
+What 0 means: in a `JudgeConfig`, 0 is the proto3 default of `weight` and the value of an omitted YAML key, so it means "no weight written". The constructors read it as the default, 1, and the judges they build never return 0 from `Weight()`. A `Judge` written in Go may return 0 from `Weight()`.
+
 **Context Propagation**:
 ```go
 // Context carries timeout and tracing

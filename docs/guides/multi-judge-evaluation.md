@@ -116,6 +116,32 @@ min_passing_score: 75
 criticality: JUDGE_CRITICALITY_NON_CRITICAL
 ```
 
+#### Judge weight
+
+`weight` sets how much a judge counts in the `weighted-average` strategy. The
+other strategies do not read it.
+
+| Value | Result |
+|-------|--------|
+| A finite number above 0 (`2.0`, `0.5`) | Used as written |
+| `0`, or no `weight` key | The default, `1` |
+| A negative number, `.nan`, `.inf`, `-.inf` | Refused |
+
+A refused weight is an error, not a corrected value. The error names the judge
+and the value, for example:
+
+```
+multi_judge.judges[1]: judge "safety-judge": invalid judge weight: -0.5 given; a weight must be a finite number that is 0 or greater (0 or no weight means the default, 1)
+```
+
+Where the rule is applied:
+
+- `looms eval run` and `looms validate` refuse the eval suite file when they load it.
+- `looms judge register` (the `RegisterJudge` RPC) answers `InvalidArgument` and stores nothing.
+- The Go constructors (`judges.NewLLMJudge`, `judges.NewAgentJudge`, `judges.NewDecisionJudge`, `judges.NewJudgeFromConfig`) return an error that wraps `judges.ErrInvalidWeight`.
+
+Limit: the judge service behind `looms judge evaluate` and `looms judge evaluate-stream` checks the weight at registration but does not use it. Its `weighted-average` counts every judge equally. Only the eval suite runner (`looms eval run`, `hawk` build tag) applies the weights.
+
 A judge may use a typed decision model instead of a generative LLM by setting
 `type: JUDGE_TYPE_DECISION` and a `decision` block (`provider: jev` or `llm`).
 It asks one yes/no question per criterion line plus an overall quality score

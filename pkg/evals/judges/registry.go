@@ -41,19 +41,25 @@ func NewRegistry() *Registry {
 	}
 }
 
-// Register adds a judge to the registry.
+// Register adds a judge to the registry. It refuses a judge whose Weight()
+// is not a finite number of 0 or more (ValidateWeight), so a judge written
+// in Go is held to the rule that the constructors apply to a JudgeConfig.
+// The weight is read once, here.
 func (r *Registry) Register(judge Judge) error {
 	if judge == nil {
 		return fmt.Errorf("judge cannot be nil")
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	id := judge.ID()
 	if id == "" {
 		return fmt.Errorf("judge ID cannot be empty")
 	}
+	if err := ValidateWeight(judgeLabel(judge.Name(), id), judge.Weight()); err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
 	// Check for duplicate
 	if _, exists := r.judges[id]; exists {

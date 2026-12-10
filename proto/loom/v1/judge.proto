@@ -257,7 +257,12 @@ message JudgeConfig {
   // Evaluation criteria description
   string criteria = 3;
 
-  // Weight for aggregation (default: 1.0)
+  // Weight of this judge in the weighted average. A weight is a finite
+  // number that is 0 or greater. 0 (the proto3 default, and an omitted YAML
+  // key) means the default, 1.0. A negative weight, NaN or an infinity is
+  // refused when an eval suite is loaded, when a judge is registered and
+  // when a judge is constructed. The other aggregation strategies do not
+  // read the weight.
   double weight = 4;
 
   // Minimum passing score (0-100, default: 80)

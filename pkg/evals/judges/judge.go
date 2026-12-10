@@ -47,7 +47,12 @@ type Judge interface {
 	// Evaluate performs the evaluation and returns a verdict
 	Evaluate(ctx context.Context, evalCtx *loomv1.EvaluationContext) (*loomv1.JudgeResult, error)
 
-	// Weight returns the weight for aggregation (default: 1.0)
+	// Weight returns the weight of this judge in the weighted average. It
+	// must be a finite number that is 0 or greater (see ValidateWeight). The
+	// judges built from a JudgeConfig never return 0: they read a config
+	// weight of 0 as the default, 1. An implementation that returns 0 is
+	// reported with the others and counts for nothing in the weighted
+	// average.
 	Weight() float64
 
 	// Criticality returns the judge criticality level (sync vs async)
@@ -81,6 +86,10 @@ type LLMJudge struct {
 // The llmProvider is the fallback LLM used when the judge config does not specify
 // its own LlmConfig or Model override. Pass opts to supply an LLMProviderFactory
 // that enables per-judge LLM configuration from JudgeConfig.LlmConfig.
+//
+// config.Weight must be a finite number that is 0 or greater; 0 means the
+// default, 1. Any other weight is refused with an error that wraps
+// ErrInvalidWeight (see ValidateWeight).
 //
 // LLM resolution order:
 //  1. config.LlmConfig (full LLMConfig with provider/model/params) -- requires factory
@@ -119,6 +128,12 @@ func NewLLMJudge(llmProvider types.LLMProvider, config *loomv1.JudgeConfig, trac
 	// Phase 8: Validate custom dimension configuration
 	if err := validateCustomDimensions(config); err != nil {
 		return nil, fmt.Errorf("invalid custom dimension config: %w", err)
+	}
+
+	// Refuse a weight that is not a finite number of 0 or more, before the
+	// default below turns 0 into 1 (see ValidateWeight).
+	if err := validateConfigWeight(config); err != nil {
+		return nil, err
 	}
 
 	// Set defaults
@@ -326,7 +341,9 @@ type AgentJudge struct {
 	tracer observability.Tracer
 }
 
-// NewAgentJudge creates a new judge using a Loom agent.
+// NewAgentJudge creates a new judge using a Loom agent. config.Weight follows
+// the rule of ValidateWeight: a finite number that is 0 or greater, with 0
+// read as the default, 1.
 func NewAgentJudge(agent *agent.Agent, config *loomv1.JudgeConfig, tracer observability.Tracer) (*AgentJudge, error) {
 	if agent == nil {
 		return nil, fmt.Errorf("agent required")
@@ -338,6 +355,12 @@ func NewAgentJudge(agent *agent.Agent, config *loomv1.JudgeConfig, tracer observ
 	// Phase 8: Validate custom dimension configuration
 	if err := validateCustomDimensions(config); err != nil {
 		return nil, fmt.Errorf("invalid custom dimension config: %w", err)
+	}
+
+	// Refuse a weight that is not a finite number of 0 or more, before the
+	// default below turns 0 into 1 (see ValidateWeight).
+	if err := validateConfigWeight(config); err != nil {
+		return nil, err
 	}
 
 	// Set defaults

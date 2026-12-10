@@ -84,7 +84,10 @@ func (s *JudgeServer) GetJudgeConfig(id string) (*loomv1.JudgeConfig, error) {
 	return cfg, nil
 }
 
-// RegisterJudge stores a judge configuration.
+// RegisterJudge stores a judge configuration. It answers InvalidArgument for
+// a missing config, a decision block that decision.ValidateConfig refuses,
+// and a weight that is not a finite number of 0 or more
+// (judges.ValidateWeight).
 func (s *JudgeServer) RegisterJudge(ctx context.Context, req *loomv1.RegisterJudgeRequest) (*loomv1.RegisterJudgeResponse, error) {
 	if req.Config == nil {
 		return nil, status.Error(codes.InvalidArgument, "config is required")
@@ -94,6 +97,22 @@ func (s *JudgeServer) RegisterJudge(ctx context.Context, req *loomv1.RegisterJud
 	// key is sent), and its other fields follow the same rules as an
 	// agent's decision block.
 	if err := decision.ValidateConfig(req.Config.GetDecision()); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "judge config: %v", err)
+	}
+	// A weight is a finite number that is 0 or greater; 0 means the default,
+	// 1. Refuse anything else here, where the caller can correct it. Without
+	// this check the config is stored and every evaluation with the judge
+	// fails when the judge is built.
+	label := req.Config.GetName()
+	if label == "" {
+		label = req.Config.GetId()
+	}
+	if err := judges.ValidateWeight(label, req.Config.GetWeight()); err != nil {
+		s.logger.Error("judge registration refused: weight is not allowed",
+			zap.String("judge_id", req.Config.GetId()),
+			zap.String("judge_name", req.Config.GetName()),
+			zap.Float64("weight", req.Config.GetWeight()),
+			zap.Error(err))
 		return nil, status.Errorf(codes.InvalidArgument, "judge config: %v", err)
 	}
 

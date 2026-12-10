@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 
@@ -112,6 +113,59 @@ func TestJudgeServer_RegisterJudge(t *testing.T) {
 			if tt.wantID != "" {
 				assert.Equal(t, tt.wantID, resp.JudgeId)
 			}
+		})
+	}
+}
+
+// TestJudgeServer_RegisterJudge_Weight checks the weight rule where a judge
+// config enters over gRPC: a weight that is not a finite number of 0 or more
+// is refused with InvalidArgument at registration, names the judge and the
+// value, and is not stored. Before the rule the config was stored and every
+// later evaluation carried the weight.
+func TestJudgeServer_RegisterJudge_Weight(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		weight    float64
+		wantShown string // empty means the config must be registered
+	}{
+		{name: "NaN", weight: math.NaN(), wantShown: "NaN"},
+		{name: "positive infinity", weight: math.Inf(1), wantShown: "+Inf"},
+		{name: "negative infinity", weight: math.Inf(-1), wantShown: "-Inf"},
+		{name: "negative", weight: -0.5, wantShown: "-0.5"},
+		{name: "zero means the default", weight: 0},
+		{name: "valid", weight: 2.5},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestJudgeServer()
+			config := &loomv1.JudgeConfig{Id: "weight-judge-id", Name: "weight-judge", Weight: tt.weight}
+
+			resp, err := s.RegisterJudge(context.Background(), &loomv1.RegisterJudgeRequest{Config: config})
+
+			if tt.wantShown == "" {
+				require.NoError(t, err, "a config with this weight must be registered")
+				assert.Equal(t, "weight-judge-id", resp.GetJudgeId(), "the response must carry the judge id")
+				stored, getErr := s.GetJudgeConfig("weight-judge-id")
+				require.NoError(t, getErr, "the config must be stored")
+				// Exact: registration stores the weight as it was sent.
+				assert.Equal(t, tt.weight, stored.GetWeight(), "registration must not change the weight")
+				return
+			}
+
+			require.Error(t, err, "a config with this weight must be refused")
+			assert.Nil(t, resp, "a refusal must carry no response")
+			st, ok := status.FromError(err)
+			require.True(t, ok, "the refusal must be a gRPC status")
+			assert.Equal(t, codes.InvalidArgument, st.Code(), "a bad weight is the caller's error")
+			assert.Contains(t, st.Message(), `"weight-judge"`, "the refusal must name the judge")
+			assert.Contains(t, st.Message(), tt.wantShown+" given", "the refusal must show the value")
+			assert.Contains(t, st.Message(), "a finite number that is 0 or greater", "the refusal must say what is allowed")
+			_, getErr := s.GetJudgeConfig("weight-judge-id")
+			assert.Error(t, getErr, "a refused config must not be stored")
 		})
 	}
 }
