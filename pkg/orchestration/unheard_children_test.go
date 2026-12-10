@@ -536,3 +536,53 @@ func TestParallelPipelineChildrenThatBothStopAtAGateAreEachHeard(t *testing.T) {
 	require.NoError(t, err, "both gates are answered: the run ends")
 	assert.Equal(t, 2, model.called(), "each pipeline's stage ran once")
 }
+
+// The state that holds the stopped children can itself be in a child run.
+// Its note is then in that child's checkpoint, which the run above holds
+// while it is parked, so it goes through a resume in another process with
+// the rest: the top run parks around the child run, which parks around the
+// first of its two children. Each of the two gates is put to a person, and
+// each gated step runs once.
+func TestChildrenThatStopTogetherInAChildRunAreEachHeard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const id = "deep"
+	tools := &forkTools{meet: newMeeting(2), items: "a,b", calls: map[string]int{},
+		reply: func(item string, call int) *shuttle.Result { return checkSaid(item, call, "checked") }}
+	host := func() *Orchestrator {
+		return NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+			Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	}
+	spec := func() *loomv1.WorkflowPattern {
+		fork := forkOver("", wrap(&loomv1.StateMachinePattern{EntryState: "CHECK", States: map[string]*loomv1.WorkflowState{
+			"CHECK": checkState(&loomv1.HITLGate{PromptTemplate: "Approve? {{output}}"}, map[string]*loomv1.Transition{"checked": to("DONE")}),
+			"DONE":  {Terminal: true}}}), 2)
+		p := running(fork)
+		p.WorkflowId = id
+		return p
+	}
+	heard := func(ckpt *loomv1.WorkflowCheckpoint) (string, string, string) {
+		park := ParkOf(ckpt)
+		return strings.TrimPrefix(park.At.GetWorkflowId(), id+"-RUN-FORK-"), park.Where(), park.At.GetPendingGate().GetStageOutput()
+	}
+
+	_, err := host().ExecutePattern(ctx, spec())
+	var first *WorkflowSuspended
+	require.ErrorAs(t, err, &first, "the run must park: both children of the child run stopped")
+	item, where, shown := heard(first.Checkpoint)
+	assert.Equal(t, []string{"a", "RUN › FORK › CHECK"}, []string{item, where}, "the first park is of the first child, through the child run")
+	assert.Contains(t, shown, "a call 1", "the first park shows the first child's answer")
+
+	_, err = host().ResumeWorkflow(ctx, spec(), cold(t, first.Checkpoint), approve())
+	var second *WorkflowSuspended
+	require.ErrorAs(t, err, &second, "the gate of the second child must be put to a person")
+	item, where, shown = heard(second.Checkpoint)
+	assert.Equal(t, []string{"b", "RUN › FORK › CHECK"}, []string{item, where}, "the second park is of the second child")
+	assert.Contains(t, shown, "b call 1", "the second park shows the answer the second child stopped with")
+	assert.Equal(t, map[string]int{"a": 1, "b": 1}, tools.called(), "no gated step ran again")
+
+	result, err := host().ResumeWorkflow(ctx, spec(), cold(t, second.Checkpoint), approve())
+	require.NoError(t, err, "both gates are answered: the run ends")
+	assert.Equal(t, "DONE", result.GetMetadata()["terminal_state"], "the run ends at DONE")
+	assert.Equal(t, map[string]int{"a": 1, "b": 1}, tools.called(), "each gated step ran once")
+}
