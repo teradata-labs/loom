@@ -1013,19 +1013,29 @@ type HITLGate struct {
 	// Request type shown to the host UI (approval, decision, input, review).
 	// Aligned with HITLRequestInfo.request_type. Default: "approval".
 	RequestType string `protobuf:"bytes,2,opt,name=request_type,json=requestType,proto3" json:"request_type,omitempty"`
-	// Advisory timeout for the human decision, in seconds. In suspend mode the
-	// HOST enforces expiry of the persisted checkpoint; in inline-handler mode
-	// the handler context is bounded by this timeout. 0 = host default.
+	// Timeout for the human decision, in seconds. 0 = no timeout. The engine
+	// applies it to an inline handler only: it bounds the context that it gives
+	// the handler, and when the handler returns because that deadline passed,
+	// on_timeout says what happens. A handler that does not read its context is
+	// not bounded. On a gate that suspends the run, the engine does nothing
+	// with it: the host that keeps the checkpoint would have to enforce it. No
+	// host in this repository does. `looms workflow` logs a warning when a run
+	// suspends at a gate that sets it, and its terminal prompt, which does not
+	// read the context, says that it does not time out.
 	TimeoutSeconds int32 `protobuf:"varint,3,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
 	// Stage (agent_id) to restart when the decision is REVISE.
 	// Empty = restart the gated stage itself. Must be at or before the gated
 	// stage in pipeline order — forward jumps are invalid.
 	ReviseTargetStageId string `protobuf:"bytes,4,opt,name=revise_target_stage_id,json=reviseTargetStageId,proto3" json:"revise_target_stage_id,omitempty"`
-	// Maximum REVISE round-trips this gate accepts before the workflow fails
-	// (prevents endless review loops). Default: 3.
+	// Maximum REVISE decisions this gate accepts (prevents endless review
+	// loops). Default: 3. One more is refused with an error. From an inline
+	// handler, that error ends the run. On a suspended gate, the resume fails
+	// and nothing runs: the run stays suspended, and its checkpoint can still
+	// be approved or rejected.
 	MaxRevisions int32 `protobuf:"varint,5,opt,name=max_revisions,json=maxRevisions,proto3" json:"max_revisions,omitempty"`
-	// What to do when the decision times out (enforced by the host in suspend
-	// mode). Default (UNSPECIFIED) is treated as FAIL.
+	// What the engine does when the decision of an inline handler times out
+	// (timeout_seconds). It is not applied to a gate that suspended the run.
+	// Default (UNSPECIFIED) is treated as FAIL.
 	OnTimeout     GateTimeoutAction `protobuf:"varint,6,opt,name=on_timeout,json=onTimeout,proto3,enum=loom.v1.GateTimeoutAction" json:"on_timeout,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -6177,7 +6177,7 @@
         "timeoutSeconds": {
           "type": "integer",
           "format": "int32",
-          "description": "Advisory timeout for the human decision, in seconds. In suspend mode the\nHOST enforces expiry of the persisted checkpoint; in inline-handler mode\nthe handler context is bounded by this timeout. 0 = host default."
+          "description": "Timeout for the human decision, in seconds. 0 = no timeout. The engine\napplies it to an inline handler only: it bounds the context that it gives\nthe handler, and when the handler returns because that deadline passed,\non_timeout says what happens. A handler that does not read its context is\nnot bounded. On a gate that suspends the run, the engine does nothing\nwith it: the host that keeps the checkpoint would have to enforce it. No\nhost in this repository does. `looms workflow` logs a warning when a run\nsuspends at a gate that sets it, and its terminal prompt, which does not\nread the context, says that it does not time out."
         },
         "reviseTargetStageId": {
           "type": "string",
@@ -6186,11 +6186,11 @@
         "maxRevisions": {
           "type": "integer",
           "format": "int32",
-          "description": "Maximum REVISE round-trips this gate accepts before the workflow fails\n(prevents endless review loops). Default: 3."
+          "description": "Maximum REVISE decisions this gate accepts (prevents endless review\nloops). Default: 3. One more is refused with an error. From an inline\nhandler, that error ends the run. On a suspended gate, the resume fails\nand nothing runs: the run stays suspended, and its checkpoint can still\nbe approved or rejected."
         },
         "onTimeout": {
           "$ref": "#/definitions/v1GateTimeoutAction",
-          "description": "What to do when the decision times out (enforced by the host in suspend\nmode). Default (UNSPECIFIED) is treated as FAIL."
+          "description": "What the engine does when the decision of an inline handler times out\n(timeout_seconds). It is not applied to a gate that suspended the run.\nDefault (UNSPECIFIED) is treated as FAIL."
         }
       },
       "description": "HITLGate declares a human approval gate on a pipeline stage boundary.\nGates are deterministic control flow — they always fire when configured,\nunlike agent-initiated contact_human tool calls."
