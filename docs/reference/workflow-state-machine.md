@@ -271,7 +271,7 @@ A delegate state runs another workflow as a child, once or once per item. Each c
 
 | Key | Type | Default | What the engine does |
 |-----|------|---------|----------------------|
-| `workflow` | object or string | required | An object is the child's spec, written in place (with its own `type:`). A string is a saved workflow's name, looked up through the host each time the state is entered. A name that reaches itself through its children is refused with the chain. |
+| `workflow` | object or string | required | An object is the child's spec, written in place (with its own `type:`). A string is a saved workflow's name, looked up through the host each time the state is entered: the child that runs is the one defined then. The name is also read once before any state runs, to check the tools of the workflow it names ([Checks Before Any State Runs](#checks-before-any-state-runs)). A name that reaches itself through its children is refused with the chain. |
 | `items_key` | string | empty = one child | The field of a signal object that carries the list. |
 | `step` | bool | false | Run one entry per entry into the state. |
 | `max_parallel` | int | 0 = 8 (`DefaultMaxParallelChildren`) | Children running at once. The rest wait, in list order. |
@@ -382,7 +382,7 @@ A placeholder the run cannot fill stays as written, except in `agent_dir`. A bin
 | `request_type` | string | `approval` | Passed to the host. |
 | `timeout_seconds` | int | 0 | Bounds an inline handler. No host in this repository enforces it on a parked gate. |
 | `on_timeout` | `fail`, `reject`, `approve` | `fail` | What an inline handler's timeout means. `fail` ends the run with an error. |
-| `max_revisions` | int | 3 | REVISE decisions per state; one more ends the run with an error. |
+| `max_revisions` | int | 3 | REVISE decisions per state. One more is refused with `gate on state <STATE> exceeded max_revisions (<n>)`. From an inline handler, the refusal ends the run with that error. On a parked gate, the resume fails and the run stays parked as it was: nothing runs, the checkpoint is not changed, and the answer at the gate can still be approved or rejected. |
 | `revise_target_stage_id` | state name | the gated state | Where REVISE sends the walk. |
 
 With no inline handler (`HITLHandler`), the gate parks the run (`SUSPEND_REASON_GATE`). REJECT ends the run with `GateRejected`.
@@ -467,7 +467,7 @@ Which command checks what: `looms validate file`, `looms validate dir` and the w
 | Every agent an agent state names exists and has an event log | The agents |
 | The run was not started with a variable that begins with `__` | The run's starting variables |
 
-A workflow that a delegate state names is not read before the run: it is looked up when the state is entered, and a name that reaches itself is refused then. `looms workflow validate` and `looms workflow run --dry-run` read the named workflows earlier, from the saved-workflows folder (`orchestration.CheckNamedWorkflows`): a name that reaches itself, or a saved workflow that the loader refuses, fails the command. They print one line that names what they did not check: the agents and their event logs, the tools, `dir` against `workflows.dir_roots`, and each named workflow that is not in the folder.
+A workflow that a delegate state names is read at two times. Before any state runs (`Execute`, `Resume`, `CanWalk`), the engine looks each name up through the `WorkflowResolver`, down through the workflows that the named one names, and checks the tool states of what it finds against `workflows.remote_tool_state_tools`. A workflow found by name is held to that list whatever the trust in the machine that names it, so a run whose named child has a tool state with a tool that is not on the list is refused before its first state. A name that the resolver cannot find at that time, and a name that would reach itself, are not refused then. When the state is entered, the name is looked up again, and the child that runs is the one found then: a name that cannot be found stops the step, and a name that reaches itself is refused with the chain. `looms workflow validate` and `looms workflow run --dry-run` read the named workflows earlier, from the saved-workflows folder (`orchestration.CheckNamedWorkflows`): a name that reaches itself, or a saved workflow that the loader refuses, fails the command. They print one line that names what they did not check: the agents and their event logs, the tools, `dir` against `workflows.dir_roots`, and each named workflow that is not in the folder.
 
 The repository's hosts give the executor `AgentTools`: a tool of the first agent, by agent id, that the machine (or a machine above it) names and that has the tool, run through that agent's admission chain. A call that needs a person's approval is refused at once. Named workflows are found as `<name>.yaml` in the saved-workflows folder (`WorkflowsIn`).
 
@@ -546,7 +546,7 @@ spec:
       terminal: true
 ```
 
-`WRITE` ends with a JSON signal that must carry `summary`. The gate parks the run on `looms workflow run --suspend-to note.ckpt`; `looms workflow resume <file> note.ckpt --approve` goes on from the approved answer to `CHECK`, whose last output line `checked` routes to `DONE`. `--revise "<feedback>"` runs `WRITE` again with the feedback, up to two times. A REVISE goes back to `WRITE` without a move, so it does not count toward `max_transitions`.
+`WRITE` ends with a JSON signal that must carry `summary`. The gate parks the run on `looms workflow run --suspend-to note.ckpt`; `looms workflow resume <file> note.ckpt --approve` goes on from the approved answer to `CHECK`, whose last output line `checked` routes to `DONE`. `--revise "<feedback>"` runs `WRITE` again with the feedback, up to two times; a third `--revise` fails with exit status 1 and leaves the run parked, and `--approve` or `--reject` still answers the gate. A REVISE goes back to `WRITE` without a move, so it does not count toward `max_transitions`.
 
 ## Limitations
 

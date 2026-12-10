@@ -351,7 +351,7 @@ spec:
         request_type: approval          # approval | decision | input | review
         timeout_seconds: 1800           # advisory; hosts enforce expiry in suspend mode
         revise_target_stage_id: ddl-designer  # stage to restart on REVISE (default: this stage)
-        max_revisions: 3                # revision budget before the run fails
+        max_revisions: 3                # REVISE decisions the gate takes; one more is refused
         on_timeout: fail                # fail | reject | approve
     - agent_id: ddl-executor
       prompt_template: "Execute exactly this DDL: {{previous}}"
@@ -369,7 +369,9 @@ spec:
    - **REVISE** — jumps back to `revise_target_stage_id` with the feedback
      threaded into that stage's prompt (`{{revision_feedback}}` placeholder,
      or an appended `## REVISION FEEDBACK` section). The gate fires again
-     after the re-run; `max_revisions` bounds the loop.
+     after the re-run; `max_revisions` bounds the loop. A REVISE above it is
+     refused with an error (`exceeded max_revisions`), and nothing runs. The
+     checkpoint can still be approved or rejected.
    - **REJECT** — returns `*GateRejected` without executing anything.
 5. The checkpoint records a SHA-256 fingerprint of the workflow definition;
    resuming with a modified definition is refused (`fingerprint … changed
