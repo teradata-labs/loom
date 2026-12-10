@@ -30,6 +30,7 @@ import (
 	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
@@ -91,6 +92,16 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 	}
 	startTime := time.Now()
 	entries, fanned, err := e.delegationItems(state, d, name)
+	if err != nil {
+		return "", "", err
+	}
+	// The children of this state that stopped beside a child whose stop was
+	// heard, and that nobody has heard yet, are held as they stopped
+	// (unheardKey). This entry does not run them. A held child that the list
+	// no longer names is let go here, with a warning, before anything else:
+	// an empty list ends the entry at once. The note of the rest stays in
+	// the run's variables until this entry writes the next one (noteUnheard).
+	unheard, err := e.unheardOnList(ctx, state, name, entries)
 	if err != nil {
 		return "", "", err
 	}
@@ -163,14 +174,6 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		return "", "", fmt.Errorf("state %q: the note of its stopped children cannot be read: %w", name, err)
 	}
 	delete(state.vars, waitingKey(name))
-	// The children of this state that stopped beside a child whose stop was
-	// heard, and that nobody has heard yet, are held as they stopped
-	// (unheardKey). This entry does not run them. The note stays in the run's
-	// variables until this entry writes the next one (noteUnheard).
-	unheard, err := decodeUnheard(state.vars[unheardKey(name)])
-	if err != nil {
-		return "", "", fmt.Errorf("state %q: the note of its children that stopped and were not heard cannot be read: %w", name, err)
-	}
 	if err := e.checkWaiting(ctx, name, pending, waiting, kept, unheard); err != nil {
 		e.orchestrator.logger.Error("A stopped child cannot be taken up: its record is missing",
 			zap.String("workflow_id", e.workflowID), zap.String("state", name), zap.Error(err))
@@ -1886,6 +1889,79 @@ func decodeUnheard(raw string) (map[string]*loomv1.WorkflowCheckpoint, error) {
 	}
 	return out, nil
 }
+
+// unheardOnList reads the unheard note of state name, and lets go of every
+// child in it that entries, the state's list as it is now, does not name. It
+// returns the children that are still held. runDelegateState calls it at
+// every entry, before it looks at the list.
+//
+// A list that no longer names a held child is the process's own decision: a
+// new list is a new walk (takeList), and a child that is not on it is not
+// run or reported by it. Its stop is then put to nobody, so the engine says
+// so: a warning for each child, with the run, the state, the child's item
+// and run id, and where and why it stopped, and an event of the same name
+// and fields on the state's span. The checkpoint the state held for it is
+// dropped from the note. The child's own record is not changed.
+//
+// A held child that the new list still names stays held. It has not run
+// since it stopped, so its checkpoint is where it stands, and it is reported
+// from it in its turn. Dropped from the note, it would be taken up from its
+// record, which runs the step it stopped at a second time.
+func (e *StateMachineExecutor) unheardOnList(ctx context.Context, state *machineState, name string, entries []listEntry) (map[string]*loomv1.WorkflowCheckpoint, error) {
+	unheard, err := decodeUnheard(state.vars[unheardKey(name)])
+	if err != nil {
+		return nil, fmt.Errorf("state %q: the note of its children that stopped and were not heard cannot be read: %w", name, err)
+	}
+	listed := make(map[string]bool, len(entries))
+	for _, en := range entries {
+		listed[en.Item] = true
+	}
+	var gone []string
+	for item := range unheard {
+		if !listed[item] {
+			gone = append(gone, item)
+		}
+	}
+	if len(gone) == 0 {
+		return unheard, nil
+	}
+	sort.Strings(gone)
+	span := observability.SpanFromContext(ctx)
+	for _, item := range gone {
+		park := ParkOf(unheard[item])
+		delete(unheard, item)
+		id := childID(e.workflowID, name, item)
+		e.orchestrator.logger.Warn(unheardLetGoText,
+			zap.String("workflow_id", e.workflowID),
+			zap.String("state", name),
+			zap.String("item", item),
+			zap.String("child_run_id", id),
+			zap.String("stopped_at", park.Where()),
+			zap.String("suspend_reason", park.Reason().String()))
+		if span != nil {
+			span.AddEvent(UnheardLetGoEvent, map[string]interface{}{
+				"workflow.id":          e.workflowID,
+				"state.name":           name,
+				"child.item":           item,
+				"child.run_id":         id,
+				"child.stopped_at":     park.Where(),
+				"child.suspend_reason": park.Reason().String(),
+			})
+		}
+	}
+	if err := e.noteUnheard(state, name, unheard, "", false); err != nil {
+		return nil, err
+	}
+	return unheard, nil
+}
+
+// UnheardLetGoEvent is the name of the event that a delegate state's span
+// (state_machine.state.<STATE>) carries for each child that had stopped, had
+// not been heard, and is not on the state's list any more (unheardOnList).
+const UnheardLetGoEvent = "state_machine.unheard_child_let_go"
+
+// unheardLetGoText is the warning unheardOnList logs for such a child.
+const unheardLetGoText = "A child that stopped and was not heard is not on its state's list any more: the state lets it go, and its stop is put to nobody"
 
 // noteUnheard writes the unheard note of state name: every child in stopped
 // but the one this entry reports (heard, when one is). With no child to
