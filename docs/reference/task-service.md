@@ -341,6 +341,8 @@ Atomically claims a task for an agent session. Fails if already claimed or not i
 - Task not in OPEN status
 - Task already claimed by another session
 - WIP limit exceeded for the board's IN_PROGRESS lane
+- A workflow stage ordered after an unfinished stage (`ErrTaskNotReady`): the task-tracked orchestrator chains a run's stages with sequence edges, and the stages wait OPEN, so the claim checks the order
+- A workflow stage (`created_via` `workflow`) whose dependencies or sequence predecessor cannot be read: the storage error, wrapped. A task created any other way is not held by a failed dependency read
 
 ---
 

@@ -146,22 +146,40 @@ func TestSequenceOrder_UnreadablePredecessorFailsClosed(t *testing.T) {
 	requireStorageRefusal(t, plain, err, second.ID)
 }
 
-// The claim reads a task's dependencies before it can tell whether any edge is
-// a sequence edge, so a failed read refuses the claim even for a task with no
-// edges at all (fail closed: the order cannot be checked). It must say what
-// happened: reported as ErrTaskNotReady, an ordinary task looked as if it
-// waited on work that does not exist. Once the store answers, the same claim
-// goes through.
-func TestSequenceOrder_UnreadableDependenciesReportTheStorageError(t *testing.T) {
+// A failed dependency read holds only a task that can carry a sequence edge.
+// An ordinary task (the task_board tool, TaskService, the decomposer) claims
+// exactly as it did before sequence edges existed, even while the store cannot
+// read dependencies.
+func TestSequenceOrder_UnreadableDependenciesDoNotBlockOrdinaryClaims(t *testing.T) {
 	ctx := context.Background()
 	plain, store := seqRig(t)
 	lone := seqTask(t, plain, "", "no dependencies")
 
 	mgr := task.NewManager(&unreadableDepsStore{TaskStore: store}, nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
-	_, err := mgr.ClaimTask(ctx, lone.ID, "agent", "sess")
-	requireStorageRefusal(t, plain, err, lone.ID)
+	claimed, err := mgr.ClaimTask(ctx, lone.ID, "agent", "sess")
+	require.NoError(t, err)
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, claimed.Status)
+}
 
-	claimed, err := plain.ClaimTask(ctx, lone.ID, "agent", "sess")
+// A workflow stage (created_via "workflow") is what AddSequenceDependency
+// orders, so a failed dependency read refuses its claim (fail closed: the order
+// cannot be checked). It must say what happened: reported as ErrTaskNotReady,
+// the stage looked as if it waited on work that does not exist. Once the store
+// answers, the same claim goes through.
+func TestSequenceOrder_UnreadableDependenciesRefuseAWorkflowStage(t *testing.T) {
+	ctx := context.Background()
+	plain, store := seqRig(t)
+	stage, err := plain.CreateTask(ctx, &task.Task{
+		Title: "stage", Status: loomv1.TaskStatus_TASK_STATUS_OPEN, CreatedVia: task.CreatedViaWorkflow,
+	})
+	require.NoError(t, err)
+	require.Equal(t, task.CreatedViaWorkflow, stage.CreatedVia, "the store keeps created_via")
+
+	mgr := task.NewManager(&unreadableDepsStore{TaskStore: store}, nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
+	_, err = mgr.ClaimTask(ctx, stage.ID, "agent", "sess")
+	requireStorageRefusal(t, plain, err, stage.ID)
+
+	claimed, err := plain.ClaimTask(ctx, stage.ID, "agent", "sess")
 	require.NoError(t, err)
 	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, claimed.Status)
 }
