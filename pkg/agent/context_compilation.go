@@ -31,6 +31,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 )
 
@@ -47,7 +48,7 @@ type summaryState struct {
 // the estimate and the request log recognise the row by the opening this
 // memory sends, not by a fixed string.
 func summaryRowOpen(heading string) string {
-	return "<system-reminder>\n" + heading + "\n\n"
+	return types.SystemReminderPrefix + heading + "\n\n"
 }
 
 // summaryRowPrefix is the opening of the summary row with the shipped
@@ -1753,11 +1754,13 @@ func (sm *SegmentedMemory) transientTailBudgetBytes(sample string) int {
 	}
 	for i := len(notes) - 1; i >= 0; i-- {
 		for _, k := range notes[i].keys {
-			if strings.HasPrefix(k, "tail:") {
-				if sample == strings.TrimPrefix(k, "tail:") {
+			if latest, ok := strings.CutPrefix(k, "tail:"); ok {
+				// Only the newest tail note decides: X, Y, then X again is a
+				// new note, not a repeat.
+				if sample == latest {
 					return sm.turnTailPinnedBytes // already pinned: no new bytes
 				}
-				break
+				return sm.turnTailPinnedBytes + len(sample)
 			}
 		}
 	}

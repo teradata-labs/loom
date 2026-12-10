@@ -388,7 +388,7 @@ func (a *Agent) injectErrorLessons(ctx context.Context, session *types.Session, 
 	// turn; normalizeWireRoles sends it as "user".
 	session.AddMessage(ctx, types.Message{
 		Role:    roleLessonReminder,
-		Content: "<system-reminder>\n" + strings.TrimRight(sb.String(), "\n") + "\n</system-reminder>",
+		Content: types.SystemReminderPrefix + strings.TrimRight(sb.String(), "\n") + "\n</system-reminder>",
 	})
 	injectedVerified, injectedProbation = len(verified), len(probation)
 	outcome = "injected"

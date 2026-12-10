@@ -3321,12 +3321,15 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// estimate must count the value the request carries. A recovery
 		// resend of the same call reuses the value.
 		var tail string
-		if a.transientTail != nil {
+		// A scripted replay turn makes no provider call, so the tail is not
+		// sampled for it: the caller's function cannot fail a turn that sends
+		// nothing.
+		if a.transientTail != nil && !scriptedTurn(ctx) {
 			tail = strings.TrimSpace(a.transientTail(ctx))
 			// The tail rides every send of the turn and relief cannot shed
 			// it, so an oversized one fails the turn before anything is
 			// sent: no provider call, no relief, history untouched.
-			if err := a.checkTransientTail(ctx, session, tail); err != nil {
+			if err := a.checkTransientTail(span, session, tail); err != nil {
 				return nil, err
 			}
 		}
@@ -3540,7 +3543,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 					// The tail is the one input relief can never shed; when it
 					// alone already exceeds the mark relief sheds to, the pass
 					// is hopeless — keep every row and fail the turn.
-					if rerr := a.tailBlocksRelief(ctx, session, segMem, tail); rerr != nil {
+					if rerr := a.tailBlocksRelief(span, session, segMem, tail); rerr != nil {
 						return nil, rerr
 					}
 					beforeRelief := segMem.estimate()
@@ -4653,7 +4656,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 		// The same size budget as a loop send: the synthesis call is the
 		// turn's largest, and a tail over the budget fails the turn before
 		// this send is made (checkTransientTail).
-		if err := a.checkTransientTail(ctx, session, tail); err != nil {
+		if err := a.checkTransientTail(span, session, tail); err != nil {
 			return nil, err
 		}
 	}
@@ -4674,15 +4677,13 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 	synthesisMessages := func() []Message {
 		if segMem != nil {
 			fresh := segMem.PinTurnNotes(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote}, TurnReminder{Tail: true, Text: tail})
-			if span := observability.SpanFromContext(ctx); span != nil && tailPinned(fresh) {
+			if tailPinned(fresh) {
 				span.AddEvent("transient_tail.added", map[string]interface{}{"bytes": len(tail)})
 			}
 			return session.GetMessages()
 		}
 		if tail != "" {
-			if span := observability.SpanFromContext(ctx); span != nil {
-				span.AddEvent("transient_tail.added", map[string]interface{}{"bytes": len(tail)})
-			}
+			span.AddEvent("transient_tail.added", map[string]interface{}{"bytes": len(tail)})
 		}
 		return withSystemReminder(session.GetMessages(), memoryNote, tail)
 	}
@@ -4705,7 +4706,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 		// Same rule as the loop's refusal: when the tail alone exceeds the
 		// mark relief sheds to, the pass is hopeless — keep every row and
 		// fail the turn.
-		if rerr := a.tailBlocksRelief(ctx, session, segMem, tail); rerr != nil {
+		if rerr := a.tailBlocksRelief(span, session, segMem, tail); rerr != nil {
 			return nil, rerr
 		}
 		beforeRelief := segMem.estimate()
@@ -5390,7 +5391,7 @@ func systemReminderContent(notes ...string) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return "<system-reminder>\n" + strings.Join(parts, "\n\n") + "\n</system-reminder>"
+	return types.SystemReminderPrefix + strings.Join(parts, "\n\n") + "\n</system-reminder>"
 }
 
 // graphMemoryContextMarker opens the graph memory recall note.
