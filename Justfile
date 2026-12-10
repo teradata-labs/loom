@@ -127,6 +127,7 @@ test-pkg pkg:
 test-hawk:
     #!/usr/bin/env bash
     set -euo pipefail
+    GOWORK=off bash .github/scripts/hawk-packages-test.sh
     pkgs=$(GOWORK=off .github/scripts/hawk-packages.sh)
     if [ -z "$pkgs" ]; then
         echo "hawk-packages.sh found no package with hawk-tagged files" >&2

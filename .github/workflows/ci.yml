@@ -279,6 +279,13 @@ jobs:
             ./examples/... \
             | tee -a test-output.log
 
+      - name: Test the script that lists the hawk-tagged packages
+        # The next step tests whatever .github/scripts/hawk-packages.sh
+        # prints. A wrong list is quiet: too few packages and hawk-tagged
+        # tests do not run. This checks the list against the //go:build
+        # lines, and that a failing `go list` fails the script.
+        run: bash .github/scripts/hawk-packages-test.sh
+
       - name: Run hawk-tagged tests with race detection
         run: |
           # Every other step builds with -tags fts5 only, so it compiles no
@@ -290,7 +297,9 @@ jobs:
           #
           # .github/scripts/hawk-packages.sh prints the packages whose files
           # differ between the two tag sets, so a new hawk-tagged file is
-          # picked up without an edit here. The step needs no secret and no
+          # picked up without an edit here. The script exits non-zero when
+          # a `go list` fails, and `set -e` then stops this step before
+          # `go test` runs. The step needs no secret and no
           # service: the tag adds no dependency, and the Hawk tests talk to
           # an httptest server. The untagged tests of these packages run a
           # second time here; that is the cost of not listing test names.
