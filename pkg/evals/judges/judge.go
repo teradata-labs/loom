@@ -52,7 +52,8 @@ type Judge interface {
 	// judges built from a JudgeConfig never return 0: they read a config
 	// weight of 0 as the default, 1. An implementation that returns 0 is
 	// reported with the others and counts for nothing in the weighted
-	// average.
+	// average; when every judge that answered returns 0, the aggregator
+	// refuses the set (hawk build).
 	Weight() float64
 
 	// Criticality returns the judge criticality level (sync vs async)

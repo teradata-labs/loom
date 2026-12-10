@@ -199,7 +199,10 @@ func (o *Orchestrator) evaluateInternal(
 		// Early exit if critical judges fail (all-must-pass mode)
 		if req.Aggregation == loomv1.AggregationStrategy_AGGREGATION_STRATEGY_ALL_MUST_PASS {
 			if !o.allPassed(criticalVerdicts) {
-				aggregated := o.aggregator.Aggregate(criticalVerdicts, criticalJudges, req.Aggregation)
+				aggregated, err := o.aggregator.Aggregate(criticalVerdicts, criticalJudges, req.Aggregation)
+				if err != nil {
+					return nil, o.aggregationRefused(span, req, err)
+				}
 
 				return &loomv1.EvaluateResponse{
 					Passed:      false,
@@ -261,7 +264,10 @@ func (o *Orchestrator) evaluateInternal(
 	}
 
 	// Aggregate results
-	aggregated := o.aggregator.Aggregate(allVerdicts, judges, req.Aggregation)
+	aggregated, err := o.aggregator.Aggregate(allVerdicts, judges, req.Aggregation)
+	if err != nil {
+		return nil, o.aggregationRefused(span, req, err)
+	}
 	finalVerdict := o.aggregator.ComputeFinalVerdict(aggregated, allVerdicts)
 
 	// Build dimension scores
@@ -343,6 +349,27 @@ func (o *Orchestrator) evaluateInternal(
 	}
 
 	return response, nil
+}
+
+// aggregationRefused handles a refusal of Aggregator.Aggregate for
+// evaluateInternal: the judges ran and their verdicts cannot be combined into
+// a finite score (a weight or a score that is not allowed). It writes one
+// error-level log line, records the error on the orchestration span, and
+// returns the error that Evaluate and EvaluateStream answer with. The
+// returned error wraps the aggregator's, so errors.Is finds ErrInvalidWeight
+// and ErrInvalidVerdict through it. No response is built: there is no score
+// to report.
+func (o *Orchestrator) aggregationRefused(span *observability.Span, req *loomv1.EvaluateRequest, err error) error {
+	o.logger.Error("Judge verdicts could not be aggregated",
+		zap.Strings("judge_ids", req.JudgeIds),
+		zap.String("aggregation", req.Aggregation.String()),
+		zap.String("execution_mode", req.ExecutionMode.String()),
+		zap.Error(err),
+	)
+	if span != nil {
+		span.RecordError(err)
+	}
+	return fmt.Errorf("failed to aggregate judge verdicts: %w", err)
 }
 
 // classifyByCriticality separates judges into critical and non-critical groups.

@@ -44,7 +44,8 @@ func NewRegistry() *Registry {
 // Register adds a judge to the registry. It refuses a judge whose Weight()
 // is not a finite number of 0 or more (ValidateWeight), so a judge written
 // in Go is held to the rule that the constructors apply to a JudgeConfig.
-// The weight is read once, here.
+// The weight is read once here; Aggregator.Aggregate checks it again when it
+// uses it, because an implementation can return another value later.
 func (r *Registry) Register(judge Judge) error {
 	if judge == nil {
 		return fmt.Errorf("judge cannot be nil")

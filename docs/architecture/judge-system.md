@@ -328,8 +328,9 @@ type Judge interface {
 | `JudgeServer.RegisterJudge` (gRPC, `looms judge register`) | default | `InvalidArgument`; the config is not stored |
 | `NewLLMJudge`, `NewAgentJudge`, `NewDecisionJudge` (and `NewDecisionJudgeFromConfig`, `NewJudgeFromConfig`, which call them) | default | Returns the error; no judge is built |
 | `Registry.Register` (a `Judge` written in Go) | `hawk` | Returns the error; the judge is not registered |
+| `Aggregator.Aggregate`, weighted average (reads `Weight()` again; an implementation can return another value after registration) | `hawk` | Returns the error; no score |
 
-What 0 means: in a `JudgeConfig`, 0 is the proto3 default of `weight` and the value of an omitted YAML key, so it means "no weight written". The constructors read it as the default, 1, and the judges they build never return 0 from `Weight()`. A `Judge` written in Go may return 0 from `Weight()`.
+What 0 means: in a `JudgeConfig`, 0 is the proto3 default of `weight` and the value of an omitted YAML key, so it means "no weight written". The constructors read it as the default, 1, and the judges they build never return 0 from `Weight()`. A `Judge` written in Go may return 0 from `Weight()`: its verdict is reported, it is in the pass rate, the minimum, the maximum and the dimension averages, and it counts for nothing in the weighted average. The aggregator does not turn that 0 into 1. When every judge that returned a verdict has weight 0, the weighted average has no divisor and `Aggregate` returns an error.
 
 **Context Propagation**:
 ```go
@@ -613,8 +614,13 @@ func (o *Orchestrator) Evaluate(ctx context.Context, req *loomv1.EvaluateRequest
         return nil, fmt.Errorf("judge execution failed: %w", err)
     }
 
-    // 4. Aggregate results
-    aggregated := o.aggregator.Aggregate(allVerdicts, judges, req.Aggregation)
+    // 4. Aggregate results. A refusal (weights or scores that give no finite
+    //    score) is logged at error level, recorded on the span and returned;
+    //    no response is built.
+    aggregated, err := o.aggregator.Aggregate(allVerdicts, judges, req.Aggregation)
+    if err != nil {
+        return nil, o.aggregationRefused(span, req, err)
+    }
     finalVerdict := o.aggregator.ComputeFinalVerdict(aggregated, allVerdicts)
 
     // 5. Export to Hawk if enabled
@@ -706,25 +712,49 @@ type Aggregator struct {
     config *AggregatorConfig
 }
 
-func (a *Aggregator) Aggregate(verdicts []*loomv1.JudgeResult, judges []Judge, strategy loomv1.AggregationStrategy) *loomv1.AggregatedJudgeMetrics {
-    switch strategy {
-    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_WEIGHTED_AVERAGE:
-        return a.weightedAverage(verdicts, judges)
-    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_ALL_MUST_PASS:
-        return a.allMustPass(verdicts)
-    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MAJORITY_PASS:
-        return a.majorityPass(verdicts)
-    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_ANY_PASS:
-        return a.anyPass(verdicts)
-    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MIN_SCORE:
-        return a.minScore(verdicts, strategy)
-    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MAX_SCORE:
-        return a.maxScore(verdicts, strategy)
-    default:
-        return a.weightedAverage(verdicts, judges) // Default
+// Simplified. With no verdicts it returns metrics that carry only the strategy.
+func (a *Aggregator) Aggregate(verdicts []*loomv1.JudgeResult, judges []Judge, strategy loomv1.AggregationStrategy) (*loomv1.AggregatedJudgeMetrics, error) {
+    if err := validateVerdicts(verdicts); err != nil { // nil verdict, NaN or infinite score
+        return nil, err
     }
+    var aggregated *loomv1.AggregatedJudgeMetrics
+    var err error
+    switch strategy {
+    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_ALL_MUST_PASS:
+        aggregated = a.allMustPass(verdicts)
+    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MAJORITY_PASS:
+        aggregated = a.majorityPass(verdicts)
+    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_ANY_PASS:
+        aggregated = a.anyPass(verdicts)
+    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MIN_SCORE:
+        aggregated = a.minScore(verdicts, strategy)
+    case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MAX_SCORE:
+        aggregated = a.maxScore(verdicts, strategy)
+    default: // WEIGHTED_AVERAGE, UNSPECIFIED and unknown values
+        aggregated, err = a.weightedAverage(verdicts, judges) // checks the weights
+    }
+    if err != nil {
+        return nil, err
+    }
+    if err := checkFiniteScores(aggregated, len(verdicts)); err != nil { // a sum overflowed
+        return nil, err
+    }
+    return aggregated, nil
 }
 ```
+
+**Refusals**: `Aggregate` returns an error and no metrics; it never returns a score that is NaN or an infinity.
+
+| Condition | Strategies | Error wraps |
+|-----------|-----------|-------------|
+| A verdict is nil, or its overall score or a dimension score is NaN or an infinity | all | `judges.ErrInvalidVerdict` |
+| A judge's `Weight()` is NaN, an infinity or negative (also a judge that returned no verdict) | weighted average | `judges.ErrInvalidWeight` |
+| Every judge that returned a verdict has weight 0 | weighted average | `judges.ErrInvalidWeight` |
+| Finite scores so large that a sum of them is not finite | the strategies that add them | `judges.ErrInvalidVerdict` |
+
+No judge that Loom builds returns a score that is not finite: the LLM judge refuses a component outside 0-100, and the decision judge averages probabilities. A `Judge` written in Go can. `TotalCostUsd` and `TotalExecutionTimeMs` are plain sums and are not checked. The minimum and maximum start at 100 and 0, so they are wrong for a score outside 0-100; this is not checked.
+
+The eval runner (`evals.Runner`) fails the test case when `Aggregate` refuses, with the refusal as the failure reason. Other errors of the judge step (for example a judge id that is not registered) are printed and do not fail the test case.
 
 **Aggregation Strategies** (`proto/loom/v1/judge.proto:301`):
 ```protobuf
@@ -1192,38 +1222,53 @@ enum JudgeCriticality {
 
 **Solution**: Weighted average with judge-specific weights.
 
-**Algorithm**:
+**Algorithm** (simplified from `weightedAverage` in `pkg/evals/judges/aggregator.go`; the real function also computes the pass rate, the minimum, the maximum, the deviation and the dimension averages):
 ```go
-func (a *Aggregator) weightedAverage(results []*JudgeResult, judgeWeights map[string]float64) *EvaluateResponse {
-    totalWeight := 0.0
-    weightedSum := 0.0
-
-    for _, result := range results {
-        weight := judgeWeights[result.JudgeID]
-        if weight == 0.0 {
-            weight = 1.0 // Default weight
+func (a *Aggregator) weightedAverage(verdicts []*loomv1.JudgeResult, judges []Judge) (*loomv1.AggregatedJudgeMetrics, error) {
+    // 1. Read and check every judge's weight.
+    judgeWeights := make(map[string]float64, len(judges))
+    for _, judge := range judges {
+        weight := judge.Weight()
+        if err := ValidateWeight(judge.Name(), weight); err != nil { // NaN, infinity, negative
+            return nil, err
         }
+        judgeWeights[judge.ID()] = weight
+    }
 
-        weightedSum += result.OverallScore * weight
+    // 2. The weight of each verdict: its judge's, or 1 when no judge has its id.
+    weights := make([]float64, len(verdicts))
+    largestWeight := 0.0
+    for i, verdict := range verdicts {
+        weights[i] = 1.0
+        if w, ok := judgeWeights[verdict.JudgeId]; ok {
+            weights[i] = w // 0 stays 0
+        }
+        largestWeight = math.Max(largestWeight, weights[i])
+    }
+    if largestWeight == 0 {
+        return nil, fmt.Errorf("%w: every judge that returned a verdict has weight 0 ...", ErrInvalidWeight)
+    }
+
+    // 3. Scale the weights by a power of two so the largest is in [0.5, 1).
+    _, exponent := math.Frexp(largestWeight)
+
+    totalWeight, weightedSum := 0.0, 0.0
+    for i, verdict := range verdicts {
+        weight := math.Ldexp(weights[i], -exponent)
         totalWeight += weight
+        weightedSum += verdict.OverallScore * weight
     }
 
-    finalScore := weightedSum / totalWeight
-
-    // Determine verdict based on score
-    passed := finalScore >= 80.0 // Default passing threshold
-
-    return &EvaluateResponse{
-        Passed:     passed,
-        Verdicts:   results,
-        FinalScore: finalScore,
-        Aggregated: &AggregatedJudgeMetrics{
-            WeightedAverageScore: finalScore,
-            Strategy: loomv1.AggregationStrategy_AGGREGATION_STRATEGY_WEIGHTED_AVERAGE,
-        },
-    }
+    return &loomv1.AggregatedJudgeMetrics{
+        WeightedAverageScore: weightedSum / totalWeight, // totalWeight >= 0.5
+        Strategy:             loomv1.AggregationStrategy_AGGREGATION_STRATEGY_WEIGHTED_AVERAGE,
+    }, nil
 }
 ```
+
+Step 3 is exact: scaling by a power of two does not round, so for weights in the usual range the result is the same `float64` as `sum(score * weight) / sum(weight)` (`TestAggregator_WeightedAverage_SameBitsAsThePlainFormula`). At the ends of the range it keeps the sums finite: two weights near the largest `float64` do not add up to `+Inf`, and a weight near the smallest `float64` times a score below 1 does not round to 0.
+
+The verdict is not decided here. `ComputeFinalVerdict` gives PASS for a weighted average of 80 or more, PARTIAL for 60 or more, and FAIL below.
 
 **Complexity**: O(n) where n = number of judges
 
@@ -1721,8 +1766,10 @@ Judge Execution Failure ───▶ Retry (3 attempts) ───▶ Circuit Bre
 
 **Critical Failures** (propagated):
 - Invalid judge ID → Return error immediately
-- Invalid aggregation strategy → Return error immediately
+- Verdicts that cannot be combined into a finite score (a weight or a score that is not allowed; see [Aggregator](#aggregator)) → Return error after the judges ran; no response and no score
 - Context timeout → Return error immediately (abort all judges)
+
+An unspecified or unknown aggregation strategy is not an error: the aggregator uses the weighted average.
 
 
 ## Security Considerations

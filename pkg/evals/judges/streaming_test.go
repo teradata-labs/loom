@@ -39,9 +39,20 @@ type mockStreamingJudge struct {
 	evaluateFunc func(ctx context.Context, evalCtx *loomv1.EvaluationContext) (*loomv1.JudgeResult, error)
 }
 
-func (m *mockStreamingJudge) ID() string                           { return m.config.Id }
-func (m *mockStreamingJudge) Name() string                         { return m.config.Name }
-func (m *mockStreamingJudge) Weight() float64                      { return m.config.Weight }
+func (m *mockStreamingJudge) ID() string   { return m.config.Id }
+func (m *mockStreamingJudge) Name() string { return m.config.Name }
+
+// Weight reads a config weight of 0 as the default, 1, as the judges that
+// loom builds from a JudgeConfig do. The configs of these tests set no
+// weight. The mock used to return that 0, so every evaluation here ended
+// with a final score of NaN, which no test checked; the aggregator now
+// refuses a set of judges that all have weight 0.
+func (m *mockStreamingJudge) Weight() float64 {
+	if m.config.Weight == 0 {
+		return 1.0
+	}
+	return m.config.Weight
+}
 func (m *mockStreamingJudge) Criticality() loomv1.JudgeCriticality { return m.config.Criticality }
 func (m *mockStreamingJudge) Criteria() []string                   { return []string{m.config.Criteria} }
 func (m *mockStreamingJudge) Dimensions() []loomv1.JudgeDimension  { return m.config.Dimensions }
@@ -249,6 +260,9 @@ func TestEvaluateStream_NonStreamingStillWorks(t *testing.T) {
 	if len(resp.Verdicts) > 0 {
 		assert.Equal(t, "PASS", resp.Verdicts[0].Verdict, "Judge should pass")
 	}
+	// The one judge scored 90 with the default weight.
+	assert.True(t, resp.Passed, "The evaluation should pass")
+	assert.InDelta(t, 90.0, resp.FinalScore, 0.01, "The final score should be the one judge's score")
 }
 
 // TestEvaluateStream_ConcurrentStreamingEvaluations verifies race-free concurrent streaming

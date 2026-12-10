@@ -139,6 +139,7 @@ Where the rule is applied:
 - `looms eval run` and `looms validate` refuse the eval suite file when they load it.
 - `looms judge register` (the `RegisterJudge` RPC) answers `InvalidArgument` and stores nothing.
 - The Go constructors (`judges.NewLLMJudge`, `judges.NewAgentJudge`, `judges.NewDecisionJudge`, `judges.NewJudgeFromConfig`) return an error that wraps `judges.ErrInvalidWeight`.
+- In a `hawk` build, `judges.Registry.Register` and the aggregator apply the rule to a `Judge` written in Go. The aggregator returns an error instead of a score that is not a finite number, and the eval runner then fails the test case with that error as the reason. A Go judge may return weight 0: it is reported and counts for nothing in the weighted average. When every judge that answered has weight 0, there is no average and the evaluation is refused.
 
 Limit: the judge service behind `looms judge evaluate` and `looms judge evaluate-stream` checks the weight at registration but does not use it. Its `weighted-average` counts every judge equally. Only the eval suite runner (`looms eval run`, `hawk` build tag) applies the weights.
 
@@ -407,6 +408,13 @@ sqlite3 ./evals.db "SELECT test_name, passed, cost_usd FROM test_case_results"
 1. Check judge criteria match your domain
 2. Verify agent output format
 3. Lower `min_passing_score` during calibration
+
+### "invalid judge weight" or "invalid judge verdict"
+
+A test case fails with `Failed multi-judge evaluation: failed to aggregate judge verdicts: ...` when the judges ran and their verdicts cannot be combined into a finite score.
+
+1. `invalid judge weight`: a judge written in Go returns a weight that is NaN, an infinity or negative, or every judge that answered has weight 0. Return a weight above 0 from at least one judge. A judge built from a config cannot cause this: its weight is checked when it is built.
+2. `invalid judge verdict`: a judge written in Go returned a nil verdict or a score that is NaN or an infinity. The error names the judge.
 
 ### Timeout Errors
 

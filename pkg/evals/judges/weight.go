@@ -23,9 +23,11 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 )
 
-// ErrInvalidWeight marks every refusal of a judge weight (ValidateWeight).
-// Callers test for it with errors.Is; the wrapping error names the judge and
-// the value.
+// ErrInvalidWeight marks every refusal of a judge weight: a weight that is
+// not a finite number of 0 or more (ValidateWeight) and, in a hawk build, a
+// weighted average in which every judge that returned a verdict has weight 0
+// (Aggregator.Aggregate). Callers test for it with errors.Is; the wrapping
+// error names the judge and the value.
 var ErrInvalidWeight = errors.New("invalid judge weight")
 
 // weightRule is the sentence every weight refusal ends with, so a user reads
@@ -37,7 +39,7 @@ const weightRule = "a weight must be a finite number that is 0 or greater (0 or 
 // it: the eval suite loader (evals.LoadEvalSuite, evals.ValidateEvalSuite),
 // the judge service (JudgeServer.RegisterJudge), the constructors
 // (NewLLMJudge, NewAgentJudge, NewDecisionJudge) and, in a hawk build,
-// Registry.Register.
+// Registry.Register and Aggregator.Aggregate.
 //
 // The rule: a weight is a finite number that is 0 or greater. NaN, an
 // infinity and a negative number are refused with an error that wraps

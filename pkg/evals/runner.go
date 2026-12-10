@@ -22,6 +22,7 @@ package evals
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -209,10 +210,20 @@ func (r *Runner) runTestCase(ctx context.Context, testCase *loomv1.TestCase) (*l
 	// Add multi-judge evaluation if configured
 	if r.suite.Spec.MultiJudge != nil && r.judgeOrchestrator != nil {
 		multiJudgeResult, err := r.evaluateWithJudges(ctx, testCase, response)
-		if err != nil {
+		switch {
+		case errors.Is(err, judges.ErrInvalidWeight) || errors.Is(err, judges.ErrInvalidVerdict):
+			// The judges ran and their verdicts cannot be combined: the
+			// aggregator refused the weights or a score. This is not a judge
+			// step that could not run, which the next case only prints.
+			// Before the aggregator returned an error, the same input gave a
+			// final score of NaN, -Inf or +Inf, and only +Inf passed. The
+			// test case fails, with the reason.
+			result.Passed = false
+			result.FailureReason = fmt.Sprintf("Failed multi-judge evaluation: %v", err)
+		case err != nil:
 			// Log error but don't fail the test (best-effort)
 			fmt.Printf("⚠️  Multi-judge evaluation failed: %v\n", err)
-		} else {
+		default:
 			result.MultiJudgeResult = multiJudgeResult
 
 			// Update pass/fail based on judge verdict
