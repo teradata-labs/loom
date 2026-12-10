@@ -332,7 +332,7 @@ type PatternMetricEventType int32
 
 const (
 	PatternMetricEventType_PATTERN_METRIC_EVENT_TYPE_UNSPECIFIED PatternMetricEventType = 0
-	PatternMetricEventType_METRIC_UPDATE                         PatternMetricEventType = 1 // Regular metric update
+	PatternMetricEventType_METRIC_UPDATE                         PatternMetricEventType = 1 // A flush stored usage; the metric is the row of the window so far
 	PatternMetricEventType_THRESHOLD_EXCEEDED                    PatternMetricEventType = 2 // Success rate threshold crossed
 	PatternMetricEventType_ANOMALY_DETECTED                      PatternMetricEventType = 3 // Unusual behavior detected
 )
@@ -2124,8 +2124,12 @@ func (x *StreamPatternMetricsRequest) GetBatchSize() int32 {
 
 // PatternMetricEvent is a streaming event
 type PatternMetricEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Timestamp     int64                  `protobuf:"varint,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Timestamp int64                  `protobuf:"varint,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	// For METRIC_UPDATE: the stored row of one pattern, variant and agent for
+	// the aggregation window that is open, as it is after a flush. It holds
+	// the usage of the window so far, not only the usage since the previous
+	// flush. Do not add the metrics of two events of one window.
 	Metric        *PatternMetric         `protobuf:"bytes,2,opt,name=metric,proto3" json:"metric,omitempty"`
 	EventType     PatternMetricEventType `protobuf:"varint,3,opt,name=event_type,json=eventType,proto3,enum=loom.v1.PatternMetricEventType" json:"event_type,omitempty"`
 	unknownFields protoimpl.UnknownFields

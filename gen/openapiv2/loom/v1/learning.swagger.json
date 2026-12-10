@@ -544,7 +544,8 @@
           "format": "int64"
         },
         "metric": {
-          "$ref": "#/definitions/v1PatternMetric"
+          "$ref": "#/definitions/v1PatternMetric",
+          "description": "For METRIC_UPDATE: the stored row of one pattern, variant and agent for\nthe aggregation window that is open, as it is after a flush. It holds\nthe usage of the window so far, not only the usage since the previous\nflush. Do not add the metrics of two events of one window."
         },
         "eventType": {
           "$ref": "#/definitions/v1PatternMetricEventType"
@@ -561,7 +562,7 @@
         "ANOMALY_DETECTED"
       ],
       "default": "PATTERN_METRIC_EVENT_TYPE_UNSPECIFIED",
-      "description": "- METRIC_UPDATE: Regular metric update\n - THRESHOLD_EXCEEDED: Success rate threshold crossed\n - ANOMALY_DETECTED: Unusual behavior detected",
+      "description": "- METRIC_UPDATE: A flush stored usage; the metric is the row of the window so far\n - THRESHOLD_EXCEEDED: Success rate threshold crossed\n - ANOMALY_DETECTED: Unusual behavior detected",
       "title": "PatternMetricEventType categorizes events"
     },
     "v1PatternRecommendation": {
