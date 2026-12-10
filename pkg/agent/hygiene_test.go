@@ -20,6 +20,7 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	_ "github.com/teradata-labs/loom/internal/sqlitedriver"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
+	"github.com/teradata-labs/loom/pkg/memory"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/skills"
@@ -74,6 +75,10 @@ func newHygieneTestRig(t *testing.T) *hygieneTestRig {
 		),
 		config: &Config{Name: "test-agent"},
 	}
+
+	// The agent can update its own tasks: the fix-up path is for agents that
+	// have the task_board tool (newHygieneTestRigWithoutTaskTool has none).
+	a.tools.Register(stubTaskBoardTool{})
 
 	sess := &Session{ID: "sess-1", AgentID: "test-agent", Messages: []types.Message{}}
 
@@ -325,7 +330,7 @@ func (m *hygieneLoopLLM) callCount() int {
 // auditor/enforcer (constructed by NewAgent itself), and the given LLM
 // stub. Returns the agent and the task manager so tests can seed/inspect
 // task state.
-func newAgentWithHygieneRig(t *testing.T, mockLLM LLMProvider) (*Agent, *task.Manager) {
+func newAgentWithHygieneRigTool(t *testing.T, withTaskTool bool, mockLLM LLMProvider) (*Agent, *task.Manager) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -359,6 +364,9 @@ func newAgentWithHygieneRig(t *testing.T, mockLLM LLMProvider) (*Agent, *task.Ma
 		WithSkillOrchestrator(orch),
 		WithTaskBoard(mgr, nil, nil),
 	)
+	if withTaskTool {
+		ag.RegisterTool(stubTaskBoardTool{})
+	}
 	return ag, mgr
 }
 
@@ -474,4 +482,188 @@ func TestHygiene_FullLoop_RequireFix_AgentFixesOnRetry(t *testing.T) {
 		"happy path: the agent's own fix wins; AUTO_FIX must not run")
 	assert.NotContains(t, after.Notes, "[hygiene]",
 		"happy path: no hygiene note because AUTO_FIX never fired")
+}
+
+// newAgentWithHygieneRig is the full-loop rig for an agent that has the
+// task_board tool, which is what the fix-up path needs.
+func newAgentWithHygieneRig(t *testing.T, mockLLM LLMProvider) (*Agent, *task.Manager) {
+	t.Helper()
+	return newAgentWithHygieneRigTool(t, true, mockLLM)
+}
+
+// stubTaskBoardTool stands in for the task_board tool: hygiene only asks
+// whether the agent has it.
+type stubTaskBoardTool struct{}
+
+func (stubTaskBoardTool) Name() string        { return taskBoardToolName }
+func (stubTaskBoardTool) Description() string { return "stub task board" }
+func (stubTaskBoardTool) InputSchema() *shuttle.JSONSchema {
+	return &shuttle.JSONSchema{Type: "object"}
+}
+func (stubTaskBoardTool) Backend() string { return "" }
+func (stubTaskBoardTool) Execute(context.Context, map[string]interface{}) (*shuttle.Result, error) {
+	return &shuttle.Result{Success: true}, nil
+}
+
+// newHygieneTestRigWithoutTaskTool is the rig for an agent like Tera by
+// default: skills can emit a plan for it, but it has no task_board tool.
+func newHygieneTestRigWithoutTaskTool(t *testing.T) *hygieneTestRig {
+	t.Helper()
+	rig := newHygieneTestRig(t)
+	rig.agent.tools = shuttle.NewRegistry()
+	return rig
+}
+
+// recordingGraphMemory counts the completion memories the task manager writes.
+// It wraps a real store so the background salience boost has one to read.
+type recordingGraphMemory struct {
+	memory.GraphMemoryStore
+	mu         sync.Mutex
+	remembered []*memory.Memory
+}
+
+func (r *recordingGraphMemory) Remember(ctx context.Context, mem *memory.Memory) (*memory.Memory, error) {
+	r.mu.Lock()
+	r.remembered = append(r.remembered, mem)
+	r.mu.Unlock()
+	return r.GraphMemoryStore.Remember(ctx, mem)
+}
+
+func (r *recordingGraphMemory) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.remembered)
+}
+
+// optInSettle turns on HygieneConfig.settle_without_task_tool for an agent.
+func optInSettle(a *Agent) {
+	a.config.SkillsConfig = &skills.SkillsConfig{
+		Hygiene: &loomv1.HygieneConfig{SettleWithoutTaskTool: true},
+	}
+}
+
+// Not opted in, an agent without the task tool gets loom's default policy,
+// REQUIRE_FIX, exactly like any other agent: a fix-up message and a retry, and
+// no task is touched.
+func TestEndOfTurnHygiene_NoTaskTool_DefaultKeepsRequireFix(t *testing.T) {
+	rig := newHygieneTestRigWithoutTaskTool(t)
+	rig.agent.skillOrchestrator.ActivateSkill(rig.session.ID, &skills.Skill{Name: "sql"}, "test", "", 1.0)
+	open := rig.seedTask(t, "sql", "open-step", loomv1.TaskStatus_TASK_STATUS_OPEN, false)
+
+	retries := 0
+	retry, outcome := rig.agent.runEndOfTurnHygiene(context.Background(), rig.session, &retries)
+	require.True(t, retry, "the default policy asks for a fix-up, tool or no tool")
+	require.NotNil(t, outcome)
+	assert.True(t, outcome.ShouldRetry)
+	assert.Equal(t, 0, outcome.Resolved)
+	assert.Equal(t, 1, retries)
+	require.Len(t, rig.session.Messages, 1)
+	assert.Equal(t, "hygiene_injection", rig.session.Messages[0].Role)
+
+	got, err := rig.taskManager.GetTask(context.Background(), open.ID)
+	require.NoError(t, err)
+	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, got.Status, "REQUIRE_FIX never changes task state")
+}
+
+// Opted in, an agent with no task tool is not asked to fix its board. Its
+// unfinished steps are set aside (DEFERRED with a note), never marked done:
+// the turn ended before they ran.
+func TestEndOfTurnHygiene_NoTaskTool_SettlesThePlanInsteadOfAsking(t *testing.T) {
+	rig := newHygieneTestRigWithoutTaskTool(t)
+	optInSettle(rig.agent)
+	rig.agent.skillOrchestrator.ActivateSkill(rig.session.ID, &skills.Skill{Name: "agent-builder"}, "test", "", 1.0)
+	open := rig.seedTask(t, "agent-builder", "justify", loomv1.TaskStatus_TASK_STATUS_OPEN, false)
+	inProg := rig.seedTask(t, "agent-builder", "author", loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, false)
+	held := rig.seedTask(t, "agent-builder", "held", loomv1.TaskStatus_TASK_STATUS_BLOCKED, false)
+
+	retries := 0
+	retry, outcome := rig.agent.runEndOfTurnHygiene(context.Background(), rig.session, &retries)
+	assert.False(t, retry, "an opted-in agent that cannot update tasks must not be asked to")
+	assert.Equal(t, 0, retries)
+	assert.Empty(t, rig.session.Messages, "no fix-up message for an opted-in agent without the tool")
+	require.NotNil(t, outcome)
+	assert.Equal(t, 3, outcome.ViolationsFound)
+	assert.Equal(t, 2, outcome.Resolved, "the OPEN and IN_PROGRESS steps are deferred")
+
+	for _, st := range []*task.Task{open, inProg} {
+		got, err := rig.taskManager.GetTask(context.Background(), st.ID)
+		require.NoError(t, err)
+		assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_DEFERRED, got.Status, "%s is set aside, not done", st.Title)
+		assert.Empty(t, got.CloseReason, "%s was not closed", st.Title)
+		assert.Contains(t, got.Notes, "the turn ended before this step ran")
+		assert.Contains(t, got.Notes, "agent-builder skill")
+	}
+	got, err := rig.taskManager.GetTask(context.Background(), held.ID)
+	require.NoError(t, err)
+	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_BLOCKED, got.Status, "a step waiting on someone stays as it is")
+}
+
+// C-3: opted in, an OPEN step the agent never ran must not be recorded as
+// done. Not DONE, no "closed" history entry, no completion memory.
+func TestEndOfTurnHygiene_NoTaskTool_OptedIn_NeverRecordsACompletion(t *testing.T) {
+	rig := newHygieneTestRigWithoutTaskTool(t)
+	optInSettle(rig.agent)
+	mem := &recordingGraphMemory{GraphMemoryStore: newTestGraphStore(t)}
+	rig.taskManager.SetGraphMemory(mem)
+	rig.agent.skillOrchestrator.ActivateSkill(rig.session.ID, &skills.Skill{Name: "sql"}, "test", "", 1.0)
+	step := rig.seedTask(t, "sql", "never-ran", loomv1.TaskStatus_TASK_STATUS_OPEN, false)
+
+	retries := 0
+	_, outcome := rig.agent.runEndOfTurnHygiene(context.Background(), rig.session, &retries)
+	require.NotNil(t, outcome)
+
+	got, err := rig.taskManager.GetTask(context.Background(), step.ID)
+	require.NoError(t, err)
+	assert.NotEqual(t, loomv1.TaskStatus_TASK_STATUS_DONE, got.Status, "a step the agent did not do is not DONE")
+	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_DEFERRED, got.Status)
+	assert.Nil(t, got.ClosedAt, "a deferred step was not closed")
+	assert.Equal(t, 0, mem.count(), "no completion memory for work that did not run")
+
+	history, err := rig.taskManager.GetHistory(context.Background(), step.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, history)
+	for _, h := range history {
+		assert.NotEqual(t, "closed", h.Action, "no completion in the task history")
+		assert.NotEqual(t, "DONE", h.NewStatus)
+	}
+	assert.Equal(t, "DEFERRED", history[len(history)-1].NewStatus)
+}
+
+// WARN_ONLY means "never change task state", tool or no tool.
+func TestEndOfTurnHygiene_NoTaskTool_WarnOnlyChangesNothing(t *testing.T) {
+	rig := newHygieneTestRigWithoutTaskTool(t)
+	warn := loomv1.HygienePolicy_HYGIENE_POLICY_WARN_ONLY
+	rig.agent.config.SkillsConfig = &skills.SkillsConfig{Hygiene: &loomv1.HygieneConfig{Policy: warn}}
+	rig.agent.skillOrchestrator.ActivateSkill(rig.session.ID, &skills.Skill{Name: "sql"}, "test", "", 1.0)
+	open := rig.seedTask(t, "sql", "open-step", loomv1.TaskStatus_TASK_STATUS_OPEN, false)
+
+	retries := 0
+	retry, _ := rig.agent.runEndOfTurnHygiene(context.Background(), rig.session, &retries)
+	assert.False(t, retry)
+	got, err := rig.taskManager.GetTask(context.Background(), open.ID)
+	require.NoError(t, err)
+	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, got.Status)
+}
+
+// End to end through Chat, opted in: one LLM call (no fix-up round), and the
+// unstarted step is deferred, not done.
+func TestHygiene_FullLoop_NoTaskTool_OneCallAndThePlanSettles(t *testing.T) {
+	mockLLM := &hygieneLoopLLM{contents: []string{"done", "unexpected second call"}}
+	ag, mgr := newAgentWithHygieneRigTool(t, false, mockLLM)
+	optInSettle(ag)
+	sessionID := "loop-sess-no-tool"
+	ag.skillOrchestrator.ActivateSkill(sessionID, &skills.Skill{Name: "sql"}, "test", "", 1.0)
+	step := seedOpenUnstartedTask(t, mgr, "sql", sessionID, "design-index")
+
+	resp, err := ag.Chat(context.Background(), sessionID, "hello")
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	mockLLM.mu.Lock()
+	calls := mockLLM.calls
+	mockLLM.mu.Unlock()
+	assert.Equal(t, 1, calls, "no fix-up round for an agent without the task tool")
+
+	got, err := mgr.GetTask(context.Background(), step.ID)
+	require.NoError(t, err)
+	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_DEFERRED, got.Status)
 }

@@ -1487,6 +1487,41 @@ func (e *IterativePipelineExecutor) buildCheckpoint(
 	}, nil
 }
 
+// restartsEnabled reports whether the pattern runs the restart loop. Without it
+// the executor runs (and resumes) as a plain pipeline.
+func (e *IterativePipelineExecutor) restartsEnabled() bool {
+	return e.pattern.RestartPolicy != nil && e.pattern.RestartPolicy.Enabled
+}
+
+// fallbackPipeline is the plain pipeline a restart-disabled iterative pattern
+// runs as, fingerprinted against the iterative pattern so its checkpoints
+// match the definition the host holds.
+func (e *IterativePipelineExecutor) fallbackPipeline() *PipelineExecutor {
+	executor := NewPipelineExecutor(e.orchestrator, e.pattern.Pipeline, e.workflowID)
+	if fp, err := iterativePatternFingerprint(e.pattern); err == nil {
+		executor.fingerprintOverride = fp
+	} else {
+		e.orchestrator.logger.Warn("failed to fingerprint iterative pattern for fallback resume", zap.Error(err))
+	}
+	return executor
+}
+
+// checkResume runs every check Resume makes before a stage executes, and
+// changes nothing. See PipelineExecutor.checkResume.
+func (e *IterativePipelineExecutor) checkResume(ctx context.Context, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) error {
+	if !e.restartsEnabled() {
+		return e.fallbackPipeline().checkResume(ctx, ckpt, decision)
+	}
+	fp, err := iterativePatternFingerprint(e.pattern)
+	if err != nil {
+		return fmt.Errorf("resume: failed to fingerprint iterative pattern: %w", err)
+	}
+	if fp != ckpt.ConfigFingerprint {
+		return fmt.Errorf("resume: workflow definition changed since suspension (fingerprint %s != checkpoint %s) — re-run the workflow instead", fp, ckpt.ConfigFingerprint)
+	}
+	return checkGateDecision(e.pattern.GetPipeline().GetStages(), ckpt, decision)
+}
+
 // Resume continues a suspended iterative pipeline from a WorkflowCheckpoint
 // after a human gate decision. REJECT is handled by
 // Orchestrator.ResumeWorkflow; this method applies APPROVE and REVISE.
@@ -1494,30 +1529,16 @@ func (e *IterativePipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.Wor
 	// A checkpoint taken by the restart-disabled fallback is a plain pipeline
 	// checkpoint (fingerprinted against the iterative pattern) — resume it the
 	// same way it was executed.
-	if e.pattern.RestartPolicy == nil || !e.pattern.RestartPolicy.Enabled {
-		executor := NewPipelineExecutor(e.orchestrator, e.pattern.Pipeline, e.workflowID)
-		if fp, err := iterativePatternFingerprint(e.pattern); err == nil {
-			executor.fingerprintOverride = fp
-		} else {
-			e.orchestrator.logger.Warn("failed to fingerprint iterative pattern for fallback resume", zap.Error(err))
-		}
-		return executor.Resume(ctx, ckpt, decision)
+	if !e.restartsEnabled() {
+		return e.fallbackPipeline().Resume(ctx, ckpt, decision)
 	}
 
-	fp, err := iterativePatternFingerprint(e.pattern)
-	if err != nil {
-		return nil, fmt.Errorf("resume: failed to fingerprint iterative pattern: %w", err)
-	}
-	if fp != ckpt.ConfigFingerprint {
-		return nil, fmt.Errorf("resume: workflow definition changed since suspension (fingerprint %s != checkpoint %s) — re-run the workflow instead", fp, ckpt.ConfigFingerprint)
+	if err := e.checkResume(ctx, ckpt, decision); err != nil {
+		return nil, err
 	}
 
 	stages := e.pattern.Pipeline.Stages
 	gatedIndex := int(ckpt.NextStageIndex) - 1
-	if gatedIndex < 0 || gatedIndex >= len(stages) || len(ckpt.StageSnapshots) != gatedIndex+1 {
-		return nil, fmt.Errorf("resume: corrupt checkpoint (next_stage_index=%d, snapshots=%d, stages=%d)",
-			ckpt.NextStageIndex, len(ckpt.StageSnapshots), len(stages))
-	}
 
 	state := &iterativeResumeState{
 		iteration:          int(ckpt.Iteration),
@@ -1549,22 +1570,13 @@ func (e *IterativePipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.Wor
 		state.currentInput = state.stageOutputs[stages[gatedIndex].AgentId]
 
 	case loomv1.GateAction_GATE_ACTION_REVISE:
-		gate := stages[gatedIndex].HitlGate
-		if gate == nil {
-			return nil, fmt.Errorf("resume: checkpointed gate stage %s has no hitl_gate", stages[gatedIndex].AgentId)
-		}
-		if strings.TrimSpace(decision.Feedback) == "" {
-			return nil, fmt.Errorf("resume: REVISE decision requires feedback")
-		}
-		target, terr := resolveReviseTarget(stages, gatedIndex, gate)
+		// checkResume proved the gate, the feedback, the target and the
+		// revision budget.
+		target, terr := resolveReviseTarget(stages, gatedIndex, stages[gatedIndex].HitlGate)
 		if terr != nil {
 			return nil, fmt.Errorf("resume: %w", terr)
 		}
-		gatedAgentID := stages[gatedIndex].AgentId
-		e.gateRevisions[gatedAgentID]++
-		if e.gateRevisions[gatedAgentID] > maxGateRevisions(gate) {
-			return nil, fmt.Errorf("resume: gate on stage %s exceeded max_revisions (%d)", gatedAgentID, maxGateRevisions(gate))
-		}
+		e.gateRevisions[stages[gatedIndex].AgentId]++
 		for i := target; i < len(stages); i++ {
 			delete(state.stageOutputs, stages[i].AgentId)
 			delete(state.fullOutputs, stages[i].AgentId)

@@ -148,12 +148,8 @@ func (e *PipelineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowResult,
 func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) (*loomv1.WorkflowResult, error) {
 	startTime := time.Now()
 
-	fp, err := e.pipelineFingerprint()
-	if err != nil {
-		return nil, fmt.Errorf("resume: failed to fingerprint pipeline: %w", err)
-	}
-	if fp != ckpt.ConfigFingerprint {
-		return nil, fmt.Errorf("resume: workflow definition changed since suspension (fingerprint %s != checkpoint %s) — re-run the workflow instead", fp, ckpt.ConfigFingerprint)
+	if err := e.checkResume(ctx, ckpt, decision); err != nil {
+		return nil, err
 	}
 
 	workflowID := ckpt.WorkflowId
@@ -170,16 +166,7 @@ func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowChec
 		workflowSpan.SetAttribute("resume.next_stage_index", fmt.Sprintf("%d", ckpt.NextStageIndex))
 	}
 
-	if err := e.validateStagesAndAgents(ctx); err != nil {
-		return nil, err
-	}
-
 	gatedIndex := int(ckpt.NextStageIndex) - 1
-	if gatedIndex < 0 || gatedIndex >= len(e.pattern.Stages) || len(ckpt.StageSnapshots) != gatedIndex+1 {
-		return nil, fmt.Errorf("resume: corrupt checkpoint (next_stage_index=%d, snapshots=%d, stages=%d)",
-			ckpt.NextStageIndex, len(ckpt.StageSnapshots), len(e.pattern.Stages))
-	}
-
 	state := &pipelineState{
 		allResults:         ckpt.AllResults,
 		stageOutputs:       make([]string, 0, len(e.pattern.Stages)),
@@ -203,22 +190,14 @@ func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowChec
 		state.currentInput = e.deriveInputFromOutput(gatedIndex+1, state.stageOutputs[gatedIndex])
 
 	case loomv1.GateAction_GATE_ACTION_REVISE:
+		// checkResume proved the gate, the feedback, the target and the
+		// revision budget.
 		gate := e.pattern.Stages[gatedIndex].HitlGate
-		if gate == nil {
-			return nil, fmt.Errorf("resume: checkpointed gate stage %s has no hitl_gate", e.pattern.Stages[gatedIndex].AgentId)
-		}
-		if strings.TrimSpace(decision.Feedback) == "" {
-			return nil, fmt.Errorf("resume: REVISE decision requires feedback")
-		}
 		target, err := resolveReviseTarget(e.pattern.Stages, gatedIndex, gate)
 		if err != nil {
 			return nil, fmt.Errorf("resume: %w", err)
 		}
-		gatedAgentID := e.pattern.Stages[gatedIndex].AgentId
-		state.gateRevisions[gatedAgentID]++
-		if state.gateRevisions[gatedAgentID] > maxGateRevisions(gate) {
-			return nil, fmt.Errorf("resume: gate on stage %s exceeded max_revisions (%d)", gatedAgentID, maxGateRevisions(gate))
-		}
+		state.gateRevisions[e.pattern.Stages[gatedIndex].AgentId]++
 		state.startIndex = target
 		state.stageOutputs = state.stageOutputs[:target]
 		if target == 0 {
@@ -243,6 +222,58 @@ func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowChec
 		zap.Int("start_stage", state.startIndex+1))
 
 	return e.executeFrom(ctx, startTime, workflowID, state)
+}
+
+// checkResume runs every check Resume makes before a stage executes, and
+// changes nothing (Orchestrator.validateResume calls it ahead of any board
+// write): the definition is the one the checkpoint was taken against, its
+// agents are registered, the checkpoint is well formed, and a revision has
+// feedback, a target and budget left.
+func (e *PipelineExecutor) checkResume(ctx context.Context, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) error {
+	fp, err := e.pipelineFingerprint()
+	if err != nil {
+		return fmt.Errorf("resume: failed to fingerprint pipeline: %w", err)
+	}
+	if fp != ckpt.ConfigFingerprint {
+		return fmt.Errorf("resume: workflow definition changed since suspension (fingerprint %s != checkpoint %s) — re-run the workflow instead", fp, ckpt.ConfigFingerprint)
+	}
+	if err := e.validateStagesAndAgents(ctx); err != nil {
+		return err
+	}
+	return checkGateDecision(e.pattern.Stages, ckpt, decision)
+}
+
+// checkGateDecision checks a checkpoint's gate position against the stages and
+// a decision against that gate. Shared by the pipeline and iterative resumes.
+func checkGateDecision(stages []*loomv1.PipelineStage, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) error {
+	gatedIndex := int(ckpt.NextStageIndex) - 1
+	if gatedIndex < 0 || gatedIndex >= len(stages) || len(ckpt.StageSnapshots) != gatedIndex+1 {
+		return fmt.Errorf("resume: corrupt checkpoint (next_stage_index=%d, snapshots=%d, stages=%d)",
+			ckpt.NextStageIndex, len(ckpt.StageSnapshots), len(stages))
+	}
+
+	switch decision.GetAction() {
+	case loomv1.GateAction_GATE_ACTION_APPROVE:
+		return nil
+	case loomv1.GateAction_GATE_ACTION_REVISE:
+		gate := stages[gatedIndex].HitlGate
+		if gate == nil {
+			return fmt.Errorf("resume: checkpointed gate stage %s has no hitl_gate", stages[gatedIndex].AgentId)
+		}
+		if strings.TrimSpace(decision.Feedback) == "" {
+			return fmt.Errorf("resume: REVISE decision requires feedback")
+		}
+		if _, err := resolveReviseTarget(stages, gatedIndex, gate); err != nil {
+			return fmt.Errorf("resume: %w", err)
+		}
+		gatedAgentID := stages[gatedIndex].AgentId
+		if ckpt.GetGateRevisionCounts()[gatedAgentID]+1 > maxGateRevisions(gate) {
+			return fmt.Errorf("resume: gate on stage %s exceeded max_revisions (%d)", gatedAgentID, maxGateRevisions(gate))
+		}
+		return nil
+	default:
+		return fmt.Errorf("resume: unsupported gate decision %s", decision.GetAction())
+	}
 }
 
 // deriveInputFromOutput computes the {{previous}} input the next stage would
