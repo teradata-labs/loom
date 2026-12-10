@@ -17,8 +17,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"time"
 
@@ -181,6 +183,21 @@ func (t *PatternEffectivenessTracker) Stop(ctx context.Context) error {
 // Variant is extracted from context or defaults to "default".
 // judgeResult is optional - if provided, judge evaluation metrics will be tracked.
 //
+// A figure is counted only when it is a finite number, so that no NaN or
+// infinity gets into a sum, and each average stays over the figures that
+// were counted:
+//   - a criterion score of the judge result that is not finite is left out;
+//     the rest of the judge result counts.
+//   - a judge result whose final score is not finite is left out whole; the
+//     usage counts.
+//   - a usage whose cost is not finite is refused whole. The cost average is
+//     over the usages of the row, so the usage cannot count without a cost.
+//
+// RecordUsage has no error to return. It reports each such value at error
+// level and in the trace (reportNonFiniteValue). A NaN that got into a sum
+// would be stored as NULL and read back as 0, and a non-finite criterion sum
+// cannot be encoded, so it would stop the flush.
+//
 // Thread-safe for concurrent calls.
 func (t *PatternEffectivenessTracker) RecordUsage(
 	ctx context.Context,
@@ -202,6 +219,32 @@ func (t *PatternEffectivenessTracker) RecordUsage(
 	// Normalize variant
 	if variant == "" {
 		variant = "default"
+	}
+
+	// Report what is not a finite number, before the buffer lock is taken.
+	costIsFinite := isFinite(costUSD)
+	judgeIsFinite := judgeResult != nil && isFinite(judgeResult.FinalScore)
+	if !costIsFinite {
+		t.reportNonFiniteValue(span, patternName, variant, agentID, nonFiniteValue{
+			field: "cost_usd", value: costUSD, leftOut: "usage",
+		})
+		span.Status = observability.Status{Code: observability.StatusError, Message: "Usage refused: the cost is not a finite number"}
+		return
+	}
+	if judgeResult != nil {
+		if !judgeIsFinite {
+			t.reportNonFiniteValue(span, patternName, variant, agentID, nonFiniteValue{
+				field: "judge_final_score", value: judgeResult.FinalScore, leftOut: "judge result",
+			})
+		} else {
+			for dimension, score := range judgeResult.DimensionScores {
+				if !isFinite(score) {
+					t.reportNonFiniteValue(span, patternName, variant, agentID, nonFiniteValue{
+						field: "judge_dimension_score", dimension: dimension, value: score, leftOut: "criterion score",
+					})
+				}
+			}
+		}
 	}
 
 	// Calculate time window
@@ -247,8 +290,8 @@ func (t *PatternEffectivenessTracker) RecordUsage(
 	stats.TotalCostUSD += costUSD
 	stats.TotalLatencyMS += latency.Milliseconds()
 
-	// Aggregate judge evaluation metrics if provided
-	if judgeResult != nil {
+	// Aggregate judge evaluation metrics if provided, the finite ones only
+	if judgeIsFinite {
 		stats.JudgeEvaluationsCount++
 		if judgeResult.Passed {
 			stats.JudgePassCount++
@@ -257,6 +300,9 @@ func (t *PatternEffectivenessTracker) RecordUsage(
 
 		// Aggregate dimension scores
 		for dimension, score := range judgeResult.DimensionScores {
+			if !isFinite(score) {
+				continue
+			}
 			stats.JudgeCriterionScores[dimension] += score
 			stats.JudgeCriterionCounts[dimension]++
 		}
@@ -274,6 +320,51 @@ func (t *PatternEffectivenessTracker) RecordUsage(
 		"pattern": patternName,
 		"variant": variant,
 		"success": fmt.Sprintf("%t", success),
+	})
+}
+
+// isFinite reports whether f is a number that a sum and a JSON column can
+// hold: not NaN and not an infinity.
+func isFinite(f float64) bool {
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+// nonFiniteValue is a figure that RecordUsage did not count.
+type nonFiniteValue struct {
+	field     string // cost_usd, judge_final_score or judge_dimension_score
+	dimension string // the criterion, for judge_dimension_score
+	value     float64
+	leftOut   string // what is not counted because of it
+}
+
+// reportNonFiniteValue says, at error level and in the trace, that
+// RecordUsage did not count a figure because it is not a finite number. span
+// is the span of that RecordUsage call. The line goes to zap's global logger,
+// as in reportUndecodableColumn, with the same limit: a program that sets no
+// global logger and no recording tracer (looms eval) gets no message.
+func (t *PatternEffectivenessTracker) reportNonFiniteValue(span *observability.Span, patternName, variant, agentID string, v nonFiniteValue) {
+	value := strconv.FormatFloat(v.value, 'g', -1, 64)
+	zap.L().Error("pattern tracker: a recorded figure is not a finite number; it is not counted",
+		zap.String("pattern_name", patternName),
+		zap.String("variant", variant),
+		zap.String("agent_id", agentID),
+		zap.String("field", v.field),
+		zap.String("dimension", v.dimension),
+		zap.String("value", value),
+		zap.String("left_out", v.leftOut),
+	)
+	span.AddEvent("pattern_tracker.non_finite_value", map[string]interface{}{
+		"pattern_name": patternName,
+		"variant":      variant,
+		"agent_id":     agentID,
+		"field":        v.field,
+		"dimension":    v.dimension,
+		"value":        value,
+		"left_out":     v.leftOut,
+	})
+	t.tracer.RecordMetric("metaagent.pattern_tracker.non_finite_values", 1.0, map[string]string{
+		"pattern": patternName,
+		"field":   v.field,
 	})
 }
 
@@ -317,7 +408,9 @@ func (t *PatternEffectivenessTracker) flushLoop() {
 // A flush that fails puts the usage it took back into the buffer and returns
 // the error, so the next flush writes that usage again. When flush returns
 // nil, every usage recorded before the call is committed, and it stays in its
-// row. The metric of each written row goes to the MessageBus after the
+// row. The one exception is a buffer entry that cannot be encoded (see
+// writeSnapshot): no retry can write it, so the flush drops it, reports it,
+// and stores the rest. The metric of each written row goes to the MessageBus after the
 // commit: it is the row as stored, the window so far. If ctx ends while the
 // call waits for the flush in flight, flush returns the context's error and
 // leaves the buffer as it is.
@@ -362,7 +455,7 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) (err error) {
 		}
 	}()
 
-	written, err := t.writeSnapshot(ctx, snapshot)
+	written, dropped, err := t.writeSnapshot(ctx, snapshot)
 	if err != nil {
 		return err
 	}
@@ -372,6 +465,15 @@ func (t *PatternEffectivenessTracker) flush(ctx context.Context) (err error) {
 		for _, column := range m.undecodable {
 			t.reportUndecodableColumn(ctx, m.stats, column)
 		}
+	}
+
+	// The entries that cannot be encoded are dropped now, not before: a
+	// flush that failed put them back with the rest.
+	for _, entry := range dropped {
+		t.reportDroppedEntry(ctx, entry)
+	}
+	if len(dropped) > 0 {
+		span.SetAttribute("entries_dropped", len(dropped))
 	}
 
 	// Publish to MessageBus if available. Only now: a subscriber must not
@@ -447,13 +549,19 @@ type patternRowStatements struct {
 // It returns the rows as they are stored after the commit. On an error nothing
 // is stored; flush then puts snapshot back into the buffer, so writeSnapshot
 // must not change the entries.
+//
+// An entry that cannot be encoded (unencodableEntryError) is not an error of
+// the flush. No retry can write it, and as an error it would keep every other
+// key out of the table on every later flush. writeSnapshot writes nothing for
+// it, goes on with the other entries, and returns it as dropped; flush
+// reports it after the commit and does not put it back.
 func (t *PatternEffectivenessTracker) writeSnapshot(
 	ctx context.Context,
 	snapshot map[string]*patternStats,
-) ([]writtenMetric, error) {
+) (written []writtenMetric, dropped []droppedEntry, err error) {
 	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+		return nil, nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback() // Rollback is safe to call even after commit
@@ -470,25 +578,80 @@ func (t *PatternEffectivenessTracker) writeSnapshot(
 	} {
 		stmt, err := tx.PrepareContext(ctx, prepare.sql)
 		if err != nil {
-			return nil, fmt.Errorf("failed to prepare statement: %w", err)
+			return nil, nil, fmt.Errorf("failed to prepare statement: %w", err)
 		}
 		defer func() { _ = stmt.Close() }()
 		*prepare.stmt = stmt
 	}
 
-	written := make([]writtenMetric, 0, len(snapshot))
+	written = make([]writtenMetric, 0, len(snapshot))
 	for _, stats := range snapshot {
 		metric, err := mergeIntoStoredRow(ctx, stmts, stats)
+		var unencodable *unencodableEntryError
+		if errors.As(err, &unencodable) {
+			dropped = append(dropped, droppedEntry{stats: stats, err: unencodable.err})
+			continue
+		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		written = append(written, metric)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+		return nil, nil, fmt.Errorf("failed to commit transaction: %w", err)
 	}
-	return written, nil
+	return written, dropped, nil
+}
+
+// unencodableEntryError is the error of mergeIntoStoredRow for a buffer entry
+// whose figures cannot be encoded for the table: alone, or added to its
+// stored row. The cause is a sum that is not a finite number, which JSON
+// cannot hold. RecordUsage counts finite figures only, but finite figures can
+// add up to an infinity.
+type unencodableEntryError struct {
+	err error
+}
+
+func (e *unencodableEntryError) Error() string {
+	return "the entry cannot be encoded: " + e.err.Error()
+}
+
+func (e *unencodableEntryError) Unwrap() error { return e.err }
+
+// droppedEntry is a buffer entry that a flush did not write because it cannot
+// be encoded, with the encoder's error.
+type droppedEntry struct {
+	stats *patternStats
+	err   error
+}
+
+// reportDroppedEntry says, at error level and in the trace, that a flush
+// dropped a buffer entry it could not encode, with the key of the entry and
+// the usages that are lost with it. flush calls it after the commit. The line
+// goes to zap's global logger, with the limit of reportUndecodableColumn.
+func (t *PatternEffectivenessTracker) reportDroppedEntry(ctx context.Context, entry droppedEntry) {
+	zap.L().Error("pattern tracker: a buffer entry cannot be encoded; its usage is dropped",
+		zap.String("pattern_name", entry.stats.PatternName),
+		zap.String("variant", entry.stats.Variant),
+		zap.String("agent_id", entry.stats.AgentID),
+		zap.Int64("window_start", entry.stats.WindowStart.Unix()),
+		zap.Int("dropped_usages", entry.stats.TotalUsages),
+		zap.Error(entry.err),
+	)
+	if span := observability.SpanFromContext(ctx); span != nil {
+		span.AddEvent("pattern_tracker.entry_dropped", map[string]interface{}{
+			"pattern_name":   entry.stats.PatternName,
+			"variant":        entry.stats.Variant,
+			"agent_id":       entry.stats.AgentID,
+			"window_start":   entry.stats.WindowStart.Unix(),
+			"dropped_usages": entry.stats.TotalUsages,
+			"error":          entry.err.Error(),
+		})
+	}
+	t.tracer.RecordMetric("metaagent.pattern_tracker.entries_dropped", 1.0, map[string]string{
+		"pattern": entry.stats.PatternName,
+	})
 }
 
 // mergeIntoStoredRow adds the usage in recorded (one buffer entry: the usage
@@ -506,8 +669,17 @@ func (t *PatternEffectivenessTracker) writeSnapshot(
 //
 // A JSON column of the stored row that cannot be decoded does not fail the
 // write; see storedPatternRow.stats. The returned metric names such columns.
+//
+// When the figures of recorded cannot be encoded, alone or added to the row,
+// the error is an unencodableEntryError and nothing is written for the entry.
 func mergeIntoStoredRow(ctx context.Context, stmts patternRowStatements, recorded *patternStats) (writtenMetric, error) {
 	key := []any{recorded.PatternName, recorded.Variant, recorded.AgentID, recorded.WindowStart.Unix()}
+
+	// An entry that cannot be encoded on its own is refused before the first
+	// statement, so that no empty row is created for it.
+	if _, err := recorded.metric(); err != nil {
+		return writtenMetric{}, &unencodableEntryError{err: err}
+	}
 
 	if _, err := stmts.ensure.ExecContext(ctx,
 		recorded.PatternName, recorded.Variant, recorded.Domain, recorded.AgentID,
@@ -533,9 +705,12 @@ func mergeIntoStoredRow(ctx context.Context, stmts patternRowStatements, recorde
 	merged, undecodable := row.stats(recorded)
 	merged.merge(recorded)
 
+	// The entry can be encoded alone (checked above) and not with its row:
+	// the row had figures, so the first statement did not create it, and
+	// nothing has been written for this entry.
 	metric, err := merged.metric()
 	if err != nil {
-		return writtenMetric{}, err
+		return writtenMetric{}, &unencodableEntryError{err: err}
 	}
 	metric.undecodable = undecodable
 
@@ -584,7 +759,9 @@ type storedPatternRow struct {
 //   - cost sum and latency sum: the average times the row's usages. The
 //     average was the sum over those usages, so this is the sum again (the
 //     latency average was an integer division; up to one millisecond for each
-//     usage is lost).
+//     usage is lost). An average that is NULL is taken as 0. The earlier
+//     write stored a NULL only for a NaN, which SQLite keeps as NULL; that
+//     figure is lost. RecordUsage no longer lets a NaN in.
 //   - judge evaluations: the row's usages when the row has a judge figure,
 //     otherwise none. The row does not say how many of its usages were judged.
 //     Two recorders shipped with the old schema, and the rule gives the true
