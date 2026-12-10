@@ -39,6 +39,13 @@ import (
 // it. A run taken up any other way — after a death, after the walk went
 // elsewhere first — is taken up from its record with its own words.
 //
+// A take-up from a record enters the step the run stands at, so the step
+// runs again. That is the answer to a stop only for the run whose stop was
+// heard. Children of one state that stopped in the same entry as the child
+// that was heard are therefore not taken up from their records: the state
+// holds each as it stopped, with its checkpoint, until it is heard in its
+// turn (unheardKey in delegate.go).
+//
 // The host keeps the records when it can (a RunObserver that is also a
 // PlaceReader and a RecordObserver). Otherwise the engine keeps them in
 // memory (memRecords), and every checkpoint of a top run carries its walk's
@@ -618,7 +625,7 @@ const EscalatedSignal = workflowdef.EscalatedSignal
 // heldPrefixes are the engine's notes on a run's record that are about a
 // walk in hand: none of them is carried when a run that ended is sent back in.
 var heldPrefixes = []string{keptPrefix, "__stopped:", "__stopped_vars:", "__enter:", "__budget:",
-	"__asked:", "__answering:", "__return:", waitingPrefix, messageKey, recordsVar}
+	"__asked:", "__answering:", "__return:", waitingPrefix, unheardPrefix, messageKey, recordsVar}
 
 // sentBackIn is what a run that ran to done starts with when a route sends it
 // back in at a step that runs a set: what it had worked out, with that step's

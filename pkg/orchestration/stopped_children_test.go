@@ -49,9 +49,9 @@ func itemOfPrompt(told string) string {
 // Two children of a set that run at once and both escalate both stand where
 // they stopped, each on its own record. Their manager hears them one at a
 // time — each with what that child said. The one answered is taken up with
-// the answer; the other is taken up with its own words, asks again, and is
-// heard next. Each reads only the words meant for it, and neither is started
-// again.
+// the answer; the other is held as it stopped, takes no turn on its
+// sibling's answer, and is heard next with what it said when it stopped.
+// Each reads only the words meant for it, and neither is started again.
 func TestChildrenThatStopTogetherAreHeardOneAtATime(t *testing.T) {
 	model := &answers{}
 	model.say = func(step string, turn int, told string) string {
@@ -87,7 +87,7 @@ func TestChildrenThatStopTogetherAreHeardOneAtATime(t *testing.T) {
 	require.Contains(t, manage[1], "\n\nIt said:\nno fixture for b.")
 	require.Len(t, model.told("PREP"), 2, "a child that stopped was started over")
 	write := model.told("WRITE")
-	require.Len(t, write, 5, "a: stopped, answered; b: stopped, asked again, answered")
+	require.Len(t, write, 4, "a: stopped, answered; b: stopped, answered — b takes no turn to ask again")
 	var forA, forB int
 	for _, p := range write {
 		if strings.Contains(p, "message in flight:\nuse the fixture for a") {
@@ -102,8 +102,9 @@ func TestChildrenThatStopTogetherAreHeardOneAtATime(t *testing.T) {
 
 // The same holds across a park: with no manager above, the first child's stop
 // stops the run at the state that runs the set, and the other stands on its
-// own record. Answered, the first goes on; the other, taken up with its own
-// words, asks again, and the run stops on it; a second answer takes it up.
+// own record, held as it stopped. Answered, the first goes on; the other is
+// not run, and the run stops on what it said when it stopped; a second answer
+// takes it up.
 func TestChildrenThatStopTogetherParkTheRunOneAtATime(t *testing.T) {
 	model := &answers{}
 	model.say = func(step string, turn int, told string) string {
@@ -147,12 +148,12 @@ func TestChildrenThatStopTogetherParkTheRunOneAtATime(t *testing.T) {
 	require.ErrorAs(t, err, &second, "the second child's stop was not put to anyone")
 	_, said = stopOf(second.Checkpoint)
 	require.Contains(t, said, "b=escalated\n\nFrom: EACH (b) › WRITE\n")
-	require.Len(t, model.told("WRITE"), 4, "a answered; b asked again")
+	require.Len(t, model.told("WRITE"), 3, "a answered; b is heard as it stopped and takes no turn to ask again")
 
 	_, err = orch.ResumeWorkflow(context.Background(), spec(), second.Checkpoint, answer)
 	require.NoError(t, err)
 	require.Len(t, model.told("PREP"), 2, "a child that stopped was started over")
-	require.Len(t, model.told("WRITE"), 5)
+	require.Len(t, model.told("WRITE"), 4, "each child: its stop, and the turn its own answer gave it")
 }
 
 // A new list is a fresh walk: children that stopped and are not on it stand

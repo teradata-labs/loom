@@ -163,7 +163,15 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		return "", "", fmt.Errorf("state %q: the note of its stopped children cannot be read: %w", name, err)
 	}
 	delete(state.vars, waitingKey(name))
-	if err := e.checkWaiting(ctx, name, pending, waiting, kept); err != nil {
+	// The children of this state that stopped beside a child whose stop was
+	// heard, and that nobody has heard yet, are held as they stopped
+	// (unheardKey). This entry does not run them. The note stays in the run's
+	// variables until this entry writes the next one (noteUnheard).
+	unheard, err := decodeUnheard(state.vars[unheardKey(name)])
+	if err != nil {
+		return "", "", fmt.Errorf("state %q: the note of its children that stopped and were not heard cannot be read: %w", name, err)
+	}
+	if err := e.checkWaiting(ctx, name, pending, waiting, kept, unheard); err != nil {
 		e.orchestrator.logger.Error("A stopped child cannot be taken up: its record is missing",
 			zap.String("workflow_id", e.workflowID), zap.String("state", name), zap.Error(err))
 		return "", "", &walkRefusal{err}
@@ -196,13 +204,19 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 			return "", "", fmt.Errorf("state %q: the route that entered it sends a child back in at %q, which is not a step of its loop that runs children", name, enterAt)
 		}
 	}
-	results, stopped, ended, failed, blocked := e.runChildren(ctx, state, d, template, name, pending, budget, kept, waiting, opening, enterAt)
+	results, stopped, ended, failed, blocked := e.runChildren(ctx, state, d, template, name, pending, budget, kept, waiting, unheard, opening, enterAt)
 	if ctx.Err() != nil {
 		// The walk is being stopped: nothing of this entry is an outcome, and
 		// every child stands where it stood on its own record.
 		return "", "", ctx.Err()
 	}
 	e.noteWaiting(state, name, entries, waiting, results, stopped)
+	// Every child that stands stopped is held as it stopped, until this
+	// entry says which of them is heard: an entry that ends before that (a
+	// child that could not be run) loses none of them.
+	if err := e.noteUnheard(state, name, stopped, "", false); err != nil {
+		return "", "", err
+	}
 	if blocked == nil {
 		delete(state.vars, enterChildKey(name))
 	}
@@ -242,9 +256,13 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 		return "", "", blocked.err
 	}
 	if len(stopped) > 0 {
-		// Children stopped, each on its own record. The first in the order
-		// the items were given is heard; the rest are taken up, with their own
-		// words, the next time this state runs them.
+		// Children stopped. The first in the order the items were given is
+		// heard. The rest are held as they stopped (unheardKey), each with
+		// its checkpoint: a later entry does not run them, and hears the
+		// next one. A child is run again only by the answer to its own stop.
+		// Taken up from its record instead, a child that stopped after its
+		// step ran (a gate, a ceiling, a word nothing routes, a failed call)
+		// ran that step a second time, and nobody was shown its first stop.
 		var item string
 		var suspended *loomv1.WorkflowCheckpoint
 		for _, en := range entries {
@@ -254,6 +272,9 @@ func (e *StateMachineExecutor) runDelegateState(ctx context.Context, state *mach
 			}
 		}
 		if suspended != nil {
+			if err := e.noteUnheard(state, name, stopped, item, true); err != nil {
+				return "", "", err
+			}
 			// A child that stopped on a word its loop does not route cannot go
 			// on: this state says so in its own loop, whose table says who
 			// judges it. Whatever else a child stops on — a gate, a ceiling, a
@@ -671,7 +692,7 @@ func (e *StateMachineExecutor) settledBudget(state *machineState, d *loomv1.Dele
 const DefaultMaxParallelChildren = 8
 
 // runChildren runs the pending children, up to max_parallel at a time, and
-// returns what each finished as. The first suspension is carried back: a parked
+// returns what each finished as. Every suspension is carried back: a parked
 // child is the parent's business, and the ones that finished are not re-run.
 //
 // kept is the child this state holds where it stopped, if it holds one: it is
@@ -683,7 +704,14 @@ const DefaultMaxParallelChildren = 8
 // waiting is the state's note of its children that stopped before this entry
 // (waitingKey). A child in it whose record says it has ended is not run: the
 // end on its record is its outcome (see the case below).
-func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineState, d *loomv1.DelegateState, template *loomv1.WorkflowPattern, name string, pending []listEntry, budget float64, kept *keptChild, waiting map[string]string, opening, enterAt string) (map[string]string, map[string]*loomv1.WorkflowCheckpoint, map[string]*loomv1.WorkflowResult, map[string]string, *blockedChild) {
+//
+// unheard is the children that stopped before this entry beside a child
+// whose stop was heard, each with its checkpoint (unheardKey). Nobody has
+// answered them, so they are not run: each is returned among the stopped
+// children as it stopped, and a child after one of them in the list is not
+// started. The kept child is the one this entry has the answer for, and it
+// runs wherever it is in the list.
+func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineState, d *loomv1.DelegateState, template *loomv1.WorkflowPattern, name string, pending []listEntry, budget float64, kept *keptChild, waiting map[string]string, unheard map[string]*loomv1.WorkflowCheckpoint, opening, enterAt string) (map[string]string, map[string]*loomv1.WorkflowCheckpoint, map[string]*loomv1.WorkflowResult, map[string]string, *blockedChild) {
 	var (
 		mu      sync.Mutex
 		results = map[string]string{}
@@ -714,8 +742,24 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 	// child before it ended with. A child taken up where it stopped opens with
 	// its own words, from its own record.
 	words := opening
+	// held is the unheard children this entry leaves as they stopped.
+	held := map[string]*loomv1.WorkflowCheckpoint{}
 
 	for i, en := range pending {
+		if kept == nil || kept.item != en.Item {
+			if ckpt, ok := unheard[en.Item]; ok {
+				// It stopped before this entry and nobody has heard it: it
+				// stands as it stopped. Run now, it would do its step again
+				// on the answer to another child's stop.
+				held[en.Item] = ckpt
+				continue
+			}
+			if len(held) > 0 {
+				// A child that stopped has stopped the set: the children
+				// after it wait, as they do within one entry (below).
+				continue
+			}
+		}
 		// Dispatch in the order the items were given: the next child starts only
 		// when a slot frees, so a set walked one at a time is walked in order —
 		// which is what a list ordered by dependency relies on.
@@ -873,6 +917,9 @@ func (e *StateMachineExecutor) runChildren(ctx context.Context, state *machineSt
 		}(i, en, opens)
 	}
 	wg.Wait()
+	for item, ckpt := range held {
+		stopped[item] = ckpt
+	}
 	return results, stopped, ended, failed, blocked
 }
 
@@ -1408,8 +1455,9 @@ const ownPrefix = workflowdef.EngineVarPrefix
 
 // A child that parked the whole tree for a person — a gate, a ceiling, a step
 // that could not run — is held by the state that ran it until the person's
-// decision comes back, and is taken up with that decision. Every other stop is
-// on the child's own record.
+// decision comes back, and is taken up with that decision. A child that
+// stopped beside it in the same entry is held as it stopped until it is heard
+// in its turn (unheardKey). Every other stop is on the child's own record.
 
 // keptPrefix opens the name of every variable a state holds a kept child
 // under.
@@ -1432,14 +1480,14 @@ type keptChild struct {
 
 // keep holds a stopped child for the state that delegated to it.
 func (e *StateMachineExecutor) keep(state *machineState, name string, ckpt *loomv1.WorkflowCheckpoint) error {
-	body, err := proto.Marshal(ckpt)
+	body, err := encodeCheckpoint(ckpt)
 	if err != nil {
 		return fmt.Errorf("state %q: the stopped child could not be kept: %w", name, err)
 	}
 	if state.vars == nil {
 		state.vars = map[string]string{}
 	}
-	state.vars[keptKey(name)] = base64.StdEncoding.EncodeToString(body)
+	state.vars[keptKey(name)] = body
 	return nil
 }
 
@@ -1474,6 +1522,19 @@ func (e *StateMachineExecutor) takeKept(state *machineState, name string) (*kept
 	return kept, nil
 }
 
+// encodeCheckpoint is a child's checkpoint as a run variable holds it: the
+// proto message, in base64. keep and noteUnheard write it, and
+// decodeCheckpoint reads it.
+func encodeCheckpoint(ckpt *loomv1.WorkflowCheckpoint) (string, error) {
+	body, err := proto.Marshal(ckpt)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(body), nil
+}
+
+// decodeCheckpoint reads what encodeCheckpoint wrote. keptAt and
+// decodeUnheard call it.
 func decodeCheckpoint(raw string) (*loomv1.WorkflowCheckpoint, error) {
 	body, err := base64.StdEncoding.DecodeString(raw)
 	if err != nil {
@@ -1716,8 +1777,10 @@ func decodeWaiting(raw string) (map[string]string, error) {
 // checkWaiting refuses the entry of state name when a child it is about to
 // run stopped before (waiting) and has no record to be taken up from. A
 // child held with its checkpoint (kept) is taken up from that checkpoint and
-// needs no record. runDelegateState calls it before any child runs.
-func (e *StateMachineExecutor) checkWaiting(ctx context.Context, name string, pending []listEntry, waiting map[string]string, kept *keptChild) error {
+// needs no record. A child that nobody has heard yet (unheard) is not run by
+// this entry, and its record is checked by the entry that takes it up.
+// runDelegateState calls it before any child runs.
+func (e *StateMachineExecutor) checkWaiting(ctx context.Context, name string, pending []listEntry, waiting map[string]string, kept *keptChild, unheard map[string]*loomv1.WorkflowCheckpoint) error {
 	if len(waiting) == 0 {
 		return nil
 	}
@@ -1725,6 +1788,9 @@ func (e *StateMachineExecutor) checkWaiting(ctx context.Context, name string, pe
 	for _, en := range pending {
 		at, stopped := waiting[en.Item]
 		if !stopped || (kept != nil && kept.item == en.Item) {
+			continue
+		}
+		if _, held := unheard[en.Item]; held {
 			continue
 		}
 		id := childID(e.workflowID, name, en.Item)
@@ -1777,6 +1843,87 @@ func (e *StateMachineExecutor) noteWaiting(state *machineState, name string, ent
 		return
 	}
 	state.vars[waitingKey(name)] = string(body)
+}
+
+// unheardPrefix opens the note a state keeps of its children that stopped
+// together with a child whose stop was heard, and that nobody has heard yet:
+// each child's item, and its checkpoint as it stopped (encodeCheckpoint).
+//
+// A delegate state reports one stopped child at a time: the first in the
+// order of its list. With max_parallel above 1, more than one child can
+// stop in one entry. The others are held here until each is heard in its
+// turn. An entry does not run a child that is in the note (runChildren): it
+// reports the next one from the checkpoint the note holds, so the park of
+// that child shows what its step said when it stopped. The child goes on
+// only with the answer to its own stop.
+//
+// The note is one of the run's variables, so it is in every checkpoint of
+// the run and on the run's record. It is held to no size bound of its own:
+// a held checkpoint has the child's results and variables, and for a child
+// that parked around its own child, that child's checkpoint.
+const unheardPrefix = "__unheard:"
+
+// unheardKey is where state keeps its unheard note.
+func unheardKey(state string) string { return unheardPrefix + state }
+
+// decodeUnheard reads an unheard note; "" is no note. runDelegateState
+// calls it at every entry.
+func decodeUnheard(raw string) (map[string]*loomv1.WorkflowCheckpoint, error) {
+	out := map[string]*loomv1.WorkflowCheckpoint{}
+	if raw == "" {
+		return out, nil
+	}
+	var encoded map[string]string
+	if err := json.Unmarshal([]byte(raw), &encoded); err != nil {
+		return nil, err
+	}
+	for item, body := range encoded {
+		ckpt, err := decodeCheckpoint(body)
+		if err != nil {
+			return nil, fmt.Errorf("child %q: %w", item, err)
+		}
+		out[item] = ckpt
+	}
+	return out, nil
+}
+
+// noteUnheard writes the unheard note of state name: every child in stopped
+// but the one this entry reports (heard, when one is). With no child to
+// hold, the note is removed. runDelegateState calls it once runChildren
+// returns, with no child reported yet, and again when it has chosen the
+// child it reports.
+func (e *StateMachineExecutor) noteUnheard(state *machineState, name string, stopped map[string]*loomv1.WorkflowCheckpoint, heard string, reported bool) error {
+	encoded := map[string]string{}
+	items := make([]string, 0, len(stopped))
+	for item, ckpt := range stopped {
+		if reported && item == heard {
+			continue
+		}
+		body, err := encodeCheckpoint(ckpt)
+		if err != nil {
+			return fmt.Errorf("state %q: the stopped child %q could not be held as it stopped: %w", name, item, err)
+		}
+		encoded[item] = body
+		items = append(items, item)
+	}
+	if len(encoded) == 0 {
+		delete(state.vars, unheardKey(name))
+		return nil
+	}
+	body, err := json.Marshal(encoded)
+	if err != nil {
+		return fmt.Errorf("state %q: the note of its children that stopped and were not heard could not be written: %w", name, err)
+	}
+	state.vars[unheardKey(name)] = string(body)
+	if reported {
+		sort.Strings(items)
+		e.orchestrator.logger.Info("Children of a state stopped together: one is heard now, and the others are held as they stopped",
+			zap.String("workflow_id", e.workflowID),
+			zap.String("state", name),
+			zap.String("heard", heard),
+			zap.Strings("held", items))
+	}
+	return nil
 }
 
 // childOf is the workflow a delegating state runs, and the context its
