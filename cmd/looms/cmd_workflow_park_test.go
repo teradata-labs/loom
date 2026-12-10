@@ -53,7 +53,9 @@ func TestWriteCheckpointAndPrintGate_PipelineGateTextIsUnchanged(t *testing.T) {
 		},
 	}
 
-	out := captureStdout(t, func() { writeCheckpointAndPrintGate(rt, "wf.yaml", ckpt) })
+	var persistErr error
+	out := captureStdout(t, func() { persistErr = writeCheckpointAndPrintGate(rt, "wf.yaml", ckpt) })
+	require.NoError(t, persistErr, "the checkpoint is written")
 
 	rule, dash := strings.Repeat("=", 80), strings.Repeat("-", 80)
 	want := "\n" + rule + "\n" +
@@ -470,9 +472,11 @@ func TestHandleWorkflowOutcome_SaysWhatWasRejected(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var outcome error
 			out := captureStdout(t, func() {
-				handleWorkflowOutcome(nil, "wf.yaml", nil, fmt.Errorf("resume: %w", tt.rejected), 0)
+				outcome = handleWorkflowOutcome(nil, "wf.yaml", nil, fmt.Errorf("resume: %w", tt.rejected), 0)
 			})
+			assert.NoError(t, outcome, "a rejection is not a failure of the command")
 			assert.Equal(t, tt.want, out, "the line for a rejection")
 		})
 	}

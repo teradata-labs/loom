@@ -135,7 +135,9 @@ func runUntilPark(t *testing.T, workflowPath, checkpointPath string) *loomv1.Wor
 	var parked *orchestration.WorkflowSuspended
 	require.ErrorAs(t, err, &parked, "the run must park at its first gate")
 	workflowSuspendTo = checkpointPath
-	captureStdout(t, func() { handleWorkflowOutcome(rt, workflowPath, result, err, 0) })
+	var outcome error
+	captureStdout(t, func() { outcome = handleWorkflowOutcome(rt, workflowPath, result, err, 0) })
+	require.NoError(t, outcome, "the park is written to its checkpoint file")
 	return pattern
 }
 

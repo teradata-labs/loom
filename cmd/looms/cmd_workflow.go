@@ -400,31 +400,72 @@ func workflowFileTrusted(path, savedDir string, trust bool) (bool, error) {
 }
 
 // workflowTrust is workflowFileTrusted for the command's file and --trust,
-// with a line that says so when the file is not trusted. It exits on an
-// error: a file whose place cannot be judged is not run.
-func workflowTrust(path string) bool {
+// with a line that says so when the file is not trusted. It returns the
+// error of a file whose place cannot be judged: such a file is not run.
+// executeWorkflow and workflowRuntime.resume call it.
+func workflowTrust(path string) (bool, error) {
 	trusted, err := workflowFileTrusted(path, savedWorkflowsDir(), workflowTrustFlag)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return false, err
 	}
 	if !trusted {
 		fmt.Printf("   Trust: remote. The file is in the saved-workflows folder (%s), which a remote caller can write,\n"+
 			"   so its tool states may run only the tools in workflows.remote_tool_state_tools. Pass --trust to run it as your own.\n",
 			savedWorkflowsDir())
 	}
-	return trusted
+	return trusted, nil
 }
 
-// runWorkflow executes a workflow
-func runWorkflow(cmd *cobra.Command, args []string) {
-	filePath := args[0]
+// printedFailure is a failure of `looms workflow run` or `looms workflow
+// resume` that the command has already printed on stderr, in its own words.
+// exitOnWorkflowFailure ends the process for it and prints nothing more.
+// errors.Is and errors.As reach the cause.
+type printedFailure struct{ cause error }
 
+func (p *printedFailure) Error() string { return p.cause.Error() }
+func (p *printedFailure) Unwrap() error { return p.cause }
+
+// printFailure prints a failure of a workflow command on stderr and returns
+// it as a printedFailure. format takes cause as its one argument.
+func printFailure(format string, cause error) error {
+	fmt.Fprintf(os.Stderr, format, cause)
+	return &printedFailure{cause: cause}
+}
+
+// exitOnWorkflowFailure is the one place where `looms workflow run` and
+// `looms workflow resume` end the process with status 1. runWorkflow and
+// runResume call it with what executeWorkflow and resumeWorkflow returned,
+// so every deferred call of those functions has run by then: the runtime's
+// Close, which shuts the tracer down and so exports the spans of the run,
+// syncs the logger and closes the stores. A call of os.Exit inside them
+// skipped Close, and a run that failed exported no span.
+//
+// It prints err as "❌ <err>" unless the command has printed it
+// (printedFailure). It returns when err is nil.
+func exitOnWorkflowFailure(err error) {
+	if err == nil {
+		return
+	}
+	var printed *printedFailure
+	if !errors.As(err, &printed) {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+	}
+	os.Exit(1)
+}
+
+// runWorkflow is the handler of `looms workflow run`.
+func runWorkflow(cmd *cobra.Command, args []string) {
+	exitOnWorkflowFailure(executeWorkflow(args[0]))
+}
+
+// executeWorkflow is `looms workflow run` for the file at filePath. It
+// returns the failure of the command and does not end the process, so that
+// its runtime is closed on every way out; runWorkflow ends the process.
+func executeWorkflow(filePath string) error {
 	// Load workflow
 	pattern, err := orchestration.LoadWorkflowFromYAML(filePath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Failed to load workflow: %v\n", err)
-		os.Exit(1)
+		return printFailure("❌ Failed to load workflow: %v\n", err)
 	}
 
 	fmt.Printf("📄 Loaded workflow: %s\n", filePath)
@@ -434,23 +475,24 @@ func runWorkflow(cmd *cobra.Command, args []string) {
 	if workflowDryRun {
 		notChecked, err := checkWithoutHost(context.Background(), pattern, savedWorkflowsDir())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Dry-run failed: %v\n", err)
-			os.Exit(1)
+			return printFailure("❌ Dry-run failed: %v\n", err)
 		}
 		fmt.Println("\n✅ Dry-run successful (workflow not executed)")
 		if notChecked != "" {
 			fmt.Println(notChecked)
 		}
-		return
+		return nil
 	}
-	trusted := workflowTrust(filePath)
+	trusted, err := workflowTrust(filePath)
+	if err != nil {
+		return err
+	}
 
 	// Interactive gate prompting only makes sense on a TTY without an
 	// explicit suspend target; otherwise HITL gates suspend to a checkpoint.
 	rt, err := setupWorkflowRuntime(pattern, workflowSuspendTo == "" && stdinIsTTY(), trusted)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	defer rt.Close()
 
@@ -466,53 +508,54 @@ func runWorkflow(cmd *cobra.Command, args []string) {
 	}
 
 	result, err := rt.orchestrator.ExecutePattern(rt.runContext(ctx), pattern)
-	handleWorkflowOutcome(rt, filePath, result, err, time.Since(startTime))
+	return handleWorkflowOutcome(rt, filePath, result, err, time.Since(startTime))
 }
 
-// runResume resumes a workflow suspended at a HITL gate, or a state machine
-// that parked for any reason.
+// runResume is the handler of `looms workflow resume`: it resumes a workflow
+// suspended at a HITL gate, or a state machine that parked for any reason.
 func runResume(cmd *cobra.Command, args []string) {
 	workflowPath := args[0]
 	var checkpointFile string
 	if len(args) > 1 {
 		checkpointFile = args[1]
 	}
+	exitOnWorkflowFailure(resumeWorkflow(workflowPath, checkpointFile))
+}
 
+// resumeWorkflow is `looms workflow resume` for the workflow file and, when
+// it is given, the checkpoint file. It returns the failure of the command
+// and does not end the process, so that its runtime is closed on every way
+// out; runResume ends the process.
+func resumeWorkflow(workflowPath, checkpointFile string) error {
 	decision, err := buildResumeDecision()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	if err := validateResumeSource(checkpointFile, resumeWorkflowID); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	pattern, err := orchestration.LoadWorkflowFromYAML(workflowPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Failed to load workflow: %v\n", err)
-		os.Exit(1)
+		return printFailure("❌ Failed to load workflow: %v\n", err)
 	}
 
 	// Only the base runtime here: a rejection needs no LLM provider or agents,
 	// so the orchestrator is started after the reject check in resume.
 	rt, err := newWorkflowRuntime()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	defer rt.Close()
 
-	if err := rt.resume(workflowPath, pattern, checkpointFile, resumeWorkflowID, decision); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
-	}
+	return rt.resume(workflowPath, pattern, checkpointFile, resumeWorkflowID, decision)
 }
 
 // resume is `looms workflow resume` once its flags and its workflow file are
 // read: it loads the checkpoint, applies decision to it and prints the
-// outcome. runResume calls it and exits with status 1 on an error. A test
-// calls it on a runtime that has a scripted model (newLLM).
+// outcome. resumeWorkflow calls it, and runResume ends the process with
+// status 1 on an error. A test calls it on a runtime that has a scripted
+// model (newLLM).
 //
 // The checkpoint comes from checkpointFile or, when workflowID is set, from
 // the storage backend (validateResumeSource has checked that one of the two
@@ -520,10 +563,12 @@ func runResume(cmd *cobra.Command, args []string) {
 // set in the YAML or minted at run time), so the two are never guessed from
 // each other.
 //
-// An error is a failure before the run was taken up: the checkpoint could not
+// An error is a failure before the run was taken up (the checkpoint could not
 // be loaded, its tenant does not match --user, it is not the newest of its
-// run (checkResumable), or the orchestrator could not start. A run that was taken up and failed is reported by
-// handleWorkflowOutcome, which exits the process.
+// run (checkResumable), or the orchestrator could not start), or the failure
+// of a run that was taken up, which handleWorkflowOutcome has printed (a
+// printedFailure). It does not end the process: the caller closes the
+// runtime first.
 func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowPattern, checkpointFile, workflowID string, decision *loomv1.GateDecision) error {
 	var ckpt *loomv1.WorkflowCheckpoint
 	var err error
@@ -557,7 +602,11 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 		return nil
 	}
 
-	if err := rt.startOrchestrator(pattern, false, workflowTrust(workflowPath)); err != nil {
+	trusted, err := workflowTrust(workflowPath)
+	if err != nil {
+		return err
+	}
+	if err := rt.startOrchestrator(pattern, false, trusted); err != nil {
 		return err
 	}
 
@@ -575,8 +624,7 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	if resumeFinished(err) {
 		finishStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
 	}
-	handleWorkflowOutcome(rt, workflowPath, result, err, time.Since(startTime))
-	return nil
+	return handleWorkflowOutcome(rt, workflowPath, result, err, time.Since(startTime))
 }
 
 // buildResumeDecision maps the resume flags to a GateDecision, requiring
@@ -607,11 +655,16 @@ func buildResumeDecision() (*loomv1.GateDecision, error) {
 
 // handleWorkflowOutcome prints the result of a run/resume, handling HITL
 // suspension (write checkpoint + resume instructions) and rejection.
-func handleWorkflowOutcome(rt *workflowRuntime, workflowPath string, result *loomv1.WorkflowResult, err error, duration time.Duration) {
+//
+// It returns nil for a run that completed, parked or was rejected. For a run
+// that failed, and for a park whose checkpoint could not be written, it
+// prints the failure and returns it as a printedFailure. It does not end the
+// process: the spans of the run are exported when the caller closes the
+// runtime, and exitOnWorkflowFailure ends the process after that.
+func handleWorkflowOutcome(rt *workflowRuntime, workflowPath string, result *loomv1.WorkflowResult, err error, duration time.Duration) error {
 	var suspended *orchestration.WorkflowSuspended
 	if errors.As(err, &suspended) {
-		writeCheckpointAndPrintGate(rt, workflowPath, suspended.Checkpoint)
-		return
+		return writeCheckpointAndPrintGate(rt, workflowPath, suspended.Checkpoint)
 	}
 	var rejected *orchestration.GateRejected
 	if errors.As(err, &rejected) {
@@ -621,13 +674,13 @@ func handleWorkflowOutcome(rt *workflowRuntime, workflowPath string, result *loo
 		if rejected.Feedback != "" {
 			fmt.Printf("   Feedback: %s\n", rejected.Feedback)
 		}
-		return
+		return nil
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\n❌ Execution failed: %v\n", err)
-		os.Exit(1)
+		return printFailure("\n❌ Execution failed: %v\n", err)
 	}
 	printWorkflowResult(result, duration)
+	return nil
 }
 
 // workflowTrustFlagHelp is the --trust help text shared by run and resume.
@@ -906,8 +959,9 @@ func resumeFinished(err error) bool {
 // writeCheckpointAndPrintGate persists a suspension checkpoint and prints why
 // the run stopped, with the commands that take it up (renderSuspension): a
 // stage gate for a pipeline or an iterative workflow, any park for a state
-// machine.
-func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt *loomv1.WorkflowCheckpoint) {
+// machine. A checkpoint that could not be written is printed and returned as
+// a printedFailure; handleWorkflowOutcome calls it.
+func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt *loomv1.WorkflowCheckpoint) error {
 	path := workflowSuspendTo
 	if path == "" {
 		base := strings.TrimSuffix(filepath.Base(workflowPath), filepath.Ext(workflowPath))
@@ -915,8 +969,7 @@ func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt 
 	}
 	storedInBackend, err := persistCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, path, ckpt)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Failed to persist checkpoint: %v\n", err)
-		os.Exit(1)
+		return printFailure("❌ Failed to persist checkpoint: %v\n", err)
 	}
 
 	// --user is part of every command when the run had one: a resume that
@@ -927,6 +980,7 @@ func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt 
 		user:           workflowUser,
 		stored:         storedInBackend,
 	}))
+	return nil
 }
 
 // printWorkflowResult prints a completed workflow's results (shared by run
@@ -1247,12 +1301,19 @@ func workflowRegistryConfig(rc agent.RegistryConfig, cfg *Config) agent.Registry
 func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, promptGates, trusted bool) error {
 	logger, tracer := rt.logger, rt.tracer
 
-	// Initialize LLM provider
-	newLLM := rt.newLLM
-	if newLLM == nil {
-		newLLM = func() (agent.LLMProvider, string) { return createLLMProvider(logger) }
+	// Initialize LLM provider. With no provider the error comes back, and
+	// the process does not end here: the runtime is open by now (the resume
+	// path), and its caller closes it.
+	var llmProvider agent.LLMProvider
+	var providerName string
+	if rt.newLLM != nil {
+		llmProvider, providerName = rt.newLLM()
+	} else {
+		var err error
+		if llmProvider, providerName, err = configuredLLMProvider(logger); err != nil {
+			return err
+		}
 	}
-	llmProvider, providerName := newLLM()
 	fmt.Printf("\n🤖 LLM Provider: %s\n", providerName)
 	fmt.Printf("   Model: %s\n\n", llmProvider.Model())
 
@@ -1749,27 +1810,46 @@ type workflowInfo struct {
 
 // createLLMProvider creates an LLM provider using config settings (same logic
 // as serve command). It exits the process when no provider can be built, or
-// when the configured provider cannot be built and refuses a fallback.
+// when the configured provider cannot be built and refuses a fallback. `looms
+// eval` calls it. The workflow commands call configuredLLMProvider, which
+// returns that failure: they hold a runtime that must be closed first.
 //
 // logger receives warnings from the provider build (a failed gateway catalog
 // fetch). The looms workflow and eval commands never replace the global zap
 // logger, so zap.L() would discard them; nil selects a warn-level logger on
 // stderr.
 func createLLMProvider(logger *zap.Logger) (agent.LLMProvider, string) {
+	p, label, err := configuredLLMProvider(logger)
+	if err != nil {
+		os.Exit(1)
+	}
+	return p, label
+}
+
+// errNoLLMProvider is the failure of a workflow or eval command for which no
+// LLM provider is configured. configuredLLMProvider prints how to configure
+// one and returns it.
+var errNoLLMProvider = errors.New("no LLM provider is configured")
+
+// configuredLLMProvider is the LLM provider of the looms config and its
+// label (resolveLLMProvider). When no provider can be built, it prints what
+// createLLMProvider printed before it ended the process, and returns the
+// failure as a printedFailure: the caller decides when the process ends.
+// startOrchestrator and createLLMProvider call it. logger is as for
+// createLLMProvider.
+func configuredLLMProvider(logger *zap.Logger) (agent.LLMProvider, string, error) {
 	if logger == nil {
 		logger = stderrWarnLogger()
 	}
 	p, label, err := resolveLLMProvider(logger)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\n❌ %v\n", err)
-		os.Exit(1)
+		return nil, "", printFailure("\n❌ %v\n", err)
 	}
 	if p != nil {
-		return p, label
+		return p, label, nil
 	}
 	printNoLLMProviderHelp()
-	os.Exit(1)
-	return nil, ""
+	return nil, "", &printedFailure{cause: errNoLLMProvider}
 }
 
 // stderrWarnLogger is a warn-level console logger on stderr for CLI paths

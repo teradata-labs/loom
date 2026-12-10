@@ -812,7 +812,11 @@ func TestWriteCheckpointAndPrintGate_FileResumeCommandsCarryTheUser(t *testing.T
 	workflowSuspendTo = filepath.Join(t.TempDir(), "wf.checkpoint.pb")
 	rt := &workflowRuntime{logger: zap.NewNop()}
 
-	out := captureStdout(t, func() { writeCheckpointAndPrintGate(rt, "wf.yaml", gatedCheckpoint("pipeline-3f2b9c1e")) })
+	var persistErr error
+	out := captureStdout(t, func() { persistErr = writeCheckpointAndPrintGate(rt, "wf.yaml", gatedCheckpoint("pipeline-3f2b9c1e")) })
+	if persistErr != nil {
+		t.Fatalf("writeCheckpointAndPrintGate: %v", persistErr)
+	}
 
 	for _, action := range []string{"--approve", "--revise", "--reject"} {
 		found := false
@@ -845,7 +849,11 @@ func TestWriteCheckpointAndPrintGate_OffersResumeByIDOnlyWhenStored(t *testing.T
 		var opens atomic.Int32
 		rt := &workflowRuntime{logger: zap.NewNop(), openCheckpoints: realOpener(&opens)}
 
-		out := captureStdout(t, func() { writeCheckpointAndPrintGate(rt, "wf.yaml", gatedCheckpoint("pipeline-3f2b9c1e")) })
+		var persistErr error
+		out := captureStdout(t, func() { persistErr = writeCheckpointAndPrintGate(rt, "wf.yaml", gatedCheckpoint("pipeline-3f2b9c1e")) })
+		if persistErr != nil {
+			t.Fatalf("writeCheckpointAndPrintGate: %v", persistErr)
+		}
 
 		want := "looms workflow resume wf.yaml --workflow-id pipeline-3f2b9c1e --user alice --approve"
 		if !strings.Contains(out, want) {
@@ -859,7 +867,11 @@ func TestWriteCheckpointAndPrintGate_OffersResumeByIDOnlyWhenStored(t *testing.T
 		var opens atomic.Int32
 		rt := &workflowRuntime{logger: zap.NewNop(), openCheckpoints: realOpener(&opens)}
 
-		out := captureStdout(t, func() { writeCheckpointAndPrintGate(rt, "wf.yaml", gatedCheckpoint("pipeline-3f2b9c1e")) })
+		var persistErr error
+		out := captureStdout(t, func() { persistErr = writeCheckpointAndPrintGate(rt, "wf.yaml", gatedCheckpoint("pipeline-3f2b9c1e")) })
+		if persistErr != nil {
+			t.Fatalf("writeCheckpointAndPrintGate: %v", persistErr)
+		}
 
 		if strings.Contains(out, "--workflow-id") {
 			t.Fatalf("output offers a resume by workflow ID that cannot work:\n%s", out)
