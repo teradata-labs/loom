@@ -324,8 +324,8 @@ type Judge interface {
 | Entry point | Build | On a refused weight |
 |-------------|-------|---------------------|
 | `evals.LoadEvalSuite` (YAML suite; also `looms validate`) | default | The load fails |
-| `evals.ValidateEvalSuite` (suite built in Go) | default | Returns the error |
-| `JudgeServer.RegisterJudge` (gRPC, `looms judge register`) | default | `InvalidArgument`; the config is not stored |
+| `evals.ValidateEvalSuite` (an exported check for a suite built in Go; no code in Loom calls it, and `looms` never does) | default | Returns the error |
+| `JudgeServer.RegisterJudge` (gRPC, `looms judge register`) | default | `InvalidArgument`; the config is not stored; one debug log line |
 | `NewLLMJudge`, `NewAgentJudge`, `NewDecisionJudge` (and `NewDecisionJudgeFromConfig`, `NewJudgeFromConfig`, which call them) | default | Returns the error; no judge is built |
 | `Registry.Register` (a `Judge` written in Go) | `hawk` | Returns the error; the judge is not registered |
 | `Aggregator.Aggregate`, weighted average (reads `Weight()` again; an implementation can return another value after registration) | `hawk` | Returns the error; no score |

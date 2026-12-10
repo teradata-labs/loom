@@ -380,6 +380,10 @@ func expandEnvVars(s string) string {
 
 // ValidateEvalSuite validates an eval suite configuration, including the
 // weight of every judge in spec.multi_judge (judgeweight.Validate).
+//
+// No code in this repository calls it: LoadEvalSuite validates the YAML
+// form itself, and the looms commands load suites only from files. It is an
+// exported check for an embedder that builds an EvalSuite in Go.
 func ValidateEvalSuite(suite *loomv1.EvalSuite) error {
 	if suite.Metadata == nil {
 		return fmt.Errorf("eval suite metadata is required")

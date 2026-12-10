@@ -104,9 +104,15 @@ func (s *JudgeServer) RegisterJudge(ctx context.Context, req *loomv1.RegisterJud
 	// 1. Refuse anything else here, where the caller can correct it. Without
 	// this check the config is stored and every evaluation with the judge
 	// fails when the judge is built.
+	//
+	// The log line is at debug, the level of this handler's other line. The
+	// refusal is the caller's input error and reaches the caller as
+	// InvalidArgument; no handler of this package logs an InvalidArgument at
+	// warn or error, and a client that repeats a bad request must not fill
+	// the error log.
 	label := judgeweight.Label(req.Config.GetName(), req.Config.GetId())
 	if err := judgeweight.Validate(label, req.Config.GetWeight()); err != nil {
-		s.logger.Error("judge registration refused: weight is not allowed",
+		s.logger.Debug("judge registration refused: weight is not allowed",
 			zap.String("judge_id", req.Config.GetId()),
 			zap.String("judge_name", req.Config.GetName()),
 			zap.Float64("weight", req.Config.GetWeight()),

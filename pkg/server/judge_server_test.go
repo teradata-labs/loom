@@ -29,6 +29,8 @@ import (
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -167,6 +169,37 @@ func TestJudgeServer_RegisterJudge_Weight(t *testing.T) {
 			_, getErr := s.GetJudgeConfig("weight-judge-id")
 			assert.Error(t, getErr, "a refused config must not be stored")
 		})
+	}
+}
+
+// TestJudgeServer_RegisterJudge_WeightRefusalIsNotAnErrorLogLine pins the
+// level of the log line for a refused weight. A bad weight is the caller's
+// input error; the caller gets it as InvalidArgument. No other handler of
+// this package logs an InvalidArgument at all, and this handler's other
+// line ("judge registered") is at debug. A client that sends bad weights in
+// a loop must not fill the error log, so the refusal is one debug line with
+// the judge and the value.
+func TestJudgeServer_RegisterJudge_WeightRefusalIsNotAnErrorLogLine(t *testing.T) {
+	t.Parallel()
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	s := NewJudgeServer(observability.NewNoOpTracer(), zap.New(core))
+
+	_, err := s.RegisterJudge(context.Background(), &loomv1.RegisterJudgeRequest{
+		Config: &loomv1.JudgeConfig{Id: "q-1", Name: "Quality Judge", Weight: -0.5},
+	})
+	require.Error(t, err, "the weight must be refused")
+
+	refusals := logs.FilterMessage("judge registration refused: weight is not allowed").All()
+	require.Len(t, refusals, 1, "the refusal must be logged once")
+	assert.Equal(t, zapcore.DebugLevel, refusals[0].Level, "a caller's input error is not a server error")
+	fields := refusals[0].ContextMap()
+	assert.Equal(t, "q-1", fields["judge_id"], "the line must carry the judge id")
+	assert.Equal(t, "Quality Judge", fields["judge_name"], "the line must carry the judge name")
+	assert.InDelta(t, -0.5, fields["weight"], 0, "the line must carry the weight")
+	assert.Contains(t, fields["error"], "-0.5 given", "the line must carry the refusal")
+	for _, entry := range logs.All() {
+		assert.Less(t, entry.Level, zapcore.WarnLevel, "a refused weight must write nothing at warn or above: %s", entry.Message)
 	}
 }
 

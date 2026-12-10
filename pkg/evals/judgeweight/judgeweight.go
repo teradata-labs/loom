@@ -41,10 +41,12 @@ const rule = "a weight must be a finite number that is 0 or greater (0 or no wei
 
 // Validate reports whether weight is acceptable as a judge weight. It is
 // the one statement of the rule, and every place a weight enters calls it:
-// the eval suite loader (evals.LoadEvalSuite, evals.ValidateEvalSuite), the
-// judge service (JudgeServer.RegisterJudge), the constructors
-// (judges.NewLLMJudge, NewAgentJudge, NewDecisionJudge) and, in a hawk
-// build, judges.Registry.Register and judges.Aggregator.Aggregate.
+// the eval suite loader (evals.LoadEvalSuite), the judge service
+// (JudgeServer.RegisterJudge), the constructors (judges.NewLLMJudge,
+// NewAgentJudge, NewDecisionJudge) and, in a hawk build,
+// judges.Registry.Register and judges.Aggregator.Aggregate.
+// evals.ValidateEvalSuite calls it too; that function is an exported check
+// that no code in this repository calls.
 //
 // The rule: a weight is a finite number that is 0 or greater. NaN, an
 // infinity and a negative number are refused with an error that wraps
