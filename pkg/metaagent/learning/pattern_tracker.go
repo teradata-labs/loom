@@ -578,11 +578,16 @@ type storedPatternRow struct {
 //     usage is lost).
 //   - judge evaluations: the row's usages when the row has a judge figure,
 //     otherwise none. The row does not say how many of its usages were judged.
-//     The only recorder that shipped with that version, the eval runner,
-//     judges every usage it records, so for its rows this is the true count.
-//     For a row where fewer usages were judged, the old judge figures weigh
-//     more in the merged averages than they should; taking fewer would make
-//     the rows of the eval runner wrong instead.
+//     Two recorders shipped with the old schema, and the rule gives the true
+//     count for the rows of both. The eval runner records a usage only with
+//     its judge result, so each of its rows has a judge figure for every
+//     usage. looms serve of v1.3.0 recorded usage with no judge result
+//     (Agent called Orchestrator.RecordPatternUsage; removed in f38df287,
+//     #278, before v1.4.0), so its rows have no judge figure and count no
+//     evaluation. Only a row where some usages were judged and others were
+//     not gets a count that is too high: its old judge figures then weigh
+//     more in the merged averages than they should. No shipped recorder
+//     wrote such a row; an embedder that calls RecordUsage itself can.
 //   - judge passes and score sum: the pass rate and the average score times
 //     the evaluations.
 //   - sum and count of each criterion: its average times the evaluations, and

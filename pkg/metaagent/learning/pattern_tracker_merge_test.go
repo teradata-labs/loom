@@ -420,9 +420,13 @@ const patternEffectivenessInsertBeforeSums = `
 // A database file from before the row held sums and counts must open, keep
 // its rows as they are, and take a later write of the same key and window as
 // an addition. The old row has averages and rates only. What its sums and
-// counts are taken to be is the old-row rule of storedStats: every usage was
-// judged when the row has judge figures, and each sum is the average times
-// its count.
+// counts are taken to be is the old-row rule of storedPatternRow.stats: every
+// usage was judged when the row has judge figures, none when it has not, and
+// each sum is the average times its count.
+//
+// The two old rows are the two kinds that shipped: "judged-pattern" as the
+// eval runner wrote it (a judge result with every usage), "plain-pattern" as
+// looms serve of v1.3.0 wrote it (no judge result).
 func TestInitSelfImprovementSchema_UpgradesFileBeforeSums(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
