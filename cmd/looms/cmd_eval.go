@@ -204,8 +204,10 @@ func runEval(cmd *cobra.Command, args []string) {
 				continue
 			}
 			judges.LogConfigWarnings(logger, judgeConfig)
+			// The judge, not the suite's config, has the defaults the
+			// constructor applied (weight 1, criticality).
 			fmt.Printf("   ✓ %s (criticality: %s, weight: %.1f)\n",
-				judgeConfig.Name, judgeConfig.Criticality, judgeConfig.Weight)
+				judge.Name(), judge.Criticality(), judge.Weight())
 		}
 		fmt.Println()
 

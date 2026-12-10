@@ -16,6 +16,7 @@ package judges
 
 import (
 	"math"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -24,6 +25,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/agent"
 	decisionmock "github.com/teradata-labs/loom/pkg/decision/mock"
 	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
+	"google.golang.org/protobuf/proto"
 )
 
 // weightCase is one weight and what the rule (judgeweight.Validate, tested
@@ -175,4 +177,124 @@ func TestJudgeConstructors_WeightRefusalNamesTheIDWithoutAName(t *testing.T) {
 		requireWeightRefusal(t, err, "decision-judge-7", "NaN")
 		assert.Nil(t, judge, "a refused weight must not produce a judge")
 	})
+}
+
+// constructorCase is one way to build a judge from a JudgeConfig.
+type constructorCase struct {
+	name  string
+	build func(config *loomv1.JudgeConfig) (Judge, error)
+	// decision marks the constructors that need a JUDGE_TYPE_DECISION config.
+	decision bool
+	// criticality is the default the constructor gives a config without one.
+	criticality loomv1.JudgeCriticality
+}
+
+func constructorCases() []constructorCase {
+	critical := loomv1.JudgeCriticality_JUDGE_CRITICALITY_CRITICAL
+	return []constructorCase{
+		{name: "NewLLMJudge", criticality: critical,
+			build: func(config *loomv1.JudgeConfig) (Judge, error) {
+				return NewLLMJudge(&llmConfigTestProvider{name: "p", model: "m"}, config, nil)
+			}},
+		{name: "NewAgentJudge", criticality: loomv1.JudgeCriticality_JUDGE_CRITICALITY_NON_CRITICAL,
+			build: func(config *loomv1.JudgeConfig) (Judge, error) {
+				return NewAgentJudge(new(agent.Agent), config, nil)
+			}},
+		{name: "NewDecisionJudge", criticality: critical, decision: true,
+			build: func(config *loomv1.JudgeConfig) (Judge, error) {
+				return NewDecisionJudge(decisionmock.New(), config, nil)
+			}},
+		{name: "NewDecisionJudgeFromConfig", criticality: critical, decision: true,
+			build: func(config *loomv1.JudgeConfig) (Judge, error) {
+				return NewDecisionJudgeFromConfig(config, nil, nil)
+			}},
+		{name: "NewJudgeFromConfig with an LLM judge", criticality: critical,
+			build: func(config *loomv1.JudgeConfig) (Judge, error) {
+				return NewJudgeFromConfig(&llmConfigTestProvider{name: "p", model: "m"}, config, nil)
+			}},
+		{name: "NewJudgeFromConfig with a decision judge", criticality: critical, decision: true,
+			build: func(config *loomv1.JudgeConfig) (Judge, error) {
+				return NewJudgeFromConfig(nil, config, nil)
+			}},
+		{name: "NewJudgeFromConfig with a screened judge", criticality: critical, decision: true,
+			build: func(config *loomv1.JudgeConfig) (Judge, error) {
+				return NewJudgeFromConfig(&llmConfigTestProvider{name: "p", model: "m"}, config, nil)
+			}},
+	}
+}
+
+// bareConfig is a judge config with none of the fields a constructor
+// defaults: no weight, no minimum passing score, no criticality.
+func bareConfig(decision bool) *loomv1.JudgeConfig {
+	config := &loomv1.JudgeConfig{Id: "bare-judge-id", Name: "bare-judge", Criteria: "is it right"}
+	if decision {
+		config.Type = loomv1.JudgeType_JUDGE_TYPE_DECISION
+		config.Decision = &loomv1.DecisionConfig{Provider: "mock"}
+	}
+	return config
+}
+
+// TestJudgeConstructors_DoNotChangeTheCallersConfig pins that a constructor
+// applies its defaults to its own copy of the config. The constructors used
+// to write the defaults into the config they were given. A caller that
+// builds judges from one stored config on several goroutines (the judge
+// service builds one for each evaluation) then had a data race on it.
+func TestJudgeConstructors_DoNotChangeTheCallersConfig(t *testing.T) {
+	t.Parallel()
+
+	for _, c := range constructorCases() {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			config := bareConfig(c.decision)
+			before := proto.Clone(config).(*loomv1.JudgeConfig)
+
+			judge, err := c.build(config)
+
+			require.NoError(t, err, "a config with no weight must build a judge")
+			assert.True(t, proto.Equal(before, config),
+				"the constructor must not write into the caller's config\nbefore: %v\nafter:  %v", before, config)
+
+			// The defaults are on the judge.
+			assert.Equal(t, 1.0, judge.Weight(), "the judge must have the default weight")
+			assert.Equal(t, c.criticality, judge.Criticality(), "the judge must have the default criticality")
+			require.NotNil(t, judge.Config(), "the judge must expose its config")
+			assert.Equal(t, int32(80), judge.Config().GetMinPassingScore(), "the judge's config must have the default minimum passing score")
+			assert.Equal(t, 1.0, judge.Config().GetWeight(), "the judge's config must have the default weight")
+			assert.NotSame(t, config, judge.Config(), "the judge must hold its own copy of the config")
+		})
+	}
+}
+
+// TestJudgeConstructors_ConcurrentUseOfOneConfig builds judges from one
+// config on several goroutines. Run with -race it fails when a constructor
+// writes into the config it was given.
+func TestJudgeConstructors_ConcurrentUseOfOneConfig(t *testing.T) {
+	t.Parallel()
+
+	const builders = 8
+	for _, c := range constructorCases() {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			config := bareConfig(c.decision)
+
+			start := make(chan struct{})
+			errs := make(chan error, builders)
+			var wg sync.WaitGroup
+			for i := 0; i < builders; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					_, err := c.build(config)
+					errs <- err
+				}()
+			}
+			close(start)
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				require.NoError(t, err, "every concurrent construction must succeed")
+			}
+		})
+	}
 }
