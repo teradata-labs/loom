@@ -16,7 +16,9 @@ package learning
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -774,4 +776,108 @@ func TestInitSelfImprovementSchema_UpgradeWhileWriteLockHeld(t *testing.T) {
 
 	require.NoError(t, InitSelfImprovementSchema(ctx, db, tracer), "the next open must succeed")
 	assert.Equal(t, len(sumColumns), countSumColumns(t, db), "the next open must add every column")
+}
+
+// schemaSpanName is the name of the span of InitSelfImprovementSchema.
+const schemaSpanName = "metaagent.learning.init_self_improvement_schema"
+
+// racingConnector opens connections that call before with every statement
+// they are about to execute. A test uses it to let another process get in
+// between the check for a column and its ALTER TABLE.
+type racingConnector struct {
+	drv    driver.Driver
+	dsn    string
+	before func(query string)
+}
+
+func (c *racingConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.drv.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &racingConn{Conn: conn, before: c.before}, nil
+}
+
+func (c *racingConnector) Driver() driver.Driver { return c.drv }
+
+type racingConn struct {
+	driver.Conn
+	before func(query string)
+}
+
+func (c *racingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	execer, ok := c.Conn.(driver.ExecerContext)
+	if !ok {
+		return nil, errors.New("racing connection: the wrapped driver has no ExecerContext")
+	}
+	c.before(query)
+	return execer.ExecContext(ctx, query, args)
+}
+
+// The trace of the schema step says how many columns the upgrade added, and
+// names a column that another process added between this process's check and
+// its ALTER TABLE.
+func TestInitSelfImprovementSchema_TracesTheColumnUpgrade(t *testing.T) {
+	const racedColumn = "total_latency_ms"
+
+	tests := []struct {
+		name string
+		// oldFile creates the file in the shape of an earlier version.
+		oldFile bool
+		// race lets another process add racedColumn first.
+		race       bool
+		wantAdded  int
+		wantEvents []string
+	}{
+		{name: "file of an earlier version", oldFile: true, wantAdded: len(sumColumns)},
+		{name: "file that has the columns", wantAdded: 0},
+		{
+			name:    "another process adds one column first",
+			oldFile: true, race: true,
+			wantAdded:  len(sumColumns) - 1,
+			wantEvents: []string{racedColumn},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "learning.db")
+			plain, err := sql.Open("sqlite3", path)
+			require.NoError(t, err, "open the file")
+			t.Cleanup(func() { _ = plain.Close() })
+			if tt.oldFile {
+				createFileBeforeSums(t, path)
+			} else {
+				require.NoError(t, InitSelfImprovementSchema(ctx, plain, observability.NewNoOpTracer()), "create the file")
+			}
+
+			db := sql.OpenDB(&racingConnector{drv: plain.Driver(), dsn: path, before: func(query string) {
+				if tt.race && strings.HasPrefix(query, "ALTER TABLE") && strings.Contains(query, " "+racedColumn+" ") {
+					_, err := plain.Exec(query)
+					require.NoError(t, err, "the other process adds the column")
+				}
+			}})
+			t.Cleanup(func() { _ = db.Close() })
+
+			tracer := observability.NewMockTracer()
+			require.NoError(t, InitSelfImprovementSchema(ctx, db, tracer), "open the file")
+			assert.Equal(t, len(sumColumns), countSumColumns(t, plain), "every column must be there once")
+
+			spans := tracer.GetSpansByName(schemaSpanName)
+			require.Len(t, spans, 1, "the schema step must have one span")
+			assert.Equal(t, observability.StatusOK, spans[0].Status.Code, "status of the schema span")
+			assert.Equal(t, tt.wantAdded, spans[0].Attributes["pattern_effectiveness_columns_added"],
+				"the span must say how many columns the upgrade added")
+
+			var events []string
+			for _, event := range spans[0].Events {
+				if event.Name == "pattern_effectiveness.column_added_by_another_process" {
+					assert.Contains(t, event.Attributes, "error", "the event must carry the ALTER TABLE error")
+					events = append(events, event.Attributes["column"].(string))
+				}
+			}
+			assert.ElementsMatch(t, tt.wantEvents, events, "columns that another process added first")
+		})
+	}
 }

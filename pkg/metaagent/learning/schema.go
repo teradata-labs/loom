@@ -60,7 +60,11 @@ const sumColumnsUpgradeHelp = "the table is from an earlier version of loom, and
 // The error is returned, not swallowed: the tracker cannot add to a row
 // without the columns. It carries sumColumnsUpgradeHelp, which says what to
 // do. The next open adds the columns that are still missing.
-func addPatternEffectivenessSumColumns(ctx context.Context, db *sql.DB) error {
+//
+// It returns the number of columns that this call added: 0 for a file that
+// has them. A column that another process added first is not counted; span
+// gets the event pattern_effectiveness.column_added_by_another_process for it.
+func addPatternEffectivenessSumColumns(ctx context.Context, db *sql.DB, span *observability.Span) (int, error) {
 	hasColumn := func(name string) (bool, error) {
 		var n int
 		err := db.QueryRowContext(ctx,
@@ -68,10 +72,11 @@ func addPatternEffectivenessSumColumns(ctx context.Context, db *sql.DB) error {
 		return n > 0, err
 	}
 
+	added := 0
 	for _, column := range patternEffectivenessSumColumns {
 		present, err := hasColumn(column.name)
 		if err != nil {
-			return fmt.Errorf("look for column %s: %w", column.name, err)
+			return added, fmt.Errorf("look for column %s: %w", column.name, err)
 		}
 		if present {
 			continue
@@ -79,14 +84,20 @@ func addPatternEffectivenessSumColumns(ctx context.Context, db *sql.DB) error {
 		if _, addErr := db.ExecContext(ctx, column.ddl); addErr != nil {
 			present, err := hasColumn(column.name)
 			if err != nil {
-				return fmt.Errorf("look for column %s: %w", column.name, err)
+				return added, fmt.Errorf("look for column %s: %w", column.name, err)
 			}
 			if !present {
-				return fmt.Errorf("add column %s: %w (%s)", column.name, addErr, sumColumnsUpgradeHelp)
+				return added, fmt.Errorf("add column %s: %w (%s)", column.name, addErr, sumColumnsUpgradeHelp)
 			}
+			span.AddEvent("pattern_effectiveness.column_added_by_another_process", map[string]interface{}{
+				"column": column.name,
+				"error":  addErr.Error(),
+			})
+			continue
 		}
+		added++
 	}
-	return nil
+	return added, nil
 }
 
 // InitSelfImprovementSchema creates database tables for self-improvement tracking.
@@ -243,7 +254,11 @@ func InitSelfImprovementSchema(ctx context.Context, db *sql.DB, tracer observabi
 		return fmt.Errorf("failed to initialize self-improvement schema: %w", err)
 	}
 
-	if err := addPatternEffectivenessSumColumns(ctx, db); err != nil {
+	// The span says whether this open upgraded the file: how many columns it
+	// added, also when the upgrade then failed.
+	columnsAdded, err := addPatternEffectivenessSumColumns(ctx, db, span)
+	span.SetAttribute("pattern_effectiveness_columns_added", columnsAdded)
+	if err != nil {
 		span.RecordError(err)
 		return fmt.Errorf("failed to upgrade pattern_effectiveness: %w", err)
 	}
