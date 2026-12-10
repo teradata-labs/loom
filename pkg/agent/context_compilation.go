@@ -806,21 +806,32 @@ func (sm *SegmentedMemory) ObservePromptTokens(actual int) {
 		zap.Float64("factor", sm.estimateCalibration))
 }
 
+// msgTokenCacheMax bounds msgTokenCache: past it the memo is dropped whole.
+const msgTokenCacheMax = 8192
+
+// contentTokensLocked returns tc's count of one message content, memoised by
+// the string in msgTokenCache. The arrival count (AddMessage), the estimate
+// (msgTokensLocked) and the L1 reporting recount (l1TokensLocked) all count
+// through it, so a string is tokenized once for the three. Must hold the
+// write lock.
+func (sm *SegmentedMemory) contentTokensLocked(tc *TokenCounter, content string) int {
+	if n, ok := sm.msgTokenCache[content]; ok {
+		return n
+	}
+	n := tc.CountTokens(content)
+	if sm.msgTokenCache == nil || len(sm.msgTokenCache) > msgTokenCacheMax {
+		// Bound: drop wholesale rather than grow unbounded.
+		sm.msgTokenCache = make(map[string]int)
+	}
+	sm.msgTokenCache[content] = n
+	return n
+}
+
 // msgTokensLocked returns one compiled message's token count, memoising the
 // (large) content tokenization by its rendered string. Tool-call bytes are small
 // and counted each time. Must hold lock.
 func (sm *SegmentedMemory) msgTokensLocked(tc *TokenCounter, m *Message) int {
-	n, ok := sm.msgTokenCache[m.Content]
-	if !ok {
-		n = tc.CountTokens(m.Content)
-		if sm.msgTokenCache == nil {
-			sm.msgTokenCache = make(map[string]int)
-		}
-		if len(sm.msgTokenCache) > 8192 { // bound: drop wholesale rather than grow unbounded
-			sm.msgTokenCache = make(map[string]int)
-		}
-		sm.msgTokenCache[m.Content] = n
-	}
+	n := sm.contentTokensLocked(tc, m.Content)
 	for _, tb := range m.ThinkingBlocks {
 		// Thinking rides the wire in-turn: text tokenized, signature ~4B/token.
 		n += tc.CountTokens(tb.Thinking) + len(tb.Signature)/4

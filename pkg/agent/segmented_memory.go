@@ -92,10 +92,13 @@ type SegmentedMemory struct {
 	kernelDirty        bool
 	l1Dirty            bool
 
-	// msgTokenCache memoises the tiktoken count of a rendered message content,
-	// so the compile-time estimate (§5.1) does not re-tokenize unchanged
-	// messages on every provider call. Keyed by the rendered string, so a stub,
-	// a whole row, and a folded form each cache separately.
+	// msgTokenCache memoises the tiktoken count of a message content, so that
+	// a string is tokenized once for all three counts of it: the reporting
+	// count at arrival (AddMessage), the compile-time estimate (§5.1) on every
+	// provider call, and the L1 reporting recount (l1TokensLocked) after a
+	// fold, a replaced step or a session load. Keyed by the string, so a stub,
+	// a whole row, and a folded form each cache separately. Read and written
+	// only through contentTokensLocked.
 	msgTokenCache map[string]int
 
 	// thinkingPrefix maps an assistant message's thinking blocks
@@ -437,8 +440,10 @@ func (sm *SegmentedMemory) AddMessage(ctx context.Context, msg Message) {
 	sm.contextMessages = append(sm.contextMessages, msg)
 	sm.arrivals++
 
-	// Incremental L1 token update (reporting only).
-	msgTokens := 10 + sm.tokenCounter.CountTokens(msg.Content) // 10 = message overhead
+	// Incremental L1 token update (reporting only). The content count goes
+	// through the memo, so the estimate and a later recount of L1 do not
+	// tokenize the row again.
+	msgTokens := 10 + sm.contentTokensLocked(sm.tokenCounter, msg.Content) // 10 = message overhead
 	if len(msg.ToolCalls) > 0 {
 		msgTokens += sm.tokenCounter.CountTokens(fmt.Sprintf("%v", msg.ToolCalls))
 	}
@@ -652,7 +657,7 @@ func (sm *SegmentedMemory) updateTokenCount() {
 	}
 
 	if sm.l1Dirty {
-		sm.cachedL1Tokens = sm.tokenCounter.EstimateMessagesTokens(sm.contextMessages)
+		sm.cachedL1Tokens = sm.l1TokensLocked()
 		sm.l1Dirty = false
 	}
 
@@ -669,7 +674,7 @@ func (sm *SegmentedMemory) updateTokenCount() {
 func (sm *SegmentedMemory) fullRecount() {
 	sm.cachedROMTokens = sm.tokenCounter.CountTokens(sm.romContent)
 	sm.recountKernel()
-	sm.cachedL1Tokens = sm.tokenCounter.EstimateMessagesTokens(sm.contextMessages)
+	sm.cachedL1Tokens = sm.l1TokensLocked()
 	sm.cachedL2Tokens = sm.tokenCounter.CountTokens(sm.summary.text)
 	sm.kernelDirty = false
 	sm.l1Dirty = false
@@ -680,6 +685,18 @@ func (sm *SegmentedMemory) fullRecount() {
 		sm.cachedL2Tokens
 
 	sm.tokenBudget.Set(sm.tokenCount)
+}
+
+// l1TokensLocked is the reporting count of L1: what EstimateMessagesTokens
+// gives for the rows, with each row's content counted through msgTokenCache.
+// updateTokenCount and fullRecount call it. A fold, a replaced step and a
+// session load recount all of L1, and before the memo each recount tokenized
+// every row again for a figure that nothing acts on. Must hold the write
+// lock.
+func (sm *SegmentedMemory) l1TokensLocked() int {
+	return sm.tokenCounter.estimateMessagesTokens(sm.contextMessages, func(content string) int {
+		return sm.contentTokensLocked(sm.tokenCounter, content)
+	})
 }
 
 // recountKernel derives the kernel token figure from the serialized bytes of
