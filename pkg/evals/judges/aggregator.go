@@ -92,7 +92,9 @@ func NewAggregator(config *AggregatorConfig) *Aggregator {
 // With no verdicts it returns metrics that carry only the strategy, and no
 // error: the orchestrator aggregates an empty set when every judge failed.
 // TotalCostUsd and TotalExecutionTimeMs are plain sums of what the verdicts
-// carry and are not checked.
+// carry and are not checked. A finite score outside 0-100 is not refused:
+// MinScore and MaxScore are the lowest and the highest score of the
+// verdicts, whatever their range.
 func (a *Aggregator) Aggregate(
 	verdicts []*loomv1.JudgeResult,
 	judges []Judge,
@@ -204,6 +206,14 @@ func formatNumber(value float64) string {
 	return strconv.FormatFloat(value, 'g', -1, 64)
 }
 
+// scoreSeeds returns the values that every strategy starts its minimum and
+// its maximum from: +Inf and -Inf, which the first verdict replaces. Each
+// strategy runs on at least one verdict (Aggregate returns before it for an
+// empty set), and checkFiniteScores would refuse a seed that was left.
+func scoreSeeds() (minScore, maxScore float64) {
+	return math.Inf(1), math.Inf(-1)
+}
+
 // isFinite reports whether value is neither NaN nor an infinity.
 func isFinite(value float64) bool {
 	return !math.IsNaN(value) && !math.IsInf(value, 0)
@@ -228,9 +238,12 @@ func (a *Aggregator) weightedAverage(verdicts []*loomv1.JudgeResult, judges []Ju
 	totalExecutionTime := int64(0)
 	totalCost := 0.0
 
-	// Calculate min/max scores
-	minScore := 100.0
-	maxScore := 0.0
+	// Calculate min/max scores. The seeds are the infinities, so the first
+	// verdict replaces both: a score outside 0-100, which only a Judge
+	// written in Go can return, is then reported as it is. Seeds of 100 and
+	// 0 gave a minimum of 100 for scores 120 and 110. Aggregate calls this
+	// with at least one verdict.
+	minScore, maxScore := scoreSeeds()
 
 	// Aggregate dimension scores
 	dimensionScoresSum := make(map[string]float64)
@@ -343,8 +356,7 @@ func (a *Aggregator) weightedAverage(verdicts []*loomv1.JudgeResult, judges []Ju
 func (a *Aggregator) allMustPass(verdicts []*loomv1.JudgeResult) *loomv1.AggregatedJudgeMetrics {
 	passCount := 0
 	avgScore := 0.0
-	minScore := 100.0
-	maxScore := 0.0
+	minScore, maxScore := scoreSeeds()
 	totalExecutionTime := int64(0)
 	totalCost := 0.0
 
@@ -384,8 +396,7 @@ func (a *Aggregator) allMustPass(verdicts []*loomv1.JudgeResult) *loomv1.Aggrega
 func (a *Aggregator) majorityPass(verdicts []*loomv1.JudgeResult) *loomv1.AggregatedJudgeMetrics {
 	passCount := 0
 	avgScore := 0.0
-	minScore := 100.0
-	maxScore := 0.0
+	minScore, maxScore := scoreSeeds()
 	totalExecutionTime := int64(0)
 	totalCost := 0.0
 
@@ -425,8 +436,7 @@ func (a *Aggregator) majorityPass(verdicts []*loomv1.JudgeResult) *loomv1.Aggreg
 func (a *Aggregator) anyPass(verdicts []*loomv1.JudgeResult) *loomv1.AggregatedJudgeMetrics {
 	passCount := 0
 	avgScore := 0.0
-	minScore := 100.0
-	maxScore := 0.0
+	minScore, maxScore := scoreSeeds()
 	totalExecutionTime := int64(0)
 	totalCost := 0.0
 
@@ -465,8 +475,7 @@ func (a *Aggregator) anyPass(verdicts []*loomv1.JudgeResult) *loomv1.AggregatedJ
 // minScore uses the minimum score across all judges.
 func (a *Aggregator) minScore(verdicts []*loomv1.JudgeResult, strategy loomv1.AggregationStrategy) *loomv1.AggregatedJudgeMetrics {
 	passCount := 0
-	minScore := 100.0
-	maxScore := 0.0
+	minScore, maxScore := scoreSeeds()
 	totalExecutionTime := int64(0)
 	totalCost := 0.0
 
@@ -502,8 +511,7 @@ func (a *Aggregator) minScore(verdicts []*loomv1.JudgeResult, strategy loomv1.Ag
 // maxScore uses the maximum score across all judges.
 func (a *Aggregator) maxScore(verdicts []*loomv1.JudgeResult, strategy loomv1.AggregationStrategy) *loomv1.AggregatedJudgeMetrics {
 	passCount := 0
-	minScore := 100.0
-	maxScore := 0.0
+	minScore, maxScore := scoreSeeds()
 	totalExecutionTime := int64(0)
 	totalCost := 0.0
 

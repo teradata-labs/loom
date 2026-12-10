@@ -421,6 +421,65 @@ func TestAggregator_FiniteScoresTooLargeToCombine(t *testing.T) {
 	}
 }
 
+// TestAggregator_MinAndMaxAreTheScoresOfTheVerdicts covers scores outside
+// 0-100. The judges that loom builds stay inside that range (the LLM judge
+// refuses a component outside it, the decision judge averages probabilities
+// that the decision router checks), and nothing checks the range of a
+// verdict from a Judge written in Go. The aggregator started its minimum at
+// 100 and its maximum at 0, so for scores 120 and 110 it reported a minimum
+// of 100, and for scores -5 and -20 a maximum of 0. Under MIN_SCORE and
+// MAX_SCORE that wrong figure was the final score.
+func TestAggregator_MinAndMaxAreTheScoresOfTheVerdicts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		scores  [2]float64
+		wantMin float64
+		wantMax float64
+	}{
+		{name: "inside 0-100", scores: [2]float64{90, 70}, wantMin: 70, wantMax: 90},
+		{name: "the ends of 0-100", scores: [2]float64{0, 100}, wantMin: 0, wantMax: 100},
+		{name: "both above 100", scores: [2]float64{120, 110}, wantMin: 110, wantMax: 120},
+		{name: "both below 0", scores: [2]float64{-5, -20}, wantMin: -20, wantMax: -5},
+		{name: "one on each side", scores: [2]float64{-5, 120}, wantMin: -5, wantMax: 120},
+		{name: "equal scores above 100", scores: [2]float64{150, 150}, wantMin: 150, wantMax: 150},
+	}
+
+	agg := NewAggregator(nil)
+	for _, tt := range tests {
+		for _, strategy := range allStrategies() {
+			t.Run(tt.name+"/"+strategy.String(), func(t *testing.T) {
+				t.Parallel()
+				got, err := agg.Aggregate(twoVerdicts(tt.scores[0], tt.scores[1]), twoJudges(1, 1), strategy)
+
+				require.NoError(t, err, "finite scores must aggregate")
+				// Exact: the minimum and the maximum are two of the inputs.
+				assert.Equal(t, tt.wantMin, got.MinScore, "the minimum must be the lowest score of the verdicts")
+				assert.Equal(t, tt.wantMax, got.MaxScore, "the maximum must be the highest score of the verdicts")
+				switch strategy {
+				case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MIN_SCORE:
+					assert.Equal(t, tt.wantMin, got.WeightedAverageScore, "MIN_SCORE reports the minimum as the final score")
+				case loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MAX_SCORE:
+					assert.Equal(t, tt.wantMax, got.WeightedAverageScore, "MAX_SCORE reports the maximum as the final score")
+				}
+			})
+		}
+	}
+
+	t.Run("one verdict", func(t *testing.T) {
+		t.Parallel()
+		for _, strategy := range allStrategies() {
+			got, err := agg.Aggregate(
+				[]*loomv1.JudgeResult{{JudgeId: "quality", JudgeName: "Quality Judge", Verdict: "PASS", OverallScore: 130}},
+				twoJudges(1, 1), strategy)
+			require.NoError(t, err, "one finite score must aggregate under %s", strategy)
+			assert.Equal(t, 130.0, got.MinScore, "with one verdict the minimum is its score (%s)", strategy)
+			assert.Equal(t, 130.0, got.MaxScore, "with one verdict the maximum is its score (%s)", strategy)
+		}
+	})
+}
+
 // TestAggregator_EmptyVerdictsNeverFail pins that no verdicts is not an
 // error for any strategy, with any judges: the orchestrator aggregates an
 // empty set when every judge failed.
@@ -470,6 +529,8 @@ func FuzzAggregate(f *testing.F) {
 		{5, 1, 1, -5, 120},
 		{6, 1, 1, 1e300, -1e300},
 		{7, 1, 1, 90, 70}, // not a strategy: weighted average
+		{5, 1, 1, 120, 110}, // minimum 100 before the seeds were fixed
+		{6, 1, 1, -5, -20},  // maximum 0 before the seeds were fixed
 	}
 	for _, s := range seeds {
 		f.Add(s.strategy, bits(s.w1), bits(s.w2), bits(s.s1), bits(s.s2))
@@ -529,6 +590,11 @@ func FuzzAggregate(f *testing.F) {
 		}
 		if !scoresFinite {
 			t.Fatalf("scores (%v, %v) are not finite and were accepted", s1, s2)
+		}
+		// The minimum and the maximum are the scores of the verdicts,
+		// whatever their range.
+		if got.MinScore != math.Min(s1, s2) || got.MaxScore != math.Max(s1, s2) {
+			t.Fatalf("strategy %v, scores (%v, %v): min %v, max %v", strategy, s1, s2, got.MinScore, got.MaxScore)
 		}
 		if !weighted {
 			return

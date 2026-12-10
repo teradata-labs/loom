@@ -752,7 +752,7 @@ func (a *Aggregator) Aggregate(verdicts []*loomv1.JudgeResult, judges []Judge, s
 | Every judge that returned a verdict has weight 0 | weighted average | `judgeweight.ErrInvalid` |
 | Finite scores so large that a sum of them is not finite | the strategies that add them | `judges.ErrInvalidVerdict` |
 
-No judge that Loom builds returns a score that is not finite: the LLM judge refuses a component outside 0-100, and the decision judge averages probabilities. A `Judge` written in Go can. `TotalCostUsd` and `TotalExecutionTimeMs` are plain sums and are not checked. The minimum and maximum start at 100 and 0, so they are wrong for a score outside 0-100; this is not checked.
+No judge that Loom builds returns a score that is not finite: the LLM judge refuses a component outside 0-100, and the decision judge averages probabilities. A `Judge` written in Go can. `TotalCostUsd` and `TotalExecutionTimeMs` are plain sums and are not checked. A finite score outside 0-100 is not refused; no judge that Loom builds returns one (the decision judge's probabilities are checked by `decision.CheckAnswers` in the decision router), and a `Judge` written in Go can. `MinScore` and `MaxScore` are the lowest and the highest score of the verdicts, whatever their range.
 
 The eval runner (`evals.Runner`) fails the test case when `Aggregate` refuses, with the refusal as the failure reason. Other errors of the judge step (for example a judge id that is not registered) are printed and do not fail the test case.
 
