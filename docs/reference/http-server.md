@@ -48,6 +48,29 @@ LoomService gRPC endpoints are available via HTTP/REST through the grpc-gateway.
 - `DELETE /v1/sessions/{session_id}` - Delete session
 - `POST /v1/weave:stream` - Stream agent execution (SSE)
 
+When a session is not already in memory, a storage load or authorization error
+stops the turn instead of starting a fresh conversation under that session ID.
+This changes previous fallback behavior during storage failures. Restore storage
+access before retrying; an unresolved parked approval remains pending.
+For Go integrations, `Memory.GetOrCreateSessionWithAgentChecked` and
+`Agent.CreateSessionChecked` return the storage error. The older pointer-returning
+methods log the failure and return `nil`. Custom `SessionStorage`
+implementations must return `(nil, nil)` or `agent.ErrSessionNotFound` for an
+absent or inaccessible session and return other errors for failed reads.
+SQLite and PostgreSQL use atomic insert-if-absent when creating a session; on
+a concurrent collision, Loom loads the existing session for the caller instead
+of overwriting it. Custom stores can implement `agent.AtomicSessionCreator`
+to provide the same guarantee. Stores without it retain the legacy upsert
+fallback, which is not safe against concurrent creation of the same ID.
+In PostgreSQL, a soft-deleted session retains its ID until purge; creation with
+that ID fails rather than implicitly restoring or replacing the deleted session.
+
+Project-session capability discovery, creation, lookup, project-qualified turns,
+and project-qualified recovery currently return `UNIMPLEMENTED` (HTTP 501).
+Do not fall back to legacy session
+creation when project lineage is required. Project-session schema is not
+initialized by default while this feature is unavailable.
+
 This is a subset; LoomService exposes 38 HTTP path patterns via gRPC-gateway. See `/swagger-ui` for the full LoomService API. (The generated OpenAPI spec is built from all annotated protos, so `/swagger-ui` also lists endpoints for services such as TaskService and SkillsImportService that are *not* HTTP-registered and are reachable over gRPC only.)
 
 #### List sessions (`GET /v1/sessions`)

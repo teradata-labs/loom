@@ -34,101 +34,108 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	LoomService_Weave_FullMethodName                       = "/loom.v1.LoomService/Weave"
-	LoomService_StreamWeave_FullMethodName                 = "/loom.v1.LoomService/StreamWeave"
-	LoomService_LoadPatterns_FullMethodName                = "/loom.v1.LoomService/LoadPatterns"
-	LoomService_ListPatterns_FullMethodName                = "/loom.v1.LoomService/ListPatterns"
-	LoomService_GetPattern_FullMethodName                  = "/loom.v1.LoomService/GetPattern"
-	LoomService_CreatePattern_FullMethodName               = "/loom.v1.LoomService/CreatePattern"
-	LoomService_StreamPatternUpdates_FullMethodName        = "/loom.v1.LoomService/StreamPatternUpdates"
-	LoomService_AnswerClarificationQuestion_FullMethodName = "/loom.v1.LoomService/AnswerClarificationQuestion"
-	LoomService_CreateSession_FullMethodName               = "/loom.v1.LoomService/CreateSession"
-	LoomService_GetSession_FullMethodName                  = "/loom.v1.LoomService/GetSession"
-	LoomService_ListSessions_FullMethodName                = "/loom.v1.LoomService/ListSessions"
-	LoomService_DeleteSession_FullMethodName               = "/loom.v1.LoomService/DeleteSession"
-	LoomService_ResumeSession_FullMethodName               = "/loom.v1.LoomService/ResumeSession"
-	LoomService_ResolveExecutionGap_FullMethodName         = "/loom.v1.LoomService/ResolveExecutionGap"
-	LoomService_SubscribeToSession_FullMethodName          = "/loom.v1.LoomService/SubscribeToSession"
-	LoomService_GetConversationHistory_FullMethodName      = "/loom.v1.LoomService/GetConversationHistory"
-	LoomService_CompactSession_FullMethodName              = "/loom.v1.LoomService/CompactSession"
-	LoomService_RegisterTool_FullMethodName                = "/loom.v1.LoomService/RegisterTool"
-	LoomService_ListTools_FullMethodName                   = "/loom.v1.LoomService/ListTools"
-	LoomService_GetTrace_FullMethodName                    = "/loom.v1.LoomService/GetTrace"
-	LoomService_GetHealth_FullMethodName                   = "/loom.v1.LoomService/GetHealth"
-	LoomService_GetServerConfig_FullMethodName             = "/loom.v1.LoomService/GetServerConfig"
-	LoomService_GetTLSStatus_FullMethodName                = "/loom.v1.LoomService/GetTLSStatus"
-	LoomService_RenewCertificate_FullMethodName            = "/loom.v1.LoomService/RenewCertificate"
-	LoomService_GetStorageStatus_FullMethodName            = "/loom.v1.LoomService/GetStorageStatus"
-	LoomService_RunMigration_FullMethodName                = "/loom.v1.LoomService/RunMigration"
-	LoomService_CreateAgentFromConfig_FullMethodName       = "/loom.v1.LoomService/CreateAgentFromConfig"
-	LoomService_ListAgents_FullMethodName                  = "/loom.v1.LoomService/ListAgents"
-	LoomService_GetAgent_FullMethodName                    = "/loom.v1.LoomService/GetAgent"
-	LoomService_StartAgent_FullMethodName                  = "/loom.v1.LoomService/StartAgent"
-	LoomService_StopAgent_FullMethodName                   = "/loom.v1.LoomService/StopAgent"
-	LoomService_DeleteAgent_FullMethodName                 = "/loom.v1.LoomService/DeleteAgent"
-	LoomService_ReloadAgent_FullMethodName                 = "/loom.v1.LoomService/ReloadAgent"
-	LoomService_SwitchModel_FullMethodName                 = "/loom.v1.LoomService/SwitchModel"
-	LoomService_ListAvailableModels_FullMethodName         = "/loom.v1.LoomService/ListAvailableModels"
-	LoomService_ListProviders_FullMethodName               = "/loom.v1.LoomService/ListProviders"
-	LoomService_ABTest_FullMethodName                      = "/loom.v1.LoomService/ABTest"
-	LoomService_RequestToolPermission_FullMethodName       = "/loom.v1.LoomService/RequestToolPermission"
-	LoomService_ListMCPServers_FullMethodName              = "/loom.v1.LoomService/ListMCPServers"
-	LoomService_GetMCPServer_FullMethodName                = "/loom.v1.LoomService/GetMCPServer"
-	LoomService_AddMCPServer_FullMethodName                = "/loom.v1.LoomService/AddMCPServer"
-	LoomService_UpdateMCPServer_FullMethodName             = "/loom.v1.LoomService/UpdateMCPServer"
-	LoomService_DeleteMCPServer_FullMethodName             = "/loom.v1.LoomService/DeleteMCPServer"
-	LoomService_RestartMCPServer_FullMethodName            = "/loom.v1.LoomService/RestartMCPServer"
-	LoomService_HealthCheckMCPServers_FullMethodName       = "/loom.v1.LoomService/HealthCheckMCPServers"
-	LoomService_TestMCPServerConnection_FullMethodName     = "/loom.v1.LoomService/TestMCPServerConnection"
-	LoomService_ListMCPServerTools_FullMethodName          = "/loom.v1.LoomService/ListMCPServerTools"
-	LoomService_ExecuteWorkflow_FullMethodName             = "/loom.v1.LoomService/ExecuteWorkflow"
-	LoomService_StreamWorkflow_FullMethodName              = "/loom.v1.LoomService/StreamWorkflow"
-	LoomService_GetWorkflowExecution_FullMethodName        = "/loom.v1.LoomService/GetWorkflowExecution"
-	LoomService_ListWorkflowExecutions_FullMethodName      = "/loom.v1.LoomService/ListWorkflowExecutions"
-	LoomService_ListWorkflows_FullMethodName               = "/loom.v1.LoomService/ListWorkflows"
-	LoomService_ScheduleWorkflow_FullMethodName            = "/loom.v1.LoomService/ScheduleWorkflow"
-	LoomService_UpdateScheduledWorkflow_FullMethodName     = "/loom.v1.LoomService/UpdateScheduledWorkflow"
-	LoomService_GetScheduledWorkflow_FullMethodName        = "/loom.v1.LoomService/GetScheduledWorkflow"
-	LoomService_ListScheduledWorkflows_FullMethodName      = "/loom.v1.LoomService/ListScheduledWorkflows"
-	LoomService_DeleteScheduledWorkflow_FullMethodName     = "/loom.v1.LoomService/DeleteScheduledWorkflow"
-	LoomService_TriggerScheduledWorkflow_FullMethodName    = "/loom.v1.LoomService/TriggerScheduledWorkflow"
-	LoomService_PauseSchedule_FullMethodName               = "/loom.v1.LoomService/PauseSchedule"
-	LoomService_ResumeSchedule_FullMethodName              = "/loom.v1.LoomService/ResumeSchedule"
-	LoomService_GetScheduleHistory_FullMethodName          = "/loom.v1.LoomService/GetScheduleHistory"
-	LoomService_CancelScheduledExecution_FullMethodName    = "/loom.v1.LoomService/CancelScheduledExecution"
-	LoomService_Publish_FullMethodName                     = "/loom.v1.LoomService/Publish"
-	LoomService_Subscribe_FullMethodName                   = "/loom.v1.LoomService/Subscribe"
-	LoomService_Unsubscribe_FullMethodName                 = "/loom.v1.LoomService/Unsubscribe"
-	LoomService_ListTopics_FullMethodName                  = "/loom.v1.LoomService/ListTopics"
-	LoomService_GetTopicStats_FullMethodName               = "/loom.v1.LoomService/GetTopicStats"
-	LoomService_SendAsync_FullMethodName                   = "/loom.v1.LoomService/SendAsync"
-	LoomService_SendAndReceive_FullMethodName              = "/loom.v1.LoomService/SendAndReceive"
-	LoomService_PutSharedMemory_FullMethodName             = "/loom.v1.LoomService/PutSharedMemory"
-	LoomService_GetSharedMemory_FullMethodName             = "/loom.v1.LoomService/GetSharedMemory"
-	LoomService_DeleteSharedMemory_FullMethodName          = "/loom.v1.LoomService/DeleteSharedMemory"
-	LoomService_WatchSharedMemory_FullMethodName           = "/loom.v1.LoomService/WatchSharedMemory"
-	LoomService_ListSharedMemoryKeys_FullMethodName        = "/loom.v1.LoomService/ListSharedMemoryKeys"
-	LoomService_GetSharedMemoryStats_FullMethodName        = "/loom.v1.LoomService/GetSharedMemoryStats"
-	LoomService_ListArtifacts_FullMethodName               = "/loom.v1.LoomService/ListArtifacts"
-	LoomService_GetArtifact_FullMethodName                 = "/loom.v1.LoomService/GetArtifact"
-	LoomService_UploadArtifact_FullMethodName              = "/loom.v1.LoomService/UploadArtifact"
-	LoomService_DeleteArtifact_FullMethodName              = "/loom.v1.LoomService/DeleteArtifact"
-	LoomService_SearchArtifacts_FullMethodName             = "/loom.v1.LoomService/SearchArtifacts"
-	LoomService_GetArtifactContent_FullMethodName          = "/loom.v1.LoomService/GetArtifactContent"
-	LoomService_GetArtifactStats_FullMethodName            = "/loom.v1.LoomService/GetArtifactStats"
-	LoomService_ListUIApps_FullMethodName                  = "/loom.v1.LoomService/ListUIApps"
-	LoomService_GetUIApp_FullMethodName                    = "/loom.v1.LoomService/GetUIApp"
-	LoomService_CreateUIApp_FullMethodName                 = "/loom.v1.LoomService/CreateUIApp"
-	LoomService_UpdateUIApp_FullMethodName                 = "/loom.v1.LoomService/UpdateUIApp"
-	LoomService_DeleteUIApp_FullMethodName                 = "/loom.v1.LoomService/DeleteUIApp"
-	LoomService_ListLuaScripts_FullMethodName              = "/loom.v1.LoomService/ListLuaScripts"
-	LoomService_GetLuaScript_FullMethodName                = "/loom.v1.LoomService/GetLuaScript"
-	LoomService_SaveLuaScript_FullMethodName               = "/loom.v1.LoomService/SaveLuaScript"
-	LoomService_DeleteLuaScript_FullMethodName             = "/loom.v1.LoomService/DeleteLuaScript"
-	LoomService_ListComponentTypes_FullMethodName          = "/loom.v1.LoomService/ListComponentTypes"
-	LoomService_ListAgentPresets_FullMethodName            = "/loom.v1.LoomService/ListAgentPresets"
-	LoomService_ListWorkflowTemplates_FullMethodName       = "/loom.v1.LoomService/ListWorkflowTemplates"
-	LoomService_CreateWorkflowFromTemplate_FullMethodName  = "/loom.v1.LoomService/CreateWorkflowFromTemplate"
+	LoomService_Weave_FullMethodName                         = "/loom.v1.LoomService/Weave"
+	LoomService_StreamWeave_FullMethodName                   = "/loom.v1.LoomService/StreamWeave"
+	LoomService_LoadPatterns_FullMethodName                  = "/loom.v1.LoomService/LoadPatterns"
+	LoomService_ListPatterns_FullMethodName                  = "/loom.v1.LoomService/ListPatterns"
+	LoomService_GetPattern_FullMethodName                    = "/loom.v1.LoomService/GetPattern"
+	LoomService_CreatePattern_FullMethodName                 = "/loom.v1.LoomService/CreatePattern"
+	LoomService_StreamPatternUpdates_FullMethodName          = "/loom.v1.LoomService/StreamPatternUpdates"
+	LoomService_AnswerClarificationQuestion_FullMethodName   = "/loom.v1.LoomService/AnswerClarificationQuestion"
+	LoomService_CreateSession_FullMethodName                 = "/loom.v1.LoomService/CreateSession"
+	LoomService_GetProjectSessionCapabilities_FullMethodName = "/loom.v1.LoomService/GetProjectSessionCapabilities"
+	LoomService_CreateProjectSession_FullMethodName          = "/loom.v1.LoomService/CreateProjectSession"
+	LoomService_GetProjectSession_FullMethodName             = "/loom.v1.LoomService/GetProjectSession"
+	LoomService_ProjectWeave_FullMethodName                  = "/loom.v1.LoomService/ProjectWeave"
+	LoomService_StreamProjectWeave_FullMethodName            = "/loom.v1.LoomService/StreamProjectWeave"
+	LoomService_ProjectResumeSession_FullMethodName          = "/loom.v1.LoomService/ProjectResumeSession"
+	LoomService_ProjectResolveExecutionGap_FullMethodName    = "/loom.v1.LoomService/ProjectResolveExecutionGap"
+	LoomService_GetSession_FullMethodName                    = "/loom.v1.LoomService/GetSession"
+	LoomService_ListSessions_FullMethodName                  = "/loom.v1.LoomService/ListSessions"
+	LoomService_DeleteSession_FullMethodName                 = "/loom.v1.LoomService/DeleteSession"
+	LoomService_ResumeSession_FullMethodName                 = "/loom.v1.LoomService/ResumeSession"
+	LoomService_ResolveExecutionGap_FullMethodName           = "/loom.v1.LoomService/ResolveExecutionGap"
+	LoomService_SubscribeToSession_FullMethodName            = "/loom.v1.LoomService/SubscribeToSession"
+	LoomService_GetConversationHistory_FullMethodName        = "/loom.v1.LoomService/GetConversationHistory"
+	LoomService_CompactSession_FullMethodName                = "/loom.v1.LoomService/CompactSession"
+	LoomService_RegisterTool_FullMethodName                  = "/loom.v1.LoomService/RegisterTool"
+	LoomService_ListTools_FullMethodName                     = "/loom.v1.LoomService/ListTools"
+	LoomService_GetTrace_FullMethodName                      = "/loom.v1.LoomService/GetTrace"
+	LoomService_GetHealth_FullMethodName                     = "/loom.v1.LoomService/GetHealth"
+	LoomService_GetServerConfig_FullMethodName               = "/loom.v1.LoomService/GetServerConfig"
+	LoomService_GetTLSStatus_FullMethodName                  = "/loom.v1.LoomService/GetTLSStatus"
+	LoomService_RenewCertificate_FullMethodName              = "/loom.v1.LoomService/RenewCertificate"
+	LoomService_GetStorageStatus_FullMethodName              = "/loom.v1.LoomService/GetStorageStatus"
+	LoomService_RunMigration_FullMethodName                  = "/loom.v1.LoomService/RunMigration"
+	LoomService_CreateAgentFromConfig_FullMethodName         = "/loom.v1.LoomService/CreateAgentFromConfig"
+	LoomService_ListAgents_FullMethodName                    = "/loom.v1.LoomService/ListAgents"
+	LoomService_GetAgent_FullMethodName                      = "/loom.v1.LoomService/GetAgent"
+	LoomService_StartAgent_FullMethodName                    = "/loom.v1.LoomService/StartAgent"
+	LoomService_StopAgent_FullMethodName                     = "/loom.v1.LoomService/StopAgent"
+	LoomService_DeleteAgent_FullMethodName                   = "/loom.v1.LoomService/DeleteAgent"
+	LoomService_ReloadAgent_FullMethodName                   = "/loom.v1.LoomService/ReloadAgent"
+	LoomService_SwitchModel_FullMethodName                   = "/loom.v1.LoomService/SwitchModel"
+	LoomService_ListAvailableModels_FullMethodName           = "/loom.v1.LoomService/ListAvailableModels"
+	LoomService_ListProviders_FullMethodName                 = "/loom.v1.LoomService/ListProviders"
+	LoomService_ABTest_FullMethodName                        = "/loom.v1.LoomService/ABTest"
+	LoomService_RequestToolPermission_FullMethodName         = "/loom.v1.LoomService/RequestToolPermission"
+	LoomService_ListMCPServers_FullMethodName                = "/loom.v1.LoomService/ListMCPServers"
+	LoomService_GetMCPServer_FullMethodName                  = "/loom.v1.LoomService/GetMCPServer"
+	LoomService_AddMCPServer_FullMethodName                  = "/loom.v1.LoomService/AddMCPServer"
+	LoomService_UpdateMCPServer_FullMethodName               = "/loom.v1.LoomService/UpdateMCPServer"
+	LoomService_DeleteMCPServer_FullMethodName               = "/loom.v1.LoomService/DeleteMCPServer"
+	LoomService_RestartMCPServer_FullMethodName              = "/loom.v1.LoomService/RestartMCPServer"
+	LoomService_HealthCheckMCPServers_FullMethodName         = "/loom.v1.LoomService/HealthCheckMCPServers"
+	LoomService_TestMCPServerConnection_FullMethodName       = "/loom.v1.LoomService/TestMCPServerConnection"
+	LoomService_ListMCPServerTools_FullMethodName            = "/loom.v1.LoomService/ListMCPServerTools"
+	LoomService_ExecuteWorkflow_FullMethodName               = "/loom.v1.LoomService/ExecuteWorkflow"
+	LoomService_StreamWorkflow_FullMethodName                = "/loom.v1.LoomService/StreamWorkflow"
+	LoomService_GetWorkflowExecution_FullMethodName          = "/loom.v1.LoomService/GetWorkflowExecution"
+	LoomService_ListWorkflowExecutions_FullMethodName        = "/loom.v1.LoomService/ListWorkflowExecutions"
+	LoomService_ListWorkflows_FullMethodName                 = "/loom.v1.LoomService/ListWorkflows"
+	LoomService_ScheduleWorkflow_FullMethodName              = "/loom.v1.LoomService/ScheduleWorkflow"
+	LoomService_UpdateScheduledWorkflow_FullMethodName       = "/loom.v1.LoomService/UpdateScheduledWorkflow"
+	LoomService_GetScheduledWorkflow_FullMethodName          = "/loom.v1.LoomService/GetScheduledWorkflow"
+	LoomService_ListScheduledWorkflows_FullMethodName        = "/loom.v1.LoomService/ListScheduledWorkflows"
+	LoomService_DeleteScheduledWorkflow_FullMethodName       = "/loom.v1.LoomService/DeleteScheduledWorkflow"
+	LoomService_TriggerScheduledWorkflow_FullMethodName      = "/loom.v1.LoomService/TriggerScheduledWorkflow"
+	LoomService_PauseSchedule_FullMethodName                 = "/loom.v1.LoomService/PauseSchedule"
+	LoomService_ResumeSchedule_FullMethodName                = "/loom.v1.LoomService/ResumeSchedule"
+	LoomService_GetScheduleHistory_FullMethodName            = "/loom.v1.LoomService/GetScheduleHistory"
+	LoomService_CancelScheduledExecution_FullMethodName      = "/loom.v1.LoomService/CancelScheduledExecution"
+	LoomService_Publish_FullMethodName                       = "/loom.v1.LoomService/Publish"
+	LoomService_Subscribe_FullMethodName                     = "/loom.v1.LoomService/Subscribe"
+	LoomService_Unsubscribe_FullMethodName                   = "/loom.v1.LoomService/Unsubscribe"
+	LoomService_ListTopics_FullMethodName                    = "/loom.v1.LoomService/ListTopics"
+	LoomService_GetTopicStats_FullMethodName                 = "/loom.v1.LoomService/GetTopicStats"
+	LoomService_SendAsync_FullMethodName                     = "/loom.v1.LoomService/SendAsync"
+	LoomService_SendAndReceive_FullMethodName                = "/loom.v1.LoomService/SendAndReceive"
+	LoomService_PutSharedMemory_FullMethodName               = "/loom.v1.LoomService/PutSharedMemory"
+	LoomService_GetSharedMemory_FullMethodName               = "/loom.v1.LoomService/GetSharedMemory"
+	LoomService_DeleteSharedMemory_FullMethodName            = "/loom.v1.LoomService/DeleteSharedMemory"
+	LoomService_WatchSharedMemory_FullMethodName             = "/loom.v1.LoomService/WatchSharedMemory"
+	LoomService_ListSharedMemoryKeys_FullMethodName          = "/loom.v1.LoomService/ListSharedMemoryKeys"
+	LoomService_GetSharedMemoryStats_FullMethodName          = "/loom.v1.LoomService/GetSharedMemoryStats"
+	LoomService_ListArtifacts_FullMethodName                 = "/loom.v1.LoomService/ListArtifacts"
+	LoomService_GetArtifact_FullMethodName                   = "/loom.v1.LoomService/GetArtifact"
+	LoomService_UploadArtifact_FullMethodName                = "/loom.v1.LoomService/UploadArtifact"
+	LoomService_DeleteArtifact_FullMethodName                = "/loom.v1.LoomService/DeleteArtifact"
+	LoomService_SearchArtifacts_FullMethodName               = "/loom.v1.LoomService/SearchArtifacts"
+	LoomService_GetArtifactContent_FullMethodName            = "/loom.v1.LoomService/GetArtifactContent"
+	LoomService_GetArtifactStats_FullMethodName              = "/loom.v1.LoomService/GetArtifactStats"
+	LoomService_ListUIApps_FullMethodName                    = "/loom.v1.LoomService/ListUIApps"
+	LoomService_GetUIApp_FullMethodName                      = "/loom.v1.LoomService/GetUIApp"
+	LoomService_CreateUIApp_FullMethodName                   = "/loom.v1.LoomService/CreateUIApp"
+	LoomService_UpdateUIApp_FullMethodName                   = "/loom.v1.LoomService/UpdateUIApp"
+	LoomService_DeleteUIApp_FullMethodName                   = "/loom.v1.LoomService/DeleteUIApp"
+	LoomService_ListLuaScripts_FullMethodName                = "/loom.v1.LoomService/ListLuaScripts"
+	LoomService_GetLuaScript_FullMethodName                  = "/loom.v1.LoomService/GetLuaScript"
+	LoomService_SaveLuaScript_FullMethodName                 = "/loom.v1.LoomService/SaveLuaScript"
+	LoomService_DeleteLuaScript_FullMethodName               = "/loom.v1.LoomService/DeleteLuaScript"
+	LoomService_ListComponentTypes_FullMethodName            = "/loom.v1.LoomService/ListComponentTypes"
+	LoomService_ListAgentPresets_FullMethodName              = "/loom.v1.LoomService/ListAgentPresets"
+	LoomService_ListWorkflowTemplates_FullMethodName         = "/loom.v1.LoomService/ListWorkflowTemplates"
+	LoomService_CreateWorkflowFromTemplate_FullMethodName    = "/loom.v1.LoomService/CreateWorkflowFromTemplate"
 )
 
 // LoomServiceClient is the client API for LoomService service.
@@ -159,6 +166,20 @@ type LoomServiceClient interface {
 	AnswerClarificationQuestion(ctx context.Context, in *AnswerClarificationRequest, opts ...grpc.CallOption) (*AnswerClarificationResponse, error)
 	// CreateSession creates a new conversation session.
 	CreateSession(ctx context.Context, in *CreateSessionRequest, opts ...grpc.CallOption) (*Session, error)
+	// GetProjectSessionCapabilities reports support and the durable store identity.
+	GetProjectSessionCapabilities(ctx context.Context, in *GetProjectSessionCapabilitiesRequest, opts ...grpc.CallOption) (*ProjectSessionCapabilities, error)
+	// CreateProjectSession creates or reconciles a project-scoped session.
+	CreateProjectSession(ctx context.Context, in *CreateProjectSessionRequest, opts ...grpc.CallOption) (*ProjectSession, error)
+	// GetProjectSession retrieves recorded creation details from the specified store.
+	GetProjectSession(ctx context.Context, in *GetProjectSessionRequest, opts ...grpc.CallOption) (*ProjectSession, error)
+	// ProjectWeave runs a turn only after verifying its recorded project lineage.
+	ProjectWeave(ctx context.Context, in *ProjectWeaveRequest, opts ...grpc.CallOption) (*WeaveResponse, error)
+	// StreamProjectWeave streams a project-qualified turn.
+	StreamProjectWeave(ctx context.Context, in *ProjectWeaveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WeaveProgress], error)
+	// ProjectResumeSession resumes a recorded project turn.
+	ProjectResumeSession(ctx context.Context, in *ProjectResumeSessionRequest, opts ...grpc.CallOption) (*ResumeSessionResponse, error)
+	// ProjectResolveExecutionGap records a resolution for a project turn.
+	ProjectResolveExecutionGap(ctx context.Context, in *ProjectResolveExecutionGapRequest, opts ...grpc.CallOption) (*ResolveExecutionGapResponse, error)
 	// GetSession retrieves session details.
 	GetSession(ctx context.Context, in *GetSessionRequest, opts ...grpc.CallOption) (*Session, error)
 	// ListSessions lists all sessions with optional filtering.
@@ -509,6 +530,85 @@ func (c *loomServiceClient) CreateSession(ctx context.Context, in *CreateSession
 	return out, nil
 }
 
+func (c *loomServiceClient) GetProjectSessionCapabilities(ctx context.Context, in *GetProjectSessionCapabilitiesRequest, opts ...grpc.CallOption) (*ProjectSessionCapabilities, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProjectSessionCapabilities)
+	err := c.cc.Invoke(ctx, LoomService_GetProjectSessionCapabilities_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) CreateProjectSession(ctx context.Context, in *CreateProjectSessionRequest, opts ...grpc.CallOption) (*ProjectSession, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProjectSession)
+	err := c.cc.Invoke(ctx, LoomService_CreateProjectSession_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) GetProjectSession(ctx context.Context, in *GetProjectSessionRequest, opts ...grpc.CallOption) (*ProjectSession, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProjectSession)
+	err := c.cc.Invoke(ctx, LoomService_GetProjectSession_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) ProjectWeave(ctx context.Context, in *ProjectWeaveRequest, opts ...grpc.CallOption) (*WeaveResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(WeaveResponse)
+	err := c.cc.Invoke(ctx, LoomService_ProjectWeave_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) StreamProjectWeave(ctx context.Context, in *ProjectWeaveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WeaveProgress], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[2], LoomService_StreamProjectWeave_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ProjectWeaveRequest, WeaveProgress]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type LoomService_StreamProjectWeaveClient = grpc.ServerStreamingClient[WeaveProgress]
+
+func (c *loomServiceClient) ProjectResumeSession(ctx context.Context, in *ProjectResumeSessionRequest, opts ...grpc.CallOption) (*ResumeSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResumeSessionResponse)
+	err := c.cc.Invoke(ctx, LoomService_ProjectResumeSession_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) ProjectResolveExecutionGap(ctx context.Context, in *ProjectResolveExecutionGapRequest, opts ...grpc.CallOption) (*ResolveExecutionGapResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResolveExecutionGapResponse)
+	err := c.cc.Invoke(ctx, LoomService_ProjectResolveExecutionGap_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *loomServiceClient) GetSession(ctx context.Context, in *GetSessionRequest, opts ...grpc.CallOption) (*Session, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Session)
@@ -561,7 +661,7 @@ func (c *loomServiceClient) ResolveExecutionGap(ctx context.Context, in *Resolve
 
 func (c *loomServiceClient) SubscribeToSession(ctx context.Context, in *SubscribeToSessionRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SessionUpdate], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[2], LoomService_SubscribeToSession_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[3], LoomService_SubscribeToSession_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -790,7 +890,7 @@ func (c *loomServiceClient) ListProviders(ctx context.Context, in *ListProviders
 
 func (c *loomServiceClient) ABTest(ctx context.Context, in *ABTestRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ABTestEvent], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[3], LoomService_ABTest_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[4], LoomService_ABTest_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -919,7 +1019,7 @@ func (c *loomServiceClient) ExecuteWorkflow(ctx context.Context, in *ExecuteWork
 
 func (c *loomServiceClient) StreamWorkflow(ctx context.Context, in *ExecuteWorkflowRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WorkflowProgress], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[4], LoomService_StreamWorkflow_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[5], LoomService_StreamWorkflow_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1078,7 +1178,7 @@ func (c *loomServiceClient) Publish(ctx context.Context, in *PublishRequest, opt
 
 func (c *loomServiceClient) Subscribe(ctx context.Context, in *SubscribeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[BusMessage], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[5], LoomService_Subscribe_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[6], LoomService_Subscribe_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1177,7 +1277,7 @@ func (c *loomServiceClient) DeleteSharedMemory(ctx context.Context, in *DeleteSh
 
 func (c *loomServiceClient) WatchSharedMemory(ctx context.Context, in *WatchSharedMemoryRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SharedMemoryValue], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[6], LoomService_WatchSharedMemory_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &LoomService_ServiceDesc.Streams[7], LoomService_WatchSharedMemory_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1442,6 +1542,20 @@ type LoomServiceServer interface {
 	AnswerClarificationQuestion(context.Context, *AnswerClarificationRequest) (*AnswerClarificationResponse, error)
 	// CreateSession creates a new conversation session.
 	CreateSession(context.Context, *CreateSessionRequest) (*Session, error)
+	// GetProjectSessionCapabilities reports support and the durable store identity.
+	GetProjectSessionCapabilities(context.Context, *GetProjectSessionCapabilitiesRequest) (*ProjectSessionCapabilities, error)
+	// CreateProjectSession creates or reconciles a project-scoped session.
+	CreateProjectSession(context.Context, *CreateProjectSessionRequest) (*ProjectSession, error)
+	// GetProjectSession retrieves recorded creation details from the specified store.
+	GetProjectSession(context.Context, *GetProjectSessionRequest) (*ProjectSession, error)
+	// ProjectWeave runs a turn only after verifying its recorded project lineage.
+	ProjectWeave(context.Context, *ProjectWeaveRequest) (*WeaveResponse, error)
+	// StreamProjectWeave streams a project-qualified turn.
+	StreamProjectWeave(*ProjectWeaveRequest, grpc.ServerStreamingServer[WeaveProgress]) error
+	// ProjectResumeSession resumes a recorded project turn.
+	ProjectResumeSession(context.Context, *ProjectResumeSessionRequest) (*ResumeSessionResponse, error)
+	// ProjectResolveExecutionGap records a resolution for a project turn.
+	ProjectResolveExecutionGap(context.Context, *ProjectResolveExecutionGapRequest) (*ResolveExecutionGapResponse, error)
 	// GetSession retrieves session details.
 	GetSession(context.Context, *GetSessionRequest) (*Session, error)
 	// ListSessions lists all sessions with optional filtering.
@@ -1710,6 +1824,27 @@ func (UnimplementedLoomServiceServer) AnswerClarificationQuestion(context.Contex
 }
 func (UnimplementedLoomServiceServer) CreateSession(context.Context, *CreateSessionRequest) (*Session, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateSession not implemented")
+}
+func (UnimplementedLoomServiceServer) GetProjectSessionCapabilities(context.Context, *GetProjectSessionCapabilitiesRequest) (*ProjectSessionCapabilities, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetProjectSessionCapabilities not implemented")
+}
+func (UnimplementedLoomServiceServer) CreateProjectSession(context.Context, *CreateProjectSessionRequest) (*ProjectSession, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateProjectSession not implemented")
+}
+func (UnimplementedLoomServiceServer) GetProjectSession(context.Context, *GetProjectSessionRequest) (*ProjectSession, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetProjectSession not implemented")
+}
+func (UnimplementedLoomServiceServer) ProjectWeave(context.Context, *ProjectWeaveRequest) (*WeaveResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ProjectWeave not implemented")
+}
+func (UnimplementedLoomServiceServer) StreamProjectWeave(*ProjectWeaveRequest, grpc.ServerStreamingServer[WeaveProgress]) error {
+	return status.Error(codes.Unimplemented, "method StreamProjectWeave not implemented")
+}
+func (UnimplementedLoomServiceServer) ProjectResumeSession(context.Context, *ProjectResumeSessionRequest) (*ResumeSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ProjectResumeSession not implemented")
+}
+func (UnimplementedLoomServiceServer) ProjectResolveExecutionGap(context.Context, *ProjectResolveExecutionGapRequest) (*ResolveExecutionGapResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ProjectResolveExecutionGap not implemented")
 }
 func (UnimplementedLoomServiceServer) GetSession(context.Context, *GetSessionRequest) (*Session, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSession not implemented")
@@ -2134,6 +2269,125 @@ func _LoomService_CreateSession_Handler(srv interface{}, ctx context.Context, de
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(LoomServiceServer).CreateSession(ctx, req.(*CreateSessionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_GetProjectSessionCapabilities_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetProjectSessionCapabilitiesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).GetProjectSessionCapabilities(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_GetProjectSessionCapabilities_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).GetProjectSessionCapabilities(ctx, req.(*GetProjectSessionCapabilitiesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_CreateProjectSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateProjectSessionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).CreateProjectSession(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_CreateProjectSession_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).CreateProjectSession(ctx, req.(*CreateProjectSessionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_GetProjectSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetProjectSessionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).GetProjectSession(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_GetProjectSession_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).GetProjectSession(ctx, req.(*GetProjectSessionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_ProjectWeave_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ProjectWeaveRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).ProjectWeave(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_ProjectWeave_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).ProjectWeave(ctx, req.(*ProjectWeaveRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_StreamProjectWeave_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ProjectWeaveRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(LoomServiceServer).StreamProjectWeave(m, &grpc.GenericServerStream[ProjectWeaveRequest, WeaveProgress]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type LoomService_StreamProjectWeaveServer = grpc.ServerStreamingServer[WeaveProgress]
+
+func _LoomService_ProjectResumeSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ProjectResumeSessionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).ProjectResumeSession(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_ProjectResumeSession_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).ProjectResumeSession(ctx, req.(*ProjectResumeSessionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_ProjectResolveExecutionGap_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ProjectResolveExecutionGapRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).ProjectResolveExecutionGap(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_ProjectResolveExecutionGap_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).ProjectResolveExecutionGap(ctx, req.(*ProjectResolveExecutionGapRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3687,6 +3941,30 @@ var LoomService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _LoomService_CreateSession_Handler,
 		},
 		{
+			MethodName: "GetProjectSessionCapabilities",
+			Handler:    _LoomService_GetProjectSessionCapabilities_Handler,
+		},
+		{
+			MethodName: "CreateProjectSession",
+			Handler:    _LoomService_CreateProjectSession_Handler,
+		},
+		{
+			MethodName: "GetProjectSession",
+			Handler:    _LoomService_GetProjectSession_Handler,
+		},
+		{
+			MethodName: "ProjectWeave",
+			Handler:    _LoomService_ProjectWeave_Handler,
+		},
+		{
+			MethodName: "ProjectResumeSession",
+			Handler:    _LoomService_ProjectResumeSession_Handler,
+		},
+		{
+			MethodName: "ProjectResolveExecutionGap",
+			Handler:    _LoomService_ProjectResolveExecutionGap_Handler,
+		},
+		{
 			MethodName: "GetSession",
 			Handler:    _LoomService_GetSession_Handler,
 		},
@@ -4020,6 +4298,11 @@ var LoomService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "StreamPatternUpdates",
 			Handler:       _LoomService_StreamPatternUpdates_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "StreamProjectWeave",
+			Handler:       _LoomService_StreamProjectWeave_Handler,
 			ServerStreams: true,
 		},
 		{

@@ -178,7 +178,10 @@ func (a *Agent) CompactSession(ctx context.Context, sessionID string, opts Compa
 			span.SetAttribute("compaction.tokens_after", res.TokensAfter)
 		}()
 	}
-	sess := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	sess, err := a.memory.getOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	if err != nil {
+		return CompactResult{}, err
+	}
 
 	ctx, release, err := a.holdSessionLease(ctx, sessionID)
 	if err != nil {

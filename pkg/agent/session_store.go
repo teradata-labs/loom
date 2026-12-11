@@ -549,6 +549,16 @@ func (s *SessionStore) initSchema() error {
 
 // SaveSession persists a session to the database.
 func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error {
+	_, err := s.saveSession(ctx, session, false)
+	return err
+}
+
+// CreateSessionIfAbsent inserts without modifying an existing session.
+func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error) {
+	return s.saveSession(ctx, session, true)
+}
+
+func (s *SessionStore) saveSession(ctx context.Context, session *Session, createOnly bool) (bool, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "session_store.save_session")
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("session_id", session.ID)
@@ -559,7 +569,7 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 	if err != nil {
 		s.mu.Unlock()
 		span.RecordError(err)
-		return fmt.Errorf("failed to marshal context: %w", err)
+		return false, fmt.Errorf("failed to marshal context: %w", err)
 	}
 
 	// The upsert is ownership-guarded: a conflicting row belonging to a
@@ -578,6 +588,13 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 			total_tokens = excluded.total_tokens
 		WHERE sessions.user_id = excluded.user_id
 	`
+	if createOnly {
+		query = `
+			INSERT INTO sessions (id, name, agent_id, parent_session_id, context_json, created_at, updated_at, total_cost_usd, total_tokens, user_id, incarnation)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO NOTHING
+		`
+	}
 
 	// Handle NULL for empty optional fields (SQLite compatibility)
 	var sessionName, agentID, parentSessionID interface{}
@@ -602,7 +619,7 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 		owner = types.DefaultUserID
 	}
 
-	_, err = s.db.ExecContext(ctx, query,
+	result, err := s.db.ExecContext(ctx, query,
 		session.ID,
 		sessionName,
 		agentID,
@@ -619,7 +636,17 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 
 	if err != nil {
 		span.RecordError(err)
-		return fmt.Errorf("failed to save session: %w", err)
+		return false, fmt.Errorf("failed to save session: %w", err)
+	}
+	if createOnly {
+		n, err := result.RowsAffected()
+		if err != nil {
+			span.RecordError(err)
+			return false, fmt.Errorf("check session creation: %w", err)
+		}
+		if n == 0 {
+			return false, nil
+		}
 	}
 
 	if err := artifacts.SyncSessionArtifactMetadata(ctx, session); err != nil {
@@ -629,7 +656,7 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 
 	span.SetAttribute("cost_usd", fmt.Sprintf("%.4f", session.TotalCostUSD))
 	span.SetAttribute("total_tokens", fmt.Sprintf("%d", session.TotalTokens))
-	return nil
+	return true, nil
 }
 
 // LoadSession loads a session from the database.
@@ -683,7 +710,7 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Sess
 
 	if err == sql.ErrNoRows {
 		span.SetAttribute("found", "false")
-		return nil, fmt.Errorf("session not found: %s", sessionID)
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	}
 	if err != nil {
 		span.RecordError(err)
@@ -718,6 +745,14 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Sess
 // the session's MAX(turn); every other site stamps MAX(turn) unchanged. The
 // derived seq (messages.id) and turn are stamped back onto msg.
 func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool) error {
+	return s.saveMessage(ctx, sessionID, msg, turnStart, nil)
+}
+
+func (s *SessionStore) SaveProjectTurnMessage(ctx context.Context, sessionID string, msg *Message, parentContext string) error {
+	return s.saveMessage(ctx, sessionID, msg, true, &parentContext)
+}
+
+func (s *SessionStore) saveMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool, parentContext *string) error {
 	ctx, span := s.tracer.StartSpan(ctx, "session_store.save_message")
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("session_id", sessionID)
@@ -805,7 +840,21 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 			(SELECT COALESCE(MAX(turn), 0) + ? FROM messages WHERE session_id = ?))
 	`
 
-	res, err := s.db.ExecContext(ctx, query,
+	var tx *sql.Tx
+	var db interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+		QueryRowContext(context.Context, string, ...any) *sql.Row
+	} = s.db
+	if parentContext != nil {
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin project turn transaction: %w", err)
+		}
+		defer tx.Rollback()
+		db = tx
+	}
+	res, err := db.ExecContext(ctx, query,
 		sessionID,
 		msg.Role,
 		msg.Content,
@@ -848,11 +897,21 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 		return fmt.Errorf("failed to read message seq: %w", err)
 	}
 	var turn int64
-	if err := s.db.QueryRowContext(ctx, "SELECT turn FROM messages WHERE id = ?", seq).Scan(&turn); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT turn FROM messages WHERE id = ?", seq).Scan(&turn); err != nil {
 		span.RecordError(err)
 		return fmt.Errorf("failed to read message turn: %w", err)
 	}
-	msg.ID = fmt.Sprintf("%d", seq)
+	messageID := fmt.Sprintf("%d", seq)
+	if parentContext != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO memory_snapshots (session_id, snapshot_type, content, token_count, created_at)
+			VALUES (?, ?, ?, ?, ?)`, sessionID, projectParentSnapshotType(messageID), *parentContext, tokenFigure(len(*parentContext)), time.Now().Unix()); err != nil {
+			return fmt.Errorf("save project turn parent context: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit project turn: %w", err)
+		}
+	}
+	msg.ID = messageID
 	msg.Turn = turn
 
 	span.SetAttribute("tokens", fmt.Sprintf("%d", msg.TokenCount))
@@ -1410,13 +1469,14 @@ func (s *SessionStore) LoadMessagesFromParentSession(ctx context.Context, sessio
 		       session_context, agent_id, timestamp, token_count, cost_usd,
 		       input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, turn
 		FROM messages
-		WHERE session_id = ? AND folded = 0
+		WHERE session_id = ? AND (folded = 0 OR ?)
 		AND session_context IN ('coordinator', 'shared')
 		AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id AND user_id = ?)
-		ORDER BY timestamp ASC
+		ORDER BY CASE WHEN ? THEN id END ASC, CASE WHEN NOT ? THEN timestamp END ASC
 	`
 
-	rows, err := s.db.QueryContext(ctx, query, parentSessionID.String, storeUserID(ctx))
+	_, scoped := ProjectExecution(ctx)
+	rows, err := s.db.QueryContext(ctx, query, parentSessionID.String, scoped, storeUserID(ctx), scoped, scoped)
 	if err != nil {
 		span.RecordError(err)
 		return nil, fmt.Errorf("failed to query parent messages: %w", err)

@@ -382,7 +382,6 @@ type AgentConfig struct {
 	//   - "TD" or "teradata": Load Teradata SQL guidance (embedded TD.rom)
 	//   - "auto": Auto-detect based on backend configuration (default)
 	//   - "": No ROM (empty system prompt only)
-	//
 	// If not specified, defaults to "auto" which detects ROM from backend path
 	Rom string `protobuf:"bytes,10,opt,name=rom,proto3" json:"rom,omitempty"`
 	// Automatic finding extraction configuration

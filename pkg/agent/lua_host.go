@@ -207,6 +207,14 @@ func (h *luaHost) CallTool(ctx context.Context, name string, args map[string]any
 		span.SetAttribute("lua.decision", res.Decision)
 		return res, nil
 	}
+	if err := h.agent.authorizeProjectTool(ctx, tool.Name()); err != nil {
+		span.SetAttribute("lua.decision", "deny")
+		return &luasandbox.CallResult{
+			OK:       false,
+			Error:    &luasandbox.CallError{Code: luasandbox.CodePermissionDenied, Message: err.Error()},
+			Decision: "deny",
+		}, nil
+	}
 
 	// An approval granted for the run_lua call itself never covers the calls
 	// the script makes.

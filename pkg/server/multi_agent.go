@@ -999,11 +999,14 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	if req.Query == "" {
 		return nil, status.Error(codes.InvalidArgument, "query is required")
 	}
+	if err := agent.AuthorizeProjectExecution(ctx, s.sessionStore, req.GetSessionId()); err != nil {
+		return nil, wrapAgentError(err)
+	}
 
 	// Idempotency dedupe (MCP 2026-07-28, D1): a re-issued request carrying
 	// the same key joins the original run instead of executing the turn twice.
 	if key := incomingIdempotencyKey(ctx); key != "" {
-		scope := dedupeScope(postgres.UserIDFromContext(ctx), key)
+		scope := weaveTurnDedupeKey(ctx, dedupeScope(postgres.UserIDFromContext(ctx), key))
 		entry, isOwner, admitted := s.weaveDedupe.begin(scope)
 		switch {
 		case !admitted:
@@ -1074,6 +1077,9 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 		if err != nil {
 			return nil, err
 		}
+		if err := ag.AuthorizeProjectExecution(ctx, req.GetSessionId()); err != nil {
+			return nil, wrapAgentError(err)
+		}
 	}
 
 	// Get or create session
@@ -1129,10 +1135,12 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	}
 
 	// Spawn workflow sub-agents if this is a workflow coordinator
-	if err := s.spawnWorkflowSubAgents(ctx, ag, agentID, sessionID); err != nil {
-		s.logger.Warn("Failed to spawn workflow sub-agents (workflow may run with limited functionality)",
-			zap.String("workflow", agentID),
-			zap.Error(err))
+	if _, scoped := agent.ProjectExecution(ctx); !scoped {
+		if err := s.spawnWorkflowSubAgents(ctx, ag, agentID, sessionID); err != nil {
+			s.logger.Warn("Failed to spawn workflow sub-agents (workflow may run with limited functionality)",
+				zap.String("workflow", agentID),
+				zap.Error(err))
+		}
 	}
 
 	// Start a trace span for the Weave operation if tracer is configured
@@ -1219,6 +1227,9 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	if req.Query == "" {
 		return status.Error(codes.InvalidArgument, "query cannot be empty")
 	}
+	if err := agent.AuthorizeProjectExecution(stream.Context(), s.sessionStore, req.GetSessionId()); err != nil {
+		return wrapAgentError(err)
+	}
 
 	// Idempotency dedupe (MCP 2026-07-28, D1): duplicates join the original
 	// run and receive only its terminal result as one COMPLETED event —
@@ -1226,7 +1237,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	// deleted. dedupeFinal is set at the completion site below.
 	var dedupeFinal *loomv1.WeaveResponse
 	if key := incomingIdempotencyKey(stream.Context()); key != "" {
-		scope := dedupeScope(postgres.UserIDFromContext(stream.Context()), key)
+		scope := weaveTurnDedupeKey(stream.Context(), dedupeScope(postgres.UserIDFromContext(stream.Context()), key))
 		entry, isOwner, admitted := s.weaveDedupe.begin(scope)
 		switch {
 		case !admitted:
@@ -1309,6 +1320,9 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		if err != nil {
 			return err
 		}
+		if err := ag.AuthorizeProjectExecution(stream.Context(), req.GetSessionId()); err != nil {
+			return wrapAgentError(err)
+		}
 	}
 
 	// Generate session ID if not provided
@@ -1356,10 +1370,12 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	}
 
 	// Spawn workflow sub-agents if this is a workflow coordinator
-	if err := s.spawnWorkflowSubAgents(stream.Context(), ag, resolvedAgentID, sessionID); err != nil {
-		s.logger.Warn("Failed to spawn workflow sub-agents (workflow may run with limited functionality)",
-			zap.String("workflow", resolvedAgentID),
-			zap.Error(err))
+	if _, scoped := agent.ProjectExecution(stream.Context()); !scoped {
+		if err := s.spawnWorkflowSubAgents(stream.Context(), ag, resolvedAgentID, sessionID); err != nil {
+			s.logger.Warn("Failed to spawn workflow sub-agents (workflow may run with limited functionality)",
+				zap.String("workflow", resolvedAgentID),
+				zap.Error(err))
+		}
 	}
 
 	// NOTE: We do NOT deregister the coordinator here because:
@@ -1562,7 +1578,11 @@ func (s *MultiAgentServer) agentDisplayName(agentID string) string {
 // SQLite deployment the identity is empty and the context behaves exactly like
 // context.Background().
 func turnIdentityContext(ctx context.Context) context.Context {
-	return postgres.ContextWithUserID(context.Background(), postgres.UserIDFromContext(ctx))
+	detached := postgres.ContextWithUserID(context.Background(), postgres.UserIDFromContext(ctx))
+	if record, ok := agent.ProjectExecution(ctx); ok {
+		detached = agent.WithProjectExecution(detached, record)
+	}
+	return detached
 }
 
 func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinatorAgent *agent.Agent, coordinatorID, sessionID string) error {
@@ -3294,7 +3314,10 @@ func (s *MultiAgentServer) CreateSession(ctx context.Context, req *loomv1.Create
 	sessionID := GenerateSessionID()
 
 	// Create session without sending a message to the LLM
-	session := ag.CreateSession(ctx, sessionID, req.GetName())
+	session, err := ag.CreateSessionChecked(ctx, sessionID, req.GetName())
+	if err != nil {
+		return nil, wrapAgentError(err)
+	}
 
 	// Propagate user ID into the in-memory session so that GetSession and
 	// ListSessions can enforce per-user isolation without a store round-trip.
@@ -3411,12 +3434,6 @@ func (s *MultiAgentServer) DeleteSession(ctx context.Context, req *loomv1.Delete
 		return nil, status.Error(codes.NotFound, "session not found")
 	}
 
-	if err := artifacts.CompleteSessionArtifactMetadata(req.SessionId); err != nil {
-		s.logger.Warn("session artifact metadata completion failed",
-			zap.String("session_id", req.SessionId),
-			zap.Error(err))
-	}
-
 	// NOTE: the lookup above runs under RLock and the delete below under a
 	// separate Lock, so two concurrent DeleteSession calls for the same id can
 	// both pass the lookup and reach here. The downstream operations
@@ -3424,20 +3441,25 @@ func (s *MultiAgentServer) DeleteSession(ctx context.Context, req *loomv1.Delete
 	// are safe to repeat; the only visible effect is that the losing call also
 	// returns Success rather than NotFound.
 	s.mu.Lock()
+	if s.sessionStore != nil {
+		if err := s.sessionStore.DeleteSession(ctx, req.SessionId); err != nil {
+			s.mu.Unlock()
+			return nil, status.Errorf(codes.Internal, "delete session: %v", err)
+		}
+	}
 	if deleteAgent != nil {
 		if _, ok := deleteAgent.GetSession(req.SessionId); ok {
 			deleteAgent.DeleteSession(req.SessionId)
 		}
 	}
 	s.cleanupSpawnedAgentsByParent(req.SessionId)
-	if s.sessionStore != nil {
-		if err := s.sessionStore.DeleteSession(ctx, req.SessionId); err != nil {
-			s.logger.Warn("failed to delete session from persistent store",
-				zap.String("session_id", req.SessionId),
-				zap.Error(err))
-		}
-	}
 	s.mu.Unlock()
+
+	if err := artifacts.CompleteSessionArtifactMetadata(req.SessionId); err != nil {
+		s.logger.Warn("session artifact metadata completion failed",
+			zap.String("session_id", req.SessionId),
+			zap.Error(err))
+	}
 
 	return &loomv1.DeleteSessionResponse{
 		Success: true,

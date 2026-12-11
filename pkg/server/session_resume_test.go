@@ -207,6 +207,44 @@ func TestResumeSessionRPC_GapThenResolveThenResume(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "no gap is left to resolve")
 }
 
+func TestScopedRecoveryGapThenResolveThenResume(t *testing.T) {
+	stores := newResumeStores(t)
+	ctx := context.Background()
+	store, ok := stores.sessions.(*agent.SessionStore)
+	require.True(t, ok)
+	require.NoError(t, store.InitializeProjectSessions(ctx))
+	id, err := store.ProjectSessionStoreID(ctx)
+	require.NoError(t, err)
+	record := agent.ProjectSessionRecord{StoreID: id, SessionID: "scoped-gap", ProjectID: "project", AgentID: "resume-agent"}
+	_, err = store.CreateProjectSession(ctx, record)
+	require.NoError(t, err)
+	message := agent.Message{Role: "user", Content: "probe it", Timestamp: time.Now()}
+	require.NoError(t, store.SaveProjectTurnMessage(ctx, record.SessionID, &message, "parent snapshot"))
+	calls := []llmtypes.ToolCall{{ID: "call-1", Name: "probe", Input: map[string]interface{}{}}}
+	require.NoError(t, store.SaveMessage(ctx, record.SessionID, &agent.Message{Role: "assistant", ToolCalls: calls, Timestamp: time.Now()}, false))
+	llmResult, err := json.Marshal(agent.LLMResponse{ToolCalls: calls})
+	require.NoError(t, err)
+	require.NoError(t, stores.log.RecordResult(ctx, record.SessionID, 0, 0, eventlog.EventLLMCallResult, "", llmResult))
+	require.NoError(t, stores.log.RecordIntent(ctx, record.SessionID, 0, 0, eventlog.EventToolCallIntent, "call-1", []byte(`{"tool_name":"probe","input":{}}`)))
+	probe := &resumeProbeTool{}
+	srv := stores.server(t, stores.agent(&resumeLLM{}, probe))
+	scope := &loomv1.ProjectExecutionScope{StoreId: id, SessionId: record.SessionID, PathSessionId: record.SessionID, ProjectId: record.ProjectID}
+	scoped, err := srv.projectRecoveryContext(ctx, scope, record.SessionID)
+	require.NoError(t, err)
+	resp, err := srv.ResumeSession(scoped, &loomv1.ResumeSessionRequest{SessionId: record.SessionID})
+	require.NoError(t, err)
+	require.Equal(t, loomv1.ResumeSessionOutcome_RESUME_SESSION_OUTCOME_EXECUTION_GAP, resp.GetOutcome())
+	require.Zero(t, probe.calls.Load())
+	_, err = srv.ResolveExecutionGap(scoped, &loomv1.ResolveExecutionGapRequest{
+		SessionId: record.SessionID, Outcome: loomv1.ExecutionGapOutcome_EXECUTION_GAP_OUTCOME_SUCCEEDED, ResultJson: `{"rows":3}`,
+	})
+	require.NoError(t, err)
+	resp, err = srv.ResumeSession(scoped, &loomv1.ResumeSessionRequest{SessionId: record.SessionID})
+	require.NoError(t, err)
+	require.Equal(t, loomv1.ResumeSessionOutcome_RESUME_SESSION_OUTCOME_RESUMED, resp.GetOutcome())
+	require.Zero(t, probe.calls.Load())
+}
+
 func TestResumeSessionRPC_Refusals(t *testing.T) {
 	stores := newResumeStores(t)
 	ctx := context.Background()

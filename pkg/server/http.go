@@ -6,11 +6,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,6 +29,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // CORSConfig holds CORS configuration
@@ -131,6 +134,19 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 
 	// SSE endpoint for streaming (custom handler)
 	rootMux.HandleFunc("/v1/weave:stream", h.handleStreamWeaveSSE)
+	rootMux.HandleFunc("/v1/project-sessions/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ":streamWeave") {
+			h.handleStreamProjectWeaveSSE(w, r)
+			return
+		}
+		if r.Method == http.MethodPost && projectSessionsUnavailable() == nil {
+			if err := validateProjectGatewayBody(r); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 
 	// UI Apps browser endpoint
 	if h.appHTMLProvider != nil {
@@ -157,6 +173,55 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 		return fmt.Errorf("HTTP server failed: %w", err)
 	}
 
+	return nil
+}
+
+// validateProjectGatewayBody checks a supplied body path before the gateway
+// replaces that field with the URL path.
+func validateProjectGatewayBody(r *http.Request) error {
+	var action string
+	for _, candidate := range []string{":weave", ":resume", ":resolveExecutionGap"} {
+		if strings.HasSuffix(r.URL.Path, candidate) {
+			action = candidate
+			break
+		}
+	}
+	if action == "" {
+		return nil
+	}
+	pathID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/project-sessions/"), action)
+	if pathID == "" || strings.Contains(pathID, "/") {
+		return fmt.Errorf("invalid project session path")
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return fmt.Errorf("read project request: %w", err)
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var bodyPath string
+	switch action {
+	case ":weave":
+		var req loomv1.ProjectWeaveRequest
+		if err := protojson.Unmarshal(body, &req); err != nil {
+			return fmt.Errorf("invalid project request: %w", err)
+		}
+		bodyPath = req.GetPathSessionId()
+	case ":resume":
+		var req loomv1.ProjectResumeSessionRequest
+		if err := protojson.Unmarshal(body, &req); err != nil {
+			return fmt.Errorf("invalid project request: %w", err)
+		}
+		bodyPath = req.GetScope().GetPathSessionId()
+	case ":resolveExecutionGap":
+		var req loomv1.ProjectResolveExecutionGapRequest
+		if err := protojson.Unmarshal(body, &req); err != nil {
+			return fmt.Errorf("invalid project request: %w", err)
+		}
+		bodyPath = req.GetScope().GetPathSessionId()
+	}
+	if bodyPath != "" && bodyPath != pathID {
+		return fmt.Errorf("project session path does not match request body")
+	}
 	return nil
 }
 
@@ -325,7 +390,41 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 		http.Error(w, fmt.Sprintf("Invalid request: %v", err), http.StatusBadRequest)
 		return
 	}
+	h.serveWeaveSSE(w, r, func(stream *sseStreamWrapper) error {
+		return h.grpcServer.StreamWeave(&req, stream)
+	})
+}
 
+func (h *HTTPServer) handleStreamProjectWeaveSSE(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := projectSessionsUnavailable(); err != nil {
+		http.Error(w, err.Error(), http.StatusNotImplemented)
+		return
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/project-sessions/"), ":streamWeave")
+	if id == "" || strings.Contains(id, "/") {
+		http.Error(w, "Invalid session ID", http.StatusBadRequest)
+		return
+	}
+	var req loomv1.ProjectWeaveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, fmt.Sprintf("Invalid request: %v", err), http.StatusBadRequest)
+		return
+	}
+	if req.PathSessionId != "" && req.PathSessionId != id {
+		http.Error(w, "Session IDs do not match", http.StatusBadRequest)
+		return
+	}
+	req.PathSessionId = id
+	h.serveWeaveSSE(w, r, func(stream *sseStreamWrapper) error {
+		return h.grpcServer.StreamProjectWeave(&req, stream)
+	})
+}
+
+func (h *HTTPServer) serveWeaveSSE(w http.ResponseWriter, r *http.Request, run func(*sseStreamWrapper) error) {
 	// Set SSE headers
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -384,7 +483,7 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 	}()
 
 	// Execute StreamWeave
-	if err := h.grpcServer.StreamWeave(&req, stream); err != nil {
+	if err := run(stream); err != nil {
 		if isClientCanceled(err) {
 			// The client disconnected or cancelled the request (e.g. closed the
 			// tab/EventSource, navigated away, or hit a client-side timeout).

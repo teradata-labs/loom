@@ -2082,7 +2082,10 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	span.AddEvent("conversation.started", startedEvent)
 
 	// Get or create session with agent metadata for proper ReferenceStore namespacing
-	session := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	session, err := a.memory.getOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	if err != nil {
+		return nil, err
+	}
 
 	// With an event log, one process at a time drives a session's loop
 	// (session_lease.go): a concurrent turn or crash resume would otherwise
@@ -2110,6 +2113,10 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 		})
 		return nil, err
 	}
+	ctx, err = a.withProjectParentContext(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
 
 	// Nothing is rewritten at the previous turn's end: every row renders the
 	// same bytes on every call, and the fold is the only thing that changes
@@ -2130,13 +2137,17 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// in the Timestamp field; per-turn temporal grounding ("today", "this month")
 	// is restored by rendering that Timestamp into the compiled view only
 	// (renderLocked), never into the stored body.
-	userMsg, _ := a.appendMessage(ctx, session, Message{
+	userMsg, persistErr := a.appendMessageChecked(ctx, session, Message{
 		Role:          "user",
 		Content:       userMessage,
 		ContentBlocks: p.contentBlocks,
 		AgentID:       a.GetID(), // Track which agent received this message
 		Timestamp:     time.Now(),
 	}, true)
+	if _, scoped := ProjectExecution(ctx); scoped && persistErr != nil {
+		a.memory.DeleteSession(sessionID)
+		return nil, fmt.Errorf("persist project turn: %w", persistErr)
+	}
 
 	// A leading slash command is the user activating a skill. It runs here,
 	// after their message is on the record and before the model reads the
@@ -2460,6 +2471,11 @@ func (a *Agent) observePromptUsage(session *Session, u Usage) {
 // then the same bytes, so nothing is ever cut, stubbed or re-rendered later —
 // the context only grows, and the fold is the only thing that changes it.
 func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message, turnStart bool) (Message, bool) {
+	msg, err := a.appendMessageChecked(ctx, session, msg, turnStart)
+	return msg, err == nil
+}
+
+func (a *Agent) appendMessageChecked(ctx context.Context, session *Session, msg Message, turnStart bool) (Message, error) {
 	// A new turn frees the last turn's whole results: they are held for the
 	// turn that produced them only.
 	if turnStart && a.memory != nil {
@@ -2509,13 +2525,15 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 	}
 	msg.Turn = t
 
-	persisted := true
-	if err := a.memory.PersistMessage(ctx, session.ID, &msg, turnStart); err != nil {
-		persisted = false
+	persistErr := a.memory.PersistMessage(ctx, session.ID, &msg, turnStart)
+	if persistErr != nil {
 		zap.L().Warn("Failed to persist message",
 			zap.String("session_id", session.ID),
 			zap.String("role", msg.Role),
-			zap.Error(err))
+			zap.Error(persistErr))
+		if _, scoped := ProjectExecution(ctx); scoped && turnStart {
+			return msg, persistErr
+		}
 	}
 
 	if whole != "" {
@@ -2524,7 +2542,7 @@ func (a *Agent) appendMessage(ctx context.Context, session *Session, msg Message
 	}
 
 	session.AddMessage(ctx, msg)
-	return msg, persisted
+	return msg, persistErr
 }
 
 // toolNameOf is the tool a result answers: the call with this id on the
@@ -2856,6 +2874,7 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 	// head of the request and miss the prompt cache on every call. A resumed
 	// turn recalls again, since nothing of it was stored.
 	memoryNote := a.graphMemoryNote(ctx, session)
+	parentNote, _ := ctx.Value(projectParentContextKey{}).(string)
 
 	// Extract the incoming user message only after recall, in parallel with the LLM
 	// call. A resume has no new user message, so it must not extract again.
@@ -2913,7 +2932,7 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		// exactly the high-pressure moment) and never persisted. Each budget
 		// reminder is sent once per turn, on the first call that crosses its
 		// threshold (TurnReminder): its count is the one at that call.
-		reminders := []TurnReminder{{Kind: ReminderGraphMemory, Text: memoryNote}}
+		reminders := []TurnReminder{{Kind: ReminderGraphMemory, Text: memoryNote}, {Kind: ReminderParentContext, Text: parentNote}}
 		if session.SegmentedMem != nil {
 			// Check tool execution reminder
 			toolReminder := buildSoftReminder(toolExecutionCount, a.config.MaxToolExecutions)
@@ -3608,7 +3627,7 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 	// If we hit max turns/executions, make one final LLM call to synthesize results
 	// This ensures the agent provides meaningful output instead of a generic error message
 	emitProgress(ctx, StageSynthesis, 90, "Synthesizing tool execution results", "")
-	return a.synthesizeFinalResponse(ctx, session, memoryNote, turnCount, toolExecutionCount, allToolExecutions, turnUsage, turnCalls)
+	return a.synthesizeFinalResponse(ctx, session, memoryNote, parentNote, turnCount, toolExecutionCount, allToolExecutions, turnUsage, turnCalls)
 }
 
 // batchState carries the loop-level state the per-call dispatch body reads
@@ -4131,7 +4150,7 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 // conversation loop exhausts its turn/execution budget, so the agent yields
 // meaningful output instead of a generic limit error. Moved verbatim from
 // the loop tail when the batch body was extracted into dispatchOneCall.
-func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, memoryNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int) (*Response, error) {
+func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, memoryNote, parentNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int) (*Response, error) {
 	// Add a synthesis request to the conversation
 	// Include explicit format instructions since they may have been compressed in context
 	synthesisPrompt := "You must provide your final answer NOW with whatever information you have gathered so far. Summarize your findings: what actions were taken, what results were produced, and any remaining steps the user would need to complete manually. Be concise and actionable. You MUST respond with text — do not return an empty response."
@@ -4149,7 +4168,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, memoryNot
 	segMem, _ := session.SegmentedMem.(*SegmentedMemory)
 	if segMem != nil {
 		a.setAdvertisedTools(segMem, nil)
-		segMem.SetTransientTail(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote})
+		segMem.SetTransientTail(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote}, TurnReminder{Kind: ReminderParentContext, Text: parentNote})
 	}
 	// The loop ends here when the last step used up the tool budget, so this
 	// send can carry that step's results: the same check as a loop send.
@@ -4158,10 +4177,10 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, memoryNot
 	// no-op then, and pins it here when the loop never sent it.
 	synthesisMessages := func() []Message {
 		if segMem != nil {
-			segMem.PinTurnNotes(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote})
+			segMem.PinTurnNotes(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote}, TurnReminder{Kind: ReminderParentContext, Text: parentNote})
 			return session.GetMessages()
 		}
-		return withSystemReminder(session.GetMessages(), memoryNote)
+		return withSystemReminder(session.GetMessages(), memoryNote, parentNote)
 	}
 	finalResp, err := a.chatWithRetry(ctx, synthesisMessages(), nil)
 	if err != nil && errors.Is(err, llm.ErrContextTooLong) && segMem != nil {
@@ -4420,6 +4439,9 @@ func (e *toolBreakerOpenError) Unwrap() error { return e.cause }
 // concurrent request. A caller that runs calls concurrently must do so only
 // for calls it knows are independent.
 func (a *Agent) runTool(ctx Context, toolName string, input map[string]interface{}, sessionID string) (*shuttle.Result, error) {
+	if err := a.authorizeProjectTool(ctx, toolName); err != nil {
+		return nil, err
+	}
 	var result *shuttle.Result
 	var err error
 
@@ -4437,12 +4459,20 @@ func (a *Agent) runTool(ctx Context, toolName string, input map[string]interface
 		key:     "agent_id",
 		val:     a.config.Name,
 	}
+	execute := func() (*shuttle.Result, error) {
+		if _, scoped := ProjectExecution(ctx); scoped {
+			return a.executor.ExecuteGuarded(ctxWithAgent, toolName, input, func(tool shuttle.Tool) error {
+				return a.authorizeProjectTool(ctx, tool.Name())
+			})
+		}
+		return a.executor.Execute(ctxWithAgent, toolName, input)
+	}
 
 	// Execute with circuit breaker if enabled
 	if a.circuitBreakers != nil {
 		breaker := a.circuitBreakers.GetBreaker(a.executor.CanonicalToolName(toolName))
 		cbErr := breaker.Execute(func() error {
-			result, err = a.executor.Execute(ctxWithAgent, toolName, input)
+			result, err = execute()
 			return err
 		})
 
@@ -4452,7 +4482,7 @@ func (a *Agent) runTool(ctx Context, toolName string, input map[string]interface
 		}
 	} else {
 		// No circuit breaker - execute directly
-		result, err = a.executor.Execute(ctxWithAgent, toolName, input)
+		result, err = execute()
 	}
 
 	return result, err
@@ -5326,17 +5356,32 @@ func (a *Agent) ClearAllSessions() {
 // ctx carries user identity for RLS-scoped storage access.
 // name is an optional human-readable session name.
 func (a *Agent) CreateSession(ctx context.Context, sessionID, name string) *Session {
+	session, err := a.CreateSessionChecked(ctx, sessionID, name)
+	if err != nil {
+		zap.L().Error("failed to create session", zap.String("session_id", sessionID), zap.Error(err))
+	}
+	return session
+}
+
+// CreateSessionChecked returns storage errors instead of fabricating a session.
+func (a *Agent) CreateSessionChecked(ctx context.Context, sessionID, name string) (*Session, error) {
 	// Use GetOrCreateSessionWithAgent to properly set agent_id in session metadata
 	// This is critical for ReferenceStore namespacing and workflow sub-agent communication
-	session := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	session, err := a.memory.loadOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "", true, name)
+	if err != nil {
+		return nil, err
+	}
 	if name != "" && session.Name == "" {
 		session.Name = name
 		// Persist updated name to store
 		if a.memory.store != nil {
-			_ = a.memory.store.SaveSession(ctx, session)
+			if err := a.memory.store.SaveSession(ctx, session); err != nil {
+				session.Name = ""
+				return nil, fmt.Errorf("save session name: %w", err)
+			}
 		}
 	}
-	return session
+	return session, nil
 }
 
 // RegisteredTools returns all registered tools.

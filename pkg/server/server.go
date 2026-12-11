@@ -134,6 +134,12 @@ func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (*loomv1.W
 	if req.Query == "" {
 		return nil, status.Error(codes.InvalidArgument, "query is required")
 	}
+	if err := agent.AuthorizeProjectExecution(ctx, s.sessionStore, req.GetSessionId()); err != nil {
+		return nil, wrapAgentError(err)
+	}
+	if err := s.agent.AuthorizeProjectExecution(ctx, req.GetSessionId()); err != nil {
+		return nil, wrapAgentError(err)
+	}
 
 	// Replay/import support: validate occurred_at and thread it through the
 	// context so persisted rows anchor at the conversation's historical time.
@@ -219,6 +225,12 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 	// Validate query
 	if req.Query == "" {
 		return status.Error(codes.InvalidArgument, "query cannot be empty")
+	}
+	if err := agent.AuthorizeProjectExecution(stream.Context(), s.sessionStore, req.GetSessionId()); err != nil {
+		return wrapAgentError(err)
+	}
+	if err := s.agent.AuthorizeProjectExecution(stream.Context(), req.GetSessionId()); err != nil {
+		return wrapAgentError(err)
 	}
 
 	// Replay/import support: validate occurred_at and thread it through the
@@ -522,7 +534,10 @@ func (s *Server) CreateSession(ctx context.Context, req *loomv1.CreateSessionReq
 	sessionID := GenerateSessionID()
 
 	// Create session without sending a message to the LLM
-	session := s.agent.CreateSession(ctx, sessionID, req.GetName())
+	session, err := s.agent.CreateSessionChecked(ctx, sessionID, req.GetName())
+	if err != nil {
+		return nil, wrapAgentError(err)
+	}
 
 	return ConvertSession(session), nil
 }
@@ -585,6 +600,12 @@ func (s *Server) DeleteSession(ctx context.Context, req *loomv1.DeleteSessionReq
 		return nil, status.Error(codes.NotFound, "session not found")
 	}
 
+	if s.sessionStore != nil {
+		if err := s.sessionStore.DeleteSession(ctx, req.SessionId); err != nil {
+			return nil, status.Errorf(codes.Internal, "delete session: %v", err)
+		}
+	}
+
 	if err := artifacts.CompleteSessionArtifactMetadata(req.SessionId); err != nil {
 		zap.L().Warn("session artifact metadata completion failed",
 			zap.String("session_id", req.SessionId),
@@ -593,16 +614,6 @@ func (s *Server) DeleteSession(ctx context.Context, req *loomv1.DeleteSessionReq
 
 	if inMemory {
 		s.agent.DeleteSession(req.SessionId)
-	}
-
-	// Also delete from persistent store
-	if s.sessionStore != nil {
-		if err := s.sessionStore.DeleteSession(ctx, req.SessionId); err != nil {
-			// Log but don't fail
-			zap.L().Warn("failed to delete session from persistent store",
-				zap.String("session_id", req.SessionId),
-				zap.Error(err))
-		}
 	}
 
 	return &loomv1.DeleteSessionResponse{

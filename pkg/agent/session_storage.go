@@ -15,10 +15,14 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"go.uber.org/zap"
 )
+
+// ErrSessionNotFound identifies an owner-scoped missing session.
+var ErrSessionNotFound = errors.New("session not found")
 
 // SessionStorage defines the backend-agnostic interface for session persistence.
 // Implementations include SQLite (SessionStore) and PostgreSQL (postgres.SessionStore).
@@ -26,6 +30,8 @@ import (
 type SessionStorage interface {
 	// Sessions
 	SaveSession(ctx context.Context, session *Session) error
+	// LoadSession returns (nil, nil) or ErrSessionNotFound for an absent or
+	// inaccessible session; all other errors indicate an unsuccessful read.
 	LoadSession(ctx context.Context, sessionID string) (*Session, error)
 	ListSessions(ctx context.Context) ([]string, error)
 	DeleteSession(ctx context.Context, sessionID string) error
@@ -83,6 +89,12 @@ type SessionStorage interface {
 	RegisterCleanupHook(hook SessionCleanupHook)
 	GetStats(ctx context.Context) (*Stats, error)
 	Close() error
+}
+
+// AtomicSessionCreator inserts a session only if its ID is not already present.
+// A false result means no row was inserted, including for an inaccessible ID.
+type AtomicSessionCreator interface {
+	CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error)
 }
 
 // CostStorage is the optional operation a store offers when it can sum what a

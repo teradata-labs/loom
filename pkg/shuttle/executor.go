@@ -336,6 +336,11 @@ func (e *Executor) Preflight(ctx context.Context, toolName string, params map[st
 
 // Execute executes a tool by name with the given parameters.
 func (e *Executor) Execute(ctx context.Context, toolName string, params map[string]interface{}) (result *Result, err error) {
+	return e.ExecuteGuarded(ctx, toolName, params, nil)
+}
+
+// ExecuteGuarded checks the acquired tool before admission or execution.
+func (e *Executor) ExecuteGuarded(ctx context.Context, toolName string, params map[string]interface{}, guard func(Tool) error) (result *Result, err error) {
 	tool, ok := e.registry.Get(toolName)
 	if !ok {
 		// Tool not found locally, try dynamic registration
@@ -347,6 +352,11 @@ func (e *Executor) Execute(ctx context.Context, toolName string, params map[stri
 			return nil, fmt.Errorf("tool not found: %s", toolName)
 		}
 		tool = dynamicTool
+	}
+	if guard != nil {
+		if err := guard(tool); err != nil {
+			return nil, err
+		}
 	}
 
 	// Normalize parameters BEFORE admission so the chain and the tool body see

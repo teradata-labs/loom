@@ -16,6 +16,8 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +53,7 @@ func (f MemoryObserverFunc) OnMessageAdded(agentID string, sessionID string, msg
 type Memory struct {
 	mu                   sync.RWMutex
 	sessions             map[string]*Session
+	projectSessions      map[string]ProjectSessionRecord
 	store                SessionStorage             // Optional persistent storage (SQLite, PostgreSQL, etc.)
 	sharedMemory         *storage.SharedMemoryStore // Optional shared memory for large data
 	systemPromptFunc     SystemPromptFunc           // Optional function to generate system prompts
@@ -334,19 +337,72 @@ func (m *Memory) GetOrCreateSession(ctx context.Context, sessionID string) *Sess
 //   - sessionID: Unique session identifier
 //   - agentID: Agent identity (e.g., "coordinator", "analyzer-sub-agent")
 //   - parentSessionID: Parent session ID (for sub-agents to access coordinator session)
+//
+// On a storage failure it logs the error and returns nil. Call
+// GetOrCreateSessionWithAgentChecked to receive the error.
 func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, agentID, parentSessionID string) *Session {
+	session, err := m.GetOrCreateSessionWithAgentChecked(ctx, sessionID, agentID, parentSessionID)
+	if err != nil {
+		zap.L().Error("failed to load or create session", zap.String("session_id", sessionID), zap.Error(err))
+	}
+	return session
+}
+
+// GetOrCreateSessionWithAgentChecked returns storage errors to the caller.
+func (m *Memory) GetOrCreateSessionWithAgentChecked(ctx context.Context, sessionID, agentID, parentSessionID string) (*Session, error) {
+	return m.getOrCreateSessionWithAgent(ctx, sessionID, agentID, parentSessionID)
+}
+
+func (m *Memory) getOrCreateSessionWithAgent(ctx context.Context, sessionID, agentID, parentSessionID string) (*Session, error) {
+	return m.loadOrCreateSessionWithAgent(ctx, sessionID, agentID, parentSessionID, true, "")
+}
+
+func (m *Memory) loadOrCreateSessionWithAgent(ctx context.Context, sessionID, agentID, parentSessionID string, create bool, name string) (*Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	projectStore := m.store
+	m.mu.RUnlock()
+	if err := AuthorizeProjectExecution(ctx, projectStore, sessionID); err != nil {
+		return nil, err
+	}
+	projectRecord, projectScoped := ProjectExecution(ctx)
+	validProjectSession := func(session *Session) bool {
+		return !projectScoped || (session.AgentID == projectRecord.AgentID &&
+			session.ParentSessionID == projectRecord.ParentSessionID &&
+			session.UserID == types.UserIDOrDefault(ctx))
+	}
+	validCachedProjectSession := func(session *Session) bool {
+		return validProjectSession(session) && (!projectScoped || m.projectSessions[sessionID] == projectRecord)
+	}
+	accessible := func(session *Session) bool {
+		owner := session.UserID
+		if owner == "" {
+			owner = types.DefaultUserID
+		}
+		return owner == types.UserIDOrDefault(ctx)
+	}
 	// Fast path: read-lock check for existing session (most common case in
 	// multi-turn conversations). No write lock needed if session already exists
 	// and doesn't need metadata updates.
 	m.mu.RLock()
 	if session, ok := m.sessions[sessionID]; ok {
+		if !validCachedProjectSession(session) {
+			m.mu.RUnlock()
+			return nil, ErrProjectSessionConflict
+		}
+		if !accessible(session) {
+			m.mu.RUnlock()
+			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+		}
 		needsUpdate := (agentID != "" && session.AgentID == "") ||
 			(parentSessionID != "" && session.ParentSessionID == "") ||
 			session.SegmentedMem == nil ||
 			session.FailureTracker == nil
 		if !needsUpdate {
 			m.mu.RUnlock()
-			return session
+			return session, nil
 		}
 	}
 	m.mu.RUnlock()
@@ -378,6 +434,14 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 	// case they already are (ensureSessionMemory is a no-op), but this protects against
 	// edge cases where a cached session has been stripped of these fields.
 	if session, ok := m.sessions[sessionID]; ok {
+		if !validCachedProjectSession(session) {
+			m.mu.Unlock()
+			return nil, ErrProjectSessionConflict
+		}
+		if !accessible(session) {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+		}
 		m.updateSessionMetadata(session, agentID, parentSessionID, store, ctx, logger)
 		m.ensureSessionMemory(session, sessionID, sysFn, compProfile, maxCtx, reservedOut,
 			sharedMem, store, tracer, llmProv, compressor, ctx)
@@ -385,7 +449,7 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 			session.FailureTracker = newConsecutiveFailureTracker()
 		}
 		m.mu.Unlock()
-		return session
+		return session, nil
 	}
 
 	// Try loading from persistent store (still under write lock to prevent
@@ -393,7 +457,10 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 	if store != nil {
 		session, err := store.LoadSession(ctx, sessionID)
 		if err == nil && session != nil {
-			m.updateSessionMetadata(session, agentID, parentSessionID, store, ctx, logger)
+			if !validProjectSession(session) {
+				m.mu.Unlock()
+				return nil, ErrProjectSessionConflict
+			}
 			// Sessions loaded from DB don't have SegmentedMem/FailureTracker
 			// (they aren't persisted). Recreate them so compression and error
 			// tracking continue to work across restarts.
@@ -419,21 +486,59 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 				copy(restoreSnapshot, session.Messages)
 				activateSkill = m.restoreActivateSkill
 			}
-			m.sessions[sessionID] = session
-			m.mu.Unlock()
-
 			if replayInto != nil {
 				replayInto.ReplayMessages(ctx, restoreSnapshot)
-				m.loadSummary(ctx, store, sessionID, replayInto)
+				n, text, err := newestFold(ctx, store, sessionID)
+				if err != nil {
+					m.mu.Unlock()
+					return nil, fmt.Errorf("load session summary: %w", err)
+				}
+				if n > 0 {
+					replayInto.setSummary(n, text)
+				}
 			}
+			m.updateSessionMetadata(session, agentID, parentSessionID, store, ctx, logger)
+			m.sessions[sessionID] = session
+			if projectScoped {
+				if m.projectSessions == nil {
+					m.projectSessions = make(map[string]ProjectSessionRecord)
+				}
+				m.projectSessions[sessionID] = projectRecord
+			}
+			m.mu.Unlock()
 
 			// Restore re-fire runs after replay and outside the lock,
 			// reconstructing skill activations from the durable snapshot.
 			if activateSkill != nil {
 				m.reFireOnRestore(sessionID, restoreSnapshot, activateSkill, ctxDebug)
 			}
-			return session
+			return session, nil
 		}
+		if err != nil && !errors.Is(err, ErrSessionNotFound) {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("load session: %w", err)
+		}
+		if projectScoped {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: %s", ErrProjectSessionNotFound, sessionID)
+		}
+		if !create {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+		}
+		exists, existsErr := store.SessionExists(ctx, sessionID)
+		if existsErr != nil {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("check session existence: %w", existsErr)
+		}
+		if exists {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+		}
+	}
+	if !create {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	}
 
 	// Not found in cache or store. Release the lock so other goroutines
@@ -481,6 +586,7 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 
 	session := &Session{
 		ID:      sessionID,
+		Name:    name,
 		AgentID: agentID,
 		// Ownership is stamped at creation from the authenticated context so
 		// every RPC path (Chat, Weave, StreamWeave, workflows) produces owned
@@ -502,18 +608,33 @@ func (m *Memory) GetOrCreateSessionWithAgent(ctx context.Context, sessionID, age
 	m.mu.Lock()
 	if existing, ok := m.sessions[sessionID]; ok {
 		// Another goroutine beat us — use theirs, discard ours.
+		if !accessible(existing) {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+		}
 		m.mu.Unlock()
-		return existing
+		return existing, nil
+	}
+	if store != nil {
+		var err error
+		inserted := true
+		if creator, ok := store.(AtomicSessionCreator); ok {
+			inserted, err = creator.CreateSessionIfAbsent(ctx, session)
+		} else {
+			err = store.SaveSession(ctx, session)
+		}
+		if err != nil {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("save new session: %w", err)
+		}
+		if !inserted {
+			m.mu.Unlock()
+			return m.loadOrCreateSessionWithAgent(ctx, sessionID, agentID, parentSessionID, false, "")
+		}
 	}
 	m.sessions[sessionID] = session
 	m.mu.Unlock()
-
-	// Persist to store if configured (outside lock)
-	if store != nil {
-		_ = store.SaveSession(ctx, session)
-	}
-
-	return session
+	return session, nil
 }
 
 // reFireOnRestore reconstructs a restored session's runtime state from its
@@ -572,24 +693,6 @@ func (m *Memory) reFireOnRestore(sessionID string, messages []Message,
 			zap.String("session_id", sessionID),
 			zap.Int("turn", ctxDebug.turn(sessionID)),
 			zap.Int("loads_reactivated", loadsReactivated))
-	}
-}
-
-// loadSummary installs the newest 'fold' summary version from the snapshot
-// table (HLD §4.6, §8).
-func (m *Memory) loadSummary(ctx context.Context, store SessionStorage, sessionID string, segMem *SegmentedMemory) {
-	if store == nil || segMem == nil {
-		return
-	}
-	n, text, err := newestFold(ctx, store, sessionID)
-	if err != nil {
-		m.logger.Warn("Failed to load summary versions",
-			zap.String("session_id", sessionID),
-			zap.Error(err))
-		return
-	}
-	if n > 0 {
-		segMem.setSummary(n, text)
 	}
 }
 
@@ -734,6 +837,7 @@ func (m *Memory) DeleteSession(sessionID string) {
 	defer m.mu.Unlock()
 
 	delete(m.sessions, sessionID)
+	delete(m.projectSessions, sessionID)
 	delete(m.turnPayloads, sessionID)
 }
 
@@ -764,6 +868,7 @@ func (m *Memory) ClearAll() {
 	defer m.mu.Unlock()
 
 	m.sessions = make(map[string]*Session)
+	m.projectSessions = nil
 	m.turnPayloads = nil
 }
 
@@ -795,7 +900,22 @@ func (m *Memory) PersistSession(ctx context.Context, session *Session) error {
 //   - an assistant message with no text and no calls is not persisted.
 func (m *Memory) PersistMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool) error {
 	if m.store == nil {
+		if _, scoped := ProjectExecution(ctx); scoped && turnStart {
+			return fmt.Errorf("project turn requires a persistent store")
+		}
 		return nil // No-op if no store configured
+	}
+
+	if _, scoped := ProjectExecution(ctx); scoped && turnStart {
+		store, ok := m.store.(ProjectTurnStorage)
+		if !ok {
+			return fmt.Errorf("project turn snapshots are not supported by this store")
+		}
+		note, ok := ctx.Value(projectParentContextKey{}).(string)
+		if !ok {
+			return fmt.Errorf("project turn parent context was not prepared")
+		}
+		return store.SaveProjectTurnMessage(ctx, sessionID, msg, note)
 	}
 
 	threshold := m.thresholdOrDefault()

@@ -1834,6 +1834,269 @@
         ]
       }
     },
+    "/v1/project-sessions": {
+      "post": {
+        "summary": "CreateProjectSession creates or reconciles a project-scoped session.",
+        "operationId": "LoomService_CreateProjectSession",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ProjectSession"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "CreateProjectSessionRequest contains immutable creation parameters.",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1CreateProjectSessionRequest"
+            }
+          }
+        ],
+        "tags": [
+          "LoomService"
+        ]
+      }
+    },
+    "/v1/project-sessions/capabilities": {
+      "get": {
+        "summary": "GetProjectSessionCapabilities reports support and the durable store identity.",
+        "operationId": "LoomService_GetProjectSessionCapabilities",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ProjectSessionCapabilities"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "tags": [
+          "LoomService"
+        ]
+      }
+    },
+    "/v1/project-sessions/{pathSessionId}:streamWeave": {
+      "post": {
+        "summary": "StreamProjectWeave streams a project-qualified turn.",
+        "operationId": "LoomService_StreamProjectWeave",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1WeaveProgress"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1WeaveProgress"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "pathSessionId",
+            "description": "Must match session_id and request.session_id.",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/LoomServiceStreamProjectWeaveBody"
+            }
+          }
+        ],
+        "tags": [
+          "LoomService"
+        ]
+      }
+    },
+    "/v1/project-sessions/{pathSessionId}:weave": {
+      "post": {
+        "summary": "ProjectWeave runs a turn only after verifying its recorded project lineage.",
+        "operationId": "LoomService_ProjectWeave",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1WeaveResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "pathSessionId",
+            "description": "Must match session_id and request.session_id.",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/LoomServiceProjectWeaveBody"
+            }
+          }
+        ],
+        "tags": [
+          "LoomService"
+        ]
+      }
+    },
+    "/v1/project-sessions/{scope.pathSessionId}:resolveExecutionGap": {
+      "post": {
+        "summary": "ProjectResolveExecutionGap records a resolution for a project turn.",
+        "operationId": "LoomService_ProjectResolveExecutionGap",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ResolveExecutionGapResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "scope.pathSessionId",
+            "description": "Must match session_id and the nested request's session_id.",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/LoomServiceProjectResolveExecutionGapBody"
+            }
+          }
+        ],
+        "tags": [
+          "LoomService"
+        ]
+      }
+    },
+    "/v1/project-sessions/{scope.pathSessionId}:resume": {
+      "post": {
+        "summary": "ProjectResumeSession resumes a recorded project turn.",
+        "operationId": "LoomService_ProjectResumeSession",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ResumeSessionResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "scope.pathSessionId",
+            "description": "Must match session_id and the nested request's session_id.",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/LoomServiceProjectResumeSessionBody"
+            }
+          }
+        ],
+        "tags": [
+          "LoomService"
+        ]
+      }
+    },
+    "/v1/project-sessions/{sessionId}": {
+      "get": {
+        "summary": "GetProjectSession retrieves recorded creation details from the specified store.",
+        "operationId": "LoomService_GetProjectSession",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ProjectSession"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "sessionId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "storeId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "LoomService"
+        ]
+      }
+    },
     "/v1/providers": {
       "get": {
         "summary": "ListProviders lists named providers in the global pool with their active state.",
@@ -3672,6 +3935,81 @@
       "type": "object",
       "description": "PauseScheduleRequest pauses a schedule."
     },
+    "LoomServiceProjectResolveExecutionGapBody": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "object",
+          "properties": {
+            "storeId": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectId": {
+              "type": "string"
+            },
+            "parentSessionId": {
+              "type": "string"
+            }
+          },
+          "description": "ProjectExecutionScope qualifies a session by its recorded store and lineage."
+        },
+        "request": {
+          "$ref": "#/definitions/v1ResolveExecutionGapRequest"
+        }
+      },
+      "description": "ProjectResolveExecutionGapRequest resolves the qualified session's gap."
+    },
+    "LoomServiceProjectResumeSessionBody": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "object",
+          "properties": {
+            "storeId": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectId": {
+              "type": "string"
+            },
+            "parentSessionId": {
+              "type": "string"
+            }
+          },
+          "description": "ProjectExecutionScope qualifies a session by its recorded store and lineage."
+        },
+        "request": {
+          "$ref": "#/definitions/v1ResumeSessionRequest"
+        }
+      },
+      "description": "ProjectResumeSessionRequest resumes the qualified interrupted turn."
+    },
+    "LoomServiceProjectWeaveBody": {
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "parentSessionId": {
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/definitions/v1WeaveRequest"
+        }
+      },
+      "description": "ProjectWeaveRequest qualifies a turn with its recorded project and store."
+    },
     "LoomServicePutSharedMemoryBody": {
       "type": "object",
       "properties": {
@@ -3764,6 +4102,27 @@
         }
       },
       "description": "StopAgentRequest stops an agent."
+    },
+    "LoomServiceStreamProjectWeaveBody": {
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "parentSessionId": {
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/definitions/v1WeaveRequest"
+        }
+      },
+      "description": "ProjectWeaveRequest qualifies a turn with its recorded project and store."
     },
     "LoomServiceSwitchModelBody": {
       "type": "object",
@@ -5081,6 +5440,31 @@
         }
       },
       "description": "CreatePatternResponse confirms pattern creation."
+    },
+    "v1CreateProjectSessionRequest": {
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "parentSessionId": {
+          "type": "string",
+          "description": "Empty only for the project's root session."
+        },
+        "name": {
+          "type": "string"
+        },
+        "agentId": {
+          "type": "string"
+        }
+      },
+      "description": "CreateProjectSessionRequest contains immutable creation parameters."
     },
     "v1CreateSessionRequest": {
       "type": "object",
@@ -8250,6 +8634,67 @@
       },
       "description": "PresetDefaults carries the agent-creation defaults a preset contributes.\nField names mirror AgentConfig + BehaviorConfig + MemoryConfig so the\npreset can be flattened into a CreateAgentRequest with a simple merge.\n\nBoolean fields use proto3 optional so the merge can distinguish\n\"explicitly false\" from \"not specified by the preset\"."
     },
+    "v1ProjectExecutionScope": {
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "parentSessionId": {
+          "type": "string"
+        },
+        "pathSessionId": {
+          "type": "string",
+          "description": "Must match session_id and the nested request's session_id."
+        }
+      },
+      "description": "ProjectExecutionScope qualifies a session by its recorded store and lineage."
+    },
+    "v1ProjectSession": {
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "parentSessionId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "agentId": {
+          "type": "string"
+        }
+      },
+      "description": "ProjectSession reports immutable parameters recorded at creation."
+    },
+    "v1ProjectSessionCapabilities": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Version 1 supports the project session operations below."
+        },
+        "storeId": {
+          "type": "string",
+          "description": "Identifies the persisted store, not a physical installation. Copies retain it."
+        }
+      },
+      "description": "ProjectSessionCapabilities identifies the backing store and supported contract."
+    },
     "v1ProviderEntry": {
       "type": "object",
       "properties": {
@@ -8473,6 +8918,24 @@
       },
       "description": "RenewalStatus reports automatic renewal status."
     },
+    "v1ResolveExecutionGapRequest": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "title": "Session ID"
+        },
+        "outcome": {
+          "$ref": "#/definitions/v1ExecutionGapOutcome",
+          "title": "The operator's finding"
+        },
+        "resultJson": {
+          "type": "string",
+          "description": "The call's result as JSON. Required when outcome is\nEXECUTION_GAP_OUTCOME_SUCCEEDED."
+        }
+      },
+      "description": "ResolveExecutionGapRequest settles the session's current execution gap."
+    },
     "v1ResolveExecutionGapResponse": {
       "type": "object",
       "properties": {
@@ -8529,6 +8992,16 @@
       ],
       "default": "RESUME_SESSION_OUTCOME_UNSPECIFIED",
       "description": "ResumeSessionOutcome is what ResumeSession did.\n\n - RESUME_SESSION_OUTCOME_RESUMED: The interrupted turn finished; content holds its reply.\n - RESUME_SESSION_OUTCOME_NOTHING_TO_RESUME: The session's last turn is already complete; nothing ran.\n - RESUME_SESSION_OUTCOME_EXECUTION_GAP: A tool call's outcome is unknown; gap describes it. Settle it with\nResolveExecutionGap, then call ResumeSession again.\n - RESUME_SESSION_OUTCOME_PARKED: The turn stopped again to wait for a human decision."
+    },
+    "v1ResumeSessionRequest": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "title": "Session ID"
+        }
+      },
+      "description": "ResumeSessionRequest names the session whose interrupted turn to finish."
     },
     "v1ResumeSessionResponse": {
       "type": "object",

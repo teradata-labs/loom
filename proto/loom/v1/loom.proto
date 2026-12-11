@@ -104,6 +104,56 @@ service LoomService {
     };
   }
 
+  // GetProjectSessionCapabilities reports support and the durable store identity.
+  rpc GetProjectSessionCapabilities(GetProjectSessionCapabilitiesRequest) returns (ProjectSessionCapabilities) {
+    option (google.api.http) = {get: "/v1/project-sessions/capabilities"};
+  }
+
+  // CreateProjectSession creates or reconciles a project-scoped session.
+  rpc CreateProjectSession(CreateProjectSessionRequest) returns (ProjectSession) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions"
+      body: "*"
+    };
+  }
+
+  // GetProjectSession retrieves recorded creation details from the specified store.
+  rpc GetProjectSession(GetProjectSessionRequest) returns (ProjectSession) {
+    option (google.api.http) = {get: "/v1/project-sessions/{session_id}"};
+  }
+
+  // ProjectWeave runs a turn only after verifying its recorded project lineage.
+  rpc ProjectWeave(ProjectWeaveRequest) returns (WeaveResponse) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions/{path_session_id}:weave"
+      body: "*"
+    };
+  }
+
+  // StreamProjectWeave streams a project-qualified turn.
+  rpc StreamProjectWeave(ProjectWeaveRequest) returns (stream WeaveProgress) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions/{path_session_id}:streamWeave"
+      body: "*"
+    };
+  }
+
+  // ProjectResumeSession resumes a recorded project turn.
+  rpc ProjectResumeSession(ProjectResumeSessionRequest) returns (ResumeSessionResponse) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions/{scope.path_session_id}:resume"
+      body: "*"
+    };
+  }
+
+  // ProjectResolveExecutionGap records a resolution for a project turn.
+  rpc ProjectResolveExecutionGap(ProjectResolveExecutionGapRequest) returns (ResolveExecutionGapResponse) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions/{scope.path_session_id}:resolveExecutionGap"
+      body: "*"
+    };
+  }
+
   // GetSession retrieves session details.
   rpc GetSession(GetSessionRequest) returns (Session) {
     option (google.api.http) = {get: "/v1/sessions/{session_id}"};
@@ -1485,6 +1535,77 @@ message CreateSessionRequest {
 
   // Agent ID (optional, defaults to first available agent in multi-agent mode)
   string agent_id = 5;
+}
+
+// GetProjectSessionCapabilitiesRequest requests the project-session API version.
+message GetProjectSessionCapabilitiesRequest {}
+
+// ProjectSessionCapabilities identifies the backing store and supported contract.
+message ProjectSessionCapabilities {
+  // Version 1 supports the project session operations below.
+  uint32 version = 1;
+  // Identifies the persisted store, not a physical installation. Copies retain it.
+  string store_id = 2;
+}
+
+// CreateProjectSessionRequest contains immutable creation parameters.
+message CreateProjectSessionRequest {
+  string store_id = 1;
+  string session_id = 2;
+  string project_id = 3;
+  // Empty only for the project's root session.
+  string parent_session_id = 4;
+  string name = 5;
+  string agent_id = 6;
+}
+
+// GetProjectSessionRequest qualifies a session ID with its expected store.
+message GetProjectSessionRequest {
+  string store_id = 1;
+  string session_id = 2;
+}
+
+// ProjectSession reports immutable parameters recorded at creation.
+message ProjectSession {
+  string store_id = 1;
+  string session_id = 2;
+  string project_id = 3;
+  string parent_session_id = 4;
+  string name = 5;
+  string agent_id = 6;
+}
+
+// ProjectWeaveRequest qualifies a turn with its recorded project and store.
+message ProjectWeaveRequest {
+  string store_id = 1;
+  string session_id = 2;
+  string project_id = 3;
+  string parent_session_id = 4;
+  WeaveRequest request = 5;
+  // Must match session_id and request.session_id.
+  string path_session_id = 6;
+}
+
+// ProjectExecutionScope qualifies a session by its recorded store and lineage.
+message ProjectExecutionScope {
+  string store_id = 1;
+  string session_id = 2;
+  string project_id = 3;
+  string parent_session_id = 4;
+  // Must match session_id and the nested request's session_id.
+  string path_session_id = 5;
+}
+
+// ProjectResumeSessionRequest resumes the qualified interrupted turn.
+message ProjectResumeSessionRequest {
+  ProjectExecutionScope scope = 1;
+  ResumeSessionRequest request = 2;
+}
+
+// ProjectResolveExecutionGapRequest resolves the qualified session's gap.
+message ProjectResolveExecutionGapRequest {
+  ProjectExecutionScope scope = 1;
+  ResolveExecutionGapRequest request = 2;
 }
 
 // Session represents a conversation session.
