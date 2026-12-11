@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/internal/testutil/npxtest"
 )
 
 func TestPreparedContext_SlowDownload(t *testing.T) {
@@ -30,7 +32,7 @@ func TestPreparedContext_SlowDownload(t *testing.T) {
 			setupCtx = ctx
 			deadline, ok := ctx.Deadline()
 			require.True(t, ok, "package preparation must have a deadline")
-			require.Equal(t, 2*time.Minute, time.Until(deadline))
+			require.Equal(t, npxtest.PrepareTimeout, time.Until(deadline))
 
 			// A cold download can take longer than the entire handshake budget.
 			// synctest advances virtual time, so this test does not wait 46s.
