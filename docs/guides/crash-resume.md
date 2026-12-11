@@ -93,7 +93,9 @@ the turn the session still ends in (`answered_turn`), and whose response did
 not stop at `max_tokens`. A response a failed turn left behind — a
 circuit-breaker exit, say — is never replayed as the answer to a later turn's
 message, and a response cut off at `max_tokens` is never replayed (its tool
-calls may be truncated). Intents recorded before `answered_turn` existed
+calls may be truncated). An in-loop fold call's response is never replayed
+either: its intent carries `fold: true`, because a fold reply is a summary or
+is discarded, never a batch to run. Intents recorded before `answered_turn` existed
 carry no turn: those responses are never replayed, and the interrupted call
 is made again (see Limitations).
 

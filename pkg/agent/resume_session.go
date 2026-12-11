@@ -559,11 +559,15 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 	// for an earlier, already-failed turn is refused. Intents written before
 	// this field existed carry no turn: refuse (fail closed) — the replay is
 	// an optimization, and a fresh model call is always correct.
+	// A fold call's reply is never a batch to run (it is discarded when it
+	// holds tool calls), so a fold intent is refused from the durable record,
+	// not from the discard site's best-effort prune.
 	var intentMeta struct {
 		AnsweredTurn *int64 `json:"answered_turn"`
 		Model        string `json:"model"`
+		Fold         bool   `json:"fold"`
 	}
-	if intentAtHighest == nil || json.Unmarshal(intentAtHighest.Payload, &intentMeta) != nil ||
+	if intentAtHighest == nil || json.Unmarshal(intentAtHighest.Payload, &intentMeta) != nil || intentMeta.Fold ||
 		intentMeta.AnsweredTurn == nil || *intentMeta.AnsweredTurn != msgs[len(msgs)-1].Turn {
 		return Message{}, false
 	}

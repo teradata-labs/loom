@@ -440,3 +440,43 @@ func TestResumeSession_ADiscardedFoldReplyIsNotReplayed(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, model.taken, stepRuns, "a discarded fold reply's tool call ran on resume")
 }
+
+// pruneFailingAfterMarkerLog is failIntentAfterMarkerLog whose step prune also
+// fails, so the discarded fold reply stays in the log as the highest step.
+type pruneFailingAfterMarkerLog struct{ *failIntentAfterMarkerLog }
+
+func (l *pruneFailingAfterMarkerLog) PruneResolvedStep(context.Context, string, int) error {
+	return errors.New("event log unavailable")
+}
+
+// The discard site's prune is best-effort (review round 7, OQ1). When it fails,
+// the fold call's intent marks the step as a fold, and a resume refuses to
+// replay it, as the breaker exit's refusal stands on the recorded stop reason.
+func TestResumeSession_ADiscardedFoldReplyIsNotReplayedWhenThePruneFails(t *testing.T) {
+	log := &pruneFailingAfterMarkerLog{&failIntentAfterMarkerLog{recordingEventLog: &recordingEventLog{}, marker: "fold-tool"}}
+	model := &foldingStream{steps: 24, toolFolds: 1}
+	ag, _ := foldingAgent(t, model, WithEventLog(log))
+	var stepRuns int
+	ag.RegisterTool(&shuttle.MockTool{
+		MockName: "step",
+		MockExecute: func(_ context.Context, _ map[string]interface{}) (*shuttle.Result, error) {
+			stepRuns++
+			return &shuttle.Result{Success: true, Data: "ok"}, nil
+		},
+	})
+
+	_, err := ag.Chat(context.Background(), "s-fold-discard-prune", "do the long job")
+	require.Error(t, err, "the intent write after the discarded fold reply must fail for the test to reach the resume")
+	require.True(t, log.armed.Load(), "no fold reply carrying the marker was recorded; the test does not reach the case")
+	events, err := log.LoadEvents(context.Background(), "s-fold-discard-prune")
+	require.NoError(t, err)
+	var keptFoldReply bool
+	for _, e := range events {
+		keptFoldReply = keptFoldReply || (e.EventType == eventlog.EventLLMCallResult && strings.Contains(string(e.Payload), "fold-tool"))
+	}
+	require.True(t, keptFoldReply, "the failing prune must leave the discarded fold reply in the log")
+
+	_, err = ag.ResumeSession(context.Background(), "s-fold-discard-prune")
+	require.NoError(t, err)
+	assert.Equal(t, model.taken, stepRuns, "a discarded fold reply's tool call ran on resume")
+}

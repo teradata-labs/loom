@@ -3276,7 +3276,7 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 			if tc, ok := ctx.(taskTurnContext); ok {
 				turnAnswered = tc.TurnIndex()
 			}
-			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.llm.Model(), turnAnswered); intentErr != nil {
+			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.llm.Model(), turnAnswered, foldPending); intentErr != nil {
 				return nil, fmt.Errorf("recording LLM call intent: %w", intentErr)
 			}
 			llmResp, err = sendChat(tools)
