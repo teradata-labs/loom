@@ -114,6 +114,15 @@ jobs:
         with:
           version: v2.9.0
 
+      # .golangci.yml builds with the fts5 tag only, so the run above reads no
+      # file behind `//go:build hawk`. This run adds the tag. Both are needed:
+      # with the tag the `!hawk` stubs are left out.
+      - name: Run golangci-lint on hawk-tagged files
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.9.0
+          args: --build-tags=fts5,hawk
+
       # Attribution files are generated from the dependency tree, so any
       # dependency bump can silently invalidate them. `just check` runs this,
       # but a Dependabot PR never does — so without it in CI the committed
@@ -273,6 +282,45 @@ jobs:
           # (masked by tee until pipefail surfaced it).
           go test -tags fts5 -race -v -timeout=5m \
             ./examples/... \
+            | tee -a test-output.log
+
+      - name: Test the script that lists the hawk-tagged packages
+        # The next step tests whatever .github/scripts/hawk-packages.sh
+        # prints. A wrong list is quiet: too few packages and hawk-tagged
+        # tests do not run. This checks the list against the //go:build
+        # lines, and that a failing `go list` fails the script.
+        run: bash .github/scripts/hawk-packages-test.sh
+
+      - name: Run hawk-tagged tests with race detection
+        run: |
+          # Every other step builds with -tags fts5 only, so it compiles no
+          # file behind `//go:build hawk` and runs none of its tests: the
+          # judge orchestrator, aggregator, registry and retry wrapper, the
+          # eval runner, `looms eval`, and the Hawk exporters. From the first
+          # commit until this step was added, the tests of pkg/evals/judges
+          # behind that tag did not compile, and no check showed it.
+          #
+          # .github/scripts/hawk-packages.sh prints the packages whose files
+          # differ between the two tag sets, so a new hawk-tagged file is
+          # picked up without an edit here. The script exits non-zero when
+          # a `go list` fails, and `set -e` then stops this step before
+          # `go test` runs. The step needs no secret and no
+          # service: the tag adds no dependency, and the Hawk tests talk to
+          # an httptest server. The untagged tests of these packages run a
+          # second time here; that is the cost of not listing test names.
+          #
+          # pipefail so a non-zero `go test` exit is not masked by `tee`.
+          set -euo pipefail
+          pkgs=$(.github/scripts/hawk-packages.sh)
+          echo "Packages with hawk-tagged files:"
+          echo "$pkgs"
+          if [ -z "$pkgs" ]; then
+            # An empty list means the script is broken or the tag is gone;
+            # either way this step must not pass without running a test.
+            echo "::error::hawk-packages.sh found no package with hawk-tagged files"
+            exit 1
+          fi
+          go test -tags fts5,hawk -race -v -timeout=10m $pkgs \
             | tee -a test-output.log
 
       - name: Check for race conditions
@@ -440,6 +488,17 @@ jobs:
           go test -tags hawk -run=^$ -fuzz='^FuzzEmailPattern$' -fuzztime=30s ./pkg/observability
 
           echo "✅ Privacy fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run fuzz tests (judge weights and aggregation)
+        run: |
+          set -euo pipefail
+          # A judge weight comes from an eval suite file or a gRPC request.
+          go test -run=^$ -fuzz='^FuzzValidate$' -fuzztime=30s ./pkg/evals/judgeweight
+          go test -tags fts5 -run=^$ -fuzz='^FuzzEvalSuiteJudgeWeight$' -fuzztime=30s ./pkg/evals
+          # The aggregator is behind the hawk tag.
+          go test -tags fts5,hawk -run=^$ -fuzz='^FuzzAggregate$' -fuzztime=30s ./pkg/evals/judges
+
+          echo "✅ Judge weight fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Summary
         run: |

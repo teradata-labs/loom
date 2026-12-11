@@ -101,11 +101,12 @@ func TestAggregator_WeightedAverage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := agg.Aggregate(
+			result, err := agg.Aggregate(
 				tt.verdicts,
 				tt.judges,
 				loomv1.AggregationStrategy_AGGREGATION_STRATEGY_WEIGHTED_AVERAGE,
 			)
+			require.NoError(t, err, "valid verdicts and weights must aggregate")
 
 			assert.InDelta(t, tt.expectedWeightedAvg, result.WeightedAverageScore, 0.01)
 			assert.InDelta(t, tt.expectedMinScore, result.MinScore, 0.01)
@@ -152,11 +153,12 @@ func TestAggregator_AllMustPass(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := agg.Aggregate(
+			result, err := agg.Aggregate(
 				tt.verdicts,
 				nil,
 				loomv1.AggregationStrategy_AGGREGATION_STRATEGY_ALL_MUST_PASS,
 			)
+			require.NoError(t, err, "valid verdicts and weights must aggregate")
 
 			assert.InDelta(t, tt.expectedPassRate, result.PassRate, 0.01)
 			assert.Equal(t, loomv1.AggregationStrategy_AGGREGATION_STRATEGY_ALL_MUST_PASS, result.Strategy)
@@ -197,11 +199,12 @@ func TestAggregator_MajorityPass(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := agg.Aggregate(
+			result, err := agg.Aggregate(
 				tt.verdicts,
 				nil,
 				loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MAJORITY_PASS,
 			)
+			require.NoError(t, err, "valid verdicts and weights must aggregate")
 
 			assert.InDelta(t, tt.expectedPassRate, result.PassRate, 0.01)
 			assert.Equal(t, loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MAJORITY_PASS, result.Strategy)
@@ -238,11 +241,12 @@ func TestAggregator_AnyPass(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := agg.Aggregate(
+			result, err := agg.Aggregate(
 				tt.verdicts,
 				nil,
 				loomv1.AggregationStrategy_AGGREGATION_STRATEGY_ANY_PASS,
 			)
+			require.NoError(t, err, "valid verdicts and weights must aggregate")
 
 			assert.InDelta(t, tt.expectedPassRate, result.PassRate, 0.01)
 			assert.Equal(t, loomv1.AggregationStrategy_AGGREGATION_STRATEGY_ANY_PASS, result.Strategy)
@@ -258,11 +262,12 @@ func TestAggregator_MinScore(t *testing.T) {
 	}
 
 	agg := NewAggregator(nil)
-	result := agg.Aggregate(
+	result, err := agg.Aggregate(
 		verdicts,
 		nil,
 		loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MIN_SCORE,
 	)
+	require.NoError(t, err, "valid verdicts and weights must aggregate")
 
 	// Min score should be used as weighted average
 	assert.InDelta(t, 45.0, result.WeightedAverageScore, 0.01)
@@ -279,11 +284,12 @@ func TestAggregator_MaxScore(t *testing.T) {
 	}
 
 	agg := NewAggregator(nil)
-	result := agg.Aggregate(
+	result, err := agg.Aggregate(
 		verdicts,
 		nil,
 		loomv1.AggregationStrategy_AGGREGATION_STRATEGY_MAX_SCORE,
 	)
+	require.NoError(t, err, "valid verdicts and weights must aggregate")
 
 	// Max score should be used as weighted average
 	assert.InDelta(t, 95.0, result.WeightedAverageScore, 0.01)
@@ -294,11 +300,12 @@ func TestAggregator_MaxScore(t *testing.T) {
 
 func TestAggregator_EmptyVerdicts(t *testing.T) {
 	agg := NewAggregator(nil)
-	result := agg.Aggregate(
+	result, err := agg.Aggregate(
 		[]*loomv1.JudgeResult{},
 		nil,
 		loomv1.AggregationStrategy_AGGREGATION_STRATEGY_WEIGHTED_AVERAGE,
 	)
+	require.NoError(t, err, "valid verdicts and weights must aggregate")
 
 	assert.NotNil(t, result)
 	assert.Equal(t, loomv1.AggregationStrategy_AGGREGATION_STRATEGY_WEIGHTED_AVERAGE, result.Strategy)

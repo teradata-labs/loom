@@ -296,7 +296,10 @@ func TestAggregatorWithCustomDimensions(t *testing.T) {
 	}
 
 	// Aggregate with weighted average
-	result := aggregator.Aggregate(verdicts, judges, loomv1.AggregationStrategy_AGGREGATION_STRATEGY_WEIGHTED_AVERAGE)
+	result, err := aggregator.Aggregate(verdicts, judges, loomv1.AggregationStrategy_AGGREGATION_STRATEGY_WEIGHTED_AVERAGE)
+	if err != nil {
+		t.Fatalf("valid verdicts and weights must aggregate: %v", err)
+	}
 
 	// Verify custom dimensions are aggregated
 	if result.AvgDimensionScores == nil {

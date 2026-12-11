@@ -119,6 +119,22 @@ test-e2e-storage-all:
 test-pkg pkg:
     GOWORK=off go test -tags fts5 -race -v ./{{pkg}}/...
 
+# `just test` builds with fts5 only and compiles no file behind the `hawk`
+# build tag (judge orchestrator and aggregator, eval runner, `looms eval`,
+# Hawk exporters). The packages come from .github/scripts/hawk-packages.sh,
+# as in CI.
+# Run the tests of the packages with code behind the `hawk` build tag
+test-hawk:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    GOWORK=off bash .github/scripts/hawk-packages-test.sh
+    pkgs=$(GOWORK=off .github/scripts/hawk-packages.sh)
+    if [ -z "$pkgs" ]; then
+        echo "hawk-packages.sh found no package with hawk-tagged files" >&2
+        exit 1
+    fi
+    GOWORK=off go test -tags fts5,hawk -race -short -v $pkgs
+
 # Run benchmarks
 bench:
     GOWORK=off go test -tags fts5 -bench=. -benchmem ./...
@@ -306,9 +322,12 @@ build-bin name:
 vet:
     go vet $(go list ./... | grep -v /third_party/)
 
+# .golangci.yml builds with the fts5 tag only; the second run adds the hawk
+# tag so the files behind it are linted too (as in CI).
 # Run linter
 lint:
     golangci-lint run ./...
+    golangci-lint run --build-tags=fts5,hawk ./...
 
 # Format code
 fmt:
@@ -428,7 +447,7 @@ lme-rig-test:
     LME_RIG_STRICT=1 bash deploy/longmemeval/render-test.sh
     LME_RIG_STRICT=1 bash deploy/longmemeval/slice-loop-test.sh
 
-check: proto-lint proto-format-check proto-gen-check notices-check generate-weaver fmt-check vet lint test build security interop
+check: proto-lint proto-format-check proto-gen-check notices-check generate-weaver fmt-check vet lint test test-hawk build security interop
     @echo "✅ All checks passed! (matches GitHub CI)"
 
 # Watch for changes and run tests

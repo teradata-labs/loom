@@ -39,7 +39,7 @@ func TestHawkTracer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
-		defer tracer.Close()
+		defer func() { _ = tracer.Close() }()
 
 		// Verify defaults
 		if tracer.config.BatchSize != 100 {
@@ -55,7 +55,7 @@ func TestHawkTracer(t *testing.T) {
 			Endpoint:  "http://localhost:9090",
 			BatchSize: 10,
 		})
-		defer tracer.Close()
+		defer func() { _ = tracer.Close() }()
 
 		ctx := context.Background()
 		_, span := tracer.StartSpan(ctx, "test_span",
@@ -113,7 +113,7 @@ func TestHawkTracer(t *testing.T) {
 			APIKey:    "test-key",
 			BatchSize: 2,
 		})
-		defer tracer.Close()
+		defer func() { _ = tracer.Close() }()
 
 		// Create and end two spans (triggers flush)
 		ctx := context.Background()
@@ -153,7 +153,7 @@ func TestHawkTracer(t *testing.T) {
 				RedactCredentials: true,
 			},
 		})
-		defer tracer.Close()
+		defer func() { _ = tracer.Close() }()
 
 		span := &Span{
 			Attributes: map[string]interface{}{
@@ -185,7 +185,7 @@ func TestHawkTracer(t *testing.T) {
 				AllowedAttributes: []string{"api_key"}, // Whitelist api_key
 			},
 		})
-		defer tracer.Close()
+		defer func() { _ = tracer.Close() }()
 
 		span := &Span{
 			Attributes: map[string]interface{}{
@@ -225,7 +225,7 @@ func TestHawkTracer(t *testing.T) {
 			Endpoint:  server.URL,
 			BatchSize: 100, // Large buffer, won't auto-flush
 		})
-		defer tracer.Close()
+		defer func() { _ = tracer.Close() }()
 
 		// Create 3 spans but don't trigger auto-flush
 		ctx := context.Background()

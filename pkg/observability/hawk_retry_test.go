@@ -63,7 +63,7 @@ func TestHawkTracer_RetryWithExponentialBackoff(t *testing.T) {
 		RetryBackoff:  10 * time.Millisecond, // Fast for testing
 	})
 	require.NoError(t, err)
-	defer tracer.Close()
+	defer func() { _ = tracer.Close() }()
 
 	// Create and end a span
 	ctx := context.Background()
@@ -110,7 +110,7 @@ func TestHawkTracer_NonRetryableError(t *testing.T) {
 		RetryBackoff: 10 * time.Millisecond,
 	})
 	require.NoError(t, err)
-	defer tracer.Close()
+	defer func() { _ = tracer.Close() }()
 
 	// Create and end a span
 	ctx := context.Background()
@@ -142,7 +142,7 @@ func TestHawkTracer_MaxRetriesExhausted(t *testing.T) {
 		RetryBackoff: 1 * time.Millisecond,
 	})
 	require.NoError(t, err)
-	defer tracer.Close()
+	defer func() { _ = tracer.Close() }()
 
 	// Create and end a span
 	ctx := context.Background()
@@ -188,7 +188,7 @@ func TestHawkTracer_Batching(t *testing.T) {
 		FlushInterval: 1 * time.Hour,
 	})
 	require.NoError(t, err)
-	defer tracer.Close()
+	defer func() { _ = tracer.Close() }()
 
 	ctx := context.Background()
 
@@ -249,7 +249,7 @@ func TestHawkTracer_BackgroundFlush(t *testing.T) {
 	// Wait for background flush
 	time.Sleep(150 * time.Millisecond)
 
-	tracer.Close()
+	_ = tracer.Close()
 
 	// Should have flushed at least once
 	mu.Lock()
@@ -268,7 +268,7 @@ func TestHawkTracer_ConcurrentSpans(t *testing.T) {
 		BatchSize: 100,
 	})
 	require.NoError(t, err)
-	defer tracer.Close()
+	defer func() { _ = tracer.Close() }()
 
 	// Create many spans concurrently
 	concurrency := 50

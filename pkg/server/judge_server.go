@@ -28,6 +28,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/decision"
 	"github.com/teradata-labs/loom/pkg/evals/judges"
+	"github.com/teradata-labs/loom/pkg/evals/judgeweight"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -84,7 +85,10 @@ func (s *JudgeServer) GetJudgeConfig(id string) (*loomv1.JudgeConfig, error) {
 	return cfg, nil
 }
 
-// RegisterJudge stores a judge configuration.
+// RegisterJudge stores a judge configuration. It answers InvalidArgument for
+// a missing config, a decision block that decision.ValidateConfig refuses,
+// and a weight that is not a finite number of 0 or more
+// (judgeweight.Validate).
 func (s *JudgeServer) RegisterJudge(ctx context.Context, req *loomv1.RegisterJudgeRequest) (*loomv1.RegisterJudgeResponse, error) {
 	if req.Config == nil {
 		return nil, status.Error(codes.InvalidArgument, "config is required")
@@ -94,6 +98,25 @@ func (s *JudgeServer) RegisterJudge(ctx context.Context, req *loomv1.RegisterJud
 	// key is sent), and its other fields follow the same rules as an
 	// agent's decision block.
 	if err := decision.ValidateConfig(req.Config.GetDecision()); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "judge config: %v", err)
+	}
+	// A weight is a finite number that is 0 or greater; 0 means the default,
+	// 1. Refuse anything else here, where the caller can correct it. Without
+	// this check the config is stored and every evaluation with the judge
+	// fails when the judge is built.
+	//
+	// The log line is at debug, the level of this handler's other line. The
+	// refusal is the caller's input error and reaches the caller as
+	// InvalidArgument; no handler of this package logs an InvalidArgument at
+	// warn or error, and a client that repeats a bad request must not fill
+	// the error log.
+	label := judgeweight.Label(req.Config.GetName(), req.Config.GetId())
+	if err := judgeweight.Validate(label, req.Config.GetWeight()); err != nil {
+		s.logger.Debug("judge registration refused: weight is not allowed",
+			zap.String("judge_id", req.Config.GetId()),
+			zap.String("judge_name", req.Config.GetName()),
+			zap.Float64("weight", req.Config.GetWeight()),
+			zap.Error(err))
 		return nil, status.Errorf(codes.InvalidArgument, "judge config: %v", err)
 	}
 

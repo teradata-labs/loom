@@ -630,6 +630,8 @@ looms eval <subcommand> [flags]
 | `--thread` | string | `""` | Thread ID to use (default: suite's agent_id) |
 | `--store` | string | `./evals.db` | SQLite database path |
 
+`run` refuses a suite file in which a judge under `spec.multi_judge.judges` has a `weight` that is not a finite number of 0 or more (a negative number, `.nan`, `.inf`). It prints the judge and the value and exits with status 1 before any test case runs. `0` or no `weight` key means the default, `1`. `looms validate` applies the same check to an `EvalSuite` file and does not need the `hawk` build tag.
+
 **Flags (list):**
 
 | Flag | Type | Default | Description |
