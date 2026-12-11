@@ -117,7 +117,7 @@ func requireNeverDone(t *testing.T, mgr *task.Manager, tk *task.Task, msg string
 	}
 }
 
-func approve() *loomv1.GateDecision {
+func approveGate() *loomv1.GateDecision {
 	return &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE}
 }
 
@@ -149,7 +149,7 @@ func TestTrackedGate_RewindToAnEarlierGateDoesNotCompleteLaterStages(t *testing.
 			pattern := pipeline(stages...)
 
 			s1 := suspendGated(t, r.orch, pattern)
-			_, err := r.orch.ResumeWorkflow(ctx, pattern, s1.Checkpoint, approve())
+			_, err := r.orch.ResumeWorkflow(ctx, pattern, s1.Checkpoint, approveGate())
 			var s2 *WorkflowSuspended
 			require.ErrorAs(t, err, &s2)
 			require.Equal(t, int32(2), s2.Checkpoint.GetPendingGate().GetStageNumber())
@@ -180,11 +180,11 @@ func TestTrackedGate_RewindToAnEarlierGateDoesNotCompleteLaterStages(t *testing.
 			require.Empty(t, r.completions(), "the rewind records no completion")
 
 			// The run carries on tracked to the end.
-			_, err = r.orch.ResumeWorkflow(ctx, pattern, s3.Checkpoint, approve())
+			_, err = r.orch.ResumeWorkflow(ctx, pattern, s3.Checkpoint, approveGate())
 			var s4 *WorkflowSuspended
 			require.ErrorAs(t, err, &s4)
 			require.Equal(t, int32(2), s4.Checkpoint.GetPendingGate().GetStageNumber())
-			_, err = r.orch.ResumeWorkflow(ctx, pattern, s4.Checkpoint, approve())
+			_, err = r.orch.ResumeWorkflow(ctx, pattern, s4.Checkpoint, approveGate())
 			require.NoError(t, err)
 
 			rows, root = stagesInOrder(t, r.mgr)
@@ -216,7 +216,7 @@ func TestTrackedGate_RewindMovesTheReviewNote(t *testing.T) {
 		&loomv1.PipelineStage{AgentId: "executor", PromptTemplate: "C: {{previous}}"},
 	)
 	s1 := suspendGated(t, r.orch, pattern)
-	_, err := r.orch.ResumeWorkflow(ctx, pattern, s1.Checkpoint, approve())
+	_, err := r.orch.ResumeWorkflow(ctx, pattern, s1.Checkpoint, approveGate())
 	var s2 *WorkflowSuspended
 	require.ErrorAs(t, err, &s2)
 	rows, _ := stagesInOrder(t, r.mgr)
@@ -240,7 +240,7 @@ func TestTrackedGate_RewindMovesTheReviewNote(t *testing.T) {
 		require.NotEqual(t, task.StatusName(loomv1.TaskStatus_TASK_STATUS_OPEN), h.NewStatus, "the stage was not released (history: %+v)", h)
 	}
 
-	_, err = r.orch.ResumeWorkflow(ctx, pattern, s3.Checkpoint, approve())
+	_, err = r.orch.ResumeWorkflow(ctx, pattern, s3.Checkpoint, approveGate())
 	var s4 *WorkflowSuspended
 	require.ErrorAs(t, err, &s4)
 	rows, _ = stagesInOrder(t, r.mgr)
@@ -311,7 +311,7 @@ func TestTrackedGate_IterativeRewindsDoNotCompleteLaterStages(t *testing.T) {
 			&loomv1.PipelineStage{AgentId: "designer", PromptTemplate: "B: {{previous}}", HitlGate: &loomv1.HITLGate{ReviseTargetStageId: "analyst"}},
 		)
 		s1 := suspendGated(t, r.orch, pattern)
-		_, err := r.orch.ResumeWorkflow(ctx, pattern, s1.Checkpoint, approve())
+		_, err := r.orch.ResumeWorkflow(ctx, pattern, s1.Checkpoint, approveGate())
 		var s2 *WorkflowSuspended
 		require.ErrorAs(t, err, &s2)
 		_, err = r.orch.ResumeWorkflow(ctx, pattern, s2.Checkpoint,
@@ -341,7 +341,7 @@ func TestTrackedGate_IterativeRewindsDoNotCompleteLaterStages(t *testing.T) {
 			&loomv1.PipelineStage{AgentId: "executor", PromptTemplate: "C: {{previous}}"},
 		)
 		s1 := suspendGated(t, r.orch, pattern)
-		_, err := r.orch.ResumeWorkflow(ctx, pattern, s1.Checkpoint, approve())
+		_, err := r.orch.ResumeWorkflow(ctx, pattern, s1.Checkpoint, approveGate())
 		var s2 *WorkflowSuspended
 		require.ErrorAs(t, err, &s2, "the restart reran stage 1, whose gate fired again")
 		require.Equal(t, int32(1), s2.Checkpoint.GetPendingGate().GetStageNumber())
@@ -429,7 +429,7 @@ func TestTrackedGate_NextExecutionDoesNotAdoptARunWaitingForReview(t *testing.T)
 	}
 	require.Empty(t, r.completions(), "the failed execution completed nothing")
 
-	_, err = r.orch.ResumeWorkflow(ctx, pattern, first.Checkpoint, approve())
+	_, err = r.orch.ResumeWorkflow(ctx, pattern, first.Checkpoint, approveGate())
 	require.NoError(t, err)
 	rows, root = boardStages(t, r.mgr, firstBoard)
 	for i, st := range rows {
@@ -479,4 +479,33 @@ func TestTrackedResume_RejectionSettlesStagesAfterTheCallerCancels(t *testing.T)
 		require.Equal(t, loomv1.TaskStatus_TASK_STATUS_CANCELLED, st.Status, "stage %d", i+2)
 		require.Equal(t, "rejected at review: wrong table", st.CloseReason, "stage %d", i+2)
 	}
+}
+
+// A stage that once waited on an answer to its agent's question carries
+// "Waiting for your answer" until something rewrites its notes. When the run
+// next waits on a different stage, that note is as stale as a review note: the
+// board must show one stage waiting, not two.
+func TestTrackedSuspension_ClearsAStaleAnswerNote(t *testing.T) {
+	ctx := context.Background()
+	r := newRewindRig(t, map[string]agent.LLMProvider{
+		"analyst":  newRecordingLLMProvider("req v1"),
+		"designer": newRecordingLLMProvider("design v1"),
+	}, nil)
+	pattern := pipeline(
+		&loomv1.PipelineStage{AgentId: "analyst", PromptTemplate: "A: {{previous}}", HitlGate: &loomv1.HITLGate{}},
+		&loomv1.PipelineStage{AgentId: "designer", PromptTemplate: "B: {{previous}}"},
+	)
+	s1 := suspendGated(t, r.orch, pattern)
+	rows, root := stagesInOrder(t, r.mgr)
+	rows[1].Notes = awaitingAnswerNote
+	_, err := r.mgr.UpdateTask(ctx, rows[1], nil)
+	require.NoError(t, err)
+
+	tracked := NewTaskTrackedOrchestrator(r.orch, r.mgr, observability.NewNoOpTracer(), zaptest.NewLogger(t))
+	rows, _ = stagesInOrder(t, r.mgr)
+	tracked.recordSuspension(ctx, root.BoardID, rows, s1.Checkpoint)
+
+	rows, _ = stagesInOrder(t, r.mgr)
+	require.Equal(t, awaitingReviewNote, rows[0].Notes, "stage 1 is the one waiting")
+	require.Empty(t, rows[1].Notes, "stage 2 is not waiting for an answer any more")
 }
