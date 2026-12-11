@@ -783,8 +783,9 @@ const (
 // the user message is stored once and tools are not run again.
 //
 // Bus messages are not persisted, so a message that still fails is answered
-// with an error reply to the sender (in_reply_to the message, metadata
-// "error" and "loom.error_reply") instead of being dropped silently (#532). A turn parked for a human
+// with an error reply published to the message's topic, where every
+// subscriber (including the sender) sees it (in_reply_to the message, metadata
+// "error" and "loom.error_reply"), instead of being dropped silently (#532). A turn parked for a human
 // decision is not a failure and gets no error reply; nothing publishes its
 // result to the bus if it is resumed later.
 func (s *MultiAgentServer) chatSpawnedAgent(
@@ -861,8 +862,9 @@ func spawnedChatOutcome(ctx context.Context, err error) string {
 	}
 }
 
-// publishSpawnedErrorReply tells the sender its message was not processed.
-// The payload names the outcome but not the error text, which can carry
+// publishSpawnedErrorReply publishes, to the topic the message came from, that
+// the message was not processed; every subscriber of the topic receives it,
+// not only the sender. The payload names the outcome but not the error text, which can carry
 // provider details and goes to every subscriber of the topic; the error is in
 // the server log under the message ID.
 func (s *MultiAgentServer) publishSpawnedErrorReply(ctx context.Context, spawned *spawnedAgentContext, msg *loomv1.BusMessage, outcome string, logger *zap.Logger) {
