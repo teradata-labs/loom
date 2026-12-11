@@ -110,7 +110,9 @@ service TaskService {
     option (google.api.http) = {get: "/v1/boards/{board_id}/ready"};
   }
 
-  // GetBlockedTasks returns tasks waiting on unfinished dependencies.
+  // GetBlockedTasks returns tasks in BLOCKED status: explicit holds, and rows an earlier build
+  // blocked automatically. A task that only waits on an unfinished BLOCKS dependency is OPEN and
+  // is not listed; GetReadyFront and ClaimTask enforce that order.
   rpc GetBlockedTasks(GetBlockedTasksRequest) returns (GetBlockedTasksResponse) {
     option (google.api.http) = {get: "/v1/boards/{board_id}/blocked"};
   }

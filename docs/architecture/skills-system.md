@@ -570,7 +570,7 @@ At the no-tool-call return path of `runConversationLoop`, before the agent hands
   |                     but never closed|
   | BLOCKED_NO_HITL     never surfaced  |
   |                     as a question   |
-  | OPEN_UNSTARTED      created but     |
+  | OPEN_UNSTARTED      created, ready, |
   |                     never claimed   |
   |                                    |
   | DEFERRED/DONE/CANCELLED = healthy   |

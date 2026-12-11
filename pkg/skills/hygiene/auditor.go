@@ -31,6 +31,22 @@ type SkillRunLister interface {
 	ListBySkillRun(ctx context.Context, skillName, sessionID string) ([]*task.Task, error)
 }
 
+// ReadinessChecker reports whether every BLOCKS dependency of a task has
+// finished (task.Manager.IsReady). A lister that also implements it lets the
+// auditor tell a step that is waiting its turn from one nobody started: a
+// BLOCKS edge leaves its dependent OPEN and unclaimed, so without this check a
+// planned step behind an unfinished one would read as open_unstarted and the
+// enforcer would defer it, and DEFERRED is terminal, so the plan would lose
+// it. A lister without it keeps the old rule.
+type ReadinessChecker interface {
+	IsReady(ctx context.Context, taskID string) bool
+}
+
+// The agent hands the auditor its *task.Manager. The check is a type
+// assertion, so this keeps a signature change from silently bringing back
+// the old rule.
+var _ ReadinessChecker = (*task.Manager)(nil)
+
 // ActiveSkillSource exposes the orchestrator's active-skill view. Defined
 // as an interface so tests don't need a real Orchestrator.
 type ActiveSkillSource interface {
@@ -177,7 +193,7 @@ func (a *Auditor) Audit(ctx context.Context, sessionID string, cfg *loomv1.Hygie
 			if t == nil {
 				continue
 			}
-			kind, ok := classify(t)
+			kind, ok := a.classify(ctx, t)
 			if !ok {
 				continue
 			}
@@ -221,21 +237,26 @@ func (a *Auditor) Audit(ctx context.Context, sessionID string, cfg *loomv1.Hygie
 //   - BLOCKED      -> always a violation (no HITL was surfaced from inside
 //     the hygiene-relevant lifecycle; the auditor can't see the chat, so
 //     it conservatively treats every BLOCKED as needing surfacing).
-//   - OPEN         -> violation only when never claimed (ClaimedAt == nil).
+//   - OPEN         -> violation only when never claimed (ClaimedAt == nil)
+//     and not waiting on an unfinished BLOCKS dependency (ReadinessChecker).
 //     OPEN tasks that were claimed-and-released are not the same failure
-//     mode; the agent at least tried.
+//     mode; the agent at least tried. A step waiting its turn is not a
+//     failure at all.
 //   - DONE / DEFERRED / CANCELLED -> healthy.
-func classify(t *task.Task) (ViolationKind, bool) {
+func (a *Auditor) classify(ctx context.Context, t *task.Task) (ViolationKind, bool) {
 	switch t.Status {
 	case loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS:
 		return ViolationInProgressOrphan, true
 	case loomv1.TaskStatus_TASK_STATUS_BLOCKED:
 		return ViolationBlockedNoHITL, true
 	case loomv1.TaskStatus_TASK_STATUS_OPEN:
-		if t.ClaimedAt == nil {
-			return ViolationOpenUnstarted, true
+		if t.ClaimedAt != nil {
+			return ViolationUnknown, false
 		}
-		return ViolationUnknown, false
+		if rc, ok := a.lister.(ReadinessChecker); ok && !rc.IsReady(ctx, t.ID) {
+			return ViolationUnknown, false // waiting on an unfinished step
+		}
+		return ViolationOpenUnstarted, true
 	default:
 		return ViolationUnknown, false
 	}
