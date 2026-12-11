@@ -256,3 +256,36 @@ func TestAuditor_NewAuditor_PanicsOnNil(t *testing.T) {
 		NewAuditor(&stubLister{}, nil)
 	})
 }
+
+// readyLister is a stubLister that also reports readiness, as task.Manager
+// does: tasks in waiting are behind an unfinished BLOCKS dependency.
+type readyLister struct {
+	stubLister
+	waiting map[string]bool
+}
+
+func (r *readyLister) IsReady(_ context.Context, taskID string) bool { return !r.waiting[taskID] }
+
+// A never-claimed OPEN step waiting on an unfinished step is waiting its turn,
+// not unstarted: flagging it lets the enforcer defer it, and DEFERRED is
+// terminal, so the plan would lose the step. A ready OPEN step is still
+// open_unstarted, and a lister without readiness keeps the old rule.
+func TestAuditor_Audit_WaitingStepIsNotUnstarted(t *testing.T) {
+	tasks := map[string][]*task.Task{"sql|s1": {
+		{ID: "step-0", Status: loomv1.TaskStatus_TASK_STATUS_OPEN},
+		{ID: "step-1", Status: loomv1.TaskStatus_TASK_STATUS_OPEN},
+	}}
+	src := &stubActiveSrc{bySession: map[string][]*skills.ActiveSkill{"s1": {active("sql")}}}
+
+	withReadiness := NewAuditor(&readyLister{stubLister: stubLister{byKey: tasks}, waiting: map[string]bool{"step-1": true}}, src)
+	report, err := withReadiness.Audit(context.Background(), "s1", nil)
+	require.NoError(t, err)
+	require.Len(t, report.Violations, 1, "only the ready step is unstarted")
+	assert.Equal(t, "step-0", report.Violations[0].Task.ID)
+	assert.Equal(t, ViolationOpenUnstarted, report.Violations[0].Kind)
+
+	without := NewAuditor(&stubLister{byKey: tasks}, src)
+	report, err = without.Audit(context.Background(), "s1", nil)
+	require.NoError(t, err)
+	assert.Len(t, report.Violations, 2, "a lister without readiness keeps the old rule")
+}
