@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -69,7 +70,13 @@ func (t *TaskTrackedOrchestrator) ExecutePattern(ctx context.Context, pattern *l
 	patternType := GetPatternType(pattern)
 
 	// Check for resumable board from a prior execution of this workflow.
-	boardID, resumeStage := t.findResumableBoard(ctx, patternType)
+	boardID, resumeStage := t.findResumableBoard(ctx, patternType, pattern.GetWorkflowId())
+
+	// Fix the run's workflow id before it starts. Without a caller-supplied id
+	// the executor invents one internally, and that id is the only thing a HITL
+	// checkpoint carries back to ResumeWorkflow — so the board records it, and
+	// the resume finds this board by it.
+	pattern = t.withWorkflowID(pattern, patternType)
 
 	// Create board + tasks if no prior board exists.
 	var stageTasks []*task.Task
@@ -129,19 +136,22 @@ func (t *TaskTrackedOrchestrator) ExecutePattern(ctx context.Context, pattern *l
 	result, err := t.inner.ExecutePattern(ctx, pattern)
 
 	// A HITL gate suspension is not a failure — the run resumes later against
-	// the same board, so leave task state untouched instead of closing
-	// in-progress tasks as failed.
+	// the same board (ResumeWorkflow finds it by workflow id), so nothing is
+	// cancelled and the root stays open. The stages that finished before the
+	// gate are recorded now, though: they are done whatever the reviewer
+	// decides, and leaving them IN_PROGRESS showed a paused run as still working.
 	var suspended *WorkflowSuspended
 	if errors.As(err, &suspended) {
 		t.logger.Info("task tracking: workflow suspended at HITL gate; board left open",
 			zap.String("gated_stage", suspended.Checkpoint.GetPendingGate().GetStageAgentId()))
+		t.recordSuspension(ctx, boardID, stageTasks, suspended.Checkpoint)
 		return result, err
 	}
 
-	// Record results into tasks regardless of success/failure.
-	t.recordResults(ctx, stageTasks, result, err)
-
-	// Close the root task too. recordResults deliberately walks only stageTasks
+	// Record results into the stage tasks and close the root, in the order
+	// settleRun explains (root first when the run did not succeed).
+	//
+	// The root has to be closed explicitly. recordResults deliberately walks only stageTasks
 	// — the root is excluded there so it cannot shift the by-index mapping from
 	// agent results to stages — which left it IN_PROGRESS forever after its
 	// children finished. Beyond looking wrong on a board, an open root makes
@@ -152,7 +162,7 @@ func (t *TaskTrackedOrchestrator) ExecutePattern(ctx context.Context, pattern *l
 	// createBoardFromPattern returns stages only and the root is appended
 	// nowhere, the resume path because it filters the board listing through
 	// excludeWorkflowRootTask before recording anything.
-	t.closeRootTask(ctx, boardID, result, err)
+	t.settleRun(ctx, boardID, stageTasks, result, err)
 
 	return result, err
 }
@@ -189,8 +199,8 @@ func (t *TaskTrackedOrchestrator) closeRootTask(
 	// the run completing — nothing else ever closes them, and while one stayed
 	// open, findResumableBoard read the board as unfinished work and the next
 	// run of the same pattern recorded nothing at all (reproduced for
-	// fork_join, swarm and conditional). On failure they stay open: the board
-	// is genuinely unfinished and resumable.
+	// fork_join, swarm and conditional). On failure recordResults cancels them
+	// with every other unfinished child: they will never run either.
 	if !failed {
 		if all, err := t.listAllBoardTasks(ctx, boardID); err == nil {
 			for _, tk := range all {
@@ -205,8 +215,10 @@ func (t *TaskTrackedOrchestrator) closeRootTask(
 		}
 	}
 
+	// BLOCKED too: a run rejected at a review ends while its root is waiting.
 	root := t.findRootTask(ctx, boardID)
-	if root == nil || root.Status != loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS {
+	if root == nil || (root.Status != loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS &&
+		root.Status != loomv1.TaskStatus_TASK_STATUS_BLOCKED) {
 		return
 	}
 
@@ -245,6 +257,8 @@ func (t *TaskTrackedOrchestrator) createBoardFromPattern(
 	boardName := fmt.Sprintf("workflow:%s:%s", patternType, time.Now().Format("20060102-150405"))
 	board, err := t.manager.CreateBoard(ctx, &task.TaskBoard{
 		Name: boardName,
+		// The run's workflow id: what ResumeWorkflow finds this board by.
+		WorkflowID: pattern.GetWorkflowId(),
 		Metadata: map[string]string{
 			"pattern_type": patternType,
 			"created_by":   "task_tracked_orchestrator",
@@ -252,6 +266,51 @@ func (t *TaskTrackedOrchestrator) createBoardFromPattern(
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("create board: %w", err)
+	}
+
+	// The root task owns the workflow's ACTIVITY; the stage tasks own its
+	// STRUCTURE.
+	//
+	// Stage tasks already record lifecycle (opened, in progress, closed with
+	// output), but nothing the stage agents actually did — the inner
+	// orchestrator runs every stage under one context, so there is no single
+	// stage a message could honestly be attributed to. Attributing the run to
+	// one root task instead keeps attribution truthful and gives a reader one
+	// timeline holding the whole run. Per-stage drill-down comes from the
+	// AgentID already on each timeline event, since every stage is a distinct
+	// agent.
+	//
+	// Failure here is not fatal: without a root task the run proceeds exactly
+	// as it did before, with stage lifecycle and no activity attribution.
+	root, rootErr := t.manager.CreateTask(ctx, &task.Task{
+		Title:    runTitle(ctx, patternType),
+		BoardID:  board.ID,
+		Category: loomv1.TaskCategory_TASK_CATEGORY_IMPLEMENTATION,
+		Priority: loomv1.TaskPriority_TASK_PRIORITY_MEDIUM,
+		Status:   loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS,
+		// Workflow, not implicit: the root is the run's card on a board, the
+		// task a person looks at, and boards hide implicit (per-turn
+		// bookkeeping) tasks — so an implicit root left a run with loose
+		// stages and no card at all.
+		CreatedVia: taskctx.CreatedViaWorkflow,
+		// ClaimedBySession is deliberately NOT set. A workflow run is not owned
+		// by a conversation session, and an earlier version put the board NAME
+		// in this field — which is a session-id column, so it silently broke any
+		// session-scoped query that matched on it. The board name lives in
+		// metadata instead, where it is a label rather than a false join key.
+		Metadata: runMetadata(ctx, map[string]string{
+			workflowRootMetadataKey: "true",
+			"pattern_type":          patternType,
+			"board_name":            boardName,
+		}, pattern.GetWorkflowId()),
+	})
+	if rootErr != nil {
+		t.logger.Warn("task tracking: no workflow root task; stage lifecycle only",
+			zap.String("board_id", board.ID), zap.Error(rootErr))
+	} else {
+		// The run is ONE task on a board; its stages are that task's subtasks.
+		// Created before the stages so each stage can name it as its parent.
+		ctx = context.WithValue(ctx, stageParentKey{}, root.ID)
 	}
 
 	var tasks []*task.Task
@@ -271,7 +330,7 @@ func (t *TaskTrackedOrchestrator) createBoardFromPattern(
 		tasks, err = t.createSwarmTasks(ctx, board.ID, p.Swarm)
 	default:
 		// Unknown pattern — create a single task.
-		tk, createErr := t.manager.CreateTask(ctx, &task.Task{
+		tk, createErr := t.createStage(ctx, &task.Task{
 			Title:    fmt.Sprintf("%s workflow execution", patternType),
 			BoardID:  board.ID,
 			Category: loomv1.TaskCategory_TASK_CATEGORY_IMPLEMENTATION,
@@ -288,42 +347,8 @@ func (t *TaskTrackedOrchestrator) createBoardFromPattern(
 		return nil, nil, fmt.Errorf("create tasks for %s: %w", patternType, err)
 	}
 
-	// The root task owns the workflow's ACTIVITY; the stage tasks own its
-	// STRUCTURE.
-	//
-	// Stage tasks already record lifecycle (opened, in progress, closed with
-	// output), but nothing the stage agents actually did — the inner
-	// orchestrator runs every stage under one context, so there is no single
-	// stage a message could honestly be attributed to. Attributing the run to
-	// one root task instead keeps attribution truthful and gives a reader one
-	// timeline holding the whole run. Per-stage drill-down comes from the
-	// AgentID already on each timeline event, since every stage is a distinct
-	// agent.
-	//
-	// Failure here is not fatal: without a root task the run proceeds exactly
-	// as it did before, with stage lifecycle and no activity attribution.
-	root, rootErr := t.manager.CreateTask(ctx, &task.Task{
-		Title:      fmt.Sprintf("%s workflow", patternType),
-		BoardID:    board.ID,
-		Category:   loomv1.TaskCategory_TASK_CATEGORY_IMPLEMENTATION,
-		Priority:   loomv1.TaskPriority_TASK_PRIORITY_MEDIUM,
-		Status:     loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS,
-		CreatedVia: taskctx.CreatedViaImplicit,
-		// ClaimedBySession is deliberately NOT set. A workflow run is not owned
-		// by a conversation session, and an earlier version put the board NAME
-		// in this field — which is a session-id column, so it silently broke any
-		// session-scoped query that matched on it. The board name lives in
-		// metadata instead, where it is a label rather than a false join key.
-		Metadata: map[string]string{
-			workflowRootMetadataKey: "true",
-			"pattern_type":          patternType,
-			"board_name":            boardName,
-		},
-	})
-	if rootErr != nil {
-		t.logger.Warn("task tracking: no workflow root task; stage lifecycle only",
-			zap.String("board_id", board.ID), zap.Error(rootErr))
-	} else {
+	if rootErr == nil {
+		// Kept alongside ParentID: the dependency graph view reads these edges.
 		t.linkStagesToRoot(ctx, root, tasks)
 	}
 
@@ -537,7 +562,7 @@ func (t *TaskTrackedOrchestrator) createPipelineTasks(ctx context.Context, board
 	var prevTaskID string
 
 	for i, stage := range pipeline.Stages {
-		tk, err := t.manager.CreateTask(ctx, &task.Task{
+		tk, err := t.createStage(ctx, &task.Task{
 			Title:       fmt.Sprintf("Stage %d: %s", i+1, t.agentLabel(ctx, stage.AgentId)),
 			Description: stage.PromptTemplate,
 			Objective:   fmt.Sprintf("Complete pipeline stage %d", i+1),
@@ -558,7 +583,7 @@ func (t *TaskTrackedOrchestrator) createPipelineTasks(ctx context.Context, board
 
 		// Chain dependency: each stage depends on the previous.
 		if prevTaskID != "" {
-			err = t.manager.AddDependency(ctx, &task.TaskDependency{
+			err = t.manager.AddSequenceDependency(ctx, &task.TaskDependency{
 				FromTaskID: tk.ID,
 				ToTaskID:   prevTaskID,
 				Type:       loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
@@ -578,7 +603,7 @@ func (t *TaskTrackedOrchestrator) createForkJoinTasks(ctx context.Context, board
 	var parallelIDs []string
 
 	for i, agentID := range fj.AgentIds {
-		tk, err := t.manager.CreateTask(ctx, &task.Task{
+		tk, err := t.createStage(ctx, &task.Task{
 			Title:       fmt.Sprintf("Fork agent %d: %s", i+1, t.agentLabel(ctx, agentID)),
 			Description: fj.Prompt,
 			Objective:   "Complete parallel execution",
@@ -600,7 +625,7 @@ func (t *TaskTrackedOrchestrator) createForkJoinTasks(ctx context.Context, board
 	}
 
 	// Create merge task that depends on all parallel tasks.
-	mergeTk, err := t.manager.CreateTask(ctx, &task.Task{
+	mergeTk, err := t.createStage(ctx, &task.Task{
 		Title:    fmt.Sprintf("Join: merge %d results (%s)", len(fj.AgentIds), fj.MergeStrategy.String()),
 		BoardID:  boardID,
 		Category: loomv1.TaskCategory_TASK_CATEGORY_REVIEW,
@@ -618,7 +643,7 @@ func (t *TaskTrackedOrchestrator) createForkJoinTasks(ctx context.Context, board
 	tasks = append(tasks, mergeTk)
 
 	for _, pid := range parallelIDs {
-		err = t.manager.AddDependency(ctx, &task.TaskDependency{
+		err = t.manager.AddSequenceDependency(ctx, &task.TaskDependency{
 			FromTaskID: mergeTk.ID,
 			ToTaskID:   pid,
 			Type:       loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
@@ -635,7 +660,7 @@ func (t *TaskTrackedOrchestrator) createForkJoinTasks(ctx context.Context, board
 func (t *TaskTrackedOrchestrator) createParallelTasks(ctx context.Context, boardID string, par *loomv1.ParallelPattern) ([]*task.Task, error) {
 	var tasks []*task.Task
 	for i, agentTask := range par.Tasks {
-		tk, err := t.manager.CreateTask(ctx, &task.Task{
+		tk, err := t.createStage(ctx, &task.Task{
 			Title:       fmt.Sprintf("Parallel task %d: %s", i+1, t.agentLabel(ctx, agentTask.AgentId)),
 			Description: agentTask.Prompt,
 			BoardID:     boardID,
@@ -661,7 +686,7 @@ func (t *TaskTrackedOrchestrator) createConditionalTasks(ctx context.Context, bo
 	var tasks []*task.Task
 
 	// Classifier task.
-	classifierTk, err := t.manager.CreateTask(ctx, &task.Task{
+	classifierTk, err := t.createStage(ctx, &task.Task{
 		Title:    fmt.Sprintf("Classify: %s", t.agentLabel(ctx, cond.ConditionAgentId)),
 		BoardID:  boardID,
 		Category: loomv1.TaskCategory_TASK_CATEGORY_DECISION,
@@ -680,7 +705,7 @@ func (t *TaskTrackedOrchestrator) createConditionalTasks(ctx context.Context, bo
 
 	// Branch tasks (all depend on classifier).
 	for branchKey := range cond.Branches {
-		branchTk, err := t.manager.CreateTask(ctx, &task.Task{
+		branchTk, err := t.createStage(ctx, &task.Task{
 			Title:    fmt.Sprintf("Branch: %s", branchKey),
 			BoardID:  boardID,
 			Category: loomv1.TaskCategory_TASK_CATEGORY_IMPLEMENTATION,
@@ -702,7 +727,7 @@ func (t *TaskTrackedOrchestrator) createConditionalTasks(ctx context.Context, bo
 		}
 		tasks = append(tasks, branchTk)
 
-		err = t.manager.AddDependency(ctx, &task.TaskDependency{
+		err = t.manager.AddSequenceDependency(ctx, &task.TaskDependency{
 			FromTaskID: branchTk.ID,
 			ToTaskID:   classifierTk.ID,
 			Type:       loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
@@ -721,7 +746,7 @@ func (t *TaskTrackedOrchestrator) createSwarmTasks(ctx context.Context, boardID 
 	var voteIDs []string
 
 	for i, agentID := range swarm.AgentIds {
-		tk, err := t.manager.CreateTask(ctx, &task.Task{
+		tk, err := t.createStage(ctx, &task.Task{
 			Title:       fmt.Sprintf("Vote %d: %s", i+1, t.agentLabel(ctx, agentID)),
 			Description: swarm.Question,
 			BoardID:     boardID,
@@ -742,7 +767,7 @@ func (t *TaskTrackedOrchestrator) createSwarmTasks(ctx context.Context, boardID 
 	}
 
 	// Decision task depends on all votes.
-	decisionTk, err := t.manager.CreateTask(ctx, &task.Task{
+	decisionTk, err := t.createStage(ctx, &task.Task{
 		Title:    fmt.Sprintf("Swarm decision: %s", swarm.Strategy.String()),
 		BoardID:  boardID,
 		Category: loomv1.TaskCategory_TASK_CATEGORY_DECISION,
@@ -757,7 +782,7 @@ func (t *TaskTrackedOrchestrator) createSwarmTasks(ctx context.Context, boardID 
 	tasks = append(tasks, decisionTk)
 
 	for _, vid := range voteIDs {
-		err = t.manager.AddDependency(ctx, &task.TaskDependency{
+		err = t.manager.AddSequenceDependency(ctx, &task.TaskDependency{
 			FromTaskID: decisionTk.ID,
 			ToTaskID:   vid,
 			Type:       loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
@@ -775,29 +800,72 @@ func (t *TaskTrackedOrchestrator) createSwarmTasks(ctx context.Context, boardID 
 // =============================================================================
 
 // recordResults maps workflow results back to tasks, closing them with outputs.
+//
+// When the run failed (execErr set, or no result), every child row that did
+// not get a result is then CANCELLED: the open ones too, not only the one that
+// was running. A run that fails never starts its later stages, and an OPEN
+// stage whose predecessor was just cancelled reads as ready work on the board
+// (cancelled counts as finished for ordering), so it would be offered to anyone
+// picking up the next task. CANCEL rather than close: CloseTask records DONE
+// and feeds graph memory a completion, so a failed run taught the memory that
+// this work succeeds.
 func (t *TaskTrackedOrchestrator) recordResults(
 	ctx context.Context,
 	stageTasks []*task.Task,
 	result *loomv1.WorkflowResult,
 	execErr error,
 ) {
-	if result == nil {
-		// Workflow failed entirely. CANCEL rather than close: CloseTask records
-		// DONE and feeds graph memory a completion, so a failed run taught the
-		// memory that this work succeeds.
-		for _, tk := range stageTasks {
-			if tk.Status == loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS {
-				reason := "workflow execution failed"
-				if execErr != nil {
-					reason = fmt.Sprintf("workflow failed: %s", execErr.Error())
-				}
-				if _, err := t.manager.CancelTask(ctx, tk.ID, reason); err != nil {
-					t.logger.Warn("task tracking: failed to cancel task on error",
-						zap.String("task_id", tk.ID), zap.Error(err))
-				}
-			}
-		}
+	recorded := t.closeStagesWithResults(ctx, stageTasks, result)
+	if execErr == nil && result != nil {
 		return
+	}
+
+	reason := "workflow execution failed"
+	if execErr != nil {
+		reason = fmt.Sprintf("workflow failed: %s", execErr.Error())
+	}
+	for _, tk := range stageTasks {
+		if tk == nil || recorded[tk.ID] || task.IsTerminal(tk.Status) {
+			continue
+		}
+		if _, err := t.manager.CancelTask(ctx, tk.ID, reason); err != nil {
+			t.logger.Warn("task tracking: failed to cancel task on error",
+				zap.String("task_id", tk.ID), zap.Error(err))
+		}
+	}
+}
+
+// resultStageIndex returns the stage row index an agent result names, and
+// whether it names one: ParallelExecutor stamps task_index (0-based), the
+// pipeline executors stamp stage (the 1-based stage number). It is the only
+// thing that tells two stages run by the same agent apart, and the only thing
+// that pairs a rerun stage (a revision, an iteration) with its own row.
+func resultStageIndex(res *loomv1.AgentResult) (int, bool) {
+	md := res.GetMetadata()
+	if s := md["task_index"]; s != "" {
+		if n, err := strconv.Atoi(s); err == nil {
+			return n, true
+		}
+	}
+	if s := md["stage"]; s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return n - 1, true
+		}
+	}
+	return 0, false
+}
+
+// closeStagesWithResults closes each stage row that an agent result maps to,
+// with that result's output, and returns the ids of the rows it handled
+// (already DONE ones included).
+func (t *TaskTrackedOrchestrator) closeStagesWithResults(
+	ctx context.Context,
+	stageTasks []*task.Task,
+	result *loomv1.WorkflowResult,
+) map[string]bool {
+	handled := map[string]bool{}
+	if result == nil {
+		return handled
 	}
 
 	// Map agent results to tasks by the result's OWN agent id, never by
@@ -817,61 +885,90 @@ func (t *TaskTrackedOrchestrator) recordResults(
 		}
 	}
 	sort.Slice(stageRows, func(a, b int) bool { return stageIndexOf(stageRows[a]) < stageIndexOf(stageRows[b]) })
-	claimRow := func(res *loomv1.AgentResult) *task.Task {
-		// PRIMARY key: the producer's own task_index AND its agent id. The
-		// index disambiguates one agent id appearing in several stages —
-		// matching by agent id alone, each duplicate-agent result claimed
-		// whichever of the twin rows was still free, writing each output into
-		// the other stage's task on the wrong completion order. The agent-id
-		// conjunct is what keeps the index trustworthy: task_index values
-		// also arrive from OUTSIDE this board's stage set — a conditional
-		// returns its selected branch's results as its own (a Parallel
-		// branch's index 0 would otherwise claim the classifier's row), and
-		// ParallelExecutor merges AgentTask.Metadata over its own task_index
+	assigned := make(map[*task.Task]*loomv1.AgentResult, len(stageRows))
+	var order []*task.Task
+	assign := func(tk *task.Task, res *loomv1.AgentResult) {
+		if _, seen := assigned[tk]; !seen {
+			order = append(order, tk)
+		}
+		assigned[tk] = res
+	}
+	for _, res := range result.AgentResults {
+		// PRIMARY key: the stage the producer names (resultStageIndex) AND its
+		// agent id. The index disambiguates one agent id appearing in several
+		// stages — matching by agent id alone, each duplicate-agent result
+		// claimed whichever of the twin rows was still free, writing each output
+		// into the other stage's task. The agent-id conjunct is what keeps the
+		// index trustworthy: index values also arrive from OUTSIDE this board's
+		// stage set — a conditional returns its selected branch's results as its
+		// own (a branch's index 0 would otherwise claim the classifier's row),
+		// and ParallelExecutor merges AgentTask.Metadata over its own task_index
 		// key, so a pattern reusing that key redirects the claim. A non-match
 		// falls through to the fallback below.
-		if idxStr := res.GetMetadata()["task_index"]; idxStr != "" {
-			if idx, err := strconv.Atoi(idxStr); err == nil {
-				for i, tk := range stageRows {
-					if tk != nil && stageIndexOf(tk) == idx && tk.Metadata[agentIDMetadataKey] == res.AgentId {
-						stageRows[i] = nil
-						return tk
-					}
+		//
+		// A later result for the same stage replaces an earlier one: after a
+		// revision or an iteration the run returns every attempt in order, and
+		// the last is what the stage ended with. It never moves on to another
+		// row of the same agent — after a rewind that put an earlier stage's
+		// rerun into the row still under review.
+		if idx, ok := resultStageIndex(res); ok {
+			var named *task.Task
+			for _, tk := range stageRows {
+				if stageIndexOf(tk) == idx && tk.Metadata[agentIDMetadataKey] == res.AgentId {
+					named = tk
+					break
 				}
 			}
-		}
-		// FALLBACK for producers that do not stamp task_index (fork_join and
-		// swarm executors today): first unclaimed row for the agent, in stage
-		// order — exact for distinct agents, first-free for duplicates.
-		for i, tk := range stageRows {
-			if tk == nil || tk.Metadata[agentIDMetadataKey] != res.AgentId {
+			if named != nil {
+				assign(named, res)
 				continue
 			}
-			stageRows[i] = nil
-			return tk
 		}
-		return nil
+		// FALLBACK for producers that name no stage (fork_join and swarm
+		// executors today): first unclaimed row for the agent, in stage order —
+		// exact for distinct agents, first-free for duplicates.
+		for _, tk := range stageRows {
+			if _, taken := assigned[tk]; taken || tk.Metadata[agentIDMetadataKey] != res.AgentId {
+				continue
+			}
+			assign(tk, res)
+			break
+		}
 	}
-	for _, agentResult := range result.AgentResults {
-		tk := claimRow(agentResult)
-		if tk == nil {
-			continue
-		}
+	for _, tk := range order {
+		agentResult := assigned[tk]
+		handled[tk.ID] = true
 
-		// Skip tasks already closed (from resume).
-		if tk.Status == loomv1.TaskStatus_TASK_STATUS_DONE {
-			continue
-		}
-
-		// Update notes with the stage output.
 		output := agentResult.Output
 		if len(output) > maxStageOutputNotes {
 			// Rune-safe: Notes is a proto string, and LLM output is far
 			// likelier than an agent id to carry multi-byte runes.
 			output = cutAtRuneBoundary(output, maxStageOutputNotes) + "\n[output truncated]"
 		}
-		tk.Notes = fmt.Sprintf("[%s] Stage completed\nOutput: %s",
-			time.Now().Format("2006-01-02 15:04"), output)
+		outputLine := "Output: " + output
+
+		// A row already DONE was closed by an earlier attempt (a resumed run, or
+		// a stage a reviewer's REVISE rewound and re-ran). It is never closed
+		// again: no second close history, completion event or graph-memory
+		// record. But its notes must show the output the stage ENDED with, so a
+		// rerun's newer output replaces the earlier one. An unchanged output (a
+		// resume replaying the same result) leaves the row untouched.
+		if tk.Status == loomv1.TaskStatus_TASK_STATUS_DONE {
+			if strings.HasSuffix(tk.Notes, "\n"+outputLine) {
+				continue
+			}
+			tk.Notes = fmt.Sprintf("[%s] Stage completed\n%s",
+				time.Now().Format("2006-01-02 15:04"), outputLine)
+			if _, err := t.manager.UpdateTask(ctx, tk, nil); err != nil {
+				t.logger.Warn("task tracking: failed to update task notes",
+					zap.String("task_id", tk.ID), zap.Error(err))
+			}
+			continue
+		}
+
+		// Update notes with the stage output.
+		tk.Notes = fmt.Sprintf("[%s] Stage completed\n%s",
+			time.Now().Format("2006-01-02 15:04"), outputLine)
 		if _, err := t.manager.UpdateTask(ctx, tk, nil); err != nil {
 			t.logger.Warn("task tracking: failed to update task notes",
 				zap.String("task_id", tk.ID), zap.Error(err))
@@ -884,6 +981,7 @@ func (t *TaskTrackedOrchestrator) recordResults(
 				zap.String("task_id", tk.ID), zap.Error(err))
 		}
 	}
+	return handled
 }
 
 // =============================================================================
@@ -904,6 +1002,14 @@ func (t *TaskTrackedOrchestrator) markStagesInProgress(ctx context.Context, task
 		if !isStageTask(tk) || tk.Status != loomv1.TaskStatus_TASK_STATUS_OPEN {
 			continue
 		}
+		// Only a stage whose earlier stages are finished is about to run. Stage
+		// order used to be enforced by the BLOCKED status that AddDependency set;
+		// stages are now chained with AddSequenceDependency and stay OPEN while
+		// they wait, so without this check every stage of a pipeline would read
+		// IN_PROGRESS from the first second.
+		if !t.manager.IsReady(ctx, tk.ID) {
+			continue
+		}
 		claimed, err := t.manager.ClaimTask(ctx, tk.ID, "workflow:"+patternType, "workflow-executor")
 		if err != nil {
 			// Non-fatal — task may already be claimed or blocked.
@@ -917,10 +1023,21 @@ func (t *TaskTrackedOrchestrator) markStagesInProgress(ctx context.Context, task
 	}
 }
 
+// waitingOnReview reports whether a board's run is paused at a review: its
+// root task is BLOCKED, the one status only a run waiting on a person has.
+func waitingOnReview(tasks []*task.Task) bool {
+	for _, tk := range tasks {
+		if isWorkflowRootTask(tk) && tk.Status == loomv1.TaskStatus_TASK_STATUS_BLOCKED {
+			return true
+		}
+	}
+	return false
+}
+
 // findResumableBoard looks for a board from a prior execution that has
 // incomplete tasks. Returns the board ID and the index of the first
 // non-DONE task (resume point), or ("", 0) if no resumable board exists.
-func (t *TaskTrackedOrchestrator) findResumableBoard(ctx context.Context, patternType string) (string, int) {
+func (t *TaskTrackedOrchestrator) findResumableBoard(ctx context.Context, patternType, workflowID string) (string, int) {
 	boards, err := t.manager.ListBoards(ctx)
 	if err != nil {
 		return "", 0
@@ -930,9 +1047,27 @@ func (t *TaskTrackedOrchestrator) findResumableBoard(ctx context.Context, patter
 		if b.Metadata["pattern_type"] != patternType || b.Metadata["created_by"] != "task_tracked_orchestrator" {
 			continue
 		}
+		// A board that records its run's workflow id belongs to that run alone.
+		// A run paused at a review has DONE stages and OPEN ones, which is
+		// exactly what this scan calls resumable — so matching on pattern type
+		// alone handed the paused run's board to the next, unrelated run of any
+		// pipeline. Older boards without the id keep the pattern-type match.
+		if b.WorkflowID != "" && b.WorkflowID != workflowID {
+			continue
+		}
 
 		tasks, err := t.listAllBoardTasks(ctx, b.ID)
 		if err != nil || len(tasks) == 0 {
+			continue
+		}
+
+		// A run waiting at a review (its root BLOCKED) is not resumable here
+		// even under the same workflow id: a scheduled workflow reuses its id
+		// on every execution, so the next execution adopted the paused run's
+		// board, and when it failed it cancelled that run's rows while the run
+		// still waited for its reviewer. Only ResumeWorkflow continues a run
+		// paused at a review.
+		if waitingOnReview(tasks) {
 			continue
 		}
 

@@ -1323,9 +1323,18 @@ type HygieneConfig struct {
 	Policy HygienePolicy `protobuf:"varint,2,opt,name=policy,proto3,enum=loom.v1.HygienePolicy" json:"policy,omitempty"`
 	// Maximum number of REQUIRE_FIX retries per turn before falling through
 	// to AUTO_FIX. <=0 falls back to the default of 2.
-	MaxRetries    int32 `protobuf:"varint,3,opt,name=max_retries,json=maxRetries,proto3" json:"max_retries,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	MaxRetries int32 `protobuf:"varint,3,opt,name=max_retries,json=maxRetries,proto3" json:"max_retries,omitempty"`
+	// Opt-in for agents that have no task_board tool. Such an agent cannot act
+	// on a REQUIRE_FIX request, so with this set the runtime settles its skill
+	// plan at the end of a turn instead of asking: an unfinished OPEN or
+	// IN_PROGRESS step is moved to DEFERRED with a note saying the turn ended
+	// before the step ran. Nothing is marked DONE and no completion is recorded,
+	// so the plan can be picked up again. BLOCKED steps are left for a person.
+	// Ignored under WARN_ONLY and for agents that have the task_board tool.
+	// Default false: the configured policy applies as it does to every agent.
+	SettleWithoutTaskTool bool `protobuf:"varint,4,opt,name=settle_without_task_tool,json=settleWithoutTaskTool,proto3" json:"settle_without_task_tool,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *HygieneConfig) Reset() {
@@ -1377,6 +1386,13 @@ func (x *HygieneConfig) GetMaxRetries() int32 {
 		return x.MaxRetries
 	}
 	return 0
+}
+
+func (x *HygieneConfig) GetSettleWithoutTaskTool() bool {
+	if x != nil {
+		return x.SettleWithoutTaskTool
+	}
+	return false
 }
 
 // SkillBinding ties a skill (or a glob/label-selector over the skill
@@ -1939,12 +1955,13 @@ const file_loom_v1_skill_proto_rawDesc = "" +
 	"\rtasks_enabled\x18\x0e \x01(\bH\x01R\ftasksEnabled\x88\x01\x01\x120\n" +
 	"\ahygiene\x18\x0f \x01(\v2\x16.loom.v1.HygieneConfigR\ahygieneB\x11\n" +
 	"\x0f_router_enabledB\x10\n" +
-	"\x0e_tasks_enabled\"\x8b\x01\n" +
+	"\x0e_tasks_enabled\"\xc4\x01\n" +
 	"\rHygieneConfig\x12\x1d\n" +
 	"\aenabled\x18\x01 \x01(\bH\x00R\aenabled\x88\x01\x01\x12.\n" +
 	"\x06policy\x18\x02 \x01(\x0e2\x16.loom.v1.HygienePolicyR\x06policy\x12\x1f\n" +
 	"\vmax_retries\x18\x03 \x01(\x05R\n" +
-	"maxRetriesB\n" +
+	"maxRetries\x127\n" +
+	"\x18settle_without_task_tool\x18\x04 \x01(\bR\x15settleWithoutTaskToolB\n" +
 	"\n" +
 	"\b_enabled\"\x95\x02\n" +
 	"\fSkillBinding\x12\x12\n" +

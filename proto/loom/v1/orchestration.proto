@@ -208,7 +208,13 @@ message HITLGateRequest {
   // The full stage output under review.
   string stage_output = 5;
 
-  // Request type (approval, decision, input, review).
+  // Request type. A review gate carries the gate's type (approval, decision,
+  // input, review). "agent_question" means the stage's agent asked a person a
+  // question and its turn parked: the checkpoint's next_stage_index is then the
+  // asking stage itself (not the stage after it), question holds the park
+  // notice, parked_request_id / parked_session_id name the human request, and
+  // the answer travels in GateDecision.feedback on an APPROVE (REVISE is
+  // refused; REJECT ends the run).
   string request_type = 6;
 
   // Advisory decision timeout in seconds (from HITLGate.timeout_seconds).
@@ -216,6 +222,13 @@ message HITLGateRequest {
 
   // Suggested decision options for the UI (e.g. approve, revise, reject).
   repeated string options = 8;
+
+  // Set only for request_type "agent_question": the id of the human request
+  // the parked turn stored (agent.TurnParkedError.RequestID), and the session
+  // the stage parked in. A host reads these instead of parsing question. Each
+  // ask, including a second ask or a validation retry that asks, gets its own.
+  string parked_request_id = 9;
+  string parked_session_id = 10;
 }
 
 // GateAction is the human's decision at a gate.
@@ -318,6 +331,23 @@ message WorkflowCheckpoint {
   // nothing. A server must never take the tenant from this field: it has to use
   // the tenant of the authenticated caller.
   string tenant_user_id = 15;
+
+  // Answers a person already gave to earlier questions from the stage this
+  // checkpoint is waiting on, oldest first. Set only on a checkpoint taken on
+  // an agent's question (pending_gate.request_type "agent_question") whose
+  // stage had asked before in this run: each answered re-run starts a fresh
+  // session, so these are how that stage still sees its earlier answers. On
+  // resume the new answer is appended and every answer is threaded into the
+  // stage's prompt (and into an output-validation retry's prompt).
+  repeated string stage_answers = 16;
+
+  // LLM usage the run made before this suspension that no result in
+  // all_results carries: the executor's own calls (a stage validation), a
+  // replaced attempt, and the turn that parked on an agent's question. The
+  // resume adds it to the run's totals, so a suspended run's cost is not lost.
+  // Cumulative across suspensions. Unset on a checkpoint from an earlier
+  // version, which therefore omits those calls.
+  AgentExecutionCost carried_usage = 17;
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.

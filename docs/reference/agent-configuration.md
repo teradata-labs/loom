@@ -919,6 +919,7 @@ Governs the end-of-turn audit that catches skill-emitted tasks left in `IN_PROGR
 | `enabled` | `*bool` | `true` (when unset) | Enable end-of-turn auditing. Uses proto3 optional so the loader distinguishes "not specified" (default true) from "explicitly false". |
 | `policy` | enum `HygienePolicy` | `REQUIRE_FIX` | Action taken when violations are found. See enum below. |
 | `max_retries` | `int32` | `2` | Cap on `REQUIRE_FIX` retries per turn before falling through to `AUTO_FIX` so the loop terminates. Values `<= 0` fall back to the default. |
+| `settle_without_task_tool` | `bool` | `false` | For an agent without the `task_board` tool, which cannot act on a fix-up request. When `true` (and `policy` is not `WARN_ONLY`), the agent is not asked to fix its board; its unfinished `OPEN` and `IN_PROGRESS` skill steps are moved to `DEFERRED` with a `[hygiene]` note saying the turn ended before the step ran. Nothing is marked `DONE` and no completion memory is written; `BLOCKED` steps are left as they are. Ignored for agents that have the tool. When `false`, the configured `policy` applies as for any agent. |
 
 **`HygienePolicy` enum values**:
 
