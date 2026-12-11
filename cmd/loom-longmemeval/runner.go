@@ -317,12 +317,9 @@ func (r *Runner) Run(ctx context.Context, entries []Entry, resultCh chan<- Entry
 	defer abort()
 	var abortErr atomic.Pointer[string]
 
-loop:
 	for i, entry := range entries {
-		select {
-		case <-runCtx.Done():
-			break loop
-		case sem <- struct{}{}:
+		if !acquireSlot(runCtx, sem) {
+			break
 		}
 
 		wg.Add(1)
@@ -359,6 +356,28 @@ loop:
 		return errors.New(*msg)
 	}
 	return ctx.Err()
+}
+
+// acquireSlot takes one slot of sem for the next entry and reports whether
+// the entry may start. It reports false, holding no slot, when the run was
+// aborted or cancelled.
+//
+// The check after the slot is taken is what makes an abort final. A worker
+// that aborts the run closes runCtx first and frees its slot after, so both
+// cases of the select can be ready when the loop arrives at it, and select
+// then picks one at random. Without the second check, one more entry started
+// after the abort about half of the times that happened.
+func acquireSlot(runCtx context.Context, sem chan struct{}) bool {
+	select {
+	case <-runCtx.Done():
+		return false
+	case sem <- struct{}{}:
+	}
+	if runCtx.Err() != nil {
+		<-sem
+		return false
+	}
+	return true
 }
 
 // overrideRejection reports whether an entry failed because the server

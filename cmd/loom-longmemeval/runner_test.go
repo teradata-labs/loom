@@ -449,6 +449,50 @@ func TestRunAbortsWhenServerIgnoresReplay(t *testing.T) {
 	assert.Len(t, fake.snapshotWeaveReqs(), 1)
 }
 
+// An aborted run starts no further entry, also when the abort and a free slot
+// are both ready at the moment the dispatch loop looks. That is the state a
+// worker leaves behind when it aborts and frees its slot before the loop
+// reaches its select; on a loaded machine it made
+// TestRunAbortsWhenServerIgnoresReplay see a second entry start.
+func TestAcquireSlot_AnAbortedRunStartsNoEntryEvenWithAFreeSlot(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		runCtx, abort := context.WithCancel(context.Background())
+		abort()
+		sem := make(chan struct{}, 1) // free: the aborting worker gave its slot back
+
+		require.False(t, acquireSlot(runCtx, sem),
+			"iteration %d: an entry was let through after the abort", i)
+		require.Empty(t, sem, "iteration %d: a refused entry kept its slot", i)
+	}
+}
+
+// A run that is not aborted gets its slot, and waits for one when all are
+// taken.
+func TestAcquireSlot_ALiveRunTakesASlotAndWaitsForOne(t *testing.T) {
+	runCtx, abort := context.WithCancel(context.Background())
+	defer abort()
+	sem := make(chan struct{}, 1)
+
+	require.True(t, acquireSlot(runCtx, sem))
+	require.Len(t, sem, 1)
+
+	got := make(chan bool, 1)
+	go func() { got <- acquireSlot(runCtx, sem) }()
+	select {
+	case <-got:
+		t.Fatal("a second entry started while the only slot was taken")
+	case <-time.After(20 * time.Millisecond):
+	}
+	<-sem // the first entry ends
+	require.True(t, <-got, "the waiting entry did not start when the slot was freed")
+
+	// An abort ends the wait of an entry that has no slot yet.
+	go func() { got <- acquireSlot(runCtx, sem) }()
+	abort()
+	require.False(t, <-got)
+	require.Len(t, sem, 1, "the entry that holds the slot keeps it")
+}
+
 // The same run against a replay-capable server completes cleanly — the echo
 // check passes when the scripted text comes back verbatim.
 func TestRunConversationSucceedsWhenServerHonorsReplay(t *testing.T) {
