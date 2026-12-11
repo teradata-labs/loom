@@ -131,8 +131,10 @@ type ChatCompletionResponse struct {
 	Created int64                  `json:"created"`
 	Model   string                 `json:"model"`
 	Choices []ChatCompletionChoice `json:"choices"`
-	Usage   ChatCompletionUsage    `json:"usage"`
-	Error   *OpenAIError           `json:"error,omitempty"`
+	// PromptFilterResults is returned by Azure OpenAI when a prompt is filtered.
+	PromptFilterResults []json.RawMessage   `json:"prompt_filter_results,omitempty"`
+	Usage               ChatCompletionUsage `json:"usage"`
+	Error               *OpenAIError        `json:"error,omitempty"`
 }
 
 // ChatCompletionChoice represents a completion choice.
