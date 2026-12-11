@@ -307,8 +307,8 @@ func (r *Runner) Close() error {
 func (r *Runner) Run(ctx context.Context, entries []Entry, resultCh chan<- EntryResult) error {
 	// A slot count below 1 can start no entry: 0 made the loop wait for a
 	// slot for ever, and a negative count made the channel panic.
-	if r.config.Concurrency < 1 {
-		return fmt.Errorf("concurrency must be at least 1 (got %d)", r.config.Concurrency)
+	if err := checkConcurrency(r.config.Concurrency); err != nil {
+		return err
 	}
 	sem := make(chan struct{}, r.config.Concurrency)
 	var wg sync.WaitGroup
@@ -361,6 +361,16 @@ func (r *Runner) Run(ctx context.Context, entries []Entry, resultCh chan<- Entry
 		return errors.New(*msg)
 	}
 	return ctx.Err()
+}
+
+// checkConcurrency refuses a number of slots that can run no entry. The run
+// command checks it before it does anything, and Runner.Run checks it again
+// for a caller that builds a Runner itself.
+func checkConcurrency(n int) error {
+	if n < 1 {
+		return fmt.Errorf("concurrency must be at least 1 (got %d)", n)
+	}
+	return nil
 }
 
 // acquireSlot takes one slot of sem for the next entry and reports whether

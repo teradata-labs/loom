@@ -19,6 +19,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -469,6 +471,43 @@ func TestRun_RefusesAConcurrencyBelowOne(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), fmt.Sprintf("concurrency must be at least 1 (got %d)", n))
 			assert.Empty(t, fake.snapshotWeaveReqs(), "a refused run must send nothing")
+		})
+	}
+}
+
+// The run command refuses a concurrency below 1 before it reads the dataset,
+// asks the server or writes anything: a results file from an earlier run at
+// the same path keeps its bytes. (Runner.Run refuses the value too, but the
+// command writes its output files after Run returns, and would have replaced
+// that file with an empty one.)
+func TestRunBenchmark_ABadConcurrencyIsRefusedBeforeAnyOutputIsWritten(t *testing.T) {
+	saved := struct {
+		concurrency             int
+		output, dataset, server string
+	}{concurrency, output, dataset, serverAddr}
+	t.Cleanup(func() {
+		concurrency, output, dataset, serverAddr = saved.concurrency, saved.output, saved.dataset, saved.server
+	})
+
+	for _, n := range []int{0, -1} {
+		t.Run(fmt.Sprintf("concurrency %d", n), func(t *testing.T) {
+			dir := t.TempDir()
+			earlier := []byte("{\"question_id\":\"kept\"}\n")
+			out := filepath.Join(dir, "results.jsonl")
+			require.NoError(t, os.WriteFile(out, earlier, 0o600))
+
+			concurrency = n
+			output = out
+			dataset = filepath.Join(dir, "no-such-dataset.json") // never read
+			serverAddr = "127.0.0.1:1"                           // never dialled
+
+			err := runBenchmark(nil, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("concurrency must be at least 1 (got %d)", n))
+
+			got, readErr := os.ReadFile(out)
+			require.NoError(t, readErr)
+			assert.Equal(t, earlier, got, "the earlier results file was changed")
 		})
 	}
 }

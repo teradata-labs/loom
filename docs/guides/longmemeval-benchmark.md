@@ -265,7 +265,7 @@ Additional run flags:
 |------|---------|--------------|
 | `--isolate` | `true` | Create a fresh `lme-tmp-<qid>` agent per entry; delete it afterward. Ensures no cross-entry memory bleed. |
 | `--occurred-at` | `true` | Send haystack/question dates as `WeaveRequest.occurred_at` so memories anchor at historical dates. Requires `server.allow_time_override: true` on the server. Ignored in `context-stuffing` mode — the no-memory baseline never sends `occurred_at` and runs on a stock server. |
-| `--concurrency` | `3` | Number of entries processed in parallel. Lower to `2` if you see Bedrock throttling. |
+| `--concurrency` | `3` | Number of entries processed in parallel, at least `1`; a lower value is refused before the run starts. Lower to `2` if you see Bedrock throttling. |
 | `--server` | `localhost:60051` | Loom gRPC address. |
 | `--agent` | `""` | Use a specific agent ID instead of cloning the default. |
 | `--offset` | `0` | Skip the first N filtered entries. |
