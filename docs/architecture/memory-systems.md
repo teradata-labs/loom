@@ -1140,27 +1140,36 @@ type TokenCounter struct {
     encoder  *tiktoken.Tiktoken
 }
 
-// updateTokenCount sums the per-layer caches, recounting only dirty layers.
-// ROM is counted once at construction; kernel and L1 are recounted when their
-// dirty flags are set; L2 and promoted are updated by whoever mutates them.
+// updateTokenCount refreshes the reporting caches (must hold lock). Nothing
+// acts on these values; the only actionable measure is releasePressure's
+// estimate.
 func (sm *SegmentedMemory) updateTokenCount() {
     if sm.kernelDirty {
-        sm.recountKernel() // tools + tool results + schema cache
+        sm.recountKernel() // the advertised tool schemas' serialized bytes
         sm.kernelDirty = false
     }
     if sm.l1Dirty {
-        sm.cachedL1Tokens = sm.tokenCounter.EstimateMessagesTokens(sm.l1Messages)
+        sm.cachedL1Tokens = sm.l1TokensLocked()
         sm.l1Dirty = false
     }
 
-    sm.tokenCount = sm.cachedROMTokens + sm.cachedKernelTokens +
-        sm.cachedL1Tokens + sm.cachedL2Tokens + sm.cachedPromotedTokens
+    count := sm.cachedROMTokens + sm.cachedKernelTokens +
+        sm.cachedL1Tokens + sm.cachedL2Tokens
 
-    // Set, not Use: an over-window count must report >100% so the compaction
-    // trigger fires. Use would reject it and leave usage reading 0.
-    sm.tokenBudget.Set(sm.tokenCount)
+    sm.tokenCount = count
+    sm.tokenBudget.Set(count)
+}
+
+// l1TokensLocked is EstimateMessagesTokens over the L1 rows, with each row's
+// content counted through msgTokenCache.
+func (sm *SegmentedMemory) l1TokensLocked() int {
+    return sm.tokenCounter.estimateMessagesTokens(sm.contextMessages, func(content string) int {
+        return sm.contentTokensLocked(sm.tokenCounter, content)
+    })
 }
 ```
+
+**One tokenization per string**: the content of a row is counted by three kinds of caller: the reporting count when the row arrives (`AddMessage`); every accurate count of the compiled context (each counts a row with `msgTokensLocked`; `accurateTokensLocked` and the accurate tier of `estimateTierLocked` are its two entry points), whose callers include the context estimate near the start mark, the calibration after each successful send (`ObservePromptTokens`), a requested compaction (`compiledTokensLocked`) and the window and step checks of the in-loop fold; and the reporting recount of L1 after a fold, a replaced step or a session load (`l1TokensLocked`). All of them read one memo, `msgTokenCache`, keyed by the content string (`contentTokensLocked`), so a string is tokenized once while it stays in the memo. A string, not a row: the compiled context carries a user row, or a synthetic user-role row such as a skill body, that has a time stamp with the stamp in front of its text. That is a second string and a second entry, so such a row is tokenized twice. The memo is dropped whole when it holds more than 8,192 strings, and the strings are then tokenized again when next counted. Not memoised: the text of thinking blocks, which each accurate count tokenizes again, and the tool-call blocks of a row, which every count tokenizes again (the arrival count and the L1 recount too).
 
 **What is counted**: what is dispatched to the provider — message text plus tool-call blocks, at 10 tokens of per-message overhead. The raw tool-result record hanging off a message (`Message.ToolResult`) is retained for restore and telemetry, is never sent, and is therefore not counted.
 
