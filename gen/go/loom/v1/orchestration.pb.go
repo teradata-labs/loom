@@ -1140,7 +1140,7 @@ type HITLGateRequest struct {
 	// state name of the run the gate fired in, not a path through its parents.
 	// Empty for pipeline/iterative, where stage_agent_id and stage_number locate
 	// the gate.
-	StatePath     string `protobuf:"bytes,9,opt,name=state_path,json=statePath,proto3" json:"state_path,omitempty"`
+	StatePath     string `protobuf:"bytes,20,opt,name=state_path,json=statePath,proto3" json:"state_path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1378,26 +1378,26 @@ type WorkflowCheckpoint struct {
 	// element. When a child run parked (suspend_reason NESTED), the child's
 	// state is in nested_checkpoint.state_path, not here. Empty for pipeline
 	// and iterative, whose position is next_stage_index.
-	StatePath []string `protobuf:"bytes,16,rep,name=state_path,json=statePath,proto3" json:"state_path,omitempty"`
+	StatePath []string `protobuf:"bytes,30,rep,name=state_path,json=statePath,proto3" json:"state_path,omitempty"`
 	// Why the run suspended. UNSPECIFIED on pipeline/iterative checkpoints,
 	// which suspend only at gates, and on a state machine's checkpoint that was
 	// written on an edge marked `checkpoint`, where the run did not park.
-	SuspendReason SuspendReason `protobuf:"varint,17,opt,name=suspend_reason,json=suspendReason,proto3,enum=loom.v1.SuspendReason" json:"suspend_reason,omitempty"`
+	SuspendReason SuspendReason `protobuf:"varint,31,opt,name=suspend_reason,json=suspendReason,proto3,enum=loom.v1.SuspendReason" json:"suspend_reason,omitempty"`
 	// Checkpoint of the nested pattern when suspend_reason is NESTED.
-	NestedCheckpoint *WorkflowCheckpoint `protobuf:"bytes,18,opt,name=nested_checkpoint,json=nestedCheckpoint,proto3" json:"nested_checkpoint,omitempty"`
+	NestedCheckpoint *WorkflowCheckpoint `protobuf:"bytes,32,opt,name=nested_checkpoint,json=nestedCheckpoint,proto3" json:"nested_checkpoint,omitempty"`
 	// Cumulative USD this run is permitted to spend, raised to what the run has
 	// spent plus one further max_cost_usd each time a COST_CAP suspension is
 	// approved or revised: a decision other than REJECT means that the run goes
 	// on, so both grant the same. 0 = the pattern's max_cost_usd applies
 	// unmodified. Checkpoint state, not pattern state, so granting more budget
 	// never changes config_fingerprint.
-	GrantedCostUsd float64 `protobuf:"fixed64,19,opt,name=granted_cost_usd,json=grantedCostUsd,proto3" json:"granted_cost_usd,omitempty"`
+	GrantedCostUsd float64 `protobuf:"fixed64,33,opt,name=granted_cost_usd,json=grantedCostUsd,proto3" json:"granted_cost_usd,omitempty"`
 	// The bound on re-entries of one loopback state that was in force when the
 	// checkpoint was written: the pattern's max_transitions. It is a record, not
 	// a grant. A resumed walk takes its bound from the pattern as it is defined
 	// then and counts re-entries from zero, so approving a MAX_TRANSITIONS
 	// suspension grants exactly one further max_transitions.
-	GrantedTransitions int32 `protobuf:"varint,20,opt,name=granted_transitions,json=grantedTransitions,proto3" json:"granted_transitions,omitempty"`
+	GrantedTransitions int32 `protobuf:"varint,34,opt,name=granted_transitions,json=grantedTransitions,proto3" json:"granted_transitions,omitempty"`
 	// Run state: what the loop keeps across states — the items it is working
 	// through, what its children finished as, where its cursor is. Restored on
 	// resume, so a list survives a park exactly as a position does. A name that
@@ -1407,9 +1407,9 @@ type WorkflowCheckpoint struct {
 	// is refused, a state's output cannot write one, and on resume they are
 	// read from this map only. A host keeps them with the checkpoint and gives
 	// them back unchanged.
-	Vars map[string]string `protobuf:"bytes,21,rep,name=vars,proto3" json:"vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Vars map[string]string `protobuf:"bytes,35,rep,name=vars,proto3" json:"vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// What went wrong, when suspend_reason is ERROR.
-	Error string `protobuf:"bytes,22,opt,name=error,proto3" json:"error,omitempty"`
+	Error string `protobuf:"bytes,36,opt,name=error,proto3" json:"error,omitempty"`
 	// When the run of this record finished (Unix milliseconds); 0 on a
 	// checkpoint. A value other than 0 marks the record as the note that a run
 	// has finished (it completed, or a person rejected it): the record holds
@@ -1422,7 +1422,7 @@ type WorkflowCheckpoint struct {
 	// finished run's last checkpoint, and refuse a resume of an older
 	// checkpoint of that run: a resume of it would run the steps after it a
 	// second time. `looms workflow resume` does so for a state machine.
-	RunFinishedAtMs int64 `protobuf:"varint,23,opt,name=run_finished_at_ms,json=runFinishedAtMs,proto3" json:"run_finished_at_ms,omitempty"`
+	RunFinishedAtMs int64 `protobuf:"varint,37,opt,name=run_finished_at_ms,json=runFinishedAtMs,proto3" json:"run_finished_at_ms,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -4891,7 +4891,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x0ftimeout_seconds\x18\a \x01(\x05R\x0etimeoutSeconds\x12\x18\n" +
 	"\aoptions\x18\b \x03(\tR\aoptions\x12\x1d\n" +
 	"\n" +
-	"state_path\x18\t \x01(\tR\tstatePath\"v\n" +
+	"state_path\x18\x14 \x01(\tR\tstatePath\"v\n" +
 	"\fGateDecision\x12+\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x13.loom.v1.GateActionR\x06action\x12\x1a\n" +
 	"\bfeedback\x18\x02 \x01(\tR\bfeedback\x12\x1d\n" +
@@ -4919,14 +4919,14 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\rcreated_at_ms\x18\x0e \x01(\x03R\vcreatedAtMs\x12$\n" +
 	"\x0etenant_user_id\x18\x0f \x01(\tR\ftenantUserId\x12\x1d\n" +
 	"\n" +
-	"state_path\x18\x10 \x03(\tR\tstatePath\x12=\n" +
-	"\x0esuspend_reason\x18\x11 \x01(\x0e2\x16.loom.v1.SuspendReasonR\rsuspendReason\x12H\n" +
-	"\x11nested_checkpoint\x18\x12 \x01(\v2\x1b.loom.v1.WorkflowCheckpointR\x10nestedCheckpoint\x12(\n" +
-	"\x10granted_cost_usd\x18\x13 \x01(\x01R\x0egrantedCostUsd\x12/\n" +
-	"\x13granted_transitions\x18\x14 \x01(\x05R\x12grantedTransitions\x129\n" +
-	"\x04vars\x18\x15 \x03(\v2%.loom.v1.WorkflowCheckpoint.VarsEntryR\x04vars\x12\x14\n" +
-	"\x05error\x18\x16 \x01(\tR\x05error\x12+\n" +
-	"\x12run_finished_at_ms\x18\x17 \x01(\x03R\x0frunFinishedAtMs\x1a=\n" +
+	"state_path\x18\x1e \x03(\tR\tstatePath\x12=\n" +
+	"\x0esuspend_reason\x18\x1f \x01(\x0e2\x16.loom.v1.SuspendReasonR\rsuspendReason\x12H\n" +
+	"\x11nested_checkpoint\x18  \x01(\v2\x1b.loom.v1.WorkflowCheckpointR\x10nestedCheckpoint\x12(\n" +
+	"\x10granted_cost_usd\x18! \x01(\x01R\x0egrantedCostUsd\x12/\n" +
+	"\x13granted_transitions\x18\" \x01(\x05R\x12grantedTransitions\x129\n" +
+	"\x04vars\x18# \x03(\v2%.loom.v1.WorkflowCheckpoint.VarsEntryR\x04vars\x12\x14\n" +
+	"\x05error\x18$ \x01(\tR\x05error\x12+\n" +
+	"\x12run_finished_at_ms\x18% \x01(\x03R\x0frunFinishedAtMs\x1a=\n" +
 	"\x0fModelsUsedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aE\n" +

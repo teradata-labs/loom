@@ -236,7 +236,7 @@ message HITLGateRequest {
   // state name of the run the gate fired in, not a path through its parents.
   // Empty for pipeline/iterative, where stage_agent_id and stage_number locate
   // the gate.
-  string state_path = 9;
+  string state_path = 20;
 }
 
 // GateAction is the human's decision at a gate.
@@ -357,15 +357,15 @@ message WorkflowCheckpoint {
   // element. When a child run parked (suspend_reason NESTED), the child's
   // state is in nested_checkpoint.state_path, not here. Empty for pipeline
   // and iterative, whose position is next_stage_index.
-  repeated string state_path = 16;
+  repeated string state_path = 30;
 
   // Why the run suspended. UNSPECIFIED on pipeline/iterative checkpoints,
   // which suspend only at gates, and on a state machine's checkpoint that was
   // written on an edge marked `checkpoint`, where the run did not park.
-  SuspendReason suspend_reason = 17;
+  SuspendReason suspend_reason = 31;
 
   // Checkpoint of the nested pattern when suspend_reason is NESTED.
-  WorkflowCheckpoint nested_checkpoint = 18;
+  WorkflowCheckpoint nested_checkpoint = 32;
 
   // Cumulative USD this run is permitted to spend, raised to what the run has
   // spent plus one further max_cost_usd each time a COST_CAP suspension is
@@ -373,14 +373,14 @@ message WorkflowCheckpoint {
   // on, so both grant the same. 0 = the pattern's max_cost_usd applies
   // unmodified. Checkpoint state, not pattern state, so granting more budget
   // never changes config_fingerprint.
-  double granted_cost_usd = 19;
+  double granted_cost_usd = 33;
 
   // The bound on re-entries of one loopback state that was in force when the
   // checkpoint was written: the pattern's max_transitions. It is a record, not
   // a grant. A resumed walk takes its bound from the pattern as it is defined
   // then and counts re-entries from zero, so approving a MAX_TRANSITIONS
   // suspension grants exactly one further max_transitions.
-  int32 granted_transitions = 20;
+  int32 granted_transitions = 34;
 
   // Run state: what the loop keeps across states — the items it is working
   // through, what its children finished as, where its cursor is. Restored on
@@ -391,10 +391,10 @@ message WorkflowCheckpoint {
   // is refused, a state's output cannot write one, and on resume they are
   // read from this map only. A host keeps them with the checkpoint and gives
   // them back unchanged.
-  map<string, string> vars = 21;
+  map<string, string> vars = 35;
 
   // What went wrong, when suspend_reason is ERROR.
-  string error = 22;
+  string error = 36;
 
   // When the run of this record finished (Unix milliseconds); 0 on a
   // checkpoint. A value other than 0 marks the record as the note that a run
@@ -408,7 +408,7 @@ message WorkflowCheckpoint {
   // finished run's last checkpoint, and refuse a resume of an older
   // checkpoint of that run: a resume of it would run the steps after it a
   // second time. `looms workflow resume` does so for a state machine.
-  int64 run_finished_at_ms = 23;
+  int64 run_finished_at_ms = 37;
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.
