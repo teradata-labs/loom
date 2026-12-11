@@ -120,6 +120,18 @@ func (t *PublishTool) Execute(ctx context.Context, params map[string]interface{}
 		}
 	}
 
+	if _, reserved := metadata[communication.ErrorReplyMetadataKey]; reserved {
+		return &shuttle.Result{
+			Success: false,
+			Error: &shuttle.Error{
+				Code:       "RESERVED_METADATA_KEY",
+				Message:    fmt.Sprintf("Metadata key %q is reserved for error replies from spawned agents", communication.ErrorReplyMetadataKey),
+				Suggestion: "Remove that key from the metadata",
+			},
+			ExecutionTimeMs: time.Since(start).Milliseconds(),
+		}, nil
+	}
+
 	// Create bus message
 	messageID := uuid.New().String()
 	busMessage := &loomv1.BusMessage{

@@ -117,29 +117,53 @@ func (s *MultiAgentServer) acquireLLMSlot(ctx context.Context, timeout time.Dura
 // An error wrapping errInjectNotDelivered means the prompt never reached the
 // conversation; any other error comes from a turn that ran.
 func (s *MultiAgentServer) chatInjected(waitCtx, chatCtx context.Context, ag *agent.Agent, sessionID, prompt string, slotTimeout time.Duration) error {
+	_, err := s.chatInjectedResponse(waitCtx, chatCtx, ag, sessionID, prompt, slotTimeout)
+	return err
+}
+
+// chatInjectedResponse is chatInjected for a caller that needs the turn's
+// response.
+func (s *MultiAgentServer) chatInjectedResponse(waitCtx, chatCtx context.Context, ag *agent.Agent, sessionID, prompt string, slotTimeout time.Duration) (*agent.Response, error) {
+	return s.chatInjectedWith(waitCtx, func() (context.Context, context.CancelFunc) {
+		return chatCtx, func() {}
+	}, ag, sessionID, prompt, slotTimeout)
+}
+
+// chatInjectedTimed is chatInjectedResponse with a turn timeout that starts
+// only once the LLM slot is held and Chat is called, so waiting for the slot
+// or for a busy session does not use it up.
+func (s *MultiAgentServer) chatInjectedTimed(waitCtx, chatParent context.Context, turnTimeout time.Duration, ag *agent.Agent, sessionID, prompt string, slotTimeout time.Duration) (*agent.Response, error) {
+	return s.chatInjectedWith(waitCtx, func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(chatParent, turnTimeout)
+	}, ag, sessionID, prompt, slotTimeout)
+}
+
+func (s *MultiAgentServer) chatInjectedWith(waitCtx context.Context, newChatCtx func() (context.Context, context.CancelFunc), ag *agent.Agent, sessionID, prompt string, slotTimeout time.Duration) (*agent.Response, error) {
 	policy := s.injectPolicy()
 	deadline := time.Now().Add(policy.total)
 	delay := policy.initial
 	for {
 		release, err := s.acquireLLMSlot(waitCtx, slotTimeout)
 		if err != nil {
-			return fmt.Errorf("%w: %w", errInjectNotDelivered, err)
+			return nil, fmt.Errorf("%w: %w", errInjectNotDelivered, err)
 		}
-		_, err = ag.Chat(chatCtx, sessionID, prompt)
+		chatCtx, cancel := newChatCtx()
+		resp, err := ag.Chat(chatCtx, sessionID, prompt)
+		cancel()
 		release()
 		if !errors.Is(err, agent.ErrSessionBusy) {
-			return err
+			return resp, err
 		}
 
 		if time.Until(deadline) <= delay {
-			return fmt.Errorf("%w: %w", errInjectNotDelivered, err)
+			return nil, fmt.Errorf("%w: %w", errInjectNotDelivered, err)
 		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:
 		case <-waitCtx.Done():
 			timer.Stop()
-			return fmt.Errorf("%w: %w", errInjectNotDelivered, err)
+			return nil, fmt.Errorf("%w: %w", errInjectNotDelivered, err)
 		}
 		delay = min(delay*2, policy.max)
 	}
