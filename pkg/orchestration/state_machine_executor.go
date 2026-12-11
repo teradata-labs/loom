@@ -344,7 +344,7 @@ func recordRefusal(span *observability.Span, err error) {
 	if span == nil || err == nil {
 		return
 	}
-	if isPolicyRefusal(err) || errors.Is(err, ErrChildRecordMissing) || errors.Is(err, ErrRecordsTooLarge) {
+	if isPolicyRefusal(err) || errors.Is(err, ErrChildRecordMissing) || errors.Is(err, ErrRecordsTooLarge) || errors.Is(err, ErrHeldChildTakenUp) {
 		span.RecordError(err)
 	}
 }

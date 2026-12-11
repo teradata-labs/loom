@@ -23,7 +23,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/observability"
@@ -422,4 +424,92 @@ func TestAChildRunTakenUpFromItsRecordStillHoldsItsStoppedChildren(t *testing.T)
 	require.NoError(t, err, "the gate is answered: the run ends")
 	assert.Equal(t, "DONE", result.GetMetadata()["terminal_state"], "the run ends at DONE")
 	assert.Equal(t, 1, tools.called()["confirm:b"], "the gated step ran once")
+}
+
+// The second rule of the note: a child that its state holds as it stopped
+// is never taken up from its record, because that take-up enters the step
+// the child stands at and runs it again. The state does not send a held
+// child there. runChild, the one place that takes a child up from a record,
+// refuses it all the same: if a defect ever sends one, the walk ends with
+// ErrHeldChildTakenUp, with the state and the child in the text, and the
+// step does not run.
+//
+// The same take-up of a child that is not held runs the step: the refusal
+// is what stops it.
+func TestAHeldChildIsNotTakenUpFromItsRecord(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		// inNote says the state holds the child.
+		inNote bool
+		// confirms is how often the gated step runs.
+		confirms int
+	}{
+		{name: "a child the state holds is refused", inNote: true, confirms: 0},
+		{name: "a child the state does not hold is taken up", inNote: false, confirms: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tools := newScriptTools(0, func(tool, item string, call int) string {
+				return fmt.Sprintf("%s call %d\nconfirmed", item, call)
+			})
+			orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+				Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+			top := forkOver("guarded", gatedAfterPre(), 2)
+			fork := top.GetStateMachine().GetStates()["FORK"].GetDelegate()
+			e := NewStateMachineExecutor(orch, top.GetStateMachine(), "guarded")
+
+			// The child for b stands at GATED on its record.
+			stands := &Place{StatePath: []string{"GATED"}}
+			_, _, ckpt, _, err := e.runChild(context.Background(), fork, fork.GetWorkflow(), "FORK", listEntry{Item: "b"}, 0, nil, nil, stands, tt.inNote)
+			assert.Equal(t, tt.confirms, tools.called()["confirm:b"], "how often the gated step ran")
+			if !tt.inNote {
+				require.NoError(t, err, "a child that is not held is taken up")
+				require.NotNil(t, ckpt, "and stops at its gate")
+				return
+			}
+			require.ErrorIs(t, err, ErrHeldChildTakenUp, "the take-up is refused")
+			var refusal *walkRefusal
+			assert.ErrorAs(t, err, &refusal, "the refusal ends the walk: it is not a step that could not run")
+			for _, part := range []string{`state "FORK"`, `its child "b"`, `run "guarded-FORK-b"`, `at "GATED"`} {
+				assert.ErrorContains(t, err, part, "the refusal names the state, the child, its run and its step")
+			}
+		})
+	}
+}
+
+// When a state reports one stopped child and holds others of its list, it
+// says which one is heard and which are held, in one Info line. When it
+// reports the last one, it holds none, and logs no such line.
+func TestTheStateSaysWhichChildrenItHoldsWhenItReportsOne(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const id = "says-held"
+	tools := newScriptTools(2, func(tool, item string, call int) string {
+		switch tool {
+		case "list":
+			return `{"signal": "listed", "items": "a,b"}`
+		case "pre":
+			return "go"
+		}
+		return fmt.Sprintf("%s call %d\nconfirmed", item, call)
+	})
+	core, logs := observer.New(zap.InfoLevel)
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zap.New(core),
+		Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	spec := func() *loomv1.WorkflowPattern { return forkOver(id, gatedAfterPre(), 2) }
+
+	_, err := orch.ExecutePattern(ctx, spec())
+	var first *WorkflowSuspended
+	require.ErrorAs(t, err, &first, "the run parks at the gate of the first child")
+	said := logs.FilterMessage(unheardHeldText).All()
+	require.Len(t, said, 1, "one line for the park that holds another child")
+	assert.Equal(t, map[string]interface{}{"workflow_id": id, "state": "FORK", "heard": "a", "held": []interface{}{"b"}},
+		said[0].ContextMap(), "it names the run, the state, the child that is heard and the ones that are held")
+
+	_, err = orch.ResumeWorkflow(ctx, spec(), first.Checkpoint, approve())
+	var second *WorkflowSuspended
+	require.ErrorAs(t, err, &second, "the run parks at the gate of the second child")
+	assert.Len(t, logs.FilterMessage(unheardHeldText).All(), 1, "no line for a park that holds no other child")
 }
