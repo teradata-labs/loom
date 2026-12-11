@@ -42,6 +42,11 @@ type ReadinessChecker interface {
 	IsReady(ctx context.Context, taskID string) bool
 }
 
+// The agent hands the auditor its *task.Manager. The check is a type
+// assertion, so this keeps a signature change from silently bringing back
+// the old rule.
+var _ ReadinessChecker = (*task.Manager)(nil)
+
 // ActiveSkillSource exposes the orchestrator's active-skill view. Defined
 // as an interface so tests don't need a real Orchestrator.
 type ActiveSkillSource interface {
