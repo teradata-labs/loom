@@ -31,8 +31,10 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
 	"github.com/teradata-labs/loom/pkg/llm/vercelgateway"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/orchestration"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/zalando/go-keyring"
+	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
 
@@ -107,6 +109,11 @@ type Config struct {
 
 	// Scheduler configuration (for cron-based workflow execution)
 	Scheduler SchedulerConfig `mapstructure:"scheduler"`
+
+	// Workflows is what this install allows the state-machine workflows it
+	// runs: the folders their dir may be in, and the tools the tool states of
+	// a workflow from a remote caller may run.
+	Workflows WorkflowsConfig `mapstructure:"workflows"`
 
 	// Providers is the global named provider pool.
 	// Backward-compat: if empty and LLM is set, a "default" entry is auto-created.
@@ -1008,6 +1015,53 @@ type ExecutionLogConfig struct {
 	Enabled bool `mapstructure:"enabled"`
 }
 
+// serveConfigName is how a refusal that goes to a caller of `looms serve`
+// names the server's configuration file: by what it is, and never by where
+// it is. A caller of ExecuteWorkflow or StreamWorkflow can be on another
+// machine, and the path of the file usually holds the home folder of the
+// server's account. The operator reads the path in the server log
+// (logWorkflowConfigFile).
+const serveConfigName = "the looms.yaml of this server (the server log names the file)"
+
+// workflowConfigFile is the configuration file that the keys named in a
+// workflow refusal go in: configFile, the file the command loaded
+// (viper.ConfigFileUsed), or the first place the command looks when it
+// loaded none.
+func workflowConfigFile(configFile string) string {
+	if configFile == "" {
+		return filepath.Join(loomconfig.GetLoomDataDir(), DefaultConfigFileName+".yaml")
+	}
+	return configFile
+}
+
+// logWorkflowConfigFile tells the operator of `looms serve`, once at startup,
+// which file the keys go in that a workflow refusal names. The refusals
+// themselves go to remote callers and name the keys only
+// (serveEventLogRemedy, WorkflowsConfig.patternPolicy). runServe calls it.
+func logWorkflowConfigFile(logger *zap.Logger, configFile string) {
+	logger.Info("A workflow refusal sent to a caller names the configuration key and not the file; the keys go in this file, and a change needs a restart",
+		zap.String("config_file", workflowConfigFile(configFile)),
+		zap.Strings("keys", []string{"execution_log.enabled", "workflows.dir_roots", "workflows.remote_tool_state_tools"}))
+}
+
+// serveEventLogRemedy is the text that ends a state machine's ErrNoEventLog
+// refusal on `looms serve`: the key, the environment variable that sets it
+// instead, and the restart. It names the file as serveConfigName, with no
+// path: the refusal goes to the caller of ExecuteWorkflow.
+//
+// looms serve does not turn the execution log on by itself for a state
+// machine. Its agents are built once and shared by every chat and every
+// workflow, so turning the log on for one run would turn it on for all of
+// them: two more database writes per LLM or tool call, and a resume
+// behaviour that the operator did not choose.
+//
+// session_lease.enabled is not the remedy. It gives the agents the lease
+// without the log, and the engine asks for the log (agent.Agent.HasEventLog):
+// a machine on a server with only that setting is refused in the same way.
+func serveEventLogRemedy() string {
+	return fmt.Sprintf("set execution_log.enabled: true in %s (or LOOM_EXECUTION_LOG_ENABLED=true) and restart looms serve", serveConfigName)
+}
+
 // SessionLeaseConfig configures the session lease: the lock that lets one turn
 // at a time run in a session, whichever process or agent runs it. A second
 // turn on a session that has one running is refused with "session busy".
@@ -1044,6 +1098,73 @@ type LearningConfig struct {
 
 	// Domains to analyze (empty = all domains)
 	Domains []string `mapstructure:"domains"`
+}
+
+// WorkflowsConfig is the workflows section of looms.yaml: what this install
+// allows the state-machine workflows it runs (orchestration.PatternPolicy).
+// looms serve and looms workflow run read it.
+type WorkflowsConfig struct {
+	// DirRoots are the folders a state machine's dir, and the folder its
+	// agent steps work in, must be in after symlinks are resolved. A relative
+	// dir is under the first folder. Empty (the default) means LOOM_DATA_DIR
+	// only. Every workflow is held to it: a file the operator runs with
+	// looms workflow run, and every workflow looms serve runs.
+	DirRoots []string `mapstructure:"dir_roots"`
+
+	// RemoteToolStateTools are the tools that a tool state, edge hook or
+	// computed destination of a workflow that looms serve runs may call: a
+	// tool name, or a prefix that ends with "*". Empty (the default) allows
+	// none. looms serve treats every workflow it runs as remote: an inline
+	// ExecuteWorkflow or StreamWorkflow pattern, a saved workflow (the
+	// weaver's create_workflow writes them), and a schedule. A listed tool
+	// still goes through the lending agent's permission checker, with
+	// tools.permissions.yolo withheld. looms workflow run holds a workflow to
+	// this list too when the workflow is not the operator's own: a saved
+	// workflow that a delegate state names, and a file in the saved-workflows
+	// folder named without --trust (workflowFileTrusted). The file it is
+	// given otherwise is the operator's own run
+	// (orchestration.PatternPolicy.Operator) and is not held to this list.
+	RemoteToolStateTools []string `mapstructure:"remote_tool_state_tools"`
+}
+
+// patternPolicy is the orchestration.PatternPolicy of this install, with the
+// remedy texts of the command that runs it. forRun picks the remedy of looms
+// workflow run; looms serve passes false. Operator is never set here: looms
+// workflow run sets it for the file it was given when workflowFileTrusted
+// says so, and looms serve never sets it.
+//
+// The remedies of looms workflow run name the configuration file by its path
+// (workflowConfigFile of configFile, the file the command loaded): the person
+// who reads them ran the command on this machine. The remedies of looms serve
+// go to a remote caller of ExecuteWorkflow, so they name the key and the file
+// as serveConfigName, with no path; configFile is not read for them.
+func (w WorkflowsConfig) patternPolicy(configFile string, forRun bool) orchestration.PatternPolicy {
+	where := serveConfigName
+	if forRun {
+		where = workflowConfigFile(configFile)
+	}
+	toolsRemedy := fmt.Sprintf("add the tool to workflows.remote_tool_state_tools in %s and restart looms serve", where)
+	if forRun {
+		toolsRemedy = fmt.Sprintf("add the tool to workflows.remote_tool_state_tools in %s; a saved workflow that a delegate state names is always held to this list, "+
+			"and a file in the saved-workflows folder is held to it unless looms workflow run is given --trust. "+
+			"looms serve reads the same key: a tool listed there may also run in the tool states of every workflow a remote caller of looms serve sends", where)
+	}
+	return orchestration.PatternPolicy{
+		DirRoots:          append([]string(nil), w.DirRoots...),
+		RemoteTools:       append([]string(nil), w.RemoteToolStateTools...),
+		DirRootsRemedy:    fmt.Sprintf("add the folder to workflows.dir_roots in %s (default: LOOM_DATA_DIR only)", where),
+		RemoteToolsRemedy: toolsRemedy,
+	}
+}
+
+// runPolicy is the policy looms workflow run builds its orchestrator with:
+// the install's policy with the remedy of looms workflow run, and Operator
+// set when the file named on the command line is the operator's own
+// (trusted, from workflowFileTrusted). startOrchestrator calls it.
+func runPolicy(w WorkflowsConfig, configFile string, trusted bool) orchestration.PatternPolicy {
+	p := w.patternPolicy(configFile, true)
+	p.Operator = trusted
+	return p
 }
 
 // SchedulerConfig holds workflow scheduler configuration.
@@ -1531,6 +1652,11 @@ func setDefaults() {
 	viper.SetDefault("communication.store.path", defaultDBPath) // Reuse same database as sessions
 	viper.SetDefault("communication.gc.enabled", true)
 	viper.SetDefault("execution_log.enabled", false)
+	// What a state-machine workflow may use. Neutral defaults: a machine's dir
+	// is held to LOOM_DATA_DIR, and a workflow looms serve runs may run no tool
+	// in a tool state.
+	viper.SetDefault("workflows.dir_roots", []string{})
+	viper.SetDefault("workflows.remote_tool_state_tools", []string{})
 	viper.SetDefault("session_lease.enabled", false)
 	viper.SetDefault("communication.gc.strategy", "ref_counting")
 	viper.SetDefault("communication.gc.interval", 300) // 5 minutes
@@ -2353,6 +2479,14 @@ storage:
   #     cleanup_interval_seconds: 86400 # 1 day
   migration:
     auto_migrate: true
+
+# What a state-machine workflow may use (docs/reference/security-model.md).
+# dir_roots: the folders a machine's dir may be in ([] = LOOM_DATA_DIR only).
+# remote_tool_state_tools: the tools the tool states of a workflow that
+# looms serve runs may call ([] = none).
+# workflows:
+#   dir_roots: []
+#   remote_tool_state_tools: []
 
 observability:
   enabled: false

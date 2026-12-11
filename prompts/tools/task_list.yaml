@@ -1,0 +1,37 @@
+---
+# The description of the task_list tool (pkg/agent/task_list_tool.go). The
+# agent asks the registry for tools.task_list; the Go text is the fallback.
+# TestTaskListPromptInTheShippedRegistry fails when the two differ.
+name: tools
+namespace: loom
+---
+prompts:
+  - id: task_list
+    content: |
+      Your working checklist for multi-deliverable tasks.
+
+      create — at planning time, write one item per deliverable. Put the
+      deliverable's ACCEPTANCE CRITERIA from the task text into criteria, verbatim
+      where exactness matters (column semantics, thresholds, formats). Criteria
+      are write-once: they cannot be edited later, only cancelled with a reason
+      and re-created — re-read the task text before re-creating.
+
+      update — move items: in_progress when you start one, done when its
+      criteria hold in the built result, cancelled (reason required) when the
+      task text makes it unnecessary. Keep exactly one item in_progress at a
+      time. done and cancelled are final. Batch transitions by passing updates
+      as an array — completing the current item and starting the next is one
+      call.
+
+      For data deliverables fill output_contract — the columns, types, units,
+      and null semantics the reader of the output will rely on; verify the built
+      result against it in the final verification item.
+
+      The current list is shown to you on every step. The work is complete only
+      when no item is pending or in_progress.
+    tags:
+      - tool
+      - task_list
+    metadata:
+      version: "v1.0"
+      description: "The session checklist tool: create, update, criteria and output contract"

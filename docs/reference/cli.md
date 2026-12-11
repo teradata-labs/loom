@@ -63,7 +63,8 @@ Command reference for `loom` (client) and `looms` (server).
 | `looms pattern create` | Create a new pattern | `<name>`, `--thread`, `--file` |
 | `looms pattern watch` | Watch pattern updates | `--thread`, `--category` |
 | `looms workflow validate` | Validate workflow YAML | `<file>` |
-| `looms workflow run` | Execute a workflow | `<file>`, `--threads`, `--dry-run`, `--timeout` |
+| `looms workflow run` | Execute a workflow | `<file>`, `--threads`, `--dry-run`, `--timeout`, `--suspend-to`, `--user`, `--trust` |
+| `looms workflow resume` | Resume a workflow that suspended | `<file>`, `[checkpoint-file]`, `--approve`, `--revise`, `--reject`, `--workflow-id`, `--trust` |
 | `looms workflow list` | List workflow files | `[directory]`, `--dir` |
 | `looms learning analyze` | Analyze pattern effectiveness | `--domain`, `--agent`, `--window` |
 | `looms learning proposals` | List improvement proposals | `--status`, `--domain`, `--limit` |
@@ -427,7 +428,7 @@ looms pattern watch --thread sql-thread
 
 Manage and execute workflow orchestrations for multi-agent coordination.
 
-Workflows support 7 orchestration patterns: debate, fork-join, pipeline, parallel, conditional, iterative, and swarm.
+Workflows support 8 orchestration patterns: debate, fork-join, pipeline, parallel, conditional, iterative, swarm, and state-machine.
 
 **Usage:**
 ```bash
@@ -440,6 +441,7 @@ looms workflow <subcommand> [flags]
 |------------|-------------|
 | `validate <file>` | Validate a workflow YAML file |
 | `run <file>` | Execute a workflow from YAML file |
+| `resume <file> [checkpoint-file]` | Resume a workflow that suspended, from its checkpoint file or, with `--workflow-id`, from the storage backend |
 | `list [directory]` | List available workflow files |
 
 **Flags (run):**
@@ -449,6 +451,167 @@ looms workflow <subcommand> [flags]
 | `--threads` | stringSlice | `[]` | Comma-separated thread IDs to register |
 | `--dry-run` | bool | `false` | Validate without executing |
 | `--timeout` | int | `3600` | Execution timeout in seconds |
+| `--suspend-to` | string | `""` | Write the checkpoint to this file when the run suspends (default: `<workflow>.checkpoint.pb`); also turns off interactive gate prompts |
+| `--user` | string | `""` | Tenant user ID that owns the workflow checkpoint in the storage backend (required on Postgres) |
+| `--trust` | bool | `false` | Run the file as your own although it is in the saved-workflows folder (`$LOOM_DATA_DIR/workflows`). See "Trust" below |
+
+**Flags (resume):**
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--approve` | bool | `false` | Approve the pending gate and continue; for a state machine that parked, take the run up |
+| `--revise` | string | `""` | Request a revision with this feedback; for a state machine that parked, run the state again with it |
+| `--reject` | bool | `false` | Reject the pending gate, or the parked run, and end the workflow |
+| `--workflow-id` | string | `""` | Read the checkpoint stored under this ID in the storage backend, instead of a checkpoint file |
+| `--timeout` | int | `3600` | Execution timeout in seconds |
+| `--suspend-to` | string | `""` | Write the next checkpoint to this file if the run suspends again |
+| `--user` | string | `""` | Tenant user ID that owns the checkpoint (Postgres) |
+| `--trust` | bool | `false` | As for `run`: resume the file as your own although it is in the saved-workflows folder |
+
+Give exactly one of `--approve`, `--revise` and `--reject`.
+
+When a state machine parks, `looms workflow run` (and `looms workflow resume`,
+when the resumed run parks again) prints why, and what each decision does for
+that reason:
+
+```text
+================================================================================
+⏸  WORKFLOW PARKED — A STEP COULD NOT RUN
+================================================================================
+
+State:  DEV › PROVE
+        The last state is in a child run. Your decision goes to that child.
+Reason: The state could not run. Everything before it is kept.
+Error:  model unreachable
+
+💾 Checkpoint written: dev.checkpoint.pb
+
+Take the run up with one of:
+  looms workflow resume dev.yaml dev.checkpoint.pb --approve
+      Run the state again. Do this when you have dealt with the error.
+  looms workflow resume dev.yaml dev.checkpoint.pb --revise "<feedback>"
+      Run the state again with your feedback.
+  looms workflow resume dev.yaml dev.checkpoint.pb --reject
+      End the run. Nothing more runs.
+```
+
+The `Error:` line is printed only when the checkpoint has an error. The gate's
+question and the output under review are printed only for a gate. On a
+cost-cap park, `--approve` and `--revise` both raise the ceiling by one
+`max_cost_usd`. The decisions for each reason are
+in [State Machine Workflow Reference, "Bounds and Parks"](workflow-state-machine.md#bounds-and-parks).
+A pipeline's or an iterative workflow's stage gate prints as before
+(`WORKFLOW SUSPENDED — HUMAN REVIEW REQUIRED`, the stage and its question).
+
+**A state machine's checkpoint is resumed once.** `looms workflow resume`
+refuses a state machine's checkpoint that is not the newest of its run, for
+every decision, `--reject` included. A resume of such a checkpoint would run
+the steps after it a second time, and a step with a side effect (a write, a
+message, a ticket) would happen twice. The command reads the record stored
+under the checkpoint's workflow ID and refuses in two cases:
+
+| The stored record | The command says | What to do |
+|---|---|---|
+| A newer checkpoint of the same run (the run went on after this one) | `the checkpoint is not the newest of its run: it was written at <time>, and the run went on and wrote a newer checkpoint at <time>` | Resume the newest checkpoint: its file, or `--workflow-id <id>` |
+| The note that the run finished (it completed, or it was rejected) | `the checkpoint is not the newest of its run: the run of workflow ID <id> finished at <time>` | Nothing is left to resume. Start a new run with `looms workflow run` |
+
+How the command orders two checkpoints: by `created_at_ms`, the time the
+engine stamps on every checkpoint, among checkpoints of one run. A run is
+known by its walk id, which the checkpoint keeps in `vars["__walk"]` from the
+first start through every resume. When a state machine's run ends, the command
+stores a small note in the place of the stored checkpoint
+(`run_finished_at_ms` is set; the note holds the workflow ID, the walk id and
+no position), where it deleted the stored checkpoint before. There is no flag
+that forces a resume of an older checkpoint.
+
+Limits:
+
+- The check reads the storage backend. A run whose checkpoints were never
+  stored there (the store write failed, which the run logged) is not checked.
+  If the stored record cannot be read, the resume is refused with the cause.
+- The store keeps one record for each workflow ID and tenant. Two runs that
+  share a fixed `workflow_id` have different walk ids, and a checkpoint of one
+  is not compared with the record of the other. When a later run with the same
+  `workflow_id` parks, its checkpoint replaces the note of a finished run, and
+  an old checkpoint of that finished run is then no longer refused.
+- The order is by the clock of the machine that wrote each checkpoint. A
+  resume on a machine whose clock is behind can write a checkpoint that looks
+  older than the one before it.
+- Two resume commands for the same checkpoint that start at the same time are
+  not kept apart: both pass the check.
+- The notes of finished runs stay in the storage backend. Nothing removes
+  them.
+- A pipeline's or an iterative workflow's checkpoint is not checked. Its
+  checkpoint file can be resumed again after the run went on or finished, and
+  the stages after the gate then run again. Its stored checkpoint is deleted
+  when the run ends, as before.
+
+The checkpoint of a state machine also carries the engine's record of each
+child run (variable `__records`), so a child that stopped is taken up where
+it stopped by a resume in a new process. If a child's record is missing (for
+example, `__records` was removed from the checkpoint), the resume refuses
+with an error that names the state, the child and the step it stopped at,
+and leaves the checkpoint in place. It does not run the child again from its
+entry. A checkpoint written before this change has no note of its stopped
+children: a resume of it runs such a child again from its entry, as before.
+The records in a checkpoint are at most 1 MiB of JSON
+(`orchestration.MaxRecordsBytes`), without the checkpoints that a run holds
+for children that stopped together and wait to be reported: those are not
+counted, and with them the records can be larger (the table below). A run
+whose counted records are larger is not checkpointed: it fails when it would
+park, with an error
+(`orchestration.ErrRecordsTooLarge`) that names the size and the bound. Give
+the run fewer children, or keep less in their variables. The failure marks
+the run's span, and the engine logs it at Error level with the run id, the
+size and the bound.
+
+What counts toward the bound is the record of every child run, at every
+depth, finished or not:
+
+| Part of a child run's record | Counted |
+|---|---|
+| The step it stands at, and the word it stopped on | Yes |
+| Its variables | Yes, for every child run |
+| Whether it ended, and the terminal it ended at | Yes |
+| Its message (the words its next turn reads) | Only for a child run that has not ended |
+| The list of each run's children | Yes |
+| The checkpoints a child run holds for its children that stopped together and wait to be reported (`__unheard:<STATE>`), also inside the variables it keeps of a child run of its own that ended | No. They are written into the records only for a child run that stopped on an unrouted signal, which is taken up from its record; the records can then be larger than the bound. For every other run they are in its own checkpoint, and the records do not repeat them |
+
+The checkpoint does not carry the message of a child run that has ended. A
+resume does not read it: an ended child is not run again, or it is started
+again with the words of the state that runs it. How much smaller the records
+are depends on the length of the words each finished child's last step was
+handed. The variables of a finished child stay in its record and are counted.
+
+**Trust.** `looms workflow run` and `looms workflow resume` trust only the
+workflow file named on the command line. Its tool states, edge hooks and
+computed destinations, and those of a child written inline into it, run with
+the tools of the workflow's agents as configured
+(`orchestration.PatternPolicy.Operator`). Two kinds of workflow are not
+trusted, and their tool states may call only the tools in
+`workflows.remote_tool_state_tools` (default: none), with
+`tools.permissions.yolo` withheld:
+
+- a file in the saved-workflows folder, `$LOOM_DATA_DIR/workflows`, unless the
+  command is given `--trust`. The weaver's `create_workflow` and
+  `update_workflow` write that folder, and only that folder (they refuse a
+  name that is not one plain file name, in which a `:` is allowed, and they
+  do not write through a symbolic link that leaves the folder), and a remote
+  caller of `looms serve` can reach them. The command resolves symlinks before it compares the
+  file's folder with that folder, and prints a `Trust: remote` line for such
+  a file. This covers the weaver's file actions only. By default every agent
+  has `shell_execute`, and a remote caller can make an agent's shell write a
+  file outside that folder. The command trusts such a file as yours. See
+  [Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows).
+- a saved workflow that a delegate state names, and every child beneath it.
+  `--trust` does not change this.
+
+A refused workflow names `workflows.remote_tool_state_tools` and `--trust`.
+`looms serve` reads the same key from the same `looms.yaml`. A tool that you
+list there for a CLI run may also run in the tool states of every workflow that
+a remote caller of `looms serve` sends. To run a saved child with your own
+trust and not open the tool to `looms serve`, write the child inline into your
+file, or run the child's own file with `looms workflow run --trust`.
 
 **Flags (list):**
 
@@ -482,6 +645,135 @@ List available workflows:
 ```bash
 looms workflow list examples/workflows
 ```
+
+**Running a state machine:**
+
+A `state-machine` workflow runs with `looms workflow run` like any other
+pattern. Its keys and behavior are in
+[State Machine Workflow Reference](workflow-state-machine.md). The sample is in
+`examples/reference/workflows/state-machine/`:
+
+```bash
+mkdir -p "$LOOM_DATA_DIR/agents"
+cp examples/reference/workflows/state-machine/agents/note-writer.yaml "$LOOM_DATA_DIR/agents/"
+looms workflow validate examples/reference/workflows/state-machine/workflows/note-and-check.yaml
+looms workflow run examples/reference/workflows/state-machine/workflows/note-and-check.yaml
+```
+
+`looms workflow validate` and `looms workflow run --dry-run` make, for a state
+machine, every check of the definition that the engine makes before any state
+runs (`orchestration.ValidateStateMachine`; the list is in
+[Checks Before Any State Runs](workflow-state-machine.md#checks-before-any-state-runs)).
+They also read the workflows that its delegate states name from
+`$LOOM_DATA_DIR/workflows`: a name that reaches itself through the workflows
+it delegates to, or a saved workflow that the loader refuses, fails the
+command. They start no agent and no tool. For a state machine the output ends
+with one line that names what was not checked, because it needs the host:
+
+```text
+   Not checked, because it needs the host (`looms workflow run` checks it before any state runs): that each agent exists and has an event log, that each tool exists and is allowed, and `dir` against workflows.dir_roots. The machine names no child workflow.
+```
+
+The line names each child workflow that was read and checked, and each one
+that is not in the folder and so was not checked.
+
+For a state machine, `looms workflow run` does these things:
+
+- It gives every agent an execution log, with no setting. A state machine
+  refuses an agent that has no execution log. The log's store holds the
+  session lease, which lets one turn at a time run in a session. For every
+  other agent the lease is opt-in (`session_lease.enabled`), and that setting
+  does not replace the log for a state machine. The
+  log and the run's sessions are in the storage backend of `looms.yaml`. On
+  Postgres, give `--user`. If the backend cannot be opened or migrated, the
+  run stops before any agent is built, and the error names the cause.
+  `execution_log.enabled: true` turns the log on for every other pattern too.
+- It runs tool states, edge hooks and computed destinations with the tools of
+  the workflow's own agents: the agents that the machine names. The call goes
+  through the admission chain of the agent that has the tool. A tool is
+  taken by its exact registered name. A call that needs a person's approval
+  (an approval binding of the chain) is refused at once with
+  `approval_required`: a held call would block the run until a person
+  answers or the approval timeout ends, so it does not wait for a person. A
+  refused or denied tool is a step that could not run: the step escalates
+  to its manager, or, with no manager, the run parks at that state with the
+  refusal as its error. On a tool state with `route_on: status` it does not
+  take the `error` route, which is for a call that failed. To let the step
+  run, make the step an agent state:
+  the model's call then asks for the approval in a session, where a person
+  can answer it. On `looms serve` that call holds the run until a person
+  answers (`looms hitl respond`) or `tools.permissions.timeout_seconds` ends
+  (300 s when unset). Loom has no setting that allows a tool for one agent. The
+  rule that asks is a `tools.hooks` binding of `looms serve`, and it is
+  server-wide (a binding has a tool scope and a parameter matcher, and no
+  agent): to remove or narrow it removes the approval for every agent.
+  `tools.permissions.allowed_tools` is server-wide too and does not answer a
+  binding that asks. `looms workflow run` itself gives its agents no
+  admission chain and no permission checker (it reads neither `tools.hooks`
+  nor `tools.permissions`), so this refusal comes on `looms serve` and in a
+  host that sets a chain, not under this command. The file named
+  on the command line is the operator's own run
+  (`orchestration.PatternPolicy.Operator`), so these calls are not held to
+  `workflows.remote_tool_state_tools`, unless the file is in the
+  saved-workflows folder and `--trust` is not given (see "Trust" above). A
+  machine that names a tool that none of its agents has is refused before any
+  state runs.
+- It finds a delegate state's named workflow (`delegate: {workflow: <name>}`)
+  as `$LOOM_DATA_DIR/workflows/<name>.yaml`. That workflow is not the
+  operator's own: its tool states are held to
+  `workflows.remote_tool_state_tools`.
+- It holds the machine's `dir`, and the folder its agent steps work in, to the
+  folders of `workflows.dir_roots` in `looms.yaml` (default: `LOOM_DATA_DIR`
+  only). A relative `dir` is placed under the first folder. A machine outside
+  them is refused before any state runs. A relative `agent_dir` with no `dir`
+  stops the step.
+
+`looms serve` gives the same tools and saved workflows to `ExecuteWorkflow`
+and to scheduled workflows. The scheduled workflows share one orchestrator,
+but a machine can use only the tools of the agents that it names, not the
+tools of an agent that only another scheduled workflow names. A delegated
+child also gets the tools of the agents that its parent runs name. It does not
+turn the execution log on by itself,
+because its agents are shared by every chat and every workflow. Set
+`execution_log.enabled: true` (or `LOOM_EXECUTION_LOG_ENABLED=true`) and
+restart it. Without the log, `ExecuteWorkflow` refuses a state machine with
+`FailedPrecondition`, and the message names the key to set. It does not carry
+the path of the server's config file, because the caller can be on another
+machine: the server log names the file at startup (`config_file`).
+
+`looms serve` treats every workflow it runs as a remote caller's (an inline
+pattern, a saved workflow, a schedule). Its tool states, edge hooks and
+computed destinations may call only the tools in
+`workflows.remote_tool_state_tools` (default: none), and each call is held to
+the agent's permission checker with `tools.permissions.yolo` withheld. A
+workflow that names another tool, or whose `dir` is outside
+`workflows.dir_roots`, is refused with `PermissionDenied`. See
+[Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows).
+
+**A parked run can be resumed only on the CLI.** `looms workflow run` keeps
+the checkpoint of a run that parks (a gate, a cost ceiling, a transition
+bound, a word that nothing routes, a step that could not run and has no
+manager), and `looms workflow resume` takes the run up from it. `looms serve`
+and its scheduler keep no checkpoint and have no resume call. When a workflow
+that `ExecuteWorkflow`, `StreamWorkflow` or a schedule runs parks there, the
+run ends:
+
+| What happened | `ExecuteWorkflow` / `StreamWorkflow` status | Stored |
+|---------------|---------------------------------------------|--------|
+| The run parked | `FailedPrecondition`, message `workflow parked: ...` with the place and the reason | status `failed`; the error is the same text |
+| A stopped child's record is missing (`orchestration.ErrChildRecordMissing`) | `FailedPrecondition` | status `failed` |
+| The run records are too large for a checkpoint (`orchestration.ErrRecordsTooLarge`) | `FailedPrecondition`, message `workflow execution failed: ...` with the size and the bound | status `failed` |
+
+The text of a park says that this host does not keep the checkpoint and that
+the run cannot be resumed here. Do not send the same run again, in any of the
+three cases: it starts from its first state and stops at the same place. No
+case is `ResourceExhausted` or `Unavailable`, the codes this server uses for
+"retry later". For records that are too large, give the run fewer children,
+or keep less in their variables. The server logs the park at Warn
+with the execution id and the run id (`workflow_id`); a scheduled run's
+history has status `failed` with the same text, and its log line also has
+the schedule id. A pipeline that parks at a stage gate is reported the same
+way. To run a workflow that can park, use `looms workflow run`.
 
 
 ### looms learning
@@ -784,7 +1076,7 @@ looms validate <subcommand> [flags]
 The `file` subcommand automatically detects file type by reading the `kind` field in the YAML:
 - `Agent` -- Agent configuration. After the structure check, the file is loaded and validated the way `looms serve` loads it at start (the YAML loader, then `ValidateAgentConfig`), so a file the server refuses fails here. A file in the legacy layout (`agent:` at the top, no `kind`) gets the same two checks. The loader expands environment variables; run the command in the server's environment.
 - `AgentTemplate` -- Agent template configuration
-- `Workflow` -- Workflow configuration
+- `Workflow` -- Workflow configuration. A state machine (`spec.type: state-machine`) is read by the loader that `looms workflow validate` and `looms workflow run` use, so a machine they refuse fails here with the same message. This command does not read the workflows that the machine names, or a child of another pattern type written into a delegate state; see [State-machine workflows](workflow-state-machine.md#limitations).
 - `Skill` -- Skill configuration
 - `Project` -- Project configuration
 - `Backend` -- Backend configuration

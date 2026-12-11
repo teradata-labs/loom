@@ -751,6 +751,35 @@ func TestManageSkills_L23_HighRiskActivatesWithoutGate(t *testing.T) {
 	}
 }
 
+// TestManageSkills_HighRiskBlockedWhenTheHostWithholdsYOLO asserts that a
+// call whose host withheld YOLO mode (shuttle.WithoutYOLO, as a workflow's
+// tool state from a remote caller does) gets the approval-required verdict,
+// even though the checker is in YOLO mode. Before, manage_skills read the
+// checker's configured mode and loaded the skill.
+func TestManageSkills_HighRiskBlockedWhenTheHostWithholdsYOLO(t *testing.T) {
+	const sessionID = "sess-withheld"
+	checker := shuttle.NewPermissionChecker(shuttle.PermissionConfig{YOLO: true})
+	require.True(t, checker.IsYOLOMode(), "precondition: the checker is in YOLO mode")
+
+	llm := &mockToolCallingLLM{responses: []mockLLMResponse{
+		loadCall("c1", "danger-skill"),
+		finalTurn(),
+	}}
+	rig := buildManageSkillsRig(t, llm, checker, false)
+
+	resp, err := rig.agent.Chat(shuttle.WithoutYOLO(context.Background()), sessionID, "load danger")
+	require.NoError(t, err, "the turn runs")
+
+	results := manageSkillsResults(resp)
+	require.Len(t, results, 1, "one manage_skills call")
+	r := results[0]
+	require.False(t, r.Success, "a high-risk load with YOLO withheld fails")
+	require.NotNil(t, r.Error, "the failure carries an error")
+	assert.Equal(t, "approval_required", r.Error.Code, "the verdict is approval-required")
+	assert.NotContains(t, activeSkillNames(rig.orch, sessionID), "danger-skill",
+		"the blocked high-risk skill is not in the active set")
+}
+
 // --- L24: manage_skills registered as a base advertised tool -----------------
 
 // TestManageSkills_L24_RegisteredWhenOrchestratorSet asserts manage_skills is

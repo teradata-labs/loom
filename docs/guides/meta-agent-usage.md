@@ -106,7 +106,7 @@ The weaver has four tools configured in its agent spec:
 | Tool | Purpose |
 |------|---------|
 | `agent_management` | Create, update, read, list, validate, and delete agent/workflow/skill YAML files. Actions include `create_agent`, `create_workflow`, `create_skill`, `update_agent`, `update_workflow`, `update_skill`, `read`, `list`, `validate`, `delete`. |
-| `shell_execute` | Run shell commands. The weaver's working directory defaults to `$LOOM_SANDBOX_DIR` (which itself defaults to `$LOOM_DATA_DIR`). An explicit `working_dir` parameter overrides this. |
+| `shell_execute` | Run shell commands. `looms serve` places the weaver's shell tool in the folder `$LOOM_DATA_DIR/examples/reference` (`builtin.NewPlacedShellExecuteTool`) and creates that folder when it is missing. Commands start there. An explicit `working_dir` parameter overrides this, but it must be inside that folder, `$LOOM_DATA_DIR` or the turn's folder: the weaver's shell does not run in `$LOOM_SANDBOX_DIR` or `/tmp`. |
 | `tool_search` | Discover available tools via FTS search. The weaver uses this to find the right tools for the agents it creates. |
 | `task_board` | Track the weaver's own multi-step work as dependency-aware kanban tasks (used by the slash-triggered planning skills). |
 
@@ -118,7 +118,7 @@ The weaver loads a ROM (Read-Only Memory) file at `pkg/agent/roms/WEAVER.rom`. T
 
 - Agent YAML structure (`apiVersion: loom/v1`, `kind: Agent`)
 - The full tool availability matrix (configurable tools, auto-registered tools, workflow-injected tools)
-- All 7 orchestration workflow types with their required fields (`debate`, `fork-join`, `pipeline`, `parallel`, `swarm`, `conditional`, `iterative`)
+- 7 of the 8 orchestration workflow types with their required fields (`debate`, `fork-join`, `pipeline`, `parallel`, `swarm`, `conditional`, `iterative`). The ROM does not describe `state-machine` yet; its schema is `StateMachinePattern` in `proto/loom/v1/orchestration.proto`
 - Event-driven coordination workflow patterns (`hub-and-spoke`, `peer-to-peer-pub-sub`)
 - Communication rules (event-driven messaging, no `receive_message` tool)
 - Common mistakes to avoid

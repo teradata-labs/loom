@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -336,6 +337,20 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 	}
 	a.RegisterTool(queryTool)
 	a.RegisterTool(recallTool)
+
+	// task_list: the session's working checklist. Opt-in (WithTaskList, or
+	// "task_list" in the agent configuration's tools.builtin): an agent that
+	// does not ask for it keeps the tool surface it had. Registered through
+	// RegisterTool, so the WithoutBuiltinTool suppression set is honoured.
+	// Its state lives on the session (types.TaskList), outside Messages, so
+	// context relief cannot touch it.
+	if a.taskListEnabled {
+		taskTool := shuttle.Tool(NewTaskListTool(a))
+		if a.prompts != nil {
+			taskTool = shuttle.NewPromptAwareTool(taskTool, a.prompts, "tools.task_list")
+		}
+		a.RegisterTool(taskTool)
+	}
 
 	// Register graph_memory tool eagerly (not progressive disclosure).
 	// Unlike conversation_memory which depends on runtime state (L2 swap events),
@@ -709,7 +724,7 @@ func WithoutSelfCorrection() Option {
 // suppress multiple tools.
 //
 // Currently honoured for: graph_memory, task_board, query_tool_result,
-// recall, manage_skills, load_pattern. Other tools either
+// recall, manage_skills, load_pattern, task_list. Other tools either
 // are registered eagerly by the caller (cmd_serve) and can be omitted there,
 // or are not subject to suppression.
 func WithoutBuiltinTool(name string) Option {
@@ -721,6 +736,19 @@ func WithoutBuiltinTool(name string) Option {
 			a.suppressedBuiltinTools = make(map[string]bool)
 		}
 		a.suppressedBuiltinTools[name] = true
+	}
+}
+
+// WithTaskList gives the agent the task_list tool: the session's working
+// checklist, shown to the model on every step. It is opt-in. An agent built
+// without it has the same tool surface as before task_list existed.
+//
+// An embedder passes it to NewAgent. The registry passes it for an agent
+// whose configuration lists "task_list" in tools.builtin.
+// WithoutBuiltinTool("task_list") still hides the tool.
+func WithTaskList() Option {
+	return func(a *Agent) {
+		a.taskListEnabled = true
 	}
 }
 
@@ -883,6 +911,15 @@ func WithSessionLeases(store eventlog.SessionLeaseStore) Option {
 			a.sessionLeases = store
 		}
 	}
+}
+
+// HasEventLog reports whether the agent was built with an event log
+// (WithEventLog). An agent built with one holds the session lease on the
+// log's store (holdSessionLease), so two turns in one session are kept
+// apart. The state-machine executor in pkg/orchestration calls it, and
+// refuses a machine that names an agent without an event log.
+func (a *Agent) HasEventLog() bool {
+	return a.eventLog != nil
 }
 
 // captureBaseTools records the always-advertised tool set — every tool present
@@ -2998,10 +3035,12 @@ type Response struct {
 }
 
 // TurnFailed is a turn that failed after its calls had spent something: the
-// failure, and what the turn spent before it.
+// failure, what the turn spent before it, and how many successful LLM calls
+// that spend is (counted as Response.TurnLLMCalls counts them).
 type TurnFailed struct {
 	Err   error
 	Spent Usage
+	Calls int
 }
 
 func (e *TurnFailed) Error() string { return e.Err.Error() }
@@ -3263,7 +3302,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	// error carries it, so whoever ran the turn can count it.
 	defer func() {
 		if retErr != nil && (turnUsage.CostUSD > 0 || turnUsage.TotalTokens > 0) {
-			retErr = &TurnFailed{Err: retErr, Spent: turnUsage}
+			retErr = &TurnFailed{Err: retErr, Spent: turnUsage, Calls: turnCalls}
 		}
 	}()
 
@@ -3389,6 +3428,16 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// turn.
 		if note := recovery.takeRepeatHint(); note != "" {
 			reminders = append(reminders, TurnReminder{Text: note})
+		}
+
+		// The task list (the opt-in task_list tool) goes first, as an event
+		// note: it is rendered again for every provider call, so a list that
+		// changed since the last pinned copy is sent again after the rows that
+		// changed it, and an unchanged list is not repeated.
+		if session.Tasks != nil {
+			if block := session.Tasks.Render(taskListRenderBudget); block != "" {
+				reminders = append([]TurnReminder{{Text: block}}, reminders...)
+			}
 		}
 
 		// Emit LLM generation progress
@@ -6088,6 +6137,534 @@ func (a *Agent) DeleteSession(sessionID string) {
 	a.decisionRouter.ForgetSession(sessionID)
 }
 
+// StampSessionRunID binds a session to the loop run that created it. Idempotent:
+// once set the value stays. Empty runID is a no-op. Errors are surfaced but the
+// caller usually only warns — the accounting roll-up degrades to missing this
+// session, and the walk itself is not affected.
+func (a *Agent) StampSessionRunID(ctx context.Context, sessionID, runID string) error {
+	store, ok := a.memory.GetStore().(RunAttribution)
+	if !ok {
+		return nil
+	}
+	return store.StampRunID(ctx, sessionID, runID)
+}
+
+// SessionExists reports whether this session has any history, in memory or in
+// durable storage.
+//
+// GetSession answers only from the in-memory map, which is empty in a freshly
+// built process. Callers that decide behaviour from "has this conversation
+// happened before" — resuming a long-running workflow, choosing a first-entry
+// prompt over a re-entry one — must consult storage too, or every cold start
+// silently looks like a first entry.
+func (a *Agent) SessionExists(ctx context.Context, sessionID string) (bool, error) {
+	if _, ok := a.memory.GetSession(sessionID); ok {
+		return true, nil
+	}
+	store := a.memory.GetStore()
+	if store == nil {
+		return false, nil
+	}
+	return store.SessionExists(ctx, sessionID)
+}
+
+// SessionHasUserTurnWithPrefix reports whether the session's live history holds
+// a user message that starts with prefix.
+//
+// "Live" means not folded into the session summary: a message folded away is no
+// longer in front of the model, so a caller asking "does this conversation
+// still hold what I sent it" must not count it. Storage is the authority when
+// there is one — its read already leaves folded rows out — so a freshly built
+// process answers the same as the one that wrote the history. Without storage
+// the in-memory session is all there is.
+//
+// Embedder API: no code in this repository calls it; it is kept for hosts that
+// embed loom. TestSessionHasUserTurnWithPrefix_ReadsTheLiveHistory pins
+// the contract.
+func (a *Agent) SessionHasUserTurnWithPrefix(ctx context.Context, sessionID, prefix string) (bool, error) {
+	var msgs []Message
+	if store := a.memory.GetStore(); store != nil {
+		loaded, err := store.LoadMessages(ctx, sessionID)
+		if err != nil {
+			return false, err
+		}
+		msgs = loaded
+	} else if sess, ok := a.memory.GetSession(sessionID); ok {
+		// The rows as appended, not the rendered context window: the window
+		// puts each user turn's arrival time in front of its words, and the
+		// prefix is the caller's words.
+		msgs = rawSessionMessages(sess)
+	}
+	for _, m := range msgs {
+		if m.Role == "user" && !m.Folded && strings.HasPrefix(m.Content, prefix) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ForkSession starts a new conversation that remembers everything another one
+// has said, and leaves the other untouched.
+//
+// A seat that continues someone else's thinking — a lead planning from the
+// design the architect just finished — is worth more warm than cold: it does not
+// re-read what its parent already worked out, and it holds the reasons, not only
+// the documents. The fork is a copy of the parent's messages under a new id, so
+// the two diverge from the first turn after it and neither can see the other.
+//
+// What the parent's turns cost is the parent's: the copied rows carry no cost
+// and no usage, or every roll-up that sums a run's messages would bill the same
+// tokens twice.
+//
+// The fork starts from the context the parent works in, not from its raw
+// history: folded rows stay folded and the parent's newest summary is the
+// fork's. Unfolding them would hand the fork everything the parent had already
+// put behind it, and its first call would be a fold.
+//
+// The fork records every fold of the parent as the parent did: after the rows
+// of the turn that fold was made in, and with the rows that fold folded
+// (planForkFolds). A rewind of the fork (RewindSession) then treats each
+// copied summary as a rewind of the parent treats the original. It keeps a
+// summary while the turn it was written in stays, and otherwise removes it
+// and makes the rows it folded, which the rewind keeps, live again. A parent
+// that folded more than once keeps its older summary, and the rows under it,
+// through a rewind that removes only the newer one; so does the fork. A fold
+// of the parent that records no turn is copied only when it is the parent's
+// newest, and is recorded after the last copied row, so a rewind of the fork
+// into the copied turns removes it. A summary recorded with no turn and no
+// rows would outlast a rewind that removed the rows it stands for.
+//
+// The parent's rows and folds are read as they were at one moment
+// (forkSource): a fold or a rewind of the parent during the read is read
+// again, and a parent that keeps changing refuses the fork with
+// ErrForkParentChanged.
+//
+// It is an error to fork onto an id that already has history; a fork happens
+// once, on the turn that would otherwise mint. The target id is claimed in
+// one statement (SessionRowCreator.CreateSessionIfAbsent, on loom's SQLite
+// and Postgres stores), so of several forks onto one id at the same time
+// exactly one copies the parent. The others get the same error as a fork
+// onto an id that exists, and write nothing. A store without that operation
+// is checked and then saved, which leaves a short window for two forks.
+//
+// A fork is whole or it is not there. On a store that offers
+// AtomicSessionWriter (loom's SQLite and Postgres stores) the claim, the
+// copied rows, the copied folds and the session's save are one transaction
+// (writeFork). A copy that fails part way, a caller that gives up and a
+// store that goes away all roll it back: no row is left, the id is free, and
+// the same fork can be made again. Nothing has to be removed, so nothing is
+// left when a removal would fail. Until the commit no other caller sees the
+// fork, and a second fork onto the id waits for the first and is then
+// refused or, when the first rolled back, makes the fork.
+//
+// A store without that operation gets the same writes one by one, and a
+// copy that fails is removed with SessionStorage.DeleteSession
+// (removeFailedFork). What that leaves is the store's matter: a store whose
+// DeleteSession keeps the row keeps the id taken, and when the removal fails
+// too the error says that a part of the fork may be left.
+//
+// And the fork's history is one a provider accepts: a tool call the parent
+// has not answered yet (the parent's turn is running, or parked) is not
+// copied without its result; see forkableHistory.
+//
+// Embedder API: in this repository only the state-machine engine calls it,
+// for a seat a host gave a `fork:<agent>` run variable; a host may also call
+// it directly. The tests in fork_session_test.go pin the contract.
+func (a *Agent) ForkSession(ctx context.Context, fromID, toID string) error {
+	store := a.memory.GetStore()
+	if store == nil {
+		return fmt.Errorf("session storage is not configured")
+	}
+	if exists, err := a.SessionExists(ctx, toID); err != nil {
+		return err
+	} else if exists {
+		return fmt.Errorf("session %q already has history; a fork happens once", toID)
+	}
+	parent, err := store.LoadSession(ctx, fromID)
+	if err != nil {
+		return fmt.Errorf("load fork parent %q: %w", fromID, err)
+	}
+	if parent == nil {
+		return fmt.Errorf("fork parent %q does not exist", fromID)
+	}
+	history, folds, err := forkSource(ctx, store, fromID)
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+	fork := &Session{
+		ID:        toID,
+		AgentID:   a.GetName(),
+		UserID:    types.UserIDFromContext(ctx),
+		Messages:  []Message{},
+		Context:   map[string]interface{}{"forked_from": fromID},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	history = forkableHistory(history)
+
+	if atomic, ok := store.(AtomicSessionWriter); ok {
+		// One transaction: a failure at any write rolls back the claim and
+		// every copied row, so there is nothing to remove afterwards.
+		return atomic.WriteAtomically(ctx, func(ctx context.Context) error {
+			_, err := writeFork(ctx, store, fork, fromID, history, folds)
+			return err
+		})
+	}
+	// The store cannot make the writes one unit. A copy that fails must not
+	// leave a part of a conversation behind under the fork's id: a turn in
+	// it would run on half a history. Only a row this call made is removed.
+	claimed, err := writeFork(ctx, store, fork, fromID, history, folds)
+	if err != nil && claimed {
+		return a.removeFailedFork(ctx, store, fromID, toID, err)
+	}
+	return err
+}
+
+// writeFork makes the writes of a fork: it claims fork's id, copies history
+// and folds (the parent's rows and fold records, from forkSource and
+// forkableHistory) under it, and saves the session. ForkSession calls it
+// inside AtomicSessionWriter.WriteAtomically when the store offers that, and
+// directly otherwise. The first result reports whether this call made the
+// fork's row: a caller outside a transaction removes the fork only then.
+func writeFork(ctx context.Context, store SessionStorage, fork *Session, fromID string, history []Message, folds []FoldRecord) (bool, error) {
+	toID := fork.ID
+	// Claim the target in one statement. A check and a save are two steps:
+	// two forks onto one id could both pass the check and both copy the
+	// parent. CreateSessionIfAbsent inserts the row or does nothing, so
+	// exactly one caller gets the id. The others are refused as a fork onto
+	// an id that exists is, and they write nothing. A store without it (an
+	// embedder's) keeps ForkSession's check and a save, and the window
+	// between them.
+	if creator, ok := store.(SessionRowCreator); ok {
+		created, err := creator.CreateSessionIfAbsent(ctx, fork)
+		if err != nil {
+			return false, fmt.Errorf("create fork %q: %w", toID, err)
+		}
+		if !created {
+			return false, fmt.Errorf("session %q already has history; a fork happens once", toID)
+		}
+	} else if err := store.SaveSession(ctx, fork); err != nil {
+		return false, fmt.Errorf("create fork %q: %w", toID, err)
+	}
+	// From here the fork has a row, and the row is this call's own.
+
+	// The store stamps a fold with the session's latest turn when the fold is
+	// written, so each fold is written when the copy has reached the turn
+	// the parent's fold was made in: after the last row of that turn, and not
+	// before the last row it folds (planForkFolds). Until then the fork's
+	// folded rows have no summary. Nothing reads the fork before ForkSession
+	// returns, and a copy that fails is rolled back or removed whole.
+	plan := planForkFolds(history, folds)
+	forkIDs := make([]string, len(history))
+	writeFolds := func(after int) error {
+		for _, f := range plan[after] {
+			seqs := make([]int64, 0, len(f.rows))
+			for _, i := range f.rows {
+				// The store stamped the copy's row id. The fold names its
+				// rows by id, so a copy with no usable id cannot be recorded.
+				seq, perr := strconv.ParseInt(forkIDs[i], 10, 64)
+				if perr != nil {
+					return fmt.Errorf("copy message %d of %q into fork: the store returned no row id for a folded row (%q)", i+1, fromID, forkIDs[i])
+				}
+				seqs = append(seqs, seq)
+			}
+			if err := store.FoldMessages(ctx, toID, seqs, f.n, f.text); err != nil {
+				return fmt.Errorf("copy summary %d of %q into fork: %w", f.n, fromID, err)
+			}
+		}
+		return nil
+	}
+	// A fold that no copied row belongs under stands alone, before the rows.
+	if err := writeFolds(-1); err != nil {
+		return true, err
+	}
+	var turn int64
+	for i := range history {
+		msg := history[i]
+		turnStart := msg.Turn > turn
+		turn = msg.Turn
+		msg.ID = ""
+		msg.CostUSD = 0
+		msg.InputTokens, msg.OutputTokens = 0, 0
+		msg.CacheReadTokens, msg.CacheCreateTokens = 0, 0
+		msg.CacheCreate1hTokens, msg.CacheCreate5mTokens, msg.ThinkingTokens = 0, 0, 0
+		if err := store.SaveMessage(ctx, toID, &msg, turnStart); err != nil {
+			return true, fmt.Errorf("copy message %d of %q into fork: %w", i+1, fromID, err)
+		}
+		forkIDs[i] = msg.ID
+		if err := writeFolds(i); err != nil {
+			return true, err
+		}
+	}
+	// The save a new session gets: it writes the claimed row again, with
+	// what the store keeps beside the row (loom's stores: the session's
+	// artifact metadata file, when the host enabled it). It is the last
+	// write, so a copy that fails has put nothing beside the row; only a
+	// commit that fails after it can leave that file without a session, and
+	// the same fork made again writes it anew. On a store with a session row
+	// creator the claim made the row; a store without one saved the session
+	// to claim it and is not saved twice.
+	if _, ok := store.(SessionRowCreator); ok {
+		fork.UpdatedAt = time.Now()
+		if err := store.SaveSession(ctx, fork); err != nil {
+			return true, fmt.Errorf("save fork %q: %w", toID, err)
+		}
+	}
+	return true, nil
+}
+
+// ErrForkParentChanged is the refusal of a fork whose parent was folded or
+// rewound during every read of it (forkSource). Nothing was written; the
+// fork can be made again.
+var ErrForkParentChanged = errors.New("the fork's parent was folded or rewound while it was read")
+
+// forkReadAttempts bounds how often forkSource reads a parent whose folds
+// change while it is read. A fold or a rewind is one statement of one turn,
+// so a second read almost always finds the parent at rest.
+const forkReadAttempts = 3
+
+// forkSource reads what ForkSession copies from its parent: the parent's
+// rows and its folds, as they were at one moment.
+//
+// The rows and the folds are separate reads of the store, and the fork holds
+// no lease on the parent: a fork of a parent whose turn is running is
+// allowed (forkableHistory), and an agent may have no lease store. So the
+// folds are read before and after the rows. A fold and a rewind each change
+// the fold records and the rows in one transaction, and each changes the set
+// of fold records (a fold adds a record, a rewind that changes folded rows
+// removes one). When the two fold reads agree, no fold and no such rewind
+// was committed between them, so the rows agree with the folds. When they
+// differ, all three are read again, up to forkReadAttempts times; after that
+// the fork is refused with ErrForkParentChanged. Without this, a fold or a
+// rewind between the reads gave the fork a summary beside the rows it
+// stands for, or folded rows with no summary. Not seen: a fold that is made
+// and then undone by a rewind, both between the two fold reads.
+//
+// A row appended between the reads is not a difference: the fork copies the
+// rows it read.
+func forkSource(ctx context.Context, store SessionStorage, fromID string) ([]Message, []FoldRecord, error) {
+	for attempt := 1; attempt <= forkReadAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		before, err := store.LoadMemorySnapshots(ctx, fromID, "fold", 0)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read fork parent %q summary: %w", fromID, err)
+		}
+		history, err := store.ListMessagesBySeqRange(ctx, fromID, 0, math.MaxInt64)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read fork parent %q: %w", fromID, err)
+		}
+		after, err := store.LoadMemorySnapshots(ctx, fromID, "fold", 0)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read fork parent %q summary: %w", fromID, err)
+		}
+		if sameSnapshots(before, after) {
+			folds := make([]FoldRecord, 0, len(after))
+			for _, snap := range after {
+				if r, ok := DecodeFoldRecord(snap.Content); ok {
+					folds = append(folds, r)
+				}
+			}
+			return history, folds, nil
+		}
+		zap.L().Info("fork: the parent's folds changed while it was read; reading it again",
+			zap.String("parent_session_id", fromID),
+			zap.Int("attempt", attempt),
+			zap.Int("attempts", forkReadAttempts))
+	}
+	return nil, nil, fmt.Errorf("fork parent %q: %w (%d reads)", fromID, ErrForkParentChanged, forkReadAttempts)
+}
+
+// sameSnapshots reports whether two reads of a session's snapshots hold the
+// same records: the same ids with the same content, in any order.
+func sameSnapshots(a, b []MemorySnapshot) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	content := make(map[int]string, len(a))
+	for _, snap := range a {
+		content[snap.ID] = snap.Content
+	}
+	for _, snap := range b {
+		if c, ok := content[snap.ID]; !ok || c != snap.Content {
+			return false
+		}
+	}
+	return true
+}
+
+// forkFold is one fold ForkSession writes into a fork: a fold of the parent,
+// with the copied rows the fork records under it.
+type forkFold struct {
+	n    int
+	text string
+	// rows are indexes into the copied history: the rows the parent's fold
+	// names, and the folded rows no fold of the parent names that are given
+	// to this fold.
+	rows []int
+}
+
+// planForkFolds decides which folds of the parent a fork copies, and after
+// which copied row each one is written. ForkSession calls it with the rows
+// it copies (after forkableHistory) and the parent's folds. The result maps
+// the index of a row in history to the folds written after that row, in
+// order of version; -1 holds the folds written before any row.
+//
+// A fold that records its turn is copied with its own turn and its own rows.
+// It is written after the last row of a turn up to the turn it was made in,
+// and not before the last row it names. The store stamps a fold with the
+// session's latest turn when it is written, so the copy records the turn
+// the copied rows have at that point. A rewind of the fork then removes each
+// fold when the same rewind of the parent removes the original, and makes
+// only that fold's rows live again.
+//
+// A fold that records no turn (written before folds recorded it) is copied
+// only when it is the parent's newest fold. It cannot be placed, so it is
+// written after the last row; a rewind of the fork into the copied turns
+// removes it. An older fold of that kind is not copied: the folds after it
+// carry its summary.
+//
+// A folded row that no copied fold names (a row such an older fold folded)
+// is recorded under the first fold written at or after it, so a rewind that
+// removes that fold makes the row live again. A folded row with no fold
+// written at or after it stays folded, as it is in the parent.
+func planForkFolds(history []Message, folds []FoldRecord) map[int][]forkFold {
+	plan := make(map[int][]forkFold)
+	if len(folds) == 0 {
+		return plan
+	}
+	newest := folds[0].N
+	for _, f := range folds {
+		newest = max(newest, f.N)
+	}
+	indexOf := make(map[int64]int, len(history))
+	for i, m := range history {
+		if seq, err := strconv.ParseInt(m.ID, 10, 64); err == nil {
+			indexOf[seq] = i
+		}
+	}
+	type placedFold struct {
+		after int
+		fold  forkFold
+	}
+	var placed []placedFold
+	named := make(map[int]bool)
+	for _, f := range folds {
+		after := -1
+		switch {
+		case f.Turn != nil:
+			for i, m := range history {
+				if m.Turn <= *f.Turn {
+					after = i
+				}
+			}
+		case f.N == newest:
+			after = len(history) - 1
+		default:
+			continue
+		}
+		fold := forkFold{n: f.N, text: f.Text}
+		for _, seq := range f.Seqs {
+			i, copied := indexOf[seq]
+			if !copied || named[i] {
+				continue
+			}
+			named[i] = true
+			fold.rows = append(fold.rows, i)
+			after = max(after, i)
+		}
+		placed = append(placed, placedFold{after: after, fold: fold})
+	}
+	sort.SliceStable(placed, func(a, b int) bool {
+		if placed[a].after != placed[b].after {
+			return placed[a].after < placed[b].after
+		}
+		return placed[a].fold.n < placed[b].fold.n
+	})
+	for i, m := range history {
+		if !m.Folded || named[i] {
+			continue
+		}
+		for k := range placed {
+			if placed[k].after >= i {
+				placed[k].fold.rows = append(placed[k].fold.rows, i)
+				break
+			}
+		}
+	}
+	for _, pf := range placed {
+		plan[pf.after] = append(plan[pf.after], pf.fold)
+	}
+	return plan
+}
+
+// removeFailedFork removes the row and the rows of a fork whose copy failed
+// with cause, and returns cause. ForkSession calls it only on a store
+// without AtomicSessionWriter, where the copy is not one transaction, and
+// only for a fork whose row this call made. The removal runs also when ctx
+// is the reason the copy failed, so it has its own bounded context. When the
+// removal fails too, the error it returns says so and still wraps cause.
+func (a *Agent) removeFailedFork(ctx context.Context, store SessionStorage, fromID, toID string, cause error) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
+	defer cancel()
+	if delErr := store.DeleteSession(cleanupCtx, toID); delErr != nil {
+		zap.L().Error("fork: a failed fork could not be removed",
+			zap.String("session_id", toID),
+			zap.String("parent_session_id", fromID),
+			zap.Error(delErr))
+		return fmt.Errorf("%w (the partial fork %q could not be removed: %v)", cause, toID, delErr)
+	}
+	return cause
+}
+
+// forkCleanupTimeout bounds the removal of a fork whose copy failed.
+const forkCleanupTimeout = 10 * time.Second
+
+// forkableHistory is the part of a parent's history a fork copies. ForkSession
+// calls it on the rows it read. It leaves out a tool call without its result.
+// An assistant message whose calls are not all answered loses its calls, and
+// the results that did come back for that message are left out with them; the
+// message's own text is kept, and a message that was only calls is left out.
+// A history that ends in an unanswered call is one a provider rejects.
+func forkableHistory(history []Message) []Message {
+	answered := make(map[string]bool)
+	for _, m := range history {
+		if m.Role == "tool" && m.ToolUseID != "" {
+			answered[m.ToolUseID] = true
+		}
+	}
+	dropped := make(map[string]bool)
+	out := make([]Message, 0, len(history))
+	for _, m := range history {
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			whole := true
+			for _, call := range m.ToolCalls {
+				if !answered[call.ID] {
+					whole = false
+					break
+				}
+			}
+			if !whole {
+				for _, call := range m.ToolCalls {
+					dropped[call.ID] = true
+				}
+				if strings.TrimSpace(m.Content) == "" {
+					continue
+				}
+				m.ToolCalls = nil
+			}
+		}
+		if m.Role == "tool" && dropped[m.ToolUseID] {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 // ApprovedSet returns the executor's approved-set accessor; nil until one is
 // wired.
 func (a *Agent) ApprovedSet() shuttle.ApprovedSetAccessor {
@@ -6156,6 +6733,144 @@ func (a *Agent) CreateSession(ctx context.Context, sessionID, name string) *Sess
 // RegisteredTools returns all registered tools.
 func (a *Agent) RegisteredTools() []shuttle.Tool {
 	return a.tools.ListTools()
+}
+
+// HasTool reports whether a tool of this name is registered with the agent.
+// A host that lends the agent's tools to a state machine
+// (orchestration.AgentTools) calls it to find the agent that owns a tool.
+func (a *Agent) HasTool(name string) bool {
+	_, ok := a.tools.Get(name)
+	return ok
+}
+
+// ToolApprovalRequiredCode is the error code of the result ExecuteTool gives
+// for a call that needs a person's approval. It is the code a Lua script gets
+// for the same refusal (luasandbox.CodeApprovalRequired).
+const ToolApprovalRequiredCode = "approval_required"
+
+// executeToolLateAskReason is the deny reason of the grant ExecuteTool runs
+// the tool under. The chain gives it to a hook that asks for an approval only
+// at the call, after Preflight said the call needs none. ExecuteTool does not
+// look for this text in a result: it asks the grant (shuttle.AskGrant.Used).
+const executeToolLateAskReason = "this call needs a person's approval, and a call made outside a conversation turn cannot ask for one"
+
+// toolApprovalRemedy is the Suggestion of the refusal ExecuteTool gives for a
+// call that needs a person's approval. It names the narrow route first: an
+// agent state, whose tool call the model makes in a session. It says what
+// that route costs: looms serve gives the chain the blocking resolver
+// (shuttle.NewHITLAskResolver) and does not park the turn (no host in this
+// repository calls WithHITLPark), so the agent state's call holds the run
+// until a person answers or the approval timeout ends. It does not say
+// to allow the tool for one agent, because loom has no such setting. On looms
+// serve one admission chain serves every agent: a tools.hooks binding has a
+// tool scope and a parameter matcher and no agent, so a change to it changes
+// the approval for every agent. tools.permissions.allowed_tools is
+// server-wide too, and it does not answer a hook that asks (the chain
+// combines Deny over Ask over Allow).
+const toolApprovalRemedy = "make the step an agent state: the model's call then asks for the approval in a session, where a person can answer it. " +
+	"On looms serve that call holds the run until a person answers (looms hitl respond) or tools.permissions.timeout_seconds ends (300 s when unset). " +
+	"Loom has no setting that allows a tool for one agent. " +
+	"On looms serve the rule that asks is server-wide (a tools.hooks binding has a tool scope and a parameter matcher, and no agent): to remove or narrow it removes the approval for every agent. " +
+	"tools.permissions.allowed_tools is server-wide too and does not answer a hook that asks"
+
+// ExecuteTool runs one registered tool outside a conversation turn, through
+// the agent's own executor. A state machine's tool states, edge hooks and
+// computed destinations call it (orchestration.AgentTools). The call goes
+// through the same admission chain, permission checker and approved set as a
+// tool call the model makes, so a state machine's tool state cannot do what
+// the agent's model cannot do. No turn is running, so the turn's bookkeeping
+// (circuit breaker, guardrails, transcript, lease events) does not apply.
+//
+// The model did not make this call, so it does not go through
+// Executor.Execute, which matches a name by suffix and registers tools on
+// demand. The tool is taken by its exact registered name; a name that is not
+// registered when the call starts is an error.
+//
+// A call that needs a person's approval is refused at once, with a result
+// whose error code is ToolApprovalRequiredCode. It never goes to the blocking
+// approval resolver: a held call blocks the run and its caller until a person
+// answers or the approval timeout ends (tools.permissions.timeout_seconds on
+// looms serve, 300 s when unset). The refusal at once is a choice, not a
+// limit of the store. The resolver would store the request with an empty
+// session id, and a person could answer it: on the SQLite backend of looms
+// serve the request is in $LOOM_DATA_DIR/hitl.db, `looms hitl list` without
+// --session lists every pending request, and `looms hitl respond` answers
+// one. An approval that ctx carries for another call (shuttle.AskGrant) does
+// not cover this call. A denied call is refused with the result the executor
+// gives every denied call (permission_denied). Both refusals are results,
+// not errors, and the tool does not run. The state machine handles a refused
+// tool as a step that could not run: the step escalates to its manager, or
+// the run parks at that state (SUSPEND_REASON_ERROR) with the refusal as its
+// error. It reads the two codes to tell a refusal from a call that failed,
+// which takes the `error` route of a tool state that routes on its status
+// (orchestration.refusalOf).
+func (a *Agent) ExecuteTool(ctx context.Context, name string, params map[string]interface{}) (*shuttle.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tool, ok := a.tools.Get(name)
+	if !ok {
+		return nil, fmt.Errorf("agent %q has no tool %q", a.config.Name, name)
+	}
+
+	ctx, span := a.tracer.StartSpan(ctx, "agent.execute_tool")
+	defer a.tracer.EndSpan(span)
+	span.SetAttribute(observability.AttrToolName, name)
+
+	// An approval granted for an enclosing call never covers this call.
+	callCtx := shuttle.ContextWithoutAskGrant(ctx)
+
+	// Preflight first, so a call that needs a person is refused and never
+	// waits for one. A Deny is left to ExecuteWithTool, which gives the same
+	// result and audit stamp as for any denied call.
+	if dec := a.executor.Preflight(callCtx, name, params); dec.Kind == shuttle.Ask {
+		span.SetAttribute("admission.decision", ToolApprovalRequiredCode)
+		return a.approvalRequired(name, dec.Reason), nil
+	}
+
+	// Execute under a deny grant: if a hook answers Ask now (state changed
+	// since Preflight), the chain resolves it from the grant at once instead
+	// of calling the blocking resolver.
+	grant := &shuttle.AskGrant{Approved: false, Reason: executeToolLateAskReason}
+	res, err := a.executor.ExecuteWithTool(shuttle.ContextWithAskGrant(callCtx, grant), tool, params)
+	if err != nil {
+		span.RecordError(err)
+		return res, err
+	}
+	// The grant says whether the chain answered an Ask from it. That is the
+	// late request for an approval, and nothing else is: a Deny of a hook
+	// and a refusal the tool itself returns keep their own result, whatever
+	// their text. The tool body never sees the grant (the executor hides it),
+	// so a call the tool makes cannot use it.
+	if grant.Used() {
+		span.SetAttribute("admission.decision", ToolApprovalRequiredCode)
+		return a.approvalRequired(name, ""), nil
+	}
+	return res, nil
+}
+
+// approvalRequired is the result ExecuteTool gives for a call to the tool
+// name that needs a person's approval. why is the reason the asking hooks
+// gave, or empty. It logs the refusal with the agent and the tool; the
+// parameters are not logged.
+func (a *Agent) approvalRequired(name, why string) *shuttle.Result {
+	msg := fmt.Sprintf("tool %q needs a person's approval, and a call made outside a conversation turn cannot ask for one", name)
+	if why != "" {
+		msg += " (" + why + ")"
+	}
+	zap.L().Warn("A tool call made outside a conversation turn was refused: it needs a person's approval",
+		zap.String("agent", a.config.Name),
+		zap.String("tool", name),
+		zap.String("reason", why))
+	return &shuttle.Result{
+		Success: false,
+		Error: &shuttle.Error{
+			Code:       ToolApprovalRequiredCode,
+			Message:    msg,
+			Suggestion: toolApprovalRemedy,
+			Retryable:  false,
+		},
+	}
 }
 
 // RegisteredToolsByBackend returns all tools registered for a specific backend.

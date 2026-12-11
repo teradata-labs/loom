@@ -24,11 +24,13 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/checkpoint"
 	"github.com/teradata-labs/loom/pkg/communication"
 	loomconfig "github.com/teradata-labs/loom/pkg/config"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/llm/anthropic"
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
@@ -63,6 +65,7 @@ var (
 	resumeRevise      string
 	resumeWorkflowID  string
 	workflowUser      string
+	workflowTrustFlag bool
 )
 
 // workflowCmd represents the workflow command
@@ -72,7 +75,7 @@ var workflowCmd = &cobra.Command{
 	Long: `Manage workflow orchestrations for multi-agent coordination.
 
 Workflows are defined in YAML files using Kubernetes-style structure.
-They support 7 orchestration patterns:
+They support 8 orchestration patterns:
 - debate: Structured debates with multiple rounds
 - fork-join: Parallel execution with merged results
 - pipeline: Sequential stages with data flow
@@ -80,6 +83,7 @@ They support 7 orchestration patterns:
 - conditional: Dynamic routing based on conditions
 - iterative: Pipeline with autonomous restart on failure
 - swarm: Collective decision-making through voting
+- state-machine: States that route on the signal each state ends with
 
 Examples:
   # Validate a workflow file
@@ -106,6 +110,15 @@ Checks:
 - Required fields (apiVersion, kind, metadata.name, spec.type)
 - Pattern-specific fields
 - Nested workflow patterns (for conditional branches)
+- For a state machine: every check the engine makes before any state runs
+  that needs only the definition (the manager seat, the entry state, the
+  routes, the gates, the terminal state, the ids of children), and the
+  workflows its delegate states name, as far as they are in the
+  saved-workflows folder ($LOOM_DATA_DIR/workflows)
+
+For a state machine the output names, in one line, what was not checked
+because it needs the host: agents, event logs, tools and folders.
+'looms workflow run' checks those before any state runs.
 
 Exit codes:
   0 - Workflow is valid
@@ -127,6 +140,14 @@ Flags:
   --threads   Comma-separated list of thread IDs to register (optional)
   --dry-run   Validate workflow without executing
   --timeout   Execution timeout in seconds (default: 3600)
+  --trust     Run a file in the saved-workflows folder as your own
+
+Only the file named here is trusted: its tool states use the tools of its
+agents as configured. A file in the saved-workflows folder
+($LOOM_DATA_DIR/workflows), which a remote caller of looms serve can write
+through the weaver, is not trusted unless --trust is given. A saved workflow
+that a delegate state names is never trusted. A workflow that is not trusted
+may run only the tools in workflows.remote_tool_state_tools in a tool state.
 
 Examples:
   # Execute workflow with default threads
@@ -141,11 +162,13 @@ Examples:
 	Run:  runWorkflow,
 }
 
-// resumeCmd resumes a workflow suspended at a HITL gate
+// resumeCmd resumes a workflow that stopped with a checkpoint: at a HITL
+// gate, or, for a state machine, at any park.
 var resumeCmd = &cobra.Command{
 	Use:   "resume <workflow-file> [checkpoint-file]",
-	Short: "Resume a workflow suspended at a HITL gate",
-	Long: `Resume a workflow that suspended at a human-in-the-loop gate.
+	Short: "Resume a workflow that suspended at a HITL gate, or a state machine that parked",
+	Long: `Resume a workflow that suspended at a human-in-the-loop gate, or a
+state machine that parked.
 
 When a stage declares a hitl_gate and no interactive prompt is available,
 'looms workflow run' writes a durable checkpoint file and exits. Review the
@@ -155,9 +178,22 @@ gated output, then resume with exactly one decision flag:
   --revise "feedback"  restart the gate's revise target stage with feedback
   --reject             end the workflow without executing later stages
 
-The workflow file must be IDENTICAL to the one the run started with — the
-checkpoint records a fingerprint of the definition and refuses to resume a
-changed workflow.
+A state machine also parks on a cost ceiling, a transition bound, a signal
+that nothing routes, a step that could not run, and a child run that parked.
+'looms workflow run' prints the state, the reason and the commands that take
+the run up, each with what it does for that reason. The decisions for each
+reason are in docs/reference/workflow-state-machine.md ("Resume").
+
+For a pipeline or an iterative workflow, the workflow file must be IDENTICAL
+to the one the run started with: the checkpoint records a fingerprint of the
+definition and refuses to resume a changed workflow. A state-machine
+checkpoint records no fingerprint. It records the state the run stands in, and
+the resume goes on under the definition as it is now; it is refused only when
+that state is no longer in the definition. Check the file yourself before you
+resume a state machine.
+
+The workflow file is trusted as it is for 'looms workflow run': not when it is
+in the saved-workflows folder, unless --trust is given.
 
 If the checkpoint file no longer exists (e.g. resuming on a different
 machine, or after the local file was lost), pass --workflow-id with the ID
@@ -168,6 +204,13 @@ never both; with Postgres, --user names the tenant that owns the checkpoint.
 Once the resumed workflow completes or is rejected, its stored checkpoint is
 deleted, so the workflow ID cannot be resumed again. A resume that fails or
 suspends at another gate leaves the checkpoint in place.
+
+A state machine's checkpoint is resumed once. When its run ends, a note that
+the run finished is stored in the place of the checkpoint. A checkpoint that is
+older than the one stored for its run, or whose run has finished, is refused
+for every decision: a resume of it would run the steps after it again. The
+error names the command to use. A pipeline's or an iterative workflow's
+checkpoint file is not checked in this way.
 
 Examples:
   looms workflow resume create-table.yaml create-table.checkpoint.pb --approve
@@ -221,15 +264,17 @@ func init() {
 	runCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds")
 	runCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the HITL gate checkpoint to this file on suspension (default: <workflow>.checkpoint.pb; also disables interactive gate prompts)")
 	runCmd.Flags().StringVar(&workflowUser, "user", "", workflowUserFlagHelp)
+	runCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
 
 	// Flags for resume command
-	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue")
-	resumeCmd.Flags().BoolVar(&resumeReject, "reject", false, "Reject the pending gate and end the workflow")
-	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback")
+	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue; for a state machine that parked, take the run up")
+	resumeCmd.Flags().BoolVar(&resumeReject, "reject", false, "Reject the pending gate, or the parked run, and end the workflow")
+	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback; for a state machine that parked, run the state again with it")
 	resumeCmd.Flags().StringVar(&resumeWorkflowID, "workflow-id", "", "Resume the checkpoint stored under this workflow ID in the storage backend, instead of a checkpoint file")
 	resumeCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds")
 	resumeCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the next HITL gate checkpoint to this file if the run suspends again")
 	resumeCmd.Flags().StringVar(&workflowUser, "user", "", workflowUserFlagHelp)
+	resumeCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
 
 	// Flags for list command
 	listCmd.Flags().StringVarP(&workflowDir, "dir", "d", "", "Directory to search (default: auto-detect)")
@@ -246,23 +291,181 @@ func runValidate(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
+	// The loader has made every check of a state machine that needs only its
+	// definition. The workflows it names are read from the saved-workflows
+	// folder here; what needs a host is named in one line.
+	notChecked, err := checkWithoutHost(context.Background(), pattern, savedWorkflowsDir())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ Validation failed: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Print success
 	fmt.Printf("✅ Workflow is valid: %s\n", filePath)
 	fmt.Printf("   Pattern type: %T\n", pattern.Pattern)
 
 	// Show pattern details
 	printPatternSummary(pattern)
+	if notChecked != "" {
+		fmt.Println(notChecked)
+	}
 }
 
-// runWorkflow executes a workflow
-func runWorkflow(cmd *cobra.Command, args []string) {
-	filePath := args[0]
+// namedWorkflowCheckTimeout bounds the read of the saved workflows that a
+// state machine names, in `looms workflow validate` and a dry run.
+const namedWorkflowCheckTimeout = 30 * time.Second
 
+// checkWithoutHost makes the checks of a state machine that `looms workflow
+// validate` and `looms workflow run --dry-run` can make with no agents, no
+// tools and no storage, beyond the loader's own: it reads the workflows the
+// machine's delegate states name from savedDir, the folder a run finds them
+// in, and refuses a name that reaches itself and a named workflow the loader
+// refuses (orchestration.CheckNamedWorkflows). The read parses YAML files in
+// that folder by bare name and runs nothing. It returns one line that says
+// what was not checked, because it needs the host; the line is empty for a
+// pattern that is not a state machine.
+func checkWithoutHost(ctx context.Context, pattern *loomv1.WorkflowPattern, savedDir string) (string, error) {
+	sm := pattern.GetStateMachine()
+	if sm == nil {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, namedWorkflowCheckTimeout)
+	defer cancel()
+	named, err := orchestration.CheckNamedWorkflows(ctx, sm, orchestration.WorkflowsIn(savedDir), func(err error) bool {
+		return errors.Is(err, orchestration.ErrWorkflowNotFound)
+	})
+	if err != nil {
+		return "", err
+	}
+	line := "   Not checked, because it needs the host (`looms workflow run` checks it before any state runs): " +
+		"that each agent exists and has an event log, that each tool exists and is allowed, and `dir` against workflows.dir_roots."
+	switch {
+	case len(named.Found) == 0 && len(named.NotFound) == 0:
+		line += " The machine names no child workflow."
+	case len(named.NotFound) == 0:
+		line += fmt.Sprintf(" Named child workflows read from %s and checked: %s.", savedDir, strings.Join(named.Found, ", "))
+	case len(named.Found) == 0:
+		line += fmt.Sprintf(" Named child workflows not found in %s, so not checked: %s.", savedDir, strings.Join(named.NotFound, ", "))
+	default:
+		line += fmt.Sprintf(" Named child workflows read from %s and checked: %s; not found there, so not checked: %s.",
+			savedDir, strings.Join(named.Found, ", "), strings.Join(named.NotFound, ", "))
+	}
+	return line, nil
+}
+
+// savedWorkflowsDir is the folder of saved workflows: where a delegate
+// state's named workflow is found (startOrchestrator's WorkflowResolver), and
+// where the weaver's create_workflow and update_workflow write, which a
+// remote caller of looms serve can reach.
+func savedWorkflowsDir() string {
+	return filepath.Join(loomconfig.GetLoomDataDir(), "workflows")
+}
+
+// workflowFileTrusted reports whether the workflow file named on the command
+// line is the operator's own (orchestration.PatternPolicy.Operator). It is,
+// unless it is in savedDir, the saved-workflows folder that a remote caller
+// can write: such a file is the operator's only with --trust (trust).
+// Symlinks are resolved on both sides before they are compared, and a folder
+// is compared by identity (os.SameFile), so a link, or a path spelled in
+// another case on a case-insensitive disk, does not move the file out of the
+// folder. runWorkflow and runResume call it. A saved workflow that a delegate
+// state names is never trusted; the engine sees to that.
+func workflowFileTrusted(path, savedDir string, trust bool) (bool, error) {
+	if trust {
+		return true, nil
+	}
+	file, err := filepath.Abs(path)
+	if err != nil {
+		return false, fmt.Errorf("cannot resolve the workflow file %q: %w", path, err)
+	}
+	if file, err = filepath.EvalSymlinks(file); err != nil {
+		return false, fmt.Errorf("cannot resolve the workflow file %q: %w", path, err)
+	}
+	saved, err := os.Stat(savedDir)
+	if errors.Is(err, os.ErrNotExist) {
+		// No saved-workflows folder: no file is in it.
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot read the saved-workflows folder %q: %w", savedDir, err)
+	}
+	for dir := filepath.Dir(file); ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil && os.SameFile(info, saved) {
+			return false, nil
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return true, nil
+		}
+	}
+}
+
+// workflowTrust is workflowFileTrusted for the command's file and --trust,
+// with a line that says so when the file is not trusted. It returns the
+// error of a file whose place cannot be judged: such a file is not run.
+// executeWorkflow and workflowRuntime.resume call it.
+func workflowTrust(path string) (bool, error) {
+	trusted, err := workflowFileTrusted(path, savedWorkflowsDir(), workflowTrustFlag)
+	if err != nil {
+		return false, err
+	}
+	if !trusted {
+		fmt.Printf("   Trust: remote. The file is in the saved-workflows folder (%s), which a remote caller can write,\n"+
+			"   so its tool states may run only the tools in workflows.remote_tool_state_tools. Pass --trust to run it as your own.\n",
+			savedWorkflowsDir())
+	}
+	return trusted, nil
+}
+
+// printedFailure is a failure of `looms workflow run` or `looms workflow
+// resume` that the command has already printed on stderr, in its own words.
+// exitOnWorkflowFailure ends the process for it and prints nothing more.
+// errors.Is and errors.As reach the cause.
+type printedFailure struct{ cause error }
+
+func (p *printedFailure) Error() string { return p.cause.Error() }
+func (p *printedFailure) Unwrap() error { return p.cause }
+
+// printFailure prints a failure of a workflow command on stderr and returns
+// it as a printedFailure. format takes cause as its one argument.
+func printFailure(format string, cause error) error {
+	fmt.Fprintf(os.Stderr, format, cause)
+	return &printedFailure{cause: cause}
+}
+
+// exitOnWorkflowFailure is the one place where `looms workflow run` and
+// `looms workflow resume` end the process with status 1. runWorkflow and
+// runResume call it with what executeWorkflow and resumeWorkflow returned,
+// so every deferred call of those functions has run by then: the runtime's
+// Close, which shuts the tracer down and so exports the spans of the run,
+// syncs the logger and closes the stores. A call of os.Exit inside them
+// skipped Close, and a run that failed exported no span.
+//
+// It prints err as "❌ <err>" unless the command has printed it
+// (printedFailure). It returns when err is nil.
+func exitOnWorkflowFailure(err error) {
+	if err == nil {
+		return
+	}
+	var printed *printedFailure
+	if !errors.As(err, &printed) {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+	}
+	os.Exit(1)
+}
+
+// runWorkflow is the handler of `looms workflow run`.
+func runWorkflow(cmd *cobra.Command, args []string) {
+	exitOnWorkflowFailure(executeWorkflow(args[0]))
+}
+
+// executeWorkflow is `looms workflow run` for the file at filePath. It
+// returns the failure of the command and does not end the process, so that
+// its runtime is closed on every way out; runWorkflow ends the process.
+func executeWorkflow(filePath string) error {
 	// Load workflow
 	pattern, err := orchestration.LoadWorkflowFromYAML(filePath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Failed to load workflow: %v\n", err)
-		os.Exit(1)
+		return printFailure("❌ Failed to load workflow: %v\n", err)
 	}
 
 	fmt.Printf("📄 Loaded workflow: %s\n", filePath)
@@ -270,16 +473,26 @@ func runWorkflow(cmd *cobra.Command, args []string) {
 
 	// Dry-run mode
 	if workflowDryRun {
+		notChecked, err := checkWithoutHost(context.Background(), pattern, savedWorkflowsDir())
+		if err != nil {
+			return printFailure("❌ Dry-run failed: %v\n", err)
+		}
 		fmt.Println("\n✅ Dry-run successful (workflow not executed)")
-		return
+		if notChecked != "" {
+			fmt.Println(notChecked)
+		}
+		return nil
+	}
+	trusted, err := workflowTrust(filePath)
+	if err != nil {
+		return err
 	}
 
 	// Interactive gate prompting only makes sense on a TTY without an
 	// explicit suspend target; otherwise HITL gates suspend to a checkpoint.
-	rt, err := setupWorkflowRuntime(pattern, workflowSuspendTo == "" && stdinIsTTY())
+	rt, err := setupWorkflowRuntime(pattern, workflowSuspendTo == "" && stdinIsTTY(), trusted)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	defer rt.Close()
 
@@ -294,77 +507,107 @@ func runWorkflow(cmd *cobra.Command, args []string) {
 		defer cancel()
 	}
 
-	result, err := rt.orchestrator.ExecutePattern(ctx, pattern)
-	handleWorkflowOutcome(rt, filePath, result, err, time.Since(startTime))
+	result, err := rt.orchestrator.ExecutePattern(rt.runContext(ctx), pattern)
+	return handleWorkflowOutcome(rt, filePath, result, err, time.Since(startTime))
 }
 
-// runResume resumes a workflow suspended at a HITL gate.
+// runResume is the handler of `looms workflow resume`: it resumes a workflow
+// suspended at a HITL gate, or a state machine that parked for any reason.
 func runResume(cmd *cobra.Command, args []string) {
 	workflowPath := args[0]
 	var checkpointFile string
 	if len(args) > 1 {
 		checkpointFile = args[1]
 	}
+	exitOnWorkflowFailure(resumeWorkflow(workflowPath, checkpointFile))
+}
 
+// resumeWorkflow is `looms workflow resume` for the workflow file and, when
+// it is given, the checkpoint file. It returns the failure of the command
+// and does not end the process, so that its runtime is closed on every way
+// out; runResume ends the process.
+func resumeWorkflow(workflowPath, checkpointFile string) error {
 	decision, err := buildResumeDecision()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	if err := validateResumeSource(checkpointFile, resumeWorkflowID); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	pattern, err := orchestration.LoadWorkflowFromYAML(workflowPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Failed to load workflow: %v\n", err)
-		os.Exit(1)
+		return printFailure("❌ Failed to load workflow: %v\n", err)
 	}
 
 	// Only the base runtime here: a rejection needs no LLM provider or agents,
-	// so the orchestrator is started after the reject check below.
+	// so the orchestrator is started after the reject check in resume.
 	rt, err := newWorkflowRuntime()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	defer rt.Close()
 
-	// A workflow's ID cannot be derived from a file path (it is either set in
-	// the YAML or minted at run time), so the checkpoint comes from the file
-	// or, with --workflow-id, from the storage backend; never a guess between
-	// the two.
+	return rt.resume(workflowPath, pattern, checkpointFile, resumeWorkflowID, decision)
+}
+
+// resume is `looms workflow resume` once its flags and its workflow file are
+// read: it loads the checkpoint, applies decision to it and prints the
+// outcome. resumeWorkflow calls it, and runResume ends the process with
+// status 1 on an error. A test calls it on a runtime that has a scripted
+// model (newLLM).
+//
+// The checkpoint comes from checkpointFile or, when workflowID is set, from
+// the storage backend (validateResumeSource has checked that one of the two
+// is given). A workflow's ID cannot be derived from a file path (it is either
+// set in the YAML or minted at run time), so the two are never guessed from
+// each other.
+//
+// An error is a failure before the run was taken up (the checkpoint could not
+// be loaded, its tenant does not match --user, it is not the newest of its
+// run (checkResumable), or the orchestrator could not start), or the failure
+// of a run that was taken up, which handleWorkflowOutcome has printed (a
+// printedFailure). It does not end the process: the caller closes the
+// runtime first.
+func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowPattern, checkpointFile, workflowID string, decision *loomv1.GateDecision) error {
 	var ckpt *loomv1.WorkflowCheckpoint
-	if resumeWorkflowID != "" {
-		ckpt, err = loadStoredCheckpoint(context.Background(), rt.openCheckpoints, resumeWorkflowID)
+	var err error
+	if workflowID != "" {
+		ckpt, err = loadStoredCheckpoint(context.Background(), rt.openCheckpoints, workflowID)
 	} else {
 		ckpt, err = readCheckpointFile(checkpointFile)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Failed to load checkpoint: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load checkpoint: %w", err)
 	}
 	if err := adoptCheckpointTenant(ckpt); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+		return err
+	}
+
+	// A state machine's checkpoint that is not the newest of its run is
+	// refused before any decision is applied, a rejection included: a resume
+	// of it would run the steps after it again, and a rejection of it would
+	// end the record of a run that went on.
+	if err := checkResumable(context.Background(), rt.openCheckpoints, workflowPath, ckpt); err != nil {
+		return err
 	}
 
 	fmt.Printf("📄 Resuming workflow: %s\n", workflowPath)
 	printPatternSummary(pattern)
-	gate := ckpt.GetPendingGate()
-	fmt.Printf("   Pending gate: stage %d (%s), decision: %s\n",
-		gate.GetStageNumber(), gate.GetStageAgentId(), decision.Action.String())
+	fmt.Println(resumeNotice(ckpt, decision.Action))
 
 	if decision.Action == loomv1.GateAction_GATE_ACTION_REJECT {
-		consumeStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
-		fmt.Printf("\n🛑 Workflow rejected at gate on stage %s. No further stages executed.\n", gate.GetStageAgentId())
-		return
+		finishStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
+		fmt.Println(rejectedNotice(ckpt))
+		return nil
 	}
 
-	if err := rt.startOrchestrator(pattern, false); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
-		os.Exit(1)
+	trusted, err := workflowTrust(workflowPath)
+	if err != nil {
+		return err
+	}
+	if err := rt.startOrchestrator(pattern, false, trusted); err != nil {
+		return err
 	}
 
 	fmt.Println("\n⚡ Resuming workflow...")
@@ -377,11 +620,11 @@ func runResume(cmd *cobra.Command, args []string) {
 		defer cancel()
 	}
 
-	result, err := rt.orchestrator.ResumeWorkflow(ctx, pattern, ckpt, decision)
+	result, err := rt.orchestrator.ResumeWorkflow(rt.runContext(ctx), pattern, ckpt, decision)
 	if resumeFinished(err) {
-		consumeStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
+		finishStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
 	}
-	handleWorkflowOutcome(rt, workflowPath, result, err, time.Since(startTime))
+	return handleWorkflowOutcome(rt, workflowPath, result, err, time.Since(startTime))
 }
 
 // buildResumeDecision maps the resume flags to a GateDecision, requiring
@@ -412,26 +655,36 @@ func buildResumeDecision() (*loomv1.GateDecision, error) {
 
 // handleWorkflowOutcome prints the result of a run/resume, handling HITL
 // suspension (write checkpoint + resume instructions) and rejection.
-func handleWorkflowOutcome(rt *workflowRuntime, workflowPath string, result *loomv1.WorkflowResult, err error, duration time.Duration) {
+//
+// It returns nil for a run that completed, parked or was rejected. For a run
+// that failed, and for a park whose checkpoint could not be written, it
+// prints the failure and returns it as a printedFailure. It does not end the
+// process: the spans of the run are exported when the caller closes the
+// runtime, and exitOnWorkflowFailure ends the process after that.
+func handleWorkflowOutcome(rt *workflowRuntime, workflowPath string, result *loomv1.WorkflowResult, err error, duration time.Duration) error {
 	var suspended *orchestration.WorkflowSuspended
 	if errors.As(err, &suspended) {
-		writeCheckpointAndPrintGate(rt, workflowPath, suspended.Checkpoint)
-		return
+		return writeCheckpointAndPrintGate(rt, workflowPath, suspended.Checkpoint)
 	}
 	var rejected *orchestration.GateRejected
 	if errors.As(err, &rejected) {
-		fmt.Printf("\n🛑 Workflow rejected at gate on stage %s.\n", rejected.StageAgentID)
+		// Where names what was rejected: a stage gate, a state's gate, or a
+		// state machine's park and its reason.
+		fmt.Printf("\n🛑 Workflow rejected at %s.\n", rejected.Where())
 		if rejected.Feedback != "" {
 			fmt.Printf("   Feedback: %s\n", rejected.Feedback)
 		}
-		return
+		return nil
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\n❌ Execution failed: %v\n", err)
-		os.Exit(1)
+		return printFailure("\n❌ Execution failed: %v\n", err)
 	}
 	printWorkflowResult(result, duration)
+	return nil
 }
+
+// workflowTrustFlagHelp is the --trust help text shared by run and resume.
+const workflowTrustFlagHelp = "Run the workflow file as your own even though it is in the saved-workflows folder ($LOOM_DATA_DIR/workflows), which a remote caller can write. A saved workflow that a delegate state names is never trusted"
 
 // workflowUserFlagHelp is the --user help text shared by run and resume.
 const workflowUserFlagHelp = "Tenant user ID that owns the workflow checkpoint in the storage backend (postgres: required for run and for resume --workflow-id; a resume from a checkpoint file uses the tenant the file records)"
@@ -703,9 +956,12 @@ func resumeFinished(err error) bool {
 	return errors.As(err, &rejected)
 }
 
-// writeCheckpointAndPrintGate persists a suspension checkpoint and prints the
-// pending gate with resume instructions.
-func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt *loomv1.WorkflowCheckpoint) {
+// writeCheckpointAndPrintGate persists a suspension checkpoint and prints why
+// the run stopped, with the commands that take it up (renderSuspension): a
+// stage gate for a pipeline or an iterative workflow, any park for a state
+// machine. A checkpoint that could not be written is printed and returned as
+// a printedFailure; handleWorkflowOutcome calls it.
+func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt *loomv1.WorkflowCheckpoint) error {
 	path := workflowSuspendTo
 	if path == "" {
 		base := strings.TrimSuffix(filepath.Base(workflowPath), filepath.Ext(workflowPath))
@@ -713,38 +969,54 @@ func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt 
 	}
 	storedInBackend, err := persistCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, path, ckpt)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Failed to persist checkpoint: %v\n", err)
-		os.Exit(1)
+		return printFailure("❌ Failed to persist checkpoint: %v\n", err)
 	}
+	warnGateTimeoutNotEnforced(rt.logger, ckpt)
 
-	gate := ckpt.GetPendingGate()
-	fmt.Println("\n" + strings.Repeat("=", 80))
-	fmt.Println("⏸  WORKFLOW SUSPENDED — HUMAN REVIEW REQUIRED")
-	fmt.Println(strings.Repeat("=", 80))
-	fmt.Printf("\nStage %d (%s) asks:\n\n%s\n", gate.GetStageNumber(), gate.GetStageAgentId(), gate.GetQuestion())
-	output := gate.GetStageOutput()
-	if len(output) > 4000 {
-		output = output[:4000] + "\n... (truncated — full output is in the checkpoint)"
-	}
-	fmt.Println("\n--- Output under review " + strings.Repeat("-", 55))
-	fmt.Println(output)
-	fmt.Println(strings.Repeat("-", 80))
-	fmt.Printf("\n💾 Checkpoint written: %s\n", path)
-	fmt.Println("\nResume with one of:")
 	// --user is part of every command when the run had one: a resume that
 	// leaves it out would look for the stored copy under another tenant.
-	userArg := ""
-	if workflowUser != "" {
-		userArg = " --user " + workflowUser
+	fmt.Print(renderSuspension(ckpt, resumeTarget{
+		workflowPath:   workflowPath,
+		checkpointPath: path,
+		user:           workflowUser,
+		stored:         storedInBackend,
+	}))
+	return nil
+}
+
+// warnGateTimeoutNotEnforced logs a warning when the gate a run parked at
+// names timeout_seconds. writeCheckpointAndPrintGate calls it for every
+// park, of a state machine, a pipeline or an iterative workflow.
+//
+// This command keeps the checkpoint, so it is the host that would enforce
+// the gate's timeout, and it does not: nothing reads the checkpoint until a
+// person runs `looms workflow resume`, and that command applies the decision
+// it is given whenever it is run. Without the line, a gate with
+// `timeout_seconds: 60` and `on_timeout: approve` waits with no sign that
+// the two keys do nothing here.
+func warnGateTimeoutNotEnforced(logger *zap.Logger, ckpt *loomv1.WorkflowCheckpoint) {
+	park := orchestration.ParkOf(ckpt)
+	seconds := park.At.GetPendingGate().GetTimeoutSeconds()
+	if seconds <= 0 || logger == nil {
+		return
 	}
-	fmt.Printf("  looms workflow resume %s %s%s --approve\n", workflowPath, path, userArg)
-	fmt.Printf("  looms workflow resume %s %s%s --revise \"<feedback>\"\n", workflowPath, path, userArg)
-	fmt.Printf("  looms workflow resume %s %s%s --reject\n", workflowPath, path, userArg)
-	if storedInBackend {
-		byID := "--workflow-id " + ckpt.GetWorkflowId() + userArg
-		fmt.Printf("\nIf %s is lost, the checkpoint is also stored under workflow ID %s:\n", path, ckpt.GetWorkflowId())
-		fmt.Printf("  looms workflow resume %s %s --approve\n", workflowPath, byID)
+	logger.Warn("The gate names timeout_seconds, and looms workflow does not enforce it on a parked gate: the run waits until it is resumed, and on_timeout is not applied",
+		zap.String("workflow_id", ckpt.GetWorkflowId()),
+		zap.String("parked_at", park.Where()),
+		zap.Int32("timeout_seconds", seconds))
+}
+
+// gateTimeoutNotice is the line the terminal prompt prints for a gate that
+// names timeout_seconds. The engine bounds the context it gives the prompt
+// with that timeout, and the prompt reads stdin without it, so the prompt
+// waits for an answer however long it takes. An empty string for a gate
+// with no timeout.
+func gateTimeoutNotice(req *loomv1.HITLGateRequest) string {
+	if req.GetTimeoutSeconds() <= 0 {
+		return ""
 	}
+	return fmt.Sprintf("Note: this gate names timeout_seconds: %d. This prompt does not time out, and on_timeout is not applied: it waits for your answer.\n",
+		req.GetTimeoutSeconds())
 }
 
 // printWorkflowResult prints a completed workflow's results (shared by run
@@ -782,7 +1054,9 @@ func stdinIsTTY() bool {
 // terminalGateHandler decides HITL gates interactively on the terminal.
 type terminalGateHandler struct{}
 
-// RequestDecision prompts the user on stdin for a gate decision.
+// RequestDecision prompts the user on stdin for a gate decision. It does not
+// read its context: a gate's timeout_seconds does not end the prompt, and
+// the prompt says so (gateTimeoutNotice).
 func (terminalGateHandler) RequestDecision(_ context.Context, req *loomv1.HITLGateRequest) (*loomv1.GateDecision, error) {
 	fmt.Println("\n" + strings.Repeat("=", 80))
 	fmt.Println("⏸  HUMAN REVIEW REQUIRED")
@@ -795,6 +1069,7 @@ func (terminalGateHandler) RequestDecision(_ context.Context, req *loomv1.HITLGa
 	fmt.Println("\n--- Output under review " + strings.Repeat("-", 55))
 	fmt.Println(output)
 	fmt.Println(strings.Repeat("-", 80))
+	fmt.Print(gateTimeoutNotice(req))
 
 	reader := bufio.NewReader(os.Stdin)
 	for {
@@ -839,6 +1114,21 @@ type workflowRuntime struct {
 	// openCheckpointStoreFunc.
 	openCheckpoints openCheckpointStoreFunc
 	closers         []func()
+	// newLLM creates the run's LLM provider and names it. nil means
+	// createLLMProvider (the looms config); a test sets a scripted one.
+	newLLM func() (agent.LLMProvider, string)
+	// tenant is the user the run's agents work as, set when their sessions
+	// are in postgres (see startOrchestrator); "" adds none (runContext).
+	tenant string
+}
+
+// runContext is the context a run or a resume executes under: ctx with the
+// run's tenant, when startOrchestrator set one.
+func (rt *workflowRuntime) runContext(ctx context.Context) context.Context {
+	if rt.tenant == "" {
+		return ctx
+	}
+	return types.ContextWithUserID(ctx, rt.tenant)
 }
 
 // Close waits for the agents' background decision shadows, then tears down
@@ -858,12 +1148,12 @@ func (rt *workflowRuntime) Close() {
 // then creates and registers every referenced agent with the standard
 // auto-injected tools. When promptGates is true, HITL gates are decided
 // interactively on the terminal; otherwise they suspend with a checkpoint.
-func setupWorkflowRuntime(pattern *loomv1.WorkflowPattern, promptGates bool) (*workflowRuntime, error) {
+func setupWorkflowRuntime(pattern *loomv1.WorkflowPattern, promptGates, trusted bool) (*workflowRuntime, error) {
 	rt, err := newWorkflowRuntime()
 	if err != nil {
 		return nil, err
 	}
-	if err := rt.startOrchestrator(pattern, promptGates); err != nil {
+	if err := rt.startOrchestrator(pattern, promptGates, trusted); err != nil {
 		rt.Close()
 		return nil, err
 	}
@@ -957,6 +1247,22 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 			} else {
 				tracer = hawkTracer
 				logger.Info("Observability enabled for workflow", zap.String("endpoint", config.Observability.HawkEndpoint))
+				// The Hawk tracer keeps spans in a buffer and sends them on
+				// a timer; its Close sends what the buffer still holds.
+				// Without this closer, a command that ended before the next
+				// tick lost those spans, on every exit. Close has no
+				// deadline of its own: against an endpoint that refuses the
+				// connection it tries four times, about seven seconds in
+				// all. NewHawkTracer returns an interface in a build without
+				// the tag hawk and the tracer itself with it, so the closer
+				// is found through the interface in both.
+				if closer, ok := observability.Tracer(hawkTracer).(interface{ Close() error }); ok {
+					rt.closers = append(rt.closers, func() {
+						if err := closer.Close(); err != nil {
+							logger.Warn("Failed to close Hawk tracer: its last spans may not have been sent", zap.Error(err))
+						}
+					})
+				}
 			}
 
 		case "otel":
@@ -1021,10 +1327,6 @@ func sqliteBackendAt(cfg *loomv1.StorageConfig, dbPath string) bool {
 	return errA == nil && errB == nil && os.SameFile(a, b)
 }
 
-// startOrchestrator creates the LLM provider, session store, agent registry,
-// communication infrastructure and orchestrator for the pattern, then creates
-// and registers every referenced agent with the standard auto-injected tools.
-// Everything it opens is added to rt.closers, so rt.Close releases it.
 // workflowRegistryConfig is rc with the server-level settings of cfg that
 // `looms serve` also gives its registry: MaxTokens, the server's
 // llm.max_tokens, which an agent with no max_tokens of its own sends and
@@ -1037,24 +1339,111 @@ func workflowRegistryConfig(rc agent.RegistryConfig, cfg *Config) agent.Registry
 	return rc
 }
 
-func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, promptGates bool) error {
+// startOrchestrator creates the LLM provider, session store, agent registry,
+// communication infrastructure and orchestrator for the pattern, then creates
+// and registers every referenced agent with the standard auto-injected tools.
+// Everything it opens is added to rt.closers, so rt.Close releases it.
+//
+// A state machine also gets what it needs to run (see needsEventLog): an
+// execution log on every agent, the agents' tools for its tool states
+// (orchestration.AgentTools), and the saved workflows in
+// $LOOM_DATA_DIR/workflows for its delegate states that name one.
+//
+// trusted marks pattern as the operator's own (workflowFileTrusted): its tool
+// states keep the agents' tools as configured. A saved workflow that one of
+// its delegate states names is held to workflows.remote_tool_state_tools
+// whatever trusted says.
+func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, promptGates, trusted bool) error {
 	logger, tracer := rt.logger, rt.tracer
 
-	// Initialize LLM provider
-	llmProvider, providerName := createLLMProvider(logger)
+	// Initialize LLM provider. With no provider the error comes back, and
+	// the process does not end here: the runtime is open by now (the resume
+	// path), and its caller closes it.
+	var llmProvider agent.LLMProvider
+	var providerName string
+	if rt.newLLM != nil {
+		llmProvider, providerName = rt.newLLM()
+	} else {
+		var err error
+		if llmProvider, providerName, err = configuredLLMProvider(logger); err != nil {
+			return err
+		}
+	}
 	fmt.Printf("\n🤖 LLM Provider: %s\n", providerName)
 	fmt.Printf("   Model: %s\n\n", llmProvider.Model())
 
-	// Create session store for telemetry
 	dbPath := config.Database.Path
 	if dbPath == "" {
 		dbPath = filepath.Join(loomconfig.GetLoomDataDir(), "loom.db")
 	}
-	sessionStore, err := agent.NewSessionStore(dbPath, tracer)
-	if err != nil {
-		return fmt.Errorf("failed to create session store: %w", err)
+
+	// The storage backend `looms serve` uses. It keeps the decision layer's
+	// shadow rows and, when the run needs one, the execution log, whose store
+	// holds the session lease (the lock that keeps a workflow turn and a
+	// served turn on one session from running together). Without the log the
+	// lease is opt-in (session_lease.enabled).
+	storageConfig := config.BuildProtoStorageConfig()
+	// openWorkflowBackend, not backend.NewStorageBackend: a backend that
+	// cannot be opened must come back as a nil interface, or the `!= nil`
+	// checks below pass a nil *SQLiteBackend on and its first call panics.
+	storageBackend, sbErr := openWorkflowBackend(context.Background(), storageConfig, tracer)
+	var migErr error
+	if sbErr != nil {
+		logger.Warn("Storage backend unavailable; decision shadow rows will not be persisted", zap.Error(sbErr))
+	} else {
+		rt.closers = append(rt.closers, func() { _ = storageBackend.Close() })
+		// Migrate as `looms serve` does: a schema behind this binary makes
+		// every shadow insert and every execution-log write fail.
+		if migErr = storageBackend.Migrate(context.Background()); migErr != nil {
+			logger.Warn("Storage migration failed; decision shadow rows may not be persisted", zap.Error(migErr))
+		}
 	}
-	rt.closers = append(rt.closers, func() { _ = sessionStore.Close() })
+
+	executionLog, err := workflowExecutionLog(pattern, storageBackend, errors.Join(sbErr, migErr))
+	if err != nil {
+		return err
+	}
+
+	// Session store, and the session lease. The lease row references the
+	// session's row, so the two must be in one database.
+	//
+	// With an execution log (every state machine, and every run when
+	// execution_log.enabled is set) the sessions are the storage backend's, as
+	// in `looms serve`, and the log's store holds the lease (agent.WithEventLog).
+	//
+	// Without one the sessions are in the SQLite file at dbPath, and the lease
+	// is opt-in (session_lease.enabled, workflowLeaseStore): it is held only
+	// when the setting is on and the storage backend is that same file. With
+	// the setting off the turns take no lock, as on `looms serve`. Asked for
+	// and not to be had, the workflow still runs, unlocked, and says so.
+	var sessionStore agent.SessionStorage
+	var sessionLeases eventlog.SessionLeaseStore
+	if executionLog != nil {
+		sessionStore = storageBackend.SessionStorage()
+		if storageIsPostgres() {
+			// Postgres row-level security needs a real tenant on every
+			// session write; it is the same tenant the checkpoints use.
+			tenant, tErr := workflowCheckpointUserID()
+			if tErr != nil {
+				return fmt.Errorf("a run with the execution log on stores its sessions in postgres: %w", tErr)
+			}
+			rt.tenant = tenant
+		}
+		logger.Info("Execution log enabled for this workflow run",
+			zap.Bool("state_machine", pattern.GetStateMachine() != nil),
+			zap.Bool("execution_log_enabled", config.ExecutionLog.Enabled))
+	} else {
+		sqliteSessions, err := agent.NewSessionStore(dbPath, tracer)
+		if err != nil {
+			return fmt.Errorf("failed to create session store: %w", err)
+		}
+		rt.closers = append(rt.closers, func() { _ = sqliteSessions.Close() })
+		sessionStore = sqliteSessions
+		var leaseErr error
+		if sessionLeases, leaseErr = workflowLeaseStore(context.Background(), config, storageConfig, storageBackend, dbPath); leaseErr != nil {
+			logger.Warn("session_lease.enabled is set, but the session lease is not available; turns run unlocked", zap.Error(leaseErr))
+		}
+	}
 
 	// Initialize MCP manager if MCP servers are configured
 	var mcpMgr *mcpManager
@@ -1078,30 +1467,6 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		mcpManager = mcpMgr.GetManager()
 	}
 
-	// The same storage backend `looms serve` uses: its decision shadow store
-	// is where `loom decision report` reads, and with session_lease.enabled
-	// its session lease is the lock that keeps a workflow turn and a served
-	// turn on one session from running together. Without the backend shadow
-	// rows are not persisted, and that is said once.
-	storageConfig := config.BuildProtoStorageConfig()
-	storageBackend, sbErr := openWorkflowBackend(context.Background(), storageConfig, tracer)
-	if sbErr != nil {
-		logger.Warn("Storage backend unavailable; decision shadow rows will not be persisted", zap.Error(sbErr))
-	} else {
-		rt.closers = append(rt.closers, func() { _ = storageBackend.Close() })
-		// Migrate as `looms serve` does: a schema behind this binary makes
-		// every shadow insert fail, and the recorder only counts that.
-		if mErr := storageBackend.Migrate(context.Background()); mErr != nil {
-			logger.Warn("Storage migration failed; decision shadow rows may not be persisted", zap.Error(mErr))
-		}
-	}
-	// Opt-in (session_lease.enabled). Asked for and not to be had, the
-	// workflow still runs, unlocked, and says so.
-	sessionLeases, leaseErr := workflowLeaseStore(context.Background(), config, storageConfig, storageBackend, dbPath)
-	if leaseErr != nil {
-		logger.Warn("session_lease.enabled is set, but the session lease is not available; turns run unlocked", zap.Error(leaseErr))
-	}
-
 	registry, err := agent.NewRegistry(workflowRegistryConfig(agent.RegistryConfig{
 		ConfigDir:         configDir,
 		DBPath:            dbPath,
@@ -1110,6 +1475,7 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		Logger:            logger,
 		Tracer:            tracer,
 		SessionStore:      sessionStore,
+		EventLogStore:     executionLog,
 		SessionLeaseStore: sessionLeases,
 	}, config))
 	if err != nil {
@@ -1117,6 +1483,8 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	}
 	rt.registry = registry
 
+	// Decision-layer shadow store: shadow rows from workflow runs land where
+	// `loom decision report` reads.
 	if storageBackend != nil {
 		if dsp, ok := storageBackend.(backend.DecisionShadowProvider); ok {
 			registry.SetDecisionShadowStore(dsp.DecisionShadowStore())
@@ -1141,6 +1509,11 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	logger.Info("LLM concurrency limit configured for workflow execution",
 		zap.Int("limit", llmConcurrencyLimit))
 
+	workflowPrompts, err := createPromptRegistry(config, logger)
+	if err != nil {
+		return fmt.Errorf("failed to create prompt registry: %w", err)
+	}
+
 	// HITL gates: prompt on the terminal when interactive, otherwise leave
 	// the handler nil so gates suspend with a durable checkpoint.
 	var hitlHandler orchestration.HITLHandler
@@ -1158,7 +1531,25 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		SharedMemory: sharedMemory,
 		LLMSemaphore: llmSemaphore,
 		HITLHandler:  hitlHandler,
+		// A delegate state that names a workflow finds it among the saved
+		// workflows, as ExecuteWorkflow's workflow_ref does in looms serve.
+		WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
+		EventLogRemedy:   cliEventLogRemedy,
+		// The engine's text comes from prompts.source when it is set, as in
+		// looms serve; otherwise from the Go defaults.
+		Prompts: workflowPrompts,
+		// The file named on the command line keeps the agents' tools as
+		// configured when it is the operator's own (trusted); a saved
+		// workflow it names by a delegate state never does. Every dir is
+		// held to workflows.dir_roots, as on looms serve.
+		PatternPolicy: runPolicy(config.Workflows, viper.ConfigFileUsed(), trusted),
 	})
+	// Tool states, edge hooks and computed destinations run with the tools of
+	// the workflow's own agents, under each agent's admission chain. This
+	// command sets no chain and no permission checker on its agents: the
+	// registry config above has neither, and tools.hooks and
+	// tools.permissions are not read here.
+	orchestrator.SetToolExecutor(orchestration.AgentTools(orchestrator))
 
 	// Load all agent configs from the directory first
 	ctx := context.Background()
@@ -1168,7 +1559,7 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	}
 
 	// Extract agent IDs from workflow
-	agentIDs := extractAgentIDs(pattern)
+	agentIDs := orchestration.ExtractAgentIDs(pattern)
 
 	// Check if this is an iterative workflow with restart enabled
 	isIterativeWithRestart := false
@@ -1250,6 +1641,42 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 	rt.orchestrator = orchestrator
 	return nil
 }
+
+// needsEventLog reports whether a workflow run needs an execution log on its
+// agents: always for a state machine, which refuses an agent without one
+// (orchestration.ErrNoEventLog), and for every run when execution_log.enabled
+// is set, the key `looms serve` reads for the same log.
+func needsEventLog(pattern *loomv1.WorkflowPattern) bool {
+	return pattern.GetStateMachine() != nil || (config != nil && config.ExecutionLog.Enabled)
+}
+
+// workflowExecutionLog is the execution log the run's agents record, or nil
+// when the run does not need one (needsEventLog). storageErr is why the
+// storage backend could not be opened or migrated, or nil. A run that needs
+// the log and cannot have it is an error that names the cause, before any
+// agent is built.
+func workflowExecutionLog(pattern *loomv1.WorkflowPattern, sb backend.StorageBackend, storageErr error) (eventlog.EventLogStore, error) {
+	if !needsEventLog(pattern) {
+		return nil, nil
+	}
+	why := "execution_log.enabled is set"
+	if pattern.GetStateMachine() != nil {
+		why = "a state-machine workflow runs one turn at a time per session, and that needs the execution log"
+	}
+	if storageErr != nil {
+		return nil, fmt.Errorf("%s, but the storage backend is not usable (check the storage section of looms.yaml): %w", why, storageErr)
+	}
+	elp, ok := sb.(backend.EventLogProvider)
+	if !ok || elp.EventLogStore() == nil {
+		return nil, fmt.Errorf("%s, but the storage backend %q does not provide an execution log", why, config.Storage.Backend)
+	}
+	return elp.EventLogStore(), nil
+}
+
+// cliEventLogRemedy ends an ErrNoEventLog refusal on `looms workflow run`.
+// This command gives every agent it builds the storage backend's execution
+// log, so an agent without one did not come from this command's registry.
+const cliEventLogRemedy = "looms workflow run gives every agent it builds from $LOOM_DATA_DIR/agents the storage backend's execution log; an agent without one was not built by this command"
 
 // printDebateResults prints detailed debate results with thinking, tool usage, and model info.
 func printDebateResults(result *loomv1.WorkflowResult, debateResult *loomv1.DebateResult) {
@@ -1438,27 +1865,46 @@ type workflowInfo struct {
 
 // createLLMProvider creates an LLM provider using config settings (same logic
 // as serve command). It exits the process when no provider can be built, or
-// when the configured provider cannot be built and refuses a fallback.
+// when the configured provider cannot be built and refuses a fallback. `looms
+// eval` calls it. The workflow commands call configuredLLMProvider, which
+// returns that failure: they hold a runtime that must be closed first.
 //
 // logger receives warnings from the provider build (a failed gateway catalog
 // fetch). The looms workflow and eval commands never replace the global zap
 // logger, so zap.L() would discard them; nil selects a warn-level logger on
 // stderr.
 func createLLMProvider(logger *zap.Logger) (agent.LLMProvider, string) {
+	p, label, err := configuredLLMProvider(logger)
+	if err != nil {
+		os.Exit(1)
+	}
+	return p, label
+}
+
+// errNoLLMProvider is the failure of a workflow or eval command for which no
+// LLM provider is configured. configuredLLMProvider prints how to configure
+// one and returns it.
+var errNoLLMProvider = errors.New("no LLM provider is configured")
+
+// configuredLLMProvider is the LLM provider of the looms config and its
+// label (resolveLLMProvider). When no provider can be built, it prints what
+// createLLMProvider printed before it ended the process, and returns the
+// failure as a printedFailure: the caller decides when the process ends.
+// startOrchestrator and createLLMProvider call it. logger is as for
+// createLLMProvider.
+func configuredLLMProvider(logger *zap.Logger) (agent.LLMProvider, string, error) {
 	if logger == nil {
 		logger = stderrWarnLogger()
 	}
 	p, label, err := resolveLLMProvider(logger)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\n❌ %v\n", err)
-		os.Exit(1)
+		return nil, "", printFailure("\n❌ %v\n", err)
 	}
 	if p != nil {
-		return p, label
+		return p, label, nil
 	}
 	printNoLLMProviderHelp()
-	os.Exit(1)
-	return nil, ""
+	return nil, "", &printedFailure{cause: errNoLLMProvider}
 }
 
 // stderrWarnLogger is a warn-level console logger on stderr for CLI paths
@@ -1659,65 +2105,6 @@ Then run again.
 `)
 }
 
-// extractAgentIDs extracts all agent IDs from a workflow pattern
-func extractAgentIDs(pattern *loomv1.WorkflowPattern) []string {
-	ids := make(map[string]bool)
-
-	switch p := pattern.Pattern.(type) {
-	case *loomv1.WorkflowPattern_Debate:
-		for _, id := range p.Debate.AgentIds {
-			ids[id] = true
-		}
-		if p.Debate.ModeratorAgentId != "" {
-			ids[p.Debate.ModeratorAgentId] = true
-		}
-	case *loomv1.WorkflowPattern_ForkJoin:
-		for _, id := range p.ForkJoin.AgentIds {
-			ids[id] = true
-		}
-	case *loomv1.WorkflowPattern_Pipeline:
-		for _, stage := range p.Pipeline.Stages {
-			ids[stage.AgentId] = true
-		}
-	case *loomv1.WorkflowPattern_Parallel:
-		for _, task := range p.Parallel.Tasks {
-			ids[task.AgentId] = true
-		}
-	case *loomv1.WorkflowPattern_Conditional:
-		ids[p.Conditional.ConditionAgentId] = true
-		// Extract from branches (recursively)
-		for _, branch := range p.Conditional.Branches {
-			for _, id := range extractAgentIDs(branch) {
-				ids[id] = true
-			}
-		}
-		if p.Conditional.DefaultBranch != nil {
-			for _, id := range extractAgentIDs(p.Conditional.DefaultBranch) {
-				ids[id] = true
-			}
-		}
-	case *loomv1.WorkflowPattern_Swarm:
-		for _, id := range p.Swarm.AgentIds {
-			ids[id] = true
-		}
-		if p.Swarm.JudgeAgentId != "" {
-			ids[p.Swarm.JudgeAgentId] = true
-		}
-	case *loomv1.WorkflowPattern_Iterative:
-		if p.Iterative.Pipeline != nil {
-			for _, stage := range p.Iterative.Pipeline.Stages {
-				ids[stage.AgentId] = true
-			}
-		}
-	}
-
-	result := make([]string, 0, len(ids))
-	for id := range ids {
-		result = append(result, id)
-	}
-	return result
-}
-
 // getPatternType returns the pattern type as a string
 func getPatternType(pattern *loomv1.WorkflowPattern) string {
 	switch pattern.Pattern.(type) {
@@ -1735,6 +2122,8 @@ func getPatternType(pattern *loomv1.WorkflowPattern) string {
 		return "swarm"
 	case *loomv1.WorkflowPattern_Iterative:
 		return "iterative"
+	case *loomv1.WorkflowPattern_StateMachine:
+		return "state-machine"
 	default:
 		return "unknown"
 	}
@@ -1743,7 +2132,7 @@ func getPatternType(pattern *loomv1.WorkflowPattern) string {
 // printPatternSummary prints a summary of the pattern
 func printPatternSummary(pattern *loomv1.WorkflowPattern) {
 	fmt.Printf("   Pattern: %s\n", getPatternType(pattern))
-	agentIDs := extractAgentIDs(pattern)
+	agentIDs := orchestration.ExtractAgentIDs(pattern)
 	fmt.Printf("   Agents: %d (%s)\n", len(agentIDs), strings.Join(agentIDs, ", "))
 }
 

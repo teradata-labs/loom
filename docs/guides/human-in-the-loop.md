@@ -349,9 +349,9 @@ spec:
       hitl_gate:
         prompt_template: "Review this DDL before execution:\n{{output}}"
         request_type: approval          # approval | decision | input | review
-        timeout_seconds: 1800           # advisory; hosts enforce expiry in suspend mode
+        timeout_seconds: 1800           # advisory; `looms workflow` does not enforce it, and warns when the run parks
         revise_target_stage_id: ddl-designer  # stage to restart on REVISE (default: this stage)
-        max_revisions: 3                # revision budget before the run fails
+        max_revisions: 3                # REVISE decisions the gate takes; one more is refused
         on_timeout: fail                # fail | reject | approve
     - agent_id: ddl-executor
       prompt_template: "Execute exactly this DDL: {{previous}}"
@@ -369,11 +369,24 @@ spec:
    - **REVISE** — jumps back to `revise_target_stage_id` with the feedback
      threaded into that stage's prompt (`{{revision_feedback}}` placeholder,
      or an appended `## REVISION FEEDBACK` section). The gate fires again
-     after the re-run; `max_revisions` bounds the loop.
+     after the re-run; `max_revisions` bounds the loop. A REVISE above it is
+     refused with an error (`exceeded max_revisions`), and nothing runs. The
+     checkpoint can still be approved or rejected.
    - **REJECT** — returns `*GateRejected` without executing anything.
 5. The checkpoint records a SHA-256 fingerprint of the workflow definition;
    resuming with a modified definition is refused (`fingerprint … changed
    since suspension`) so edits can never bypass a pending review.
+6. Resume a checkpoint with one call at a time. The engine does not claim a
+   checkpoint: two `ResumeWorkflow` calls for one checkpoint are two runs, and
+   each runs the remaining work. For a state machine, two such calls at the
+   same time on one orchestrator share the engine's records of the child
+   runs. Neither is refused, and a child that stopped is taken up where it
+   stopped. If one call has ended that child, the other takes that end as the
+   child's outcome and does not run the child again. `looms workflow resume`
+   refuses a state machine's checkpoint that is not the newest of its run
+   (see "A state machine's checkpoint is resumed once" in the
+   [CLI Reference](../reference/cli.md#looms-workflow)); it does not check a
+   pipeline's or an iterative workflow's checkpoint.
 
 ### CLI
 
@@ -392,6 +405,23 @@ looms workflow run create-table.yaml
 
 `--reject` ends the workflow without creating an LLM provider or any agent,
 so it works on a machine with no LLM credentials configured.
+
+### On `looms serve` and the scheduler
+
+⚠️ **Partial** - a gate ends the run there; tests in
+`pkg/server/workflow_park_test.go` and `pkg/scheduler/park_test.go`
+
+Only the CLI keeps a checkpoint and resumes from it. `looms serve`
+(`ExecuteWorkflow`, `StreamWorkflow`) and its scheduler set no inline
+handler, keep no checkpoint and have no resume call. A workflow that reaches
+a gate there, or a state machine that parks for another reason (a cost
+ceiling, a transition bound, a step that could not run and has no manager),
+ends: the caller gets `FailedPrecondition` with a message that begins
+`workflow parked:` and names the place, the stored execution and the
+schedule's history have status `failed` with the same text, and the server
+logs the park at Warn. The stages before the gate have run and are not run
+again by a resume, because there is none: sending the workflow again runs it
+from its start. Run a workflow that has a gate with `looms workflow run`.
 
 ### Resuming when the checkpoint file is lost
 

@@ -363,21 +363,20 @@ spec:
 	}
 }
 
-// TestLoadWorkflowAgents_CanonicalPatternContract pins the registry loader's
-// accepted spec.type vocabulary to validation.CanonicalWorkflowPatternTypes.
-// Every canonical pattern type must both pass pkg/validation and load through
-// LoadWorkflowAgents with all referenced agents registered, so a vocabulary
-// or schema split between the validator and the loader (the fork-join bug,
-// #307) fails here instead of surfacing as silently skipped workflows.
-func TestLoadWorkflowAgents_CanonicalPatternContract(t *testing.T) {
-	type contractCase struct {
-		yaml       string
-		wantAgents []string
-	}
+// contractCase is one canonical workflow spec and the agents it names.
+type contractCase struct {
+	yaml       string
+	wantAgents []string
+}
 
-	cases := map[string]contractCase{
-		"debate": {
-			yaml: `apiVersion: loom/v1
+// canonicalWorkflowCases holds one canonical spec for each type in
+// validation.CanonicalWorkflowPatternTypes. The registry-loader contract test
+// and the engine contract test (config_loader_engine_contract_test.go) both
+// read it, so a spec that one loader accepts and the other refuses fails a
+// test.
+var canonicalWorkflowCases = map[string]contractCase{
+	"debate": {
+		yaml: `apiVersion: loom/v1
 kind: Workflow
 metadata:
   name: contract-debate
@@ -391,10 +390,10 @@ spec:
   rounds: 1
   moderator_agent_id: moderator
 `,
-			wantAgents: []string{"architect", "pragmatist", "moderator"},
-		},
-		"fork-join": {
-			yaml: `apiVersion: loom/v1
+		wantAgents: []string{"architect", "pragmatist", "moderator"},
+	},
+	"fork-join": {
+		yaml: `apiVersion: loom/v1
 kind: Workflow
 metadata:
   name: contract-fork-join
@@ -407,10 +406,10 @@ spec:
     - researcher-b
   merge_strategy: concatenate
 `,
-			wantAgents: []string{"researcher-a", "researcher-b"},
-		},
-		"pipeline": {
-			yaml: `apiVersion: loom/v1
+		wantAgents: []string{"researcher-a", "researcher-b"},
+	},
+	"pipeline": {
+		yaml: `apiVersion: loom/v1
 kind: Workflow
 metadata:
   name: contract-pipeline
@@ -424,10 +423,10 @@ spec:
     - agent_id: implementer
       prompt_template: 'Implement: {{previous_output}}'
 `,
-			wantAgents: []string{"spec-writer", "implementer"},
-		},
-		"parallel": {
-			yaml: `apiVersion: loom/v1
+		wantAgents: []string{"spec-writer", "implementer"},
+	},
+	"parallel": {
+		yaml: `apiVersion: loom/v1
 kind: Workflow
 metadata:
   name: contract-parallel
@@ -441,10 +440,10 @@ spec:
       prompt: 'Do task B'
   merge_strategy: concatenate
 `,
-			wantAgents: []string{"task-a", "task-b"},
-		},
-		"conditional": {
-			yaml: `apiVersion: loom/v1
+		wantAgents: []string{"task-a", "task-b"},
+	},
+	"conditional": {
+		yaml: `apiVersion: loom/v1
 kind: Workflow
 metadata:
   name: contract-conditional
@@ -473,10 +472,60 @@ spec:
   retry_policy:
     max_retries: 2
 `,
-			wantAgents: []string{"classifier", "bug-triager", "feature-assessor", "generalist"},
-		},
-		"iterative": {
-			yaml: `apiVersion: loom/v1
+		wantAgents: []string{"classifier", "bug-triager", "feature-assessor", "generalist"},
+	},
+	"state-machine": {
+		yaml: `apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: contract-state-machine
+  description: Canonical state-machine spec — a cyclic walk, a tool state and an inline delegated child
+spec:
+  type: state-machine
+  entry_state: PLAN
+  max_transitions: 20
+  states:
+    PLAN:
+      agent:
+        agent_id: planner
+        instructions: 'Plan: {{input}}'
+      route:
+        planned: REVIEW
+    REVIEW:
+      agent:
+        agent_id: plan-reviewer
+        instructions: 'Review the plan'
+      route:
+        deltas: PLAN
+        converged: PUBLISH
+    PUBLISH:
+      tool:
+        name: publish
+      route:
+        published: BUILD
+    BUILD:
+      delegate:
+        workflow:
+          type: state-machine
+          entry_state: COMPILE
+          states:
+            COMPILE:
+              agent:
+                agent_id: compiler
+                instructions: 'Compile the plan'
+              route:
+                compiled: BUILT
+            BUILT:
+              terminal: true
+      route:
+        BUILT: DONE
+    DONE:
+      terminal: true
+`,
+		wantAgents: []string{"planner", "plan-reviewer", "compiler"},
+	},
+	"iterative": {
+		yaml: `apiVersion: loom/v1
 kind: Workflow
 metadata:
   name: contract-iterative
@@ -492,10 +541,10 @@ spec:
       - agent_id: reviewer
         prompt_template: 'Review: {{previous_output}}'
 `,
-			wantAgents: []string{"drafter", "reviewer"},
-		},
-		"swarm": {
-			yaml: `apiVersion: loom/v1
+		wantAgents: []string{"drafter", "reviewer"},
+	},
+	"swarm": {
+		yaml: `apiVersion: loom/v1
 kind: Workflow
 metadata:
   name: contract-swarm
@@ -512,9 +561,18 @@ spec:
   retry_policy:
     max_retries: 1
 `,
-			wantAgents: []string{"voter-a", "voter-b", "voter-c", "judge"},
-		},
-	}
+		wantAgents: []string{"voter-a", "voter-b", "voter-c", "judge"},
+	},
+}
+
+// TestLoadWorkflowAgents_CanonicalPatternContract pins the registry loader's
+// accepted spec.type vocabulary to validation.CanonicalWorkflowPatternTypes.
+// Every canonical pattern type must both pass pkg/validation and load through
+// LoadWorkflowAgents with all referenced agents registered, so a vocabulary
+// or schema split between the validator and the loader (the fork-join bug,
+// #307) fails here instead of surfacing as silently skipped workflows.
+func TestLoadWorkflowAgents_CanonicalPatternContract(t *testing.T) {
+	cases := canonicalWorkflowCases
 
 	// The table must cover the canonical vocabulary exactly: adding a type to
 	// validation.CanonicalWorkflowPatternTypes without teaching the loader

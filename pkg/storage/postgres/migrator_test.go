@@ -15,6 +15,7 @@ package postgres
 
 import (
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,7 +26,7 @@ func TestLoadMigrations(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, migrations, "should have embedded migrations")
 
-	// Verify we have all 31 migrations.
+	// Verify we have all 34 migrations.
 	// Bumped from 11 by 000012_skill_index and 000013_task_idempotency
 	// (skills overhaul Phases 4 and 8), then 000014_analytics_views,
 	// 000015_rls_infrastructure_tables, 000016_rls_honor_jwt_sub,
@@ -37,8 +38,9 @@ func TestLoadMigrations(t *testing.T) {
 	// 000027_decision_shadow (typed decision layer, pkg/decision),
 	// 000028_decision_shadow_error and 000029_decision_shadow_subject, then
 	// 000030_message_billing and 000031_message_thinking, then
-	// 000032_session_turns and 000033_messages_session_turn.
-	assert.Len(t, migrations, 33, "should have 33 migration versions")
+	// 000032_session_turns and 000033_messages_session_turn, then the
+	// state-machine work's 000034_session_run_id.
+	assert.Len(t, migrations, 34, "should have 34 migration versions")
 
 	// Verify ordering
 	for i := 1; i < len(migrations); i++ {
@@ -88,6 +90,8 @@ func TestLoadMigrations_SpecificVersions(t *testing.T) {
 		{31, "message_thinking", "thinking_content"},
 		{32, "session_turns", "turns"},
 		{33, "messages_session_turn", "idx_messages_session_turn"},
+		{34, "session_run_id", "ADD COLUMN IF NOT EXISTS run_id"},
+		{34, "session_run_id", "CREATE INDEX IF NOT EXISTS idx_sessions_user_run ON sessions(user_id, run_id)"},
 	}
 
 	for _, tt := range tests {
@@ -96,6 +100,77 @@ func TestLoadMigrations_SpecificVersions(t *testing.T) {
 			require.True(t, ok, "migration version %d should exist", tt.version)
 			assert.Contains(t, m.UpSQL, tt.upContains,
 				"migration %d up SQL should contain expected content", tt.version)
+		})
+	}
+}
+
+// TestLoadMigrations_DuplicateVersionIsAnError: two migration files with one
+// version number is what two branches produce when each adds "the next"
+// migration. The loader keyed its maps by version, so one file of the pair
+// replaced the other and the migrator applied only one of them, with no error.
+// Which one depended on the file names.
+func TestLoadMigrations_DuplicateVersionIsAnError(t *testing.T) {
+	file := func(sql string) *fstest.MapFile { return &fstest.MapFile{Data: []byte(sql)} }
+	tests := []struct {
+		name    string
+		files   fstest.MapFS
+		wantErr []string // substrings of the error; nil means no error
+		want    []int    // versions loaded when there is no error
+	}{
+		{
+			name: "one file per version loads",
+			files: fstest.MapFS{
+				"migrations/000001_first.up.sql":    file("SELECT 1"),
+				"migrations/000001_first.down.sql":  file("SELECT 1"),
+				"migrations/000002_second.up.sql":   file("SELECT 2"),
+				"migrations/000002_second.down.sql": file("SELECT 2"),
+			},
+			want: []int{1, 2},
+		},
+		{
+			name: "two up files share a version",
+			files: fstest.MapFS{
+				"migrations/000030_message_billing.up.sql":   file("SELECT 1"),
+				"migrations/000030_message_billing.down.sql": file("SELECT 1"),
+				"migrations/000030_workspaces.up.sql":        file("SELECT 2"),
+			},
+			wantErr: []string{"version 30", "000030_message_billing.up.sql", "000030_workspaces.up.sql"},
+		},
+		{
+			name: "two down files share a version",
+			files: fstest.MapFS{
+				"migrations/000030_message_billing.up.sql":   file("SELECT 1"),
+				"migrations/000030_message_billing.down.sql": file("SELECT 1"),
+				"migrations/000030_workspaces.down.sql":      file("SELECT 2"),
+			},
+			wantErr: []string{"version 30", "000030_message_billing.down.sql", "000030_workspaces.down.sql"},
+		},
+		{
+			name: "the same version written with a different width",
+			files: fstest.MapFS{
+				"migrations/000030_a.up.sql": file("SELECT 1"),
+				"migrations/30_b.up.sql":     file("SELECT 2"),
+			},
+			wantErr: []string{"version 30", "000030_a.up.sql", "30_b.up.sql"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			migrations, err := loadMigrationsFrom(tc.files)
+			if tc.wantErr == nil {
+				require.NoError(t, err, "a clean file set must load")
+				var got []int
+				for _, m := range migrations {
+					got = append(got, m.Version)
+				}
+				assert.Equal(t, tc.want, got, "the versions loaded")
+				return
+			}
+			require.Error(t, err, "a duplicate version was loaded without an error")
+			assert.Nil(t, migrations, "migrations were returned beside the error")
+			for _, part := range tc.wantErr {
+				assert.Contains(t, err.Error(), part, "the error must name the version and both files")
+			}
 		})
 	}
 }

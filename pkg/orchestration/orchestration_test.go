@@ -161,8 +161,9 @@ func TestDebatePattern(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create orchestrator
 			orchestrator := NewOrchestrator(Config{
-				Logger: zaptest.NewLogger(t),
-				Tracer: observability.NewNoOpTracer(),
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        zaptest.NewLogger(t),
+				Tracer:        observability.NewNoOpTracer(),
 				LLMProvider: newMockLLMProvider(
 					"Agent 1 response round 1",
 					"Agent 2 response round 1",
@@ -208,9 +209,10 @@ func TestDebatePattern(t *testing.T) {
 // TestDebatePattern_WithModerator tests debate with a moderator agent.
 func TestDebatePattern_WithModerator(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
-		LLMProvider: newMockLLMProvider("Consensus reached"),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		LLMProvider:   newMockLLMProvider("Consensus reached"),
 	})
 
 	// Create agents
@@ -281,9 +283,10 @@ func TestForkJoinPattern(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			orchestrator := NewOrchestrator(Config{
-				Logger:      zaptest.NewLogger(t),
-				Tracer:      observability.NewNoOpTracer(),
-				LLMProvider: newMockLLMProvider("Summary of all responses"),
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        zaptest.NewLogger(t),
+				Tracer:        observability.NewNoOpTracer(),
+				LLMProvider:   newMockLLMProvider("Summary of all responses"),
 			})
 
 			// Create mock agents
@@ -323,8 +326,9 @@ func TestForkJoinPattern(t *testing.T) {
 // TestPipelinePattern tests the pipeline orchestration pattern.
 func TestPipelinePattern(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Create agents for each stage
@@ -354,8 +358,9 @@ func TestPipelinePattern(t *testing.T) {
 // TestPipelinePattern_WithFullHistory tests pipeline with full history enabled.
 func TestPipelinePattern_WithFullHistory(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	agent1 := createMockAgent(t, "agent1", newMockLLMProvider("Step 1"))
@@ -377,9 +382,10 @@ func TestPipelinePattern_WithFullHistory(t *testing.T) {
 // TestParallelPattern tests the parallel orchestration pattern.
 func TestParallelPattern(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
-		LLMProvider: newMockLLMProvider("Combined summary"),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		LLMProvider:   newMockLLMProvider("Combined summary"),
 	})
 
 	// Create agents for different tasks
@@ -416,9 +422,10 @@ func TestParallelPattern(t *testing.T) {
 // rejected before executeParallel ever runs.
 func TestParallelPatternNoTasksIsRejectedUpFront(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
-		LLMProvider: newMockLLMProvider("Combined summary"),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		LLMProvider:   newMockLLMProvider("Combined summary"),
 	})
 
 	_, err := orchestrator.
@@ -468,9 +475,10 @@ func TestEmptyPatternsAreRejectedByTheExecutor(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			orchestrator := NewOrchestrator(Config{
-				Logger:      zaptest.NewLogger(t),
-				Tracer:      observability.NewNoOpTracer(),
-				LLMProvider: newMockLLMProvider("never asked"),
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        zaptest.NewLogger(t),
+				Tracer:        observability.NewNoOpTracer(),
+				LLMProvider:   newMockLLMProvider("never asked"),
 			})
 
 			_, err := orchestrator.ExecutePattern(context.Background(), tt.pattern)
@@ -513,8 +521,9 @@ func TestConditionalPattern(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			orchestrator := NewOrchestrator(Config{
-				Logger: zaptest.NewLogger(t),
-				Tracer: observability.NewNoOpTracer(),
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        zaptest.NewLogger(t),
+				Tracer:        observability.NewNoOpTracer(),
 			})
 
 			// Create agents for branches
@@ -589,8 +598,9 @@ func TestMergeStrategies(t *testing.T) {
 	for _, strategy := range strategies {
 		t.Run(strategy.String(), func(t *testing.T) {
 			orchestrator := NewOrchestrator(Config{
-				Logger: zaptest.NewLogger(t),
-				Tracer: observability.NewNoOpTracer(),
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        zaptest.NewLogger(t),
+				Tracer:        observability.NewNoOpTracer(),
 				LLMProvider: newMockLLMProvider(
 					fmt.Sprintf("Merged result using %s", strategy.String()),
 				),
@@ -624,8 +634,9 @@ func TestMergeStrategies(t *testing.T) {
 // TestConcurrentExecution tests concurrent execution of patterns.
 func TestConcurrentExecution(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	var wg sync.WaitGroup
@@ -658,8 +669,9 @@ func TestConcurrentExecution(t *testing.T) {
 // TestCostAggregation tests cost tracking across patterns.
 func TestCostAggregation(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Create agents with predictable token usage
@@ -683,8 +695,9 @@ func TestCostAggregation(t *testing.T) {
 // TestContextCancellation tests context cancellation during execution.
 func TestContextCancellation(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Create a slow mock LLM that will be interrupted
@@ -716,8 +729,9 @@ func TestContextCancellation(t *testing.T) {
 // TestValidationErrors tests validation error cases.
 func TestValidationErrors(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	t.Run("debate requires topic", func(t *testing.T) {
@@ -795,8 +809,9 @@ func TestTracingIntegration(t *testing.T) {
 	tracer := observability.NewNoOpTracer()
 
 	orchestrator := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: tracer,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        tracer,
 	})
 
 	agent1 := createMockAgent(t, "agent1", newMockLLMProvider("Response 1"))

@@ -134,9 +134,10 @@ func newGateTestOrchestrator(t *testing.T, handler HITLHandler) (*Orchestrator, 
 	executorLLM := newRecordingLLMProvider("Table created successfully")
 
 	orch := NewOrchestrator(Config{
-		Logger:      logger,
-		Tracer:      tracer,
-		HITLHandler: handler,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        logger,
+		Tracer:        tracer,
+		HITLHandler:   handler,
 	})
 	orch.RegisterAgent("analyst", createMockAgent(t, "analyst", analystLLM))
 	orch.RegisterAgent("designer", createMockAgent(t, "designer", designerLLM))
@@ -566,7 +567,7 @@ func TestGateOnLastStage_ResumeApproveCompletes(t *testing.T) {
 func TestResumeWorkflow_RejectsUnsupportedPatterns(t *testing.T) {
 	t.Parallel()
 
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	pattern := &loomv1.WorkflowPattern{
 		Pattern: &loomv1.WorkflowPattern_ForkJoin{
 			ForkJoin: &loomv1.ForkJoinPattern{Prompt: "x", AgentIds: []string{"a"}},
@@ -575,7 +576,7 @@ func TestResumeWorkflow_RejectsUnsupportedPatterns(t *testing.T) {
 	_, err := orch.ResumeWorkflow(context.Background(), pattern, &loomv1.WorkflowCheckpoint{CheckpointVersion: 1},
 		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "does not support HITL gates")
+	assert.Contains(t, err.Error(), "cannot suspend")
 }
 
 func TestIterativeGate_SuspendAndResume(t *testing.T) {
@@ -594,10 +595,11 @@ func TestIterativeGate_SuspendAndResume(t *testing.T) {
 	require.NoError(t, err)
 
 	orch := NewOrchestrator(Config{
-		Logger:       logger,
-		Tracer:       tracer,
-		MessageBus:   messageBus,
-		SharedMemory: sharedMemory,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        logger,
+		Tracer:        tracer,
+		MessageBus:    messageBus,
+		SharedMemory:  sharedMemory,
 	})
 	orch.RegisterAgent("analyst", createMockAgent(t, "analyst", analystLLM))
 	orch.RegisterAgent("designer", createMockAgent(t, "designer", designerLLM))
@@ -656,7 +658,7 @@ func TestIterativeGate_RestartDisabledFallbackRoundTrip(t *testing.T) {
 	designerLLM := newRecordingLLMProvider("CREATE TABLE t (...)")
 	executorLLM := newRecordingLLMProvider("done")
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("analyst", createMockAgent(t, "analyst", analystLLM))
 	orch.RegisterAgent("designer", createMockAgent(t, "designer", designerLLM))
 	orch.RegisterAgent("executor", createMockAgent(t, "executor", executorLLM))

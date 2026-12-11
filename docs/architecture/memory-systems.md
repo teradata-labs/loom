@@ -933,6 +933,79 @@ and the message rows both reference the session row:
   end of the turn (`Memory.PersistSession`) creates the row and clears the
   mark.
 
+**A fork.** `Agent.ForkSession` copies a session's rows and summaries under a
+new id. On the SQLite and Postgres stores the fork is one transaction
+(`AtomicSessionWriter.WriteAtomically`): the claim of the id
+(`CreateSessionIfAbsent`), the copied rows, the copied summaries and the
+session's save are committed together. A copy that fails part way, a caller
+that is cancelled and a database that goes away roll the transaction back.
+No row is left, the id is free, and the same fork can be made again. No other
+caller sees the fork before the commit. Of several forks onto one id at the
+same time, one commits and the others are refused; when the first rolls back,
+one of the others makes the fork. On Postgres the transaction runs under the
+caller's row-level security context, and a store call inside it with another
+user's context is refused. `DeleteSession` is not part of a fork on these
+stores, and on Postgres it stays a soft delete.
+
+Limits:
+
+- A store without `WriteAtomically` (an embedder's) gets the writes one by
+  one. A fork whose copy fails is removed with `DeleteSession`. A store whose
+  `DeleteSession` keeps the row keeps the id taken, and when the removal
+  fails too, a part of the fork stays; the error says so.
+- Inside `WriteAtomically`, only `CreateSessionIfAbsent`, `SaveSession`,
+  `SaveMessage` and `FoldMessages` are part of the transaction. The SQLite
+  store holds its lock for the transaction, so another store call inside it
+  waits for that lock and does not return.
+- On SQLite every session read and write on the store waits until a fork
+  ends, because the fork holds the store lock for the whole copy. The fork's
+  transaction also holds the write lock of the database file, from its first
+  write (the claim of the id) to its end. The SQLite backend
+  (`pkg/storage/backend/sqlite_backend.go`) opens the event log, which holds
+  the session lease, and the task, checkpoint and graph memory stores on the
+  same file. Each has a connection of its own with a busy timeout of 5 s. A
+  write of any of them waits for the fork. When the fork holds the lock for
+  more than 5 s, that write fails with `database is locked`. So while such a
+  fork runs, a new turn of another session that the agent holds in memory
+  fails when it takes its lease (`taking the session lease: acquire session
+  lease: database is locked`). A turn that reads its session from the store
+  first waits for the fork in that read. A read on the other connections does
+  not wait, because the file is in WAL mode. In this repository only the
+  state machine engine forks: on the first turn of an agent state in a run,
+  when the state's spec names a parent (`fork_of`) or a run variable
+  `fork:<agent>` names one, and that conversation exists. No host in this
+  repository sets the variable, and no example workflow sets `fork_of`.
+  Measured on
+  2026-12-02 (a SQLite file, no race detector, rows of about 0.6 KiB, an
+  Apple M4 Pro laptop that ran other work at the time):
+
+  | Parent | Store lock held by one fork |
+  |--------|-----------------------------|
+  | 500 rows, with or without a fold | about 0.3 s (0.25 s to 0.41 s) |
+  | 5,000 rows, no fold | about 3 s (2.9 s to 3.3 s) |
+  | 5,000 rows, 936 of them folded, a database with only the parent | 4.3 s to 6.2 s |
+  | 5,000 rows, 936 of them folded, a database with 35,000 other rows | 12.5 s to 13.2 s |
+
+  A reader of another session waited as long as the lock was held. The copy
+  of rows is linear, about 0.6 ms for each row. A fold is not: each folded
+  row is an update of `messages`, and the update trigger of the search index
+  (`messages_fts5_update`) scans `messages_fts5` for each one, so the cost
+  grows with the folded rows times the size of the database. Every fold on
+  the SQLite store goes through the same trigger, not only a fork's. On Postgres a fork takes
+  no store lock; its transaction holds one connection of the pool.
+- The transaction belongs to the session store that opened it, and only that
+  store joins it. On Postgres the join is by store, not by connection pool:
+  another store on the same pool (HITL, the event log, tasks, a second
+  session store) that is called with the transaction's context writes in a
+  transaction of its own. That write commits by itself, does not see the
+  fork's rows before the commit, and stays when the fork rolls back.
+- The session's save is the last write of the fork. With the session
+  metadata file enabled (`artifacts.session_metadata_enabled`, off by
+  default), that save writes the file before the commit, while the
+  transaction is open (on SQLite, also while the store lock is held). A
+  commit that fails after that save leaves the file of a session that does
+  not exist; the same fork made again writes it anew.
+
 ### The Automatic Fold: Its Switch and Its Notice
 
 **Status**: ✅ Implemented (`pkg/agent/fold_switch_test.go`, `pkg/agent/inloop_fold_report_test.go`, `pkg/agent/inloop_fold_notice_test.go`, `pkg/server/stream_context_fold_test.go`)

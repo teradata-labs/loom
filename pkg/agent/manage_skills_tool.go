@@ -188,9 +188,12 @@ func (t *ManageSkillsTool) load(ctx context.Context, sessionID, name string, ori
 	}
 
 	// High-risk gate: a HIGH/RESTRICTED skill needs approval when a permission
-	// checker is present and not in YOLO mode. A nil checker or YOLO mode
-	// proceeds. Blocked loads do not touch the active set.
-	if skill.IsHighRisk() && t.permissionChecker != nil && !t.permissionChecker.IsYOLOMode() {
+	// checker is present and YOLO mode does not apply to this call. YOLO mode
+	// does not apply when it is off, or when the host withheld it
+	// (shuttle.WithoutYOLO, as a workflow's tool state from a remote caller
+	// does). A nil checker or YOLO mode proceeds. Blocked loads do not touch
+	// the active set.
+	if skill.IsHighRisk() && t.permissionChecker != nil && !t.permissionChecker.YOLOFor(ctx) {
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{

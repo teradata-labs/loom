@@ -17,6 +17,7 @@ admin token authentication, and deployment requirements.
 - [What Loom Validates](#what-loom-validates)
 - [What Loom Does NOT Do](#what-loom-does-not-do)
 - [Trust Model: Tool Servers](#trust-model-tool-servers)
+- [Trust Model: State-Machine Workflows](#trust-model-state-machine-workflows)
 - [PostgreSQL Row-Level Security (RLS)](#postgresql-row-level-security-rls)
 - [Admin Token Authentication](#admin-token-authentication)
 - [Deployment Requirements](#deployment-requirements)
@@ -197,6 +198,202 @@ turning off graph-memory extraction (`enable_extraction: false`) for it.
 `fleet_lesson_sharing`** (it is off by default), and should strip or ignore
 tool-supplied metadata keys at the adapter boundary.
 
+
+## Trust Model: State-Machine Workflows
+
+A state-machine workflow's definition says where its agent steps work
+(`dir`, `agent_dir`) and which tools its tool states run, with parameters
+from the definition and no model in the loop. A definition can come from a
+remote caller, so the operator lists what a workflow may use, in the
+`workflows` section of `looms.yaml` (`orchestration.PatternPolicy`).
+
+| Key | Default | Applies to | Effect |
+|-----|---------|------------|--------|
+| `workflows.dir_roots` | `[]` = `LOOM_DATA_DIR` only | every workflow, at every depth | A machine's `dir`, and the folder its agent steps work in, must be in one of these folders after symlinks are resolved. A relative `dir` is placed under the first folder. Otherwise the workflow is refused (see "When the check runs"). |
+| `workflows.remote_tool_state_tools` | `[]` = no tool | remote workflows: every workflow that `looms serve` runs, and, under `looms workflow run`, a saved workflow that a delegate state names and a saved file named without `--trust` | A tool state, edge hook or computed destination may call only a listed tool (a name, or a prefix that ends with `*`). Otherwise the workflow is refused (see "When the check runs"). |
+
+**Sources.** Trust belongs to a definition, not to the process that runs it.
+`looms serve` treats every workflow it runs as a remote caller's: an inline
+`ExecuteWorkflow` or `StreamWorkflow` pattern, a saved workflow (by
+`workflow_ref`, or named by a delegate state; the weaver's `create_workflow`
+and `update_workflow` write these files), and a scheduled workflow. The
+weaver's file actions write workflow files only inside
+`$LOOM_DATA_DIR/workflows` (and agent and skill files only inside `agents`
+and `skills`): every weaver file action refuses, with `INVALID_PARAMS`, a
+name that is not one plain file name (empty, `.`, `..`, or with `/`, `\` or
+NUL in it; a `:` between parts that are not empty is allowed, as in
+`research-report:researcher`). The write actions (`create_*`, `update_*`,
+`apply_preset`, `apply_template`) also refuse a file in the folder that is a
+symbolic link to a file outside it, or a link that cannot be resolved; `read`
+and `delete` work on a linked file, and `delete` removes the link, not its
+target (`configPath` and `configWritePath`,
+`pkg/shuttle/builtin/agent_management_paths.go`). `looms
+workflow run` trusts only the file named on its command line: its tool
+states, and those of a child written inline into it, use the agents' tools as
+configured. That file is not trusted when it is in the saved-workflows folder
+(`$LOOM_DATA_DIR/workflows`, compared after symlinks are resolved), unless
+the command is given `--trust`. A saved workflow that a delegate state names
+is always remote, under `looms workflow run` too, and so is every child
+beneath it. All of them are held to `workflows.dir_roots`.
+
+**A remote caller's shell is not held to that folder.** The limit above
+covers the weaver's file actions only. By default every agent, the weaver
+included, has `shell_execute`: it is registered for every agent unless
+`--minimal-tools` is set. By default no tool call is refused or waits for an
+approval: `tools.permissions.yolo` is `true` and
+`tools.permissions.require_approval` is `false`. In the default `bash` mode,
+`shell_execute` checks only the folder that a command starts in, which must
+be inside `LOOM_DATA_DIR` or another folder that the tool allows. It does not
+check the paths that the command itself names. So a remote caller can make an
+agent's shell write a workflow YAML to any place that the server's user can
+write, outside `$LOOM_DATA_DIR/workflows`. `looms workflow run` treats a file
+there as an operator's file and trusts it. Do not run `looms workflow run`
+on a file from a host that also runs `looms serve`, unless you know who wrote
+the file. Two settings limit the shell. With `tools.permissions.yolo: false`,
+a tool in `tools.permissions.disabled_tools` is refused. With
+`tools.shell_execute.mode: jailed`, every program that a command starts and
+every file that the shell opens is checked against a command policy (see
+[shell-command-policy.md](shell-command-policy.md)). `--minimal-tools` alone
+does not limit it: an agent whose file lists `shell_execute` still has it,
+and a remote caller can write agent files (next paragraph).
+
+**Agent configs are remote-writable.** The agent files under
+`$LOOM_DATA_DIR/agents` are in a remote caller's reach too. The weaver's
+`update_agent` writes them and can change an agent's configuration, its tool
+list included. It cannot change the `tools.permissions` settings (YOLO mode,
+`require_approval`, the allowed and the disabled tools): they are server-wide
+settings in `looms.yaml`, not part of an agent's file. On a server whose
+operator turned YOLO mode off, `update_agent` cannot turn it on.
+
+**Embedders.** The zero value of `orchestration.PatternPolicy` is the
+remote case: tool states, edge hooks and computed destinations may call no
+tool (`RemoteTools` is empty), and YOLO mode is withheld from every call
+they make. An embedder that builds its own orchestrator and sets no policy
+gets this default. To give a machine its agents' tools as configured, set
+`PatternPolicy.Operator`, and set it only when no remote caller can write
+the definitions you hand to `ExecutePattern` and `ResumeWorkflow`.
+`Operator` covers those definitions and the children written inline into
+them. It never covers a definition that the `WorkflowResolver` returns, or
+anything beneath one: the engine treats such a child as remote whatever the
+policy says. A host that runs definitions of both kinds uses one
+orchestrator for each kind. `looms workflow run` sets `Operator` for the
+file it trusts. `pkg/server` clears it on every orchestrator it builds,
+whatever the host passes.
+
+**Engine variables.** A run variable whose name begins with `__` (for
+example `__walk`, or `__seat:<id>`, which `dismiss: ["*"]` reads) is the
+engine's own. A run started with one is refused
+(`orchestration.ErrEngineVariable`). A tool state's or an agent state's
+output cannot write one; the engine drops it and logs a warning. A host
+`RunObserver` is handed the variables without these names. The checkpoint
+keeps them, and so does a host that keeps every run's record
+(`PlaceReader` and `RecordObserver`), because a run is taken up from either.
+
+**What a tool's output can do.** A tool state routes on its signal by
+default (`route_on: signal`): the engine reads the last line of the tool's
+output for a word, and the `vars` of a signal object at its end set run
+variables, any name but the engine's. Such a tool names the route and writes
+variables, so its output is trusted as the definition's author is. A tool
+state with `route_on: status` is for a tool that returns data, for example
+the rows of a query. The engine does not read that output: it cannot name a
+route (the route is `ok` when the call succeeded and `error` when it
+failed), it cannot write a run variable (a `vars` object in it is not
+applied), and it starts no list for a delegate state. It reaches the next
+state as its message, and a run variable only through the state's own
+`output_var`, whose name is in the definition; an `output_var` holds at
+most 64 KiB. What a later state does with that text is that state's: an
+agent state reads it as a message, and a tool gets it as an argument (a
+`{$var: name}` binding in `args` puts it in whole and does not join it to
+other text).
+
+**Permission checks.** A listed tool of a remote workflow goes through the
+lending agent's admission chain and permission checker. `tools.permissions.yolo`
+does not let such a call past `disabled_tools` or `require_approval`
+(`shuttle.WithoutYOLO`). A tool-state call carries no session, so a listed
+`shell_execute` is held only to the blocked system folders, not to
+`LOOM_DATA_DIR`. List `shell_execute` only if every caller of the server may
+run commands as the server's user. A tool that makes a check of its own in
+YOLO mode reads it for the call (`PermissionChecker.YOLOFor`), so
+`manage_skills` asks for approval of a high-risk skill in such a call.
+`tools.permissions` has no way yet to ask a person for an approval: with
+`require_approval: true`, a listed tool that is not in `allowed_tools` is
+refused. A hook of the admission chain (a `tools.hooks` binding) is what asks
+a person, for a call that a model makes.
+
+**A tool state does not wait for an approval.** This holds for every
+workflow, the operator's own included. A tool-state call (a tool state, an
+edge hook, a computed destination) runs through `agent.Agent.ExecuteTool`,
+not through the path of a model's tool call. It takes the tool by its exact
+registered name and registers no tool on demand. When a hook of the lending
+agent's admission chain asks for an approval of the call, the call is refused
+at once with the error code `approval_required`, and the tool does not run.
+The call does not go to the approval resolver and stores no approval request,
+because a held call blocks the run and its caller until a person answers or
+the approval timeout ends (`tools.permissions.timeout_seconds`, 300 s when
+unset). The refusal at once is a choice, not a limit of the store. The
+resolver would store the request with an empty session id; on the SQLite
+backend of `looms serve` it is in `$LOOM_DATA_DIR/hitl.db`, `looms hitl list`
+without `--session` lists every pending request, and `looms hitl respond`
+could answer it. An approval that was given for another call does not cover
+it. The engine treats the refusal
+as a step that could not run: the step escalates to its manager, or, with no
+manager, the run parks at that state (`SUSPEND_REASON_ERROR`) with the
+refusal as its error. On a tool state that routes on its status
+(`route_on: status`), a refused or denied call does not take the `error`
+route, which is for a call that failed. The refusal comes on `looms serve` and in a host that
+sets an admission chain; `looms workflow run` sets none. `looms serve` keeps
+no checkpoint and has no resume call, so there the run must be started again.
+A resume exists only under `looms workflow run` and `looms workflow resume`,
+and in a host that keeps the checkpoint; there a resume enters the state
+again. In each case, make the step an agent state first: the model's call
+then asks for the approval in a session, where a person can answer it. On
+`looms serve` that call goes to the blocking approval resolver (no host in
+this repository parks the turn with `agent.WithHITLPark`), so it holds the
+run until a person answers (`looms hitl respond`) or
+`tools.permissions.timeout_seconds` ends (300 s when unset). Loom has no
+setting that allows a tool for one agent. On `looms serve` one admission chain serves every agent, and a
+`tools.hooks` binding has a tool scope and a parameter matcher, and no agent.
+To remove or narrow the binding removes the approval for every agent and for
+every call a model makes. `tools.permissions.allowed_tools` is server-wide
+too, and it does not answer a binding that asks: the chain combines the
+verdicts as deny over ask over allow.
+
+**When the check runs.** A machine is checked when it is started or
+resumed, before any of its states runs. Its `dir` is checked then. Its tool
+list is checked then for the machine, for every child written inline into it,
+and for every child that a delegate state names and that the
+`WorkflowResolver` can find at that time, at every depth. Two checks come
+later: a child's `dir` is checked when its state starts it, because the
+parent places the child then; and a child that the resolver cannot find at
+the start is checked when its state starts it. Such a refusal ends the run
+with the same error, and the states before that state have run. A tool that
+a computed destination names is checked at the call.
+
+**Refusals.** On `looms serve` both refusals answer `PermissionDenied` and
+name the key, for a nested child too. They do not carry the path of the
+server's config file: the refusal goes to the caller, who can be on another
+machine, and the path usually holds the home folder of the server's account.
+The server log names the file once at startup (`config_file`). `looms
+workflow run` names the file by its path. On both hosts the error keeps
+`orchestration.ErrDirNotAllowed` or `orchestration.ErrRemoteToolNotAllowed`
+(`errors.Is`), and a child's refusal is not a park. A refusal at start is
+recorded on the run's `workflow.state_machine` span, and a refusal at resume
+on its `workflow.state_machine.resume` span. A relative `agent_dir` in a
+machine with no `dir` stops the step for every source. A folder in `workflows.dir_roots`
+that cannot be resolved is left out, and the orchestrator logs a warning that
+names it and the key, once per process for each such folder (pkg/server builds
+an orchestrator for each request).
+
+```yaml
+workflows:
+  dir_roots:
+    - /srv/loom/runs        # LOOM_DATA_DIR is no longer allowed once the list is set; list it too if needed
+  remote_tool_state_tools:
+    - publish
+    - "repo:*"
+```
+
+Source code: `pkg/orchestration/pattern_policy.go`, `pkg/shuttle/permission_checker.go` (`WithoutYOLO`), `pkg/server/multi_agent.go` (`SetWorkflowPatternPolicy`, `workflowFailure`).
 
 ## PostgreSQL Row-Level Security (RLS)
 

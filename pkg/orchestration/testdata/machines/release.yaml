@@ -1,0 +1,125 @@
+# A lead plans, each unit is built by a child machine, notes are written and a
+# second child machine signs the result off. Written by hand; see ../README.md.
+apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: release
+  description: Plan, build each unit, write notes, sign off.
+spec:
+  type: state-machine
+  entry_state: PLAN
+  max_cost_usd: 25.0
+  states:
+    PLAN:
+      agent:
+        agent_id: lead
+        instructions: write-plan
+      route:
+        planned: PLAN_REVIEW
+
+    PLAN_REVIEW:
+      agent:
+        agent_id: plan_reviewer
+        instructions: review-plan
+      route:
+        changes: PLAN
+        agreed: ANNOUNCE
+
+    ANNOUNCE:
+      tool:
+        name: announce
+      route:
+        announced:
+          next_state: BUILD
+          hook: {name: unit=first}
+
+    BUILD:
+      delegate:
+        workflow:
+          type: state-machine
+          entry_state: COMPILE
+          states:
+            COMPILE:
+              tool:
+                name: run-build
+              route:
+                ok: BUILT
+            BUILT:
+              terminal: true
+      route:
+        built:
+          next_state: ACCEPT
+          checkpoint: true
+        skipped:
+          next_tool: {name: next-unit}
+        failed: RECOVER
+
+    ACCEPT:
+      agent:
+        agent_id: lead
+        instructions: accept-unit
+      route:
+        accepted:
+          next_tool: {name: next-unit}
+        rework:
+          next_state: BUILD
+          hook: {name: unit=again}
+        replan: PLAN
+
+    RECOVER:
+      agent:
+        agent_id: lead
+        instructions: recover-unit
+      route:
+        resolved: BUILD
+        replan: PLAN
+
+    INSPECT:
+      tool:
+        name: inspect
+      route:
+        inspected: DOCUMENT
+
+    DOCUMENT:
+      agent:
+        agent_id: writer
+        instructions: write-notes
+      route:
+        written: PROOFREAD
+
+    PROOFREAD:
+      agent:
+        agent_id: editor
+        instructions: proofread-notes
+      route:
+        changes: DOCUMENT
+        clean:
+          next_state: SIGN_OFF
+          hook: {name: notes=commit}
+
+    SIGN_OFF:
+      delegate:
+        workflow:
+          type: state-machine
+          entry_state: AUDIT
+          states:
+            AUDIT:
+              tool:
+                name: audit
+              route:
+                clean: PASSED
+            PASSED:
+              terminal: true
+      route:
+        passed:
+          next_state: DONE
+          dismiss: ["*"]
+          checkpoint: true
+        reopened:
+          next_state: BUILD
+          hook: {name: unit=first}
+
+    DONE:
+      terminal: true
+    ABANDONED:
+      terminal: true

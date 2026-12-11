@@ -28,7 +28,8 @@ import (
 // TestResolveWorkflowID tests the resolveWorkflowID function with various inputs.
 func TestResolveWorkflowID(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger: zap.NewNop(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zap.NewNop(),
 	})
 
 	tests := []struct {
@@ -180,8 +181,9 @@ func (m *sessionCapturingLLMProvider) capturedSessionIDs() []string {
 // "{workflowID}-stage{N}-{agentID}".
 func TestPipelineExecutor_StableSessionIDs(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger: zap.NewNop(),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zap.NewNop(),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	// Create two capturing LLM providers so we can verify the session IDs
@@ -227,8 +229,9 @@ func TestPipelineExecutor_StableSessionIDs(t *testing.T) {
 // follow the "{workflowID}-stage{N}-{agentID}" format using that prefix.
 func TestPipelineExecutor_RandomSessionIDs(t *testing.T) {
 	orchestrator := NewOrchestrator(Config{
-		Logger: zap.NewNop(),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zap.NewNop(),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 
 	llm1 := newSessionCapturingLLMProvider("Output A")

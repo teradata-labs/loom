@@ -991,6 +991,7 @@ func (s *Scheduler) executeWorkflow(ctx context.Context, schedule *loomv1.Schedu
 	// that failure must not be discarded and relabelled canceled. Only a run
 	// whose own error actually carries context.Canceled up the chain is
 	// recorded as canceled.
+	park, parked := orchestration.ParkedRunOf(err)
 	switch {
 	case wasCanceled && errors.Is(err, context.Canceled):
 		execution.Status = "canceled"
@@ -1010,6 +1011,28 @@ func (s *Scheduler) executeWorkflow(ctx context.Context, schedule *loomv1.Schedu
 		// stopped routine reports itself as having last succeeded.
 		if storeErr := s.store.RecordCanceled(ctx, schedule.Id, execution.Error); storeErr != nil {
 			s.logger.Error("Failed to record cancellation", zap.Error(storeErr))
+		}
+
+	case parked:
+		// The run stopped where a person must decide (a gate, a cost ceiling,
+		// a transition bound, a step that could not run). The scheduler keeps
+		// no checkpoint and has no resume path, so the run cannot go on. It
+		// is recorded as failed, the only status the history has for a run
+		// that did not finish, and its error says that it parked, where, and
+		// that it cannot be resumed here.
+		execution.Status = "failed"
+		execution.Error = park.NotKeptText()
+
+		s.logger.Warn("Workflow parked; its checkpoint is not kept by this host, so the run cannot be resumed here",
+			zap.String("schedule_id", schedule.Id),
+			zap.String("execution_id", executionID),
+			zap.String("workflow_id", workflowID),
+			zap.Strings("state_path", park.StatePath),
+			zap.String("reason", park.Reason.String()),
+			zap.String("park", park.Where))
+
+		if storeErr := s.store.RecordFailure(ctx, schedule.Id, execution.Error); storeErr != nil {
+			s.logger.Error("Failed to record failure", zap.Error(storeErr))
 		}
 
 	case err != nil:

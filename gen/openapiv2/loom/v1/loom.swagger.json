@@ -4462,6 +4462,27 @@
       },
       "description": "AgentResult represents the output from a single agent in a workflow."
     },
+    "v1AgentState": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string",
+          "description": "What the seat is to do in this state. Sent on every turn of the state,\nafter the line \"Step \u003cSTATE\u003e\": a return to the state carries the\ninstructions again, and then what came back. Interpolated with\n{loom_dir}, {loom_state}, {loom_message}, {loom_run} and the run's\nvariables."
+        },
+        "sessionKeySuffix": {
+          "type": "string",
+          "description": "Optional session discriminator template, e.g. \"{suite}\". One role fanned\nacross surfaces is several conversations, not one."
+        },
+        "forkOf": {
+          "type": "string",
+          "description": "The seat of this run whose conversation this seat continues, by agent id:\na test architect that thinks on from the creator's design. The spec says\nit, because which mind a seat carries is the loop's shape, not a word a\nseat emits. A run var \"fork:\u003cagent_id\u003e\" naming a session takes precedence."
+        }
+      },
+      "description": "An agent turn."
+    },
     "v1AgentTask": {
       "type": "object",
       "properties": {
@@ -5522,6 +5543,56 @@
       "default": "DECOMPOSE_STRATEGY_UNSPECIFIED",
       "description": "DecomposeStrategy controls how the LLM decomposes a goal.\n\n - DECOMPOSE_STRATEGY_BACKWARD: Walk backward from the goal to prerequisites (beads model).\n - DECOMPOSE_STRATEGY_FORWARD: Plan sequentially from current state toward the goal.\n - DECOMPOSE_STRATEGY_PARALLEL: Maximize tasks that can run concurrently."
     },
+    "v1DelegateState": {
+      "type": "object",
+      "properties": {
+        "workflow": {
+          "$ref": "#/definitions/v1WorkflowPattern",
+          "description": "The workflow each child runs, written into the state. A state gives this\nor workflow_name."
+        },
+        "workflowName": {
+          "type": "string",
+          "description": "The workflow each child runs, by name. The engine asks its host for the\nworkflow of that name each time the state is entered, so the child that\nruns is the one defined then."
+        },
+        "itemsKey": {
+          "type": "string",
+          "description": "The field of a state's JSON signal object that names what to delegate\nover: a list of items separated by commas or new lines, or a JSON array of\nitem names and {\"item\": …, \"dir\": …} entries when each child works\nsomewhere of its own. The list is kept for every delegate state that\ngives this field name, whichever agent or tool state wrote it. A new list\nis a fresh walk; a re-entry without one continues the walk in progress.\nEmpty delegates once."
+        },
+        "dirTemplate": {
+          "type": "string",
+          "description": "Each child's directory, relative to the parent's. \"{item}\" interpolates.\nEmpty runs the child in the parent's own directory."
+        },
+        "maxParallel": {
+          "type": "integer",
+          "format": "int32",
+          "description": "How many children run at once. 0 = at most 8 at a time (the engine's\nDefaultMaxParallelChildren): the list is often a model's words, so its\nlength is not bounded. The children past the limit wait, in list order."
+        },
+        "minBudgetUsd": {
+          "type": "number",
+          "format": "double",
+          "description": "The least a child may be given. The parent's unspent balance is divided\nbetween the children that still have to run; below this floor the engine\nsays so rather than starving a child into failing halfway."
+        },
+        "vars": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "What every child of this state is told beside what it inherits: the\nconstants that make this delegation the particular one it is — which\nenvironment a verification proves, which suite. A child also always\nreceives its own item as `item`."
+        },
+        "step": {
+          "type": "boolean",
+          "description": "Walk the list one entry at a time and end after each: the signal is\n\"stepped\" when the entry ended done, with that entry's outcome as the\nmessage, and re-entering the state runs the next entry. An entry that\nended any other way gives that terminal as the signal, or \"escalated\"\nwhen the state does not route it. When nothing is left the state ends\n\"fanned\". A serial list whose every entry is judged by the state after it."
+        },
+        "inherit": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Names of the parent's variables that every child of this state is handed\nas the parent holds them when the child starts: where the work lives,\nwhich unit it is. A child always receives what its parent's own run was\nstarted with; a name listed here is also taken from what the parent's\nstates have set since, and that value wins. A name the parent does not\nhold is skipped. The engine's own notes (names that begin \"__\") are never\nhanded down. Empty hands down nothing the parent set."
+        }
+      },
+      "description": "Delegate to another workflow.\n\nOne child or a hundred is the same step: a single child is a set of one.\nBuilding the single case on its own is what hides the questions a set asks —\nwhich items are in play, where each runs, what each may spend, and what they\nall finished as — and every one of those is the parent's own state, not\nsomething a tool could answer.\n\nDelegation is re-enterable. A child of a list that is already at its\nterminal is not run again, so a second round costs only what actually moved,\nand a parent resumed after a park does not redo its finished children. A\nsingle child (no items_key) that a route enters is run again each time."
+    },
     "v1DeleteAgentResponse": {
       "type": "object",
       "properties": {
@@ -6106,7 +6177,7 @@
         "timeoutSeconds": {
           "type": "integer",
           "format": "int32",
-          "description": "Advisory timeout for the human decision, in seconds. In suspend mode the\nHOST enforces expiry of the persisted checkpoint; in inline-handler mode\nthe handler context is bounded by this timeout. 0 = host default."
+          "description": "Timeout for the human decision, in seconds. 0 = no timeout. The engine\napplies it to an inline handler only: it bounds the context that it gives\nthe handler, and when the handler returns because that deadline passed,\non_timeout says what happens. A handler that does not read its context is\nnot bounded. On a gate that suspends the run, the engine does nothing\nwith it: the host that keeps the checkpoint would have to enforce it. No\nhost in this repository does. `looms workflow` logs a warning when a run\nsuspends at a gate that sets it, and its terminal prompt, which does not\nread the context, says that it does not time out."
         },
         "reviseTargetStageId": {
           "type": "string",
@@ -6115,11 +6186,11 @@
         "maxRevisions": {
           "type": "integer",
           "format": "int32",
-          "description": "Maximum REVISE round-trips this gate accepts before the workflow fails\n(prevents endless review loops). Default: 3."
+          "description": "Maximum REVISE decisions this gate accepts (prevents endless review\nloops). Default: 3. One more is refused with an error. From an inline\nhandler, that error ends the run. On a suspended gate, the resume fails\nand nothing runs: the run stays suspended, and its checkpoint can still\nbe approved or rejected."
         },
         "onTimeout": {
           "$ref": "#/definitions/v1GateTimeoutAction",
-          "description": "What to do when the decision times out (enforced by the host in suspend\nmode). Default (UNSPECIFIED) is treated as FAIL."
+          "description": "What the engine does when the decision of an inline handler times out\n(timeout_seconds). It is not applied to a gate that suspended the run.\nDefault (UNSPECIFIED) is treated as FAIL."
         }
       },
       "description": "HITLGate declares a human approval gate on a pipeline stage boundary.\nGates are deterministic control flow — they always fire when configured,\nunlike agent-initiated contact_human tool calls."
@@ -9435,6 +9506,17 @@
       },
       "description": "SharedMemoryValue represents a versioned value in shared memory.\nSupports optimistic concurrency control via version field."
     },
+    "v1SignalFields": {
+      "type": "object",
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "v1SkillBinding": {
       "type": "object",
       "properties": {
@@ -9684,6 +9766,66 @@
       "default": "SPAWN_TRIGGER_TYPE_UNSPECIFIED",
       "description": "- CONSENSUS_NOT_REACHED: Spawn when consensus is not reached in debate/swarm\n - CONFIDENCE_BELOW: Spawn when average confidence falls below threshold\n - TIE_DETECTED: Spawn when voting results in a tie\n - ESCALATION_REQUESTED: Spawn when agent explicitly requests escalation\n - ALWAYS: Spawn unconditionally (for testing)\n - CUSTOM: Custom condition evaluated at runtime",
       "title": "SpawnTriggerType enumerates trigger conditions"
+    },
+    "v1StateMachinePattern": {
+      "type": "object",
+      "properties": {
+        "entryState": {
+          "type": "string",
+          "description": "Where the walk begins. Must name a key in states."
+        },
+        "states": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/v1WorkflowState"
+          },
+          "description": "The graph. Keys are state names; they are the routing vocabulary's targets."
+        },
+        "maxTransitions": {
+          "type": "integer",
+          "format": "int32",
+          "description": "Safety bound on how many times a loopback state may be re-entered\n(default: 100). When the count of one state reaches it, the run suspends\nwith MAX_TRANSITIONS before it enters that state, so a graph that is\nturning without converging parks for a human rather than running forever.\nEvery walk is also bounded absolutely at ten times this many transitions\nsince it last started or resumed, which stops a cycle through states not\nlisted in loopback_states."
+        },
+        "loopbackStates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "States whose re-entry counts toward that bound. A run that legitimately\nwalks two hundred states is not stalling; a plan revised six times is, and\nonly the states in a cycle can tell the difference. Empty = every state."
+        },
+        "maxCostUsd": {
+          "type": "number",
+          "format": "double",
+          "description": "Cumulative USD ceiling across the whole walk. 0 = uncapped. Exceeding it\nsuspends with COST_CAP."
+        },
+        "bubbleSignals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Signals that park immediately and bubble to the OWNING scope when this\nmachine runs as a nested body. Whoever started the run decides them; the\nrun itself must not, and no inline handler is consulted."
+        },
+        "dir": {
+          "type": "string",
+          "description": "The working directory this run acts on. The world a process operates on is\na directory: every tool call is given it as loom_dir, agent_dir is placed\nbeneath it, and a child run gets one beneath it. The engine does not make\na tool run in it and does not create it; the host holds it to the folders\nit allows."
+        },
+        "agentDir": {
+          "type": "string",
+          "description": "The directory this machine's agent states work in: where an agent's\ncommands start and its relative paths resolve, and what each of its steps\nis told. Written with the run's variables ({loom_dir} is the run's own\ndirectory); a relative value is beneath the run's directory. Empty leaves\nan agent where it was built."
+        },
+        "logicSeat": {
+          "type": "string",
+          "description": "The state that is this machine's manager: where a step that cannot go on\nis sent, and from where the machine is sent back to a step by its name.\nIt names a state, and that state must be an agent state. The escalation\nof an agent or tool step (\"escalate\") and of a delegate step\n(\"escalated\") goes to it unless the step routes that word itself. Only a\ndelegate step with one child (no items_key) also sends each of the\nchild's ends but done to it. Its own escalation is not routed: it parks\nthe run. Empty for a machine with none.\n\"Done\" is a child that ended in the terminal state named DONE (compared\nwithout case; orchestration.DoneTerminal). Every other terminal of a\nchild is an end its manager hears, by the terminal's name in lower case."
+        },
+        "signalFields": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/v1SignalFields"
+          },
+          "description": "signal -\u003e the payload fields that signal must carry. A signal arriving\nwithout them is an answer the machine cannot use: it goes back to the\nagent once, naming what is missing, and still without them it is the\nstep's escalation. Read for the answer of an agent state only."
+        }
+      },
+      "description": "StateMachinePattern is the graph of a state machine. Every agent its states\nname must have an event log (looms serve: execution_log.enabled; looms\nworkflow run gives one to every agent of a state machine; an embedder:\nagent.WithEventLog). A seat's step and a person's conversation with that\nseat can share a session, and only the session lease, which needs an event\nlog, keeps two turns in one session apart. A machine with an agent that has\nnone is refused before any state runs (ErrNoEventLog in pkg/orchestration)."
     },
     "v1StepResult": {
       "type": "object",
@@ -10626,6 +10768,45 @@
       },
       "description": "ToolPrerequisite describes a requirement for using the tool."
     },
+    "v1ToolRouteOn": {
+      "type": "string",
+      "enum": [
+        "TOOL_ROUTE_ON_UNSPECIFIED",
+        "TOOL_ROUTE_ON_SIGNAL",
+        "TOOL_ROUTE_ON_STATUS"
+      ],
+      "default": "TOOL_ROUTE_ON_UNSPECIFIED",
+      "description": "What a tool state routes on (ToolState.route_on).\n\n - TOOL_ROUTE_ON_UNSPECIFIED: The signal: the same as TOOL_ROUTE_ON_SIGNAL.\n - TOOL_ROUTE_ON_SIGNAL: The signal read from the tool's output: its last line, or the \"signal\"\nfield of a JSON object that ends it. The \"vars\" of that object set run\nvariables. A word the route does not name is unroutable, and a call\nthat failed is a step that could not run.\n - TOOL_ROUTE_ON_STATUS: Whether the call succeeded. The route has \"ok\", may have \"error\" and has\nno other key (the definition check refuses one). A call that succeeded\ntakes \"ok\"; a tool that ran and failed takes \"error\" when the route has\nit. The output is data: the engine does not read it for a signal, and a\n\"vars\" object in it sets no run variable. It is the whole message of the\nnext state, and output_var keeps it."
+    },
+    "v1ToolState": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string",
+          "description": "Tool name in the registry."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Arguments, as text. Values interpolate against the run's own state, so a\nparameter can name whichever surface or task is active now. A tool gives\nparams or args, not both."
+        },
+        "args": {
+          "type": "object",
+          "description": "Arguments, with their types: a value is a string, a number, a boolean,\nnull, a list or an object, and reaches the tool as that. A tool gives\nparams or args, not both; the definition check refuses both.\n\nThe engine resolves args once for each call.\n  - A string is interpolated as a params value is: {name} is replaced\n    with the run's value, in one reading.\n  - An object that has the key \"$var\" is a binding. It is replaced by\n    the value of the run variable that \"$var\" names (a reserved name\n    such as loom_message is allowed, and wins over a run variable of the\n    same name). The value is put in whole and is not read for\n    placeholders. \"$as\" gives its type: \"string\" (the default), \"number\",\n    \"bool\" (the text true or false), or \"json\" (the text parsed as JSON,\n    any JSON value). A binding takes \"$var\" and \"$as\" and no other key.\n  - Every other value passes through. A key is never interpolated.\n\nAn object with a key that begins with \"$\" and that is not such a binding\nis refused by the definition check, at any depth, so an argument cannot\nhave a literal key that begins with \"$\". The top level of args is the\ntool's parameters and cannot itself be a binding.\n\nWhen a binding names a variable the run does not have, or a value does\nnot convert to the type, the call is not made. The tool did not run, so\nit did not fail: the state is a step that could not run, in both modes\nof route_on, and does not take the \"error\" route."
+        },
+        "outputVar": {
+          "type": "string",
+          "description": "The run variable that keeps this tool's output, for a tool state's body.\nAfter a call that succeeded, the engine writes the output text (what the\nstate's result holds) to this variable, and then resolves the route, so\na later state can name the output: \"{rows}\" in text, or {\"$var\": \"rows\"}\nin args. A call that failed writes nothing. Surrounding spaces of the\nname are removed.\n\nThe definition check refuses a name that begins with \"__\" (the engine's\nown variables), a reserved parameter name (loom_dir, loom_state,\nloom_signal, loom_message, loom_run), a name that begins with \"fork:\" or\n\"session:\" (those seat an agent in a conversation), and a name that is\nonly spaces. It refuses output_var on an edge's hook and on a next_tool.\n\nAn output larger than 64 KiB (orchestration.MaxOutputVarBytes) is not\nstored and not cut: the state stops, with the size and the bound in the\nmessage. The tool ran and succeeded, so that is not a call that failed:\nthe state is a step that could not run, in both modes of route_on, and\ndoes not take the \"error\" route. The write is the engine's: like a tool\nstate's own \"vars\", it can replace a variable the run was started with."
+        },
+        "routeOn": {
+          "$ref": "#/definitions/v1ToolRouteOn",
+          "description": "What a tool state's body routes on. Unspecified is the signal. A value\non an edge's hook or on a next_tool is refused by the definition check."
+        }
+      },
+      "description": "A tool invocation: work that needs no judgement.\n\nIt goes through the host's ToolExecutor. The executor the hosts in this\nrepository give (orchestration.AgentTools) takes the tool, by its exact\nregistered name, from an agent the machine names, and runs it under that\nagent's admission chain and permission checker. It is not the path of a\ntool call a model makes: a call that needs a person's approval is refused\nat once and does not wait for one.\n\nAs a state's body it routes on the signal read from its output, as an\nagent state does, or on whether the call succeeded (route_on). As an\nedge's hook or next_tool it routes nothing."
+    },
     "v1ToolUseCase": {
       "type": "object",
       "properties": {
@@ -10751,6 +10932,39 @@
         }
       },
       "description": "Trace contains execution trace for observability."
+    },
+    "v1Transition": {
+      "type": "object",
+      "properties": {
+        "nextState": {
+          "type": "string",
+          "description": "A state name in StateMachinePattern.states."
+        },
+        "nextTool": {
+          "$ref": "#/definitions/v1ToolState",
+          "description": "A tool that computes the destination from run state — walking a task\nDAG, bounded replans, aggregation. Its signal is the next state's name,\nvalidated against states before the move: deterministic is not trusted."
+        },
+        "dismiss": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Conversations to drop from memory on this edge. Each name is one\nconversation of this run, \"\u003crun\u003e-\u003cname\u003e\", matched whole: an agent id, or\nan agent id and its session_key_suffix (\"tester-{suite}\" is interpolated\nwith {loom_dir} and the run's variables). \"*\" drops every conversation\nthis run opened for its own seats. A name no seat holds is ignored.\n\nDismissal does not reset a conversation's context. The conversation\nleaves memory; its history stays in storage, and the seat's next turn\nloads it and continues it. Dismissal therefore does not bound how much a\nconversation holds. What bounds the context an agent sends is the agent's\nown in-loop fold of its context (memory_compression), which runs inside\nthe agent's turn whatever the workflow does."
+        },
+        "hook": {
+          "$ref": "#/definitions/v1ToolState",
+          "description": "Side effect fired before the move, as a tool call."
+        },
+        "checkpoint": {
+          "type": "boolean",
+          "description": "Write a checkpoint on this edge. The engine's own, not a tool. The engine\nhands it to a host that keeps edge checkpoints\n(orchestration.CheckpointObserver); with no such host nothing is kept.\nIt is written once the edge is walked, after its dismissals and its hook,\nand before the state it enters runs. It stands at that state and holds\nthe words and the list the state is entered with. A session the edge\ndismissed is still in storage, where a resumed run finds it."
+        },
+        "enter": {
+          "type": "string",
+          "description": "Where the child loop of the state this edge enters takes up, when that\nchild ran to done before: the step named here, which runs its last child\nagain. A delivered piece of work sent back is taken up at its proof, not\nwalked again from its first step."
+        }
+      },
+      "description": "An edge. Deterministic work fires before the move; the destination may be a\nnamed state or computed by the host."
     },
     "v1UIApp": {
       "type": "object",
@@ -11285,6 +11499,9 @@
         "iterative": {
           "$ref": "#/definitions/v1IterativeWorkflowPattern"
         },
+        "stateMachine": {
+          "$ref": "#/definitions/v1StateMachinePattern"
+        },
         "workflowId": {
           "type": "string",
           "description": "Stable workflow ID for session determinism across scheduled executions.\nIf set, executors use this as the workflowID prefix instead of generating a random UUID.\nThis makes agent session IDs deterministic (e.g., \"{workflow_id}-stage1-{agent_id}\"),\nenabling conversation continuity across cron ticks.\nIf empty, executors generate a random UUID (default behavior)."
@@ -11396,6 +11613,45 @@
         }
       },
       "description": "WorkflowResult contains the execution results from a workflow pattern."
+    },
+    "v1WorkflowState": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "$ref": "#/definitions/v1AgentState",
+          "description": "An agent turn. The only body that costs tokens."
+        },
+        "tool": {
+          "$ref": "#/definitions/v1ToolState",
+          "description": "Work that needs no judgement — publish, deliver, validate, deploy, or\nstarting a child run. Free, reproducible, and the dominant state kind in\na real process."
+        },
+        "delegate": {
+          "$ref": "#/definitions/v1DelegateState",
+          "description": "Hand the work to another workflow — once, or once per item."
+        },
+        "route": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/v1Transition"
+          },
+          "description": "signal -\u003e transition. The keys ARE the legal signal vocabulary: a signal\nabsent from this map is unroutable by definition, which is what makes\n\"escalate to a human\" decidable rather than a judgement call.\n\nA tool state routes in one of two ways (ToolState.route_on).\n\nOn the signal, which is the default: the keys are the words the tool's\noutput can end with, as on any state, and \"ok\" and \"error\" are plain\nwords. A call that failed is a step that could not run: it has no route.\n\nOn the status: the route has \"ok\", may have \"error\", and has no other\nkey. A call that succeeded takes \"ok\" whatever its output is. A tool\nthat ran and failed takes \"error\", and the state's output is the error\ntext; with no \"error\" route it is a step that could not run. A refusal\nmade before the tool runs (no executor, a tool the host does not allow\nor does not have, a call that needs an approval or that the permission\nchecker or the admission chain denied), a run that is being stopped,\nargs that the engine cannot resolve and an output too large for\noutput_var are not a failed call: they stop the run or escalate, as in\nthe other mode."
+        },
+        "hitlGate": {
+          "$ref": "#/definitions/v1HITLGate",
+          "description": "Optional human gate evaluated after the body, before routing."
+        },
+        "terminal": {
+          "type": "boolean",
+          "description": "Terminal states end the run and return their output. route is ignored."
+        },
+        "vocab": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Signals an agent state may legitimately emit. Empty = the route keys. An\nagent state may always emit \"escalate\" as well. The engine reads vocab\nfor agent states only: on a tool or delegate state it is not read.\n\nThe distinction from route matters. For an agent state, a signal OUTSIDE\nthis set that the route does not name is a malfunction — the worker ended\nwithout a usable signal — and is sent back to the agent once, with the\nline it gave and what is wrong with it; still unusable, it becomes the\nstate's \"escalate\". A signal INSIDE it but absent from route is\ndeliberate egress: the state judged its own situation and chose to\nescalate, and retrying that would only loop the judgement. The signal of\na tool or delegate state is never sent back: one the route does not name\nis unroutable."
+        }
+      }
     },
     "v1WorkflowSummary": {
       "type": "object",

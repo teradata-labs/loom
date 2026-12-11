@@ -122,9 +122,10 @@ func TestFanInResultsKeepConfiguredOrder(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			o := NewOrchestrator(Config{
-				Logger:      zaptest.NewLogger(t),
-				Tracer:      observability.NewNoOpTracer(),
-				LLMProvider: newMockLLMProvider("merged"),
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        zaptest.NewLogger(t),
+				Tracer:        observability.NewNoOpTracer(),
+				LLMProvider:   newMockLLMProvider("merged"),
 			})
 			agents := reverseOrderAgents(t, n)
 			// The gates chain agent i to agent i+1, so they deadlock if an
@@ -191,9 +192,10 @@ func TestFirstMergeSkipsFailedAgents(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			o := NewOrchestrator(Config{
-				Logger:      zaptest.NewLogger(t),
-				Tracer:      observability.NewNoOpTracer(),
-				LLMProvider: newMockLLMProvider("merged"),
+				PatternPolicy: PatternPolicy{Operator: true},
+				Logger:        zaptest.NewLogger(t),
+				Tracer:        observability.NewNoOpTracer(),
+				LLMProvider:   newMockLLMProvider("merged"),
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()

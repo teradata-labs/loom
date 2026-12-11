@@ -65,18 +65,19 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *agent.Session) 
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("session_id", session.ID)
 
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 
-		contextJSON, err := json.Marshal(session.Context)
+		// StoredContext is Context plus the session's task list, if it has one.
+		contextJSON, err := json.Marshal(session.StoredContext())
 		if err != nil {
 			span.RecordError(err)
 			return fmt.Errorf("failed to marshal session context: %w", err)
 		}
 
 		_, err = tx.Exec(ctx, `
-		INSERT INTO sessions (id, name, agent_id, user_id, parent_session_id, context_json, created_at, updated_at, total_cost_usd, total_tokens)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO sessions (id, name, agent_id, user_id, parent_session_id, context_json, created_at, updated_at, total_cost_usd, total_tokens, run_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (id) DO UPDATE SET
 			name = EXCLUDED.name,
 			agent_id = EXCLUDED.agent_id,
@@ -84,7 +85,10 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *agent.Session) 
 			context_json = EXCLUDED.context_json,
 			updated_at = EXCLUDED.updated_at,
 			total_cost_usd = EXCLUDED.total_cost_usd,
-			total_tokens = EXCLUDED.total_tokens`,
+			total_tokens = EXCLUDED.total_tokens,
+			-- run_id is set once at creation and never overwritten. NULLIF
+			-- keeps the existing value if the caller left session.RunID empty.
+			run_id = COALESCE(NULLIF(EXCLUDED.run_id, ''), sessions.run_id)`,
 			session.ID,
 			nullableString(session.Name),
 			nullableString(session.AgentID),
@@ -95,6 +99,7 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *agent.Session) 
 			session.UpdatedAt,
 			session.TotalCostUSD,
 			session.TotalTokens,
+			session.RunID,
 		)
 		if err != nil {
 			span.RecordError(err)
@@ -105,10 +110,18 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *agent.Session) 
 	if err != nil {
 		return err
 	}
-	// Avoid disk I/O while holding a DB transaction/connection.
+	// The session's artifact metadata file (off unless
+	// artifacts.session_metadata_enabled is set) is written after the row.
+	// Outside WriteAtomically the row's transaction is committed by now, so
+	// no transaction and no connection is held during the disk write.
+	// Inside WriteAtomically (a fork) the transaction is still open: the
+	// file is written before the commit, while the transaction and its
+	// connection are held. A fork saves the session as its last write, so
+	// that is one small file write per fork; a commit that fails after it
+	// leaves the file of a session that does not exist (Agent.ForkSession).
 	if syncErr := artifacts.SyncSessionArtifactMetadata(ctx, session); syncErr != nil {
 		span.RecordError(syncErr)
-		s.logger.Warn("session artifact metadata sync failed after DB commit",
+		s.logger.Warn("session artifact metadata sync failed after the session row was written",
 			zap.String("session_id", session.ID),
 			zap.Error(syncErr),
 		)
@@ -128,7 +141,7 @@ func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *agent
 	span.SetAttribute("session_id", session.ID)
 
 	created := false
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		contextJSON, err := json.Marshal(session.Context)
 		if err != nil {
 			return fmt.Errorf("failed to marshal session context: %w", err)
@@ -160,6 +173,67 @@ func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *agent
 
 var _ agent.SessionRowCreator = (*SessionStore)(nil)
 
+// inTx runs fn in a transaction under the caller's row-security context.
+// Every operation of this store calls it.
+//
+// Outside WriteAtomically it is execInTx on the store's pool: a transaction
+// of its own, committed when fn returns nil.
+//
+// With a ctx that this store's WriteAtomically gave to its write function,
+// fn runs in that transaction, and WriteAtomically commits or rolls back. A
+// statement of fn that fails aborts the transaction, so nothing of it is
+// committed. The transaction has the row-security context of the user who
+// opened it; a ctx with another user is refused with errCarriedTxUser.
+//
+// The join is by store, not by pool. The transaction that a ctx carries
+// belongs to the SessionStore that opened it. Another SessionStore, and
+// every other store of this package (execInTx), does not join it, also when
+// it is on the same pool.
+func (s *SessionStore) inTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error {
+	carried, ok := ctx.Value(carriedTxKey{}).(*carriedTx)
+	if !ok || carried.owner != s {
+		return execInTx(ctx, s.pool, fn)
+	}
+	userID := UserIDFromContext(ctx)
+	if userID == "" {
+		return errNoUserID
+	}
+	if carried.userID != userID {
+		return errCarriedTxUser
+	}
+	return fn(ctx, carried.tx)
+}
+
+// WriteAtomically runs write in one transaction (agent.AtomicSessionWriter),
+// under the caller's row-security context. Every operation of this store
+// that write calls with the ctx it is given runs in that transaction: all of
+// it is committed when write returns nil, and rolled back when write returns
+// an error or panics, or when the connection is lost. Agent.ForkSession
+// calls it so that a fork is whole or not there, and its id stays free when
+// the copy fails. A store call inside write with the context of another
+// user is refused. The ctx is for the calling goroutine only: a pgx
+// transaction is not safe for concurrent use.
+//
+// Only this store joins the transaction (inTx). Another store that write
+// calls with the ctx, on the same pool or not, runs a transaction of its
+// own: it commits by itself, it does not see what write has written, and a
+// rollback here does not undo it. It also takes a second connection of the
+// pool while this transaction holds one.
+func (s *SessionStore) WriteAtomically(ctx context.Context, write func(ctx context.Context) error) error {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.write_atomically")
+	defer s.tracer.EndSpan(span)
+
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		return write(withCarriedTx(ctx, s, tx))
+	})
+	if err != nil {
+		span.RecordError(err)
+	}
+	return err
+}
+
+var _ agent.AtomicSessionWriter = (*SessionStore)(nil)
+
 // LoadSession retrieves a session and its messages from PostgreSQL.
 // Returns (nil, nil) if the session does not exist or has been soft-deleted.
 func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agent.Session, error) {
@@ -168,7 +242,7 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agen
 	span.SetAttribute("session_id", sessionID)
 
 	var session *agent.Session
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 
 		var (
@@ -182,11 +256,12 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agen
 			totalTokens     int
 		)
 
+		var runID string
 		scanErr := tx.QueryRow(ctx, `
-		SELECT name, agent_id, parent_session_id, context_json, created_at, updated_at, total_cost_usd, total_tokens
+		SELECT name, agent_id, parent_session_id, context_json, created_at, updated_at, total_cost_usd, total_tokens, run_id
 		FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
 			sessionID, userID,
-		).Scan(&sessionName, &agentID, &parentSessionID, &contextJSON, &createdAt, &updatedAt, &totalCost, &totalTokens)
+		).Scan(&sessionName, &agentID, &parentSessionID, &contextJSON, &createdAt, &updatedAt, &totalCost, &totalTokens, &runID)
 		if scanErr != nil {
 			if scanErr == pgx.ErrNoRows {
 				// Benign on the common path: a client-supplied session_id is looked
@@ -211,6 +286,7 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agen
 			UpdatedAt:    updatedAt,
 			TotalCostUSD: totalCost,
 			TotalTokens:  totalTokens,
+			RunID:        runID,
 		}
 		if sessionName != nil {
 			sess.Name = *sessionName
@@ -225,6 +301,12 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agen
 			var contextMap map[string]interface{}
 			if err := json.Unmarshal(contextJSON, &contextMap); err == nil {
 				sess.Context = contextMap
+			}
+			// The stored context also holds the session's task list; it
+			// goes back to sess.Tasks and leaves sess.Context.
+			if err := sess.RestoreStoredContext(); err != nil {
+				span.RecordError(err)
+				return err
 			}
 		}
 
@@ -272,7 +354,7 @@ func (s *SessionStore) SessionExists(ctx context.Context, sessionID string) (boo
 	defer s.tracer.EndSpan(span)
 
 	var exists bool
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		return tx.QueryRow(ctx,
 			"SELECT EXISTS(SELECT 1 FROM sessions WHERE id = $1 AND deleted_at IS NULL)", sessionID).
 			Scan(&exists)
@@ -289,7 +371,7 @@ func (s *SessionStore) ListSessions(ctx context.Context) ([]string, error) {
 	defer s.tracer.EndSpan(span)
 
 	var ids []string
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx, "SELECT id FROM sessions WHERE user_id = $1 AND deleted_at IS NULL ORDER BY updated_at DESC", userID)
 		if err != nil {
@@ -322,7 +404,7 @@ func (s *SessionStore) DeleteSession(ctx context.Context, sessionID string) erro
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("session_id", sessionID)
 
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		tag, err := tx.Exec(ctx, "UPDATE sessions SET deleted_at = NOW() WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL", sessionID, userID)
 		if err != nil {
@@ -361,7 +443,7 @@ func (s *SessionStore) LoadAgentSessions(ctx context.Context, agentID string) ([
 	span.SetAttribute("agent_id", agentID)
 
 	var ids []string
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx,
 			"SELECT id FROM sessions WHERE agent_id = $1 AND user_id = $2 AND deleted_at IS NULL ORDER BY updated_at DESC",
@@ -400,7 +482,7 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *a
 	span.SetAttribute("session_id", sessionID)
 	span.SetAttribute("role", msg.Role)
 
-	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	return s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 
 		// Serialize tool calls
@@ -524,7 +606,7 @@ func (s *SessionStore) LoadMessages(ctx context.Context, sessionID string) ([]ag
 	span.SetAttribute("session_id", sessionID)
 
 	var messages []agent.Message
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx, `
 		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, thinking_content, stop_reason, evicted, folded, turn
@@ -557,7 +639,7 @@ func (s *SessionStore) FoldMessages(ctx context.Context, sessionID string, seqs 
 	span.SetAttribute("session_id", sessionID)
 	span.SetAttribute("version", fmt.Sprintf("%d", n))
 
-	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	return s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		// The fold records the turn it is made in and the rows it folds, so a
 		// rewind of that turn can remove it and restore what it folded.
@@ -603,7 +685,7 @@ func (s *SessionStore) ListMessagesBySeqRange(ctx context.Context, sessionID str
 	span.SetAttribute("session_id", sessionID)
 
 	var messages []agent.Message
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx, `
 		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, thinking_content, stop_reason, evicted, folded, turn
@@ -634,7 +716,7 @@ func (s *SessionStore) LoadMessagesForAgent(ctx context.Context, agentID string)
 	span.SetAttribute("agent_id", agentID)
 
 	var messages []agent.Message
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx, `
 		SELECT m.id, m.role, m.content, m.tool_calls_json, m.tool_use_id, m.tool_result_json, m.session_context, m.agent_id, m.task_id, m.timestamp, m.token_count, m.cost_usd, m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens, m.thinking_content, m.stop_reason, m.evicted, m.folded, m.turn
@@ -667,7 +749,7 @@ func (s *SessionStore) LoadMessagesFromParentSession(ctx context.Context, sessio
 	span.SetAttribute("session_id", sessionID)
 
 	var messages []agent.Message
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 
 		// First find the parent session (must be non-deleted and owned by the same user)
@@ -724,7 +806,7 @@ func (s *SessionStore) SearchMessages(ctx context.Context, sessionID, query stri
 	}
 
 	var messages []agent.Message
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 
 		var (
@@ -778,7 +860,7 @@ func (s *SessionStore) SearchMessagesByAgent(ctx context.Context, agentID, query
 	}
 
 	var messages []agent.Message
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		rows, err := tx.Query(ctx, `
 		SELECT m.id, m.role, m.content, m.tool_calls_json, m.tool_use_id, m.tool_result_json, m.session_context, m.agent_id, m.task_id, m.timestamp, m.token_count, m.cost_usd, m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens, m.thinking_content, m.stop_reason, m.evicted, m.folded, m.turn
@@ -804,6 +886,51 @@ func (s *SessionStore) SearchMessagesByAgent(ctx context.Context, agentID, query
 	return messages, nil
 }
 
+// ToolExecutions reads a session's tool calls, oldest first.
+//
+// The same read as the SQLite store's, and it has to exist here for the same
+// reason every other pair does: a host that swaps the backend must not lose a
+// view. Result size is measured in the query rather than fetched, because the
+// result itself is already in the transcript and only its weight is news.
+func (s *SessionStore) ToolExecutions(ctx context.Context, sessionID string) ([]agent.ToolRecord, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.tool_executions")
+	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
+
+	var out []agent.ToolRecord
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+		SELECT tool_name, COALESCE(input_json::text, ''), COALESCE(error, ''),
+		       COALESCE(execution_time_ms, 0),
+		       COALESCE(LENGTH(result_json::text), 0),
+		       COALESCE(admission_decision, ''), timestamp
+		FROM tool_executions WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL
+		ORDER BY timestamp, id`, sessionID, UserIDFromContext(ctx))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rec agent.ToolRecord
+			var ms int
+			var at time.Time
+			if err := rows.Scan(&rec.Tool, &rec.Input, &rec.Error, &ms,
+				&rec.ResultBytes, &rec.Admission, &at); err != nil {
+				return err
+			}
+			rec.Duration = time.Duration(ms) * time.Millisecond
+			rec.At = at
+			out = append(out, rec)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
+	return out, nil
+}
+
 // SaveToolExecution persists a tool execution record.
 func (s *SessionStore) SaveToolExecution(ctx context.Context, sessionID string, exec agent.ToolExecution) error {
 	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.save_tool_execution")
@@ -811,7 +938,7 @@ func (s *SessionStore) SaveToolExecution(ctx context.Context, sessionID string, 
 	span.SetAttribute("session_id", sessionID)
 	span.SetAttribute("tool_name", exec.ToolName)
 
-	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	return s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 
 		inputJSON, err := json.Marshal(exec.Input)
@@ -872,7 +999,7 @@ func (s *SessionStore) SaveMemorySnapshot(ctx context.Context, sessionID, snapsh
 	span.SetAttribute("session_id", sessionID)
 	span.SetAttribute("snapshot_type", snapshotType)
 
-	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	return s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		_, err := tx.Exec(ctx, `
 		INSERT INTO memory_snapshots (session_id, user_id, snapshot_type, content, token_count, created_at)
@@ -895,7 +1022,7 @@ func (s *SessionStore) LoadMemorySnapshots(ctx context.Context, sessionID string
 	span.SetAttribute("snapshot_type", snapshotType)
 
 	var snapshots []agent.MemorySnapshot
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		query := `
 		SELECT id, session_id, snapshot_type, content, token_count, created_at
@@ -952,7 +1079,7 @@ func (s *SessionStore) RewriteToolResults(ctx context.Context, sessionID string,
 		return nil
 	}
 	var affected int64
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,
 			`UPDATE messages SET content = $1, tool_result_json = NULL
 			 WHERE role = 'tool' AND session_id = $2 AND user_id = $3 AND id = ANY($4)`,
@@ -981,7 +1108,7 @@ func (s *SessionStore) AddRowUsage(ctx context.Context, sessionID string, seq in
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("session_id", sessionID)
 	var affected int64
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,
 			`UPDATE messages SET cost_usd = COALESCE(cost_usd, 0) + $1, token_count = COALESCE(token_count, 0) + $2,
 			 output_tokens = output_tokens + $3, thinking_tokens = thinking_tokens + $4
@@ -1012,7 +1139,7 @@ func (s *SessionStore) SessionCost(ctx context.Context, sessionID string) (float
 	span.SetAttribute("session_id", sessionID)
 
 	var total float64
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		return tx.QueryRow(ctx,
 			`SELECT COALESCE(SUM(cost_usd), 0) FROM messages WHERE session_id = $1 AND user_id = $2 AND deleted_at IS NULL`,
 			sessionID, UserIDFromContext(ctx)).Scan(&total)
@@ -1030,7 +1157,7 @@ func (s *SessionStore) GetStats(ctx context.Context) (*agent.Stats, error) {
 	defer s.tracer.EndSpan(span)
 
 	var stats agent.Stats
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 
 		if err := tx.QueryRow(ctx, "SELECT COUNT(*) FROM sessions WHERE user_id = $1 AND deleted_at IS NULL", userID).Scan(&stats.SessionCount); err != nil {
@@ -1094,7 +1221,7 @@ func (s *SessionStore) CallerOwnsSession(ctx context.Context, sessionID string) 
 	span.SetAttribute("session_id", sessionID)
 
 	var owns bool
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		return tx.QueryRow(ctx,
 			"SELECT EXISTS(SELECT 1 FROM sessions WHERE id = $1 AND user_id = $2)",
@@ -1115,7 +1242,7 @@ func (s *SessionStore) RestoreSession(ctx context.Context, sessionID string) err
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("session_id", sessionID)
 
-	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	return s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		tag, err := tx.Exec(ctx,
 			"UPDATE sessions SET deleted_at = NULL WHERE id = $1 AND user_id = $2 AND deleted_at IS NOT NULL",
@@ -1139,7 +1266,7 @@ func (s *SessionStore) PurgeDeleted(ctx context.Context, graceInterval string) e
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("grace_interval", graceInterval)
 
-	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	return s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, "SELECT * FROM purge_soft_deleted($1::interval)", graceInterval)
 		if err != nil {
 			span.RecordError(err)
@@ -1296,7 +1423,7 @@ func (s *SessionStore) TruncateFrom(ctx context.Context, sessionID string, turn 
 	span.SetAttribute("turn", fmt.Sprintf("%d", turn))
 
 	var rows int
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		userID := UserIDFromContext(ctx)
 		// When the undone turns began: the time of their first row.
 		var madeFrom time.Time
@@ -1383,7 +1510,7 @@ func (s *SessionStore) MaxTurn(ctx context.Context, sessionID string) (int, erro
 	span.SetAttribute("session_id", sessionID)
 
 	var turn *int
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		return tx.QueryRow(ctx,
 			`SELECT MAX(m.turn) FROM messages m
 			 JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
@@ -1407,7 +1534,7 @@ func (s *SessionStore) Turns(ctx context.Context, sessionID string) (int64, erro
 	defer s.tracer.EndSpan(span)
 
 	var turns int64
-	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		err := tx.QueryRow(ctx,
 			`SELECT turns FROM sessions WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
 			sessionID, UserIDFromContext(ctx)).Scan(&turns)
@@ -1426,7 +1553,7 @@ func (s *SessionStore) Turns(ctx context.Context, sessionID string) (int64, erro
 
 // CountTurn counts one more turn for the session.
 func (s *SessionStore) CountTurn(ctx context.Context, sessionID string) error {
-	return execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+	return s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,
 			`UPDATE sessions SET turns = turns + 1 WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
 			sessionID, UserIDFromContext(ctx))
@@ -1442,3 +1569,62 @@ func (s *SessionStore) CountTurn(ctx context.Context, sessionID string) error {
 
 var _ agent.TurnCounter = (*SessionStore)(nil)
 var _ agent.Rewinder = (*SessionStore)(nil)
+var _ agent.RunAttribution = (*SessionStore)(nil)
+var _ agent.ToolHistory = (*SessionStore)(nil)
+
+// SessionsInRun returns every session stamped with this run_id. Same
+// semantics as the SQLite backend.
+func (s *SessionStore) SessionsInRun(ctx context.Context, runID string) ([]string, error) {
+	if runID == "" {
+		return nil, nil
+	}
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.sessions_in_run")
+	defer s.tracer.EndSpan(span)
+
+	var ids []string
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx,
+			"SELECT id FROM sessions WHERE run_id = $1 AND user_id = $2 AND deleted_at IS NULL",
+			runID, UserIDFromContext(ctx))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			ids = append(ids, id)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("list sessions in run: %w", err)
+	}
+	return ids, nil
+}
+
+// StampRunID sets a session's run_id, once. Same semantics as the SQLite
+// backend: requires an empty run_id, so a later run cannot rebind a session an
+// earlier one owns.
+func (s *SessionStore) StampRunID(ctx context.Context, sessionID, runID string) error {
+	if runID == "" {
+		return nil
+	}
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.stamp_run_id")
+	defer s.tracer.EndSpan(span)
+
+	err := s.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx,
+			"UPDATE sessions SET run_id = $1 WHERE id = $2 AND user_id = $3 AND run_id = '' AND deleted_at IS NULL",
+			runID, sessionID, UserIDFromContext(ctx))
+		return err
+	})
+	if err != nil {
+		span.RecordError(err)
+		return fmt.Errorf("stamp run_id: %w", err)
+	}
+	return nil
+}

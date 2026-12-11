@@ -122,7 +122,7 @@ func TestSwarmRetry_VoteParsingFailureRetried(t *testing.T) {
 	)
 	ag := createMockAgent(t, "voter", agentLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("voter", ag)
 
 	pattern := &loomv1.WorkflowPattern{
@@ -157,7 +157,7 @@ func TestSwarmRetry_NoRetryPolicy(t *testing.T) {
 	)
 	ag := createMockAgent(t, "voter", agentLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("voter", ag)
 
 	pattern := &loomv1.WorkflowPattern{
@@ -194,7 +194,7 @@ func TestSwarmRetry_VoteRetryMaxExhausted(t *testing.T) {
 	)
 	ag := createMockAgent(t, "voter", agentLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("voter", ag)
 
 	pattern := &loomv1.WorkflowPattern{
@@ -240,7 +240,7 @@ func TestSwarmRetry_JudgeInvalidChoiceRetried(t *testing.T) {
 	judgeLLM := newMockLLMProvider("I think SQLite would be better actually", "PostgreSQL")
 	judge := createMockAgent(t, "judge", judgeLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("voter1", voter1)
 	orch.RegisterAgent("voter2", voter2)
 	orch.RegisterAgent("judge", judge)

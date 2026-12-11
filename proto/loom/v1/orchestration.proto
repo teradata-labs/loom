@@ -7,6 +7,7 @@ syntax = "proto3";
 
 package loom.v1;
 
+import "google/protobuf/struct.proto";
 import "loom/v1/agent_config.proto";
 import "loom/v1/collaboration.proto";
 
@@ -26,6 +27,7 @@ message WorkflowPattern {
     PairProgrammingPattern pair_programming = 7;
     TeacherStudentPattern teacher_student = 8;
     IterativeWorkflowPattern iterative = 9;
+    StateMachinePattern state_machine = 11;
   }
 
   // Stable workflow ID for session determinism across scheduled executions.
@@ -156,9 +158,15 @@ message HITLGate {
   // Aligned with HITLRequestInfo.request_type. Default: "approval".
   string request_type = 2;
 
-  // Advisory timeout for the human decision, in seconds. In suspend mode the
-  // HOST enforces expiry of the persisted checkpoint; in inline-handler mode
-  // the handler context is bounded by this timeout. 0 = host default.
+  // Timeout for the human decision, in seconds. 0 = no timeout. The engine
+  // applies it to an inline handler only: it bounds the context that it gives
+  // the handler, and when the handler returns because that deadline passed,
+  // on_timeout says what happens. A handler that does not read its context is
+  // not bounded. On a gate that suspends the run, the engine does nothing
+  // with it: the host that keeps the checkpoint would have to enforce it. No
+  // host in this repository does. `looms workflow` logs a warning when a run
+  // suspends at a gate that sets it, and its terminal prompt, which does not
+  // read the context, says that it does not time out.
   int32 timeout_seconds = 3;
 
   // Stage (agent_id) to restart when the decision is REVISE.
@@ -166,12 +174,16 @@ message HITLGate {
   // stage in pipeline order — forward jumps are invalid.
   string revise_target_stage_id = 4;
 
-  // Maximum REVISE round-trips this gate accepts before the workflow fails
-  // (prevents endless review loops). Default: 3.
+  // Maximum REVISE decisions this gate accepts (prevents endless review
+  // loops). Default: 3. One more is refused with an error. From an inline
+  // handler, that error ends the run. On a suspended gate, the resume fails
+  // and nothing runs: the run stays suspended, and its checkpoint can still
+  // be approved or rejected.
   int32 max_revisions = 5;
 
-  // What to do when the decision times out (enforced by the host in suspend
-  // mode). Default (UNSPECIFIED) is treated as FAIL.
+  // What the engine does when the decision of an inline handler times out
+  // (timeout_seconds). It is not applied to a gate that suspended the run.
+  // Default (UNSPECIFIED) is treated as FAIL.
   GateTimeoutAction on_timeout = 6;
 }
 
@@ -196,10 +208,13 @@ message HITLGateRequest {
   // Workflow ID of the suspended run (session determinism on resume).
   string workflow_id = 1;
 
-  // Agent ID of the gated stage.
+  // Agent ID of the gated stage. For a state machine: the agent of the gated
+  // state, or the state's name when its body is not an agent.
   string stage_agent_id = 2;
 
-  // 1-based stage number of the gated stage.
+  // 1-based stage number of the gated stage. For a state machine: the number
+  // of moves the walk had made when the gate fired, which names no place in
+  // the machine; state_path names the state.
   int32 stage_number = 3;
 
   // Rendered question for the human (prompt_template with {{output}} applied).
@@ -216,6 +231,12 @@ message HITLGateRequest {
 
   // Suggested decision options for the UI (e.g. approve, revise, reject).
   repeated string options = 8;
+
+  // The name of the gated state, for a state machine's gate ("P_REVIEW"): one
+  // state name of the run the gate fired in, not a path through its parents.
+  // Empty for pipeline/iterative, where stage_agent_id and stage_number locate
+  // the gate.
+  string state_path = 20;
 }
 
 // GateAction is the human's decision at a gate.
@@ -257,16 +278,28 @@ message WorkflowCheckpoint {
   int32 checkpoint_version = 1;
 
   // SHA-256 (hex) of the deterministically-marshaled WorkflowPattern this
-  // checkpoint was taken against. Resume MUST verify this matches the
-  // pattern it is resuming with — resuming against an edited workflow is
-  // how unreviewed changes would get executed.
+  // checkpoint was taken against, for a pipeline or iterative workflow.
+  // Resume MUST verify this matches the pattern it is resuming with —
+  // resuming against an edited workflow is how unreviewed changes would get
+  // executed.
+  //
+  // Empty for a state machine. A state-machine checkpoint is a position in
+  // the machine and what the run has worked out; it holds no copy and no
+  // fingerprint of the machine, and the engine resumes it on the machine as
+  // it is defined then. The engine checks one thing: the state the run stands
+  // at must still exist. It does not detect any other edit — a changed route,
+  // prompt, tool, gate or ceiling takes effect on the resumed run without a
+  // review. A host that must not resume on an edited workflow has to check
+  // that itself: store its own fingerprint of the workflow beside the
+  // checkpoint when it persists it, and compare before it calls resume.
   string config_fingerprint = 2;
 
   // Resolved workflow ID of the original run (keeps stage session IDs
   // deterministic across suspend/resume).
   string workflow_id = 3;
 
-  // Pattern type at suspension: "pipeline" or "iterative_pipeline".
+  // Pattern type at suspension: "pipeline", "iterative_pipeline" or
+  // "state_machine".
   string pattern_type = 4;
 
   // 0-based index of the stage to execute on APPROVE (gated stage + 1).
@@ -291,7 +324,8 @@ message WorkflowCheckpoint {
   // Iterative-pattern iteration counter at suspension (0 for plain pipeline).
   int32 iteration = 10;
 
-  // REVISE round-trips consumed per gate (keyed by gated stage agent_id).
+  // REVISE round-trips consumed per gate (keyed by gated stage agent_id; for
+  // a state machine, by the name of the gated state).
   map<string, int32> gate_revision_counts = 11;
 
   // The gate request awaiting a decision.
@@ -318,6 +352,63 @@ message WorkflowCheckpoint {
   // nothing. A server must never take the tenant from this field: it has to use
   // the tenant of the authenticated caller.
   string tenant_user_id = 15;
+
+  // The state this run stands at, for a state machine: the engine writes one
+  // element. When a child run parked (suspend_reason NESTED), the child's
+  // state is in nested_checkpoint.state_path, not here. Empty for pipeline
+  // and iterative, whose position is next_stage_index.
+  repeated string state_path = 30;
+
+  // Why the run suspended. UNSPECIFIED on pipeline/iterative checkpoints,
+  // which suspend only at gates, and on a state machine's checkpoint that was
+  // written on an edge marked `checkpoint`, where the run did not park.
+  SuspendReason suspend_reason = 31;
+
+  // Checkpoint of the nested pattern when suspend_reason is NESTED.
+  WorkflowCheckpoint nested_checkpoint = 32;
+
+  // Cumulative USD this run is permitted to spend, raised to what the run has
+  // spent plus one further max_cost_usd each time a COST_CAP suspension is
+  // approved or revised: a decision other than REJECT means that the run goes
+  // on, so both grant the same. 0 = the pattern's max_cost_usd applies
+  // unmodified. Checkpoint state, not pattern state, so granting more budget
+  // never changes config_fingerprint.
+  double granted_cost_usd = 33;
+
+  // The bound on re-entries of one loopback state that was in force when the
+  // checkpoint was written: the pattern's max_transitions. It is a record, not
+  // a grant. A resumed walk takes its bound from the pattern as it is defined
+  // then and counts re-entries from zero, so approving a MAX_TRANSITIONS
+  // suspension grants exactly one further max_transitions.
+  int32 granted_transitions = 34;
+
+  // Run state: what the loop keeps across states — the items it is working
+  // through, what its children finished as, where its cursor is. Restored on
+  // resume, so a list survives a park exactly as a position does. A name that
+  // begins with "__" is the engine's own note on the walk (for example
+  // "__walk", the walk id, and "__seat:<id>", a conversation a seat of this
+  // run opened). Only the engine writes those names: a run started with one
+  // is refused, a state's output cannot write one, and on resume they are
+  // read from this map only. A host keeps them with the checkpoint and gives
+  // them back unchanged.
+  map<string, string> vars = 35;
+
+  // What went wrong, when suspend_reason is ERROR.
+  string error = 36;
+
+  // When the run of this record finished (Unix milliseconds); 0 on a
+  // checkpoint. A value other than 0 marks the record as the note that a run
+  // has finished (it completed, or a person rejected it): the record holds
+  // workflow_id, pattern_type, the walk id in vars and the creation time of
+  // the last checkpoint of the run, and no position. It cannot be resumed
+  // (Orchestrator.ResumeWorkflow refuses it). The engine never sets this
+  // field on a checkpoint it writes.
+  //
+  // A host that keeps checkpoints can keep this record in the place of a
+  // finished run's last checkpoint, and refuse a resume of an older
+  // checkpoint of that run: a resume of it would run the steps after it a
+  // second time. `looms workflow resume` does so for a state machine.
+  int64 run_finished_at_ms = 37;
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.
@@ -952,3 +1043,445 @@ message ScheduleStats {
   // Last error message (if failed)
   string last_error = 6;
 }
+
+// ---------------------------------------------------------------------------
+// State machine — a cyclic process, not a one-shot composition.
+//
+// The other patterns arrange agents into a finite shape that runs once. A state
+// machine is a fixed graph of named states walked an unbounded number of times:
+// the pattern is the graph, a run is the path. Routing is a map lookup on a
+// signal the state already emitted, so a healthy transition costs nothing and
+// no model participates in it.
+// ---------------------------------------------------------------------------
+
+// StateMachinePattern is the graph of a state machine. Every agent its states
+// name must have an event log (looms serve: execution_log.enabled; looms
+// workflow run gives one to every agent of a state machine; an embedder:
+// agent.WithEventLog). A seat's step and a person's conversation with that
+// seat can share a session, and only the session lease, which needs an event
+// log, keeps two turns in one session apart. A machine with an agent that has
+// none is refused before any state runs (ErrNoEventLog in pkg/orchestration).
+message StateMachinePattern {
+  // Where the walk begins. Must name a key in states.
+  string entry_state = 1;
+
+  // The graph. Keys are state names; they are the routing vocabulary's targets.
+  map<string, WorkflowState> states = 2;
+
+  // Safety bound on how many times a loopback state may be re-entered
+  // (default: 100). When the count of one state reaches it, the run suspends
+  // with MAX_TRANSITIONS before it enters that state, so a graph that is
+  // turning without converging parks for a human rather than running forever.
+  // Every walk is also bounded absolutely at ten times this many transitions
+  // since it last started or resumed, which stops a cycle through states not
+  // listed in loopback_states.
+  int32 max_transitions = 3;
+
+  // States whose re-entry counts toward that bound. A run that legitimately
+  // walks two hundred states is not stalling; a plan revised six times is, and
+  // only the states in a cycle can tell the difference. Empty = every state.
+  repeated string loopback_states = 8;
+
+  // Cumulative USD ceiling across the whole walk. 0 = uncapped. Exceeding it
+  // suspends with COST_CAP.
+  double max_cost_usd = 4;
+
+  // Signals that park immediately and bubble to the OWNING scope when this
+  // machine runs as a nested body. Whoever started the run decides them; the
+  // run itself must not, and no inline handler is consulted.
+  repeated string bubble_signals = 5;
+
+  // The working directory this run acts on. The world a process operates on is
+  // a directory: every tool call is given it as loom_dir, agent_dir is placed
+  // beneath it, and a child run gets one beneath it. The engine does not make
+  // a tool run in it and does not create it; the host holds it to the folders
+  // it allows.
+  string dir = 7;
+
+  // The directory this machine's agent states work in: where an agent's
+  // commands start and its relative paths resolve, and what each of its steps
+  // is told. Written with the run's variables ({loom_dir} is the run's own
+  // directory); a relative value is beneath the run's directory. Empty leaves
+  // an agent where it was built.
+  string agent_dir = 9;
+
+  // The state that is this machine's manager: where a step that cannot go on
+  // is sent, and from where the machine is sent back to a step by its name.
+  // It names a state, and that state must be an agent state. The escalation
+  // of an agent or tool step ("escalate") and of a delegate step
+  // ("escalated") goes to it unless the step routes that word itself. Only a
+  // delegate step with one child (no items_key) also sends each of the
+  // child's ends but done to it. Its own escalation is not routed: it parks
+  // the run. Empty for a machine with none.
+  // "Done" is a child that ended in the terminal state named DONE (compared
+  // without case; orchestration.DoneTerminal). Every other terminal of a
+  // child is an end its manager hears, by the terminal's name in lower case.
+  string logic_seat = 10;
+
+  // signal -> the payload fields that signal must carry. A signal arriving
+  // without them is an answer the machine cannot use: it goes back to the
+  // agent once, naming what is missing, and still without them it is the
+  // step's escalation. Read for the answer of an agent state only.
+  map<string, SignalFields> signal_fields = 6;
+}
+
+message SignalFields {
+  repeated string fields = 1;
+}
+
+message WorkflowState {
+  // What running this state does. Exactly one must be set on a non-terminal
+  // state; a terminal state may omit it and simply end the run.
+  oneof body {
+    // An agent turn. The only body that costs tokens.
+    AgentState agent = 1;
+
+    // Work that needs no judgement — publish, deliver, validate, deploy, or
+    // starting a child run. Free, reproducible, and the dominant state kind in
+    // a real process.
+    ToolState tool = 2;
+
+    // Hand the work to another workflow — once, or once per item.
+    DelegateState delegate = 3;
+  }
+
+  // signal -> transition. The keys ARE the legal signal vocabulary: a signal
+  // absent from this map is unroutable by definition, which is what makes
+  // "escalate to a human" decidable rather than a judgement call.
+  //
+  // A tool state routes in one of two ways (ToolState.route_on).
+  //
+  // On the signal, which is the default: the keys are the words the tool's
+  // output can end with, as on any state, and "ok" and "error" are plain
+  // words. A call that failed is a step that could not run: it has no route.
+  //
+  // On the status: the route has "ok", may have "error", and has no other
+  // key. A call that succeeded takes "ok" whatever its output is. A tool
+  // that ran and failed takes "error", and the state's output is the error
+  // text; with no "error" route it is a step that could not run. A refusal
+  // made before the tool runs (no executor, a tool the host does not allow
+  // or does not have, a call that needs an approval or that the permission
+  // checker or the admission chain denied), a run that is being stopped,
+  // args that the engine cannot resolve and an output too large for
+  // output_var are not a failed call: they stop the run or escalate, as in
+  // the other mode.
+  map<string, Transition> route = 4;
+
+  // Optional human gate evaluated after the body, before routing.
+  HITLGate hitl_gate = 5;
+
+  // Terminal states end the run and return their output. route is ignored.
+  bool terminal = 6;
+
+  // Signals an agent state may legitimately emit. Empty = the route keys. An
+  // agent state may always emit "escalate" as well. The engine reads vocab
+  // for agent states only: on a tool or delegate state it is not read.
+  //
+  // The distinction from route matters. For an agent state, a signal OUTSIDE
+  // this set that the route does not name is a malfunction — the worker ended
+  // without a usable signal — and is sent back to the agent once, with the
+  // line it gave and what is wrong with it; still unusable, it becomes the
+  // state's "escalate". A signal INSIDE it but absent from route is
+  // deliberate egress: the state judged its own situation and chose to
+  // escalate, and retrying that would only loop the judgement. The signal of
+  // a tool or delegate state is never sent back: one the route does not name
+  // is unroutable.
+  repeated string vocab = 7;
+}
+
+// An agent turn.
+message AgentState {
+  // Number 3 was never given to a field. It stays free, so a later field
+  // cannot take it by accident.
+  reserved 3;
+
+  string agent_id = 1;
+
+  // What the seat is to do in this state. Sent on every turn of the state,
+  // after the line "Step <STATE>": a return to the state carries the
+  // instructions again, and then what came back. Interpolated with
+  // {loom_dir}, {loom_state}, {loom_message}, {loom_run} and the run's
+  // variables.
+  string instructions = 2;
+
+  // Optional session discriminator template, e.g. "{suite}". One role fanned
+  // across surfaces is several conversations, not one.
+  string session_key_suffix = 4;
+
+  // The seat of this run whose conversation this seat continues, by agent id:
+  // a test architect that thinks on from the creator's design. The spec says
+  // it, because which mind a seat carries is the loop's shape, not a word a
+  // seat emits. A run var "fork:<agent_id>" naming a session takes precedence.
+  string fork_of = 5;
+}
+
+// A tool invocation: work that needs no judgement.
+//
+// It goes through the host's ToolExecutor. The executor the hosts in this
+// repository give (orchestration.AgentTools) takes the tool, by its exact
+// registered name, from an agent the machine names, and runs it under that
+// agent's admission chain and permission checker. It is not the path of a
+// tool call a model makes: a call that needs a person's approval is refused
+// at once and does not wait for one.
+//
+// As a state's body it routes on the signal read from its output, as an
+// agent state does, or on whether the call succeeded (route_on). As an
+// edge's hook or next_tool it routes nothing.
+message ToolState {
+  // Tool name in the registry.
+  string tool = 1;
+
+  // Arguments, as text. Values interpolate against the run's own state, so a
+  // parameter can name whichever surface or task is active now. A tool gives
+  // params or args, not both.
+  map<string, string> params = 2;
+
+  // Arguments, with their types: a value is a string, a number, a boolean,
+  // null, a list or an object, and reaches the tool as that. A tool gives
+  // params or args, not both; the definition check refuses both.
+  //
+  // The engine resolves args once for each call.
+  //   - A string is interpolated as a params value is: {name} is replaced
+  //     with the run's value, in one reading.
+  //   - An object that has the key "$var" is a binding. It is replaced by
+  //     the value of the run variable that "$var" names (a reserved name
+  //     such as loom_message is allowed, and wins over a run variable of the
+  //     same name). The value is put in whole and is not read for
+  //     placeholders. "$as" gives its type: "string" (the default), "number",
+  //     "bool" (the text true or false), or "json" (the text parsed as JSON,
+  //     any JSON value). A binding takes "$var" and "$as" and no other key.
+  //   - Every other value passes through. A key is never interpolated.
+  //
+  // An object with a key that begins with "$" and that is not such a binding
+  // is refused by the definition check, at any depth, so an argument cannot
+  // have a literal key that begins with "$". The top level of args is the
+  // tool's parameters and cannot itself be a binding.
+  //
+  // When a binding names a variable the run does not have, or a value does
+  // not convert to the type, the call is not made. The tool did not run, so
+  // it did not fail: the state is a step that could not run, in both modes
+  // of route_on, and does not take the "error" route.
+  google.protobuf.Struct args = 3;
+
+  // The run variable that keeps this tool's output, for a tool state's body.
+  // After a call that succeeded, the engine writes the output text (what the
+  // state's result holds) to this variable, and then resolves the route, so
+  // a later state can name the output: "{rows}" in text, or {"$var": "rows"}
+  // in args. A call that failed writes nothing. Surrounding spaces of the
+  // name are removed.
+  //
+  // The definition check refuses a name that begins with "__" (the engine's
+  // own variables), a reserved parameter name (loom_dir, loom_state,
+  // loom_signal, loom_message, loom_run), a name that begins with "fork:" or
+  // "session:" (those seat an agent in a conversation), and a name that is
+  // only spaces. It refuses output_var on an edge's hook and on a next_tool.
+  //
+  // An output larger than 64 KiB (orchestration.MaxOutputVarBytes) is not
+  // stored and not cut: the state stops, with the size and the bound in the
+  // message. The tool ran and succeeded, so that is not a call that failed:
+  // the state is a step that could not run, in both modes of route_on, and
+  // does not take the "error" route. The write is the engine's: like a tool
+  // state's own "vars", it can replace a variable the run was started with.
+  string output_var = 4;
+
+  // What a tool state's body routes on. Unspecified is the signal. A value
+  // on an edge's hook or on a next_tool is refused by the definition check.
+  ToolRouteOn route_on = 5;
+}
+
+// What a tool state routes on (ToolState.route_on).
+enum ToolRouteOn {
+  // The signal: the same as TOOL_ROUTE_ON_SIGNAL.
+  TOOL_ROUTE_ON_UNSPECIFIED = 0;
+
+  // The signal read from the tool's output: its last line, or the "signal"
+  // field of a JSON object that ends it. The "vars" of that object set run
+  // variables. A word the route does not name is unroutable, and a call
+  // that failed is a step that could not run.
+  TOOL_ROUTE_ON_SIGNAL = 1;
+
+  // Whether the call succeeded. The route has "ok", may have "error" and has
+  // no other key (the definition check refuses one). A call that succeeded
+  // takes "ok"; a tool that ran and failed takes "error" when the route has
+  // it. The output is data: the engine does not read it for a signal, and a
+  // "vars" object in it sets no run variable. It is the whole message of the
+  // next state, and output_var keeps it.
+  TOOL_ROUTE_ON_STATUS = 2;
+}
+
+// Delegate to another workflow.
+//
+// One child or a hundred is the same step: a single child is a set of one.
+// Building the single case on its own is what hides the questions a set asks —
+// which items are in play, where each runs, what each may spend, and what they
+// all finished as — and every one of those is the parent's own state, not
+// something a tool could answer.
+//
+// Delegation is re-enterable. A child of a list that is already at its
+// terminal is not run again, so a second round costs only what actually moved,
+// and a parent resumed after a park does not redo its finished children. A
+// single child (no items_key) that a route enters is run again each time.
+message DelegateState {
+  // Number 6 was never given to a field. It stays free, so a later field
+  // cannot take it by accident.
+  reserved 6;
+
+  // The workflow each child runs, written into the state. A state gives this
+  // or workflow_name.
+  WorkflowPattern workflow = 1;
+
+  // The workflow each child runs, by name. The engine asks its host for the
+  // workflow of that name each time the state is entered, so the child that
+  // runs is the one defined then.
+  string workflow_name = 9;
+
+  // The field of a state's JSON signal object that names what to delegate
+  // over: a list of items separated by commas or new lines, or a JSON array of
+  // item names and {"item": …, "dir": …} entries when each child works
+  // somewhere of its own. The list is kept for every delegate state that
+  // gives this field name, whichever agent or tool state wrote it. A new list
+  // is a fresh walk; a re-entry without one continues the walk in progress.
+  // Empty delegates once.
+  string items_key = 2;
+
+  // Each child's directory, relative to the parent's. "{item}" interpolates.
+  // Empty runs the child in the parent's own directory.
+  string dir_template = 3;
+
+  // How many children run at once. 0 = at most 8 at a time (the engine's
+  // DefaultMaxParallelChildren): the list is often a model's words, so its
+  // length is not bounded. The children past the limit wait, in list order.
+  int32 max_parallel = 4;
+
+  // The least a child may be given. The parent's unspent balance is divided
+  // between the children that still have to run; below this floor the engine
+  // says so rather than starving a child into failing halfway.
+  double min_budget_usd = 5;
+
+  // How the children finished is not a field: it is the message handed to
+  // the state after this one, one "<item>=<terminal>" per line.
+
+  // What every child of this state is told beside what it inherits: the
+  // constants that make this delegation the particular one it is — which
+  // environment a verification proves, which suite. A child also always
+  // receives its own item as `item`.
+  map<string, string> vars = 7;
+
+  // Walk the list one entry at a time and end after each: the signal is
+  // "stepped" when the entry ended done, with that entry's outcome as the
+  // message, and re-entering the state runs the next entry. An entry that
+  // ended any other way gives that terminal as the signal, or "escalated"
+  // when the state does not route it. When nothing is left the state ends
+  // "fanned". A serial list whose every entry is judged by the state after it.
+  bool step = 8;
+
+  // Names of the parent's variables that every child of this state is handed
+  // as the parent holds them when the child starts: where the work lives,
+  // which unit it is. A child always receives what its parent's own run was
+  // started with; a name listed here is also taken from what the parent's
+  // states have set since, and that value wins. A name the parent does not
+  // hold is skipped. The engine's own notes (names that begin "__") are never
+  // handed down. Empty hands down nothing the parent set.
+  repeated string inherit = 10;
+}
+
+// An edge. Deterministic work fires before the move; the destination may be a
+// named state or computed by the host.
+message Transition {
+  oneof target {
+    // A state name in StateMachinePattern.states.
+    string next_state = 1;
+
+    // A tool that computes the destination from run state — walking a task
+    // DAG, bounded replans, aggregation. Its signal is the next state's name,
+    // validated against states before the move: deterministic is not trusted.
+    ToolState next_tool = 2;
+  }
+
+  // Conversations to drop from memory on this edge. Each name is one
+  // conversation of this run, "<run>-<name>", matched whole: an agent id, or
+  // an agent id and its session_key_suffix ("tester-{suite}" is interpolated
+  // with {loom_dir} and the run's variables). "*" drops every conversation
+  // this run opened for its own seats. A name no seat holds is ignored.
+  //
+  // Dismissal does not reset a conversation's context. The conversation
+  // leaves memory; its history stays in storage, and the seat's next turn
+  // loads it and continues it. Dismissal therefore does not bound how much a
+  // conversation holds. What bounds the context an agent sends is the agent's
+  // own in-loop fold of its context (memory_compression), which runs inside
+  // the agent's turn whatever the workflow does.
+  repeated string dismiss = 3;
+
+  // Side effect fired before the move, as a tool call.
+  ToolState hook = 4;
+
+  // Write a checkpoint on this edge. The engine's own, not a tool. The engine
+  // hands it to a host that keeps edge checkpoints
+  // (orchestration.CheckpointObserver); with no such host nothing is kept.
+  // It is written once the edge is walked, after its dismissals and its hook,
+  // and before the state it enters runs. It stands at that state and holds
+  // the words and the list the state is entered with. A session the edge
+  // dismissed is still in storage, where a resumed run finds it.
+  bool checkpoint = 5;
+
+  // Where the child loop of the state this edge enters takes up, when that
+  // child ran to done before: the step named here, which runs its last child
+  // again. A delivered piece of work sent back is taken up at its proof, not
+  // walked again from its first step.
+  string enter = 6;
+}
+
+// Why a run suspended. Every value is a place a human or supervising agent
+// takes over; none of them is a failure.
+enum SuspendReason {
+  SUSPEND_REASON_UNSPECIFIED = 0;
+
+  // A state's hitl_gate fired.
+  SUSPEND_REASON_GATE = 1;
+
+  // The state emitted a signal its route does not contain.
+  SUSPEND_REASON_UNROUTABLE = 2;
+
+  // Cumulative cost passed max_cost_usd.
+  SUSPEND_REASON_COST_CAP = 3;
+
+  // One loopback state's count of entries reached max_transitions, or the
+  // walk made ten times max_transitions moves since it started or resumed.
+  SUSPEND_REASON_MAX_TRANSITIONS = 4;
+
+  // A nested pattern suspended; see nested_checkpoint.
+  SUSPEND_REASON_NESTED = 5;
+
+  // A signal the machine declares as bubbling was emitted inside a nested run.
+  // It parks unconditionally and rises to the scope that started the run.
+  SUSPEND_REASON_BUBBLED = 6;
+
+  // A state's body could not run to a signal: the model could not be reached,
+  // a tool failed, a credential expired. In a machine with a manager
+  // (logic_seat) here or above, the failure is the step's escalation and is
+  // routed; the run parks with this reason when there is no manager, and for
+  // the manager's own step. The walk stops AT that state with everything
+  // before it kept, and `error` says what happened. Approving re-enters the
+  // state; nothing earlier is paid for again.
+  SUSPEND_REASON_ERROR = 7;
+}
+
+// Reserved parameter names the engine supplies to every tool call a state
+// machine makes (a tool state, an edge hook, a next_tool), through the host's
+// ToolExecutor, so a tool knows where it is running and what the previous
+// state handed it.
+//
+//   loom_dir      the run's working directory
+//   loom_state    the state being run, or left
+//   loom_signal   on an edge, the signal that selected it; empty for a tool
+//                 state's own call
+//   loom_message  for a tool state, the message the state was entered with;
+//                 on an edge, the whole output of the state the edge leaves
+//   loom_run      the id of the run the state belongs to
+//
+// The same names are placeholders in text the engine interpolates, as
+// "{loom_dir}". Not every name is read everywhere: an agent state's
+// instructions read {loom_dir}, {loom_state}, {loom_message} and {loom_run};
+// agent_dir reads {loom_dir} and {loom_run}; session_key_suffix and dismiss
+// read {loom_dir}; a delegate state's vars read {loom_run}; a tool call's
+// params read all five.

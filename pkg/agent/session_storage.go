@@ -155,6 +155,73 @@ type SessionRowCreator interface {
 	CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error)
 }
 
+// AtomicSessionWriter is the optional operation a store offers to make
+// several session writes one transaction. WriteAtomically calls write once,
+// on the calling goroutine. It commits what write wrote when write returns
+// nil. It rolls all of it back when write returns an error, which it then
+// returns, when write panics, and when the store is lost before the commit.
+// Nothing that write wrote is visible to another caller before the commit.
+//
+// Agent.ForkSession uses it to claim the fork's id and copy the parent's
+// rows and folds as one unit, so a fork that fails part way leaves no row
+// and its id free. A store without it keeps the separate writes and removes
+// a failed fork with DeleteSession.
+//
+// Inside write, and with the ctx write is given, CreateSessionIfAbsent,
+// SaveSession, SaveMessage and FoldMessages belong to the transaction. No
+// other operation is part of the contract, and write must not call one: the
+// SQLite store holds its lock for the transaction, so an operation that
+// takes the lock would wait for itself. The ctx is not for use after write
+// returns or on another goroutine.
+//
+// The transaction belongs to the store that opened it, and only that store
+// joins it. Another store that write hands the ctx to is not part of it,
+// also when it is on the same database. loom's Postgres store joins by
+// store and not by connection pool, and its SQLite store by store too: a
+// HITL, event-log or task write made with the ctx is a transaction of its
+// own. It commits by itself, it does not see the rows write has written,
+// and the rollback of this transaction does not undo it. So write must not
+// pass the ctx to another store and expect one unit.
+//
+// On loom's SQLite store the lock is held for all of write, so every session
+// read and write on that store waits until a fork ends. The transaction
+// also holds the write lock of the database file, from its first write (a
+// fork's first statement, the claim of the id) until it ends. loom's SQLite
+// backend (pkg/storage/backend) opens the event log, which holds the
+// session lease, and the task, checkpoint and graph memory stores on the
+// same file, each on a connection of its own with a busy timeout of 5 s. A
+// write of any of them waits for the fork, and fails with "database is
+// locked" when the fork holds the lock for more than 5 s. So while such a
+// fork runs, a new turn of another session that the agent holds in memory
+// fails when it takes its lease ("taking the session lease: acquire session
+// lease: database is locked"). A turn that reads its session from the store
+// first waits for the fork in that read. A read on the other connections
+// does not wait: the file is in WAL mode.
+//
+// In this repository only the state machine engine forks
+// (orchestration.StateMachineExecutor): on the first turn of an agent state
+// in a run, when the state's spec names a parent (fork_of) or a run variable
+// fork:<agent> names one, and that conversation exists. No host in this
+// repository sets the variable, and no example workflow sets fork_of.
+//
+// Measured on
+// 2026-12-02 (a SQLite file, no race detector, rows of about 0.6 KiB, an
+// Apple M4 Pro laptop that ran other work at the time): a fork of a 500-row
+// parent held the lock for about 0.3 s (0.25 s to 0.41 s), and a fork of a
+// 5,000-row parent with no fold for about 3 s (2.9 s to 3.3 s). A reader of
+// another session waited that long. A parent with a fold costs more: the
+// fork folds the same rows, each folded row is an update of messages, and
+// the update trigger of the search index (messages_fts5_update) scans that
+// index for each one. A 5,000-row parent with 936 folded rows held the lock
+// for 4.3 s to 6.2 s in a database with only the parent in it, and for
+// 12.5 s to 13.2 s in a database with 35,000 other rows. loom's Postgres
+// store takes no store lock; its transaction holds one connection.
+//
+// loom's SQLite and Postgres stores implement it; use a type assertion.
+type AtomicSessionWriter interface {
+	WriteAtomically(ctx context.Context, write func(ctx context.Context) error) error
+}
+
 // ErrSessionNotFound is the error a SessionStorage wraps when LoadSession
 // finds no session with the id for the caller. Memory.GetOrCreateSession
 // takes it as a new session and logs nothing. Any other load error is checked
@@ -209,6 +276,30 @@ type SoftDeleteStorage interface {
 	PurgeDeleted(ctx context.Context, graceInterval string) error
 }
 
+// The two interfaces below are optional, like SoftDeleteStorage: a
+// SessionStorage may implement either, and a feature that needs one checks
+// for it with a type assertion. loom's own stores implement both. A store
+// that does not still serves every turn; only that feature is unavailable.
+
+// RunAttribution binds sessions to the workflow run that created them, so the
+// cost of a run is a sum over its sessions. The state-machine executor stamps
+// each session it opens (Agent.StampSessionRunID).
+type RunAttribution interface {
+	// StampRunID binds a session to the run that created it, once. A caller
+	// that stamps twice with different values keeps the first (the write
+	// requires an empty run_id). Empty runID is a no-op.
+	StampRunID(ctx context.Context, sessionID, runID string) error
+	// SessionsInRun returns every session StampRunID bound to runID. Empty
+	// for a runID no session was stamped with.
+	SessionsInRun(ctx context.Context, runID string) ([]string, error)
+}
+
+// ToolHistory reads back what a session's tools did: which, how long, how much
+// came back, and what failed, oldest first.
+type ToolHistory interface {
+	ToolExecutions(ctx context.Context, sessionID string) ([]ToolRecord, error)
+}
+
 // Rewinder removes exchanges that should not have happened. Distinct from
 // relief, which shrinks what a turn costs while keeping it in the history.
 type Rewinder interface {
@@ -224,6 +315,8 @@ type Rewinder interface {
 var _ SessionStorage = (*SessionStore)(nil)
 
 var _ Rewinder = (*SessionStore)(nil)
+var _ RunAttribution = (*SessionStore)(nil)
+var _ ToolHistory = (*SessionStore)(nil)
 
 // warnOnce logs msg the first time key is seen in this process.
 func warnOnce(key, msg string, fields ...zap.Field) {

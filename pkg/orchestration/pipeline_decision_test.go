@@ -52,9 +52,10 @@ func stageValidationRigOutput(t *testing.T, dec decision.Decider, store decision
 	t.Helper()
 	validator := newLvlMockLLM(lvlFrontierProvider, lvlFrontierModel, 0, validatorReply)
 	orch := NewOrchestrator(Config{
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
-		LLMProvider: validator,
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		LLMProvider:   validator,
 	})
 	worker := newLvlMockLLM(lvlLowProvider, lvlLowModel, 0, output)
 	cfg := agent.DefaultConfig()
@@ -257,7 +258,7 @@ func TestStageValidationDecision_ValidatorErrorStillRecordsTheLiveAnswer(t *test
 	t.Parallel()
 	dec := decisionmock.New().AnswerNoul(sites.QOutputValid, 0.55) // below the band: the validator decides
 	store := &memShadowStore{}
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), LLMProvider: failingLLM{}})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer(), LLMProvider: failingLLM{}})
 	cfg := agent.DefaultConfig()
 	cfg.PatternConfig = agent.DefaultPatternConfig()
 	cfg.PatternConfig.UseLLMClassifier = false

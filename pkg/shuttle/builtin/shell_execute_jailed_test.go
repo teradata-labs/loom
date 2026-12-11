@@ -177,6 +177,23 @@ func TestJailedShell_Refusals(t *testing.T) {
 	assert.NotNil(t, res.Data.(map[string]interface{})["jail"])
 }
 
+// Jailed mode runs one command per call, because the command policy and a
+// person's approval cover one command. A batch is refused before anything
+// runs, and the refusal says how to send the commands instead.
+func TestJailedShell_RefusesABatch(t *testing.T) {
+	f := newJailedFixture(t)
+	marker := filepath.Join(f.scratch, "batch-ran.txt")
+	res, err := f.tool.Execute(f.ctx, map[string]interface{}{
+		"commands": []interface{}{"echo one > " + marker, "echo two"},
+	})
+	require.NoError(t, err, "a refusal is a result, not an error")
+	require.NotNil(t, res.Error, "a batch in jailed mode must be refused")
+	assert.Equal(t, "INVALID_PARAMS", res.Error.Code, "the refusal code")
+	assert.Contains(t, res.Error.Message, "jailed mode", "the refusal must say why")
+	assert.NotEmpty(t, res.Error.Suggestion, "the refusal must say what to do instead")
+	assert.NoFileExists(t, marker, "no command of a refused batch may run")
+}
+
 // The whole path: command-policy hook, a person's approval, the jail.
 func TestJailedShell_ThroughTheHookAndApproval(t *testing.T) {
 	f := newJailedFixture(t)

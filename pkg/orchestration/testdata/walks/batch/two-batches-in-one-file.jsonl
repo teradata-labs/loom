@@ -1,0 +1,5 @@
+{"from":"LIST","signal":"listed","hook":"item=first","to":"WORK"}
+{"from":"WORK","signal":"finished","to":"CHECK"}
+{"from":"CHECK","signal":"accepted","hook":"item=commit","via":"next-item","to":"SUMMARIZE"}
+{"from":"SUMMARIZE","signal":"summarized","checkpoint":true,"to":"DONE","ends":true}
+{"from":"LIST","signal":"empty","to":"DONE","ends":true}

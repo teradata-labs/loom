@@ -257,6 +257,35 @@ func TestLuaHost_NeverBlocksOnAHuman(t *testing.T) {
 	}
 }
 
+// A nested call is reported as approval_required only when the chain answered
+// a request for an approval from the call's own grant (shuttle.AskGrant.Used).
+// A hook's Deny at execution, after Preflight allowed the call, stays a deny
+// with the hook's reason, also when the reason is the text of the grant's
+// deny reason. Before, the bridge looked for that text in the message and
+// told the script to call the tool directly so the user could approve it.
+func TestLuaHost_ALateDenyIsNotReportedAsAnApprovalRequest(t *testing.T) {
+	quoted := "policy: " + luaLateAskReason
+	hook := &luaRecordingHook{evaluate: func(_ shuttle.AdmissionRequest, n int) (shuttle.Decision, bool) {
+		if n%2 == 0 { // the second evaluation of each call is Admit's
+			return shuttle.Decision{Kind: shuttle.Deny, Reason: quoted}, true
+		}
+		return shuttle.Decision{Kind: shuttle.Allow}, true
+	}}
+	risky := &luaTestTool{name: "risky"}
+	ag := newLuaTestAgent(t, shuttle.NewChain([]shuttle.Hook{hook}, nil, nil), risky)
+	h := newTestHost(t, ag, luaCtx([]string{"risky"}), LuaHostOptions{})
+
+	res, err := h.CallTool(context.Background(), "risky", nil)
+
+	require.NoError(t, err, "a refusal is a result, not an error")
+	require.False(t, res.OK, "the call is refused")
+	require.NotNil(t, res.Error, "a refusal says why")
+	assert.Equal(t, luasandbox.CodePermissionDenied, res.Error.Code, "a deny keeps its code")
+	assert.Equal(t, quoted, res.Error.Message, "and the hook's reason")
+	assert.Equal(t, "deny", res.Decision, "the ledger records a deny")
+	assert.EqualValues(t, 0, risky.runs.Load(), "the tool body must not run")
+}
+
 // I5: unknown names never register tools.
 func TestLuaHost_UnknownNamesNeverRegisterTools(t *testing.T) {
 	ag := newLuaTestAgent(t, shuttle.NewChain([]shuttle.Hook{&luaRecordingHook{}}, nil, nil), &luaTestTool{name: "known"})

@@ -91,4 +91,7 @@ Retry agent output that fails a schema or format check, with feedback in the ret
 **[Capability Leveling →](reference/workflow-leveling/)**
 Escalate a weak model's failed stage output up a ladder of stronger models.
 
+**[State Machine Workflows →](reference/workflow-state-machine/)**
+The `state-machine` pattern: states, signals, routes, the manager seat, parks and resume.
+
 **[All Reference Docs →](reference/)**

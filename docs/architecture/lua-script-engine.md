@@ -277,7 +277,10 @@ Go stops at the first entry that cannot fit and charges CPU per entry visited, s
   returns `permission_denied`, so a script neither inherits an approval nor waits for a
   human. The call then runs through `ExecuteWithTool` under a deny grant, so a hook that
   answers `Ask` only at execution time (state changed since `Preflight`) is resolved at
-  once from the grant instead of reaching the blocking resolver. That deny grant is the
+  once from the grant instead of reaching the blocking resolver. The bridge then asks the
+  grant whether the chain used it (`shuttle.AskGrant.Used`) and reports
+  `approval_required`; it does not read the text of the refusal, so a hook's `Deny` and a
+  tool's own `permission_denied` result stay a deny. That deny grant is the
   only `AskGrant` the bridge installs. A script runner must never expose
   `shuttle.ContextWithAskGrant`, or any other way to build an approved grant, to script
   code: an approved grant on a nested call's context lifts every `Ask` the chain returns

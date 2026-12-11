@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,15 +44,21 @@ func TestShellExecuteTool_InputSchema(t *testing.T) {
 	require.NotNil(t, schema)
 
 	// Check required fields
-	assert.Contains(t, schema.Required, "command")
+	assert.Empty(t, schema.Required, "either command or commands; neither is required alone")
 
 	// Check properties exist
 	assert.NotNil(t, schema.Properties["command"])
+	assert.NotNil(t, schema.Properties["commands"])
 	assert.NotNil(t, schema.Properties["working_dir"])
 	assert.NotNil(t, schema.Properties["env"])
-	assert.NotNil(t, schema.Properties["timeout_seconds"])
 	assert.NotNil(t, schema.Properties["shell"])
 	assert.NotNil(t, schema.Properties["max_output_bytes"])
+
+	// timeout_seconds is read by the code, so it is in the schema, as on main.
+	assert.NotNil(t, schema.Properties["timeout_seconds"])
+	// stop_on_error is gone with sequential batches — dependent steps chain
+	// with && inside one command.
+	assert.Nil(t, schema.Properties["stop_on_error"])
 }
 
 func TestShellExecuteTool_Execute(t *testing.T) {
@@ -744,6 +752,306 @@ func TestShellOutputCompaction(t *testing.T) {
 	}
 }
 
+// TestCompactOutput is the table of the one function that bounds a captured
+// stream, for a single command and for a batch section.
+func TestCompactOutput(t *testing.T) {
+	cases := []struct {
+		name       string
+		head, tail string
+		dropped    int64
+		limit      int
+		want       string
+		wantElided string
+	}{
+		{name: "fits", head: "abc", limit: 10, want: "abc"},
+		{name: "exactly the limit", head: "0123456789", limit: 10, want: "0123456789"},
+		{name: "over the limit, all captured", head: "0123456789ABCDEF", limit: 9,
+			want: "012", wantElided: "[... 7 bytes elided"},
+		{name: "capture dropped the middle", head: "0123456789", tail: "abcdefghij", dropped: 100, limit: 9,
+			want: "012", wantElided: "[... 111 bytes elided"},
+		{name: "a rune is not cut", head: "ééééé", tail: "€€€€€", dropped: 5, limit: 9,
+			want: "é", wantElided: "bytes elided"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := compactOutput(tc.head, tc.tail, tc.dropped, tc.limit, "")
+			assert.True(t, utf8.ValidString(got), "the result must be valid UTF-8: %q", got)
+			assert.True(t, strings.HasPrefix(got, tc.want), "the start is kept: %q", got)
+			if tc.wantElided == "" {
+				assert.Equal(t, tc.want, got, "text that fits is returned whole")
+				return
+			}
+			assert.Contains(t, got, tc.wantElided, "the notice states the bytes left out")
+			end := tc.tail
+			if end == "" {
+				end = tc.head
+			}
+			last, _ := utf8.DecodeLastRuneInString(end)
+			assert.True(t, strings.HasSuffix(got, string(last)), "the end is kept: %q", got)
+		})
+	}
+}
+
+// FuzzCompactOutput checks the bound and the encoding for any input: the
+// result is valid UTF-8 when the input is, and its size is the limit plus the
+// notice at most.
+func FuzzCompactOutput(f *testing.F) {
+	f.Add("short", "", int64(0), 100)
+	f.Add(strings.Repeat("é€", 200), strings.Repeat("ü", 100), int64(7), 64)
+	f.Add("\x1b[31mred\x1b[0m", "tail", int64(1), 4)
+	f.Fuzz(func(t *testing.T, head, tail string, dropped int64, limit int) {
+		// A limit of 0 means no limit; it is not a case of the bound.
+		if limit <= 0 || limit > 1<<16 || dropped < 0 {
+			t.Skip()
+		}
+		got := compactOutput(head, tail, dropped, limit, "")
+		if utf8.ValidString(head) && utf8.ValidString(tail) && !utf8.ValidString(got) {
+			t.Fatalf("valid input gave invalid UTF-8: %q", got)
+		}
+		whole := ansiEscape.ReplaceAllString(head, "") + ansiEscape.ReplaceAllString(tail, "")
+		if dropped == 0 && len(whole) <= limit && got != whole {
+			t.Fatalf("text that fits was changed: %q -> %q", whole, got)
+		}
+		// The notice has a count of at most 20 digits.
+		if len(got) > limit+len(elidedNotice)+20 {
+			t.Fatalf("result of %d bytes is over the limit %d plus the notice", len(got), limit)
+		}
+	})
+}
+
+// TestShellExecute_BatchSections — several commands in one call each run in
+// their OWN shell (so a cd applies only inside the command that issued it),
+// render as labelled sections in submission order, and a failing command is an
+// ERROR section while its siblings still run.
+func TestShellExecute_BatchSections(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash batch")
+	}
+	dir := t.TempDir()
+	tool := NewShellExecuteTool(dir)
+	tool.SetRestrictWrites(false)
+	// A batch renders a labelled section per command, and one command failing
+	// leaves the others untouched — they are independent shells, not a chain.
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"working_dir": dir,
+		"commands": []interface{}{
+			"echo first",
+			map[string]interface{}{"command": "echo second", "label": "labelled"},
+			"false",
+			"echo after-failure",
+		},
+	})
+	if err != nil || res == nil || !res.Success {
+		t.Fatalf("batch must run: err=%v res=%+v", err, res)
+	}
+	data, _ := res.Data.(map[string]interface{})
+	text, _ := data["result"].(string)
+	for _, want := range []string{"== command 1 ==\nfirst", "== labelled ==\nsecond", "== command 3 ==\nERROR: exit 1", "== command 4 ==\nafter-failure"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in:\n%s", want, text)
+		}
+	}
+	if data["failed"] != 1 {
+		t.Fatalf("one failure expected, got %v", data["failed"])
+	}
+
+	// Each command is its own shell: a cd in one is not visible to another.
+	// Dependent steps are expressed by chaining inside a single command.
+	res, _ = tool.Execute(context.Background(), map[string]interface{}{
+		"working_dir": dir,
+		"commands": []interface{}{
+			"mkdir -p sub && cd sub && pwd | xargs basename",
+			"pwd | xargs basename",
+		},
+	})
+	data, _ = res.Data.(map[string]interface{})
+	text, _ = data["result"].(string)
+	if !strings.Contains(text, "== command 1 ==\nsub") {
+		t.Fatalf("a cd chained inside one command must apply to that command:\n%s", text)
+	}
+	if strings.Contains(text, "== command 2 ==\nsub") {
+		t.Fatalf("a cd must NOT leak into a sibling command:\n%s", text)
+	}
+}
+
+// Commands in a batch run at the same time, so a batch costs about as long as
+// its slowest command rather than the sum. This is what keeps a batch inside
+// the conversation-cache lifetime.
+func TestShellExecute_BatchRunsInParallel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash batch")
+	}
+	dir := t.TempDir()
+	tool := NewShellExecuteTool(dir)
+	tool.SetRestrictWrites(false)
+	started := time.Now()
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"working_dir": dir,
+		"commands":    []interface{}{"sleep 2; echo a", "sleep 2; echo b", "sleep 2; echo c"},
+	})
+	elapsed := time.Since(started)
+	if err != nil || res == nil || !res.Success {
+		t.Fatalf("batch must run: err=%v res=%+v", err, res)
+	}
+	data, _ := res.Data.(map[string]interface{})
+	text, _ := data["result"].(string)
+	for _, want := range []string{"a", "b", "c"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("every command must still report: missing %q in:\n%s", want, text)
+		}
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("three 2s commands took %v — they ran in sequence, not in parallel", elapsed)
+	}
+}
+
+// Sections render in the order the caller listed them, whatever order the
+// commands actually finish in. Identical input must produce identical bytes, or
+// a cached prefix is invalidated on every call.
+func TestShellExecute_BatchRendersInSubmissionOrder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash batch")
+	}
+	dir := t.TempDir()
+	tool := NewShellExecuteTool(dir)
+	tool.SetRestrictWrites(false)
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"working_dir": dir,
+		"commands": []interface{}{
+			map[string]interface{}{"command": "sleep 2; echo slow", "label": "listed-first"},
+			map[string]interface{}{"command": "echo fast", "label": "listed-second"},
+		},
+	})
+	if err != nil || res == nil || !res.Success {
+		t.Fatalf("batch must run: err=%v res=%+v", err, res)
+	}
+	data, _ := res.Data.(map[string]interface{})
+	text, _ := data["result"].(string)
+	first := strings.Index(text, "== listed-first ==")
+	second := strings.Index(text, "== listed-second ==")
+	if first < 0 || second < 0 {
+		t.Fatalf("both sections must render:\n%s", text)
+	}
+	if first > second {
+		t.Fatalf("the command listed first must render first even though it finished last:\n%s", text)
+	}
+}
+
+// A batch is capped at batchMaxCommands. Commands past the cap simply do not
+// run, and the model reads that off the sections it gets back.
+func TestShellExecute_BatchCapsCommandCount(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash batch")
+	}
+	dir := t.TempDir()
+	tool := NewShellExecuteTool(dir)
+	tool.SetRestrictWrites(false)
+	var cmds []interface{}
+	for i := 1; i <= batchMaxCommands+3; i++ {
+		cmds = append(cmds, fmt.Sprintf("echo cmd%d", i))
+	}
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"working_dir": dir, "commands": cmds,
+	})
+	if err != nil || res == nil || !res.Success {
+		t.Fatalf("batch must run: err=%v res=%+v", err, res)
+	}
+	data, _ := res.Data.(map[string]interface{})
+	if data["commands"] != batchMaxCommands {
+		t.Fatalf("expected %d commands to run, got %v", batchMaxCommands, data["commands"])
+	}
+	text, _ := data["result"].(string)
+	if !strings.Contains(text, fmt.Sprintf("cmd%d", batchMaxCommands)) {
+		t.Fatalf("command %d must run:\n%s", batchMaxCommands, text)
+	}
+	if strings.Contains(text, fmt.Sprintf("cmd%d", batchMaxCommands+1)) {
+		t.Fatalf("command %d is past the cap and must not run:\n%s", batchMaxCommands+1, text)
+	}
+}
+
+// A single command that times out must come back with the advice the model can
+// act on, in the rendered payload. Error.Message and Error.Suggestion are not
+// part of the rendered tool result, so a payload carrying only timed_out=true
+// tells the model nothing and it abandons the step instead of narrowing it.
+func TestShellExecute_SingleCommandTimeoutCarriesAdviceAndPartialOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash timeout")
+	}
+	dir := t.TempDir()
+	tool := NewShellExecuteTool(dir)
+	tool.SetRestrictWrites(false)
+
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"working_dir":     dir,
+		"command":         "echo produced-before-the-kill; sleep 30",
+		"timeout_seconds": float64(2),
+	})
+	if err != nil {
+		t.Fatalf("a timeout is a result, not a transport error: %v", err)
+	}
+	data, _ := res.Data.(map[string]interface{})
+	if to, _ := data["timed_out"].(bool); !to {
+		t.Fatalf("the command must be reported as timed out: %+v", data)
+	}
+	text, _ := data["result"].(string)
+	if !strings.Contains(text, "TIMED OUT after 2s") {
+		t.Fatalf("the advice must state the budget that actually applied, not a constant:\n%s", text)
+	}
+	if !strings.Contains(text, "Split it into smaller steps") {
+		t.Fatalf("splitting must be offered before raising the limit:\n%s", text)
+	}
+	if !strings.Contains(text, "produced-before-the-kill") {
+		t.Fatalf("output produced before the kill must survive:\n%s", text)
+	}
+}
+
+// The batch path states its own per-command budget, so the two paths never
+// disagree about which limit was hit.
+func TestShellExecute_BatchTimeoutStatesPerCommandBudget(t *testing.T) {
+	if !strings.Contains(timedOutAdvice(perCommandTimeoutSecs), "TIMED OUT after 270s") {
+		t.Fatalf("batch advice must name the per-command budget: %s", timedOutAdvice(perCommandTimeoutSecs))
+	}
+}
+
+// A placed shell (NewPlacedShellExecuteTool) starts its commands in its own
+// directory, whatever LOOM_SANDBOX_DIR says: the sandbox is one value for the
+// process, and where one agent's commands start is that agent's own. A
+// relative working_dir resolves against it. A shell that is not placed starts
+// in the sandbox, built with a directory or with none.
+func TestShellExecuteTool_APlacedShellStartsInItsOwnDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pwd")
+	}
+	sandbox, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	own := filepath.Join(sandbox, "units", "u-1")
+	require.NoError(t, os.MkdirAll(filepath.Join(own, "repo"), 0o755))
+	t.Setenv("LOOM_SANDBOX_DIR", sandbox)
+
+	pwd := func(tool *ShellExecuteTool, params map[string]interface{}) string {
+		params["command"] = "pwd -P"
+		res, err := tool.Execute(context.Background(), params)
+		require.NoError(t, err)
+		require.True(t, res.Success, "%+v", res.Error)
+		return strings.TrimSpace(res.Data.(map[string]interface{})["stdout"].(string))
+	}
+
+	assert.Equal(t, own, pwd(NewPlacedShellExecuteTool(own), map[string]interface{}{}),
+		"a placed shell started somewhere other than its own directory")
+	assert.Equal(t, filepath.Join(own, "repo"), pwd(NewPlacedShellExecuteTool(own), map[string]interface{}{"working_dir": "repo"}),
+		"a relative working_dir did not resolve against the shell's own directory")
+	assert.Equal(t, sandbox, pwd(NewShellExecuteTool(""), map[string]interface{}{}),
+		"an unplaced shell did not start in the sandbox")
+	assert.Equal(t, sandbox, pwd(NewShellExecuteTool(own), map[string]interface{}{}),
+		"a shell built with a directory by the plain constructor did not start in the sandbox")
+
+	// Placed in a relative directory, it is that directory as seen from where
+	// the tool was built.
+	t.Chdir(sandbox)
+	assert.Equal(t, own, pwd(NewPlacedShellExecuteTool(filepath.Join("units", "u-1")), map[string]interface{}{}),
+		"a shell built with a relative directory started somewhere else")
+}
+
 // Containment is tested on whole path segments: a sibling directory whose name
 // merely starts the same way is outside, not inside.
 func TestPathWithinRejectsSiblingPrefix(t *testing.T) {
@@ -766,5 +1074,66 @@ func TestPathWithinRejectsSiblingPrefix(t *testing.T) {
 		if got := pathWithin(tc.path, tc.dir); got != tc.want {
 			t.Errorf("pathWithin(%q, %q) = %v, want %v", tc.path, tc.dir, got, tc.want)
 		}
+	}
+}
+
+// One command's output reaching the cap leaves the others' sections whole: a
+// command that finished reports its exit, and a later command's output and
+// exit are its own — the budget is per command, not shared.
+func TestShellExecute_BatchOneCommandAtItsCapLeavesTheOthersWhole(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash batch")
+	}
+	dir := t.TempDir()
+	tool := NewShellExecuteTool(dir)
+	tool.SetRestrictWrites(false)
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"working_dir":      dir,
+		"max_output_bytes": float64(2000),
+		"commands": []interface{}{
+			"head -c 5000 /dev/zero | tr '\\0' 'a'; echo; echo one-done",
+			"echo second-ran",
+		},
+	})
+	if err != nil || res == nil {
+		t.Fatalf("batch must run: err=%v", err)
+	}
+	data, _ := res.Data.(map[string]interface{})
+	text, _ := data["result"].(string)
+	if strings.Contains(text, "did not finish") {
+		t.Fatalf("a command that finished is reported as not finishing:\n%s", text)
+	}
+	if !strings.Contains(text, "== command 2 ==\nsecond-ran") {
+		t.Fatalf("the second command's output was lost to the first's:\n%s", text)
+	}
+	if !strings.Contains(text, "bytes elided") {
+		t.Fatalf("the first command's cut is not stated:\n%s", text)
+	}
+	if data["failed"] != 0 {
+		t.Fatalf("no command failed, got failed=%v:\n%s", data["failed"], text)
+	}
+}
+
+// A command whose output is multi-byte text cut at its budget still renders
+// valid UTF-8: the replay's byte cut never reaches what is shown.
+func TestShellExecute_BatchCutKeepsTextValid(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash batch")
+	}
+	dir := t.TempDir()
+	tool := NewShellExecuteTool(dir)
+	tool.SetRestrictWrites(false)
+	res, _ := tool.Execute(context.Background(), map[string]interface{}{
+		"working_dir":      dir,
+		"max_output_bytes": float64(1500),
+		"commands":         []interface{}{"for i in $(seq 1 800); do printf 'é€'; done; echo", "echo after"},
+	})
+	data, _ := res.Data.(map[string]interface{})
+	text, _ := data["result"].(string)
+	if !utf8.ValidString(text) {
+		t.Fatalf("the rendered batch is not valid UTF-8")
+	}
+	if !strings.Contains(text, "== command 2 ==\nafter") {
+		t.Fatalf("the second command was lost:\n%s", text)
 	}
 }

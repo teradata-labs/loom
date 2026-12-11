@@ -10,6 +10,9 @@ package types
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -504,6 +507,13 @@ type Session struct {
 	// Context holds session-specific context (database, table, etc.)
 	Context map[string]interface{}
 
+	// Tasks is the session's working checklist. Never a Message — context
+	// relief cannot reach it by construction. Lazily created by the task_list
+	// tool's first create. A session store keeps it with the session row, in
+	// the stored context (StoredContext, RestoreStoredContext), so a second
+	// agent object or a restarted process loads the same list.
+	Tasks *TaskList
+
 	// CreatedAt is when the session was created
 	CreatedAt time.Time
 
@@ -515,6 +525,12 @@ type Session struct {
 
 	// TotalTokens is the accumulated token usage
 	TotalTokens int
+
+	// RunID names the loop run this session was created for — the phase-
+	// agent sessions of a run all share the same value. Empty for sessions
+	// created directly by a person or by a non-loop caller. This is what
+	// turns "cost of loop R" into a SUM(messages) JOIN sessions on run_id.
+	RunID string
 }
 
 // SegmentedMemoryInterface defines the interface for segmented memory.
@@ -592,6 +608,54 @@ func (s *Session) GetMessages() []Message {
 	messages := make([]Message, len(s.Messages))
 	copy(messages, s.Messages)
 	return messages
+}
+
+// taskListContextKey is the key of the task list in a session's stored
+// context. It exists only in what a store writes; Session.Context never
+// holds it.
+const taskListContextKey = "loom.task_list"
+
+// StoredContext is the context a session store writes with the session row:
+// a copy of Context, plus the task list when the session has one. A session
+// store calls it in SaveSession in place of reading Context, and calls
+// RestoreStoredContext after it loads the row. Context itself is not changed.
+func (s *Session) StoredContext() map[string]interface{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.Tasks == nil {
+		return s.Context
+	}
+	stored := make(map[string]interface{}, len(s.Context)+1)
+	for k, v := range s.Context {
+		stored[k] = v
+	}
+	stored[taskListContextKey] = s.Tasks.State()
+	return stored
+}
+
+// RestoreStoredContext takes what StoredContext added back out of a context
+// a session store has just loaded into Context: the task list goes to Tasks
+// and its key leaves Context, so an embedder sees the Context it wrote. A
+// session store calls it at the end of LoadSession. A stored task list that
+// cannot be read is an error; Context is then left as loaded.
+func (s *Session) RestoreStoredContext() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, ok := s.Context[taskListContextKey]
+	if !ok {
+		return nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("read the stored task list of session %s: %w", s.ID, err)
+	}
+	var state TaskListState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return fmt.Errorf("read the stored task list of session %s: %w", s.ID, err)
+	}
+	s.Tasks = TaskListFromState(state)
+	delete(s.Context, taskListContextKey)
+	return nil
 }
 
 // FindMessage returns the newest message, in the flat history, for which match
@@ -686,6 +750,13 @@ type HITLRequestInfo struct {
 type ProgressEvent struct {
 	// Stage is the current execution stage
 	Stage ExecutionStage
+
+	// RunID and State are the loop and the step whose seat the event comes
+	// from, when a loop's state machine ran it: the one place that knows
+	// both stamps them, the step closest to the work first. Empty for a turn
+	// no loop ran.
+	RunID string
+	State string
 
 	// Progress is the completion percentage (0-100)
 	Progress int32
@@ -871,4 +942,318 @@ func SafeUint(n int) uint {
 		return 0
 	}
 	return uint(n)
+}
+
+// TaskItem is one checklist entry. Title and Criteria are write-once: the
+// only mutations TaskList exposes are status transitions. A wrong criterion
+// is cancelled (with reason) and re-created — there is deliberately no edit,
+// so criteria can only enter the list from a fresh read of the task text.
+type TaskItem struct {
+	ID       int
+	Title    string
+	Criteria string
+	Contract string // output contract for data deliverables; write-once like Criteria
+	Status   string // "pending" | "in_progress" | "done" | "cancelled"
+	Reason   string // required when Status == "cancelled"
+	Summary  string // completion summary, recorded at the done transition
+	// Span turns, stamped by the harness at the in_progress / terminal
+	// transitions (0 = transition not seen). Not rendered to the model.
+	StartTurn int64
+	EndTurn   int64
+}
+
+// MaxTaskItems is the most items a task list keeps, finished (done or
+// cancelled) items included. The list is a model's writes and is stored with
+// the session row (in the stored context) on every save, so it has a bound.
+// When a Create would go past it, the oldest finished items are dropped to
+// make room. Create refuses a batch only when the unfinished items (pending
+// or in_progress) and the batch together are more than MaxTaskItems, so a
+// long-lived session can always go on creating tasks once it finishes some.
+const MaxTaskItems = 200
+
+// MaxTaskFieldBytes is the longest title, criteria, contract, summary or
+// reason a task list keeps, in bytes after trimming. Create and
+// UpdateWithSummary refuse a longer one. With MaxTaskItems it bounds the
+// stored list to about 200 × 5 × 8 KiB.
+const MaxTaskFieldBytes = 8 << 10
+
+// checkTaskField refuses a task field longer than MaxTaskFieldBytes. Create
+// and UpdateWithSummary call it; what names the item and the field.
+func checkTaskField(what, value string) error {
+	if n := len(strings.TrimSpace(value)); n > MaxTaskFieldBytes {
+		return fmt.Errorf("%s is %d bytes; a task field holds at most %d", what, n, MaxTaskFieldBytes)
+	}
+	return nil
+}
+
+// TaskList is the mu-guarded item set. Construct with NewTaskList.
+type TaskList struct {
+	mu     sync.Mutex
+	nextID int
+	items  []*TaskItem
+}
+
+// NewTaskList creates an empty list; IDs start at 1.
+func NewTaskList() *TaskList { return &TaskList{nextID: 1} }
+
+// TaskListState is a task list as a session store keeps it: every item, and
+// the id the next created item gets. Session.StoredContext writes it and
+// Session.RestoreStoredContext reads it back.
+type TaskListState struct {
+	NextID int        `json:"next_id"`
+	Items  []TaskItem `json:"items"`
+}
+
+// State returns a copy of the list for storage.
+func (tl *TaskList) State() TaskListState {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	state := TaskListState{NextID: tl.nextID, Items: make([]TaskItem, 0, len(tl.items))}
+	for _, it := range tl.items {
+		state.Items = append(state.Items, *it)
+	}
+	return state
+}
+
+// TaskListFromState rebuilds a list from what State returned. The next id is
+// never lower than one past the highest stored id, so a damaged NextID cannot
+// make two items share an id.
+func TaskListFromState(state TaskListState) *TaskList {
+	tl := &TaskList{nextID: 1, items: make([]*TaskItem, 0, len(state.Items))}
+	for i := range state.Items {
+		it := state.Items[i]
+		tl.items = append(tl.items, &it)
+		if it.ID >= tl.nextID {
+			tl.nextID = it.ID + 1
+		}
+	}
+	if state.NextID > tl.nextID {
+		tl.nextID = state.NextID
+	}
+	return tl
+}
+
+// Create appends items (status pending) and returns their assigned IDs.
+// Empty titles reject the whole batch — partial creation would leave the
+// model unsure which IDs exist. So does a field longer than
+// MaxTaskFieldBytes, and a batch that, with the unfinished items, is more
+// than MaxTaskItems. Past MaxTaskItems in all, the oldest finished items are
+// dropped (dropFinished); their ids are not given out again. Create is
+// CreateDropping without the ids of the dropped items.
+func (tl *TaskList) Create(items []TaskItem) ([]int, error) {
+	ids, _, err := tl.CreateDropping(items)
+	return ids, err
+}
+
+// CreateDropping is Create that also returns the ids of the finished items
+// it dropped to make room, oldest first (nil when it dropped none). The
+// task_list tool calls it, so it can log the drop and tell the model.
+func (tl *TaskList) CreateDropping(items []TaskItem) (ids []int, dropped []int, err error) {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	unfinished := 0
+	for _, it := range tl.items {
+		if !it.finished() {
+			unfinished++
+		}
+	}
+	if unfinished+len(items) > MaxTaskItems {
+		return nil, nil, fmt.Errorf("the list has %d unfinished items and the batch has %d; a task list holds at most %d unfinished — finish or cancel some first; nothing created",
+			unfinished, len(items), MaxTaskItems)
+	}
+	for i, it := range items {
+		if strings.TrimSpace(it.Title) == "" {
+			return nil, nil, fmt.Errorf("item %d has an empty title — nothing created", i+1)
+		}
+		for _, f := range []struct{ what, value string }{
+			{"title", it.Title}, {"criteria", it.Criteria}, {"contract", it.Contract},
+		} {
+			if err := checkTaskField(fmt.Sprintf("item %d's %s", i+1, f.what), f.value); err != nil {
+				return nil, nil, fmt.Errorf("%w — nothing created", err)
+			}
+		}
+	}
+	ids = make([]int, 0, len(items))
+	for _, it := range items {
+		tl.items = append(tl.items, &TaskItem{
+			ID:       tl.nextID,
+			Title:    strings.TrimSpace(it.Title),
+			Criteria: strings.TrimSpace(it.Criteria),
+			Contract: strings.TrimSpace(it.Contract),
+			Status:   "pending",
+		})
+		ids = append(ids, tl.nextID)
+		tl.nextID++
+	}
+	return ids, tl.dropFinished(), nil
+}
+
+// finished reports whether an item is done or cancelled.
+func (it *TaskItem) finished() bool {
+	return it.Status == "done" || it.Status == "cancelled"
+}
+
+// dropFinished drops the oldest finished items until the list holds at most
+// MaxTaskItems, and returns their ids, oldest first. CreateDropping calls it
+// with mu held, after the unfinished items and the batch were checked to
+// fit, so it always gets there.
+func (tl *TaskList) dropFinished() []int {
+	over := len(tl.items) - MaxTaskItems
+	if over <= 0 {
+		return nil
+	}
+	var dropped []int
+	kept := tl.items[:0]
+	for _, it := range tl.items {
+		if over > 0 && it.finished() {
+			over--
+			dropped = append(dropped, it.ID)
+			continue
+		}
+		kept = append(kept, it)
+	}
+	clear(tl.items[len(kept):])
+	tl.items = kept
+	return dropped
+}
+
+// Update transitions one item's status. cancelled requires a non-empty
+// reason. done and cancelled are terminal: further transitions are rejected
+// so a finished mark can never be silently reopened-and-lost.
+func (tl *TaskList) Update(id int, status, reason string) error {
+	return tl.UpdateWithSummary(id, status, reason, "", 0)
+}
+
+// UpdateWithSummary is Update carrying the done-transition's completion
+// summary and the current turn for span stamping. turn 0 leaves spans
+// unstamped (legacy callers).
+func (tl *TaskList) UpdateWithSummary(id int, status, reason, summary string, turn int64) error {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	var it *TaskItem
+	for _, x := range tl.items {
+		if x.ID == id {
+			it = x
+			break
+		}
+	}
+	if it == nil {
+		return fmt.Errorf("no task #%d", id)
+	}
+	if err := checkTaskField(fmt.Sprintf("#%d's reason", id), reason); err != nil {
+		return err
+	}
+	if err := checkTaskField(fmt.Sprintf("#%d's summary", id), summary); err != nil {
+		return err
+	}
+	switch status {
+	case "in_progress", "done":
+	case "cancelled":
+		if strings.TrimSpace(reason) == "" {
+			return fmt.Errorf("cancelling #%d requires a reason", id)
+		}
+	default:
+		return fmt.Errorf("status must be in_progress, done or cancelled; got %q", status)
+	}
+	if it.Status == "done" || it.Status == "cancelled" {
+		return fmt.Errorf("#%d is %s — terminal; create a new task instead", id, it.Status)
+	}
+	it.Status = status
+	it.Reason = strings.TrimSpace(reason)
+	if strings.TrimSpace(summary) != "" {
+		it.Summary = strings.TrimSpace(summary)
+	}
+	if turn > 0 {
+		switch status {
+		case "in_progress":
+			if it.StartTurn == 0 {
+				it.StartTurn = turn
+			}
+		case "done", "cancelled":
+			it.EndTurn = turn
+		}
+	}
+	return nil
+}
+
+// Item returns a copy of the entry with the given id, if it exists. Read-only
+// view for callers that react to transitions (the span-fold hook).
+func (tl *TaskList) Item(id int) (TaskItem, bool) {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	for _, it := range tl.items {
+		if it.ID == id {
+			return *it, true
+		}
+	}
+	return TaskItem{}, false
+}
+
+// Open reports whether any item is pending or in_progress — the agent's
+// completion gate.
+func (tl *TaskList) Open() bool {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	for _, it := range tl.items {
+		if it.Status == "pending" || it.Status == "in_progress" {
+			return true
+		}
+	}
+	return false
+}
+
+// Render produces the transient-tail block. in_progress items carry their
+// criteria verbatim and never truncate; pending items are title-only and
+// truncate first; done/cancelled collapse to counts. maxBytes bounds the
+// whole block. An empty list renders "".
+func (tl *TaskList) Render(maxBytes int) string {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	if len(tl.items) == 0 {
+		return ""
+	}
+	var inProg, pending []string
+	done, cancelled := 0, 0
+	for _, it := range tl.items {
+		switch it.Status {
+		case "in_progress":
+			line := fmt.Sprintf("#%d IN PROGRESS: %s", it.ID, it.Title)
+			if it.Criteria != "" {
+				line += " — criteria: " + it.Criteria
+			}
+			if it.Contract != "" {
+				line += " — output contract: " + it.Contract
+			}
+			inProg = append(inProg, line)
+		case "pending":
+			pending = append(pending, fmt.Sprintf("#%d pending: %s", it.ID, it.Title))
+		case "done":
+			done++
+		case "cancelled":
+			cancelled++
+		}
+	}
+	head := fmt.Sprintf("TASKS (%d done", done)
+	if cancelled > 0 {
+		head += fmt.Sprintf(", %d cancelled", cancelled)
+	}
+	head += ")"
+	lines := append([]string{head}, inProg...)
+	used := 0
+	for _, l := range lines {
+		used += len(l) + 1
+	}
+	shown := 0
+	for _, p := range pending {
+		if used+len(p)+1 > maxBytes {
+			break
+		}
+		lines = append(lines, p)
+		used += len(p) + 1
+		shown++
+	}
+	if shown < len(pending) {
+		lines = append(lines, fmt.Sprintf("(+%d more pending)", len(pending)-shown))
+	}
+	return strings.Join(lines, "\n")
 }

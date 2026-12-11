@@ -102,7 +102,7 @@ func conditionalPattern(withDefault bool) *loomv1.WorkflowPattern {
 func runConditional(t *testing.T, classifier *agent.Agent, pattern *loomv1.WorkflowPattern) (*loomv1.WorkflowResult, *mockLLMProvider, error) {
 	t.Helper()
 	workerLLM := newMockLLMProvider("done")
-	orch := NewOrchestrator(Config{Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t), Tracer: observability.NewNoOpTracer()})
 	orch.RegisterAgent("classifier", classifier)
 	orch.RegisterAgent("worker", createMockAgent(t, "worker", workerLLM))
 	res, err := orch.ExecutePattern(context.Background(), pattern)

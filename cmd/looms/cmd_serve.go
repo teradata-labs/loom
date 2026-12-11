@@ -2558,9 +2558,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				if !toolsMinimalActive() {
 					var shellTool shuttle.Tool
 					if cfg.Name == "weaver" {
-						weaverBaseDir := filepath.Join(loomDataDir, "examples", "reference")
-						shellTool = builtin.NewShellExecuteTool(weaverBaseDir)
-						logger.Info("    Auto-registered shell_execute tool (baseDir: LOOM_DATA_DIR/examples/reference)")
+						shellTool = newWeaverShellTool(loomDataDir, logger)
 					} else {
 						shellTool = builtin.NewShellExecuteTool("")
 						logger.Info("    Auto-registered shell_execute tool")
@@ -3083,6 +3081,21 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Task manager configured on server for workflow tracking")
 	}
 
+	// A state machine refuses an agent with no event log, and the refusal
+	// names the key that turns the log on. It goes to the caller, so it does
+	// not carry the path of the config file: the log line below tells the
+	// operator which file the keys of the workflow refusals go in.
+	logWorkflowConfigFile(logger, configFileUsed)
+	loomService.SetWorkflowEventLogRemedy(serveEventLogRemedy())
+	// What the state machines of ExecuteWorkflow and StreamWorkflow may use:
+	// the folders of workflows.dir_roots, and the tools of
+	// workflows.remote_tool_state_tools (default none). The server marks them
+	// remote.
+	loomService.SetWorkflowPatternPolicy(config.Workflows.patternPolicy(configFileUsed, false))
+	// The state-machine engine reads its text from the same prompt registry
+	// as the agents (nil: the Go defaults).
+	loomService.SetWorkflowPrompts(promptRegistry)
+
 	// Set clarification timeouts from config
 	if config.Server.Clarification.ChannelSendTimeoutMs > 0 {
 		loomService.SetClarificationConfig(config.Server.Clarification.ChannelSendTimeoutMs)
@@ -3433,13 +3446,24 @@ func runServe(cmd *cobra.Command, args []string) {
 
 		// Create orchestrator for workflow execution
 		workflowOrchestrator := orchestration.NewOrchestrator(orchestration.Config{
-			Registry:     registry,
-			Tracer:       tracer,
-			Logger:       logger,
-			MessageBus:   messageBus,
-			SharedMemory: sharedMemory,
-			TaskManager:  taskManager, // persistent workflow tracking (nil = disabled)
+			Registry:         registry,
+			Tracer:           tracer,
+			Logger:           logger,
+			MessageBus:       messageBus,
+			SharedMemory:     sharedMemory,
+			TaskManager:      taskManager, // persistent workflow tracking (nil = disabled)
+			WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
+			EventLogRemedy:   serveEventLogRemedy(),
+			Prompts:          promptRegistry,
+			// A schedule can be created over RPC, and its workflow file can be
+			// written by the weaver: a scheduled workflow is a remote one.
+			PatternPolicy: config.Workflows.patternPolicy(configFileUsed, false),
 		})
+		// A scheduled state machine's tool states run with the tools of the
+		// agents that the machine names (orchestration.AgentTools). This
+		// orchestrator loads the agents of every scheduled workflow, and the
+		// engine narrows the executor to each machine's own agents.
+		workflowOrchestrator.SetToolExecutor(orchestration.AgentTools(workflowOrchestrator))
 
 		// Create and start scheduler
 		var err error
@@ -3815,9 +3839,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			if !toolsMinimalActive() {
 				var shellTool shuttle.Tool
 				if agentConfig.Name == "weaver" {
-					weaverBaseDir := filepath.Join(loomDataDir, "examples", "reference")
-					shellTool = builtin.NewShellExecuteTool(weaverBaseDir)
-					logger.Info("  Auto-registered shell_execute tool (baseDir: LOOM_DATA_DIR/examples/reference)")
+					shellTool = newWeaverShellTool(loomDataDir, logger)
 				} else {
 					shellTool = builtin.NewShellExecuteTool("")
 					logger.Info("  Auto-registered shell_execute tool")

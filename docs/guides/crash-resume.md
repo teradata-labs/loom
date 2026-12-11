@@ -216,6 +216,14 @@ its own memory store (`memory.type: memory`, the default, or `sqlite` with a
 `session_lease.enabled` is set and its storage backend is the SQLite file its
 sessions are in; otherwise it warns and runs unlocked.
 
+A state-machine workflow needs one turn at a time per session for its agent
+steps, and it takes the execution log as its proof of the lock. `looms
+workflow run` gives the agents of a state machine the execution log, and with
+it the lease, whatever the two settings say. `looms serve` refuses a state
+machine until `execution_log.enabled` is set; `session_lease.enabled` alone
+does not make it runnable. See
+[State Machine Workflow Reference](../reference/workflow-state-machine.md#what-the-host-provides).
+
 ## Behavior Changes When Enabled
 
 - **Busy and lost-lease errors are gRPC `ABORTED`.** `Weave`, `StreamWeave`,
