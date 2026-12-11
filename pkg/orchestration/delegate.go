@@ -1380,7 +1380,11 @@ func inheritedRunVars(ctx context.Context, parentVars map[string]string, declare
 // stoppedAtKey and stoppedVarsKey are where a parent keeps where its single
 // child stopped and what the child had worked out, until it is entered again.
 func stoppedAtKey(state string) string   { return "__stopped:" + state }
-func stoppedVarsKey(state string) string { return "__stopped_vars:" + state }
+func stoppedVarsKey(state string) string { return stoppedVarsPrefix + state }
+
+// stoppedVarsPrefix opens the name of every variable a state keeps the
+// variables of its single child under (stoppedVarsKey).
+const stoppedVarsPrefix = "__stopped_vars:"
 
 type enterKey struct{}
 type reentryKey struct{}
@@ -2126,6 +2130,10 @@ const unheardHeldText = "Children of a state stopped together: one is heard now,
 // ended (dropUnheardAtEnd).
 const UnheardDroppedEvent = "state_machine.unheard_child_dropped"
 
+// unheardKeptAtEndText is the warning dropUnheardAtEnd logs for a child run
+// that ended while a state of it held children.
+const unheardKeptAtEndText = "A child run ended while it held children that had stopped and were not heard: they stay among what it had worked out, and their stops are put to nobody unless the state that ran it takes it up again"
+
 // unheardDroppedText is the warning dropUnheardAtEnd logs for such a child.
 const unheardDroppedText = "The run ended while it held a child that had stopped and was not heard: the stop was put to nobody, and the checkpoint is dropped"
 
@@ -2143,9 +2151,6 @@ const unheardDroppedText = "The run ended while it held a child that had stopped
 // children it holds among it; one that ended DONE and is sent back in
 // starts without them (sentBackIn).
 func (e *StateMachineExecutor) dropUnheardAtEnd(ctx context.Context, state *machineState) {
-	if isNested(ctx) {
-		return
-	}
 	var names []string
 	for key := range state.vars {
 		if name, ok := strings.CutPrefix(key, unheardPrefix); ok {
@@ -2153,6 +2158,18 @@ func (e *StateMachineExecutor) dropUnheardAtEnd(ctx context.Context, state *mach
 		}
 	}
 	sort.Strings(names)
+	if isNested(ctx) {
+		// A child run keeps its notes. Its end is still said: unless the
+		// state that ran it takes it up again, the stops of the children it
+		// holds are put to nobody.
+		if len(names) > 0 {
+			e.orchestrator.logger.Warn(unheardKeptAtEndText,
+				zap.String("workflow_id", e.workflowID),
+				zap.String("terminal_state", state.current),
+				zap.Strings("states", names))
+		}
+		return
+	}
 	span := observability.SpanFromContext(ctx)
 	for _, name := range names {
 		held, err := e.readUnheard(state, name)

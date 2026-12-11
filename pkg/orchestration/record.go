@@ -349,24 +349,40 @@ func savedPlaceOf(p *Place) savedPlace {
 }
 
 // withoutUnheard is vars without the checkpoints a run holds for its stopped
-// children (unheardPrefix). It returns vars itself when there are none, and
-// a copy otherwise: vars is a record's own map. savedPlaceOf calls it.
+// children (unheardPrefix), at any depth: a run that ran one child which
+// ended other than DONE keeps that child's variables, as JSON, under
+// stoppedVarsKey, and the child's own notes are in them. It returns vars
+// itself when there is no such checkpoint, and a copy otherwise: vars is a
+// record's own map. savedPlaceOf and unheardBytes call it.
 func withoutUnheard(vars map[string]string) map[string]string {
-	held := false
-	for k := range vars {
-		if strings.HasPrefix(k, unheardPrefix) {
-			held = true
-			break
+	var out map[string]string
+	change := func(k string, v *string) {
+		if out == nil {
+			out = maps.Clone(vars)
 		}
+		if v == nil {
+			delete(out, k)
+			return
+		}
+		out[k] = *v
 	}
-	if !held {
-		return vars
-	}
-	out := make(map[string]string, len(vars))
 	for k, v := range vars {
-		if !strings.HasPrefix(k, unheardPrefix) {
-			out[k] = v
+		switch {
+		case strings.HasPrefix(k, unheardPrefix):
+			change(k, nil)
+		case strings.HasPrefix(k, stoppedVarsPrefix):
+			inner, err := decodeVars(v)
+			if err != nil || len(inner) == 0 {
+				continue
+			}
+			if without := withoutUnheard(inner); len(without) != len(inner) || varsJSON(without) != v {
+				again := varsJSON(without)
+				change(k, &again)
+			}
 		}
+	}
+	if out == nil {
+		return vars
 	}
 	return out
 }
@@ -441,14 +457,30 @@ func (m *memRecords) snapshot(walk, top string) (string, error) {
 // are then in a checkpoint's variables. Leaving them out of the count here
 // gives every place the same rule. The bound still holds everything else in
 // the records.
+//
+// A run's variables can hold such checkpoints one level down too: the
+// variables of a child that ended other than DONE are kept whole under
+// stoppedVarsKey, the child's notes among them. They are left out of the
+// count in the same way: what is counted is the size of the variables
+// without every held checkpoint, at any depth (withoutUnheard).
 func unheardBytes(vars map[string]string) int {
+	without := withoutUnheard(vars)
 	n := 0
 	for k, v := range vars {
-		if !strings.HasPrefix(k, unheardPrefix) {
+		kept, ok := without[k]
+		if ok && kept == v {
 			continue
 		}
-		if b, err := json.Marshal(v); err == nil {
-			n += len(b)
+		whole, err := json.Marshal(v)
+		if err != nil {
+			continue
+		}
+		n += len(whole)
+		if ok {
+			// A copy of a child's variables: what is left of it is counted.
+			if rest, err := json.Marshal(kept); err == nil {
+				n -= len(rest)
+			}
 		}
 	}
 	return n

@@ -17,12 +17,14 @@ package orchestration
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/proto"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -241,6 +243,217 @@ func TestAChildRunThatStopsOnAnUnroutedWordWhileItHoldsChildrenParksAndEachIsHea
 			for _, item := range items {
 				assert.Equal(t, 1, calls["confirm:"+item], "the gated step of %s", item)
 				assert.Equal(t, 1, calls["ship:"+item], "the step after the gate of %s: once, by the approval of its own gate", item)
+			}
+		})
+	}
+}
+
+// A child run can end while it holds children: its own route for a stop
+// takes its walk to a terminal other than DONE. The state that ran it keeps
+// what it had worked out, the children it holds among it (stoppedVarsKey),
+// and takes it up again with that at the step that ended it. So the held
+// children are, at depth two, inside a copy of a run's variables in another
+// run's variables.
+//
+// Here the innermost run holds seven children with full output variables
+// and ends at STUCK, because the eighth stopped on an unrouted word. The
+// run above it goes to REVIEW, a step with a gate, and the walk parks
+// there. The copy is 3.1 MB. It is not counted toward MaxRecordsBytes, and
+// the saved record of the run above, which parked with a checkpoint of its
+// own, does not repeat it (withoutUnheard reads the copy too). Counted, the
+// park failed with ErrRecordsTooLarge.
+//
+// Approved, REVIEW sends the walk back to the state that runs the innermost
+// run. It is taken up at the step that ended it, with the children it held:
+// each gate is put to a person with the answer the child stopped with, and
+// each gated step has run once.
+func TestHeldChildrenInsideTheVariablesOfAChildRunThatEndedAreKeptAndNotCounted(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const id = "deep-held"
+	items := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	tools := newScriptTools(len(items), func(tool, item string, call int) string {
+		switch tool {
+		case "list":
+			return `{"signal": "listed", "items": "` + strings.Join(items, ",") + `"}`
+		case "pre":
+			if item == "a" && call == 1 {
+				return "the ledger for a is missing\nstuck"
+			}
+			return "go"
+		case "confirm":
+			return strings.Repeat("r", MaxOutputVarBytes-len(item)-len(" call 1\nconfirmed")) + item + " call " + strconv.Itoa(call) + "\nconfirmed"
+		case "review":
+			return "reviewed"
+		}
+		return ""
+	})
+	core, logs := observer.New(zap.WarnLevel)
+	host := func() *Orchestrator {
+		return NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zap.New(core),
+			Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	}
+	spec := func() *loomv1.WorkflowPattern {
+		child := gatedAfterPre()
+		child.GetStateMachine().GetStates()["GATED"].GetTool().OutputVar = "rows"
+		// The innermost run: its FORK routes its own `escalated` to STUCK.
+		inner := forkOver("", child, int32(len(items))) // #nosec G115 -- eight items
+		sm := inner.GetStateMachine()
+		sm.GetStates()["FORK"].Route[EscalatedSignal] = to("STUCK")
+		sm.States["STUCK"] = &loomv1.WorkflowState{Terminal: true}
+		// The run above it: RUN runs the innermost run; its end at STUCK
+		// goes to REVIEW, which has a gate, and from there back to RUN.
+		middle := wrap(&loomv1.StateMachinePattern{EntryState: "RUN", States: map[string]*loomv1.WorkflowState{
+			"RUN": {Body: delegateTo(inner), Route: map[string]*loomv1.Transition{"done": to("DONE"), "stuck": to("REVIEW")}},
+			"REVIEW": {Body: &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "review"}},
+				HitlGate: &loomv1.HITLGate{}, Route: map[string]*loomv1.Transition{"reviewed": to("RUN")}},
+			"DONE": {Terminal: true},
+		}})
+		p := running(middle)
+		p.WorkflowId = id
+		return p
+	}
+
+	_, err := host().ExecutePattern(ctx, spec())
+	require.NotErrorIs(t, err, ErrRecordsTooLarge, "the copy of the held checkpoints must not make the park fail")
+	var first *WorkflowSuspended
+	require.ErrorAs(t, err, &first, "the run parks at the gate of REVIEW")
+	park := ParkOf(first.Checkpoint)
+	require.Equal(t, "RUN › REVIEW", park.Where(), "where the park is")
+	copied := park.At.GetVars()[stoppedVarsKey("RUN")]
+	inner, err := decodeVars(copied)
+	require.NoError(t, err, "read the variables of the run that ended")
+	held, err := decodeUnheard(inner[unheardKey("FORK")])
+	require.NoError(t, err, "read the note of the run that ended")
+	assert.Len(t, held, len(items)-1, "the run that ended still holds its seven children, in the checkpoint of the run above it")
+	assert.InDelta(t, 3.06e6, len(copied), 0.2e6, "the size of the copy")
+	records := len(first.Checkpoint.GetVars()[recordsVar])
+	t.Logf("the copy: %d bytes; the run records of the park: %d bytes; the checkpoint: %d bytes", len(copied), records, proto.Size(first.Checkpoint))
+	assert.Less(t, records, MaxRecordsBytes, "the saved record of the run above does not repeat the copy")
+	ended := logs.FilterMessage(unheardKeptAtEndText).All()
+	require.Len(t, ended, 1, "the child run that ended while it held children says so")
+	assert.Equal(t, map[string]interface{}{"workflow_id": id + "-RUN-RUN", "terminal_state": "STUCK", "states": []interface{}{"FORK"}},
+		ended[0].ContextMap(), "it names the run, where it ended and the state that holds them")
+
+	_, err = host().ResumeWorkflow(ctx, spec(), cold(t, first.Checkpoint), approve())
+	for n, item := range items {
+		var parked *WorkflowSuspended
+		require.ErrorAs(t, err, &parked, "park %d: the gate of %s must be put to a person", n+2, item)
+		park := ParkOf(parked.Checkpoint)
+		require.Equal(t, "RUN › RUN › FORK › GATED", park.Where(), "park %d: where", n+2)
+		require.True(t, strings.HasSuffix(park.At.GetWorkflowId(), "-FORK-"+item), "park %d is of %s; it is of %s", n+2, item, park.At.GetWorkflowId())
+		assert.True(t, strings.HasSuffix(strings.TrimSpace(park.At.GetPendingGate().GetStageOutput()), item+" call 1\nconfirmed"),
+			"park %d: the gate shows the answer %s stopped with", n+2, item)
+		_, err = host().ResumeWorkflow(ctx, spec(), cold(t, parked.Checkpoint), approve())
+	}
+	require.NoError(t, err, "the eight gates are answered: the run ends")
+	for _, item := range items {
+		assert.Equal(t, 1, tools.called()["confirm:"+item], "the gated step of %s", item)
+	}
+	assert.Equal(t, 2, tools.called()["pre:a"], "the child that stopped on the word runs its step again when its run is taken up")
+	assert.Equal(t, 1, tools.called()["list:"], "the run that ended is taken up at the step that ended it, not from its entry")
+}
+
+// The run above can also stand on its record while it keeps the variables
+// of a child run that ended: it stopped on a word nothing routes. Its
+// record is then written whole, the copy with the held checkpoints in it,
+// and the copy is not counted: the run parks, with records of 3.1 MB.
+func TestARunOnItsRecordThatKeepsTheVariablesOfAChildRunThatHeldChildrenParks(t *testing.T) {
+	t.Parallel()
+	const id = "deep-on-record"
+	items := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	tools := newScriptTools(len(items), func(tool, item string, call int) string {
+		switch tool {
+		case "list":
+			return `{"signal": "listed", "items": "` + strings.Join(items, ",") + `"}`
+		case "pre":
+			if item == "a" && call == 1 {
+				return "the ledger for a is missing\nstuck"
+			}
+			return "go"
+		}
+		return fullOutput("confirmed")
+	})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zap.NewNop(),
+		Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	child := gatedAfterPre()
+	child.GetStateMachine().GetStates()["GATED"].GetTool().OutputVar = "rows"
+	inner := forkOver("", child, int32(len(items))) // #nosec G115 -- eight items
+	sm := inner.GetStateMachine()
+	sm.GetStates()["FORK"].Route[EscalatedSignal] = to("STUCK")
+	sm.States["STUCK"] = &loomv1.WorkflowState{Terminal: true}
+	// The run above routes only `done`: the end at STUCK is a word nothing
+	// routes, here and in the top run.
+	spec := running(running(inner))
+	spec.WorkflowId = id
+
+	_, err := orch.ExecutePattern(context.Background(), spec)
+	require.NotErrorIs(t, err, ErrRecordsTooLarge, "the copy of the held checkpoints must not make the park fail")
+	var parked *WorkflowSuspended
+	require.ErrorAs(t, err, &parked, "the run parks on the unrouted word")
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, parked.Checkpoint.GetSuspendReason(), "why it parks")
+	place, ok := recordIn(t, parked.Checkpoint, id+"-RUN")
+	require.True(t, ok, "the checkpoint carries the record of the run above")
+	require.NotEmpty(t, place.StopWord, "which stands on its record")
+	inside, err := decodeVars(place.Vars[stoppedVarsKey("RUN")])
+	require.NoError(t, err, "read the variables it keeps of the run that ended")
+	held, err := decodeUnheard(inside[unheardKey("FORK")])
+	require.NoError(t, err, "read the note in them")
+	assert.Len(t, held, len(items)-1, "the record keeps the seven held children, one level down")
+	records := len(parked.Checkpoint.GetVars()[recordsVar])
+	assert.Greater(t, records, MaxRecordsBytes, "the records carry them")
+	assert.InDelta(t, 3.06e6, records, 0.2e6, "the size of the records")
+}
+
+// withoutUnheard takes the held checkpoints out of a run's variables at any
+// depth, and unheardBytes is the size their values take as JSON.
+func TestHeldCheckpointsAreTakenOutOfVariablesAtAnyDepth(t *testing.T) {
+	t.Parallel()
+	innermost := map[string]string{unheardKey("FORK"): `{"b":"CAE="}`, "draft": "v3"}
+	inner := map[string]string{unheardKey("EACH"): `{"x":"CAE="}`, stoppedVarsKey("RUN"): varsJSON(innermost), "plan": "p1"}
+	tests := []struct {
+		name string
+		vars map[string]string
+		want map[string]string
+	}{
+		{name: "no held checkpoint", vars: map[string]string{"draft": "v1", stoppedVarsKey("RUN"): varsJSON(map[string]string{"draft": "v2"})},
+			want: map[string]string{"draft": "v1", stoppedVarsKey("RUN"): varsJSON(map[string]string{"draft": "v2"})}},
+		{name: "a note of the run's own", vars: map[string]string{unheardKey("FORK"): `{"b":"CAE="}`, "draft": "v1"},
+			want: map[string]string{"draft": "v1"}},
+		{name: "a note in the variables of a child run that ended", vars: map[string]string{stoppedVarsKey("RUN"): varsJSON(innermost), "draft": "v1"},
+			want: map[string]string{stoppedVarsKey("RUN"): varsJSON(map[string]string{"draft": "v3"}), "draft": "v1"}},
+		{name: "notes at three depths", vars: map[string]string{unheardKey("TOP"): `{"t":"CAE="}`, stoppedVarsKey("PHASE"): varsJSON(inner)},
+			want: map[string]string{stoppedVarsKey("PHASE"): varsJSON(map[string]string{
+				stoppedVarsKey("RUN"): varsJSON(map[string]string{"draft": "v3"}), "plan": "p1"})}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			before := varsJSON(tt.vars)
+			got := withoutUnheard(tt.vars)
+			assert.Equal(t, tt.want, got, "the variables without every held checkpoint")
+			assert.Equal(t, before, varsJSON(tt.vars), "the variables themselves are not changed")
+			// What is not counted: the value of each variable that left, and
+			// what a copy of a child run's variables lost. The names of the
+			// variables stay counted.
+			want := 0
+			for name, value := range tt.vars {
+				kept, stays := got[name]
+				if stays && kept == value {
+					continue
+				}
+				whole, err := json.Marshal(value)
+				require.NoError(t, err, "the value as JSON")
+				want += len(whole)
+				if stays {
+					rest, err := json.Marshal(kept)
+					require.NoError(t, err, "what is left of it as JSON")
+					want -= len(rest)
+				}
+			}
+			assert.Equal(t, want, unheardBytes(tt.vars), "the bytes that are not counted")
+			if len(got) < len(tt.vars) {
+				assert.Positive(t, unheardBytes(tt.vars), "a held checkpoint takes bytes")
 			}
 		})
 	}

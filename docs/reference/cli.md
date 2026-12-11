@@ -555,8 +555,11 @@ and leaves the checkpoint in place. It does not run the child again from its
 entry. A checkpoint written before this change has no note of its stopped
 children: a resume of it runs such a child again from its entry, as before.
 The records in a checkpoint are at most 1 MiB of JSON
-(`orchestration.MaxRecordsBytes`). A run whose records are larger is not
-checkpointed: it fails when it would park, with an error
+(`orchestration.MaxRecordsBytes`), without the checkpoints that a run holds
+for children that stopped together and wait to be reported: those are not
+counted, and with them the records can be larger (the table below). A run
+whose counted records are larger is not checkpointed: it fails when it would
+park, with an error
 (`orchestration.ErrRecordsTooLarge`) that names the size and the bound. Give
 the run fewer children, or keep less in their variables. The failure marks
 the run's span, and the engine logs it at Error level with the run id, the
@@ -572,7 +575,7 @@ depth, finished or not:
 | Whether it ended, and the terminal it ended at | Yes |
 | Its message (the words its next turn reads) | Only for a child run that has not ended |
 | The list of each run's children | Yes |
-| The checkpoints a child run holds for its children that stopped together and wait to be reported (`__unheard:<STATE>`) | No. They are written into the records only for a child run that stopped on an unrouted signal, which is taken up from its record; the records can then be larger than the bound. For every other run they are in its own checkpoint, and the records do not repeat them |
+| The checkpoints a child run holds for its children that stopped together and wait to be reported (`__unheard:<STATE>`), also inside the variables it keeps of a child run of its own that ended | No. They are written into the records only for a child run that stopped on an unrouted signal, which is taken up from its record; the records can then be larger than the bound. For every other run they are in its own checkpoint, and the records do not repeat them |
 
 The checkpoint does not carry the message of a child run that has ended. A
 resume does not read it: an ended child is not run again, or it is started
