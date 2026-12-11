@@ -71,7 +71,7 @@ Command reference for `loom` (client) and `looms` (server).
 | `looms learning rollback` | Rollback improvement | `<improvement-id>` |
 | `looms learning history` | Get improvement history | `--domain`, `--agent`, `--status` |
 | `looms learning stream` | Stream pattern metrics | `--domain`, `--agent` |
-| `looms learning tune` | Auto-tune pattern priorities | `--domain`, `--strategy`, `--library` |
+| `looms learning tune` | Auto-tune pattern priorities. ⚠️ Not served by `looms serve`: the call fails with `Unimplemented` | `--domain`, `--strategy`, `--library` |
 | `looms eval run` | Run evaluation suite | `<suite-file>`, `--thread`, `--store` |
 | `looms eval list` | List evaluation runs | `--suite`, `--store`, `--limit` |
 | `looms eval show` | Show eval run details | `<run-id>`, `--store` |
@@ -595,7 +595,14 @@ looms learning stream
 looms learning stream --domain=sql
 ```
 
-Tune patterns with dimension weights:
+Tune patterns with dimension weights.
+
+⚠️ **Not served by `looms serve`.** The command calls the `TunePatterns` RPC of the
+learning service, and the server's learning service (`pkg/server/learning_service.go`)
+does not forward that RPC, so the call fails with the gRPC code `Unimplemented`. The
+tuning logic exists in `pkg/metaagent/learning` (`LearningAgent.TunePatterns`); it is
+reachable only from a host that registers the learning agent itself.
+
 ```bash
 looms learning tune --domain=sql --strategy=moderate --library=/path/to/patterns
 looms learning tune --domain=sql --dry-run \
@@ -1681,7 +1688,7 @@ looms pattern watch --thread sql-thread
 # 3. Monitor pattern effectiveness
 looms learning analyze --domain=sql --window=24
 
-# 4. Tune pattern priorities
+# 4. Tune pattern priorities (not served by `looms serve`: fails with Unimplemented)
 looms learning tune --domain=sql --strategy=moderate --library=/path/to/patterns
 ```
 

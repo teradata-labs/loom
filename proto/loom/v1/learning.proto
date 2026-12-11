@@ -312,6 +312,10 @@ message StreamPatternMetricsRequest {
 // PatternMetricEvent is a streaming event
 message PatternMetricEvent {
   int64 timestamp = 1;
+  // For METRIC_UPDATE: the stored row of one pattern, variant and agent for
+  // the aggregation window that is open, as it is after a flush. It holds
+  // the usage of the window so far, not only the usage since the previous
+  // flush. Do not add the metrics of two events of one window.
   PatternMetric metric = 2;
   PatternMetricEventType event_type = 3;
 }
@@ -319,7 +323,7 @@ message PatternMetricEvent {
 // PatternMetricEventType categorizes events
 enum PatternMetricEventType {
   PATTERN_METRIC_EVENT_TYPE_UNSPECIFIED = 0;
-  METRIC_UPDATE = 1; // Regular metric update
+  METRIC_UPDATE = 1; // A flush stored usage; the metric is the row of the window so far
   THRESHOLD_EXCEEDED = 2; // Success rate threshold crossed
   ANOMALY_DETECTED = 3; // Unusual behavior detected
 }

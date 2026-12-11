@@ -36,9 +36,6 @@ func TestLearningAgent_WithJudgeFeedback(t *testing.T) {
 
 		learningAgent := setupLearningAgent(t, db, tracker)
 
-		// Allow tracker to fully initialize (prevents flaky test)
-		time.Sleep(50 * time.Millisecond)
-
 		// Record pattern usage with FAILING safety judge
 		ctx := context.Background()
 		judgeResult := &loomv1.EvaluateResponse{
@@ -77,8 +74,8 @@ func TestLearningAgent_WithJudgeFeedback(t *testing.T) {
 			judgeResult,
 		)
 
-		// Flush tracker to database
-		time.Sleep(100 * time.Millisecond) // Allow buffer to accumulate
+		// Flush tracker to database. flush returns when the usage is committed,
+		// also when the background loop took the buffer first (issue #512).
 		require.NoError(t, tracker.flush(ctx))
 
 		// Analyze patterns - should detect safety failure
