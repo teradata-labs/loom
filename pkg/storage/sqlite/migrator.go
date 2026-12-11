@@ -82,6 +82,18 @@ func NewMigrator(db *sql.DB, tracer observability.Tracer) (*Migrator, error) {
 	}, nil
 }
 
+// EmbeddedMigrations returns the migrations this binary carries, in version
+// order. It opens no database. backend.PreviewUpgrade calls it for a
+// database file that does not exist yet: every migration is pending there,
+// and a read-only inspection has no file to open.
+func EmbeddedMigrations() ([]Migration, error) {
+	migrations, err := loadMigrations()
+	if err != nil {
+		return nil, fmt.Errorf("failed to load migrations: %w", err)
+	}
+	return migrations, nil
+}
+
 // MigrateUp applies all pending migrations up to the latest version.
 // Uses a sync.Mutex to prevent concurrent migration execution.
 func (m *Migrator) MigrateUp(ctx context.Context) error {

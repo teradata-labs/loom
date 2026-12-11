@@ -160,8 +160,13 @@ func runDecisionReplay(cmd *cobra.Command, _ []string) error {
 	defer func() { _ = db.Close() }()
 
 	tracer := observability.NewNoOpTracer()
-	// The shadow table must exist; MigrateUp is idempotent and refuses to
-	// run against a newer schema, so this is safe on a live database.
+	// The shadow table must exist, so apply the storage migrations that
+	// this binary has and the database lacks. MigrateUp is idempotent. It
+	// does not refuse a database whose schema is newer than this binary:
+	// it applies nothing to it and returns nil
+	// (TestMigrateUp_NewerSchemaIsLeftAlone in pkg/storage/sqlite). A
+	// pending migration writes to the database in one transaction, also
+	// while a server has the file open.
 	migrator, err := sqlite.NewMigrator(db, tracer)
 	if err != nil {
 		return fmt.Errorf("migrator: %w", err)

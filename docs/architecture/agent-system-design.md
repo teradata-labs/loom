@@ -575,7 +575,9 @@ CREATE TABLE tool_executions (...);    -- Tool execution audit trail
 CREATE TABLE memory_snapshots (...);   -- L2 summary archival (swap layer)
 CREATE TABLE artifacts (...);          -- User/agent-generated files
 
--- FTS5 virtual table for semantic search (BM25 ranking)
+-- FTS5 virtual table for semantic search (BM25 ranking).
+-- Three triggers on messages keep it in step. Each index row is keyed by
+-- the id of its message (rowid = messages.id); see memory-systems.md.
 CREATE VIRTUAL TABLE messages_fts5 USING fts5(
     message_id UNINDEXED, session_id UNINDEXED, role UNINDEXED,
     content, timestamp UNINDEXED,

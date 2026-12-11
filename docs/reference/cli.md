@@ -342,17 +342,35 @@ looms upgrade [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--dry-run` | bool | `false` | Show pending migrations without applying |
+| `--dry-run` | bool | `false` | Show what an upgrade would do (pending migrations, SQLite search index rebuild) and change nothing |
 | `--backup-only` | bool | `false` | Only create a backup, don't migrate (SQLite only) |
 | `--no-backup` | bool | `false` | Skip backup (not recommended) |
 | `-y`, `--yes` | bool | `false` | Skip confirmation prompt |
 
 **Examples:**
 
-Show pending migrations without applying:
+Show what an upgrade would do, and change nothing:
 ```bash
 looms upgrade --dry-run
 ```
+
+`--dry-run` does not open the stores. SQLite: it opens the database file read-only, reads the applied migration versions and the triggers of the message search index, and does not create a missing database. PostgreSQL: it connects and reads the highest applied version from `schema_migrations`; it writes nothing. Output for a SQLite database from a build before the keyed message search index, with no pending migration:
+
+```
+Loom Database Upgrade
+=====================
+Backend: sqlite
+
+Current schema version: 14
+No pending migrations.
+The message search index will be rebuilt once on the next upgrade or server start (39700 messages).
+The rebuild holds the write lock of the database file. See docs/reference/sqlite-guidance.md.
+[dry-run] No changes applied.
+```
+
+The dry run does not list the other schema statements the SQLite stores run when they open a database. For a database in WAL mode that no process has open, SQLite creates the `-wal` (empty) and `-shm` files beside it for the read. See [SQLite guidance](sqlite-guidance.md).
+
+A run without `--dry-run` opens the stores first. On a SQLite database from a build before the keyed message search index, that open rebuilds the index, before the backup step. Run `looms upgrade --backup-only` first for a copy from before the rebuild.
 
 Upgrade with backup (default behavior):
 ```bash
@@ -1710,7 +1728,7 @@ looms judge evaluate \
 ### Database Upgrade
 
 ```bash
-# 1. Check pending migrations (dry-run)
+# 1. Show what the upgrade would do (changes nothing)
 looms upgrade --dry-run
 
 # 2. Apply migrations (with automatic backup)

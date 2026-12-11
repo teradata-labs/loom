@@ -18,4 +18,8 @@
 //
 // EncryptedDSN does the same for SQLCipher-encrypted databases, carrying the
 // key so every pooled connection is keyed (CGO builds only).
+//
+// ReadOnlyPath renders the path of an existing database file as a "file:"
+// URI with mode=ro. Pass its result to DSN or EncryptedDSN for a connection
+// that cannot write.
 package sqlitedriver
