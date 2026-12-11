@@ -339,3 +339,75 @@ func TestSentBackInCarriesNoNoteOfTheChildrenThatHadStopped(t *testing.T) {
 	assert.Equal(t, "a,b,c", again[listKeyFor("FORK")], "the list is carried")
 	assert.Empty(t, again[outcomesKeyFor("FORK")], "the last child of the list is no longer finished")
 }
+
+// A child run that stopped on a word nothing routes is taken up from its
+// record, and not from a checkpoint. The record keeps the children the run
+// holds (savedPlaceOf writes them for a record with a stop word), also
+// through a resume in another process. Here the child for a stops on such a
+// word in a child run that does not route it, beside the child for b at its
+// gate. The top run parks on the word. Answered, the child run is taken up:
+// the child for a runs its step again with the answer, and the child for b
+// is still held, so its gate shows the answer it stopped with and its gated
+// step has run once.
+//
+// With the held children left out of every saved record, the child run comes
+// back without them, takes the child for b up from its record, and runs its
+// gated step a second time.
+func TestAChildRunTakenUpFromItsRecordStillHoldsItsStoppedChildren(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const id = "on-its-record"
+	tools := newScriptTools(2, func(tool, item string, call int) string {
+		switch tool {
+		case "list":
+			return `{"signal": "listed", "items": "a,b"}`
+		case "pre":
+			switch {
+			case item == "b":
+				return "go"
+			case call == 1:
+				return "the ledger for a is missing\nstuck"
+			}
+			return "skip"
+		case "confirm":
+			return fmt.Sprintf("%s call %d\nconfirmed", item, call)
+		}
+		return ""
+	})
+	host := func() *Orchestrator {
+		return NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+			Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
+	}
+	spec := func() *loomv1.WorkflowPattern {
+		p := running(forkOver("", gatedAfterPre(), 2))
+		p.WorkflowId = id
+		return p
+	}
+
+	_, err := host().ExecutePattern(ctx, spec())
+	var first *WorkflowSuspended
+	require.ErrorAs(t, err, &first, "the run parks on the word of the child for a")
+	require.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE, first.Checkpoint.GetSuspendReason(), "the park is on an unrouted word")
+	require.Equal(t, []string{"RUN"}, first.Checkpoint.GetStatePath(), "at the state that runs the child run")
+	require.Equal(t, 1, tools.called()["confirm:b"], "precondition: the child for b ran its gated step")
+	place, ok := recordIn(t, first.Checkpoint, id+"-RUN")
+	require.True(t, ok, "the checkpoint carries the record of the child run")
+	require.NotEmpty(t, place.StopWord, "precondition: the child run stands on its record, with the word it stopped on")
+	assert.Contains(t, place.Vars, unheardKey("FORK"), "the record keeps the child that the run holds")
+
+	_, err = host().ResumeWorkflow(ctx, spec(), cold(t, first.Checkpoint),
+		&loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: "the ledger is restored"})
+	var second *WorkflowSuspended
+	require.ErrorAs(t, err, &second, "the gate of the held child is put to a person")
+	park := ParkOf(second.Checkpoint)
+	assert.Equal(t, "RUN › FORK › GATED", park.Where(), "where the park is")
+	assert.Equal(t, id+"-RUN-FORK-b", park.At.GetWorkflowId(), "the child is the one for b")
+	assert.Contains(t, park.At.GetPendingGate().GetStageOutput(), "b call 1", "the gate shows the answer the child stopped with")
+	assert.Equal(t, 1, tools.called()["confirm:b"], "the gated step of the held child ran again when the child run was taken up")
+	assert.Equal(t, 2, tools.called()["pre:a"], "the child that asked runs its step again with the answer")
+
+	result, err := host().ResumeWorkflow(ctx, spec(), cold(t, second.Checkpoint), approve())
+	require.NoError(t, err, "the gate is answered: the run ends")
+	assert.Equal(t, "DONE", result.GetMetadata()["terminal_state"], "the run ends at DONE")
+	assert.Equal(t, 1, tools.called()["confirm:b"], "the gated step ran once")
+}
