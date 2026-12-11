@@ -114,6 +114,14 @@ service LoomService {
     option (google.api.http) = {get: "/v1/sessions"};
   }
 
+  // LookupSessionLineage looks up recorded parent links for session IDs.
+  rpc LookupSessionLineage(LookupSessionLineageRequest) returns (LookupSessionLineageResponse) {
+    option (google.api.http) = {
+      post: "/v1/sessions:lookupLineage"
+      body: "*"
+    };
+  }
+
   // DeleteSession deletes a session and its history.
   rpc DeleteSession(DeleteSessionRequest) returns (DeleteSessionResponse) {
     option (google.api.http) = {delete: "/v1/sessions/{session_id}"};
@@ -1573,6 +1581,34 @@ message ListSessionsResponse {
   // Total number of sessions matching the request filters (before applying offset/limit).
   // int32 is sufficient for in-memory listings; values above 2^31-1 are not expected.
   int32 total_count = 2;
+}
+
+// LookupSessionLineageRequest requests 1 to 200 nonempty session IDs, each at most 512 bytes.
+message LookupSessionLineageRequest {
+  repeated string session_ids = 1;
+}
+
+// SessionLineage describes only a recorded relationship, not historical roots.
+message SessionLineage {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    // Both the session and its recorded parent are accessible to the caller.
+    STATUS_PARENT_RECORDED = 1;
+    // The accessible session has no parent recorded; it may not be a historical root.
+    STATUS_NO_PARENT_RECORDED = 2;
+    // The session or its recorded parent is missing or inaccessible.
+    STATUS_UNAVAILABLE = 3;
+  }
+
+  string session_id = 1;
+  Status status = 2;
+  // Set only when status is STATUS_PARENT_RECORDED.
+  string parent_session_id = 3;
+}
+
+message LookupSessionLineageResponse {
+  // One entry per requested ID, in request order, including duplicates.
+  repeated SessionLineage sessions = 1;
 }
 
 // DeleteSessionRequest deletes a session.

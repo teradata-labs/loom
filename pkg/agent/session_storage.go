@@ -133,6 +133,18 @@ type SoftDeleteStorage interface {
 // Compile-time check: SessionStore (SQLite) implements SessionStorage.
 var _ SessionStorage = (*SessionStore)(nil)
 
+// SessionLineageStorage reads only owner-visible session parent relationships.
+// Missing map entries are missing or inaccessible sessions.
+type SessionLineageStorage interface {
+	LookupSessionLineage(ctx context.Context, sessionIDs []string) (map[string]SessionLineageRecord, error)
+}
+
+// SessionLineageRecord represents a stored parent link without session contents.
+type SessionLineageRecord struct {
+	ParentSessionID   string
+	ParentUnavailable bool
+}
+
 // warnDeprecatedOnce logs, once per process, that a deprecated call was made
 // and does nothing: a caller written against it learns the behavior is gone.
 func warnDeprecatedOnce(name, why string) {
