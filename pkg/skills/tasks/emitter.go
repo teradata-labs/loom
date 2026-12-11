@@ -34,6 +34,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/skills"
 	"github.com/teradata-labs/loom/pkg/task"
+	"github.com/teradata-labs/loom/pkg/taskctx"
 	"github.com/teradata-labs/loom/pkg/types"
 )
 
@@ -212,6 +213,7 @@ func (e *Emitter) emitTemplate(ctx context.Context, req EmitRequest) (*EmitResul
 			BoardID:             req.BoardID,
 			EstimatedEffort:     step.EstimatedEffort,
 			SkillIdempotencyKey: key,
+			CreatedVia:          taskctx.CreatedViaSkillTemplate,
 			Metadata: map[string]string{
 				"skill_name":                     req.Skill.Name,
 				"skill_session":                  req.SessionID,
