@@ -305,6 +305,11 @@ func (r *Runner) Close() error {
 
 // Run executes the benchmark across all entries.
 func (r *Runner) Run(ctx context.Context, entries []Entry, resultCh chan<- EntryResult) error {
+	// A slot count below 1 can start no entry: 0 made the loop wait for a
+	// slot for ever, and a negative count made the channel panic.
+	if r.config.Concurrency < 1 {
+		return fmt.Errorf("concurrency must be at least 1 (got %d)", r.config.Concurrency)
+	}
 	sem := make(chan struct{}, r.config.Concurrency)
 	var wg sync.WaitGroup
 	var completed atomic.Int64

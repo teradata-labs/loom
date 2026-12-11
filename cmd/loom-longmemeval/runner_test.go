@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -447,6 +448,29 @@ func TestRunAbortsWhenServerIgnoresReplay(t *testing.T) {
 	// replay, no question turn), and the abort keeps later entries from
 	// starting. Concurrency 1 makes the count deterministic.
 	assert.Len(t, fake.snapshotWeaveReqs(), 1)
+}
+
+// A run with no slot can start no entry. It is refused before any work, with
+// the value in the message: 0 used to wait for a slot for ever, and a
+// negative count panicked in make(chan).
+func TestRun_RefusesAConcurrencyBelowOne(t *testing.T) {
+	for _, n := range []int{0, -1} {
+		t.Run(fmt.Sprintf("concurrency %d", n), func(t *testing.T) {
+			fake := &fakeLoomClient{}
+			r := &Runner{
+				config: RunConfig{Mode: ModeConversation, Concurrency: n},
+				logger: zap.NewNop(),
+				client: fake,
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			err := r.Run(ctx, []Entry{testEntry("q1")}, make(chan EntryResult, 1))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("concurrency must be at least 1 (got %d)", n))
+			assert.Empty(t, fake.snapshotWeaveReqs(), "a refused run must send nothing")
+		})
+	}
 }
 
 // An aborted run starts no further entry, also when the abort and a free slot
