@@ -201,6 +201,7 @@ func TestFormatStageName(t *testing.T) {
 		{loomv1.ExecutionStage_EXECUTION_STAGE_GUARDRAIL_CHECK, "Checking guardrails"},
 		{loomv1.ExecutionStage_EXECUTION_STAGE_SELF_CORRECTION, "Self-correcting"},
 		{loomv1.ExecutionStage_EXECUTION_STAGE_FAILED, "Failed"},
+		{loomv1.ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD, ""}, // The message says it
 		{loomv1.ExecutionStage_EXECUTION_STAGE_UNSPECIFIED, ""},
 		{loomv1.ExecutionStage_EXECUTION_STAGE_COMPLETED, ""},
 	}
@@ -485,6 +486,39 @@ func TestLLMGenerationWithActualContent(t *testing.T) {
 
 			if !strings.Contains(thinking, tt.wantIndicator) {
 				t.Errorf("Expected thinking to contain %q, got:\n%s", tt.wantIndicator, thinking)
+			}
+		})
+	}
+}
+
+// A context fold shows once, by its own message: as the current line while it
+// is the stage in progress, and as a history line after the turn goes on. The
+// stage has no name of its own, so the message is not said twice.
+func TestContextFoldStageShowsItsMessage(t *testing.T) {
+	const fold = "Context folded (fold 1 of this turn, about 9054 tokens after)"
+	tests := []struct {
+		name     string
+		progress *loomv1.WeaveProgress
+		history  []StageInfo
+		want     string
+	}{
+		{
+			name:     "current stage",
+			progress: &loomv1.WeaveProgress{Stage: loomv1.ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD, Message: fold},
+			want:     fold,
+		},
+		{
+			name:     "history, after the turn goes on",
+			progress: &loomv1.WeaveProgress{Stage: loomv1.ExecutionStage_EXECUTION_STAGE_LLM_GENERATION},
+			history:  []StageInfo{{Stage: loomv1.ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD, Message: fold, Done: true}},
+			want:     "⏺ " + fold + "\nGenerating response",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := ProgressToMessageWithHistory(tt.progress, "sess_1", "msg_1", "test-agent", 1000000, tt.history)
+			if got := msg.ReasoningContent().Thinking; got != tt.want {
+				t.Errorf("thinking = %q, want %q", got, tt.want)
 			}
 		})
 	}

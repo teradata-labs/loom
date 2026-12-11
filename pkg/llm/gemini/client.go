@@ -26,6 +26,8 @@ import (
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/catalog"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
@@ -111,11 +113,13 @@ func (c *Client) Model() string {
 	return c.model
 }
 
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.maxTokens }
+
 // Chat sends a conversation to Google Gemini and returns the response.
 func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
-	// Convert messages to Gemini format
-	contents := convertMessages(messages)
-
 	// Convert tools to Gemini format
 	var functionDeclarations []FunctionDeclaration
 	nameMap := make(map[string]string) // per request: the client is shared across sessions
@@ -126,6 +130,10 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 			return nil, err
 		}
 	}
+
+	// Convert messages to Gemini format. The declared functions come first:
+	// convertMessages needs them for a tool result whose call is gone.
+	contents := convertMessages(messages, nameMap)
 
 	// Build request
 	req := &GenerateContentRequest{
@@ -314,7 +322,7 @@ func (c *Client) convertResponse(resp *GenerateContentResponse, nameMap map[stri
 				llmResp.StopReason = "tool_use"
 				reversedName := llm.ReverseToolName(nameMap, part.FunctionCall.Name)
 				llmResp.ToolCalls = append(llmResp.ToolCalls, llmtypes.ToolCall{
-					ID:               reversedName, // Gemini doesn't provide call IDs
+					ID:               newToolCallID(),
 					Name:             reversedName,
 					Input:            part.FunctionCall.Args,
 					ThoughtSignature: part.ThoughtSignature, // Preserve for round-trip
@@ -324,6 +332,22 @@ func (c *Client) convertResponse(resp *GenerateContentResponse, nameMap map[stri
 	}
 
 	return llmResp
+}
+
+// newToolCallID returns the id loom records for one function call of a
+// response. convertResponse and ChatStream call it for each function call
+// part.
+//
+// The client makes every id (llm.NewToolCallID). It does not use the API's
+// optional functionCall.id. loom never sends a call id back to Gemini, so the
+// API's id would serve no purpose here, and nothing guarantees that it is
+// unique across the responses of a turn, or that its characters and length
+// suit the provider a session moves to. A made id has all three properties.
+// The id is never the tool name: the agent keys a turn's results, the fold
+// and a parked approval by this id, and two calls of one tool must not share
+// it.
+func newToolCallID() string {
+	return llm.NewToolCallID()
 }
 
 // calculateCost estimates the cost in USD based on token usage.
@@ -392,8 +416,55 @@ func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
 
 // Conversion helpers
 
-func convertMessages(messages []llmtypes.Message) []Content {
+// orphanToolResultPrefix starts the text that carries a tool result with no
+// function name (see convertMessages). The Ollama client labels a tool result
+// it sends as text the same way.
+const orphanToolResultPrefix = "Tool result: "
+
+// convertMessages converts the conversation to Gemini contents. Chat and
+// ChatStream call it for every request.
+//
+// A tool result goes back as a function response under the name of the
+// function its call named. The result row holds only the tool use id (a
+// message has no tool name of its own), so the walk records each assistant
+// row's calls by id and a later tool row looks its call up.
+//
+// A tool row with an empty id answers the next call with an empty id of the
+// nearest assistant row before it that no result has answered, in order
+// (llm.EmptyIDCalls). A session that began on another provider can hold such
+// rows.
+//
+// A tool row whose id names no call in the history, or an empty-id row with
+// no call left, is sent in one of two ways. A session stored before calls
+// had their own ids holds the tool name
+// as the id: when the id, sanitized, is a function in declared (this
+// request's function declarations, sanitized name to tool name, from
+// convertTools), the result goes back as a function response under it, as
+// before. Otherwise nothing names the function, and the result goes back as
+// text in a user turn (orphanToolResultPrefix and the content). Before calls
+// had their own ids the client sent the id as the function name in every
+// case; with a made id that would be a name of no declared function.
+//
+// No call id is sent, on a function call or on a function response, whatever
+// its origin (this client, another provider). The id is the key of the name
+// lookup and nothing else. loom never sent an id to Gemini. A session that
+// began on another provider holds that provider's ids, and whether Gemini
+// accepts an id it did not issue is not verified; a refusal would fail every
+// later request of the session.
+func convertMessages(messages []llmtypes.Message, declared map[string]string) []Content {
 	var contents []Content
+	// callNames is the declared (sanitized) function name of the call each
+	// tool use id names so far in the walk. A later assistant row replaces an
+	// earlier entry, so an id that comes back in a later turn names the
+	// nearest call before the result.
+	callNames := make(map[string]string)
+	// emptyIDCalls holds the calls with an empty id of the nearest assistant
+	// row that no result has answered yet. A session that began on a
+	// provider whose calls can have no id (an Ollama before v0.12.10, an
+	// incomplete Azure OpenAI call) holds such calls and results; a result
+	// with an empty id answers them in order, by the rule the Ollama client
+	// uses.
+	var emptyIDCalls llm.EmptyIDCalls
 
 	for _, msg := range messages {
 		switch msg.Role {
@@ -455,6 +526,7 @@ func convertMessages(messages []llmtypes.Message) []Content {
 
 		case "assistant":
 			var parts []Part
+			emptyIDCalls.Reset()
 
 			if msg.Content != "" {
 				parts = append(parts, Part{Text: msg.Content})
@@ -462,9 +534,15 @@ func convertMessages(messages []llmtypes.Message) []Content {
 
 			// Add tool calls as function call parts
 			for _, tc := range msg.ToolCalls {
+				name := llm.SanitizeToolName(tc.Name)
+				if tc.ID != "" {
+					callNames[tc.ID] = name
+				} else {
+					emptyIDCalls.Add(name)
+				}
 				parts = append(parts, Part{
 					FunctionCall: &FunctionCall{
-						Name: llm.SanitizeToolName(tc.Name),
+						Name: name,
 						Args: tc.Input,
 					},
 					ThoughtSignature: tc.ThoughtSignature, // Echo back verbatim for Gemini 3+
@@ -480,13 +558,46 @@ func convertMessages(messages []llmtypes.Message) []Content {
 			})
 
 		case "tool":
-			// Tool results as function response
+			// Tool results as function response, under the name of the call
+			// the tool use id names.
+			name, found := callNames[msg.ToolUseID]
+			if !found && msg.ToolUseID == "" {
+				// A result with no id answers the next call with no id of
+				// the assistant row before it.
+				name, found = emptyIDCalls.Next()
+			}
+			if !found {
+				// No call with this id is in the history. In a session stored
+				// before calls had their own ids, the id is the tool name;
+				// it is one when, sanitized as a call's name is, it names a
+				// function this request declares.
+				if oldStyle := llm.SanitizeToolName(msg.ToolUseID); oldStyle != "" {
+					if _, isDeclared := declared[oldStyle]; isDeclared {
+						name, found = oldStyle, true
+					}
+				}
+			}
+			if !found {
+				// Nothing names the function: the message holds no tool name,
+				// and the id is one the client made, one of another provider,
+				// or empty with no call left. A function response under the
+				// id would carry a
+				// name that no declaration and no call of this request has.
+				// Send the result as text, whole, so the model still has it.
+				zap.L().Warn("gemini: a tool result names no call in the history and no declared function; sending it as text",
+					zap.String("tool_use_id", msg.ToolUseID))
+				contents = append(contents, Content{
+					Role:  "user",
+					Parts: []Part{{Text: orphanToolResultPrefix + msg.Content}},
+				})
+				continue
+			}
 			contents = append(contents, Content{
 				Role: "function", // Gemini uses "function" for tool results
 				Parts: []Part{
 					{
 						FunctionResponse: &FunctionResponse{
-							Name: msg.ToolUseID, // Use tool ID as function name
+							Name: name,
 							Response: map[string]interface{}{
 								"result": msg.Content,
 							},
@@ -666,8 +777,9 @@ func geminiSchemaFormat(schemaType, format string) string {
 func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	tools []shuttle.Tool, tokenCallback llmtypes.TokenCallback) (*llmtypes.LLMResponse, error) {
 
-	// 1. Build request body (reuse existing message and tool conversion)
-	contents := convertMessages(messages)
+	// 1. Build request body (reuse existing message and tool conversion).
+	// The declared functions come first: convertMessages needs them for a
+	// tool result whose call is gone.
 	var functionDeclarations []FunctionDeclaration
 	nameMap := make(map[string]string) // per request: the client is shared across sessions
 	if len(tools) > 0 {
@@ -677,6 +789,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			return nil, err
 		}
 	}
+	contents := convertMessages(messages, nameMap)
 
 	req := &GenerateContentRequest{
 		Contents: contents,
@@ -799,8 +912,9 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				// tokenCallback (text only); report it as stream activity.
 				if part.FunctionCall != nil {
 					reversedName := llm.ReverseToolName(nameMap, part.FunctionCall.Name)
+					callID := newToolCallID()
 					toolCalls = append(toolCalls, llmtypes.ToolCall{
-						ID:               reversedName,
+						ID:               callID,
 						Name:             reversedName,
 						Input:            part.FunctionCall.Args,
 						ThoughtSignature: part.ThoughtSignature, // Preserve for round-trip
@@ -810,7 +924,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 					argsJSON, _ := json.Marshal(part.FunctionCall.Args)
 					llmtypes.NotifyToolInputProgress(ctx, llmtypes.ToolInputProgress{
 						Index:      len(toolCalls) - 1,
-						ToolCallID: reversedName,
+						ToolCallID: callID,
 						ToolName:   reversedName,
 						Bytes:      len(argsJSON),
 					})

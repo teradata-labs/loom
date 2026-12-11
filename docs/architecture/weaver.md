@@ -259,6 +259,22 @@ if agentID != "weaver" && agentID != "guide" {
 
 The full action enum is defined in the tool's input schema in `pkg/shuttle/builtin/agent_management.go`.
 
+**Name rule** (`configPath` and `configWritePath` in `pkg/shuttle/builtin/agent_management_paths.go`):
+
+Each action that takes a name builds one file path from it: `$LOOM_DATA_DIR/<agents|workflows|skills>/<name>.yaml`. The rule applies to the `name` parameter, to `metadata.name` in a `config`, to `workflow_name`, to each value of `agent_name_overrides`, and to each agent a workflow names.
+
+- The name must be one plain file name. A name that is empty, `.` or `..`, or that contains `/`, `\` or NUL, is refused with `INVALID_PARAMS`. An absolute path has a separator, so it is refused too.
+- A `:` is accepted between parts that are not empty, because the workflow-template agents are named `<template>:<role>`. A part must not be `.` or `..`. On Windows a part must not be a reserved device name (`CON`, `NUL`, `COM1`, ...).
+- A name can end with `.yaml` or `.yml`. If it does not, `.yaml` is added.
+- The write actions (`create_*`, `update_*`, `apply_preset`, `apply_template`) also refuse a file in the folder that is a symbolic link to a file outside the folder, or a link that cannot be resolved. `read`, `delete` and the checks that an agent exists work on a linked file, as the agent registry does. `delete` removes the link, not the file it leads to. The folder itself can be a link.
+- The name is checked before any write and before the folder is made, so a refused call writes nothing. `apply_template` checks `workflow_name` and each agent name before it writes the first agent.
+- A workflow that names an agent with a refused name gets `INVALID_PARAMS`. A plain name with no agent file gets `INVALID_AGENT_REFERENCE` (`AGENT_NOT_FOUND` when the name is in `agent_ids`).
+
+Limits:
+
+- An agent file in a subfolder of `agents/` cannot be addressed by name (`team/foo` is refused). The agent registry still loads it.
+- On NTFS a `:` in a file name addresses a named data stream of the file before the `:`. This is older than the name rule, and the name rule does not change it.
+
 **Unsupported Actions** (return `INVALID_ACTION`):
 - `create` (with type/name/content) -- use `create_agent`, `create_workflow`, or `create_skill`
 - `update` (with type/name/content) -- use `update_agent`, `update_workflow`, or `update_skill`
@@ -473,7 +489,7 @@ If LLM tries to use `role` instead of `agent_id`, JSONSchema validation fails BE
 3. **Structured API**: JSONSchema-validated inputs prevent configuration errors
 4. **Minimal interface**: Standard tool interface, no special protocols
 5. **Clarity**: LLM-friendly error messages with actionable fixes
-6. **Atomicity**: Either write valid YAML or fail completely
+6. **No write on a refusal**: A config that fails validation, or a refused name, writes nothing. `apply_template` writes several files and can stop part way on a write error (see Design Rationale)
 
 ### Implementation Details
 
@@ -653,7 +669,8 @@ VALIDATION RULES ENFORCED:
 **Solution**: Specialized `agent_management` tool provides:
 - ✅ Upfront validation (fail before write)
 - ✅ Security restriction (weaver + guide only)
-- ✅ Atomic operations (valid or nothing)
+- ✅ No write for a config that fails validation or for a refused name
+- ⚠️ `apply_template` writes several files (each agent, then the workflow). A workflow file that is already there refuses the call before any agent is written. A write error stops it part way: the agents written before that stay, and a second call reuses them.
 - ✅ LLM-friendly errors (actionable fixes)
 - ✅ Automatic directory management
 
@@ -771,4 +788,4 @@ Track changes to agent configurations over time.
 - **Tool Registry**: `/reference/tool-registry.md` - Tool discovery and execution
 
 
-**Key Takeaway**: The weaver uses a specialized `agent_management` tool that provides upfront validation, security restrictions, and atomic operations. This design eliminates entire classes of errors while maintaining the single-agent approach with minimal moving parts.
+**Key Takeaway**: The weaver uses a specialized `agent_management` tool that provides upfront validation, security restrictions, and no write for a refused call. This design eliminates entire classes of errors while maintaining the single-agent approach with minimal moving parts.

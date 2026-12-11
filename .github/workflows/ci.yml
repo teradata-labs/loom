@@ -190,22 +190,49 @@ jobs:
         run: go run ./cmd/generate-weaver
 
       - name: Pre-warm MCP filesystem server (npm cache)
-        # Several MCP integration/conformance tests shell out to
-        # `npx -y @modelcontextprotocol/server-filesystem` and start that server
-        # under a tight (30-45s) init timeout. A cold npm download can exceed
-        # that on a slow-registry day, surfacing as "initialize failed: context
-        # deadline exceeded" — a network flake unrelated to the code under test.
-        # Fetch the package once here so the timed tests hit the npm cache
-        # instead of racing a cold download. `npm install -g` downloads and exits
-        # cleanly (no stdio server to hang on, unlike `npx ... --help`); retried
-        # for transient registry blips and never hard-fails the job (if the
-        # registry is fully down the tests degrade to the prior behaviour).
+        # Several MCP tests in pkg/agent, pkg/mcp and pkg/mcp/manager start
+        # `npx -y @modelcontextprotocol/server-filesystem` under a start
+        # timeout. A cold npm download can exceed it on a slow-registry day
+        # ("initialize failed: context deadline exceeded"), a network failure
+        # unrelated to the code under test. Install the package once here so
+        # that `npx -y <package>` runs the global copy. `npm install -g`
+        # downloads and exits (no stdio server to hang on, unlike
+        # `npx ... --help`). It is retried for a slow registry and never fails
+        # the job: with the registry down, the tests behave as they did before
+        # this step existed.
+        # The conformance tests prepare with `npx --package`, which does not use
+        # the global copy: the next step serves them.
+        # The step is bounded, because with the registry unreachable the three
+        # attempts can take minutes. A step that runs out of time fails, so
+        # continue-on-error keeps it from failing the job.
+        timeout-minutes: 3
+        continue-on-error: true
         run: |
           for i in 1 2 3; do
             npm install -g @modelcontextprotocol/server-filesystem && break
             echo "npm install attempt $i failed; retrying in 5s..."
             sleep 5
           done || true
+
+      - name: Pre-warm the npx install of the MCP test servers
+        # The MCP conformance tests prepare their server with
+        # `npx --yes --package=<server> -- node -e ""`. That form installs the
+        # package into npx's own directory (`_npx/<hash>` in the npm cache); it
+        # does not use the global install of the step above. Test packages run
+        # in parallel, so the install was made while the other tests ran. Make
+        # it once here, with the same command, so the tests only find it.
+        # Retried for a slow registry; never fails the job, and bounded like
+        # the step above.
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          for pkg in @modelcontextprotocol/server-filesystem @modelcontextprotocol/server-memory; do
+            for i in 1 2 3; do
+              npx --yes --package="$pkg" -- node -e "" && break
+              echo "npx install of $pkg: attempt $i failed; retrying in 5s..."
+              sleep 5
+            done || true
+          done
 
       - name: Run tests with race detection
         env:
@@ -223,8 +250,13 @@ jobs:
           # that own the lines, which a per-package profile cannot do. It is
           # named rather than ./test/..., which would also pull in the
           # loadtest scalability routes.
+          #
+          # -timeout is per test binary: pkg/agent alone takes ~9 minutes here
+          # under -race with cross-package coverage (548s on main at c2e66bce),
+          # so 10m failed it on timing alone. 20m keeps a real hang bounded,
+          # well inside the job's 40-minute limit.
           set -euo pipefail
-          go test -tags fts5 -race -v -timeout=10m \
+          go test -tags fts5 -race -v -timeout=20m \
             -coverprofile=coverage.out \
             -covermode=atomic \
             -coverpkg=./pkg/...,./internal/...,./cmd/... \
@@ -347,6 +379,7 @@ jobs:
           go test -tags fts5 -run=^$ -fuzz='^FuzzTokenCounter$' -fuzztime=30s ./pkg/agent
           go test -tags fts5 -run=^$ -fuzz='^FuzzCompressionProfile$' -fuzztime=30s ./pkg/agent
           go test -tags fts5 -run=^$ -fuzz='^FuzzConfigLoaderYAML$' -fuzztime=30s ./pkg/agent
+          go test -tags fts5 -run=^$ -fuzz='^FuzzValidateAgentConfigMemoryCompression$' -fuzztime=30s ./pkg/agent
 
           echo "✅ Agent package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
@@ -363,6 +396,7 @@ jobs:
           set -euo pipefail
           go test -run=^$ -fuzz='^FuzzSpanAttributes$' -fuzztime=30s ./pkg/observability
           go test -run=^$ -fuzz='^FuzzSpanTimestamps$' -fuzztime=30s ./pkg/observability
+          go test -tags fts5 -race -run=^$ -fuzz='^FuzzRedactCredentialString$' -fuzztime=30s ./pkg/observability
 
           echo "✅ Observability package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
@@ -391,6 +425,13 @@ jobs:
           go test -run=^$ -fuzz='^FuzzAnalyze$' -fuzztime=30s ./pkg/shellpolicy
 
           echo "✅ Shellpolicy package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run fuzz tests (shuttle builtin package)
+        run: |
+          set -euo pipefail
+          go test -tags fts5 -run=^$ -fuzz='^FuzzConfigPath$' -fuzztime=30s ./pkg/shuttle/builtin
+
+          echo "✅ Shuttle builtin package fuzz tests completed" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run fuzz tests with hawk (observability privacy)
         run: |
@@ -658,11 +699,17 @@ jobs:
         run: go run ./cmd/generate-weaver
 
       - name: Pre-warm MCP filesystem server (npm cache)
-        # Same reason as the Linux job: the MCP conformance tests start
-        # `npx -y @modelcontextprotocol/server-*` under a 45s init timeout, and a
+        # Same reason as the Linux job: several MCP tests start
+        # `npx -y @modelcontextprotocol/server-*` under an init timeout, and a
         # cold download on the Windows runner can exceed it ("initialize failed:
-        # context deadline exceeded"). Install the packages once so the timed
-        # tests resolve them from the global npm bin; never hard-fails the job.
+        # context deadline exceeded"). Install the packages once so that
+        # `npx -y <package>` runs the global copy; never hard-fails the job.
+        # The conformance tests prepare with `npx --package`, which does not use
+        # the global copy: the next step serves them.
+        # Bounded as on Linux; the install takes 80 to 90 s on this runner when
+        # the registry answers.
+        timeout-minutes: 5
+        continue-on-error: true
         shell: bash
         run: |
           for i in 1 2 3; do
@@ -670,6 +717,25 @@ jobs:
             echo "npm install attempt $i failed; retrying in 5s..."
             sleep 5
           done || true
+
+      - name: Pre-warm the npx install of the MCP test servers
+        # Same reason as the Linux job. On this runner the global install above
+        # takes over a minute, and the conformance tests' own preparation
+        # (`npx --yes --package=<server> -- node -e ""`, which installs into
+        # npx's own directory) ran past its 2 minute limit while the other
+        # test packages ran. Make that install once here, before the tests.
+        # Bounded as on Linux; it takes 60 to 90 s on this runner.
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: bash
+        run: |
+          for pkg in @modelcontextprotocol/server-filesystem @modelcontextprotocol/server-memory; do
+            for i in 1 2 3; do
+              npx --yes --package="$pkg" -- node -e "" && break
+              echo "npx install of $pkg: attempt $i failed; retrying in 5s..."
+              sleep 5
+            done || true
+          done
 
       - name: Run tests
         shell: bash

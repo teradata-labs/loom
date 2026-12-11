@@ -37,6 +37,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -47,6 +48,33 @@ import (
 // compaction.yaml), where every prompt loom sends lives, so an embedder can
 // change it without a rebuild.
 const foldPromptKey = "memory.fold"
+
+// defaultMaxFailedFoldRounds is how many fold rounds may fail in one turn before
+// the in-loop fold stops arming for the rest of it, when the compression
+// profile does not set max_failed_fold_rounds (SegmentedMemory.MaxFailedFoldRounds). A round fails when two replies
+// in a row are not a usable summary. Each failed round costs two full-context
+// calls and two loop passes, and before the cap the fold armed again at the
+// next seam, so a model that never answers the ask spent about two of every
+// three passes on it. One failed round is the evidence: the turn goes on
+// unfolded, and a send the provider refuses as too long is still answered by
+// ReleasePressure. A new turn arms again.
+const defaultMaxFailedFoldRounds = 1
+
+// MaxFailedFoldRounds is the turn's cap on failed fold rounds: the compression
+// profile's max_failed_fold_rounds, else defaultMaxFailedFoldRounds. 0 means
+// the fold never stops arming.
+func (sm *SegmentedMemory) MaxFailedFoldRounds() int {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if r := sm.compressionProfile.MaxFailedFoldRounds; r != nil {
+		return *r
+	}
+	return defaultMaxFailedFoldRounds
+}
+
+// foldRoundsExhausted reports whether failed rounds reached the cap (never,
+// when the cap is 0).
+func foldRoundsExhausted(failed, limit int) bool { return limit > 0 && failed >= limit }
 
 // foldInstruction is the fold ask as shipped: the transient message appended
 // to the fold call, used when no registry is wired. It is never stored; the
@@ -113,6 +141,143 @@ func (sm *SegmentedMemory) NeedsFold() bool {
 	// again at the next seam.
 	_, excised := sm.foldSplitLocked()
 	return len(excised) > 0
+}
+
+// overUsableWindow reports whether the context estimate is above the usable
+// window, with both figures. The usable window is the memory's (its window
+// less the reply reservation), or ceiling when that is set and smaller:
+// ceiling is the largest prompt the provider accepts (Agent.promptCeiling),
+// which is below the memory's figure when the model is served or listed with
+// a smaller window than the memory budgets against. With the automatic fold
+// off nothing sheds before that line; the conversation loop logs the first
+// send of a turn that passes it.
+//
+// The estimate is the tokenized count whenever it decides or is reported.
+// estimateLocked tokenizes only near the memory's own start mark; far under
+// it, it returns a byte bound that counts about twice the real tokens. With
+// the memory at its 200,000 default and a ceiling of a few thousand, that
+// bound would pass the ceiling at half the real window. So a figure over
+// the line is counted again with the tokenizer before it is believed.
+func (sm *SegmentedMemory) overUsableWindow(ceiling int) (estimate, usable int, over bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	estimate, usable = sm.estimateLocked(), sm.usableLocked()
+	if ceiling > 0 && ceiling < usable {
+		usable = ceiling
+	}
+	if usable <= 0 || estimate <= usable {
+		return estimate, usable, false
+	}
+	estimate = sm.estimateTierLocked(false, true)
+	return estimate, usable, estimate > usable
+}
+
+// estimate is the context estimate the pressure path compares with the
+// window: the compiled context, summary included, without the step in flight.
+// The conversation loop reads it when a fold arms (foldNotice), so the figure
+// before a fold and the one ApplyFoldReply returns after it are the same
+// measure.
+func (sm *SegmentedMemory) estimate() int {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.estimateLocked()
+}
+
+// MetadataAutoCompaction is the Response.Metadata key that tells a host the
+// turn compacted its context. It is set only on a turn in which a fold
+// committed, so a host reads its presence as "the context was compacted". Its
+// value is a map[string]interface{} with seven entries:
+//
+//   - "tokens_before" (int): the estimate when the first fold of the turn
+//     armed, or before the relief pass when that was the first.
+//   - "tokens_after" (int): the estimate after the last fold of the turn.
+//   - "tokens_saved" (int): tokens_before less tokens_after, never below 0.
+//   - "turns_folded" (bool): always true.
+//   - "tool_results_stubbed" (bool): always false; a fold stubs no result.
+//   - "folds_applied" (int): the folds that committed in the turn: each
+//     in-loop fold, and each relief pass after a provider refusal that shed.
+//   - "folds_unusable" (int): the fold replies of the turn that were not a
+//     usable summary. Each was a billed call that folded nothing.
+//
+// The first five are the keys the end-of-turn auto-compaction of the
+// nightly-20261117 build set, with the same meaning. A turn whose fold
+// replies were all unusable, and in which no relief pass shed, has no key;
+// the fold.unusable and fold.disarmed span events say what happened. A
+// requested compaction (CompactSession) is not part of a turn and reports
+// through its own CompactResult.
+const MetadataAutoCompaction = "auto_compaction"
+
+// foldNotice is what the folds of one turn did, for the host:
+// runConversationLoop fills it, synthesizeFinalResponse adds a relief pass of
+// the synthesis send to it, and the loop reports it on the response
+// (Response.Metadata[MetadataAutoCompaction]). A fold that commits is counted
+// and announced whatever path committed it: announce is the one place that
+// does both.
+type foldNotice struct {
+	pendingBefore int  // the estimate when the latest fold armed
+	before, after int  // first fold's armed estimate; last fold's estimate after it
+	count         int  // folds committed this turn
+	hasBefore     bool // before is set (the first committed fold)
+	unusable      int  // fold replies of the turn that could not be used
+}
+
+// armed records the estimate as a fold arms. Only a fold that commits uses
+// it: a reply that cannot be used arms again with a new estimate.
+func (n *foldNotice) armed(estimate int) { n.pendingBefore = estimate }
+
+// applied records a committed fold and the estimate after it. With several
+// folds in a turn, before stays the first fold's and after becomes the last
+// fold's.
+func (n *foldNotice) applied(estimate int) {
+	if !n.hasBefore {
+		n.before, n.hasBefore = n.pendingBefore, true
+	}
+	n.after = estimate
+	n.count++
+}
+
+// unusableReply records one fold reply that was not a usable summary. The
+// loop calls it where it adds the fold.unusable span event.
+func (n *foldNotice) unusableReply() { n.unusable++ }
+
+// announce records a fold that committed (applied) and tells the host at
+// once: one ProgressEvent with Stage StageContextFold on the turn's progress
+// callback, which StreamWeave sends as EXECUTION_STAGE_CONTEXT_FOLD. The
+// loop calls it for an in-loop fold and for a relief pass that shed, and
+// synthesizeFinalResponse for a relief pass of the synthesis send. ctx must
+// be the turn's own context, not the quiet one of a fold call. progress is
+// the figure of the stage the turn is in, so a progress indicator does not
+// move.
+func (n *foldNotice) announce(ctx Context, progress int32, estimate int) {
+	n.applied(estimate)
+	emitProgress(ctx, StageContextFold, progress, foldProgressMessage(n.count, estimate), "")
+}
+
+// foldProgressMessage is the Message of the progress event for the n-th fold
+// committed in a turn, with the estimate after it.
+func foldProgressMessage(n, estimate int) string {
+	return fmt.Sprintf("Context folded (fold %d of this turn, about %d tokens after)", n, estimate)
+}
+
+// record puts the folds on resp under MetadataAutoCompaction: the seven
+// entries that constant documents. A turn with no committed fold adds
+// nothing.
+func (n *foldNotice) record(resp *Response) {
+	if n.count == 0 || resp == nil {
+		return
+	}
+	if resp.Metadata == nil {
+		resp.Metadata = map[string]interface{}{}
+	}
+	resp.Metadata[MetadataAutoCompaction] = map[string]interface{}{
+		"tokens_before":        n.before,
+		"tokens_after":         n.after,
+		"tokens_saved":         max(n.before-n.after, 0),
+		"turns_folded":         true,
+		"tool_results_stubbed": false,
+		"folds_applied":        n.count,
+		"folds_unusable":       n.unusable,
+	}
 }
 
 // parseFoldReply extracts the summary from the model's fold reply. Lenient:
@@ -204,11 +369,26 @@ func (sm *SegmentedMemory) ApplyFoldReply(ctx context.Context, summary string) (
 // checks the binding (claude-fable-5) refuses a request that replays it on
 // anything else. A committed fold rewrites what precedes the rows it keeps, so
 // it drops their blocks. The rows keep their words and their tool calls, and
-// the window estimate is taken from the compile, so it follows. Must hold lock.
+// the window estimate is taken from the compile, so it follows. The turn is
+// recorded (foldedTurn): the rows of the turn in flight now call tools without
+// a block, which one provider form does not accept with thinking on
+// (FoldedThisTurn). Must hold lock.
 func (sm *SegmentedMemory) dropThinkingLocked() {
 	for i := range sm.contextMessages {
 		sm.contextMessages[i].ThinkingBlocks = nil
 	}
+	sm.foldedTurn = sm.currentTurnLocked()
+}
+
+// FoldedThisTurn reports whether a committed fold dropped thinking blocks
+// during the turn in flight. The conversation loop calls it before each send
+// (Agent.foldedTurnCtx): a fold keeps the pending step without its block, and
+// the enabled+budget thinking form refuses a tool-calling message that has no
+// block while thinking is on. A later turn starts with thinking on again.
+func (sm *SegmentedMemory) FoldedThisTurn() bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.foldedTurn != 0 && sm.foldedTurn == sm.currentTurnLocked()
 }
 
 // foldSplitLocked is the in-loop fold's cut of the context: what a full fold
@@ -282,10 +462,12 @@ func (sm *SegmentedMemory) foldSplitLocked() (kept, excised []Message) {
 			// Recent steps: the assistant THREAD survives, its tool traffic
 			// does not. Pairs are stripped whole — the calls leave here, the
 			// results leave via the excised branch below.
-			// The row itself stays unflagged (its text must survive reload);
-			// its RESULTS are excised and flagged below, and on reload the
-			// compile's pair-atomicity fills the orphaned calls with
-			// synthetic failed results — the re-run door.
+			// The row itself stays unflagged (its text must survive reload)
+			// and its stored copy keeps the calls; its RESULTS are excised and
+			// stored folded. On reload, dropFoldedCalls (memory.go) removes
+			// each call whose result is stored folded, so the reload sends
+			// what this memory sends. Only a call with no stored result gets
+			// the compile's synthetic "did not complete" result.
 			mm := m
 			mm.ToolCalls = nil
 			kept = append(kept, mm)
@@ -405,7 +587,7 @@ func (sm *SegmentedMemory) ReplaceInFlightResults(ctx context.Context, note stri
 		if rw, ok := sm.sessionStore.(ResultRewriter); ok {
 			if err := rw.RewriteToolResults(ctx, sm.sessionID, seqs, note); err != nil {
 				zap.L().Warn("step results replaced in memory; the store could not rewrite them",
-					zap.String("session_id", sm.sessionID), zap.Error(err))
+					zap.String("session_id", sm.sessionID), zap.Int("rows", len(seqs)), zap.Error(err))
 			}
 		} else {
 			warnOnce("ResultRewriter", "the store cannot rewrite tool rows; a step replaced for being too large reloads as it was stored")
@@ -415,49 +597,4 @@ func (sm *SegmentedMemory) ReplaceInFlightResults(ctx context.Context, note stri
 	sm.updateTokenCount()
 	sm.tokenCountDirty = false
 	return n
-}
-
-// CallsWithoutResult returns the ids of the tool calls in msgs that no result
-// row among them answers. A session loaded from the store has one for a call
-// that never finished, and for a call whose result a fold removed: the fold
-// keeps a recent assistant row for its words and folds the row's results, and
-// the load reads no folded row.
-func CallsWithoutResult(msgs []Message) []string {
-	answered := make(map[string]bool)
-	for i := range msgs {
-		if msgs[i].Role == "tool" && msgs[i].ToolUseID != "" {
-			answered[msgs[i].ToolUseID] = true
-		}
-	}
-	var ids []string
-	for i := range msgs {
-		for _, c := range msgs[i].ToolCalls {
-			if c.ID != "" && !answered[c.ID] {
-				ids = append(ids, c.ID)
-			}
-		}
-	}
-	return ids
-}
-
-// DropFoldedCalls removes from msgs the tool calls whose results are folded,
-// so a loaded session holds the rows the fold left in memory: the row's
-// words, without its tool traffic. A call with no folded result stays, and
-// compile answers it with the synthetic failed result.
-func DropFoldedCalls(msgs []Message, folded map[string]bool) {
-	if len(folded) == 0 {
-		return
-	}
-	for i := range msgs {
-		if len(msgs[i].ToolCalls) == 0 {
-			continue
-		}
-		var kept []ToolCall
-		for _, c := range msgs[i].ToolCalls {
-			if !folded[c.ID] {
-				kept = append(kept, c)
-			}
-		}
-		msgs[i].ToolCalls = kept
-	}
 }

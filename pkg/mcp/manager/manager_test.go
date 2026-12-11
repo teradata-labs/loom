@@ -301,6 +301,15 @@ func TestManager_Start_AlreadyStarted(t *testing.T) {
 	assert.Contains(t, err.Error(), "already started")
 }
 
+// npxServerStartTimeout bounds the start of an MCP server through npx, and
+// npxTestTimeout the whole test around it. On the Windows CI runner the
+// first start through npx can take longer than 30 seconds while other test
+// packages run, so both are generous. A start that works returns at once.
+const (
+	npxServerStartTimeout = "120s"
+	npxTestTimeout        = 150 * time.Second
+)
+
 // Integration test - requires npx
 func skipIfNoNPX(t *testing.T) {
 	t.Helper()
@@ -319,7 +328,7 @@ func TestManager_Integration_Lifecycle(t *testing.T) {
 				Transport: "stdio",
 				Command:   "npx",
 				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   "30s",
+				Timeout:   npxServerStartTimeout,
 			},
 		},
 		ClientInfo: ClientInfo{
@@ -332,7 +341,7 @@ func TestManager_Integration_Lifecycle(t *testing.T) {
 	mgr, err := NewManager(config, logger)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	// Start manager
@@ -377,7 +386,7 @@ func TestManager_Integration_PartialFailure(t *testing.T) {
 				Transport: "stdio",
 				Command:   "npx",
 				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   "30s",
+				Timeout:   npxServerStartTimeout,
 			},
 			"invalid": {
 				Enabled:   true,
@@ -396,7 +405,7 @@ func TestManager_Integration_PartialFailure(t *testing.T) {
 	mgr, err := NewManager(config, logger)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	// Start should succeed even if one server fails
@@ -472,14 +481,14 @@ func TestManager_Integration_MultipleServers(t *testing.T) {
 				Transport: "stdio",
 				Command:   "npx",
 				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", tmpDir1},
-				Timeout:   "30s",
+				Timeout:   npxServerStartTimeout,
 			},
 			"fs2": {
 				Enabled:   true,
 				Transport: "stdio",
 				Command:   "npx",
 				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", tmpDir2},
-				Timeout:   "30s",
+				Timeout:   npxServerStartTimeout,
 			},
 		},
 		ClientInfo: ClientInfo{
@@ -492,7 +501,7 @@ func TestManager_Integration_MultipleServers(t *testing.T) {
 	mgr, err := NewManager(config, logger)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	err = mgr.Start(ctx)

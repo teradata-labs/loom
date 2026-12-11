@@ -133,6 +133,30 @@ type Agent struct {
 	classifierLLM   LLMProvider // For intent classification / pattern selection
 	compressorLLM   LLMProvider // For memory compression / semantic search reranking
 
+	// Model switch state (switchAgentLLM and switchCompressorLLM in
+	// agent.go). modelSwitchMu serializes the switches, so two of them
+	// cannot leave the client of one and the memory state of the other.
+	// builtCompressor is the compressor NewAgent
+	// built (on compressorLLM, else on llm); a switch rebuilds it, and never
+	// a compressor an embedder set. baseProvider and baseModel name the
+	// client the agent was built with: Config.MaxModelContextTokens describes
+	// that client's server only. The last three are guarded by mu.
+	modelSwitchMu   sync.Mutex
+	builtCompressor MemoryCompressor
+	baseProvider    string
+	baseModel       string
+	// baseLimits is the rule that derived the window and reply reservation
+	// of the client the agent was built with, when NewAgent derived them
+	// for a Vercel AI Gateway model (applyGatewayBudgetWindow); nil when
+	// the owner's limits apply as they are. A switch back to that client
+	// applies it again (switchLimitsLocked). Set once, in NewAgent.
+	baseLimits func(ownerWindow, ownerReserved int) (window, reserved int)
+	// baseCompressorProvider and baseCompressorModel name the dedicated
+	// compressor the agent was built with (empty without one):
+	// Config.CompressorMaxModelContextTokens describes that model only.
+	baseCompressorProvider string
+	baseCompressorModel    string
+
 	// Decision layer (pkg/decision). decisionCfg and decisionShadowStore come
 	// from WithDecisionConfig; initDecisionRouter builds decisionRouter and
 	// decisionRecorder from them after options are applied. decisionWG tracks
@@ -230,8 +254,8 @@ type Agent struct {
 	lazyToolSets []lazyToolSet
 
 	// suppressedBuiltinTools blocks agent-internal registrations (graph_memory,
-	// task_board, manage_skills, load_pattern) and the retrieval tool
-	// (recall) from surfacing to the LLM. Subsystems
+	// task_board, manage_skills, load_pattern) and the retrieval tools
+	// (query_tool_result, recall) from surfacing to the LLM. Subsystems
 	// themselves (extractor, task manager) keep running.
 	//
 	// Populated by WithoutBuiltinTool options. The server (cmd/looms) is
@@ -402,6 +426,13 @@ type Config struct {
 	// is fitted to before the send (0 = the model's listed window).
 	MaxModelContextTokens int
 
+	// CompressorMaxModelContextTokens is MaxModelContextTokens for the
+	// dedicated compressor model (compressor_llm.max_model_context_tokens):
+	// the window it is served with when below its listing. The compressor's
+	// largest input (CompressorWindow) is it less the client's max_tokens,
+	// so a fold chunks to it (0 = the compressor model's listed window).
+	CompressorMaxModelContextTokens int
+
 	// ReservedOutputTokens is the number of tokens reserved for model output (0 = use defaults, typically 10%)
 	ReservedOutputTokens int
 
@@ -416,6 +447,19 @@ type Config struct {
 	// alike, before the pending one; the pressure ladder behind it keeps the
 	// newest K user turns, then K/2 … 1. 0 = default (16).
 	ProtectedRecentTurns int
+
+	// DisableAutoFold turns the automatic fold off. The zero value keeps it
+	// on. A registry agent takes it from
+	// memory.memory_compression.disable_auto_fold (RegistryAgentConfig); a Go
+	// embedder sets it here. The conversation loop reads it (autoFoldOff):
+	// when true the loop does not arm the in-loop fold at the start mark and
+	// runs no relief pass after a provider refuses a prompt as too long, so
+	// that turn ends with the recoverable context_exhausted error. The
+	// failed-round cap (max_failed_fold_rounds) then has nothing to count.
+	// The step check (fitStepToWindow), a requested compaction
+	// (CompactSession) and the load of a session that already holds folds do
+	// not read it.
+	DisableAutoFold bool
 
 	// PatternConfig controls pattern injection (nil = use defaults)
 	PatternConfig *PatternConfig
@@ -579,6 +623,7 @@ const (
 	StageSelfCorrection   = types.StageSelfCorrection
 	StageCompleted        = types.StageCompleted
 	StageFailed           = types.StageFailed
+	StageContextFold      = types.StageContextFold
 )
 
 // agentContext implements Context
