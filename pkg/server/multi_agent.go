@@ -1208,7 +1208,7 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
 				CostEstimated:            resp.Usage.CostEstimated,
 			},
-			TotalCostUsd: resp.Usage.CostUSD,
+			TotalCostUsd: knownCostUSD(resp.Usage.CostUSD),
 		},
 	}, nil
 }
@@ -1511,7 +1511,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		PartialContent: sanitizeUTF8(resp.Content),
 		ContextState:   contextState,
 		Cost: &loomv1.CostInfo{
-			TotalCostUsd: resp.Usage.CostUSD,
+			TotalCostUsd: knownCostUSD(resp.Usage.CostUSD),
 			LlmCost: &loomv1.LLMCost{
 				Provider:                 ag.GetLLMProviderName(),
 				Model:                    ag.GetLLMModel(),

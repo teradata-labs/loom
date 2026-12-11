@@ -1157,8 +1157,8 @@ message CleanupConfig {
 
 // CostInfo tracks LLM and execution costs.
 message CostInfo {
-  // Total cost (USD)
-  double total_cost_usd = 1;
+  // Total cost (USD), when known.
+  optional double total_cost_usd = 1;
 
   // LLM cost breakdown
   LLMCost llm_cost = 2;
@@ -1507,8 +1507,8 @@ message Session {
   // Session state (active, idle, closed)
   string state = 6;
 
-  // Total cost so far
-  double total_cost_usd = 7;
+  // Total cost so far, when known.
+  optional double total_cost_usd = 7;
 
   // Total number of messages (user, assistant, and tool messages)
   int32 conversation_count = 8;
@@ -2029,8 +2029,8 @@ message Trace {
   // All spans (flat list)
   repeated Span spans = 4;
 
-  // Total duration (milliseconds)
-  int64 total_duration_ms = 5;
+  // Total duration (milliseconds), when known.
+  optional int64 total_duration_ms = 5;
 
   // Total cost
   CostInfo total_cost = 6;
@@ -2050,11 +2050,11 @@ message Span {
   // Start timestamp (Unix microseconds)
   int64 start_time_us = 4;
 
-  // End timestamp (Unix microseconds)
-  int64 end_time_us = 5;
+  // End timestamp (Unix microseconds), when known.
+  optional int64 end_time_us = 5;
 
-  // Duration (microseconds)
-  int64 duration_us = 6;
+  // Duration (microseconds), when known.
+  optional int64 duration_us = 6;
 
   // Status (ok, error)
   string status = 7;
@@ -2071,8 +2071,8 @@ message SpanEvent {
   // Event name
   string name = 1;
 
-  // Timestamp (Unix microseconds)
-  int64 timestamp_us = 2;
+  // Timestamp (Unix microseconds), when known.
+  optional int64 timestamp_us = 2;
 
   // Attributes
   map<string, string> attributes = 3;

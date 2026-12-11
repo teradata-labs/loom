@@ -1627,8 +1627,8 @@ func (x *CleanupConfig) GetCheckIntervalSeconds() int64 {
 // CostInfo tracks LLM and execution costs.
 type CostInfo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Total cost (USD)
-	TotalCostUsd float64 `protobuf:"fixed64,1,opt,name=total_cost_usd,json=totalCostUsd,proto3" json:"total_cost_usd,omitempty"`
+	// Total cost (USD), when known.
+	TotalCostUsd *float64 `protobuf:"fixed64,1,opt,name=total_cost_usd,json=totalCostUsd,proto3,oneof" json:"total_cost_usd,omitempty"`
 	// LLM cost breakdown
 	LlmCost *LLMCost `protobuf:"bytes,2,opt,name=llm_cost,json=llmCost,proto3" json:"llm_cost,omitempty"`
 	// Backend execution cost (if applicable)
@@ -1668,8 +1668,8 @@ func (*CostInfo) Descriptor() ([]byte, []int) {
 }
 
 func (x *CostInfo) GetTotalCostUsd() float64 {
-	if x != nil {
-		return x.TotalCostUsd
+	if x != nil && x.TotalCostUsd != nil {
+		return *x.TotalCostUsd
 	}
 	return 0
 }
@@ -3150,8 +3150,8 @@ type Session struct {
 	UpdatedAt int64 `protobuf:"varint,5,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	// Session state (active, idle, closed)
 	State string `protobuf:"bytes,6,opt,name=state,proto3" json:"state,omitempty"`
-	// Total cost so far
-	TotalCostUsd float64 `protobuf:"fixed64,7,opt,name=total_cost_usd,json=totalCostUsd,proto3" json:"total_cost_usd,omitempty"`
+	// Total cost so far, when known.
+	TotalCostUsd *float64 `protobuf:"fixed64,7,opt,name=total_cost_usd,json=totalCostUsd,proto3,oneof" json:"total_cost_usd,omitempty"`
 	// Total number of messages (user, assistant, and tool messages)
 	ConversationCount int32 `protobuf:"varint,8,opt,name=conversation_count,json=conversationCount,proto3" json:"conversation_count,omitempty"`
 	// Metadata
@@ -3245,8 +3245,8 @@ func (x *Session) GetState() string {
 }
 
 func (x *Session) GetTotalCostUsd() float64 {
-	if x != nil {
-		return x.TotalCostUsd
+	if x != nil && x.TotalCostUsd != nil {
+		return *x.TotalCostUsd
 	}
 	return 0
 }
@@ -5579,8 +5579,8 @@ type Trace struct {
 	RootSpan *Span `protobuf:"bytes,3,opt,name=root_span,json=rootSpan,proto3" json:"root_span,omitempty"`
 	// All spans (flat list)
 	Spans []*Span `protobuf:"bytes,4,rep,name=spans,proto3" json:"spans,omitempty"`
-	// Total duration (milliseconds)
-	TotalDurationMs int64 `protobuf:"varint,5,opt,name=total_duration_ms,json=totalDurationMs,proto3" json:"total_duration_ms,omitempty"`
+	// Total duration (milliseconds), when known.
+	TotalDurationMs *int64 `protobuf:"varint,5,opt,name=total_duration_ms,json=totalDurationMs,proto3,oneof" json:"total_duration_ms,omitempty"`
 	// Total cost
 	TotalCost     *CostInfo `protobuf:"bytes,6,opt,name=total_cost,json=totalCost,proto3" json:"total_cost,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -5646,8 +5646,8 @@ func (x *Trace) GetSpans() []*Span {
 }
 
 func (x *Trace) GetTotalDurationMs() int64 {
-	if x != nil {
-		return x.TotalDurationMs
+	if x != nil && x.TotalDurationMs != nil {
+		return *x.TotalDurationMs
 	}
 	return 0
 }
@@ -5670,10 +5670,10 @@ type Span struct {
 	Name string `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
 	// Start timestamp (Unix microseconds)
 	StartTimeUs int64 `protobuf:"varint,4,opt,name=start_time_us,json=startTimeUs,proto3" json:"start_time_us,omitempty"`
-	// End timestamp (Unix microseconds)
-	EndTimeUs int64 `protobuf:"varint,5,opt,name=end_time_us,json=endTimeUs,proto3" json:"end_time_us,omitempty"`
-	// Duration (microseconds)
-	DurationUs int64 `protobuf:"varint,6,opt,name=duration_us,json=durationUs,proto3" json:"duration_us,omitempty"`
+	// End timestamp (Unix microseconds), when known.
+	EndTimeUs *int64 `protobuf:"varint,5,opt,name=end_time_us,json=endTimeUs,proto3,oneof" json:"end_time_us,omitempty"`
+	// Duration (microseconds), when known.
+	DurationUs *int64 `protobuf:"varint,6,opt,name=duration_us,json=durationUs,proto3,oneof" json:"duration_us,omitempty"`
 	// Status (ok, error)
 	Status string `protobuf:"bytes,7,opt,name=status,proto3" json:"status,omitempty"`
 	// Attributes (key-value pairs)
@@ -5743,15 +5743,15 @@ func (x *Span) GetStartTimeUs() int64 {
 }
 
 func (x *Span) GetEndTimeUs() int64 {
-	if x != nil {
-		return x.EndTimeUs
+	if x != nil && x.EndTimeUs != nil {
+		return *x.EndTimeUs
 	}
 	return 0
 }
 
 func (x *Span) GetDurationUs() int64 {
-	if x != nil {
-		return x.DurationUs
+	if x != nil && x.DurationUs != nil {
+		return *x.DurationUs
 	}
 	return 0
 }
@@ -5782,8 +5782,8 @@ type SpanEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Event name
 	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	// Timestamp (Unix microseconds)
-	TimestampUs int64 `protobuf:"varint,2,opt,name=timestamp_us,json=timestampUs,proto3" json:"timestamp_us,omitempty"`
+	// Timestamp (Unix microseconds), when known.
+	TimestampUs *int64 `protobuf:"varint,2,opt,name=timestamp_us,json=timestampUs,proto3,oneof" json:"timestamp_us,omitempty"`
 	// Attributes
 	Attributes    map[string]string `protobuf:"bytes,3,rep,name=attributes,proto3" json:"attributes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
@@ -5828,8 +5828,8 @@ func (x *SpanEvent) GetName() string {
 }
 
 func (x *SpanEvent) GetTimestampUs() int64 {
-	if x != nil {
-		return x.TimestampUs
+	if x != nil && x.TimestampUs != nil {
+		return *x.TimestampUs
 	}
 	return 0
 }
@@ -11808,11 +11808,12 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\rCleanupConfig\x12\x1f\n" +
 	"\vttl_seconds\x18\x01 \x01(\x03R\n" +
 	"ttlSeconds\x124\n" +
-	"\x16check_interval_seconds\x18\x02 \x01(\x03R\x14checkIntervalSeconds\"\x87\x01\n" +
-	"\bCostInfo\x12$\n" +
-	"\x0etotal_cost_usd\x18\x01 \x01(\x01R\ftotalCostUsd\x12+\n" +
+	"\x16check_interval_seconds\x18\x02 \x01(\x03R\x14checkIntervalSeconds\"\x9f\x01\n" +
+	"\bCostInfo\x12)\n" +
+	"\x0etotal_cost_usd\x18\x01 \x01(\x01H\x00R\ftotalCostUsd\x88\x01\x01\x12+\n" +
 	"\bllm_cost\x18\x02 \x01(\v2\x10.loom.v1.LLMCostR\allmCost\x12(\n" +
-	"\x10backend_cost_usd\x18\x03 \x01(\x01R\x0ebackendCostUsd\"\xde\x02\n" +
+	"\x10backend_cost_usd\x18\x03 \x01(\x01R\x0ebackendCostUsdB\x11\n" +
+	"\x0f_total_cost_usd\"\xde\x02\n" +
 	"\aLLMCost\x12!\n" +
 	"\ftotal_tokens\x18\x01 \x01(\x05R\vtotalTokens\x12!\n" +
 	"\finput_tokens\x18\x02 \x01(\x05R\vinputTokens\x12#\n" +
@@ -11928,7 +11929,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xad\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc5\x04\n" +
 	"\aSession\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
@@ -11937,8 +11938,8 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"created_at\x18\x04 \x01(\x03R\tcreatedAt\x12\x1d\n" +
 	"\n" +
 	"updated_at\x18\x05 \x01(\x03R\tupdatedAt\x12\x14\n" +
-	"\x05state\x18\x06 \x01(\tR\x05state\x12$\n" +
-	"\x0etotal_cost_usd\x18\a \x01(\x01R\ftotalCostUsd\x12-\n" +
+	"\x05state\x18\x06 \x01(\tR\x05state\x12)\n" +
+	"\x0etotal_cost_usd\x18\a \x01(\x01H\x00R\ftotalCostUsd\x88\x01\x01\x12-\n" +
 	"\x12conversation_count\x18\b \x01(\x05R\x11conversationCount\x12:\n" +
 	"\bmetadata\x18\t \x03(\v2\x1e.loom.v1.Session.MetadataEntryR\bmetadata\x12\x19\n" +
 	"\bagent_id\x18\n" +
@@ -11952,7 +11953,8 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x0eartifact_count\x18\x0f \x01(\x05R\rartifactCount\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"2\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
+	"\x0f_total_cost_usd\"2\n" +
 	"\x11GetSessionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"\xd6\x01\n" +
@@ -12124,24 +12126,25 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x05cause\x18\x02 \x01(\tR\x05cause\x12\x1a\n" +
 	"\bsolution\x18\x03 \x01(\tR\bsolution\",\n" +
 	"\x0fGetTraceRequest\x12\x19\n" +
-	"\btrace_id\x18\x01 \x01(\tR\atraceId\"\xe5\x01\n" +
+	"\btrace_id\x18\x01 \x01(\tR\atraceId\"\x80\x02\n" +
 	"\x05Trace\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x02 \x01(\tR\tsessionId\x12*\n" +
 	"\troot_span\x18\x03 \x01(\v2\r.loom.v1.SpanR\brootSpan\x12#\n" +
-	"\x05spans\x18\x04 \x03(\v2\r.loom.v1.SpanR\x05spans\x12*\n" +
-	"\x11total_duration_ms\x18\x05 \x01(\x03R\x0ftotalDurationMs\x120\n" +
+	"\x05spans\x18\x04 \x03(\v2\r.loom.v1.SpanR\x05spans\x12/\n" +
+	"\x11total_duration_ms\x18\x05 \x01(\x03H\x00R\x0ftotalDurationMs\x88\x01\x01\x120\n" +
 	"\n" +
-	"total_cost\x18\x06 \x01(\v2\x11.loom.v1.CostInfoR\ttotalCost\"\xee\x02\n" +
+	"total_cost\x18\x06 \x01(\v2\x11.loom.v1.CostInfoR\ttotalCostB\x14\n" +
+	"\x12_total_duration_ms\"\x98\x03\n" +
 	"\x04Span\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1b\n" +
 	"\tparent_id\x18\x02 \x01(\tR\bparentId\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\"\n" +
-	"\rstart_time_us\x18\x04 \x01(\x03R\vstartTimeUs\x12\x1e\n" +
-	"\vend_time_us\x18\x05 \x01(\x03R\tendTimeUs\x12\x1f\n" +
-	"\vduration_us\x18\x06 \x01(\x03R\n" +
-	"durationUs\x12\x16\n" +
+	"\rstart_time_us\x18\x04 \x01(\x03R\vstartTimeUs\x12#\n" +
+	"\vend_time_us\x18\x05 \x01(\x03H\x00R\tendTimeUs\x88\x01\x01\x12$\n" +
+	"\vduration_us\x18\x06 \x01(\x03H\x01R\n" +
+	"durationUs\x88\x01\x01\x12\x16\n" +
 	"\x06status\x18\a \x01(\tR\x06status\x12=\n" +
 	"\n" +
 	"attributes\x18\b \x03(\v2\x1d.loom.v1.Span.AttributesEntryR\n" +
@@ -12149,16 +12152,19 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x06events\x18\t \x03(\v2\x12.loom.v1.SpanEventR\x06events\x1a=\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc5\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x0e\n" +
+	"\f_end_time_usB\x0e\n" +
+	"\f_duration_us\"\xdb\x01\n" +
 	"\tSpanEvent\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12!\n" +
-	"\ftimestamp_us\x18\x02 \x01(\x03R\vtimestampUs\x12B\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12&\n" +
+	"\ftimestamp_us\x18\x02 \x01(\x03H\x00R\vtimestampUs\x88\x01\x01\x12B\n" +
 	"\n" +
 	"attributes\x18\x03 \x03(\v2\".loom.v1.SpanEvent.AttributesEntryR\n" +
 	"attributes\x1a=\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x12\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x0f\n" +
+	"\r_timestamp_us\"\x12\n" +
 	"\x10GetHealthRequest\"\x87\x02\n" +
 	"\fHealthStatus\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\tR\x06status\x12E\n" +
@@ -13388,10 +13394,15 @@ func file_loom_v1_loom_proto_init() {
 	file_loom_v1_storage_proto_init()
 	file_loom_v1_templates_proto_init()
 	file_loom_v1_tools_proto_init()
+	file_loom_v1_loom_proto_msgTypes[10].OneofWrappers = []any{}
+	file_loom_v1_loom_proto_msgTypes[30].OneofWrappers = []any{}
 	file_loom_v1_loom_proto_msgTypes[42].OneofWrappers = []any{
 		(*SessionUpdate_NewMessage)(nil),
 		(*SessionUpdate_StatusChange)(nil),
 	}
+	file_loom_v1_loom_proto_msgTypes[63].OneofWrappers = []any{}
+	file_loom_v1_loom_proto_msgTypes[64].OneofWrappers = []any{}
+	file_loom_v1_loom_proto_msgTypes[65].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

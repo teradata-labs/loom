@@ -209,7 +209,7 @@ func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (*loomv1.W
 				CacheCreationInputTokens: types.SafeInt32(resp.Usage.CacheCreationInputTokens),
 				CostEstimated:            resp.Usage.CostEstimated,
 			},
-			TotalCostUsd: resp.Usage.CostUSD,
+			TotalCostUsd: knownCostUSD(resp.Usage.CostUSD),
 		},
 	}, nil
 }
@@ -373,7 +373,7 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 		PartialContent: sanitizeUTF8(resp.Content),
 		ContextState:   contextState,
 		Cost: &loomv1.CostInfo{
-			TotalCostUsd: resp.Usage.CostUSD,
+			TotalCostUsd: knownCostUSD(resp.Usage.CostUSD),
 			LlmCost: &loomv1.LLMCost{
 				Provider:                 s.agent.GetLLMProviderName(),
 				Model:                    s.agent.GetLLMModel(),
@@ -1517,6 +1517,14 @@ func (s *Server) RequestToolPermission(ctx context.Context, req *loomv1.ToolPerm
 
 // Helper functions
 
+// Scalar cost sources do not distinguish a recorded zero from an unknown cost.
+func knownCostUSD(cost float64) *float64 {
+	if cost == 0 {
+		return nil
+	}
+	return &cost
+}
+
 // ConvertSession converts an agent.Session to proto format, merging artifacts/sessions/<id>/metadata.json when present.
 func ConvertSession(s *agent.Session) *loomv1.Session {
 	return convertSession(s, true)
@@ -1539,7 +1547,7 @@ func convertSession(s *agent.Session, enrichFromArtifactDisk bool) *loomv1.Sessi
 		CreatedAt:         s.CreatedAt.Unix(),
 		UpdatedAt:         s.UpdatedAt.Unix(),
 		State:             "active",
-		TotalCostUsd:      s.TotalCostUSD,
+		TotalCostUsd:      knownCostUSD(s.TotalCostUSD),
 		ConversationCount: s.MessageCount(),
 		Metadata:          md,
 		AgentId:           s.AgentID,

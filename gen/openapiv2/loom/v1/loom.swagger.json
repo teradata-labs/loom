@@ -5000,7 +5000,7 @@
         "totalCostUsd": {
           "type": "number",
           "format": "double",
-          "title": "Total cost (USD)"
+          "description": "Total cost (USD), when known."
         },
         "llmCost": {
           "$ref": "#/definitions/v1LLMCost",
@@ -9225,7 +9225,7 @@
         "totalCostUsd": {
           "type": "number",
           "format": "double",
-          "title": "Total cost so far"
+          "description": "Total cost so far, when known."
         },
         "conversationCount": {
           "type": "integer",
@@ -9589,12 +9589,12 @@
         "endTimeUs": {
           "type": "string",
           "format": "int64",
-          "title": "End timestamp (Unix microseconds)"
+          "description": "End timestamp (Unix microseconds), when known."
         },
         "durationUs": {
           "type": "string",
           "format": "int64",
-          "title": "Duration (microseconds)"
+          "description": "Duration (microseconds), when known."
         },
         "status": {
           "type": "string",
@@ -9628,7 +9628,7 @@
         "timestampUs": {
           "type": "string",
           "format": "int64",
-          "title": "Timestamp (Unix microseconds)"
+          "description": "Timestamp (Unix microseconds), when known."
         },
         "attributes": {
           "type": "object",
@@ -10732,7 +10732,7 @@
         "totalDurationMs": {
           "type": "string",
           "format": "int64",
-          "title": "Total duration (milliseconds)"
+          "description": "Total duration (milliseconds), when known."
         },
         "totalCost": {
           "$ref": "#/definitions/v1CostInfo",
