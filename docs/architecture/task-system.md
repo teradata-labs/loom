@@ -129,6 +129,7 @@ The task system provides persistent, dependency-aware work decomposition and kan
 - Auto-completion cascades: when a task closes, if all siblings under the same parent are terminal, the parent auto-closes recursively.
 - Order without status: a BLOCKS edge does not change either task's status. The dependent stays OPEN; the ready front leaves it out and `ClaimTask` refuses it (`ErrTaskNotReady`) until every blocker is terminal or deleted. `IsReady` and the stores' ready-front queries apply the same rule, so whatever the ready front offers can be claimed; a blocker that cannot be read counts as unfinished.
 - Legacy release: rows an earlier build moved to BLOCKED when the edge was added are moved back to OPEN once their blockers finish (close, cancel, defer) or the edge is removed. An explicit hold (`TransitionTask` to BLOCKED, marked `{"hold":"explicit"}` in its history details) is never released this way.
+- Workflow stage order: the task-tracked orchestrator chains a run's stages with `AddSequenceDependency`, the same BLOCKS edge with a `sequence` mark in its metadata. It orders exactly as any other BLOCKS edge; the mark only says the order is a run's stage order.
 - Graph memory integration: on task close, a memory entity is created summarizing the completed work (salience 0.6, type "experience"). Best-effort.
 - Event publishing is best-effort via `communication.MessageBus`. Failures are logged, not returned.
 

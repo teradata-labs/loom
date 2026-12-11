@@ -342,6 +342,8 @@ Atomically claims a task for an agent session. Fails if already claimed or not i
 - Task waiting on unfinished BLOCKS dependencies (`ErrTaskNotReady` in Go). A task that waits on an earlier one is OPEN, so its status alone does not say whether it can be claimed. A deleted blocker no longer holds it, matching GetReadyFront; a blocker that cannot be read counts as unfinished.
 - Task already claimed by another session
 - WIP limit exceeded for the board's IN_PROGRESS lane
+- A workflow stage ordered after an unfinished stage (`ErrTaskNotReady`): the task-tracked orchestrator chains a run's stages with sequence edges, and the stages wait OPEN, so the claim checks the order
+- A workflow stage (`created_via` `workflow`) whose dependencies or sequence predecessor cannot be read: the storage error, wrapped. A task created any other way is not held by a failed dependency read
 
 ---
 

@@ -236,7 +236,8 @@ func TestDependencyOrder_NilBlockerReadsAsAbsent(t *testing.T) {
 }
 
 // Only a missing row releases the order. A blocker that cannot be read is
-// still unfinished, so its dependent is neither ready nor claimable.
+// still unfinished, so its dependent is neither ready nor claimable; the claim
+// says the store failed rather than "not ready".
 func TestDependencyOrder_UnreadableBlockerFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	store := NewTaskStore(migratedDB(t), observability.NewNoOpTracer())
@@ -249,7 +250,8 @@ func TestDependencyOrder_UnreadableBlockerFailsClosed(t *testing.T) {
 	mgr := task.NewManager(&failingBlockerStore{TaskStore: store, failID: first.ID}, nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
 	require.False(t, mgr.IsReady(ctx, second.ID))
 	_, err = mgr.ClaimTask(ctx, second.ID, "agent", "sess")
-	require.ErrorIs(t, err, task.ErrTaskNotReady)
+	require.ErrorContains(t, err, "database is locked", "the claim reports the storage failure it hit")
+	require.NotErrorIs(t, err, task.ErrTaskNotReady, "a read failure is not an unfinished blocker")
 }
 
 // A person or an outside system is still a real wait: BLOCKED set on purpose

@@ -22,6 +22,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/skills"
 	sqlitestore "github.com/teradata-labs/loom/pkg/storage/sqlite"
 	"github.com/teradata-labs/loom/pkg/task"
+	"github.com/teradata-labs/loom/pkg/taskctx"
 	"github.com/teradata-labs/loom/pkg/types"
 )
 
@@ -146,6 +147,10 @@ func TestEmit_TemplatePath_MaterializesStepsWithDeps(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, fix.Status, "a planned step waiting its turn is not blocked")
 	assert.False(t, m.IsReady(ctx, fix.ID), "but it is still ordered after the first step")
+
+	for _, tk := range res.Tasks {
+		assert.Equal(t, taskctx.CreatedViaSkillTemplate, tk.CreatedVia, "provenance: emitted by the skill's template")
+	}
 }
 
 func TestEmit_TemplatePath_MaxTasksCap(t *testing.T) {

@@ -307,8 +307,8 @@ func (m *Manager) ClaimTask(ctx context.Context, taskID, agentID, sessionID stri
 	defer m.tracer.EndSpan(span)
 
 	// Respect the order its dependencies set (see AddDependency).
-	if !m.IsReady(ctx, taskID) {
-		return nil, fmt.Errorf("claim %s: %w", taskID, ErrTaskNotReady)
+	if err := m.checkClaimOrder(ctx, taskID); err != nil {
+		return nil, err
 	}
 
 	// Check WIP limits before claiming.
@@ -628,6 +628,45 @@ func (m *Manager) blockersFinished(ctx context.Context, taskID string) (bool, er
 // which matches sql.ErrNoRows.
 func isMissingTask(err error) bool {
 	return errors.Is(err, sql.ErrNoRows)
+}
+
+// AddSequenceDependency records the BLOCKS edge a workflow's own stages are
+// chained with (fromTask runs after toTask) and marks it (sequence in the
+// edge's metadata). It orders exactly as AddDependency does: no status changes,
+// and the claim waits for the predecessor. The mark tells a reader of the
+// graph that the order is a run's stage order, not a wait the agent planned.
+func (m *Manager) AddSequenceDependency(ctx context.Context, dep *TaskDependency) error {
+	ctx, span := m.tracer.StartSpan(ctx, "task_manager.add_sequence_dependency")
+	defer m.tracer.EndSpan(span)
+
+	if err := m.detectCycle(ctx, dep.FromTaskID, dep.ToTaskID); err != nil {
+		return err
+	}
+	if dep.Metadata == nil {
+		dep.Metadata = map[string]string{}
+	}
+	dep.Metadata[SequenceDependencyMetadataKey] = "true"
+	return m.store.AddDependency(ctx, dep)
+}
+
+// SequenceDependencyMetadataKey marks a dependency edge written by
+// AddSequenceDependency. It does not change how the edge orders claims.
+const SequenceDependencyMetadataKey = "sequence"
+
+// checkClaimOrder refuses, with ErrTaskNotReady, a claim on a task whose BLOCKS
+// dependencies have not finished (IsReady's rule). When a dependency or a
+// blocker cannot be read, the order cannot be checked, so the claim is refused
+// with the storage error, wrapped, never ErrTaskNotReady: a caller that retries
+// "not ready" would wait forever on what is really a failing store.
+func (m *Manager) checkClaimOrder(ctx context.Context, taskID string) error {
+	finished, err := m.blockersFinished(ctx, taskID)
+	if err != nil {
+		return fmt.Errorf("claim %s: check dependency order: %w", taskID, err)
+	}
+	if !finished {
+		return fmt.Errorf("claim %s: %w", taskID, ErrTaskNotReady)
+	}
+	return nil
 }
 
 // RemoveDependency removes a dependency edge and checks if the dependent task
