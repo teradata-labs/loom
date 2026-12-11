@@ -113,12 +113,13 @@ func TestAHeldChildThatANewListStillNamesStaysHeldAsItStopped(t *testing.T) {
 	assert.Equal(t, 1, tools.called()["confirm:b"], "the gated step ran once")
 }
 
-// A held child that the state's list no longer names is let go: its stop is
-// put to nobody. The engine says so, with a warning and with an event on
-// the state's span, each naming the run, the state, the child, and where and
-// why it stopped; and the checkpoint the state held for it leaves the run's
-// variables, also when the new list is empty.
-func TestAHeldChildThatLeavesTheListIsLetGoWithAWarning(t *testing.T) {
+// A run can end while it still holds a child: a list stopped naming the
+// child, and no later list named it again. The child's stop was put to
+// nobody. A top run that ends says so for each such child, with a warning
+// and an event on the run's span, and drops the checkpoint: the result's
+// variables do not carry it. Before that, the entry whose list did not name
+// the child said that the state keeps it. The child is never run again.
+func TestARunThatEndsWhileItHoldsAChildDropsItWithAWarning(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name string
@@ -134,7 +135,7 @@ func TestAHeldChildThatLeavesTheListIsLetGoWithAWarning(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			const id = "let-go-held"
+			const id = "ends-holding"
 			tools := replanTools(tt.later)
 			core, logs := observer.New(zap.WarnLevel)
 			tracer := observability.NewMockTracer()
@@ -144,35 +145,47 @@ func TestAHeldChildThatLeavesTheListIsLetGoWithAWarning(t *testing.T) {
 			result, err := orch.ExecutePattern(context.Background(), replanning(id))
 			require.NoError(t, err, "no child of the new list stops: the run ends")
 			require.Equal(t, "DONE", result.GetMetadata()["terminal_state"], "the run ends at DONE")
-			assert.Equal(t, 1, tools.called()["confirm:b"], "the child that was let go is not run")
+			assert.Equal(t, 1, tools.called()["confirm:b"], "the held child is not run")
+			assert.Equal(t, 1, tools.called()["pre:b"], "the held child is not started again")
 			assert.Equal(t, tt.preA, tools.called()["pre:a"], "the child for a")
 
 			want := map[string]interface{}{
 				"workflow_id": id, "state": "FORK", "item": "b", "child_run_id": id + "-FORK-b",
 				"stopped_at": "GATED", "suspend_reason": loomv1.SuspendReason_SUSPEND_REASON_GATE.String(),
 			}
-			warned := logs.FilterMessage(unheardLetGoText).All()
-			require.Len(t, warned, 1, "one warning for the child that was let go")
-			assert.Equal(t, want, warned[0].ContextMap(), "the warning names the run, the state, the child, and where and why it stopped")
+			kept := logs.FilterMessage(unheardOffListText).All()
+			require.Len(t, kept, 1, "one warning from the entry whose list did not name the child")
+			assert.Equal(t, want, kept[0].ContextMap(), "it names the run, the state, the child, and where and why it stopped")
+			dropped := logs.FilterMessage(unheardDroppedText).All()
+			require.Len(t, dropped, 1, "one warning when the run ends")
+			assert.Equal(t, want, dropped[0].ContextMap(), "it names the same child")
 
-			var events []observability.Event
-			for _, span := range tracer.GetSpansByName("state_machine.state.FORK") {
-				for _, ev := range span.Events {
-					if ev.Name == UnheardLetGoEvent {
-						events = append(events, ev)
-					}
-				}
-			}
-			require.Len(t, events, 1, "one event on the span of the entry that let the child go")
-			assert.Equal(t, map[string]interface{}{
+			attrs := map[string]interface{}{
 				"workflow.id": id, "state.name": "FORK", "child.item": "b", "child.run_id": id + "-FORK-b",
 				"child.stopped_at": "GATED", "child.suspend_reason": loomv1.SuspendReason_SUSPEND_REASON_GATE.String(),
-			}, events[0].Attributes, "the event has the fields of the warning")
+			}
+			eventsOf := func(spanName, event string) []observability.Event {
+				var out []observability.Event
+				for _, span := range tracer.GetSpansByName(spanName) {
+					for _, ev := range span.Events {
+						if ev.Name == event {
+							out = append(out, ev)
+						}
+					}
+				}
+				return out
+			}
+			offList := eventsOf("state_machine.state.FORK", UnheardOffListEvent)
+			require.Len(t, offList, 1, "one event on the span of the entry that kept the child off its list")
+			assert.Equal(t, attrs, offList[0].Attributes, "the event has the fields of the warning")
+			atEnd := eventsOf("workflow.state_machine", UnheardDroppedEvent)
+			require.Len(t, atEnd, 1, "one event on the run's span when the run ends")
+			assert.Equal(t, attrs, atEnd[0].Attributes, "the event has the fields of the warning")
 
 			var vars map[string]string
 			require.NoError(t, json.Unmarshal([]byte(result.GetMetadata()["vars"]), &vars), "read the run's variables")
 			for name := range vars {
-				assert.False(t, strings.HasPrefix(name, unheardPrefix), "the run still holds a checkpoint in %s", name)
+				assert.False(t, strings.HasPrefix(name, unheardPrefix), "the result still holds a checkpoint in %s", name)
 			}
 		})
 	}

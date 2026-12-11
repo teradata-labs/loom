@@ -859,6 +859,8 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 			return nil, err
 		}
 		if done {
+			// A top run that is over holds no stopped child any more.
+			e.dropUnheardAtEnd(ctx, state)
 			return e.result(state, output, startTime), nil
 		}
 	}
