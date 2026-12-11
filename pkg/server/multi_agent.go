@@ -1251,7 +1251,7 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 		if span != nil {
 			span.RecordError(err)
 			tracer.EndSpan(span)
-			s.RecordTraceSpan(span)
+			s.RecordTraceSpanContext(ctx, span)
 		}
 		return nil, wrapAgentError(err)
 	}
@@ -1262,7 +1262,7 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 		span.SetAttribute("usage.input_tokens", resp.Usage.InputTokens)
 		span.SetAttribute("usage.output_tokens", resp.Usage.OutputTokens)
 		tracer.EndSpan(span)
-		s.RecordTraceSpan(span)
+		s.RecordTraceSpanContext(ctx, span)
 	}
 
 	// Build context state snapshot (after response, reflects post-conversation state)
