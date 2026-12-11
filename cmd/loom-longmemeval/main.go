@@ -369,6 +369,14 @@ func runBenchmark(cmd *cobra.Command, args []string) error {
 	logger := newLogger(verbose)
 	defer func() { _ = logger.Sync() }()
 
+	// Refuse a bad flag before the dataset is read, the server is asked and
+	// the output files are written: Runner.Run refuses the same value, but by
+	// then a run has nothing to write and would replace an earlier results
+	// file with an empty one.
+	if err := checkConcurrency(concurrency); err != nil {
+		return err
+	}
+
 	// Resolve dataset path
 	path := dataset
 	if path == "" {

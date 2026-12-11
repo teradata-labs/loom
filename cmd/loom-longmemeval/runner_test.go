@@ -18,6 +18,9 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -447,6 +450,110 @@ func TestRunAbortsWhenServerIgnoresReplay(t *testing.T) {
 	// replay, no question turn), and the abort keeps later entries from
 	// starting. Concurrency 1 makes the count deterministic.
 	assert.Len(t, fake.snapshotWeaveReqs(), 1)
+}
+
+// A run with no slot can start no entry. It is refused before any work, with
+// the value in the message: 0 used to wait for a slot for ever, and a
+// negative count panicked in make(chan).
+func TestRun_RefusesAConcurrencyBelowOne(t *testing.T) {
+	for _, n := range []int{0, -1} {
+		t.Run(fmt.Sprintf("concurrency %d", n), func(t *testing.T) {
+			fake := &fakeLoomClient{}
+			r := &Runner{
+				config: RunConfig{Mode: ModeConversation, Concurrency: n},
+				logger: zap.NewNop(),
+				client: fake,
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			err := r.Run(ctx, []Entry{testEntry("q1")}, make(chan EntryResult, 1))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("concurrency must be at least 1 (got %d)", n))
+			assert.Empty(t, fake.snapshotWeaveReqs(), "a refused run must send nothing")
+		})
+	}
+}
+
+// The run command refuses a concurrency below 1 before it reads the dataset,
+// asks the server or writes anything: a results file from an earlier run at
+// the same path keeps its bytes. (Runner.Run refuses the value too, but the
+// command writes its output files after Run returns, and would have replaced
+// that file with an empty one.)
+func TestRunBenchmark_ABadConcurrencyIsRefusedBeforeAnyOutputIsWritten(t *testing.T) {
+	saved := struct {
+		concurrency             int
+		output, dataset, server string
+	}{concurrency, output, dataset, serverAddr}
+	t.Cleanup(func() {
+		concurrency, output, dataset, serverAddr = saved.concurrency, saved.output, saved.dataset, saved.server
+	})
+
+	for _, n := range []int{0, -1} {
+		t.Run(fmt.Sprintf("concurrency %d", n), func(t *testing.T) {
+			dir := t.TempDir()
+			earlier := []byte("{\"question_id\":\"kept\"}\n")
+			out := filepath.Join(dir, "results.jsonl")
+			require.NoError(t, os.WriteFile(out, earlier, 0o600))
+
+			concurrency = n
+			output = out
+			dataset = filepath.Join(dir, "no-such-dataset.json") // never read
+			serverAddr = "127.0.0.1:1"                           // never dialled
+
+			err := runBenchmark(nil, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("concurrency must be at least 1 (got %d)", n))
+
+			got, readErr := os.ReadFile(out)
+			require.NoError(t, readErr)
+			assert.Equal(t, earlier, got, "the earlier results file was changed")
+		})
+	}
+}
+
+// An aborted run starts no further entry, also when the abort and a free slot
+// are both ready at the moment the dispatch loop looks. That is the state a
+// worker leaves behind when it aborts and frees its slot before the loop
+// reaches its select; on a loaded machine it made
+// TestRunAbortsWhenServerIgnoresReplay see a second entry start.
+func TestAcquireSlot_AnAbortedRunStartsNoEntryEvenWithAFreeSlot(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		runCtx, abort := context.WithCancel(context.Background())
+		abort()
+		sem := make(chan struct{}, 1) // free: the aborting worker gave its slot back
+
+		require.False(t, acquireSlot(runCtx, sem),
+			"iteration %d: an entry was let through after the abort", i)
+		require.Empty(t, sem, "iteration %d: a refused entry kept its slot", i)
+	}
+}
+
+// A run that is not aborted gets its slot, and waits for one when all are
+// taken.
+func TestAcquireSlot_ALiveRunTakesASlotAndWaitsForOne(t *testing.T) {
+	runCtx, abort := context.WithCancel(context.Background())
+	defer abort()
+	sem := make(chan struct{}, 1)
+
+	require.True(t, acquireSlot(runCtx, sem))
+	require.Len(t, sem, 1)
+
+	got := make(chan bool, 1)
+	go func() { got <- acquireSlot(runCtx, sem) }()
+	select {
+	case <-got:
+		t.Fatal("a second entry started while the only slot was taken")
+	case <-time.After(20 * time.Millisecond):
+	}
+	<-sem // the first entry ends
+	require.True(t, <-got, "the waiting entry did not start when the slot was freed")
+
+	// An abort ends the wait of an entry that has no slot yet.
+	go func() { got <- acquireSlot(runCtx, sem) }()
+	abort()
+	require.False(t, <-got)
+	require.Len(t, sem, 1, "the entry that holds the slot keeps it")
 }
 
 // The same run against a replay-capable server completes cleanly — the echo

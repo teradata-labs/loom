@@ -305,6 +305,11 @@ func (r *Runner) Close() error {
 
 // Run executes the benchmark across all entries.
 func (r *Runner) Run(ctx context.Context, entries []Entry, resultCh chan<- EntryResult) error {
+	// A slot count below 1 can start no entry: 0 made the loop wait for a
+	// slot for ever, and a negative count made the channel panic.
+	if err := checkConcurrency(r.config.Concurrency); err != nil {
+		return err
+	}
 	sem := make(chan struct{}, r.config.Concurrency)
 	var wg sync.WaitGroup
 	var completed atomic.Int64
@@ -317,12 +322,9 @@ func (r *Runner) Run(ctx context.Context, entries []Entry, resultCh chan<- Entry
 	defer abort()
 	var abortErr atomic.Pointer[string]
 
-loop:
 	for i, entry := range entries {
-		select {
-		case <-runCtx.Done():
-			break loop
-		case sem <- struct{}{}:
+		if !acquireSlot(runCtx, sem) {
+			break
 		}
 
 		wg.Add(1)
@@ -359,6 +361,38 @@ loop:
 		return errors.New(*msg)
 	}
 	return ctx.Err()
+}
+
+// checkConcurrency refuses a number of slots that can run no entry. The run
+// command checks it before it does anything, and Runner.Run checks it again
+// for a caller that builds a Runner itself.
+func checkConcurrency(n int) error {
+	if n < 1 {
+		return fmt.Errorf("concurrency must be at least 1 (got %d)", n)
+	}
+	return nil
+}
+
+// acquireSlot takes one slot of sem for the next entry and reports whether
+// the entry may start. It reports false, holding no slot, when the run was
+// aborted or cancelled.
+//
+// The check after the slot is taken is what makes an abort final. A worker
+// that aborts the run closes runCtx first and frees its slot after, so both
+// cases of the select can be ready when the loop arrives at it, and select
+// then picks one at random. Without the second check, one more entry started
+// after the abort about half of the times that happened.
+func acquireSlot(runCtx context.Context, sem chan struct{}) bool {
+	select {
+	case <-runCtx.Done():
+		return false
+	case sem <- struct{}{}:
+	}
+	if runCtx.Err() != nil {
+		<-sem
+		return false
+	}
+	return true
 }
 
 // overrideRejection reports whether an entry failed because the server
