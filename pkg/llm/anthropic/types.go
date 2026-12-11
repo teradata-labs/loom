@@ -13,7 +13,11 @@
 // limitations under the License.
 package anthropic
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/teradata-labs/loom/pkg/llm"
+)
 
 // CacheControl marks a content block for prompt caching.
 // When set to {"type": "ephemeral"}, the block is cached for ~5 minutes.
@@ -65,6 +69,32 @@ type MessagesResponse struct {
 	Model      string         `json:"model"`
 	StopReason string         `json:"stop_reason"`
 	Usage      Usage          `json:"usage"`
+
+	// decoded is set when the response was decoded from JSON, so that a
+	// missing "usage" member reads as unreported usage rather than as a
+	// response built in code.
+	decoded bool
+}
+
+// UnmarshalJSON decodes a response and records that it came from JSON.
+func (r *MessagesResponse) UnmarshalJSON(data []byte) error {
+	type plain MessagesResponse
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*r = MessagesResponse(p)
+	r.decoded = true
+	return nil
+}
+
+// UsageProvenance says which usage counters the response reported. A
+// response built in code (not decoded) declares nothing.
+func (r *MessagesResponse) UsageProvenance() llm.UsageProvenance {
+	if !r.decoded {
+		return llm.UsageProvenance{}
+	}
+	return r.Usage.Provenance()
 }
 
 // Message represents a single message in the conversation.
@@ -209,6 +239,83 @@ type Usage struct {
 	// CacheCreation splits CacheCreationInputTokens by how long the cache
 	// entry lives. The API sends it with the cache totals; nil when absent.
 	CacheCreation *CacheCreation `json:"cache_creation,omitempty"`
+
+	// fields are the non-null members of the decoded usage object; nil when
+	// the object was absent or built in code.
+	fields map[string]bool
+}
+
+// UnmarshalJSON decodes the usage object and records which of its fields the
+// provider sent, so a field that is absent is not mistaken for a reported 0.
+func (u *Usage) UnmarshalJSON(data []byte) error {
+	type plain Usage
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*u = Usage(p)
+	u.fields = llm.JSONFields(data)
+	return nil
+}
+
+// report is the usage report of one usage object of a stream: each counter
+// whose field the object carried, with its value. Fields named in skip are
+// left out (the stream takes their value from other events). The total is
+// not set: the stream computes it once from the merged counters
+// (reportTotal).
+func (u *Usage) report(skip ...string) llm.UsageReport {
+	var r llm.UsageReport
+	if u == nil {
+		return r
+	}
+	has := func(field string) bool {
+		for _, s := range skip {
+			if s == field {
+				return false
+			}
+		}
+		return u.fields[field]
+	}
+	if has("input_tokens") {
+		r.Report(llm.UsageInput, u.InputTokens)
+	}
+	if has("output_tokens") {
+		r.Report(llm.UsageOutput, u.OutputTokens)
+	}
+	if has("cache_read_input_tokens") {
+		r.Report(llm.UsageCacheRead, u.CacheReadInputTokens)
+	}
+	if has("cache_creation_input_tokens") {
+		r.Report(llm.UsageCacheWrite, u.CacheCreationInputTokens)
+	}
+	return r
+}
+
+// reportTotal sets the total of a stream's usage report: input plus output,
+// as the client computes it, reported when both are, else SumSource of the
+// two.
+func reportTotal(r *llm.UsageReport) {
+	in, inOK := r.Value(llm.UsageInput)
+	out, outOK := r.Value(llm.UsageOutput)
+	if inOK && outOK {
+		r.Report(llm.UsageTotal, in+out)
+		return
+	}
+	r.Provenance.Total = llm.SumSource(r.Provenance.Input, r.Provenance.Output)
+}
+
+// Provenance says which usage counters the provider reported. Anthropic
+// buckets are disjoint and loom computes the total as input plus output, so
+// the total is reported only when both are.
+func (u Usage) Provenance() llm.UsageProvenance {
+	p := llm.UsageProvenance{
+		Input:      llm.PresenceSource(u.fields["input_tokens"]),
+		Output:     llm.PresenceSource(u.fields["output_tokens"]),
+		CacheRead:  llm.PresenceSource(u.fields["cache_read_input_tokens"]),
+		CacheWrite: llm.PresenceSource(u.fields["cache_creation_input_tokens"]),
+	}
+	p.Total = llm.SumSource(p.Input, p.Output)
+	return p
 }
 
 // CacheCreation is the API's split of the cache write by entry lifetime.

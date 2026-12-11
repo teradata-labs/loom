@@ -267,7 +267,35 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 	}
 
 	// Convert response with tool name reverse mapping
-	return c.convertResponse(resp, nameMap), nil
+	out := c.convertResponse(resp, nameMap)
+	prov := azureProvenance(resp.UsageProvenance())
+	out.Metadata = prov.Apply(out.Metadata)
+	out.Metadata = c.markCost(prov, out.Metadata)
+	return out, nil
+}
+
+// azureProvenance is the usage provenance of an Azure OpenAI response. The
+// client parses no cache fields (types.Usage carries the provider prompt
+// count), so it declares nothing about the cache buckets.
+func azureProvenance(p llm.UsageProvenance) llm.UsageProvenance {
+	p.CacheRead = llm.UsageUndeclared
+	p.CacheWrite = llm.UsageUndeclared
+	return p
+}
+
+// markCost sets the cost provenance flags for the CostUSD calculateCost
+// computed (see llm.MarkCostProvenance); it never changes CostUSD. The cost
+// prices the prompt count and the output, so those two counters decide whether
+// it was computed from unreported usage.
+func (c *Client) markCost(prov llm.UsageProvenance, md map[string]interface{}) map[string]interface{} {
+	if !prov.Declared() {
+		return md
+	}
+	rate := llm.CostRatePublished
+	if _, _, known := c.rates(); !known {
+		rate = llm.CostRateSubstitute
+	}
+	return llm.MarkCostProvenance(md, rate, prov.Missing(llm.UsageInput, llm.UsageOutput))
 }
 
 // callAPI makes the HTTP request to Azure OpenAI's API.
@@ -466,35 +494,44 @@ func (c *Client) convertResponse(resp *openai.ChatCompletionResponse, nameMap ma
 // calculateCost estimates the cost in USD based on token usage.
 // Azure OpenAI pricing varies by region and deployment type.
 // These are approximate costs based on Pay-As-You-Go pricing.
-func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
+// rates returns the per-million input/output rates calculateCost uses, and
+// whether they are known for this deployment rather than the gpt-4o default.
+func (c *Client) rates() (inputCostPerM, outputCostPerM float64, known bool) {
 	// The catalog (pkg/llm/catalog) is the source of truth for pricing. Fall back
 	// to the provider-local rates below for deployment names it does not list
 	// (Azure routes by deployment name, which is often not a catalog model id).
 	inputCostPerM, outputCostPerM, ok := catalog.LookupPricing("azure-openai", c.modelName)
-	if !ok {
-		switch c.modelName {
-		case "gpt-4o":
-			inputCostPerM = 2.50
-			outputCostPerM = 10.00
-		case "gpt-4o-mini":
-			inputCostPerM = 0.15
-			outputCostPerM = 0.60
-		case "gpt-4-turbo", "gpt-4-turbo-preview":
-			inputCostPerM = 10.00
-			outputCostPerM = 30.00
-		case "gpt-4", "gpt-4-0613":
-			inputCostPerM = 30.00
-			outputCostPerM = 60.00
-		case "gpt-35-turbo", "gpt-3.5-turbo": // Azure uses gpt-35-turbo naming
-			inputCostPerM = 0.50
-			outputCostPerM = 1.50
-		default:
-			// Default to gpt-4o pricing
-			inputCostPerM = 2.50
-			outputCostPerM = 10.00
-		}
+	if ok {
+		return inputCostPerM, outputCostPerM, true
 	}
+	known = true
+	switch c.modelName {
+	case "gpt-4o":
+		inputCostPerM = 2.50
+		outputCostPerM = 10.00
+	case "gpt-4o-mini":
+		inputCostPerM = 0.15
+		outputCostPerM = 0.60
+	case "gpt-4-turbo", "gpt-4-turbo-preview":
+		inputCostPerM = 10.00
+		outputCostPerM = 30.00
+	case "gpt-4", "gpt-4-0613":
+		inputCostPerM = 30.00
+		outputCostPerM = 60.00
+	case "gpt-35-turbo", "gpt-3.5-turbo": // Azure uses gpt-35-turbo naming
+		inputCostPerM = 0.50
+		outputCostPerM = 1.50
+	default:
+		// Default to gpt-4o pricing
+		inputCostPerM = 2.50
+		outputCostPerM = 10.00
+		known = false
+	}
+	return inputCostPerM, outputCostPerM, known
+}
 
+func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
+	inputCostPerM, outputCostPerM, _ := c.rates()
 	inputCost := float64(inputTokens) * inputCostPerM / 1_000_000
 	outputCost := float64(outputTokens) * outputCostPerM / 1_000_000
 	return inputCost + outputCost
@@ -806,6 +843,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// Process SSE stream (same logic as OpenAI)
 	var contentBuffer strings.Builder
 	usage := llmtypes.Usage{}
+	// Usage report of the stream: every counter unreported until a usage
+	// chunk arrives, then that chunk's fields and values. It is kept apart
+	// from usage, which the chunk-count fallback below may overwrite.
+	streamReport := llm.NewUsageReport(azureProvenance(openai.ChatCompletionUsage{}.Provenance()), llmtypes.Usage{})
 	var finishReason string
 	tokenCount := 0
 	var toolCalls []llmtypes.ToolCall
@@ -900,6 +941,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			usage.InputTokens = chunk.Usage.PromptTokens
 			usage.OutputTokens = chunk.Usage.CompletionTokens
 			usage.TotalTokens = chunk.Usage.TotalTokens
+			streamReport = llm.NewUsageReport(azureProvenance(chunk.Usage.Provenance()), usage)
 		}
 
 		select {
@@ -936,6 +978,13 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	if usage.TotalTokens == 0 {
 		usage.OutputTokens = tokenCount
 		usage.TotalTokens = tokenCount
+		// The chunk count is the client estimate, not a token count the
+		// provider reported: the values stay (cost and capacity accounting
+		// read them), and the provenance says what they are. A counter the
+		// usage chunk reported (completion_tokens without total_tokens) keeps
+		// its reported value in the report.
+		streamReport.ReportComputedTotal()
+		streamReport.MarkChunkCountFallback(tokenCount, llm.UsageOutput, llm.UsageTotal)
 	}
 	usage.CostUSD = c.calculateCost(usage.InputTokens, usage.OutputTokens)
 
@@ -965,11 +1014,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		StopReason: stopReason,
 		Usage:      usage,
 		ToolCalls:  toolCalls,
-		Metadata: map[string]interface{}{
+		Metadata: c.markCost(streamReport.CostProvenance(usage), streamReport.Apply(map[string]interface{}{
 			"deployment":    c.deploymentID,
 			"finish_reason": finishReason,
 			"streaming":     true,
-		},
+		}, usage)),
 	}, nil
 }
 

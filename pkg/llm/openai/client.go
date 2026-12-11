@@ -345,6 +345,27 @@ func (c *Client) finishCost(usage *llmtypes.Usage, providerCostUSD float64, md m
 	return md
 }
 
+// markCost sets the cost provenance flags for a CostUSD this client computed
+// from usage (see llm.MarkCostProvenance). It runs after finishCost and never
+// changes CostUSD. A gateway-reported cost is not computed from usage and gets
+// no flag; neither does a response whose usage provenance is undeclared.
+func (c *Client) markCost(usage *llmtypes.Usage, providerCostUSD float64, prov llm.UsageProvenance, md map[string]interface{}) map[string]interface{} {
+	if providerCostUSD > 0 || !prov.Declared() {
+		return md
+	}
+	rate := llm.CostRatePublished
+	if !c.isPriced(usage) {
+		// The gpt-4o guess, or (ReportUnpriced) the creator median estimate
+		// finishCost applied; with no median, finishCost left the cost at 0.
+		rate = llm.CostRateSubstitute
+		if c.reportUnpriced && !usage.CostEstimated {
+			rate = llm.CostRateNone
+		}
+	}
+	return llm.MarkCostProvenance(md, rate,
+		prov.Missing(llm.UsageInput, llm.UsageOutput, llm.UsageCacheRead, llm.UsageCacheWrite))
+}
+
 // isPriced reports whether calculateCost has a real rate for this model at
 // this prompt length (catalog, Claude family, or the built-in table).
 func (c *Client) isPriced(usage *llmtypes.Usage) bool {
@@ -576,7 +597,10 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 	cost := reportedCost(facts, hdr)
 	out := c.convertResponse(resp, cost, nameMap)
 	out.Metadata = facts.Apply(out.Metadata)
+	prov := resp.UsageProvenance()
+	out.Metadata = prov.Apply(out.Metadata)
 	out.Metadata = c.finishCost(&out.Usage, cost, out.Metadata)
+	out.Metadata = c.markCost(&out.Usage, cost, prov, out.Metadata)
 	return out, nil
 }
 
@@ -1407,6 +1431,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	usage := llmtypes.Usage{}
 	// Raw prompt_tokens / total_tokens (cache-inclusive) from the final usage chunk.
 	var promptTokens, rawTotalTokens int
+	// Usage report of the stream: every counter unreported until a usage
+	// chunk arrives, then that chunk's fields and values. It is kept apart
+	// from usage, which the chunk-count fallback below may overwrite.
+	streamReport := llm.NewUsageReport(ChatCompletionUsage{}.Provenance(), llmtypes.Usage{})
 	var finishReason string
 	tokenCount := 0
 	var toolCalls []llmtypes.ToolCall
@@ -1571,6 +1599,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			usage.CacheReadInputTokens = chunk.Usage.CacheRead()
 			usage.CacheCreationInputTokens = chunk.Usage.CacheCreationInputTokens
 			usage.RateLimitTokens = chunk.Usage.MeteredTokens()
+			streamReport = llm.NewUsageReport(chunk.Usage.Provenance(), usage)
 		}
 
 		// Check context cancellation
@@ -1621,6 +1650,13 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	if rawTotalTokens == 0 {
 		usage.OutputTokens = tokenCount
 		usage.TotalTokens = tokenCount // Input tokens not available in stream
+		// The chunk count is the client's estimate, not a token count the
+		// provider reported: the values stay (cost and capacity accounting
+		// read them), and the provenance says what they are. A counter the
+		// usage chunk reported (completion_tokens without total_tokens) keeps
+		// its reported value in the report.
+		streamReport.ReportComputedTotal()
+		streamReport.MarkChunkCountFallback(tokenCount, llm.UsageOutput, llm.UsageTotal)
 	}
 	// calculateCost and the rate limiter take the raw, cache-inclusive
 	// prompt_tokens: cost splits the cache tiers itself, and OpenAI-style TPM
@@ -1701,7 +1737,9 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		md["gen_ms"] = time.Since(firstChunkAt).Milliseconds()
 	}
 	md = streamFacts.Apply(md)
+	md = streamReport.Apply(md, usage)
 	md = c.finishCost(&usage, streamCost, md)
+	md = c.markCost(&usage, streamCost, streamReport.CostProvenance(usage), md)
 
 	return &llmtypes.LLMResponse{
 		Content:        contentBuffer.String(),
