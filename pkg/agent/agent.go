@@ -3916,7 +3916,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// assistantPersisted alone reports success for a batch that was never
 		// written anywhere — exactly the stranding this gate exists to stop.
 		if a.hitlPark != nil && assistantPersisted && a.memory.HasStore() {
-			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage, tools); parkErr != nil {
+			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage, turnCalls, tools); parkErr != nil {
 				return nil, parkErr
 			}
 		}
