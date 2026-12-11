@@ -48,24 +48,36 @@ func gatedAfterPre() *loomv1.WorkflowPattern {
 
 // scriptTools is a ToolExecutor whose every tool answers from say, with the
 // tool, the item it was called for and the number of that call (from 1). It
-// counts the calls by "<tool>:<item>". The first call of `pre` for each item
-// arrives at meet, so that the children of one entry are in PRE together.
+// counts the calls by "<tool>:<item>", and keeps the folder of each call
+// (the engine's loom_dir) under the same key. The first call of `pre` for
+// each item arrives at meet, so that the children of one entry are in PRE
+// together.
 type scriptTools struct {
 	mu    sync.Mutex
 	meet  *meeting
 	calls map[string]int
+	dirs  map[string][]string
 	say   func(tool, item string, call int) string
 }
 
 func newScriptTools(together int, say func(tool, item string, call int) string) *scriptTools {
-	return &scriptTools{meet: newMeeting(together), calls: map[string]int{}, say: say}
+	return &scriptTools{meet: newMeeting(together), calls: map[string]int{}, dirs: map[string][]string{}, say: say}
+}
+
+// ranIn is the folder of each call of tool for item, in call order.
+func (s *scriptTools) ranIn(tool, item string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.dirs[tool+":"+item]...)
 }
 
 func (s *scriptTools) Execute(ctx context.Context, name string, params map[string]interface{}) (*shuttle.Result, error) {
 	item, _ := params["item"].(string)
+	dir, _ := params[ParamDir].(string)
 	s.mu.Lock()
 	s.calls[name+":"+item]++
 	call := s.calls[name+":"+item]
+	s.dirs[name+":"+item] = append(s.dirs[name+":"+item], dir)
 	s.mu.Unlock()
 	if name == "pre" && call == 1 {
 		s.meet.arrive(ctx)
