@@ -334,8 +334,8 @@ type savedPlace struct {
 // which has the same variables: the copy here is read by no resume. It can
 // be several times the size of all the other records. With eight children
 // that each keep a 64 KiB output and stop at a gate together, the note is
-// 2.45 MB at the first park, and written here it put the records of a run
-// whose state is in a child run above the bound at its second park.
+// 2.45 MB at the first park, and written here too, the checkpoint of a run
+// whose state is in a child run would hold it twice.
 func savedPlaceOf(p *Place) savedPlace {
 	saved := savedPlace{StatePath: p.StatePath, Vars: p.Vars, Message: p.Message,
 		StopWord: p.StopWord, Ended: p.Ended, Terminal: p.Terminal}
@@ -381,12 +381,15 @@ func (m *memRecords) snapshot(walk, top string) (string, error) {
 	defer m.mu.Unlock()
 	prefix := walk + recordSep
 	out := savedRecords{Runs: map[string]savedPlace{}}
+	held := 0
 	for key, p := range m.runs {
 		id, ok := strings.CutPrefix(key, prefix)
 		if !ok || id == top {
 			continue
 		}
-		out.Runs[id] = savedPlaceOf(p)
+		saved := savedPlaceOf(p)
+		out.Runs[id] = saved
+		held += unheardBytes(saved.Vars)
 	}
 	if len(out.Runs) == 0 {
 		return "", nil
@@ -410,15 +413,51 @@ func (m *memRecords) snapshot(walk, top string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(body) > MaxRecordsBytes {
-		return "", &recordsTooLarge{runs: len(out.Runs), bytes: len(body)}
+	// The checkpoints a run holds for its stopped children are not counted
+	// (unheardBytes says why).
+	if counted := len(body) - held; counted > MaxRecordsBytes {
+		return "", &recordsTooLarge{runs: len(out.Runs), bytes: counted}
 	}
 	return string(body), nil
 }
 
+// unheardBytes is the size, as JSON, of the checkpoints that vars holds for
+// a run's children that stopped and were not heard (unheardPrefix). snapshot
+// leaves it out of what it holds to MaxRecordsBytes.
+//
+// savedPlaceOf writes such checkpoints only for a run that stopped on a word
+// nothing routes: that run is taken up from its record, and without them its
+// held children would run their steps again. Counted, they made the park of
+// that run fail (ErrRecordsTooLarge). The run can reach that park in a
+// resume that has already applied a person's decision: the child whose gate
+// was approved went on, and then no checkpoint was written. The caller's
+// newest checkpoint was the one from before the decision, and each resume
+// of it ran that child's later steps again and failed again. Whether a run
+// will stop on such a word is not known before the decision is applied, so
+// the refusal cannot be made earlier.
+//
+// The same checkpoints have no bound when the state that holds them is in
+// the top run, or in a run that parked with a checkpoint of its own: they
+// are then in a checkpoint's variables. Leaving them out of the count here
+// gives every place the same rule. The bound still holds everything else in
+// the records.
+func unheardBytes(vars map[string]string) int {
+	n := 0
+	for k, v := range vars {
+		if !strings.HasPrefix(k, unheardPrefix) {
+			continue
+		}
+		if b, err := json.Marshal(v); err == nil {
+			n += len(b)
+		}
+	}
+	return n
+}
+
 // recordsTooLarge is the ErrRecordsTooLarge refusal of one checkpoint, with
 // what was measured: the child runs whose records the walk holds, and the
-// size of those records as JSON. snapshot returns it; buildCheckpoint reads
+// size of those records as JSON, without the checkpoints a run holds for its
+// stopped children (unheardBytes). snapshot returns it; buildCheckpoint reads
 // the numbers for its log line. errors.Is(err, ErrRecordsTooLarge) holds.
 type recordsTooLarge struct {
 	runs  int
@@ -438,10 +477,7 @@ func (r *recordsTooLarge) Unwrap() error { return ErrRecordsTooLarge }
 // children that have finished are counted too, without their last message
 // (savedPlaceOf).
 const recordsTooLargeRemedy = "give the walk fewer children, or keep less in the children's variables " +
-	"(the records of children that have finished are counted, without their last message), " +
-	"or set max_parallel: 1 on a delegate state of a child run whose children stop together " +
-	"(the checkpoints that state holds for them are counted when the child run stops on a word nothing routes); " +
-	"no checkpoint was written"
+	"(the records of children that have finished are counted, without their last message); no checkpoint was written"
 
 // MaxRecordsBytes bounds the run records a top run's checkpoint carries
 // (recordsVar), as JSON: 1 MiB. A checkpoint goes to a file, to a storage
@@ -458,8 +494,9 @@ const recordsTooLargeRemedy = "give the walk fewer children, or keep less in the
 // child run that has ended is not written and not counted (savedPlaceOf).
 // The links between parents and children are counted too. The checkpoints a
 // run holds for its children that stopped and were not heard (unheardPrefix)
-// are among its variables; they are written, and so counted, only for a run
-// that stopped on a word nothing routes (savedPlaceOf).
+// are among its variables. They are written only for a run that stopped on
+// a word nothing routes (savedPlaceOf), and they are not counted
+// (unheardBytes).
 const MaxRecordsBytes = 1 << 20
 
 // MaxOutputVarBytes bounds the output that a tool state keeps in a run

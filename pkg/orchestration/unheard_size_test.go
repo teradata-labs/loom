@@ -147,47 +147,52 @@ func savedRecordsOf(t *testing.T, ckpt *loomv1.WorkflowCheckpoint) savedRecords 
 	return saved
 }
 
-// The limit that is left. A child run that stops on a word nothing routes is
-// taken up from its record, so the checkpoints it holds for its children are
-// written there, and they count toward MaxRecordsBytes. Here one child stops
-// on such a word in a child run that does not route it, beside seven
-// children with full output variables that stop at their gates. The run
-// does not park with records it cannot write: it fails where it would have
-// parked, and the error says what to change.
+// A child run that stops on a word nothing routes is taken up from its
+// record, so the checkpoints it holds for its children are written there
+// (savedPlaceOf). They are not counted toward MaxRecordsBytes (unheardBytes):
+// the run parks, and every child is heard once.
 //
-// When the child that stops on the word is the first of the list, nothing
-// was answered before the failure. When it is the second, the failure comes
-// on the resume that approved the first child's gate: that resume returns
-// the error, and the checkpoint the caller holds is the one before it.
-func TestHeldChildrenOfAChildRunThatStopsOnAnUnroutedWordAreHeldToTheRecordsBound(t *testing.T) {
+// Here one child stops on such a word in a child run that does not route
+// it, beside seven children with full output variables that stop at their
+// gates. Each child has a step with a side effect after its gate (`ship`).
+// The records of the park on the unrouted word are 3.1 MB with the stuck
+// child first, and 2.7 MB with it second.
+//
+// Counted, those records made that park fail with ErrRecordsTooLarge. With
+// the stuck child second, the failure came from the resume that approved the
+// first child's gate: `ship` had run for that child, no checkpoint was
+// written, and each new resume of the checkpoint from before ran `ship` for
+// it again.
+func TestAChildRunThatStopsOnAnUnroutedWordWhileItHoldsChildrenParksAndEachIsHeardOnce(t *testing.T) {
 	t.Parallel()
+	items := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
 	tests := []struct {
 		name string
 		// stuck is the child that stops on the word nothing routes.
 		stuck string
-		// parks is how many times the run parks before it fails.
-		parks int
-		// records is the size of the walk's records at the failure.
+		// records is the size of the run records of the park on that word.
 		records float64
 	}{
-		{name: "the first child stops on the word", stuck: "a", parks: 0, records: 3.06e6},
-		{name: "the second child stops on the word, after the first was approved", stuck: "b", parks: 1, records: 2.69e6},
+		{name: "the first child stops on the word", stuck: "a", records: 3.06e6},
+		{name: "the second child stops on the word, after the first was approved", stuck: "b", records: 2.69e6},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
-			tools := newScriptTools(8, func(tool, item string, _ int) string {
+			tools := newScriptTools(len(items), func(tool, item string, call int) string {
 				switch tool {
 				case "list":
-					return `{"signal": "listed", "items": "a,b,c,d,e,f,g,h"}`
+					return `{"signal": "listed", "items": "` + strings.Join(items, ",") + `"}`
 				case "pre":
-					if item == tt.stuck {
+					if item == tt.stuck && call == 1 {
 						return "the ledger for " + item + " is missing\nstuck"
 					}
 					return "go"
 				case "confirm":
 					return fullOutput("confirmed")
+				case "ship":
+					return "shipped"
 				}
 				return ""
 			})
@@ -195,32 +200,47 @@ func TestHeldChildrenOfAChildRunThatStopsOnAnUnroutedWordAreHeldToTheRecordsBoun
 				return NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zap.NewNop(),
 					Tracer: observability.NewNoOpTracer(), ToolExecutor: tools})
 			}
-			// The child that stops on the word stops in PRE, before any
-			// gate; the others keep the output of their gated step.
+			// PRE, then GATED, which keeps its output and has the gate, then
+			// SHIP. The stuck child stops in PRE, before any gate.
 			spec := func() *loomv1.WorkflowPattern {
 				child := gatedAfterPre()
-				child.GetStateMachine().GetStates()["GATED"].GetTool().OutputVar = "rows"
-				p := running(forkOver("", child, 8))
+				sm := child.GetStateMachine()
+				sm.GetStates()["GATED"].GetTool().OutputVar = "rows"
+				sm.GetStates()["GATED"].Route["confirmed"] = to("SHIP")
+				sm.States["SHIP"] = &loomv1.WorkflowState{
+					Body:  &loomv1.WorkflowState_Tool{Tool: &loomv1.ToolState{Tool: "ship", Params: map[string]string{"item": "{item}"}}},
+					Route: map[string]*loomv1.Transition{"shipped": to("DONE")}}
+				p := running(forkOver("", child, int32(len(items)))) // #nosec G115 -- eight items
 				p.WorkflowId = "wide-stuck"
 				return p
 			}
 
+			onTheWord := 0
 			_, err := host().ExecutePattern(ctx, spec())
-			for n := 0; n < tt.parks; n++ {
+			for n := 1; err != nil; n++ {
+				require.LessOrEqual(t, n, 2*len(items), "the run parks more often than it has stops")
+				require.NotErrorIs(t, err, ErrRecordsTooLarge, "park %d: the held checkpoints must not make the park fail", n)
 				var parked *WorkflowSuspended
-				require.ErrorAs(t, err, &parked, "park %d: the run parks while the records fit", n+1)
-				_, err = host().ResumeWorkflow(ctx, spec(), cold(t, parked.Checkpoint), approve())
+				require.ErrorAs(t, err, &parked, "park %d: the run parks", n)
+				park := ParkOf(parked.Checkpoint)
+				decision := approve()
+				if park.Reason() == loomv1.SuspendReason_SUSPEND_REASON_UNROUTABLE {
+					// The child run stands on its record with the children it
+					// holds. The answer goes to the child that asked.
+					onTheWord++
+					records := len(parked.Checkpoint.GetVars()[recordsVar])
+					t.Logf("park %d on the unrouted word, at %s: records %d bytes, checkpoint %d bytes", n, park.Where(), records, proto.Size(parked.Checkpoint))
+					assert.Greater(t, records, MaxRecordsBytes, "the records carry the checkpoints that the child run holds")
+					assert.InDelta(t, tt.records, records, 0.2e6, "the size of those records")
+					decision = &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: "the ledger is restored"}
+				}
+				_, err = host().ResumeWorkflow(ctx, spec(), cold(t, parked.Checkpoint), decision)
 			}
-			require.ErrorIs(t, err, ErrRecordsTooLarge, "the run fails where it would have parked")
-			var parked *WorkflowSuspended
-			assert.NotErrorAs(t, err, &parked, "no checkpoint is handed back")
-			assert.ErrorContains(t, err, "or set max_parallel: 1 on a delegate state of a child run whose children stop together",
-				"the error names the change that takes the held checkpoints away")
-			assert.ErrorContains(t, err, "no checkpoint was written", "the error says that nothing was written")
-			var big *recordsTooLarge
-			if assert.ErrorAs(t, err, &big, "the error carries what was measured") {
-				t.Logf("the records of the walk: %d bytes for %d child runs", big.bytes, big.runs)
-				assert.InDelta(t, tt.records, big.bytes, 0.2e6, "the records with the held checkpoints")
+			assert.Equal(t, 1, onTheWord, "the run parked once on the unrouted word")
+			calls := tools.called()
+			for _, item := range items {
+				assert.Equal(t, 1, calls["confirm:"+item], "the gated step of %s", item)
+				assert.Equal(t, 1, calls["ship:"+item], "the step after the gate of %s: once, by the approval of its own gate", item)
 			}
 		})
 	}

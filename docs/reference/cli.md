@@ -558,8 +558,7 @@ The records in a checkpoint are at most 1 MiB of JSON
 (`orchestration.MaxRecordsBytes`). A run whose records are larger is not
 checkpointed: it fails when it would park, with an error
 (`orchestration.ErrRecordsTooLarge`) that names the size and the bound. Give
-the run fewer children, keep less in their variables, or set `max_parallel: 1`
-on a delegate state of a child run whose children stop together. The failure marks
+the run fewer children, or keep less in their variables. The failure marks
 the run's span, and the engine logs it at Error level with the run id, the
 size and the bound.
 
@@ -573,7 +572,7 @@ depth, finished or not:
 | Whether it ended, and the terminal it ended at | Yes |
 | Its message (the words its next turn reads) | Only for a child run that has not ended |
 | The list of each run's children | Yes |
-| The checkpoints a child run holds for its children that stopped together and wait to be reported (`__unheard:<STATE>`) | Only for a child run that stopped on an unrouted signal: it is taken up from its record. For every other run they are in its own checkpoint, and the records do not repeat them |
+| The checkpoints a child run holds for its children that stopped together and wait to be reported (`__unheard:<STATE>`) | No. They are written into the records only for a child run that stopped on an unrouted signal, which is taken up from its record; the records can then be larger than the bound. For every other run they are in its own checkpoint, and the records do not repeat them |
 
 The checkpoint does not carry the message of a child run that has ended. A
 resume does not read it: an ended child is not run again, or it is started
