@@ -136,7 +136,6 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 		if a.graphExtractionCadence <= 0 {
 			a.graphExtractionCadence = 5
 		}
-		a.graphToolExecutionsSinceExtraction = 0
 
 		// Conversation-turn-based extraction (fires on LLM responses, not just tool use).
 		a.graphConversationExtractionCadence = int(a.graphMemoryConfig.ConversationExtractionCadence)
@@ -3172,7 +3171,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		a.graphExtractionWG.Add(1)
 		go func() {
 			defer a.graphExtractionWG.Done()
-			a.extractGraphMemoryAsync(extractCtx, session.ID)
+			a.extractGraphMemoryAsync(extractCtx, session)
 		}()
 	}
 
@@ -4512,19 +4511,29 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 	}
 
 	// === AUTOMATIC GRAPH MEMORY EXTRACTION ===
-	// After each tool execution, check if we should extract graph memories.
-	// Skip when the tool IS graph_memory — explicit use is higher quality.
-	if a.enableGraphMemoryExtraction && toolCall.Name != "graph_memory" {
-		a.graphToolExecutionsSinceExtraction++
-		if a.graphToolExecutionsSinceExtraction >= a.graphExtractionCadence {
-			a.graphExtractionWG.Add(1)
-			go func() {
-				defer a.graphExtractionWG.Done()
-				a.extractGraphMemoryAsync(ctx, session.ID)
-			}()
-			a.graphToolExecutionsSinceExtraction = 0
-		}
+	a.maybeExtractAfterTool(ctx, session, toolCall.Name)
+}
+
+// maybeExtractAfterTool counts a tool execution toward the graph memory
+// extraction cadence and starts an extraction when the cadence is reached.
+// The graph_memory tool itself is skipped: explicit use is higher quality.
+//
+// WithoutCancel: the turn may return before extraction ends (a Weave RPC's
+// context is cancelled when it returns); the extraction's own timeout bounds
+// it, as for the per-turn extraction in runConversationLoop.
+func (a *Agent) maybeExtractAfterTool(ctx context.Context, session *Session, toolName string) {
+	if !a.enableGraphMemoryExtraction || toolName == "graph_memory" {
+		return
 	}
+	if !session.RecordGraphExtractionToolExecution(a.graphExtractionCadence) {
+		return
+	}
+	extractCtx := context.WithoutCancel(ctx)
+	a.graphExtractionWG.Add(1)
+	go func(triggered *Session) {
+		defer a.graphExtractionWG.Done()
+		a.extractGraphMemoryAsync(extractCtx, triggered)
+	}(session)
 }
 
 // synthesizeFinalResponse makes the final tool-free LLM call after the

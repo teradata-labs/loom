@@ -216,6 +216,9 @@ These entries change the behavior that the "Agent turn" and "Compaction on reque
 - **An agent's `seed` was ignored under `looms serve`**: the serve builder now passes it to ollama, as the registry did.
 - **`x-api-key` followed cross-host redirects**: Go strips `Authorization` on a redirect to another host but copies other headers. The anthropic client (direct Anthropic, Bedrock Mantle, the gateway's Messages surface) now drops `x-api-key` when a redirect leaves the original host.
 
+#### Graph memory: tool-cadence extraction survives the end of the request
+- **The extraction started every N tool executions ran on the request's context.** `Weave` passes the gRPC request context to the agent, and gRPC cancels it when the RPC returns, so an extraction that started late in a turn lost its LLM call and wrote nothing. It now runs on `context.WithoutCancel`, like the per-turn extraction, and stays bounded by `extraction_timeout_seconds`.
+
 #### LLM transport
 - **The Bedrock Anthropic-SDK client sends a tool schema with no `type` as `object`**, as the raw-HTTP path already did; the top level of a tool's input is an object.
 

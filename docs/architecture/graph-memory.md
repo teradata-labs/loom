@@ -23,6 +23,7 @@ Salience-driven graph-backed episodic memory for persistent, cross-session agent
   - [FTS5 Search](#fts5-search)
   - [Agent Tool](#agent-tool)
   - [Context Injection](#context-injection)
+  - [Tool-Cadence Extraction](#tool-cadence-extraction)
 - [Key Interactions](#key-interactions)
   - [Remember Flow](#remember-flow)
   - [Recall Flow](#recall-flow)
@@ -400,6 +401,12 @@ Uses multiplicative combination (`CombineScores` in `pkg/memory/salience.go:122`
 
 **Implementation**: `pkg/agent/agent.go:graphMemoryNote()` (per-turn context)
 
+
+### Tool-Cadence Extraction
+
+When automatic graph extraction is enabled, each in-memory session counts its own tool executions across turns, excluding `graph_memory`. Reaching the cadence resets that session's count and starts extraction against its recent conversation. Extraction preserves the request's identity for row-level security and can outlive request cancellation, but remains bounded by its extraction timeout. The count is not persisted with session history.
+
+Extraction reads only the session instance that reached the cadence. It begins only if that instance is still registered under its ID when it starts: a session deleted before then is not extracted, and a session recreated under the same ID does not receive the extraction of its predecessor. Deleting a session after extraction has started does not cancel the in-flight extraction.
 
 ## Key Interactions
 

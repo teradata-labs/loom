@@ -111,7 +111,7 @@ func TestExtractionGateSkipsOnConfidentNo(t *testing.T) {
 	a, llm := gateAgent(t, store, extractLiveBand(), dec, shadow)
 	logs := observeGateLogs(t)
 
-	a.extractGraphMemoryAsync(context.Background(), "gate-session")
+	a.extractGraphMemoryAsync(context.Background(), extractionSession(a, "gate-session"))
 
 	assert.Equal(t, 0, llm.getCalls(), "the extraction call never happened")
 	assert.Equal(t, 1, dec.CallCount(), "one cheap question instead")
@@ -155,7 +155,7 @@ func TestExtractionGateExtractsUnlessConfidentlyTold(t *testing.T) {
 			a, llm := gateAgent(t, store, extractLiveBand(), dec, shadow)
 			logs := observeGateLogs(t)
 
-			a.extractGraphMemoryAsync(context.Background(), "gate-session")
+			a.extractGraphMemoryAsync(context.Background(), extractionSession(a, "gate-session"))
 			assert.Equal(t, 1, llm.getCalls(), "extraction ran as it always did")
 			assert.Zero(t, logs.FilterMessage(gateSkipLog).Len(), "no skip line when extraction ran")
 
@@ -181,7 +181,7 @@ func TestExtractionGateShadowRecordsAgainstYield(t *testing.T) {
 	shadow := &memShadowStore{}
 	a, llm := gateAgent(t, store, nil, dec, shadow) // no band: shadow
 
-	a.extractGraphMemoryAsync(context.Background(), "gate-session")
+	a.extractGraphMemoryAsync(context.Background(), extractionSession(a, "gate-session"))
 	assert.Equal(t, 1, llm.getCalls(), "a shadow band never skips the call")
 
 	a.WaitDecisionShadows()
@@ -202,7 +202,7 @@ func TestExtractionGateReferenceIsFalseWhenNothingStored(t *testing.T) {
 	a, llm := gateAgent(t, store, nil, dec, shadow)
 	llm.response = `{"entities":[],"relationships":[],"memories":[]}`
 
-	a.extractGraphMemoryAsync(context.Background(), "gate-session")
+	a.extractGraphMemoryAsync(context.Background(), extractionSession(a, "gate-session"))
 	assert.Equal(t, 1, llm.getCalls())
 
 	a.WaitDecisionShadows()
@@ -218,7 +218,7 @@ func TestExtractionGateLayerOffIsUnchanged(t *testing.T) {
 	store := newTestGraphMemoryStore(t)
 	a, llm := gateAgent(t, store, nil, nil, nil)
 
-	a.extractGraphMemoryAsync(context.Background(), "gate-session")
+	a.extractGraphMemoryAsync(context.Background(), extractionSession(a, "gate-session"))
 	assert.Equal(t, 1, llm.getCalls())
 	a.WaitDecisionShadows() // must not panic without a store
 }
@@ -274,7 +274,7 @@ func TestExtractionGateOverLimitWindowExtractsWithoutAsking(t *testing.T) {
 			require.True(t, ok)
 			segMem.AddMessage(ctx, types.Message{Role: "user", Content: "my new manager is Grace. " + strings.Repeat("x", 7000)})
 
-			a.extractGraphMemoryAsync(ctx, "gate-session")
+			a.extractGraphMemoryAsync(ctx, extractionSession(a, "gate-session"))
 			a.WaitDecisionShadows()
 			assert.Equal(t, 1, llm.getCalls(), "extraction ran over the whole window")
 			assert.Equal(t, 0, dec.CallCount(), "a window the gate cannot see whole is not asked about")
@@ -305,7 +305,7 @@ func TestExtractionGateFailedExtractionIsNotLabelledEmpty(t *testing.T) {
 			a, llm := gateAgent(t, store, nil, dec, shadow) // shadow band
 			llm.response, llm.err = tt.response, tt.err
 
-			a.extractGraphMemoryAsync(context.Background(), "gate-session")
+			a.extractGraphMemoryAsync(context.Background(), extractionSession(a, "gate-session"))
 			a.WaitDecisionShadows()
 			rows, err := shadow.QueryShadow(context.Background(), decision.ShadowQuery{Site: sites.SiteMemoryExtract})
 			require.NoError(t, err)
