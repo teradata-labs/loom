@@ -411,19 +411,19 @@ not suitable for multi-tenant deployments.
 SQLite does **not** support Row-Level Security. When Loom runs with a SQLite backend:
 
 - `require_user_id` is forced to `false` regardless of configuration.
-- All requests use the fixed identity `"default-user"`.
-- The `x-user-id` header is ignored.
+- The `x-user-id` header is read when sent but not required; without it a request is `"default-user"`.
 - All data is accessible to all callers.
 - There is no per-user data isolation.
 
 SQLite mode is single-tenant only. For multi-tenant deployments, use the PostgreSQL backend.
 
-This includes graph memory and its lessons. The SQLite graph-memory store does
-not scope rows by user (every row has `user_id = 'default-user'`, and no query
-filters on it), so a lesson mined in one user's session is recalled and
-injected in every other user's session of the same agent. A lesson can quote
-one user's SQL, table names or values, and it is shown to the other users'
-model as verified guidance.
+Graph memory and its lessons are the exception: the SQLite graph-memory store
+scopes every row and query to the request's user ID (see
+`docs/architecture/graph-memory.md`, "Per-user scope"). `require_user_id` is
+still forced off, but an `x-user-id` header that is sent is read, so callers
+that send one keep their entities, memories and lessons apart. Requests
+without it share `default-user`. The header is not authenticated in this
+mode: whoever can reach the server can send any user ID.
 
 See `docs/reference/sqlite-guidance.md` for details on SQLite limitations.
 
