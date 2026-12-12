@@ -89,6 +89,14 @@ var tokenCountWords = map[string]bool{ //nolint:gochecknoglobals
 	"total": true, "used": true, "estimate": true, "estimated": true,
 }
 
+// booleanFlagWords mark a "tokens" key as a boolean declaration rather than a
+// count or a credential ("llm.tokens.input_includes_cache"). Its value is a
+// bool, not a number, so the token-counter whole-number exemption must not
+// drop it, and it must not be dropped as a credential.
+var booleanFlagWords = map[string]bool{ //nolint:gochecknoglobals
+	"includes": true, "include": true, "included": true,
+}
+
 // credentialKeyKind is what a field name says about its value.
 type credentialKeyKind int
 
@@ -125,10 +133,24 @@ func classifyCredentialKey(name string) credentialKeyKind {
 	if !strings.Contains(k, "token") {
 		return keyPlain
 	}
+	if isBooleanTokenFlag(segments) {
+		return keyPlain
+	}
 	if k == "tokens" || isTokenCounter(segments) {
 		return keyTokenCounter
 	}
 	return keyCredential
+}
+
+// isBooleanTokenFlag reports whether a "tokens" key is a boolean declaration
+// ("llm.tokens.input_includes_cache"), not a count or a credential.
+func isBooleanTokenFlag(segments []string) bool {
+	for _, seg := range segments {
+		if booleanFlagWords[seg] {
+			return true
+		}
+	}
+	return false
 }
 
 // isAPIKeyName reports an API key name by segment, not by substring, so
