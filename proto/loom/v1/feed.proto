@@ -1,0 +1,198 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package loom.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/struct.proto";
+
+option go_package = "github.com/teradata-labs/loom/gen/go/loom/v1;loomv1";
+
+// FeedService is the durable, append-only project event log that powers the
+// human-agent collaboration feed. It records immutable generic events: every
+// event is immutable, server-sequenced per project, and idempotent on
+// (principal, project, idempotency_key). The bus and shared memory are
+// separate consumers; this service does not enforce Workbench approval or delegation policy.
+service FeedService {
+  // AppendFeed commits one event to a project's log. The author is
+  // server-derived from the authenticated principal, never a body field.
+  // A same-key, same-content retry returns the original event with
+  // deduplicated=true; a same-key, different-content retry conflicts.
+  rpc AppendFeed(AppendFeedRequest) returns (AppendFeedResponse) {
+    option (google.api.http) = {
+      post: "/v1/feed:append"
+      body: "*"
+    };
+  }
+
+  // ReadFeed returns one page of a project's committed events in project
+  // sequence order. cursor is an opaque server cursor; empty or null starts
+  // from the beginning. Ordering is ascending; newest-first is a client
+  // presentation choice.
+  rpc ReadFeed(ReadFeedRequest) returns (ReadFeedResponse) {
+    option (google.api.http) = {get: "/v1/feed/{project}"};
+  }
+
+  // GrantAccess grants read/append rights on a project to a principal.
+  // The caller must hold manage rights, or atomically create a new unreserved project by self-grant.
+  rpc GrantAccess(GrantAccessRequest) returns (GrantAccessResponse) {
+    option (google.api.http) = {
+      post: "/v1/feed:grant-access"
+      body: "*"
+    };
+  }
+
+  // RegisterEvidence durably records an artifact in the project-scoped
+  // evidence registry. The author is server-derived from the authenticated
+  // principal; identical content for (project, evidence_id, version) is a no-op; changed content conflicts.
+  rpc RegisterEvidence(RegisterEvidenceRequest) returns (RegisterEvidenceResponse) {
+    option (google.api.http) = {
+      post: "/v1/feed:register-evidence"
+      body: "*"
+    };
+  }
+}
+
+// FeedEvent is the envelope for one committed feed event. The event_id,
+// project_seq, recorded_at, content_hash, and author_* fields are
+// server-assigned and ignored on append.
+message FeedEvent {
+  int32 schema_version = 1;
+  int32 payload_version = 2;
+  string project_id = 3;
+  string event_type = 4;
+  // RFC3339 instant the event describes.
+  string occurred_at = 5;
+  string producer_instance_id = 6;
+  string correlation_id = 7;
+  string run_id = 8;
+  string parent_event_id = 9;
+  bool is_root = 10;
+  repeated string related_event_ids = 11;
+  string action_id = 12;
+  string target_revision = 13;
+  repeated EvidenceRef evidence_refs = 14;
+  string supersedes_event_id = 15;
+  string mode = 16;
+  // Free-form, project-specific event content (game envelope, feed post,
+  // decision, execution receipt, …).
+  google.protobuf.Struct payload = 17;
+
+  // Server-assigned on commit (read-only; ignored on append).
+  string event_id = 18;
+  // Per-project monotonic sequence, as a decimal string (protojson int64
+  // rendering is preserved on the wire).
+  string project_seq = 19;
+  // RFC3339 commit instant.
+  string recorded_at = 20;
+  string content_hash = 21;
+  string author_principal_id = 22;
+  string principal_kind = 23;
+  string delegation_id = 24;
+}
+
+// EvidenceRef points at an immutable artifact that backs an event claim.
+message EvidenceRef {
+  string evidence_id = 1;
+  string version = 2;
+  string sha256 = 3;
+  string selector = 4;
+}
+
+message AppendFeedRequest {
+  FeedEvent event = 1;
+  string idempotency_key = 2;
+}
+
+message AppendFeedResponse {
+  bool ok = 1;
+  bool deduplicated = 2;
+  FeedReceipt receipt = 3;
+  string effective_principal_id = 4;
+  FeedError error = 5;
+}
+
+// FeedReceipt is the commit acknowledgment for one event.
+message FeedReceipt {
+  string event_id = 1;
+  string project_seq = 2;
+  string content_hash = 3;
+  string recording_status = 4;
+}
+
+// FeedError carries a machine-readable code plus a human-readable message.
+message FeedError {
+  string code = 1;
+  string message = 2;
+}
+
+message ReadFeedRequest {
+  string project = 1;
+  // Opaque server cursor; empty means "from the beginning".
+  string cursor = 2;
+  int32 limit = 3;
+}
+
+message ReadFeedResponse {
+  bool ok = 1;
+  string effective_principal_id = 2;
+  string request_id = 3;
+  string server_build = 4;
+  string project_id = 5;
+  repeated FeedEvent events = 6;
+  string next_cursor = 7;
+  bool has_more = 8;
+  // Highest committed sequence visible in this snapshot, as a decimal string.
+  string snapshot_high_watermark = 9;
+  string replay_floor = 10;
+  FeedCoverage coverage = 11;
+  FeedError error = 12;
+}
+
+// FeedCoverage describes the sequence coverage of one read page.
+message FeedCoverage {
+  bool contiguous = 1;
+  string first_seq = 2;
+  string last_seq = 3;
+  int64 event_count = 4;
+}
+
+message GrantAccessRequest {
+  string project = 1;
+  string principal = 2;
+  bool can_read = 3;
+  bool can_append = 4;
+}
+
+message GrantAccessResponse {
+  bool ok = 1;
+  FeedError error = 2;
+}
+
+message RegisterEvidenceRequest {
+  string evidence_id = 1;
+  string project = 2;
+  string version = 3;
+  string sha256 = 4;
+  string selector = 5;
+  // Exact UTF-8 JSON bytes attested by the canonical lower-case SHA-256; selector is an opaque exact-match identifier.
+  string content = 6;
+}
+
+message RegisterEvidenceResponse {
+  bool ok = 1;
+  FeedError error = 2;
+}

@@ -1,0 +1,501 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "loom/v1/feed.proto",
+    "version": "version not set"
+  },
+  "tags": [
+    {
+      "name": "FeedService"
+    }
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "paths": {
+    "/v1/feed/{project}": {
+      "get": {
+        "summary": "ReadFeed returns one page of a project's committed events in project\nsequence order. cursor is an opaque server cursor; empty or null starts\nfrom the beginning. Ordering is ascending; newest-first is a client\npresentation choice.",
+        "operationId": "FeedService_ReadFeed",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ReadFeedResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "cursor",
+            "description": "Opaque server cursor; empty means \"from the beginning\".",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "FeedService"
+        ]
+      }
+    },
+    "/v1/feed:append": {
+      "post": {
+        "summary": "AppendFeed commits one event to a project's log. The author is\nserver-derived from the authenticated principal, never a body field.\nA same-key, same-content retry returns the original event with\ndeduplicated=true; a same-key, different-content retry conflicts.",
+        "operationId": "FeedService_AppendFeed",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1AppendFeedResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1AppendFeedRequest"
+            }
+          }
+        ],
+        "tags": [
+          "FeedService"
+        ]
+      }
+    },
+    "/v1/feed:grant-access": {
+      "post": {
+        "summary": "GrantAccess grants read/append rights on a project to a principal.\nThe caller must hold manage rights, or atomically create a new unreserved project by self-grant.",
+        "operationId": "FeedService_GrantAccess",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GrantAccessResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1GrantAccessRequest"
+            }
+          }
+        ],
+        "tags": [
+          "FeedService"
+        ]
+      }
+    },
+    "/v1/feed:register-evidence": {
+      "post": {
+        "summary": "RegisterEvidence durably records an artifact in the project-scoped\nevidence registry. The author is server-derived from the authenticated\nprincipal; identical content for (project, evidence_id, version) is a no-op; changed content conflicts.",
+        "operationId": "FeedService_RegisterEvidence",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RegisterEvidenceResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RegisterEvidenceRequest"
+            }
+          }
+        ],
+        "tags": [
+          "FeedService"
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "protobufAny": {
+      "type": "object",
+      "properties": {
+        "@type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": {}
+    },
+    "protobufNullValue": {
+      "type": "string",
+      "enum": [
+        "NULL_VALUE"
+      ],
+      "default": "NULL_VALUE",
+      "description": "`NullValue` is a singleton enumeration to represent the null value for the\n`Value` type union.\n\nThe JSON representation for `NullValue` is JSON `null`.\n\n - NULL_VALUE: Null value."
+    },
+    "rpcStatus": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/protobufAny"
+          }
+        }
+      }
+    },
+    "v1AppendFeedRequest": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "$ref": "#/definitions/v1FeedEvent"
+        },
+        "idempotencyKey": {
+          "type": "string"
+        }
+      }
+    },
+    "v1AppendFeedResponse": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "deduplicated": {
+          "type": "boolean"
+        },
+        "receipt": {
+          "$ref": "#/definitions/v1FeedReceipt"
+        },
+        "effectivePrincipalId": {
+          "type": "string"
+        },
+        "error": {
+          "$ref": "#/definitions/v1FeedError"
+        }
+      }
+    },
+    "v1EvidenceRef": {
+      "type": "object",
+      "properties": {
+        "evidenceId": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "selector": {
+          "type": "string"
+        }
+      },
+      "description": "EvidenceRef points at an immutable artifact that backs an event claim."
+    },
+    "v1FeedCoverage": {
+      "type": "object",
+      "properties": {
+        "contiguous": {
+          "type": "boolean"
+        },
+        "firstSeq": {
+          "type": "string"
+        },
+        "lastSeq": {
+          "type": "string"
+        },
+        "eventCount": {
+          "type": "string",
+          "format": "int64"
+        }
+      },
+      "description": "FeedCoverage describes the sequence coverage of one read page."
+    },
+    "v1FeedError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "description": "FeedError carries a machine-readable code plus a human-readable message."
+    },
+    "v1FeedEvent": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "payloadVersion": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "eventType": {
+          "type": "string"
+        },
+        "occurredAt": {
+          "type": "string",
+          "description": "RFC3339 instant the event describes."
+        },
+        "producerInstanceId": {
+          "type": "string"
+        },
+        "correlationId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "parentEventId": {
+          "type": "string"
+        },
+        "isRoot": {
+          "type": "boolean"
+        },
+        "relatedEventIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "actionId": {
+          "type": "string"
+        },
+        "targetRevision": {
+          "type": "string"
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1EvidenceRef"
+          }
+        },
+        "supersedesEventId": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "object",
+          "description": "Free-form, project-specific event content (game envelope, feed post,\ndecision, execution receipt, …)."
+        },
+        "eventId": {
+          "type": "string",
+          "description": "Server-assigned on commit (read-only; ignored on append)."
+        },
+        "projectSeq": {
+          "type": "string",
+          "description": "Per-project monotonic sequence, as a decimal string (protojson int64\nrendering is preserved on the wire)."
+        },
+        "recordedAt": {
+          "type": "string",
+          "description": "RFC3339 commit instant."
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "authorPrincipalId": {
+          "type": "string"
+        },
+        "principalKind": {
+          "type": "string"
+        },
+        "delegationId": {
+          "type": "string"
+        }
+      },
+      "description": "FeedEvent is the envelope for one committed feed event. The event_id,\nproject_seq, recorded_at, content_hash, and author_* fields are\nserver-assigned and ignored on append."
+    },
+    "v1FeedReceipt": {
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string"
+        },
+        "projectSeq": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "recordingStatus": {
+          "type": "string"
+        }
+      },
+      "description": "FeedReceipt is the commit acknowledgment for one event."
+    },
+    "v1GrantAccessRequest": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "principal": {
+          "type": "string"
+        },
+        "canRead": {
+          "type": "boolean"
+        },
+        "canAppend": {
+          "type": "boolean"
+        }
+      }
+    },
+    "v1GrantAccessResponse": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "$ref": "#/definitions/v1FeedError"
+        }
+      }
+    },
+    "v1ReadFeedResponse": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "effectivePrincipalId": {
+          "type": "string"
+        },
+        "requestId": {
+          "type": "string"
+        },
+        "serverBuild": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1FeedEvent"
+          }
+        },
+        "nextCursor": {
+          "type": "string"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "snapshotHighWatermark": {
+          "type": "string",
+          "description": "Highest committed sequence visible in this snapshot, as a decimal string."
+        },
+        "replayFloor": {
+          "type": "string"
+        },
+        "coverage": {
+          "$ref": "#/definitions/v1FeedCoverage"
+        },
+        "error": {
+          "$ref": "#/definitions/v1FeedError"
+        }
+      }
+    },
+    "v1RegisterEvidenceRequest": {
+      "type": "object",
+      "properties": {
+        "evidenceId": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "selector": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string",
+          "description": "Exact UTF-8 JSON bytes attested by the canonical lower-case SHA-256; selector is an opaque exact-match identifier."
+        }
+      }
+    },
+    "v1RegisterEvidenceResponse": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "$ref": "#/definitions/v1FeedError"
+        }
+      }
+    }
+  }
+}

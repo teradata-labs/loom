@@ -362,9 +362,9 @@ func (m *Migrator) appliedVersions(ctx context.Context) (map[int]struct{}, error
 // silently bypass migration 3, and migration 8 would then crash on the
 // missing tasks table.
 //
-// The repair is narrow on purpose: it only handles version 3 when an
-// applied version > 3 already exists. Any other gap will be caught by
-// validateAppliedMigrations and reported, not silently fixed.
+// The other known gap is FeedService's versions 15-17: trajectory databases
+// shipped with version 18 before the feed branch was integrated. Apply those
+// exact missing migrations transactionally; all other gaps still fail validation.
 //
 // Migration 3's SQL is already idempotent (CREATE TABLE/INDEX IF NOT
 // EXISTS, CREATE TRIGGER IF NOT EXISTS, CREATE VIRTUAL TABLE IF NOT
@@ -373,6 +373,19 @@ func (m *Migrator) repairKnownDrift(ctx context.Context) error {
 	applied, err := m.appliedVersions(ctx)
 	if err != nil {
 		return err
+	}
+
+	if _, hasTrajectories := applied[18]; hasTrajectories {
+		for _, migration := range m.migrations {
+			if migration.Version < 15 || migration.Version > 17 {
+				continue
+			}
+			if _, exists := applied[migration.Version]; !exists {
+				if err := m.applyMigration(ctx, migration); err != nil {
+					return fmt.Errorf("repair feed migration %d: %w", migration.Version, err)
+				}
+			}
+		}
 	}
 
 	if _, ok := applied[3]; ok {

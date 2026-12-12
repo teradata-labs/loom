@@ -28,10 +28,17 @@ func WithJWT(ctx context.Context, claims map[string]interface{}) context.Context
 	return context.WithValue(ctx, jwtClaimsKey, claims)
 }
 
-// extractJWT retrieves JWT claims from a context.
-func extractJWT(ctx context.Context) (map[string]interface{}, bool) {
+// JWTFromContext retrieves JWT claims from a context. It returns ok only when
+// a verified JWT (via the Supabase authenticator) attached claims — the legacy
+// x-user-id header and the default-user fallback never set them.
+func JWTFromContext(ctx context.Context) (map[string]interface{}, bool) {
 	claims, ok := ctx.Value(jwtClaimsKey).(map[string]interface{})
 	return claims, ok
+}
+
+// extractJWT retrieves JWT claims from a context (internal alias).
+func extractJWT(ctx context.Context) (map[string]interface{}, bool) {
+	return JWTFromContext(ctx)
 }
 
 // executeQueryWithRLS wraps a query in a transaction with Supabase RLS

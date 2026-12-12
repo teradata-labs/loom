@@ -26,6 +26,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/checkpoint"
 	"github.com/teradata-labs/loom/pkg/decision"
 	"github.com/teradata-labs/loom/pkg/eventlog"
+	"github.com/teradata-labs/loom/pkg/feed"
 	"github.com/teradata-labs/loom/pkg/memory"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -51,6 +52,8 @@ type SQLiteBackend struct {
 	decisionDB          *sql.DB // owned connection for the shadow store; closed in Close()
 	eventLogStore       eventlog.EventLogStore
 	eventLogDB          *sql.DB // owned connection for event log store; closed in Close()
+	feedStore           feed.Store
+	feedDB              *sql.DB // owned connection for feed store; closed in Close()
 	migrator            *sqlite.Migrator
 	migratorDB          *sql.DB // owned connection backing migrator; closed in Close()
 	dbPath              string
@@ -214,6 +217,24 @@ func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Trac
 	}
 	eventLogStore := sqlite.NewEventLogStore(eventLogDB, tracer)
 
+	// Create feed store (uses same DB path, separate connection).
+	feedDB, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, errors.Join(
+			fmt.Errorf("failed to open DB for feed store: %w", err),
+			eventLogDB.Close(),
+			decisionDB.Close(),
+			checkpointDB.Close(),
+			taskDB.Close(),
+			graphMemDB.Close(),
+			migratorDB.Close(),
+			sessionStore.Close(),
+			artifactStore.Close(),
+			humanStore.Close(),
+		)
+	}
+	feedStore := sqlite.NewFeedStore(feedDB)
+
 	return &SQLiteBackend{
 		sessionStore:        sessionStore,
 		artifactStore:       artifactStore,
@@ -228,6 +249,8 @@ func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Trac
 		decisionDB:          decisionDB,
 		eventLogStore:       eventLogStore,
 		eventLogDB:          eventLogDB,
+		feedStore:           feedStore,
+		feedDB:              feedDB,
 		migrator:            migrator,
 		migratorDB:          migratorDB,
 		dbPath:              dbPath,
@@ -341,6 +364,11 @@ func (b *SQLiteBackend) Close() error {
 			firstErr = fmt.Errorf("event log db close: %w", err)
 		}
 	}
+	if b.feedDB != nil {
+		if err := b.feedDB.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("feed db close: %w", err)
+		}
+	}
 	if b.migratorDB != nil {
 		if err := b.migratorDB.Close(); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("migrator db close: %w", err)
@@ -375,6 +403,11 @@ func (b *SQLiteBackend) EventLogStore() eventlog.EventLogStore {
 	return b.eventLogStore
 }
 
+// FeedStore implements backend.FeedProvider.
+func (b *SQLiteBackend) FeedStore() feed.Store {
+	return b.feedStore
+}
+
 // Compile-time checks
 var _ StorageBackend = (*SQLiteBackend)(nil)
 var _ MigrationInspector = (*SQLiteBackend)(nil)
@@ -390,3 +423,5 @@ var _ EventLogProvider = (*SQLiteBackend)(nil)
 func (b *SQLiteBackend) TrajectoryStore() eventlog.TrajectoryStore {
 	return eventlog.NewSQLTrajectoryStore(b.eventLogDB, false)
 }
+
+var _ FeedProvider = (*SQLiteBackend)(nil)

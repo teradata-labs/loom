@@ -26,6 +26,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/checkpoint"
 	"github.com/teradata-labs/loom/pkg/decision"
 	"github.com/teradata-labs/loom/pkg/eventlog"
+	"github.com/teradata-labs/loom/pkg/feed"
 	"github.com/teradata-labs/loom/pkg/memory"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/task"
@@ -115,6 +116,15 @@ type CheckpointStoreProvider interface {
 type EventLogProvider interface {
 	// EventLogStore returns the event log store, or nil if not available.
 	EventLogStore() eventlog.EventLogStore
+}
+
+// FeedProvider is an optional interface that StorageBackend implementations
+// may satisfy to provide the durable, append-only project event log that
+// powers the human-agent collaboration feed. Only backends with the feed
+// migration applied implement this.
+type FeedProvider interface {
+	// FeedStore returns the feed store, or nil if not available.
+	FeedStore() feed.Store
 }
 
 // StorageBackend is the top-level composed interface for all storage operations.

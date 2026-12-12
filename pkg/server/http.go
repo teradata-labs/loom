@@ -33,6 +33,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -83,6 +84,7 @@ type HTTPServer struct {
 	hitlAuth            *Authenticator    // Tenant-aware JWT auth for PostgreSQL.
 	trajectoriesEnabled bool
 	auth                *Authenticator
+	gatewayCredentials  credentials.TransportCredentials
 }
 
 // NewHTTPServer creates an HTTP server that proxies to gRPC
@@ -114,6 +116,12 @@ func NewHTTPServerWithCORS(grpcServer *MultiAgentServer, httpAddr, grpcAddr stri
 // Must be called before Start(); not safe for concurrent use.
 func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 	h.appHTMLProvider = p
+}
+
+// SetGatewayTransportCredentials configures verified transport security for
+// the HTTP gateway's gRPC connection. Call before Start.
+func (h *HTTPServer) SetGatewayTransportCredentials(creds credentials.TransportCredentials) {
+	h.gatewayCredentials = creds
 }
 
 // SetHumanRequestStore wires the shared HITL stored-request store so the
@@ -204,8 +212,18 @@ func (h *HTTPServer) newGatewayHandler(ctx context.Context) (http.Handler, error
 	)
 
 	// Connect to gRPC server
-	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	err := loomv1.RegisterLoomServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts)
+	creds := h.gatewayCredentials
+	if creds == nil {
+		creds = insecure.NewCredentials()
+	}
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	// Wildcard listen addresses are not suitable upstream dial targets.
+	grpcAddr := h.grpcAddr
+	host, port, err := net.SplitHostPort(grpcAddr)
+	if err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+		grpcAddr = net.JoinHostPort("localhost", port)
+	}
+	err = loomv1.RegisterLoomServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to register gateway: %w", err)
 	}
@@ -214,10 +232,10 @@ func (h *HTTPServer) newGatewayHandler(ctx context.Context) (http.Handler, error
 	// google.api.http annotations and are served over gRPC; register them
 	// on the HTTP gateway too so HTTP-only clients (the IDE) can reach
 	// them. Their gRPC servers are registered in cmd_serve.go.
-	if err := loomv1.RegisterTaskServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts); err != nil {
+	if err := loomv1.RegisterTaskServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
 		return nil, fmt.Errorf("failed to register task gateway: %w", err)
 	}
-	if err := loomv1.RegisterSkillsImportServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts); err != nil {
+	if err := loomv1.RegisterSkillsImportServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
 		return nil, fmt.Errorf("failed to register skills gateway: %w", err)
 	}
 
@@ -225,7 +243,7 @@ func (h *HTTPServer) newGatewayHandler(ctx context.Context) (http.Handler, error
 	if h.trajectoriesEnabled {
 		trajectoryMux := runtime.NewServeMux(runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{MarshalOptions: protojson.MarshalOptions{EmitUnpopulated: true}}))
 		trajectoryOpts := append(opts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20), grpc.MaxCallSendMsgSize(16<<20)))
-		if err := loomv1.RegisterTrajectoryServiceHandlerFromEndpoint(ctx, trajectoryMux, h.grpcAddr, trajectoryOpts); err != nil {
+		if err := loomv1.RegisterTrajectoryServiceHandlerFromEndpoint(ctx, trajectoryMux, grpcAddr, trajectoryOpts); err != nil {
 			return nil, fmt.Errorf("register trajectory gateway: %w", err)
 		}
 		trajectories = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -233,6 +251,13 @@ func (h *HTTPServer) newGatewayHandler(ctx context.Context) (http.Handler, error
 
 			trajectoryMux.ServeHTTP(w, r)
 		})
+	}
+
+	// FeedService carries google.api.http annotations and is served over
+	// gRPC; register it on the HTTP gateway too so HTTP-only clients (the
+	// IDE) can reach it. Its gRPC server is registered in cmd_serve.go.
+	if err := loomv1.RegisterFeedServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
+		return nil, fmt.Errorf("failed to register feed gateway: %w", err)
 	}
 
 	return h.routeHandler(mux, trajectories), nil
@@ -264,6 +289,7 @@ func (h *HTTPServer) routeHandler(mux, trajectories http.Handler) http.Handler {
 	rootMux.HandleFunc("/swagger-ui", h.handleSwaggerUI)
 	rootMux.HandleFunc("/swagger-ui/", h.handleSwaggerUI)
 	rootMux.HandleFunc("/openapi.json", h.handleOpenAPISpec)
+	rootMux.HandleFunc("/openapi/feed.json", h.handleFeedOpenAPISpec)
 
 	// SSE endpoint for streaming (custom handler)
 	rootMux.HandleFunc("/v1/weave:stream", h.handleStreamWeaveSSE)
@@ -500,22 +526,66 @@ func (h *HTTPServer) handleSwaggerUI(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(html))
 }
 
-// handleOpenAPISpec serves the OpenAPI specification
+// handleOpenAPISpec serves the main contract with FeedService operations
+// merged in. Separate feed discovery is also available at /openapi/feed.json.
 func (h *HTTPServer) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
-	// Serve the main loom.swagger.json file
-	// In a production setup, this could be embedded or read from disk
-	specPath := "gen/openapiv2/loom/v1/loom.swagger.json"
-
-	// Try to read the spec file
-	spec, err := os.ReadFile(specPath)
+	spec, err := os.ReadFile("gen/openapiv2/loom/v1/loom.swagger.json")
 	if err != nil {
 		h.logger.Error("Failed to read OpenAPI spec", zap.Error(err))
-		http.Error(w, "OpenAPI spec not found", http.StatusNotFound)
+		http.Error(w, "OpenAPI spec not found", 404)
 		return
 	}
-
+	feedSpec, err := os.ReadFile("gen/openapiv2/loom/v1/feed.swagger.json")
+	if err != nil {
+		h.logger.Error("Failed to read Feed OpenAPI spec", zap.Error(err))
+		http.Error(w, "Feed OpenAPI spec unavailable", 500)
+		return
+	}
+	merged, err := mergeFeedOpenAPI(spec, feedSpec)
+	if err != nil {
+		h.logger.Error("Failed to merge OpenAPI spec", zap.Error(err))
+		http.Error(w, "OpenAPI spec unavailable", 500)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(merged)
+}
+func mergeFeedOpenAPI(main, feedSpec []byte) ([]byte, error) {
+	var base, extra map[string]json.RawMessage
+	if err := json.Unmarshal(main, &base); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(feedSpec, &extra); err != nil {
+		return nil, err
+	}
+	for _, section := range []string{"paths", "definitions"} {
+		var left, right map[string]json.RawMessage
+		if err := json.Unmarshal(base[section], &left); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(extra[section], &right); err != nil {
+			return nil, err
+		}
+		for k, v := range right {
+			if _, exists := left[k]; !exists {
+				left[k] = v
+			}
+		}
+		var err error
+		base[section], err = json.Marshal(left)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(base)
+}
+func (h *HTTPServer) handleFeedOpenAPISpec(w http.ResponseWriter, r *http.Request) {
+	spec, err := os.ReadFile("gen/openapiv2/loom/v1/feed.swagger.json")
+	if err != nil {
+		http.Error(w, "Feed OpenAPI spec not found", 404)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(spec)
 }
 
