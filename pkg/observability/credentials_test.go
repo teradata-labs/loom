@@ -252,6 +252,31 @@ func TestClassifyCredentialKey(t *testing.T) {
 	}
 }
 
+func TestBooleanTokenFlagExemption(t *testing.T) {
+	// The cache-inclusion declaration is a bool, not a count or a credential.
+	for _, k := range []string{"llm.tokens.input_includes_cache", "llm.tokens.output_includes_cache"} {
+		if classifyCredentialKey(k) != keyPlain {
+			t.Errorf("%q should be a plain boolean declaration, got %v", k, classifyCredentialKey(k))
+		}
+		if isCredentialPair(k, false) || isCredentialPair(k, true) {
+			t.Errorf("%s=true/false is a declaration and must be kept", k)
+		}
+	}
+	// The "includes" flag must not exempt a credential key: a token segment
+	// without a counter context is still a credential whatever its value.
+	for _, k := range []string{
+		"access_token_includes", "refresh_token_include", "auth_token_included",
+		"api_key_included", "session_token_includes", "bearer_token_includes",
+	} {
+		if classifyCredentialKey(k) != keyCredential {
+			t.Errorf("%q should still name a credential, got %v", k, classifyCredentialKey(k))
+		}
+		if !isCredentialPair(k, false) || !isCredentialPair(k, "opaque") {
+			t.Errorf("%q must be removed whatever its value", k)
+		}
+	}
+}
+
 func TestRedactTextNestedAndAdjacent(t *testing.T) {
 	tests := []struct {
 		name, input string

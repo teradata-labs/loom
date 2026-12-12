@@ -143,10 +143,20 @@ func classifyCredentialKey(name string) credentialKeyKind {
 }
 
 // isBooleanTokenFlag reports whether a "tokens" key is a boolean declaration
-// ("llm.tokens.input_includes_cache"), not a count or a credential.
+// ("llm.tokens.input_includes_cache"), not a count or a credential. The flag
+// segment only exempts within a token-counter context (a "tokens" segment plus
+// a counter-context segment), so a credential key like "access_token_includes"
+// is still classified as a credential.
 func isBooleanTokenFlag(segments []string) bool {
+	sawTokens, sawContext := false, false
 	for _, seg := range segments {
-		if booleanFlagWords[seg] {
+		if seg == "tokens" {
+			sawTokens = true
+		}
+		if tokenCounterContext[seg] {
+			sawContext = true
+		}
+		if booleanFlagWords[seg] && sawTokens && sawContext {
 			return true
 		}
 	}
