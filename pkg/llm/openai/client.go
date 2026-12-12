@@ -528,6 +528,11 @@ func (c *Client) Model() string {
 	return c.model
 }
 
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.maxTokens }
+
 // Chat sends a conversation to OpenAI and returns the response.
 func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
 	// Convert messages to OpenAI format
@@ -790,6 +795,45 @@ func mergeSystemMessages(msgs []ChatMessage) []ChatMessage {
 		return rest
 	}
 	return append([]ChatMessage{{Role: "system", Content: strings.Join(systemTexts, "\n\n")}}, rest...)
+}
+
+// ThinkingOffWhenSuppressed reports whether a request marked by
+// llm.ContextSuppressThinking goes out with thinking off
+// (types.ThinkingSuppressionReporter). The agent asks it before it records a
+// marked send. The answer comes from thinkingParam and reasoningParam, the
+// builders of the request's thinking field and reasoning object
+// (llm.SuppressionTurnsThinkingOff): true only when the unmarked request
+// carries enabled+budget thinking or the reasoning object and the mark
+// removes it. Only a Claude-family model that does not take adaptive
+// thinking gets that: the thinking field on the litellm path, the reasoning
+// object on the Vercel AI Gateway Chat surface.
+func (c *Client) ThinkingOffWhenSuppressed() bool {
+	return llm.SuppressionTurnsThinkingOff(c.thinkingForm)
+}
+
+// ThinkingForm returns the thinking form an unmarked request carries
+// (types.ThinkingSuppressionReporter), read from thinkingParam and
+// reasoningParam. The agent records it on the llm.thinking_suppressed event.
+func (c *Client) ThinkingForm() string {
+	return c.thinkingForm(context.Background())
+}
+
+// thinkingForm names what a request built with ctx carries to make the model
+// think (types.ThinkingForm*): the thinking field that thinkingParam builds,
+// or the reasoning object that reasoningParam builds. A client sends at most
+// one of the two (Config.ReasoningObject selects which builder can answer).
+// ThinkingOffWhenSuppressed and ThinkingForm call it.
+func (c *Client) thinkingForm(ctx context.Context) string {
+	switch t := c.thinkingParam(ctx); {
+	case t != nil && t["type"] == "adaptive":
+		return llmtypes.ThinkingFormAdaptive
+	case t != nil:
+		return llmtypes.ThinkingFormBudget
+	case c.reasoningParam(ctx) != nil:
+		return llmtypes.ThinkingFormReasoning
+	default:
+		return llmtypes.ThinkingFormNone
+	}
 }
 
 // emitsCacheControl reports whether the configured model is Anthropic-backed —

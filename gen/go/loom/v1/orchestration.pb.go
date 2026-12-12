@@ -958,14 +958,26 @@ type HITLGateRequest struct {
 	Question string `protobuf:"bytes,4,opt,name=question,proto3" json:"question,omitempty"`
 	// The full stage output under review.
 	StageOutput string `protobuf:"bytes,5,opt,name=stage_output,json=stageOutput,proto3" json:"stage_output,omitempty"`
-	// Request type (approval, decision, input, review).
+	// Request type. A review gate carries the gate's type (approval, decision,
+	// input, review). "agent_question" means the stage's agent asked a person a
+	// question and its turn parked: the checkpoint's next_stage_index is then the
+	// asking stage itself (not the stage after it), question holds the park
+	// notice, parked_request_id / parked_session_id name the human request, and
+	// the answer travels in GateDecision.feedback on an APPROVE (REVISE is
+	// refused; REJECT ends the run).
 	RequestType string `protobuf:"bytes,6,opt,name=request_type,json=requestType,proto3" json:"request_type,omitempty"`
 	// Advisory decision timeout in seconds (from HITLGate.timeout_seconds).
 	TimeoutSeconds int32 `protobuf:"varint,7,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
 	// Suggested decision options for the UI (e.g. approve, revise, reject).
-	Options       []string `protobuf:"bytes,8,rep,name=options,proto3" json:"options,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Options []string `protobuf:"bytes,8,rep,name=options,proto3" json:"options,omitempty"`
+	// Set only for request_type "agent_question": the id of the human request
+	// the parked turn stored (agent.TurnParkedError.RequestID), and the session
+	// the stage parked in. A host reads these instead of parsing question. Each
+	// ask, including a second ask or a validation retry that asks, gets its own.
+	ParkedRequestId string `protobuf:"bytes,9,opt,name=parked_request_id,json=parkedRequestId,proto3" json:"parked_request_id,omitempty"`
+	ParkedSessionId string `protobuf:"bytes,10,opt,name=parked_session_id,json=parkedSessionId,proto3" json:"parked_session_id,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *HITLGateRequest) Reset() {
@@ -1052,6 +1064,20 @@ func (x *HITLGateRequest) GetOptions() []string {
 		return x.Options
 	}
 	return nil
+}
+
+func (x *HITLGateRequest) GetParkedRequestId() string {
+	if x != nil {
+		return x.ParkedRequestId
+	}
+	return ""
+}
+
+func (x *HITLGateRequest) GetParkedSessionId() string {
+	if x != nil {
+		return x.ParkedSessionId
+	}
+	return ""
 }
 
 // GateDecision carries the human's decision back into the executor.
@@ -1176,7 +1202,22 @@ type WorkflowCheckpoint struct {
 	// and the CLI's --user is equally unauthenticated, so in the CLI it grants
 	// nothing. A server must never take the tenant from this field: it has to use
 	// the tenant of the authenticated caller.
-	TenantUserId  string `protobuf:"bytes,15,opt,name=tenant_user_id,json=tenantUserId,proto3" json:"tenant_user_id,omitempty"`
+	TenantUserId string `protobuf:"bytes,15,opt,name=tenant_user_id,json=tenantUserId,proto3" json:"tenant_user_id,omitempty"`
+	// Answers a person already gave to earlier questions from the stage this
+	// checkpoint is waiting on, oldest first. Set only on a checkpoint taken on
+	// an agent's question (pending_gate.request_type "agent_question") whose
+	// stage had asked before in this run: each answered re-run starts a fresh
+	// session, so these are how that stage still sees its earlier answers. On
+	// resume the new answer is appended and every answer is threaded into the
+	// stage's prompt (and into an output-validation retry's prompt).
+	StageAnswers []string `protobuf:"bytes,16,rep,name=stage_answers,json=stageAnswers,proto3" json:"stage_answers,omitempty"`
+	// LLM usage the run made before this suspension that no result in
+	// all_results carries: the executor's own calls (a stage validation), a
+	// replaced attempt, and the turn that parked on an agent's question. The
+	// resume adds it to the run's totals, so a suspended run's cost is not lost.
+	// Cumulative across suspensions. Unset on a checkpoint from an earlier
+	// version, which therefore omits those calls.
+	CarriedUsage  *AgentExecutionCost `protobuf:"bytes,17,opt,name=carried_usage,json=carriedUsage,proto3" json:"carried_usage,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1314,6 +1355,20 @@ func (x *WorkflowCheckpoint) GetTenantUserId() string {
 		return x.TenantUserId
 	}
 	return ""
+}
+
+func (x *WorkflowCheckpoint) GetStageAnswers() []string {
+	if x != nil {
+		return x.StageAnswers
+	}
+	return nil
+}
+
+func (x *WorkflowCheckpoint) GetCarriedUsage() *AgentExecutionCost {
+	if x != nil {
+		return x.CarriedUsage
+	}
+	return nil
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.
@@ -3675,7 +3730,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x16revise_target_stage_id\x18\x04 \x01(\tR\x13reviseTargetStageId\x12#\n" +
 	"\rmax_revisions\x18\x05 \x01(\x05R\fmaxRevisions\x129\n" +
 	"\n" +
-	"on_timeout\x18\x06 \x01(\x0e2\x1a.loom.v1.GateTimeoutActionR\tonTimeout\"\xa0\x02\n" +
+	"on_timeout\x18\x06 \x01(\x0e2\x1a.loom.v1.GateTimeoutActionR\tonTimeout\"\xf8\x02\n" +
 	"\x0fHITLGateRequest\x12\x1f\n" +
 	"\vworkflow_id\x18\x01 \x01(\tR\n" +
 	"workflowId\x12$\n" +
@@ -3685,12 +3740,15 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\fstage_output\x18\x05 \x01(\tR\vstageOutput\x12!\n" +
 	"\frequest_type\x18\x06 \x01(\tR\vrequestType\x12'\n" +
 	"\x0ftimeout_seconds\x18\a \x01(\x05R\x0etimeoutSeconds\x12\x18\n" +
-	"\aoptions\x18\b \x03(\tR\aoptions\"v\n" +
+	"\aoptions\x18\b \x03(\tR\aoptions\x12*\n" +
+	"\x11parked_request_id\x18\t \x01(\tR\x0fparkedRequestId\x12*\n" +
+	"\x11parked_session_id\x18\n" +
+	" \x01(\tR\x0fparkedSessionId\"v\n" +
 	"\fGateDecision\x12+\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x13.loom.v1.GateActionR\x06action\x12\x1a\n" +
 	"\bfeedback\x18\x02 \x01(\tR\bfeedback\x12\x1d\n" +
 	"\n" +
-	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\xb8\a\n" +
+	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\x9f\b\n" +
 	"\x12WorkflowCheckpoint\x12-\n" +
 	"\x12checkpoint_version\x18\x01 \x01(\x05R\x11checkpointVersion\x12-\n" +
 	"\x12config_fingerprint\x18\x02 \x01(\tR\x11configFingerprint\x12\x1f\n" +
@@ -3710,7 +3768,9 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\fpending_gate\x18\f \x01(\v2\x18.loom.v1.HITLGateRequestR\vpendingGate\x12C\n" +
 	"\rshared_memory\x18\r \x03(\v2\x1e.loom.v1.CheckpointMemoryEntryR\fsharedMemory\x12\"\n" +
 	"\rcreated_at_ms\x18\x0e \x01(\x03R\vcreatedAtMs\x12$\n" +
-	"\x0etenant_user_id\x18\x0f \x01(\tR\ftenantUserId\x1a=\n" +
+	"\x0etenant_user_id\x18\x0f \x01(\tR\ftenantUserId\x12#\n" +
+	"\rstage_answers\x18\x10 \x03(\tR\fstageAnswers\x12@\n" +
+	"\rcarried_usage\x18\x11 \x01(\v2\x1b.loom.v1.AgentExecutionCostR\fcarriedUsage\x1a=\n" +
 	"\x0fModelsUsedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aE\n" +
@@ -4056,52 +4116,53 @@ var file_loom_v1_orchestration_proto_depIdxs = []int32{
 	40, // 22: loom.v1.WorkflowCheckpoint.gate_revision_counts:type_name -> loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
 	10, // 23: loom.v1.WorkflowCheckpoint.pending_gate:type_name -> loom.v1.HITLGateRequest
 	14, // 24: loom.v1.WorkflowCheckpoint.shared_memory:type_name -> loom.v1.CheckpointMemoryEntry
-	41, // 25: loom.v1.CheckpointMemoryEntry.metadata:type_name -> loom.v1.CheckpointMemoryEntry.MetadataEntry
-	7,  // 26: loom.v1.IterativeWorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
-	16, // 27: loom.v1.IterativeWorkflowPattern.restart_policy:type_name -> loom.v1.RestartPolicy
-	42, // 28: loom.v1.RestartRequest.parameters:type_name -> loom.v1.RestartRequest.ParametersEntry
-	20, // 29: loom.v1.ParallelPattern.tasks:type_name -> loom.v1.AgentTask
-	2,  // 30: loom.v1.ParallelPattern.merge_strategy:type_name -> loom.v1.MergeStrategy
-	43, // 31: loom.v1.AgentTask.metadata:type_name -> loom.v1.AgentTask.MetadataEntry
-	55, // 32: loom.v1.AgentTask.output_policy:type_name -> loom.v1.OutputPolicy
-	23, // 33: loom.v1.AgentTask.leveling_policy:type_name -> loom.v1.LevelingPolicy
-	57, // 34: loom.v1.LevelingRung.role:type_name -> loom.v1.LLMRole
-	21, // 35: loom.v1.LevelingPolicy.ladder:type_name -> loom.v1.LevelingRung
-	44, // 36: loom.v1.LevelingPolicy.tier_policies:type_name -> loom.v1.LevelingPolicy.TierPoliciesEntry
-	45, // 37: loom.v1.ConditionalPattern.branches:type_name -> loom.v1.ConditionalPattern.BranchesEntry
-	4,  // 38: loom.v1.ConditionalPattern.default_branch:type_name -> loom.v1.WorkflowPattern
-	56, // 39: loom.v1.ConditionalPattern.retry_policy:type_name -> loom.v1.OutputRetryPolicy
-	27, // 40: loom.v1.WorkflowResult.agent_results:type_name -> loom.v1.AgentResult
-	46, // 41: loom.v1.WorkflowResult.metadata:type_name -> loom.v1.WorkflowResult.MetadataEntry
-	29, // 42: loom.v1.WorkflowResult.cost:type_name -> loom.v1.WorkflowCost
-	26, // 43: loom.v1.WorkflowResult.debate_result:type_name -> loom.v1.DebateResult
-	58, // 44: loom.v1.WorkflowResult.swarm_result:type_name -> loom.v1.SwarmResult
-	59, // 45: loom.v1.WorkflowResult.pair_programming_result:type_name -> loom.v1.PairProgrammingResult
-	60, // 46: loom.v1.WorkflowResult.teacher_student_result:type_name -> loom.v1.TeacherStudentResult
-	61, // 47: loom.v1.WorkflowResult.metrics:type_name -> loom.v1.CollaborationMetrics
-	47, // 48: loom.v1.WorkflowResult.models_used:type_name -> loom.v1.WorkflowResult.ModelsUsedEntry
-	62, // 49: loom.v1.DebateResult.rounds:type_name -> loom.v1.DebateRound
-	48, // 50: loom.v1.AgentResult.metadata:type_name -> loom.v1.AgentResult.MetadataEntry
-	28, // 51: loom.v1.AgentResult.cost:type_name -> loom.v1.AgentExecutionCost
-	49, // 52: loom.v1.WorkflowCost.agent_costs_usd:type_name -> loom.v1.WorkflowCost.AgentCostsUsdEntry
-	4,  // 53: loom.v1.WorkflowExecution.pattern:type_name -> loom.v1.WorkflowPattern
-	25, // 54: loom.v1.WorkflowExecution.result:type_name -> loom.v1.WorkflowResult
-	4,  // 55: loom.v1.ExecuteWorkflowRequest.pattern:type_name -> loom.v1.WorkflowPattern
-	50, // 56: loom.v1.ExecuteWorkflowRequest.variables:type_name -> loom.v1.ExecuteWorkflowRequest.VariablesEntry
-	32, // 57: loom.v1.ListWorkflowsResponse.workflows:type_name -> loom.v1.WorkflowSummary
-	25, // 58: loom.v1.ExecuteWorkflowResponse.result:type_name -> loom.v1.WorkflowResult
-	51, // 59: loom.v1.ScheduleConfig.variables:type_name -> loom.v1.ScheduleConfig.VariablesEntry
-	3,  // 60: loom.v1.ScheduleConfig.session_mode:type_name -> loom.v1.ScheduledSessionMode
-	4,  // 61: loom.v1.ScheduledWorkflow.pattern:type_name -> loom.v1.WorkflowPattern
-	36, // 62: loom.v1.ScheduledWorkflow.schedule:type_name -> loom.v1.ScheduleConfig
-	38, // 63: loom.v1.ScheduledWorkflow.stats:type_name -> loom.v1.ScheduleStats
-	22, // 64: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
-	4,  // 65: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
-	66, // [66:66] is the sub-list for method output_type
-	66, // [66:66] is the sub-list for method input_type
-	66, // [66:66] is the sub-list for extension type_name
-	66, // [66:66] is the sub-list for extension extendee
-	0,  // [0:66] is the sub-list for field type_name
+	28, // 25: loom.v1.WorkflowCheckpoint.carried_usage:type_name -> loom.v1.AgentExecutionCost
+	41, // 26: loom.v1.CheckpointMemoryEntry.metadata:type_name -> loom.v1.CheckpointMemoryEntry.MetadataEntry
+	7,  // 27: loom.v1.IterativeWorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
+	16, // 28: loom.v1.IterativeWorkflowPattern.restart_policy:type_name -> loom.v1.RestartPolicy
+	42, // 29: loom.v1.RestartRequest.parameters:type_name -> loom.v1.RestartRequest.ParametersEntry
+	20, // 30: loom.v1.ParallelPattern.tasks:type_name -> loom.v1.AgentTask
+	2,  // 31: loom.v1.ParallelPattern.merge_strategy:type_name -> loom.v1.MergeStrategy
+	43, // 32: loom.v1.AgentTask.metadata:type_name -> loom.v1.AgentTask.MetadataEntry
+	55, // 33: loom.v1.AgentTask.output_policy:type_name -> loom.v1.OutputPolicy
+	23, // 34: loom.v1.AgentTask.leveling_policy:type_name -> loom.v1.LevelingPolicy
+	57, // 35: loom.v1.LevelingRung.role:type_name -> loom.v1.LLMRole
+	21, // 36: loom.v1.LevelingPolicy.ladder:type_name -> loom.v1.LevelingRung
+	44, // 37: loom.v1.LevelingPolicy.tier_policies:type_name -> loom.v1.LevelingPolicy.TierPoliciesEntry
+	45, // 38: loom.v1.ConditionalPattern.branches:type_name -> loom.v1.ConditionalPattern.BranchesEntry
+	4,  // 39: loom.v1.ConditionalPattern.default_branch:type_name -> loom.v1.WorkflowPattern
+	56, // 40: loom.v1.ConditionalPattern.retry_policy:type_name -> loom.v1.OutputRetryPolicy
+	27, // 41: loom.v1.WorkflowResult.agent_results:type_name -> loom.v1.AgentResult
+	46, // 42: loom.v1.WorkflowResult.metadata:type_name -> loom.v1.WorkflowResult.MetadataEntry
+	29, // 43: loom.v1.WorkflowResult.cost:type_name -> loom.v1.WorkflowCost
+	26, // 44: loom.v1.WorkflowResult.debate_result:type_name -> loom.v1.DebateResult
+	58, // 45: loom.v1.WorkflowResult.swarm_result:type_name -> loom.v1.SwarmResult
+	59, // 46: loom.v1.WorkflowResult.pair_programming_result:type_name -> loom.v1.PairProgrammingResult
+	60, // 47: loom.v1.WorkflowResult.teacher_student_result:type_name -> loom.v1.TeacherStudentResult
+	61, // 48: loom.v1.WorkflowResult.metrics:type_name -> loom.v1.CollaborationMetrics
+	47, // 49: loom.v1.WorkflowResult.models_used:type_name -> loom.v1.WorkflowResult.ModelsUsedEntry
+	62, // 50: loom.v1.DebateResult.rounds:type_name -> loom.v1.DebateRound
+	48, // 51: loom.v1.AgentResult.metadata:type_name -> loom.v1.AgentResult.MetadataEntry
+	28, // 52: loom.v1.AgentResult.cost:type_name -> loom.v1.AgentExecutionCost
+	49, // 53: loom.v1.WorkflowCost.agent_costs_usd:type_name -> loom.v1.WorkflowCost.AgentCostsUsdEntry
+	4,  // 54: loom.v1.WorkflowExecution.pattern:type_name -> loom.v1.WorkflowPattern
+	25, // 55: loom.v1.WorkflowExecution.result:type_name -> loom.v1.WorkflowResult
+	4,  // 56: loom.v1.ExecuteWorkflowRequest.pattern:type_name -> loom.v1.WorkflowPattern
+	50, // 57: loom.v1.ExecuteWorkflowRequest.variables:type_name -> loom.v1.ExecuteWorkflowRequest.VariablesEntry
+	32, // 58: loom.v1.ListWorkflowsResponse.workflows:type_name -> loom.v1.WorkflowSummary
+	25, // 59: loom.v1.ExecuteWorkflowResponse.result:type_name -> loom.v1.WorkflowResult
+	51, // 60: loom.v1.ScheduleConfig.variables:type_name -> loom.v1.ScheduleConfig.VariablesEntry
+	3,  // 61: loom.v1.ScheduleConfig.session_mode:type_name -> loom.v1.ScheduledSessionMode
+	4,  // 62: loom.v1.ScheduledWorkflow.pattern:type_name -> loom.v1.WorkflowPattern
+	36, // 63: loom.v1.ScheduledWorkflow.schedule:type_name -> loom.v1.ScheduleConfig
+	38, // 64: loom.v1.ScheduledWorkflow.stats:type_name -> loom.v1.ScheduleStats
+	22, // 65: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
+	4,  // 66: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
+	67, // [67:67] is the sub-list for method output_type
+	67, // [67:67] is the sub-list for method input_type
+	67, // [67:67] is the sub-list for extension type_name
+	67, // [67:67] is the sub-list for extension extendee
+	0,  // [0:67] is the sub-list for field type_name
 }
 
 func init() { file_loom_v1_orchestration_proto_init() }

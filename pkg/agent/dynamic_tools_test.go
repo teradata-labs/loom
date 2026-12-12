@@ -169,6 +169,17 @@ func TestDynamicToolDiscovery_ClearCache(t *testing.T) {
 	assert.Equal(t, 0, discovery.CacheSize())
 }
 
+// npxServerStartTimeout bounds the start of an MCP server through npx, and
+// npxTestTimeout the whole test around it. On the Windows CI runner npx
+// needs more than 30 seconds to start the server while the other tests of
+// this package run (the start failed there with "server/discover failed:
+// context deadline exceeded"), so both are generous. A start that works
+// returns at once; the bounds only matter when it does not.
+const (
+	npxServerStartTimeout = "120s"
+	npxTestTimeout        = 150 * time.Second
+)
+
 // Integration test - requires npx
 func skipIfNoNPX(t *testing.T) {
 	t.Helper()
@@ -187,7 +198,7 @@ func TestDynamicToolDiscovery_Integration_Search(t *testing.T) {
 				Transport: "stdio",
 				Command:   "npx",
 				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   "30s",
+				Timeout:   npxServerStartTimeout,
 			},
 		},
 		ClientInfo: manager.ClientInfo{
@@ -200,7 +211,7 @@ func TestDynamicToolDiscovery_Integration_Search(t *testing.T) {
 	mgr, err := manager.NewManager(config, logger)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	err = mgr.Start(ctx)
@@ -237,7 +248,7 @@ func TestDynamicToolDiscovery_Integration_SearchMultiple(t *testing.T) {
 				Transport: "stdio",
 				Command:   "npx",
 				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   "30s",
+				Timeout:   npxServerStartTimeout,
 			},
 		},
 		ClientInfo: manager.ClientInfo{
@@ -250,7 +261,7 @@ func TestDynamicToolDiscovery_Integration_SearchMultiple(t *testing.T) {
 	mgr, err := manager.NewManager(config, logger)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	err = mgr.Start(ctx)
@@ -284,7 +295,7 @@ func TestDynamicToolDiscovery_Integration_SearchNotFound(t *testing.T) {
 				Transport: "stdio",
 				Command:   "npx",
 				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   "30s",
+				Timeout:   npxServerStartTimeout,
 			},
 		},
 		ClientInfo: manager.ClientInfo{
@@ -297,7 +308,7 @@ func TestDynamicToolDiscovery_Integration_SearchNotFound(t *testing.T) {
 	mgr, err := manager.NewManager(config, logger)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
 	defer cancel()
 
 	err = mgr.Start(ctx)

@@ -645,6 +645,10 @@ derive(key, value):         only if no span key exports key
 2. Between mapped aliases, the lexically first Loom key wins (`mcp.tool.name` before `tool.name` for `gen_ai.tool.name`; `agent.id` before `agent_id` for `gen_ai.agent.id`).
 3. Derived values fill only keys the span does not export.
 
+Supported, permitted attributes are exported under their canonical `gen_ai.*`
+name or a `loom.*` fallback. Privacy rules can remove attributes, and values
+that cannot be encoded are omitted and reported.
+
 **Invariant**: for a given span name and attribute map the output is identical on every run: same keys, same values, same order. Each key appears once.
 
 #### Token Normalization

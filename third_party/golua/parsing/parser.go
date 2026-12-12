@@ -1,4 +1,5 @@
 // Modified for loom, 2026: limit syntax nesting to 400 levels (golua PR #134).
+// Modified for loom, 2026: Stat has no unreachable return after its switch.
 // See third_party/golua/README.md for the list of changes from upstream.
 
 package parsing
@@ -184,7 +185,6 @@ func (p *Parser) Stat(t *token.Token) (ast.Stat, *token.Token) {
 		exp, t = p.PrefixExp(t)
 		return p.prefixExpStat(exp, t)
 	}
-	return nil, nil
 }
 
 // prefixExpStat finishes parsing a statement that started as a prefix

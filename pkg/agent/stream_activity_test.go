@@ -46,7 +46,7 @@ func TestChatWithStreaming_ToolInputDeltasBecomeThrottledActivityEvents(t *testi
 	ctx := newTestContextWithProgress(func(e ProgressEvent) { events = append(events, e) })
 	a := &Agent{llm: &toolInputStreamingProvider{notifies: 50}}
 
-	resp, err := a.chatWithStreaming(ctx, []Message{{Role: "user", Content: "build it"}}, nil, func(e ProgressEvent) { events = append(events, e) })
+	resp, err := a.chatWithStreaming(ctx, a.currentLLM(), []Message{{Role: "user", Content: "build it"}}, nil, func(e ProgressEvent) { events = append(events, e) })
 	require.NoError(t, err)
 	assert.Equal(t, "tool_use", resp.StopReason)
 
@@ -71,7 +71,7 @@ func TestChatWithStreaming_NoToolInputDeltasNoActivityEvents(t *testing.T) {
 	ctx := newTestContextWithProgress(nil)
 	a := &Agent{llm: &toolInputStreamingProvider{tokens: []string{"hello", " world"}}}
 
-	_, err := a.chatWithStreaming(ctx, []Message{{Role: "user", Content: "hi"}}, nil, func(e ProgressEvent) { events = append(events, e) })
+	_, err := a.chatWithStreaming(ctx, a.currentLLM(), []Message{{Role: "user", Content: "hi"}}, nil, func(e ProgressEvent) { events = append(events, e) })
 	require.NoError(t, err)
 
 	for _, e := range events {
@@ -112,7 +112,7 @@ func TestChatWithStreaming_ToolInputProgressNamesTheCallImmediately(t *testing.T
 		{Index: 1, ToolCallID: "call_2", ToolName: "read_notebook", Bytes: 5},
 	}}}
 
-	_, err := a.chatWithStreaming(ctx, []Message{{Role: "user", Content: "build it"}}, nil, func(e ProgressEvent) { events = append(events, e) })
+	_, err := a.chatWithStreaming(ctx, a.currentLLM(), []Message{{Role: "user", Content: "build it"}}, nil, func(e ProgressEvent) { events = append(events, e) })
 	require.NoError(t, err)
 
 	var inputEvents []ProgressEvent
@@ -143,7 +143,7 @@ func TestChatWithStreaming_ToolInputProgressEmitsWhenNameArrivesLate(t *testing.
 		{Index: 0, ToolCallID: "call_1", ToolName: "files", Bytes: 9},
 	}}}
 
-	_, err := a.chatWithStreaming(ctx, []Message{{Role: "user", Content: "go"}}, nil, func(e ProgressEvent) { events = append(events, e) })
+	_, err := a.chatWithStreaming(ctx, a.currentLLM(), []Message{{Role: "user", Content: "go"}}, nil, func(e ProgressEvent) { events = append(events, e) })
 	require.NoError(t, err)
 
 	var inputEvents []ProgressEvent
@@ -170,7 +170,7 @@ func TestChatWithStreaming_ToolInputProgressCarriesCallIndex(t *testing.T) {
 		{Index: 1, ToolCallID: "files", ToolName: "files", Bytes: 18},
 	}}}
 
-	_, err := a.chatWithStreaming(ctx, []Message{{Role: "user", Content: "go"}}, nil, func(e ProgressEvent) { events = append(events, e) })
+	_, err := a.chatWithStreaming(ctx, a.currentLLM(), []Message{{Role: "user", Content: "go"}}, nil, func(e ProgressEvent) { events = append(events, e) })
 	require.NoError(t, err)
 
 	var inputEvents []ProgressEvent

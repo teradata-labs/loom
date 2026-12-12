@@ -27,7 +27,8 @@ Architecture of Loom's 5-layer segmented memory system with profile-based adapti
   - [Adaptive Compression](#adaptive-compression)
   - [Memory Eviction](#memory-eviction)
   - [Session Restore](#session-restore)
-  - [Compaction on Request and the Request-size Log](#compaction-on-request-and-the-request-size-log)
+  - [The Automatic Fold: Its Switch and Its Notice](#the-automatic-fold-its-switch-and-its-notice)
+  - [Manual Compaction and the Request-Size Log](#manual-compaction-and-the-request-size-log)
 - [Data Structures](#data-structures)
 - [Algorithms](#algorithms)
   - [Token Budget Calculation](#token-budget-calculation)
@@ -760,7 +761,7 @@ Cross-agent access (blocked):
 
 **Large Tool Result Bounding**:
 
-A tool result is bounded once, at arrival (`appendMessage`, `pkg/agent/agent.go`). Above the threshold it enters the conversation as its first bytes plus a tail that says how much was cut and names the result's `tool_use_id`, with which `query_tool_result` pages the whole of it this turn (registered by default, as on main; when it is suppressed, the tail says to narrow the call and re-run). The in-memory row, the stored row and the bytes the model is sent are the same, so a session reloaded from the store renders exactly what the producing session did. The one exception is a step whose results together do not fit the window the model is served with (`max_model_context_tokens` when set, else the model's listed window): the send is counted before it goes, a cheap byte count first and the tokenizer when that is over, and past that window less the output reservation the results are replaced by a note telling the model to call fewer tools at once, in memory and in the store. A provider refusal does the same.
+A tool result is bounded once, at arrival (`appendMessage`, `pkg/agent/agent.go`). Above the threshold it enters the conversation as its first bytes plus a tail that says how much was cut and names the result's `tool_use_id`, with which `query_tool_result` pages the whole of it this turn (registered by default; when it is suppressed, the tail says to narrow the call and re-run). The in-memory row, the stored row and the bytes the model is sent are the same, so a session reloaded from the store renders exactly what the producing session did. An in-loop fold keeps the last turns' words and removes their tool calls in memory, while the stored rows keep the calls and store their results folded; on reload, a call whose result is stored folded is removed from its row (`dropFoldedCalls`, `pkg/agent/memory.go`), so the reload sends what the live session sends. Only a call with no stored result (the process stopped before the result was written) is sent with the synthetic "did not complete" result, so the model can run it again. The one exception is a step whose results together do not fit the window the model is served with (`max_model_context_tokens` when set, else the model's listed window): the send is counted before it goes, a cheap byte count first and the tokenizer when that is over, and past that window less the output reservation the results are replaced by a note telling the model to call fewer tools at once, in memory and in the store. A provider refusal does the same.
 
 Compile applies no size bound of its own and never rewrites a row: a tool row renders with the bytes it holds. Because no row is ever rewritten behind the prompt-cache breakpoint, a compiled prefix stays valid for the life of the session, and the fold is the only thing that invalidates it. The fold, not the threshold, is what controls context size.
 
@@ -882,13 +883,121 @@ Restoring a session rebuilds two things: the messages, and the runtime state tho
 Re-firing a skill load re-activates and re-registers only. It does not re-inject the skill body: the body is already in the replayed messages, at whatever position and compaction state it had reached.
 
 
-### Compaction on Request and the Request-size Log
+**Calls and results after a fold.** The in-loop fold keeps a recent
+assistant row for its words and stores its results folded. On reload,
+`dropFoldedCalls` removes each call whose own result is stored folded. A result
+is paired with its call by position (`pairToolResults`): it answers the first
+unanswered call with its ID in the nearest preceding assistant row. Call IDs
+are not unique: Gemini uses the function name as the ID, and Ollama before
+v0.12.10 sends none (an empty ID pairs with an empty ID). A call with no stored
+result is kept, and the compile answers it with the synthetic "did not
+complete" result. In one call batch the compile counts results per ID, so each
+of two calls with the same ID gets a result.
 
-The in-loop fold keeps the settled past under G, and the step check keeps the step in flight inside the provider's window. Two more pieces sit beside them, both in `pkg/agent`.
+**A failed load.** When the store fails to load a session (an outage), the
+session is served as an empty stand-in. No turn runs on it (`Chat` returns
+`ErrSessionNotLoaded`), and no save writes it over the stored row. The turn
+that holds the session lease loads it again (`Memory.ReloadPendingSession`).
+With the execution log on, the lease row references the session row, so a new
+session first seen during the outage has no row to take a lease on. Before the
+lease, the turn creates that row (`ensurePendingSessionRow`) when the store now
+answers that the session does not exist. The step asks with `SessionExists`
+and does not load the session; the lease holder loads it once, afterwards. It
+creates the row with `SessionRowCreator.CreateSessionIfAbsent` when the store
+has it (SQLite and Postgres do), which never changes an existing row. Another
+store is saved with `SaveSession`, which does write over a row, so the step
+loads the session first on that path and saves nothing when the session
+loads: a store whose `SessionExists` wrongly answers "no row" keeps its
+stored session, and one warning line names the session. A store that cannot
+answer is left alone, and the lease attempt reports the failure. The step
+runs at every entry into the conversation loop (`holdSessionLease`), also
+without the execution log; there the turn then loads the row it created.
 
-**Request-size log.** Every provider call logs one `llm request: part sizes` line (`request_breakdown.go`): byte-derived token figures for the system prompt, summary, tool schemas, history, tool calls, tool results, skill bodies, reminders and thinking blocks, next to the provider-reported prompt size. Sizes only, never content.
+**A failed first save.** A new session is saved when it is created, and that
+save creates its row. When the save fails (a locked or unreachable database),
+the session is cached with no row. The failure is logged at error level with
+the session ID, and the session is marked (`rowPending`). It is a real
+session, not a stand-in. The turn creates the row before it writes anything
+else, in the same step as above (`ensurePendingSessionRow`), with or without
+the execution log, and the mark is cleared when the row exists. The lease row
+and the message rows both reference the session row:
 
-**Manual compaction** (`compact.go`): `Agent.CompactSession`, the `CompactSession` RPC and `loom sessions compact`. Between turns, under the session lease and the parked-tail guard: turns older than the newest `keep_turns` (default 2) fold into the running summary. A fold without a real summary is skipped rather than dropping history behind a placeholder, so with no compressor, or a failing one, the call fails with `ErrSummaryUnavailable` (gRPC `UNAVAILABLE`); a store write that fails leaves history unchanged and fails with `ErrCompactionNotSaved` (`UNAVAILABLE`). An optional focus (at most 2000 bytes) is handed to the compressor after the `memory.compaction_focus_preface` prompt. The call runs under an `agent.compact_session` span.
+- With the execution log on, the turn needs the row to take the lease. When
+  the row cannot be created, the turn is refused.
+- Without the execution log, the turn needs the row to store its messages.
+  Before the step ran on this path, every message save of that turn failed on
+  the foreign key with a warning, and the messages of the turn were never
+  stored. When the row cannot be created, the turn still runs, one error line
+  says that the messages of the turn will not be stored, and the save at the
+  end of the turn (`Memory.PersistSession`) creates the row and clears the
+  mark.
+
+### The Automatic Fold: Its Switch and Its Notice
+
+**Status**: ✅ Implemented (`pkg/agent/fold_switch_test.go`, `pkg/agent/inloop_fold_report_test.go`, `pkg/agent/inloop_fold_notice_test.go`, `pkg/server/stream_context_fold_test.go`)
+
+loom folds on its own at three places of a turn, all in `pkg/agent/agent.go`:
+
+1. **The in-loop fold** (`inloop_fold.go`). At the start mark G, the next call of `runConversationLoop` carries the fold ask and its reply becomes the summary. A reply that is not a usable summary (no JSON summary, or tool calls) is discarded and the fold is asked again once. After two such replies in a row (one failed round) the fold stays off for the rest of the turn (`memory_compression.max_failed_fold_rounds`, default 1, 0 = never; `SegmentedMemory.MaxFailedFoldRounds`, `fold.disarmed` span event). The next turn arms the fold again.
+2. **The relief pass in the loop.** After a provider refuses a prompt as too long, one pass folds through the compressor (`SegmentedMemory.ReleasePressure`) and the prompt is sent once more. It runs whether or not the fold is disarmed.
+3. **The relief pass of the synthesis send** that ends a turn at its budget (`synthesizeFinalResponse`), the same way.
+
+A fourth fold is not automatic: a compaction the caller asks for (`CompactSession`, below). `Compact` and `ReleasePressure` are the only callers of `foldBoundedLocked`, which is the only caller of `foldLocked`.
+
+**The switch.** `memory_compression.disable_auto_fold` (`Config.DisableAutoFold`, read by `Agent.autoFoldOff`) turns the three automatic folds off. The zero value keeps them on.
+
+| Place | Switch off |
+|---|---|
+| Start mark | No fold arms, so no request carries the fold ask. `max_failed_fold_rounds` has no effect: no round can fail |
+| Provider refusal in the loop | No relief pass and no resend. A step in flight is replaced with its note and sent once more; otherwise the turn ends with `context_exhausted`, with the estimate and the release mark in its payload (`SegmentedMemory.pressureFigures`) |
+| Provider refusal at synthesis | No relief pass and no resend. The response is the budget message |
+
+The step check (`fitStepToWindow`), `CompactSession` and the session load do not read the switch. A turn with the switch off has `fold.auto_disabled` on its `agent.conversation_loop` span, and a skipped relief pass adds the `turn.relief_skipped` event with `reason: auto_fold_disabled` and `at: loop` or `at: synthesis`.
+
+A provider that cuts an over-long prompt and does not refuse it (Ollama, to `num_ctx`) triggers none of the rows above: the turn goes on with the oldest context cut and reports no error. The conversation loop therefore logs the first send of a turn whose estimate is above the usable window (`SegmentedMemory.overUsableWindow`), once per turn, at `Warn`, with `estimate_tokens` and `usable_window_tokens`, and adds the `fold.off_over_window` span event. The line is the smaller of the memory's usable window and the provider's prompt ceiling (`Agent.promptCeiling`, the figure the step check uses: `max_model_context_tokens`, else the model's listed window, less the reply reservation), so an agent that states only the served window is warned too. With neither figure right, nothing warns. The warning does not shorten anything.
+
+`RegistryAgentConfig` reads the switch from the agent's proto config, not from the `CompressionProfile`: a registry agent with no session store builds no profile. An agent rebuilt by a hot reload has the new value.
+
+**The notice.** The fold's reply is never stored, streamed or returned, so a host learns of a fold from two signals. `foldNotice` (`inloop_fold.go`) holds the turn's figures, and `foldNotice.announce` is the one place a committed fold is counted and announced.
+
+- `Response.Metadata["auto_compaction"]` (`MetadataAutoCompaction`), set only on a turn in which a fold committed, so its presence means "the context was compacted". Seven entries:
+
+  | Entry | Type | Meaning |
+  |---|---|---|
+  | `tokens_before` | `int` | The estimate when the first fold of the turn armed (before the relief pass, when that was the first) |
+  | `tokens_after` | `int` | The estimate after the last fold of the turn |
+  | `tokens_saved` | `int` | `tokens_before` less `tokens_after`, never below 0 |
+  | `turns_folded` | `bool` | Always `true` |
+  | `tool_results_stubbed` | `bool` | Always `false`: a fold stubs no tool result |
+  | `folds_applied` | `int` | Folds that committed in the turn |
+  | `folds_unusable` | `int` | Fold replies of the turn that were not a usable summary; each was a billed call |
+
+  The first five are the keys the nightly-20261117 end-of-turn compaction set. The `fold.armed` and `fold.applied` span events carry the same estimates (`estimate_tokens`), and a relief pass that sheds adds `fold.relief_applied` (`before_tokens`, `estimate_tokens`). A turn that ends on an error returns no response, so it reports nothing here.
+- One `ProgressEvent` with `Stage` `StageContextFold` for each committed fold, sent when it commits, on the turn's progress callback. `StreamWeave` sends it as `EXECUTION_STAGE_CONTEXT_FOLD`. A turn without a progress callback gets the metadata only.
+
+| Path | Commits a fold | Counted in `folds_applied` | Sends the event |
+|---|---|---|---|
+| In-loop fold reply that is applied | Yes | Yes | Yes |
+| In-loop fold reply that is unusable | No | No (counted in `folds_unusable`) | No |
+| Failed-round cap (`max_failed_fold_rounds`) reached | No: it stops the fold arming for the turn | No | No |
+| Relief pass in the loop that sheds | Yes (one pass counts once) | Yes | Yes |
+| Relief pass of the synthesis send that sheds | Yes | Yes | Yes, with the synthesis stage's progress figure |
+| Relief pass that sheds nothing | No | No | No |
+| Requested compaction (`CompactSession`) | Yes, between turns | No: it is not part of a turn | No. It reports through `CompactResult` (`CompactSessionResponse`) and the `agent.compact_session` span |
+
+A turn whose fold replies were all unusable, and in which no relief pass shed, has no key: the `fold.unusable` and `fold.disarmed` span events say what happened.
+
+**What a fold call costs.** A fold call is a billed provider call with no row of its own. `Response.TurnUsage` and `Response.TurnLLMCalls` count it, applied or unusable. In the session's rows its cost rides on the next row the loop writes; when the fold call is the last loop pass before the turn budget, it rides on the synthesis row; when the turn ends on an error, it goes on the turn's last stored row (`billOnLastRow`).
+
+### Manual Compaction and the Request-Size Log
+
+The in-loop fold and the step check (`fitStepToWindow`) keep every send inside the provider's window during a turn; the section above describes the fold, its switch and what a turn reports of it. Two mechanisms sit beside them. Both are in `pkg/agent`.
+
+**Request-size log.** Every provider call logs one `llm request: part sizes` line (`request_breakdown.go`). It gives byte-derived token figures for the system prompt, the summary (the user-role summary reminder row), tool schemas, history, tool calls, whole tool results, tool results bounded at arrival, skill bodies, other reminders and thinking blocks, next to the provider-reported prompt size. A result counts as bounded when it ends with a write-rule §4.1 tail (`pageableTailFormat`, or `truncationTailFormat` when the threshold is too small) whose first figure is the bytes in front of it. Sizes only, never content.
+
+**Manual compaction** (`compact.go`): `Agent.CompactSession`, the `CompactSession` RPC and `loom sessions compact`. It runs between turns, under the session lease and the parked-tail guard. The turns older than the newest `keep_turns` (default 2) fold into the running summary through the relief fold (`foldBoundedLocked`, then `foldLocked`). No compressor input is larger than the usable window: when the older turns are larger, they fold in chunks, oldest first, each chunk on top of the summary the previous one wrote. The relief ladder (`ReleasePressure`) uses the same bound. A chunk that fails after an earlier one folded leaves the earlier chunks folded, and `turns_kept` is then the number of turns that stay verbatim. The summary is the same user-role `<system-reminder>` row that the in-loop fold writes. Its first line and its closing caveat are the registry prompts `memory.summary_row_heading` and `memory.summary_row_caveat` (`prompts/memory/compaction.yaml`), resolved when the memory's compressor is set (`SetCompressor`); the fold trigger and the request log recognise the row by the heading the memory sends. A compaction folds only: no tool result is stubbed, so the proto's `tool_results_stubbed` is always false (deprecated). `CompactResult` has no such field. The figures before and after are both the tokenizer's count of the compiled context (`compiledTokensLocked`), so they are comparable. A compaction never folds without a real summary (`foldRequireSummary`). With no compressor, or a failing one, it fails with `ErrSummaryUnavailable` (gRPC `UNAVAILABLE`) and history is unchanged. A store write that fails leaves history unchanged and fails with `ErrCompactionNotSaved` (`UNAVAILABLE`). A session the store cannot load yet (it is served as an empty stand-in after a failed load) is refused with `ErrSessionNotLoaded` (`UNAVAILABLE`); the turn that holds the session lease retries the load (`Memory.ReloadPendingSession`), and a stand-in is never saved over the stored row. A turn or another compaction in progress gives `ABORTED`; a pending human decision gives `FAILED_PRECONDITION`. An optional focus (at most 2000 bytes, else `INVALID_ARGUMENT`) goes to the compressor after the `memory.compaction_focus_preface` prompt. The call runs under an `agent.compact_session` span.
+
+**Retired keys.** `behavior.preflight_fit` (a pre-flight guard with a narrower fallback view) and `behavior.auto_compact_percent` (end-of-turn compaction) are superseded by the in-loop fold and the step check. A file that sets either key loads with a warning that names the setting that does its job now, and the key has no effect. `AutoCompactLedger`, `NewAutoCompactLedger` and `WithAutoCompactLedger` are removed.
 
 
 ## Data Structures

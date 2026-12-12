@@ -314,6 +314,8 @@ func formatStageName(stage loomv1.ExecutionStage) string {
 		return "Checking guardrails"
 	case loomv1.ExecutionStage_EXECUTION_STAGE_SELF_CORRECTION:
 		return "Self-correcting"
+	case loomv1.ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD:
+		return "" // The progress message says it: "Context folded (fold 1 ...)"
 	case loomv1.ExecutionStage_EXECUTION_STAGE_FAILED:
 		return "Failed"
 	default:
