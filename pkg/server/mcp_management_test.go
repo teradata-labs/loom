@@ -785,6 +785,35 @@ func TestUpdateMCPServerStreamableHTTP(t *testing.T) {
 		assert.False(t, cfg.Enabled)
 	})
 
+	t.Run("enabling_stopped_server_with_restart_reports_not_connected", func(t *testing.T) {
+		urlA, requestsA := newStreamableMCPFixture(t, "alpha")
+		srv, _, configPath := newManagementTestServer(t)
+
+		resp, err := srv.AddMCPServer(ctx, &loomv1.AddMCPServerRequest{
+			Name: "remote", Transport: "streamable-http", Url: urlA, Enabled: true, AutoStart: true,
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Success, resp.Message)
+
+		info, err := srv.UpdateMCPServer(ctx, &loomv1.UpdateMCPServerRequest{
+			ServerName: "remote", Transport: "streamable-http", Url: urlA, Enabled: false, RestartIfRunning: true,
+		})
+		require.NoError(t, err)
+		require.False(t, info.Connected)
+		requestsBefore := requestsA.Load()
+
+		// The server is stopped, so wasConnected is false and RestartIfRunning
+		// does not start it: the reply must say it is not connected.
+		info, err = srv.UpdateMCPServer(ctx, &loomv1.UpdateMCPServerRequest{
+			ServerName: "remote", Transport: "streamable-http", Url: urlA, Enabled: true, RestartIfRunning: true,
+		})
+		require.NoError(t, err)
+		assert.False(t, info.Connected, "enabling a stopped server with restart does not start it")
+		assert.True(t, info.Enabled)
+		assert.Equal(t, requestsBefore, requestsA.Load(), "no restart means no new requests to the server")
+		assert.True(t, readMCPServerConfig(t, configPath).GetBool("mcp.servers.remote.enabled"))
+	})
+
 	t.Run("stdio_validation_preserved", func(t *testing.T) {
 		urlA, _ := newStreamableMCPFixture(t, "alpha")
 		srv, _, _ := newManagementTestServer(t)
