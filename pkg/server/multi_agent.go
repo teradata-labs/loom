@@ -676,17 +676,8 @@ func (s *MultiAgentServer) findSessionOwner(ctx context.Context, sessionID, call
 		return ownerAg, resolvedID, true, true, nil
 	}
 	if loadErr != nil && !errors.Is(loadErr, agent.ErrSessionNotFound) {
-		// The load failed for a reason other than "no such session for this
-		// caller". Ask the store, in a query scoped to the caller that reads
-		// no session data, whether the row is the caller's own.
-		if probe, ok := s.sessionStore.(sessionOwnershipProbe); ok {
-			owned, probeErr := probe.CallerOwnsSession(ctx, sessionID)
-			if probeErr != nil {
-				return nil, "", false, false, s.sessionStoreUnavailable(ctx, sessionID, "the store answered neither the load nor the ownership probe", errors.Join(loadErr, probeErr))
-			}
-			if owned {
-				return nil, "", false, false, s.sessionStoreUnavailable(ctx, sessionID, "the store cannot read the caller's own session", loadErr)
-			}
+		if err := s.failedLoadStatus(ctx, sessionID, loadErr); err != nil {
+			return nil, "", false, false, err
 		}
 		// Not the caller's own, or a store that cannot say: the existence
 		// probe decides, as it does for a load that missed.
@@ -701,6 +692,55 @@ func (s *MultiAgentServer) findSessionOwner(ctx context.Context, sessionID, call
 		return nil, "", true, false, nil
 	}
 	return nil, "", false, false, nil
+}
+
+// failedLoadStatus decides what a session load that failed for a reason
+// other than "no such session for this caller" means. It asks the store, in a
+// query scoped to the caller that reads no session data, whether the row is
+// the caller's own. It returns the status to answer (see
+// sessionStoreUnavailable) when the probe fails or the row is the caller's
+// own, and nil when the row is not the caller's or the store has no probe.
+func (s *MultiAgentServer) failedLoadStatus(ctx context.Context, sessionID string, loadErr error) error {
+	probe, ok := s.sessionStore.(sessionOwnershipProbe)
+	if !ok {
+		return nil
+	}
+	owned, probeErr := probe.CallerOwnsSession(ctx, sessionID)
+	if probeErr != nil {
+		return s.sessionStoreUnavailable(ctx, sessionID, "the store answered neither the load nor the ownership probe", errors.Join(loadErr, probeErr))
+	}
+	if owned {
+		return s.sessionStoreUnavailable(ctx, sessionID, "the store cannot read the caller's own session", loadErr)
+	}
+	return nil
+}
+
+// storedSession reads the caller's persisted session for the read RPCs
+// (GetSession, GetConversationHistory, ListSessions) when no agent has it
+// loaded, as after a restart: a session is loaded into memory only when its
+// next message arrives, and reading it must not wait for that. Reading does
+// not load it into memory.
+//
+// The load is owner-scoped. It returns (nil, nil) when there is no store or
+// the session is absent or not the caller's, which the RPC answers as
+// NOT_FOUND. A load that failed otherwise is decided by failedLoadStatus, as
+// in findSessionOwner: UNAVAILABLE when the session is the caller's own, so
+// the client retries and does not take the conversation as gone.
+func (s *MultiAgentServer) storedSession(ctx context.Context, sessionID, callerUserID string) (*agent.Session, error) {
+	if s.sessionStore == nil {
+		return nil, nil
+	}
+	stored, err := s.sessionStore.LoadSession(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, agent.ErrSessionNotFound) {
+			return nil, nil
+		}
+		return nil, s.failedLoadStatus(ctx, sessionID, err)
+	}
+	if stored == nil || !s.sessionAccessibleBy(callerUserID, stored) {
+		return nil, nil
+	}
+	return stored, nil
 }
 
 // errSessionStoreUnavailable is the one status findSessionOwner returns when
@@ -3405,8 +3445,6 @@ func (s *MultiAgentServer) GetSession(ctx context.Context, req *loomv1.GetSessio
 
 	// Try to find the session in any agent
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	for _, ag := range s.agents {
 		session, ok := ag.GetSession(req.SessionId)
 		if ok {
@@ -3414,10 +3452,20 @@ func (s *MultiAgentServer) GetSession(ctx context.Context, req *loomv1.GetSessio
 			if !s.sessionAccessibleBy(callerUserID, session) {
 				continue
 			}
+			s.mu.RUnlock()
 			return ConvertSession(session), nil
 		}
 	}
+	s.mu.RUnlock()
 
+	// Not loaded in memory (after a restart): the caller's persisted session.
+	stored, err := s.storedSession(ctx, req.SessionId, callerUserID)
+	if err != nil {
+		return nil, err
+	}
+	if stored != nil {
+		return ConvertSession(stored), nil
+	}
 	return nil, status.Error(codes.NotFound, "session not found")
 }
 
@@ -3434,9 +3482,11 @@ func (s *MultiAgentServer) ListSessions(ctx context.Context, req *loomv1.ListSes
 
 	s.mu.RLock()
 	var memSessions []*agent.Session
+	loaded := make(map[string]bool)
 	for _, ag := range s.agents {
 		sessions := ag.ListSessions()
 		for _, sess := range sessions {
+			loaded[sess.ID] = true
 			if !s.sessionAccessibleBy(callerUserID, sess) {
 				continue
 			}
@@ -3444,6 +3494,32 @@ func (s *MultiAgentServer) ListSessions(ctx context.Context, req *loomv1.ListSes
 		}
 	}
 	s.mu.RUnlock()
+
+	// Persisted sessions no agent has loaded yet (after a restart). The
+	// store lists only the caller's own. A store that cannot answer leaves
+	// the list to the loaded sessions, as before this fallback, and a session
+	// that cannot be read is left out; both are logged.
+	if s.sessionStore != nil {
+		storedIDs, err := s.sessionStore.ListSessions(ctx)
+		if err != nil && s.logger != nil {
+			s.logger.Warn("list persisted sessions failed; listing loaded sessions only", zap.Error(err))
+		}
+		for _, id := range storedIDs {
+			if loaded[id] {
+				continue
+			}
+			stored, err := s.storedSession(ctx, id, callerUserID)
+			if err != nil {
+				if s.logger != nil {
+					s.logger.Warn("persisted session left out of the list", zap.String("session_id", id), zap.Error(err))
+				}
+				continue
+			}
+			if stored != nil {
+				memSessions = append(memSessions, stored)
+			}
+		}
+	}
 
 	allSessions := make([]*loomv1.Session, 0, len(memSessions))
 	for _, sess := range memSessions {
@@ -3546,34 +3622,46 @@ func (s *MultiAgentServer) GetConversationHistory(ctx context.Context, req *loom
 
 	// Try to find the session in any agent to verify it exists
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	for _, ag := range s.agents {
 		session, ok := ag.GetSession(req.SessionId)
 		if ok {
 			if !s.sessionAccessibleBy(callerUserID, session) {
 				continue
 			}
-			// Reload messages from database to ensure IDs are populated
-			// (in-memory messages don't have database IDs until reloaded)
-			messages, err := s.sessionStore.LoadMessages(ctx, req.SessionId)
-			if err != nil {
-				return nil, status.Errorf(codes.Internal, "failed to load messages: %v", err)
-			}
-
-			protoMessages := make([]*loomv1.Message, len(messages))
-			for i, msg := range messages {
-				protoMessages[i] = ConvertMessage(&msg)
-			}
-
-			return &loomv1.ConversationHistory{
-				SessionId: req.SessionId,
-				Messages:  protoMessages,
-			}, nil
+			s.mu.RUnlock()
+			return s.storedHistory(ctx, req.SessionId)
 		}
 	}
+	s.mu.RUnlock()
 
+	// Not loaded in memory (after a restart): the caller's persisted session.
+	stored, err := s.storedSession(ctx, req.SessionId, callerUserID)
+	if err != nil {
+		return nil, err
+	}
+	if stored != nil {
+		return s.storedHistory(ctx, req.SessionId)
+	}
 	return nil, status.Error(codes.NotFound, "session not found")
+}
+
+// storedHistory reads a session's messages from the database, so IDs are
+// populated (in-memory messages don't have database IDs until reloaded).
+func (s *MultiAgentServer) storedHistory(ctx context.Context, sessionID string) (*loomv1.ConversationHistory, error) {
+	messages, err := s.sessionStore.LoadMessages(ctx, sessionID)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to load messages: %v", err)
+	}
+
+	protoMessages := make([]*loomv1.Message, len(messages))
+	for i, msg := range messages {
+		protoMessages[i] = ConvertMessage(&msg)
+	}
+
+	return &loomv1.ConversationHistory{
+		SessionId: sessionID,
+		Messages:  protoMessages,
+	}, nil
 }
 
 // ListTools lists all registered tools from the default agent.
