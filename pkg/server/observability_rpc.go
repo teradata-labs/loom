@@ -354,6 +354,12 @@ func (s *MultiAgentServer) RecordTraceSpanContext(ctx context.Context, span *obs
 		return
 	}
 
+	// An early rejection (occurred_at or replay override refused) can end the
+	// span with a nil context; record it as an unowned trace instead of
+	// panicking in UserIDFromContext.
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	traceStoreLcl.AddSpan(postgres.UserIDFromContext(ctx), span)
 }
 
