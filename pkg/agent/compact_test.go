@@ -180,7 +180,8 @@ func TestCompactSession_RecordsASpan(t *testing.T) {
 	tracer := &spanKeepingTracer{}
 	sm := toolTurnMemory(t, 200000, 20000, 6)
 	sm.SetCompressor(&recordingCompressor{})
-	ag := reliefSeamAgent(t, &capturingLLM{}, "compact_span", sm, WithTracer(tracer))
+	ag := NewAgent(&mockBackend{}, &capturingLLM{}, WithTracer(tracer))
+	ag.memory.GetOrCreateSession(context.Background(), "compact_span").SegmentedMem = sm
 
 	res, err := ag.CompactSession(context.Background(), "compact_span", CompactOptions{Focus: "the SQL"})
 
