@@ -207,3 +207,32 @@ func TestHumanRequestStore_TaskIDStampsAndRoundTrips(t *testing.T) {
 	}
 	require.Equal(t, "task-explicit", seen[explicit.ID], "the list path reads task_id back too")
 }
+
+// Explicit outcomes must preserve tenant isolation and never report a losing
+// or expired decision as applied. This runs against the CI PostgreSQL service.
+func TestHumanRequestStore_ExplicitDecisionOutcomes(t *testing.T) {
+	store, ctx, _ := testHumanRequestStore(t)
+	sessionID := hrUniqueID("session")
+	seedSession(t, ctx, store, sessionID)
+	id := hrUniqueID("decision")
+	require.NoError(t, store.Store(ctx, pendingRequest(id, sessionID, time.Now().Add(time.Minute))))
+	foreign := ContextWithUserID(context.Background(), hrUniqueID("foreign"))
+	outcome, err := store.DecideRequest(foreign, id, "approved", "", "foreign", nil)
+	require.ErrorIs(t, err, shuttle.ErrHumanRequestNotFound)
+	require.Empty(t, outcome)
+	outcome, err = store.DecideRequest(ctx, id, "approved", "yes", "alice", nil)
+	require.NoError(t, err)
+	require.Equal(t, shuttle.DecisionApplied, outcome)
+	outcome, err = store.DecideRequest(ctx, id, "rejected", "no", "bob", nil)
+	require.NoError(t, err)
+	require.Equal(t, shuttle.DecisionAlreadyDecided, outcome)
+	row, err := store.Get(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "alice", row.RespondedBy)
+	require.Equal(t, "approved", row.Status)
+	expired := hrUniqueID("expired")
+	require.NoError(t, store.Store(ctx, pendingRequest(expired, sessionID, time.Now().Add(-time.Minute))))
+	outcome, err = store.DecideRequest(ctx, expired, "approved", "", "alice", nil)
+	require.NoError(t, err)
+	require.Equal(t, shuttle.DecisionExpired, outcome)
+}

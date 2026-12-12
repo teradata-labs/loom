@@ -569,14 +569,16 @@ func runHitlRespond(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	// Respond to request. The store's conditional write is a deliberate no-op
-	// for an already-decided or expired request, so success is judged by
-	// reading the row back — never by the write returning nil.
-	err = store.RespondToRequest(ctx, requestID, hitlStatus, hitlMessage, respondedBy, responseData)
-	if err != nil {
-		span.RecordError(err)
+	// The same store-owned outcome contract as the HTTP decision route.
+	decisions, ok := store.(shuttle.HumanDecisionStore)
+	if !ok {
+		fmt.Fprintln(os.Stderr, "Store does not support explicit decision outcomes")
+		os.Exit(1)
+	}
+	outcome, err := decisions.DecideRequest(ctx, requestID, hitlStatus, hitlMessage, respondedBy, responseData)
+	if err != nil || outcome != shuttle.DecisionApplied {
 		span.SetAttribute("success", false)
-		fmt.Fprintf(os.Stderr, "Error responding to request: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Response NOT recorded: %s (%v)\n", outcome, err)
 		os.Exit(1)
 	}
 

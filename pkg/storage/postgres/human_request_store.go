@@ -280,9 +280,14 @@ func (s *HumanRequestStore) ListBySession(ctx context.Context, sessionID string)
 // single atomic conditional update. On an already-decided or expired request it
 // is a no-op returning nil, so the caller reads current state via Get. Errors
 // only on a missing row / store failure. Expiry is judged against the DB clock
-// (now() <= expires_at), so no external timer is involved; RLS scopes the
+// (clock_timestamp() < expires_at), so no external timer is involved; RLS scopes the
 // access to the caller's user_id.
 func (s *HumanRequestStore) RespondToRequest(ctx context.Context, requestID, status, response, respondedBy string, responseData map[string]interface{}) error {
+	_, err := s.DecideRequest(ctx, requestID, status, response, respondedBy, responseData)
+	return err
+}
+
+func (s *HumanRequestStore) DecideRequest(ctx context.Context, requestID, status, response, respondedBy string, responseData map[string]interface{}) (shuttle.DecisionOutcome, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "pg_human_store.respond")
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("request_id", requestID)
@@ -294,7 +299,7 @@ func (s *HumanRequestStore) RespondToRequest(ctx context.Context, requestID, sta
 		responseDataJSON, err = json.Marshal(responseData)
 		if err != nil {
 			span.RecordError(err)
-			return fmt.Errorf("failed to marshal response data: %w", err)
+			return "", fmt.Errorf("failed to marshal response data: %w", err)
 		}
 	}
 
@@ -307,10 +312,10 @@ func (s *HumanRequestStore) RespondToRequest(ctx context.Context, requestID, sta
 		tag, err := tx.Exec(ctx, `
 			UPDATE human_requests
 			SET status = $1, response = $2, response_data_json = $3,
-				responded_at = now(), responded_by = $4
+				responded_at = clock_timestamp(), responded_by = $4
 			WHERE id = $5 AND user_id = $6
 				AND status = 'pending'
-				AND expires_at > now()`,
+				AND expires_at > clock_timestamp()`,
 			status,
 			nullableString(response),
 			nullableBytes(responseDataJSON),
@@ -326,12 +331,12 @@ func (s *HumanRequestStore) RespondToRequest(ctx context.Context, requestID, sta
 	})
 	if err != nil {
 		span.RecordError(err)
-		return err
+		return "", err
 	}
 
 	if resolved {
 		span.SetAttribute("resolved", true)
-		return nil
+		return shuttle.DecisionApplied, nil
 	}
 
 	// No row resolved: the request is missing, already-decided, or expired. A
@@ -340,14 +345,17 @@ func (s *HumanRequestStore) RespondToRequest(ctx context.Context, requestID, sta
 	existing, err := s.Get(ctx, requestID)
 	if err != nil {
 		span.RecordError(err)
-		return err
+		return "", err
 	}
 	if existing == nil {
 		span.SetAttribute("error", "not_found")
-		return fmt.Errorf("request not found: %s", requestID)
+		return "", fmt.Errorf("%w: %s", shuttle.ErrHumanRequestNotFound, requestID)
 	}
 	span.SetAttribute("resolved", false)
-	return nil
+	if existing.Status != "pending" {
+		return shuttle.DecisionAlreadyDecided, nil
+	}
+	return shuttle.DecisionExpired, nil
 }
 
 // ExpireRequest terminally closes a pending row as "timeout" regardless of its

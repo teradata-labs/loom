@@ -333,6 +333,7 @@ func completedProgressFromResponse(resp *loomv1.WeaveResponse) *loomv1.WeaveProg
 			Type:     "text",
 			DataJson: resp.Text,
 		},
+		TraceId:        resp.TraceId,
 		PartialContent: resp.Text,
 		ContextState:   resp.ContextState,
 		Cost:           resp.Cost,

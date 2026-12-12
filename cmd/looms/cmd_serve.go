@@ -16,6 +16,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -2782,6 +2783,7 @@ func runServe(cmd *cobra.Command, args []string) {
 	// first and establishes the user identity from the token's subject; the
 	// legacy user-id interceptor then defers to that identity (see extractUserID).
 	// When auth is disabled, only the legacy interceptor runs (unchanged behavior).
+	var hitlHTTPAuthenticator *server.Authenticator
 	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 2)
 	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
 	var trajectoryAuth *server.Authenticator
@@ -2790,6 +2792,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		if err != nil {
 			logger.Fatal("failed to initialize Supabase-JWT authenticator", zap.Error(err))
 		}
+		hitlHTTPAuthenticator = authr
 		trajectoryAuth = authr
 		unaryInterceptors = append(unaryInterceptors, authr.UnaryServerInterceptor())
 		streamInterceptors = append(streamInterceptors, authr.StreamServerInterceptor())
@@ -4073,6 +4076,40 @@ func runServe(cmd *cobra.Command, args []string) {
 		// gRPC interceptor chain, so give it the same authenticator (nil when
 		// auth is disabled keeps the legacy behavior).
 		httpSrv.SetAuthenticator(trajectoryAuth)
+
+		// Wire the shared HITL stored-request store so held approvals can be
+		// answered over HTTP (POST /v1/human-requests/{id}:respond) — the
+		// same store `looms hitl` and contact_human share.
+		if hitlStore != nil {
+			httpSrv.SetHumanRequestStore(hitlStore)
+		}
+		// This handler bypasses gRPC interceptors. PostgreSQL holds require
+		// the verified JWT identity to enforce RLS; a shared operator token
+		// MUST NOT bypass tenant isolation. SQLite is explicitly single-tenant
+		// and uses a separate opt-in operator secret instead.
+		if config.Storage.Backend == "postgres" {
+			if hitlHTTPAuthenticator != nil {
+				httpSrv.SetHumanRequestAuthenticator(hitlHTTPAuthenticator)
+				logger.Info("HITL HTTP responses enabled with JWT and PostgreSQL tenant RLS")
+			} else {
+				logger.Warn("HITL HTTP responses disabled: PostgreSQL requires JWT authentication")
+			}
+		} else if raw := os.Getenv("LOOM_HITL_HTTP_OPERATORS"); raw != "" {
+			var operators map[string]string
+			if err := json.Unmarshal([]byte(raw), &operators); err != nil {
+				logger.Warn("HITL HTTP responses disabled: invalid operator configuration")
+			} else if err := httpSrv.SetHumanRequestOperators(operators); err != nil {
+				logger.Warn("HITL HTTP responses disabled: invalid operator credentials")
+			} else {
+				logger.Info("HITL HTTP responses enabled for named single-tenant operators")
+				if os.Getenv("LOOM_HTTP_SKILLS_IMPORT_ENABLED") == "1" && hitlHTTPAuthenticator == nil {
+					httpSrv.EnableSkillsImportHTTP()
+					logger.Info("HTTP skills import enabled for named single-tenant operators")
+				}
+			}
+		} else {
+			logger.Info("HITL HTTP responses disabled; configure LOOM_HITL_HTTP_OPERATORS to opt in")
+		}
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
