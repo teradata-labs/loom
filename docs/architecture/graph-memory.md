@@ -176,7 +176,7 @@ Salience-driven graph-backed episodic memory for persistent, cross-session agent
 **Responsibility**: Represent mutable current-state knowledge as a directed graph.
 
 **Entities** are nodes with:
-- `name` (UNIQUE per agent_id) -- the human-readable identifier
+- `name` (UNIQUE per agent_id and user_id) -- the human-readable identifier
 - `entity_type` -- person, tool, pattern, concept, project, device, etc.
 - `properties_json` -- arbitrary structured data
 - Mutable: name, type, properties can all be updated
@@ -191,9 +191,67 @@ Salience-driven graph-backed episodic memory for persistent, cross-session agent
 
 **Invariant**:
 ```
-Entity(agent_id, name) is UNIQUE per agent
+Entity(agent_id, user_id, name) is UNIQUE per user of an agent
 Edge(source_id, target_id, relation) is UNIQUE (upsert on conflict)
 ```
+
+### Per-user scope
+
+Several people can share one agent, so every store operation is scoped to the
+caller: the user ID in the request context (`types.UserIDFromContext`; an
+empty ID means `types.DefaultUserID`, `default-user`). On a `looms` server
+that ID comes from the Supabase JWT subject when auth is on, otherwise from
+the `x-user-id` header, otherwise the configured default.
+
+- **Writes** (`CreateEntity`, `Relate`, `Remember`, `Supersede`, ...) store the
+  caller's user ID on the row.
+- **Reads** (`GetEntity`, `ListEntities`, `SearchEntities`, `Neighbors`,
+  `Recall`, `ContextFor`, `GetLineage`, ...) return only the caller's rows.
+- **Changes** affect only the caller's rows. `UpdateEntity`, `DeleteEntity`,
+  `GetMemory`, `Forget`, `Supersede`, `Consolidate`, and `Relate` onto
+  another user's entity report a row they cannot see as not found (wraps
+  `memory.ErrNotFound`), whether it does not exist or belongs to someone
+  else, so a caller cannot learn that another user's row exists. The
+  graph-memory gRPC service answers `NOT_FOUND` for them. `Unrelate`,
+  `TouchMemories` and `AdjustSalience` leave another user's rows unchanged
+  and return no error.
+- **Salience upkeep is per user too.** `DecayAll` decays only the caller's
+  memories for the agent; a job that decays a whole agent runs it once per
+  user ID.
+- **Names are per user**: two users of one agent can each have an entity
+  named `mom`.
+
+The SQLite store enforces this in its queries. The PostgreSQL store does too,
+in addition to row-level security, which does not apply to a superuser or
+table owner role. A deployment that sends no user ID (one person, local
+SQLite) keeps every row under `default-user`, as before.
+
+Graph memory has no shared scope yet: every row belongs to one user. Until
+there is one, memory meant for every user of an agent (team facts, shared
+conventions) belongs in the agent's configuration, patterns or skills.
+
+#### 📋 Planned: shared memory for groups
+
+Not implemented. People who work or live together (a family, a team) want
+some memories shared between them while the rest stay private: "the
+dentist is Dr. Lee", "sales numbers are in the finance database". A sketch,
+to be agreed in an issue before any code:
+
+- **A scope on each row** beside `user_id`: the user (today's behaviour), a
+  group the user belongs to, or the whole agent.
+- **Membership decides what is shared.** Reads return the caller's own rows
+  plus the rows of the groups the caller is in; membership comes from the
+  host (an interface the store asks, or group IDs carried in the request
+  context alongside the user ID), so loom does not have to keep its own
+  user directory.
+- **Sharing is a choice, never a default.** A memory becomes shared only when
+  the user or the agent says so (for example a `scope` on `Remember`, or a
+  "share with group" action); extraction keeps writing private memories.
+- **Names per scope.** Uniqueness would become (agent_id, scope, name), so a
+  group's "mom" and a member's own "mom" can both exist; recall would say
+  which scope a memory came from.
+- **Leaving a group** stops its memories being recalled for that user; what
+  the user shared stays with the group unless they take it back.
 
 
 ### Episodic Memory (Memories)
@@ -510,7 +568,7 @@ Chat Loop      Agent              GraphMemoryStore    Session
 ├───────────────────┤     ├───────────────────┤     ├─────────────────────┤
 │ id (PK)           │◀────│ source_id (FK)    │     │ id (PK)             │
 │ agent_id          │◀────│ target_id (FK)    │     │ agent_id            │
-│ name (UNIQUE/aid) │     │ agent_id          │     │ content             │
+│ name (UNIQUE/a,u) │     │ agent_id          │     │ content             │
 │ entity_type       │     │ relation          │     │ summary             │
 │ properties_json   │     │ properties_json   │     │ memory_type         │
 │ owner             │     │ UNIQUE(s,t,rel)   │     │ source              │

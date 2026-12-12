@@ -398,6 +398,9 @@ func (s *GraphMemoryServer) Forget(ctx context.Context, req *loomv1.ForgetReques
 
 	err := s.store.Forget(ctx, req.MemoryId)
 	if err != nil {
+		if isNotFound(err) {
+			return nil, status.Errorf(codes.NotFound, "memory not found: %s", req.MemoryId)
+		}
 		s.logger.Error("forget failed", zap.Error(err), zap.String("agent_id", req.AgentId))
 		return nil, status.Errorf(codes.Internal, "forget: %v", err)
 	}
@@ -441,6 +444,9 @@ func (s *GraphMemoryServer) Supersede(ctx context.Context, req *loomv1.Supersede
 
 	created, err := s.store.Supersede(ctx, req.OldMemoryId, newMem)
 	if err != nil {
+		if isNotFound(err) {
+			return nil, status.Errorf(codes.NotFound, "old memory not found: %s", req.OldMemoryId)
+		}
 		s.logger.Error("supersede failed", zap.Error(err), zap.String("agent_id", req.AgentId))
 		return nil, status.Errorf(codes.Internal, "supersede: %v", err)
 	}
@@ -688,7 +694,7 @@ func neighborDirectionToString(d loomv1.NeighborDirection) string {
 
 // isNotFound returns true if the error indicates a not-found condition.
 func isNotFound(err error) bool {
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, memory.ErrNotFound) {
 		return true
 	}
 	return strings.Contains(err.Error(), "not found")
