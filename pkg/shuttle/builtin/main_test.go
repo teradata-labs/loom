@@ -31,6 +31,7 @@ func TestMain(m *testing.M) {
 		"BRAVE_SEARCH_API_KEY",
 		"SERPAPI_KEY",
 		"SERPAPI_API_KEY",
+		WebSearchOnlyProviderEnv,
 	} {
 		_ = os.Unsetenv(key)
 	}
