@@ -386,6 +386,11 @@ func (s *MultiAgentServer) SetTracer(tracer observability.Tracer) {
 	if s.singleServer != nil {
 		s.singleServer.SetTracer(tracer)
 	}
+	// A SinkTracer reports every span the process ends; the local trace
+	// store keeps those of request traces, so GetTrace returns whole trees.
+	if st, ok := tracer.(*observability.SinkTracer); ok {
+		st.SetSink(s)
+	}
 	// Ensure trace store is initialized for GetTrace RPC support.
 	// NewMultiAgentServer already initializes it, but this is a safety net
 	// for servers constructed without the constructor (e.g., tests).

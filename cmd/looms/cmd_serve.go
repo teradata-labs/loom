@@ -1670,6 +1670,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Observability disabled (use --observability=true to enable)")
 		tracer = observability.NewNoOpTracer()
 	}
+	// Every component below gets this one tracer. Wrapping it lets the
+	// server's local trace store see every ended span, so GetTrace returns a
+	// request's whole span tree; the configured backend still receives each
+	// span once, unchanged. baseTracer keeps the unwrapped tracer for the
+	// OTLP flush at shutdown.
+	baseTracer := tracer
+	tracer = observability.NewSinkTracer(tracer)
 
 	// Create storage backend (unified store factory)
 	storageCfg := config.BuildProtoStorageConfig()
@@ -4345,7 +4352,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			Flush(context.Context) error
 			Shutdown(context.Context) error
 		}
-		if otel, ok := tracer.(otelShutdownable); ok {
+		if otel, ok := baseTracer.(otelShutdownable); ok {
 			flushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			if err := otel.Flush(flushCtx); err != nil {

@@ -1067,11 +1067,27 @@ Redaction runs every credential and PII pattern over the window, so the
 agent and LLM call sites build no preview for a span from a tracer that
 drops spans: `Span.IsRecording()` is false only for nil spans and spans from
 `NoOpTracer`, which is the tracer when tracing is off. Export-time redaction does not rewrite the local
-`eval_runs` record or automatically protect other stores. `GetTrace` does not
-yet have the owner access check tracked in
-[#601](https://github.com/teradata-labs/loom/issues/601); redaction is not a
-substitute for that check. The local trace-store work is tracked in
-[#649](https://github.com/teradata-labs/loom/issues/649).
+`eval_runs` record or automatically protect other stores.
+
+`GetTrace` reads the server's in-memory trace store:
+
+- ✅ It returns a request's whole span tree (model calls, tool executions,
+  memory retrieval, session store work, nested agent spans, error spans).
+  `looms serve` wraps its one tracer in `observability.SinkTracer`, which
+  reports every ended span to the store; the configured tracer (embedded,
+  Hawk, OTLP or no-op) still receives each span once, unchanged.
+- ✅ Only traces a request records (`server.Weave`, `server.StreamWeave`,
+  `server.ResumeSession`) are served, to the caller that made the request
+  ([#601](https://github.com/teradata-labs/loom/issues/601)). A span started
+  under another caller identity never joins the trace. Spans of traces no
+  request records are held for 10 minutes and never served.
+- ⚠️ The store keeps spans as recorded. Export-time redaction does not apply
+  to it, so it is an owner-only view, like session history; redaction is not
+  a substitute for the owner check.
+- ⚠️ Traces stay for one hour and are lost when the server restarts. Up to
+  10,000 spans per trace are kept; the root span reports any others in
+  `loom.trace.spans_dropped`. Reloading persisted traces is tracked in
+  [#649](https://github.com/teradata-labs/loom/issues/649).
 
 ### Transport Security
 
