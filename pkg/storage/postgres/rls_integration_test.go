@@ -140,6 +140,39 @@ func TestRLS_UserIsolation_Sessions(t *testing.T) {
 		"User B must NOT see User A's session via LoadAgentSessions")
 }
 
+func TestRLS_SessionLineage(t *testing.T) {
+	adminPool := testPool(t)
+	store := testSessionStore(t, rlsSubjectPool(t, adminPool))
+	userA, userB := uniqueID("lineage-a"), uniqueID("lineage-b")
+	parent, child, foreign := uniqueID("parent"), uniqueID("child"), uniqueID("foreign")
+	foreignChild := uniqueID("foreign-child")
+	createTestSession(t, store, userA, parent, "agent")
+	createTestSession(t, store, userB, foreign, "agent")
+	now := time.Now().UTC()
+	ctxA := ContextWithUserID(context.Background(), userA)
+	require.NoError(t, store.SaveSession(ctxA, &agent.Session{
+		ID: child, ParentSessionID: parent, CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, store.SaveSession(ctxA, &agent.Session{
+		ID: foreignChild, ParentSessionID: foreign, CreatedAt: now, UpdatedAt: now,
+	}))
+	t.Cleanup(func() { _ = store.DeleteSession(ctxA, child) })
+	t.Cleanup(func() { _ = store.DeleteSession(ctxA, foreignChild) })
+	records, err := store.LookupSessionLineage(ctxA, []string{parent, child, foreign, foreignChild, "missing"})
+	require.NoError(t, err)
+	require.Equal(t, map[string]agent.SessionLineageRecord{
+		parent:       {},
+		child:        {ParentSessionID: parent},
+		foreignChild: {ParentUnavailable: true},
+	}, records)
+	require.NoError(t, store.SoftDeleteSession(ctxA, parent))
+	records, err = store.LookupSessionLineage(ctxA, []string{parent, child})
+	require.NoError(t, err)
+	require.Equal(t, map[string]agent.SessionLineageRecord{
+		child: {ParentUnavailable: true},
+	}, records)
+}
+
 // TestRLS_UserIsolation_Messages verifies that messages belonging to one user's
 // session are invisible to a different user.
 func TestRLS_UserIsolation_Messages(t *testing.T) {
