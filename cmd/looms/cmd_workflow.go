@@ -33,6 +33,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
 	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
+	"github.com/teradata-labs/loom/pkg/llm/chatgpt"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
 	"github.com/teradata-labs/loom/pkg/llm/huggingface"
 	"github.com/teradata-labs/loom/pkg/llm/mistral"
@@ -1565,6 +1566,12 @@ func resolveLLMProvider(logger *zap.Logger) (agent.LLMProvider, string, error) {
 			})
 			return client, "Ollama (config)", nil
 
+		case chatgpt.ProviderName:
+			client, err := chatgpt.NewClient(chatgpt.Config{Profile: config.LLM.ChatGPTProfile, Model: config.LLM.ChatGPTModel, Timeout: time.Duration(config.LLM.Timeout) * time.Second})
+			if err != nil {
+				return nil, "", errNoFallbackProvider(config.LLM.Provider, err)
+			}
+			return client, "ChatGPT subscription (config)", nil
 		case "openai":
 			if config.LLM.OpenAIAPIKey != "" {
 				client := openai.NewClient(openai.Config{

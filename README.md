@@ -403,3 +403,9 @@ Releases are GPG-signed with SLSA provenance starting v1.1.0. See [docs/installa
 Apache 2.0 - see [LICENSE](LICENSE)
 
 Built by Teradata Labs
+
+### Local ChatGPT subscription access (preview)
+
+Use `loom chatgpt login` to connect a local ChatGPT account, then
+`loom chatgpt models` to choose an available model for `provider: chatgpt`.
+See [setup, credential boundaries, and preview limitations](docs/reference/llm-chatgpt.md).

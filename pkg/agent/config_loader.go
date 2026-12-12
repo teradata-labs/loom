@@ -1831,6 +1831,7 @@ func ValidateAgentConfig(config *loomv1.AgentConfig) error {
 			llm.ProviderVercelAIGatewayAlias: true,
 			"ollama":                         true,
 			"openai":                         true,
+			"chatgpt":                        true,
 			"azure-openai":                   true,
 			"azureopenai":                    true,
 			"mistral":                        true,
@@ -1839,7 +1840,7 @@ func ValidateAgentConfig(config *loomv1.AgentConfig) error {
 		}
 		provider := strings.ToLower(config.Llm.Provider)
 		if !validProviders[provider] {
-			return fmt.Errorf("unsupported LLM provider: %s (must be one of: anthropic, bedrock, bedrock-mantle, litellm, ollama, openai, azure-openai, mistral, gemini, huggingface, vercel-ai-gateway)", config.Llm.Provider)
+			return fmt.Errorf("unsupported LLM provider: %s (must be one of: anthropic, bedrock, bedrock-mantle, litellm, ollama, openai, chatgpt, azure-openai, mistral, gemini, huggingface, vercel-ai-gateway)", config.Llm.Provider)
 		}
 		if llm.IsVercelAIGateway(provider) {
 			if err := vercelgateway.ValidateModelID(config.Llm.Model); err != nil {

@@ -374,8 +374,11 @@ type ProviderPoolEntry struct {
 
 // LLMConfig holds LLM provider configuration.
 type LLMConfig struct {
-	Provider string `mapstructure:"provider"` // anthropic, bedrock, ollama
-	Model    string `mapstructure:"model"`    // Deprecated: use provider-specific model fields
+	// ChatGPT uses a local OAuth profile, independent of OpenAI API credentials.
+	ChatGPTProfile string `mapstructure:"chatgpt_profile"`
+	ChatGPTModel   string `mapstructure:"chatgpt_model"`
+	Provider       string `mapstructure:"provider"` // anthropic, bedrock, ollama
+	Model          string `mapstructure:"model"`    // Deprecated: use provider-specific model fields
 
 	// Anthropic-specific
 	AnthropicAPIKey string `mapstructure:"anthropic_api_key"` // From CLI/env/keyring only
@@ -1462,6 +1465,8 @@ func setDefaults() {
 	viper.SetDefault("llm.bedrock_secret_access_key", "")
 	viper.SetDefault("llm.bedrock_session_token", "")
 	viper.SetDefault("llm.bedrock_bearer_token", "")
+	viper.SetDefault("llm.chatgpt_profile", "default")
+	viper.SetDefault("llm.chatgpt_model", "")
 	viper.SetDefault("llm.openai_api_key", "")
 	viper.SetDefault("llm.azure_openai_api_key", "")
 	viper.SetDefault("llm.azure_openai_entra_token", "")
@@ -2006,6 +2011,10 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("ollama model is required (set llm.ollama_model in config)")
 		}
 
+	case "chatgpt":
+		if c.LLM.ChatGPTModel == "" {
+			return fmt.Errorf("chatgpt_model is required; run loom chatgpt models after loom chatgpt login")
+		}
 	case "openai":
 		if c.LLM.OpenAIAPIKey == "" {
 			return fmt.Errorf("openai API key is required (set via --openai-key, LOOM_LLM_OPENAI_API_KEY, or save to keyring with 'looms config set-key openai_api_key')")
@@ -2046,7 +2055,7 @@ func (c *Config) Validate() error {
 		}
 
 	default:
-		return fmt.Errorf("unsupported LLM provider: %s (must be anthropic, bedrock, bedrock-mantle, ollama, openai, azure-openai, mistral, gemini, huggingface, litellm, or vercel-ai-gateway)", c.LLM.Provider)
+		return fmt.Errorf("unsupported LLM provider: %s (must be anthropic, bedrock, bedrock-mantle, ollama, openai, chatgpt, azure-openai, mistral, gemini, huggingface, litellm, or vercel-ai-gateway)", c.LLM.Provider)
 	}
 
 	// Door admission knobs: a negative value is a configuration error, not a
@@ -2234,7 +2243,7 @@ server:
   # allow_assistant_override: false  # Set to true to honor WeaveRequest.replay_assistant_message (generation-free conversation replay only)
 
 llm:
-  # Provider options: anthropic, bedrock, bedrock-mantle, ollama, openai, azure-openai, mistral, gemini, huggingface, litellm, vercel-ai-gateway
+  # Provider options: anthropic, bedrock, bedrock-mantle, ollama, openai, chatgpt, azure-openai, mistral, gemini, huggingface, litellm, vercel-ai-gateway
   provider: anthropic
 
   # Anthropic configuration
