@@ -41,6 +41,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 )
 
@@ -79,8 +80,7 @@ func foldRoundsExhausted(failed, limit int) bool { return limit > 0 && failed >=
 // foldInstruction is the fold ask as shipped: the transient message appended
 // to the fold call, used when no registry is wired. It is never stored; the
 // model's reply to it is consumed by the harness.
-const foldInstruction = `<system-reminder>
-Context maintenance: summarise the work so far. Reply with ONLY this JSON —
+const foldInstruction = types.SystemReminderPrefix + `Context maintenance: summarise the work so far. Reply with ONLY this JSON —
 no other text, no tool calls:
 
 {"summary": "<the state of the work>"}

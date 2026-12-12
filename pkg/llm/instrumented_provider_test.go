@@ -230,6 +230,45 @@ func TestInstrumentedProvider_BoundsPromptAndCompletionPreviews(t *testing.T) {
 	assert.Equal(t, want, tracer.spans[0].Attributes["response.preview"])
 }
 
+// TestInstrumentedProvider_PromptPreviewSkipsReminderMessages: a caller
+// tail (WithTransientTail) rides a trailing user message wrapped in
+// <system-reminder> tags, which becomes the last user message of the
+// request. The prompt preview maps to gen_ai.prompt — what the user asked —
+// so it must skip reminder messages and report the question behind them.
+// Exporting the reminder would also ship the tail text to the trace backend.
+func TestInstrumentedProvider_PromptPreviewSkipsReminderMessages(t *testing.T) {
+	question := "What is the queue depth?"
+	tail := "<system-reminder>\nqueue: 3 jobs\n</system-reminder>"
+	mockProvider := &mockLLMProvider{
+		name:     "test-provider",
+		model:    "test-model",
+		response: &llmtypes.LLMResponse{Content: "answer"},
+	}
+	tracer := newMockTracer()
+	instrumented := NewInstrumentedProvider(mockProvider, tracer)
+
+	messages := []llmtypes.Message{
+		{Role: "user", Content: question},
+		{Role: "assistant", Content: "working"},
+		{Role: "user", Content: tail},
+	}
+	_, err := instrumented.Chat(context.Background(), messages, nil)
+	require.NoError(t, err)
+	require.Len(t, tracer.spans, 1)
+
+	assert.Equal(t, question, tracer.spans[0].Attributes["message.preview"],
+		"the prompt preview is the user's question, not the pinned reminder")
+
+	// Only reminders left: no preview at all rather than reminder text.
+	tracer2 := newMockTracer()
+	instrumented2 := NewInstrumentedProvider(mockProvider, tracer2)
+	_, err = instrumented2.Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: tail}}, nil)
+	require.NoError(t, err)
+	require.Len(t, tracer2.spans, 1)
+	assert.NotContains(t, tracer2.spans[0].Attributes, "message.preview",
+		"no user question behind the reminders: no preview attribute")
+}
+
 type mockStreamingLLMProvider struct {
 	*mockLLMProvider
 	chunks []string
