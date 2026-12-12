@@ -224,7 +224,7 @@ func (a *Agent) dispatchChat(ctx Context, messages []Message, tools []shuttle.To
 		patience := a.newThrottlePatience()
 		for {
 			patience.beginAttempt()
-			resp, err := a.llm.Chat(a.providerCtx(ctx, messages), messages, tools)
+			resp, err := a.tracedModelAttempt(ctx, messages, tools, func() (*LLMResponse, error) { return a.llm.Chat(a.providerCtx(ctx, messages), messages, tools) })
 			if err == nil || !isRetryableThrottle(err) {
 				return resp, err
 			}
@@ -241,7 +241,7 @@ func (a *Agent) dispatchChat(ctx Context, messages []Message, tools []shuttle.To
 	for attempt := 0; attempt <= a.config.Retry.MaxRetries; attempt++ {
 		// Attempt LLM call
 		patience.beginAttempt()
-		response, err := a.llm.Chat(a.providerCtx(ctx, messages), messages, tools)
+		response, err := a.tracedModelAttempt(ctx, messages, tools, func() (*LLMResponse, error) { return a.llm.Chat(a.providerCtx(ctx, messages), messages, tools) })
 		if err == nil {
 			// Success! Log if we had previous failures
 			if attempt > 0 {
@@ -568,7 +568,7 @@ func (a *Agent) chatWithStreaming(ctx Context, messages []Message, tools []shutt
 	streamingProvider, ok := a.llm.(llmtypes.StreamingLLMProvider)
 	if !ok {
 		// Fallback to non-streaming (should never happen due to check in chatWithRetry)
-		return a.llm.Chat(a.providerCtx(ctx, messages), messages, tools)
+		return a.tracedModelAttempt(ctx, messages, tools, func() (*LLMResponse, error) { return a.llm.Chat(a.providerCtx(ctx, messages), messages, tools) })
 	}
 
 	// Token buffering state
@@ -732,7 +732,9 @@ func (a *Agent) chatWithStreaming(ctx Context, messages []Message, tools []shutt
 		clear(toolInputCalls)
 
 		var err error
-		resp, err = streamingProvider.ChatStream(streamCtx, messages, tools, tokenCallback)
+		resp, err = a.tracedModelAttempt(ctx, messages, tools, func() (*LLMResponse, error) {
+			return streamingProvider.ChatStream(streamCtx, messages, tools, tokenCallback)
+		})
 		if err == nil {
 			break
 		}

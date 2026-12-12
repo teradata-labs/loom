@@ -36,8 +36,8 @@ func TestLoadMigrations(t *testing.T) {
 	// 000025_workflow_checkpoints, 000026_execution_events,
 	// 000027_decision_shadow (typed decision layer, pkg/decision),
 	// 000028_decision_shadow_error and 000029_decision_shadow_subject, then
-	// 000030_message_billing.
-	assert.Len(t, migrations, 30, "should have 30 migration versions")
+	// 000030_message_billing and 000031_trajectories.
+	assert.Len(t, migrations, 31, "should have 31 migration versions")
 
 	// Verify ordering
 	for i := 1; i < len(migrations); i++ {

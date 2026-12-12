@@ -169,6 +169,36 @@ func (a *Authenticator) authenticate(ctx context.Context) (context.Context, erro
 	return ctx, nil
 }
 
+// AuthenticateHTTP validates a raw Authorization header and returns a context
+// carrying the authenticated user id and claims. It mirrors authenticate for
+// the HTTP/SSE path, which reaches the service directly and bypasses the gRPC
+// interceptor chain, so it must verify the bearer itself.
+func (a *Authenticator) AuthenticateHTTP(ctx context.Context, authorizationHeader string) (context.Context, error) {
+	raw := parseBearer(authorizationHeader)
+	if raw == "" {
+		if a.required {
+			return nil, status.Error(codes.Unauthenticated, "authorization bearer token required")
+		}
+		return ctx, nil
+	}
+	claims, err := a.ValidateToken(raw)
+	if err != nil {
+		// Never log the token; log only the reason.
+		a.logger.Debug("jwt validation failed", zap.Error(err))
+		return nil, status.Error(codes.Unauthenticated, "invalid authentication token")
+	}
+	sub, err := claims.GetSubject()
+	if err != nil || sub == "" {
+		return nil, status.Error(codes.Unauthenticated, "token missing subject (sub) claim")
+	}
+	if err := validateUserID(sub); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid subject claim: %v", err)
+	}
+	ctx = postgres.ContextWithUserID(ctx, sub)
+	ctx = supabase.WithJWT(ctx, map[string]interface{}(claims))
+	return ctx, nil
+}
+
 // UnaryServerInterceptor authenticates unary RPCs.
 func (a *Authenticator) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {

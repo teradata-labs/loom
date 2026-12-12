@@ -235,7 +235,7 @@ func (s *MultiAgentServer) CreateAgentFromConfig(ctx context.Context, req *loomv
 	// Fallback: create agent directly without registry (for testing or simple setups)
 	agentID := uuid.New().String()
 
-	ag := agent.NewAgent(nil, nil, directAgentOptions(agentConfig)...)
+	ag := agent.NewAgent(nil, nil, s.directAgentOptions(agentConfig)...)
 	ag.SetID(agentID)
 
 	s.AddAgent(agentID, ag)
@@ -610,7 +610,7 @@ func (s *MultiAgentServer) ReloadAgent(ctx context.Context, req *loomv1.ReloadAg
 			ag = newAgent
 		} else {
 			// Simple reload without registry: create new agent with updated opts
-			newAgent := agent.NewAgent(nil, nil, directAgentOptions(newConfig)...)
+			newAgent := agent.NewAgent(nil, nil, s.directAgentOptions(newConfig)...)
 			newAgent.SetID(resolvedID)
 
 			if updateErr := s.UpdateAgent(resolvedID, newAgent); updateErr != nil {
@@ -688,4 +688,17 @@ func (s *MultiAgentServer) SetAgentConfig(agentID string, cfg *loomv1.AgentConfi
 		UpdatedAt: now,
 		Config:    cfg,
 	}
+}
+
+func (s *MultiAgentServer) directAgentOptions(config *loomv1.AgentConfig) []agent.Option {
+	opts := directAgentOptions(config)
+	s.mu.RLock()
+	recorder := s.trajectoryRecorder
+	s.mu.RUnlock()
+	if recorder != nil && s.sessionStore != nil {
+		// Native stream identity is derived from persisted session rows.
+		// Direct agents need the same session store as the server to record.
+		opts = append(opts, agent.WithMemory(agent.NewMemoryWithStore(s.sessionStore)))
+	}
+	return append(opts, agent.WithTrajectoryRecorder(recorder))
 }

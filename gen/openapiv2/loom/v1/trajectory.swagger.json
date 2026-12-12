@@ -1,0 +1,445 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "loom/v1/trajectory.proto",
+    "version": "version not set"
+  },
+  "tags": [
+    {
+      "name": "TrajectoryService"
+    }
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "paths": {
+    "/v1/projects/{metadata.project}/trajectories:append": {
+      "post": {
+        "operationId": "TrajectoryService_AppendTrajectory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1AppendTrajectoryResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "metadata.project",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/TrajectoryServiceAppendTrajectoryBody"
+            }
+          }
+        ],
+        "tags": [
+          "TrajectoryService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/trajectories": {
+      "get": {
+        "operationId": "TrajectoryService_ListTrajectories",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListTrajectoriesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "rootTraceId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "TrajectoryService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/trajectories/{traceId}": {
+      "get": {
+        "operationId": "TrajectoryService_GetTrajectory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetTrajectoryResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "traceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "TrajectoryService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/trajectories/{traceId}/events": {
+      "get": {
+        "operationId": "TrajectoryService_ReadTrajectory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ReadTrajectoryResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "traceId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "TrajectoryService"
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "TrajectoryServiceAppendTrajectoryBody": {
+      "type": "object",
+      "properties": {
+        "metadata": {
+          "type": "object",
+          "properties": {
+            "traceId": {
+              "type": "string"
+            },
+            "sourceInstanceId": {
+              "type": "string"
+            },
+            "sourceSessionId": {
+              "type": "string"
+            },
+            "rootSourceSessionId": {
+              "type": "string"
+            },
+            "parentSourceSessionId": {
+              "type": "string"
+            },
+            "sourceFormatVersion": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "schemaVersion": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "headerJson": {
+              "type": "string"
+            },
+            "inheritedEventCount": {
+              "type": "string",
+              "format": "int64"
+            },
+            "loomSessionId": {
+              "type": "string"
+            },
+            "rootTraceId": {
+              "type": "string"
+            },
+            "nextSeq": {
+              "type": "string",
+              "format": "int64"
+            },
+            "createdAt": {
+              "type": "string"
+            },
+            "updatedAt": {
+              "type": "string"
+            }
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TrajectoryEventInput"
+          }
+        }
+      }
+    },
+    "protobufAny": {
+      "type": "object",
+      "properties": {
+        "@type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "rpcStatus": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/protobufAny"
+          }
+        }
+      }
+    },
+    "v1AppendTrajectoryResponse": {
+      "type": "object",
+      "properties": {
+        "metadata": {
+          "$ref": "#/definitions/v1TrajectoryMetadata"
+        },
+        "acceptedCount": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "deduplicatedCount": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "v1GetTrajectoryResponse": {
+      "type": "object",
+      "properties": {
+        "metadata": {
+          "$ref": "#/definitions/v1TrajectoryMetadata"
+        }
+      }
+    },
+    "v1ListTrajectoriesResponse": {
+      "type": "object",
+      "properties": {
+        "trajectories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TrajectoryMetadata"
+          }
+        },
+        "nextCursor": {
+          "type": "string"
+        },
+        "hasMore": {
+          "type": "boolean"
+        }
+      }
+    },
+    "v1ReadTrajectoryResponse": {
+      "type": "object",
+      "properties": {
+        "metadata": {
+          "$ref": "#/definitions/v1TrajectoryMetadata"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TrajectoryEvent"
+          }
+        },
+        "nextCursor": {
+          "type": "string"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "snapshotHighWatermark": {
+          "type": "string",
+          "format": "int64"
+        },
+        "coverage": {
+          "type": "string"
+        }
+      }
+    },
+    "v1TrajectoryEvent": {
+      "type": "object",
+      "properties": {
+        "sourceSeq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "eventType": {
+          "type": "string"
+        },
+        "occurredAtMs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "eventJson": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "recordedAt": {
+          "type": "string"
+        },
+        "eventId": {
+          "type": "string"
+        }
+      }
+    },
+    "v1TrajectoryEventInput": {
+      "type": "object",
+      "properties": {
+        "eventJson": {
+          "type": "string"
+        }
+      }
+    },
+    "v1TrajectoryMetadata": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "traceId": {
+          "type": "string"
+        },
+        "sourceInstanceId": {
+          "type": "string"
+        },
+        "sourceSessionId": {
+          "type": "string"
+        },
+        "rootSourceSessionId": {
+          "type": "string"
+        },
+        "parentSourceSessionId": {
+          "type": "string"
+        },
+        "sourceFormatVersion": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "headerJson": {
+          "type": "string"
+        },
+        "inheritedEventCount": {
+          "type": "string",
+          "format": "int64"
+        },
+        "loomSessionId": {
+          "type": "string"
+        },
+        "rootTraceId": {
+          "type": "string"
+        },
+        "nextSeq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

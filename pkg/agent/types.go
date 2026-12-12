@@ -89,7 +89,8 @@ type Agent struct {
 	// execution log (issue #229) for crash-resumable conversation loops. Nil
 	// disables it: every write-ahead call becomes a no-op, and ResumeSession
 	// is unavailable (returns ErrEventLogDisabled).
-	eventLog eventlog.EventLogStore
+	eventLog   eventlog.EventLogStore
+	trajectory *eventlog.NativeRecorder
 
 	// leaseTTL overrides eventlog.DefaultSessionLeaseTTL for the session lease
 	// (session_lease.go). Zero uses the default; tests set it short.
