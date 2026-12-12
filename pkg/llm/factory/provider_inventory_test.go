@@ -35,6 +35,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
 	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
+	"github.com/teradata-labs/loom/pkg/llm/chatgpt"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
 	"github.com/teradata-labs/loom/pkg/llm/huggingface"
 	"github.com/teradata-labs/loom/pkg/llm/litellm"
@@ -65,9 +66,10 @@ type providerType struct {
 // on the llm.thinking_suppressed event. thinking_off=false is exact, because
 // the client never reads the llm.ContextSuppressThinking mark.
 const (
-	sendsNoThinkingField  = "the client builds no thinking field and never reads the suppression mark, so the mark changes nothing"
-	innerGetsNoThinking   = "the client gives its inner OpenAI-shaped client no thinking level, so that client builds no thinking field and the suppression mark changes nothing"
-	loadTestSendsNoPrompt = "the load-test provider simulates a reply and sends no request, so it has no max_tokens and no thinking field"
+	sendsNoThinkingField    = "the client builds no thinking field and never reads the suppression mark, so the mark changes nothing"
+	innerGetsNoThinking     = "the client gives its inner OpenAI-shaped client no thinking level, so that client builds no thinking field and the suppression mark changes nothing"
+	chatgptSendsNoMaxTokens = "the client sends no max_output_tokens: the ChatGPT account endpoint applies its own output limit, so there is no value to report"
+	loadTestSendsNoPrompt   = "the load-test provider simulates a reply and sends no request, so it has no max_tokens and no thinking field"
 )
 
 // providerInventory lists every type in pkg/llm and its sub-packages that
@@ -89,6 +91,7 @@ var providerInventory = []providerType{
 	{typ: reflect.TypeOf((*ollama.Client)(nil)), noThinking: sendsNoThinkingField},
 	{typ: reflect.TypeOf((*litellm.Client)(nil)), noThinking: innerGetsNoThinking},
 	{typ: reflect.TypeOf((*mistral.Client)(nil)), noThinking: innerGetsNoThinking},
+	{typ: reflect.TypeOf((*chatgpt.Client)(nil)), noMaxTokens: chatgptSendsNoMaxTokens, noThinking: sendsNoThinkingField},
 	{typ: reflect.TypeOf((*loadtest.Provider)(nil)), noMaxTokens: loadTestSendsNoPrompt, noThinking: loadTestSendsNoPrompt},
 }
 

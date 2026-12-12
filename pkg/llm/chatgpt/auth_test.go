@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -164,7 +165,9 @@ func TestLoginValidationAndRegistrationReuse(t *testing.T) {
 				t.Fatalf("bad session %+v", s)
 			}
 			info, _ := os.Stat(a.path())
-			if info.Mode().Perm() != 0600 {
+			// Windows has no Unix mode bits: Chmod only sets the read-only flag and
+			// the file is protected by the user profile's ACL instead.
+			if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 				t.Fatal("insecure credential permissions")
 			}
 			if err = a.Login(ctx, open); err != nil {
