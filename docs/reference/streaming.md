@@ -8,6 +8,12 @@ Technical specification for real-time streaming in Loom via StreamWeave and Subs
 **API**: `StreamWeave` RPC, `SubscribeToSession` RPC
 
 
+The terminal COMPLETED event, and the FAILED event sent before an error
+status, include `trace_id` when the turn was traced: the ID of the request's
+`server.StreamWeave` root span. Intermediate events leave it empty. Repeating
+the request with the same `X-Loom-Idempotency-Key` returns the original
+completion and trace ID rather than starting a second turn.
+
 ## Table of Contents
 
 - [Quick Reference](#quick-reference)
