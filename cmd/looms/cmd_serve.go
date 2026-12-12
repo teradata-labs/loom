@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -1515,6 +1516,10 @@ func exportConfigToEnv(cfg *Config) {
 	if cfg.Tools.WebSearch.SerpAPIKey != "" {
 		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
 		_ = os.Setenv("SERPAPI_KEY", cfg.Tools.WebSearch.SerpAPIKey)
+	}
+	if p := strings.ToLower(strings.TrimSpace(cfg.Tools.WebSearch.OnlyProvider)); p != "" {
+		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
+		_ = os.Setenv(builtin.WebSearchOnlyProviderEnv, p)
 	}
 	// Safe mode for the file tools. Only set when asked: the env var is also
 	// the direct switch for a library embedding, and writing "false" here
