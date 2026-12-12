@@ -379,6 +379,7 @@ func convertStoredTraceToProto(stored *storedTrace) *loomv1.Trace {
 	}
 
 	var totalDurationMs int64
+	durationKnown := len(stored.Spans) > 0
 
 	// Children are recorded as they end, before their parents; present the
 	// spans in start order (recording order breaks ties).
@@ -394,10 +395,16 @@ func convertStoredTraceToProto(stored *storedTrace) *loomv1.Trace {
 			trace.RootSpan = protoSpan
 		}
 
-		totalDurationMs += span.Duration.Milliseconds()
+		if protoSpan.DurationUs == nil {
+			durationKnown = false
+		} else {
+			totalDurationMs += span.Duration.Milliseconds()
+		}
 	}
 
-	trace.TotalDurationMs = totalDurationMs
+	if durationKnown {
+		trace.TotalDurationMs = &totalDurationMs
+	}
 	if stored.Dropped > 0 && trace.RootSpan != nil {
 		if trace.RootSpan.Attributes == nil {
 			trace.RootSpan.Attributes = map[string]string{}
@@ -415,9 +422,17 @@ func convertSpanToProto(span *observability.Span) *loomv1.Span {
 		ParentId:    span.ParentID,
 		Name:        span.Name,
 		StartTimeUs: span.StartTime.UnixMicro(),
-		EndTimeUs:   span.EndTime.UnixMicro(),
-		DurationUs:  span.Duration.Microseconds(),
 		Status:      span.Status.Code.String(),
+	}
+
+	if !span.EndTime.IsZero() {
+		endTimeUs := span.EndTime.UnixMicro()
+		protoSpan.EndTimeUs = &endTimeUs
+	}
+	// A zero duration is known only when both recorded timestamps coincide.
+	if span.Duration != 0 || (!span.StartTime.IsZero() && !span.EndTime.IsZero() && span.StartTime.Equal(span.EndTime)) {
+		durationUs := span.Duration.Microseconds()
+		protoSpan.DurationUs = &durationUs
 	}
 
 	// Convert attributes (interface{} -> string)
@@ -431,8 +446,11 @@ func convertSpanToProto(span *observability.Span) *loomv1.Span {
 	// Convert events
 	for _, event := range span.Events {
 		protoEvent := &loomv1.SpanEvent{
-			Name:        event.Name,
-			TimestampUs: event.Timestamp.UnixMicro(),
+			Name: event.Name,
+		}
+		if !event.Timestamp.IsZero() {
+			timestampUs := event.Timestamp.UnixMicro()
+			protoEvent.TimestampUs = &timestampUs
 		}
 		if len(event.Attributes) > 0 {
 			protoEvent.Attributes = make(map[string]string, len(event.Attributes))

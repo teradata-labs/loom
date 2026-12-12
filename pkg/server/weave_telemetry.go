@@ -144,7 +144,7 @@ func buildWeaveCostInfo(provider, model string, resp *agent.Response) *loomv1.Co
 		usage = resp.Usage
 	}
 	return &loomv1.CostInfo{
-		TotalCostUsd: usage.CostUSD,
+		TotalCostUsd: knownCostUSD(usage.CostUSD),
 		LlmCost: &loomv1.LLMCost{
 			Provider:                 provider,
 			Model:                    model,

@@ -76,8 +76,8 @@ func TestServer_Weave_Success(t *testing.T) {
 		t.Fatal("Expected cost info, got nil")
 	}
 
-	if resp.Cost.TotalCostUsd <= 0 {
-		t.Errorf("Expected positive cost, got: %f", resp.Cost.TotalCostUsd)
+	if resp.Cost.GetTotalCostUsd() <= 0 {
+		t.Errorf("Expected positive cost, got: %f", resp.Cost.GetTotalCostUsd())
 	}
 }
 

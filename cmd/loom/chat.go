@@ -185,8 +185,8 @@ func streamChat(ctx context.Context, c *client.Client, message string) error {
 		}
 
 		// Capture cost from progress events
-		if progress.Cost != nil && progress.Cost.TotalCostUsd > 0 {
-			totalCost = progress.Cost.TotalCostUsd
+		if progress.Cost != nil && progress.Cost.GetTotalCostUsd() > 0 {
+			totalCost = progress.Cost.GetTotalCostUsd()
 			costEstimated = costEstimated || progress.Cost.GetLlmCost().GetCostEstimated()
 		}
 

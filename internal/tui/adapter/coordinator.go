@@ -254,7 +254,7 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 			result.Response = progress.PartialContent
 			if progress.Cost != nil {
 				result.Cost = &CostInfo{
-					TotalCost:    progress.Cost.TotalCostUsd,
+					TotalCost:    progress.Cost.GetTotalCostUsd(),
 					Estimated:    progress.Cost.LlmCost.GetCostEstimated(),
 					InputTokens:  progress.Cost.LlmCost.GetInputTokens(),
 					OutputTokens: progress.Cost.LlmCost.GetOutputTokens(),
@@ -269,7 +269,7 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 					accum = &sessionAccumulator{}
 					c.sessionAccum[sessionID] = accum
 				}
-				accum.totalCost += progress.Cost.TotalCostUsd
+				accum.totalCost += progress.Cost.GetTotalCostUsd()
 				accum.costEstimated = accum.costEstimated || progress.Cost.LlmCost.GetCostEstimated()
 				accum.totalInputTokens += int64(progress.Cost.LlmCost.GetInputTokens())
 				accum.totalOutputTokens += int64(progress.Cost.LlmCost.GetOutputTokens())

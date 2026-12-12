@@ -419,7 +419,7 @@ func TestGetTrace(t *testing.T) {
 			assert.Equal(t, "token.received", childProto.Events[0].Name)
 
 			// Verify total duration is calculated
-			assert.True(t, resp.TotalDurationMs > 0)
+			assert.True(t, resp.GetTotalDurationMs() > 0)
 		})
 	}
 }
@@ -455,9 +455,9 @@ func TestGetTrace_SpanConversion(t *testing.T) {
 	assert.Equal(t, "connection refused", span.Attributes["error.message"])
 	assert.Equal(t, "web_search", span.Attributes["tool.name"])
 	assert.Equal(t, "42", span.Attributes["numeric"]) // interface{} -> fmt.Sprintf("%v", ...)
-	assert.True(t, span.DurationUs > 0)
+	assert.True(t, span.GetDurationUs() > 0)
 	assert.True(t, span.StartTimeUs > 0)
-	assert.True(t, span.EndTimeUs > 0)
+	assert.True(t, span.GetEndTimeUs() > 0)
 }
 
 func TestGetTrace_ConcurrentAccess(t *testing.T) {
@@ -1084,10 +1084,10 @@ func TestConvertSpanToProto_FullSpan(t *testing.T) {
 	assert.Equal(t, "parent-span", proto.ParentId)
 	assert.Equal(t, "llm.completion", proto.Name)
 	assert.Equal(t, "ok", proto.Status)
-	assert.True(t, proto.DurationUs > 0)
+	assert.True(t, proto.GetDurationUs() > 0)
 	assert.True(t, proto.StartTimeUs > 0)
-	assert.True(t, proto.EndTimeUs > 0)
-	assert.True(t, proto.EndTimeUs > proto.StartTimeUs)
+	assert.True(t, proto.GetEndTimeUs() > 0)
+	assert.True(t, proto.GetEndTimeUs() > proto.StartTimeUs)
 
 	// Check attributes were converted to strings
 	assert.Equal(t, "claude-3", proto.Attributes["llm.model"])

@@ -1546,6 +1546,14 @@ func (s *Server) RequestToolPermission(ctx context.Context, req *loomv1.ToolPerm
 
 // Helper functions
 
+// Scalar cost sources do not distinguish a recorded zero from an unknown cost.
+func knownCostUSD(cost float64) *float64 {
+	if cost == 0 {
+		return nil
+	}
+	return &cost
+}
+
 // ConvertSession converts an agent.Session to proto format, merging artifacts/sessions/<id>/metadata.json when present.
 func ConvertSession(s *agent.Session) *loomv1.Session {
 	return convertSession(s, true)
@@ -1568,7 +1576,7 @@ func convertSession(s *agent.Session, enrichFromArtifactDisk bool) *loomv1.Sessi
 		CreatedAt:         s.CreatedAt.Unix(),
 		UpdatedAt:         s.UpdatedAt.Unix(),
 		State:             "active",
-		TotalCostUsd:      s.TotalCostUSD,
+		TotalCostUsd:      knownCostUSD(s.TotalCostUSD),
 		ConversationCount: s.MessageCount(),
 		Metadata:          md,
 		AgentId:           s.AgentID,
