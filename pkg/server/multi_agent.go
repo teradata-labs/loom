@@ -1288,7 +1288,6 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 		SessionId:    sessionID,
 		TraceId:      resolveWeaveTraceID(span, resp),
 		AgentId:      agentID,
-		TraceId:      observability.TraceIDFromContext(ctx),
 		ContextState: contextState,
 		Cost:         buildWeaveCostInfo(ag.GetLLMProviderName(), ag.GetLLMModel(), resp),
 		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
@@ -1488,30 +1487,6 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		}
 	}
 
-	// Start a server span before ChatWithProgress so the recorded turn and
-	// its terminal response share a trace ID (as in unary Weave).
-	s.mu.RLock()
-	tracer := s.tracer
-	s.mu.RUnlock()
-	var span *observability.Span
-	if tracer != nil {
-		ctx, span = tracer.StartSpan(ctx, "server.StreamWeave",
-			observability.WithAttribute(observability.AttrSessionID, sessionID),
-			observability.WithAttribute("agent.id", resolvedAgentID))
-	}
-	finishTrace := func(err error) {
-		if span == nil {
-			return
-		}
-		if err != nil {
-			span.RecordError(err)
-		}
-		tracer.EndSpan(span)
-		s.RecordTraceSpan(span)
-		span = nil
-	}
-	defer func() { finishTrace(weaveErr) }()
-
 	// Channel to receive agent result
 	type agentResult struct {
 		resp *agent.Response
@@ -1633,7 +1608,6 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	}
 
 	completionProgress := &loomv1.WeaveProgress{
-		TraceId:   observability.TraceIDFromContext(ctx),
 		Stage:     loomv1.ExecutionStage_EXECUTION_STAGE_COMPLETED,
 		Progress:  100,
 		Message:   "Query completed successfully",
@@ -1654,14 +1628,11 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		SessionId:    sessionID,
 		TraceId:      traceID,
 		AgentId:      resolvedAgentID,
-		TraceId:      completionProgress.TraceId,
 		ContextState: contextState,
 		Cost:         completionProgress.Cost,
 		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
 	}
 
-	// Make the trace queryable before the terminal event can reach the client.
-	finishTrace(nil)
 	return stream.Send(completionProgress)
 }
 
