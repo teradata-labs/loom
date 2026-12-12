@@ -17,6 +17,7 @@ package luasandbox
 import (
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
@@ -122,10 +123,20 @@ func DeriveCapacity(memLimit, perRunBytes uint64) (slots int, runBytes uint64) {
 	return MinSlots, min(fit, perRunBytes)
 }
 
-// ProcessMemoryLimit returns the memory the process may use: the cgroup limit
-// when the process runs in a container, else GOMEMLIMIT when set, else 1 GiB.
+// ProcessMemoryLimit returns the memory the process may use: the smallest
+// cgroup memory limit on the path from the process's own cgroup to the root,
+// else GOMEMLIMIT when set, else 1 GiB.
+//
+// The process's own cgroup comes from /proc/self/cgroup. In a container with a
+// cgroup namespace that is the root of /sys/fs/cgroup; under systemd it is the
+// service's cgroup (for example /system.slice/looms.service), whose
+// memory.max holds a MemoryMax= setting, while the host's root cgroup has no
+// limit file at all. Reading only the root files missed such a limit and the
+// gate then planned against a larger process than the one it runs in.
 func ProcessMemoryLimit() uint64 {
-	if v, ok := cgroupMemoryLimit(cgroupMemoryFiles); ok {
+	// #nosec G304 -- fixed kernel path; tests call cgroupLimitFiles directly
+	self, _ := os.ReadFile(procSelfCgroup)
+	if v, ok := cgroupMemoryLimit(cgroupLimitFiles(string(self), cgroupMountRoot)); ok {
 		return v
 	}
 	if l := debug.SetMemoryLimit(-1); l > 0 && l < math.MaxInt64 {
@@ -134,27 +145,76 @@ func ProcessMemoryLimit() uint64 {
 	return 1 << 30
 }
 
-// cgroupMemoryFiles are cgroup v2 memory.max, then cgroup v1's limit file.
-var cgroupMemoryFiles = []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}
+const (
+	procSelfCgroup  = "/proc/self/cgroup"
+	cgroupMountRoot = "/sys/fs/cgroup"
+)
 
-// cgroupMemoryLimit reads the first readable file. "max" and values of 2^60
-// or more mean "unlimited".
+// cgroupLimitFiles lists the memory-limit files that bound a process whose
+// /proc/self/cgroup content is self, for cgroup v2 (memory.max) and v1
+// (memory/memory.limit_in_bytes), from the process's own cgroup up to the
+// root. With no usable cgroup line it lists the two root files, which is the
+// view inside a container with a cgroup namespace.
+func cgroupLimitFiles(self, root string) []string {
+	var files []string
+	// The cgroup path from the kernel is slash-separated on every OS; walk it
+	// with package path so the loop ends at "/" wherever the tests run.
+	walk := func(base, rel, leaf string) {
+		dir := path.Clean("/" + rel)
+		for {
+			files = append(files, filepath.Join(base, filepath.FromSlash(dir), leaf))
+			if dir == "/" {
+				return
+			}
+			dir = path.Dir(dir)
+		}
+	}
+	for _, line := range strings.Split(self, "\n") {
+		parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
+		if len(parts) != 3 || strings.Contains(parts[2], "..") {
+			continue
+		}
+		switch {
+		case parts[0] == "0" && parts[1] == "":
+			walk(root, parts[2], "memory.max")
+		case hasController(parts[1], "memory"):
+			walk(filepath.Join(root, "memory"), parts[2], "memory.limit_in_bytes")
+		}
+	}
+	if len(files) == 0 {
+		return []string{filepath.Join(root, "memory.max"), filepath.Join(root, "memory", "memory.limit_in_bytes")}
+	}
+	return files
+}
+
+func hasController(list, name string) bool {
+	for _, c := range strings.Split(list, ",") {
+		if c == name {
+			return true
+		}
+	}
+	return false
+}
+
+// cgroupMemoryLimit returns the smallest finite limit among the readable files.
+// An unreadable file, "max", a value of 2^60 or more (cgroup v1's unlimited
+// sentinel), zero and unparseable content all mean "no limit at this level".
 func cgroupMemoryLimit(files []string) (uint64, bool) {
+	var best uint64
+	found := false
 	for _, p := range files {
-		// #nosec G304 -- p comes from cgroupMemoryFiles, two fixed cgroup paths; tests substitute temp files
+		// #nosec G304 -- p is a cgroup limit file built by cgroupLimitFiles from the kernel's /proc/self/cgroup; tests substitute temp files
 		b, err := os.ReadFile(filepath.Clean(p))
 		if err != nil {
 			continue
 		}
-		s := strings.TrimSpace(string(b))
-		if s == "max" {
-			return 0, false
-		}
-		v, err := strconv.ParseUint(s, 10, 64)
+		v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
 		if err != nil || v == 0 || v >= 1<<60 {
-			return 0, false
+			continue
 		}
-		return v, true
+		if !found || v < best {
+			best, found = v, true
+		}
 	}
-	return 0, false
+	return best, found
 }
