@@ -267,3 +267,27 @@ func TestParseBearer(t *testing.T) {
 		assert.Equal(t, want, parseBearer(in), "parseBearer(%q)", in)
 	}
 }
+
+func TestAuthenticator_AuthenticateHTTP(t *testing.T) {
+	secret := []byte("secret")
+	a := testHS256Authenticator(t, secret)
+	token := mintHS256(t, secret, validClaims())
+
+	t.Run("valid bearer sets user id from sub", func(t *testing.T) {
+		ctx, err := a.AuthenticateHTTP(context.Background(), "Bearer "+token)
+		require.NoError(t, err)
+		assert.Equal(t, "user-123", postgres.UserIDFromContext(ctx))
+	})
+
+	t.Run("missing bearer is Unauthenticated when required", func(t *testing.T) {
+		_, err := a.AuthenticateHTTP(context.Background(), "")
+		require.Error(t, err)
+		assert.Equal(t, codes.Unauthenticated, status.Code(err))
+	})
+
+	t.Run("invalid bearer is Unauthenticated", func(t *testing.T) {
+		_, err := a.AuthenticateHTTP(context.Background(), "Bearer not-a-jwt")
+		require.Error(t, err)
+		assert.Equal(t, codes.Unauthenticated, status.Code(err))
+	})
+}

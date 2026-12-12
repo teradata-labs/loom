@@ -139,3 +139,8 @@ type StorageBackend interface {
 	// Close closes all underlying connections.
 	Close() error
 }
+
+// TrajectoryProvider exposes retained archival streams independently of recovery.
+type TrajectoryProvider interface {
+	TrajectoryStore() eventlog.TrajectoryStore
+}

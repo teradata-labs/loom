@@ -254,13 +254,20 @@ func TestRenderThirdPartyReproducesGoLicense(t *testing.T) {
 	assert.NotContains(t, out, "https://go.dev/LICENSE")
 }
 
-// TestGoStdlibLicense checks the active toolchain's LICENSE is found and is the
-// Go BSD license.
+// TestGoStdlibLicense uses a fixture because distro toolchains may package
+// their license outside GOROOT.
 func TestGoStdlibLicense(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GOROOT", root)
+	const license = "The Go Authors\nRedistribution and use in source and binary forms\n"
+	require.NoError(t, os.WriteFile(filepath.Join(root, "LICENSE"), []byte(license), 0o644))
 	text, err := goStdlibLicense()
 	require.NoError(t, err)
-	assert.Contains(t, text, "The Go Authors")
-	assert.Contains(t, text, "Redistribution and use in source and binary forms")
+	assert.Equal(t, strings.TrimRight(license, "\n"), text)
+
+	require.NoError(t, os.Remove(filepath.Join(root, "LICENSE")))
+	_, err = goStdlibLicense()
+	require.ErrorContains(t, err, "reading the Go license")
 }
 
 // TestGoListEnvPinsAmbientValues checks that goListEnv removes any inherited

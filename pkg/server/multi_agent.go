@@ -22,6 +22,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/artifacts"
 	"github.com/teradata-labs/loom/pkg/communication"
 	"github.com/teradata-labs/loom/pkg/evals"
+	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/llm/factory"
 	luastore "github.com/teradata-labs/loom/pkg/luasandbox/store"
 	"github.com/teradata-labs/loom/pkg/mcp/manager"
@@ -72,6 +73,7 @@ type MultiAgentServer struct {
 	// Set via SetAllowAssistantOverride.
 	allowAssistantOverride bool
 
+	trajectoryRecorder *eventlog.NativeRecorder         // injected before serving; used by direct lifecycle paths
 	defaultAgentID     string                           // Agent to use when no agent_id specified
 	patternBroadcaster *PatternEventBroadcaster         // Broadcasts pattern update events
 	hotReloaders       map[string]*patterns.HotReloader // Hot-reloaders for each agent's patterns
@@ -5170,4 +5172,12 @@ func (s *MultiAgentServer) SubscribeToSession(req *loomv1.SubscribeToSessionRequ
 			lastMessageCount = len(messages)
 		}
 	}
+}
+
+// SetTrajectoryRecorder configures capture for agents created/reloaded directly
+// without a registry. Registry-based agents receive their recorder separately.
+func (s *MultiAgentServer) SetTrajectoryRecorder(recorder *eventlog.NativeRecorder) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trajectoryRecorder = recorder
 }

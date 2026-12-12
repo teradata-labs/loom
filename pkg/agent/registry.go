@@ -89,10 +89,11 @@ type Registry struct {
 	permissionChecker *shuttle.PermissionChecker   // For permission validation
 	admissionChain    *shuttle.Chain               // Admission hook chain for tool-call admission
 	identityResolver  func(context.Context) string // Resolves AdmissionRequest.UserID from the call context
-	eventLog          eventlog.EventLogStore       // Attached to every agent built from config; nil leaves recording off
-	artifactStore     interface{}                  // artifacts.Store for workspace tool
-	runLuaTool        *RunLuaToolOptions           // run_lua wiring; nil when tools.lua is disabled
-	luaScripts        *LuaScriptsOptions           // saved-script wiring; nil without a script store
+	trajectory        *eventlog.NativeRecorder
+	eventLog          eventlog.EventLogStore // Attached to every agent built from config; nil leaves recording off
+	artifactStore     interface{}            // artifacts.Store for workspace tool
+	runLuaTool        *RunLuaToolOptions     // run_lua wiring; nil when tools.lua is disabled
+	luaScripts        *LuaScriptsOptions     // saved-script wiring; nil without a script store
 
 	// providerPool is the server-level named provider pool injected by cmd_serve.go.
 	// Agents can reference pool entries by name in their LLM config (e.g., provider: "fast").
@@ -183,7 +184,8 @@ type RegistryConfig struct {
 	// EventLogStore, when set, is attached to every agent built from config
 	// (WithEventLog), so each records the durable execution log that
 	// ResumeSession needs. Nil leaves recording off.
-	EventLogStore eventlog.EventLogStore
+	EventLogStore      eventlog.EventLogStore
+	TrajectoryRecorder *eventlog.NativeRecorder
 
 	// Agent dependencies (injected by server)
 	PermissionChecker *shuttle.PermissionChecker   // For permission validation
@@ -269,6 +271,7 @@ func NewRegistry(config RegistryConfig) (*Registry, error) {
 		admissionChain:    config.AdmissionChain,
 		identityResolver:  config.IdentityResolver,
 		eventLog:          config.EventLogStore,
+		trajectory:        config.TrajectoryRecorder,
 		artifactStore:     config.ArtifactStore,
 		runLuaTool:        config.RunLuaTool,
 		luaScripts:        config.LuaScripts,
@@ -1083,6 +1086,7 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	if r.eventLog != nil {
 		opts = append(opts, WithEventLog(r.eventLog))
 	}
+	opts = append(opts, WithTrajectoryRecorder(r.trajectory))
 
 	// Create agent with configuration
 	agent := NewAgent(

@@ -1027,7 +1027,7 @@ func parkSummary(items []parkItem) string {
 // human patience). Response.ToolExecutions on a resumed turn covers the
 // post-resume loop only — the parked batch's executions are authoritative in
 // the persisted tool rows and tool-execution records.
-func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkDecision, progressCallback types.ProgressCallback) (_ *Response, retErr error) {
+func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkDecision, progressCallback types.ProgressCallback) (traceResponse *Response, retErr error) {
 	if a.hitlPark == nil {
 		return nil, ErrParkDisabled
 	}
@@ -1263,6 +1263,11 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 		taskBinding:      taskBinding,
 		turnIndex:        turnIndex,
 		userMessage:      turnUserMessage,
+	}
+
+	if a.trajectoryEnabled(agentCtx) {
+		agentCtx = a.beginTrajectoryTurn(agentCtx, "human-resume").(*agentContext)
+		defer func() { a.endTrajectoryTurn(agentCtx, traceResponse, retErr) }()
 	}
 
 	// Fill the turn's binding before anything the decision produces is written —

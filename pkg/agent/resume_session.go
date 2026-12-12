@@ -82,7 +82,7 @@ func (e *ExecutionGap) Error() string {
 // backfills it from the recorded result (known complete), or returns an
 // ExecutionGap (intent with no result: outcome unknown). A batch with no
 // recorded step returns ErrTurnNotRecorded instead of guessing.
-func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Response, retErr error) {
+func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (traceResponse *Response, retErr error) {
 	if a.eventLog == nil {
 		return nil, ErrEventLogDisabled
 	}
@@ -138,6 +138,10 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 		a.leases.apply(sessionID, handleCollector.ReleaseAll(zap.L()), nil)
 	}()
 	agentCtx := &agentContext{Context: ctx, session: sess, tracer: a.tracer, progressCallback: nil}
+	if a.trajectoryEnabled(agentCtx) {
+		agentCtx = a.beginTrajectoryTurn(agentCtx, "crash-resume").(*agentContext)
+		defer func() { a.endTrajectoryTurn(agentCtx, traceResponse, retErr) }()
+	}
 
 	// A batch whose tools ran but whose assistant message never saved leaves
 	// the session looking like an earlier batch just finished. Whatever the

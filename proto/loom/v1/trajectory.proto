@@ -1,0 +1,58 @@
+syntax = "proto3";
+package loom.v1;
+import "google/api/annotations.proto";
+option go_package = "github.com/teradata-labs/loom/gen/go/loom/v1;loomv1";
+
+service TrajectoryService {
+  // Retired external append endpoint; the native archive is read-only.
+  rpc AppendTrajectory(AppendTrajectoryRequest) returns (AppendTrajectoryResponse) {
+    option (google.api.http) = { post: "/v1/projects/{metadata.project}/trajectories:append" body: "*" };
+  }
+  rpc ListTrajectories(ListTrajectoriesRequest) returns (ListTrajectoriesResponse) {
+    option (google.api.http) = { get: "/v1/projects/{project}/trajectories" };
+  }
+  rpc GetTrajectory(GetTrajectoryRequest) returns (GetTrajectoryResponse) {
+    option (google.api.http) = { get: "/v1/projects/{project}/trajectories/{trace_id}" };
+  }
+  rpc ReadTrajectory(ReadTrajectoryRequest) returns (ReadTrajectoryResponse) {
+    option (google.api.http) = { get: "/v1/projects/{project}/trajectories/{trace_id}/events" };
+  }
+}
+message TrajectoryMetadata {
+  string project = 1;
+  string trace_id = 2;
+  // Stable Loom archive runtime UUID, shared across replicas.
+  string source_instance_id = 3;
+  // Stable Loom session incarnation identifier; loom_session_id is the public session ID.
+  string source_session_id = 4;
+  string root_source_session_id = 5;
+  optional string parent_source_session_id = 6;
+  // Native Loom trajectory format version (1).
+  int32 source_format_version = 7;
+  int32 schema_version = 8;
+  string header_json = 9;
+  int64 inherited_event_count = 10;
+  optional string loom_session_id = 11;
+  string root_trace_id = 12;
+  int64 next_seq = 13;
+  string created_at = 14;
+  string updated_at = 15;
+}
+message TrajectoryEventInput { string event_json = 1; }
+message TrajectoryEvent {
+  int64 source_seq = 1;
+  string event_type = 2;
+  int64 occurred_at_ms = 3;
+  string event_json = 4;
+  string content_hash = 5;
+  string recorded_at = 6;
+  string event_id = 7;
+}
+message AppendTrajectoryRequest { TrajectoryMetadata metadata = 1; repeated TrajectoryEventInput events = 2; }
+message AppendTrajectoryResponse { TrajectoryMetadata metadata = 1; int32 accepted_count = 2; int32 deduplicated_count = 3; }
+message GetTrajectoryRequest { string project = 1; string trace_id = 2; }
+message GetTrajectoryResponse { TrajectoryMetadata metadata = 1; }
+message ListTrajectoriesRequest { string project = 1; string root_trace_id = 2; string cursor = 3; int32 limit = 4; }
+message ListTrajectoriesResponse { repeated TrajectoryMetadata trajectories = 1; string next_cursor = 2; bool has_more = 3; }
+message ReadTrajectoryRequest { string project = 1; string trace_id = 2; string cursor = 3; int32 limit = 4; }
+message ReadTrajectoryResponse { TrajectoryMetadata metadata = 1; repeated TrajectoryEvent events = 2; string next_cursor = 3; bool has_more = 4; int64 snapshot_high_watermark = 5; string coverage = 6; }

@@ -814,6 +814,10 @@ func WithSkillTaskEmitter(e *skilltasks.Emitter) Option {
 // (issue #229) for crash-resumable conversation loops. A nil store leaves
 // recording disabled — every write-ahead call becomes a no-op, and
 // ResumeSession is unavailable (returns ErrEventLogDisabled).
+func WithTrajectoryRecorder(recorder *eventlog.NativeRecorder) Option {
+	return func(a *Agent) { a.trajectory = recorder }
+}
+
 func WithEventLog(store eventlog.EventLogStore) Option {
 	return func(a *Agent) {
 		a.eventLog = store
@@ -2798,7 +2802,11 @@ func extractHITLInfo(input map[string]interface{}) *HITLRequestInfo {
 // runConversationLoop executes the LLM-driven conversation loop.
 // This implements the core agent behavior: LLM generates tool calls,
 // we execute them, feed results back to LLM, repeat until completion.
-func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
+func (a *Agent) runConversationLoop(ctx Context) (traceResponse *Response, traceErr error) {
+	if a.trajectoryEnabled(ctx) && !hasTrajectoryTurn(ctx) {
+		ctx = a.beginTrajectoryTurn(ctx, "conversation")
+		defer func() { a.endTrajectoryTurn(ctx, traceResponse, traceErr) }()
+	}
 	// Start trace span — always created; NoOpTracer handles disabled case
 	_, span := ctx.Tracer().StartSpan(ctx, "agent.conversation_loop")
 	defer ctx.Tracer().EndSpan(span)
@@ -3113,6 +3121,7 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		providerCalled := true // false for a scripted replay: no call to count
 		if scripted, ok := scriptedResponseFromContext(ctx); ok && strings.TrimSpace(scripted) != "" {
 			llmResp = &LLMResponse{Content: scripted, StopReason: "end_turn"}
+			a.recordTrajectory(ctx, "model/scripted", map[string]any{"content": scripted})
 			providerCalled = false
 		} else {
 			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.llm.Model()); intentErr != nil {
@@ -3380,6 +3389,7 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 								zap.String("session_id", session.ID),
 								zap.Int("estimate_tokens", estimate))
 							span.AddEvent("fold.applied", map[string]interface{}{"turn": turnCount, "estimate_tokens": estimate})
+							a.recordTrajectory(ctx, "context/fold", map[string]any{"summary": summary, "estimatedTokens": estimate, "step": turnCount})
 							messages = session.GetMessages()
 							tools = a.advertisedTools(session)
 							tools = recovery.activeTools(tools)
@@ -3881,7 +3891,15 @@ func (a *Agent) runCall(ctx Context, pc *preparedCall, sessionID string) (*shutt
 	if !pc.noProjection {
 		callCtx = withAdvertisedProjection(ctx, pc.projection)
 	}
-	return a.runTool(callCtx, pc.call.Name, pc.call.Input, sessionID)
+	if !a.trajectoryEnabled(ctx) {
+		return a.runTool(callCtx, pc.call.Name, pc.call.Input, sessionID)
+	}
+	id := uuid.NewString()
+	a.recordTrajectory(ctx, "tool/call", map[string]any{"callId": id, "providerCallId": pc.call.ID, "name": pc.call.Name, "arguments": pc.call.Input, "position": pc.index})
+	start := time.Now()
+	result, err := a.runTool(callCtx, pc.call.Name, pc.call.Input, sessionID)
+	a.recordTrajectory(ctx, "tool/result", map[string]any{"callId": id, "providerCallId": pc.call.ID, "name": pc.call.Name, "result": result, "error": trajectoryErrorText(err), "durationMs": time.Since(start).Milliseconds()})
+	return result, err
 }
 
 // settleCall is the sequential back half of dispatchOneCall: lease events and

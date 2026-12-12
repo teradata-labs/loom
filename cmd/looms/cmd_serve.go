@@ -1706,6 +1706,18 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Execution log enabled: agents record write-ahead events for crash resume")
 	}
 
+	// Native trajectory capture is independent of the crash recovery WAL.
+	var trajectoryRecorder *eventlog.NativeRecorder
+	if project := os.Getenv("LOOM_TRAJECTORY_CAPTURE_PROJECT"); project != "" {
+		provider, ok := storageBackend.(backend.TrajectoryProvider)
+		if !ok || !config.Server.Auth.Enabled || config.Server.Auth.Mode == "optional" {
+			logger.Fatal("native trajectory capture requires supported storage and required JWT authentication")
+		}
+		trajectoryRecorder, err = eventlog.NewNativeRecorder(provider.TrajectoryStore(), project, os.Getenv("LOOM_TRAJECTORY_PROJECT_BINDINGS"))
+		if err != nil {
+			logger.Fatal("invalid native trajectory capture configuration", zap.Error(err))
+		}
+	}
 	// Extract graph memory store if available (optional interface)
 	var graphMemoryStore memory.GraphMemoryStore
 	if gmp, ok := storageBackend.(backend.GraphMemoryProvider); ok {
@@ -2280,12 +2292,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		// Governance travels to EVERY agent build path: the registry builds
 		// agents at runtime-create and hot-reload, and an agent rebuilt without
 		// the chain would silently become ungoverned (C-007).
-		PermissionChecker: permissionChecker,
-		AdmissionChain:    admissionChain,
-		RunLuaTool:        luaRT.registryOptions(),
-		LuaScripts:        luaRT.scriptsRegistryOptions(),
-		IdentityResolver:  postgres.UserIDFromContext,
-		EventLogStore:     executionLog,
+		PermissionChecker:  permissionChecker,
+		AdmissionChain:     admissionChain,
+		RunLuaTool:         luaRT.registryOptions(),
+		LuaScripts:         luaRT.scriptsRegistryOptions(),
+		IdentityResolver:   postgres.UserIDFromContext,
+		EventLogStore:      executionLog,
+		TrajectoryRecorder: trajectoryRecorder,
 	})
 	if err != nil {
 		logger.Warn("Failed to create agent registry", zap.Error(err))
@@ -2464,7 +2477,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// deployment. A nil chain leaves tool execution a pass-through.
 				agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 				agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-				agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+				agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithTrajectoryRecorder(trajectoryRecorder))
 
 				// Determine LLM provider for this agent
 				// If agent has specific LLM config, use it; otherwise use server default
@@ -2773,12 +2786,14 @@ func runServe(cmd *cobra.Command, args []string) {
 	var hitlHTTPAuthenticator *server.Authenticator
 	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 2)
 	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
+	var trajectoryAuth *server.Authenticator
 	if config.Server.Auth.Enabled {
 		authr, err := server.NewAuthenticator(context.Background(), buildServerAuthConfig(config, logger))
 		if err != nil {
 			logger.Fatal("failed to initialize Supabase-JWT authenticator", zap.Error(err))
 		}
 		hitlHTTPAuthenticator = authr
+		trajectoryAuth = authr
 		unaryInterceptors = append(unaryInterceptors, authr.UnaryServerInterceptor())
 		streamInterceptors = append(streamInterceptors, authr.StreamServerInterceptor())
 		logger.Info("Supabase-JWT authentication enabled",
@@ -2790,11 +2805,27 @@ func runServe(cmd *cobra.Command, args []string) {
 	unaryInterceptors = append(unaryInterceptors, server.UserIDUnaryInterceptor(userIDCfg))
 	streamInterceptors = append(streamInterceptors, server.UserIDStreamInterceptor(userIDCfg))
 
+	var trajectoryService *server.TrajectoryService
+	if bindings := os.Getenv("LOOM_TRAJECTORY_PROJECT_BINDINGS"); bindings != "" {
+		provider, ok := storageBackend.(backend.TrajectoryProvider)
+		if !ok || trajectoryAuth == nil {
+			logger.Fatal("trajectory archive requires supported storage and JWT authentication")
+		}
+		var err error
+		trajectoryService, err = server.NewTrajectoryService(provider.TrajectoryStore(), trajectoryAuth, bindings)
+		if err != nil {
+			logger.Fatal("invalid trajectory project bindings", zap.Error(err))
+		}
+	}
+
 	// Create gRPC server with optional TLS and the interceptor chain.
 	var grpcServer *grpc.Server
 	serverOpts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
 		grpc.ChainStreamInterceptor(streamInterceptors...),
+	}
+	if trajectoryService != nil {
+		serverOpts = append(serverOpts, grpc.MaxRecvMsgSize(16<<20), grpc.MaxSendMsgSize(16<<20))
 	}
 	if tlsManager != nil {
 		creds := credentials.NewTLS(tlsManager.TLSConfig())
@@ -2805,6 +2836,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		grpcServer = grpc.NewServer(serverOpts...)
 	}
 	loomService := server.NewMultiAgentServer(agents, store)
+	loomService.SetTrajectoryRecorder(trajectoryRecorder)
 	for guid, cfg := range staticAgentConfigs {
 		loomService.SetAgentConfig(guid, cfg)
 	}
@@ -2813,6 +2845,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	// the explicit single-tenant compatibility mode.
 	loomService.SetEnforceSessionOwnership(config.Server.Auth.Enabled)
 	loomv1.RegisterLoomServiceServer(grpcServer, loomService)
+	if trajectoryService != nil {
+		loomv1.RegisterTrajectoryServiceServer(grpcServer, trajectoryService)
+	}
 
 	// LLM slot scheduler observability/admin surface (enablement and the
 	// registry logger were both installed at startup, before any LLM client
@@ -3725,7 +3760,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			// deployment. A nil chain leaves tool execution a pass-through.
 			agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 			agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-			agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+			agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithTrajectoryRecorder(trajectoryRecorder))
 
 			// The agent's own llm and role LLMs, resolved exactly as on the
 			// cold-start path. This used to rebuild every reloaded agent on the
@@ -4034,6 +4069,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		}
 
 		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
+		if trajectoryService != nil {
+			httpSrv.EnableTrajectories()
+		}
+		// The SSE weave stream reaches the service directly and bypasses the
+		// gRPC interceptor chain, so give it the same authenticator (nil when
+		// auth is disabled keeps the legacy behavior).
+		httpSrv.SetAuthenticator(trajectoryAuth)
 
 		// Wire the shared HITL stored-request store so held approvals can be
 		// answered over HTTP (POST /v1/human-requests/{id}:respond) — the

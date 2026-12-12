@@ -383,3 +383,10 @@ var _ GraphMemoryProvider = (*SQLiteBackend)(nil)
 var _ TaskStoreProvider = (*SQLiteBackend)(nil)
 var _ CheckpointStoreProvider = (*SQLiteBackend)(nil)
 var _ EventLogProvider = (*SQLiteBackend)(nil)
+
+// TrajectoryStore returns the trajectory archive store. It shares the
+// event-log database handle (separate trajectory tables, same DB file);
+// recovery pruning only touches execution tables, never trajectory rows.
+func (b *SQLiteBackend) TrajectoryStore() eventlog.TrajectoryStore {
+	return eventlog.NewSQLTrajectoryStore(b.eventLogDB, false)
+}
