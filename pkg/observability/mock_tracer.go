@@ -15,7 +15,9 @@ package observability
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -146,9 +148,13 @@ func (m *MockTracer) GetSpansByName(name string) []*Span {
 	return result
 }
 
-// Helper to generate simple IDs for testing
+var mockIDSeq atomic.Uint64
+
+// generateID returns a readable test ID: the time plus a process-wide
+// sequence number. The time alone repeats within a microsecond, which made
+// two spans share an ID.
 func generateID() string {
-	return time.Now().Format("20060102150405.000000")
+	return fmt.Sprintf("%s-%d", time.Now().Format("20060102150405.000000"), mockIDSeq.Add(1))
 }
 
 // Ensure MockTracer implements Tracer interface
