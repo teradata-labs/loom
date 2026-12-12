@@ -739,6 +739,49 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Sess
 	return &session, nil
 }
 
+// LookupSessionLineage reads parent links without loading session contents.
+func (s *SessionStore) LookupSessionLineage(ctx context.Context, sessionIDs []string) (map[string]SessionLineageRecord, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "session_store.lookup_session_lineage")
+	defer s.tracer.EndSpan(span)
+	result := make(map[string]SessionLineageRecord)
+	if len(sessionIDs) == 0 {
+		return result, nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	args := make([]interface{}, 0, len(sessionIDs)+1)
+	args = append(args, storeUserID(ctx))
+	for _, id := range sessionIDs {
+		args = append(args, id)
+	}
+	query := `SELECT c.id, NULLIF(c.parent_session_id, '') IS NOT NULL, p.id
+		FROM sessions c
+		LEFT JOIN sessions p ON p.id = c.parent_session_id AND p.user_id = c.user_id
+		WHERE c.user_id = ? AND c.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(sessionIDs)), ",") + `)`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("lookup session lineage: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var recorded bool
+		var parent sql.NullString
+		if err := rows.Scan(&id, &recorded, &parent); err != nil {
+			span.RecordError(err)
+			return nil, fmt.Errorf("scan session lineage: %w", err)
+		}
+		result[id] = SessionLineageRecord{ParentSessionID: parent.String, ParentUnavailable: recorded && !parent.Valid}
+	}
+	if err := rows.Err(); err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("read session lineage: %w", err)
+	}
+	return result, nil
+}
+
 // SaveMessage persists a message to the database.
 // The row's turn is derived at insert (HLD §4.5): turnStart — passed only by
 // the Chat()-entry persist site, the only turn-incrementing event — adds 1 to

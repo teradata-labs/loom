@@ -240,6 +240,47 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*agen
 	return session, nil
 }
 
+// LookupSessionLineage reads owner-visible parent links without session contents.
+func (s *SessionStore) LookupSessionLineage(ctx context.Context, sessionIDs []string) (map[string]agent.SessionLineageRecord, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.lookup_session_lineage")
+	defer s.tracer.EndSpan(span)
+	result := make(map[string]agent.SessionLineageRecord)
+	if len(sessionIDs) == 0 {
+		return result, nil
+	}
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT c.id, NULLIF(c.parent_session_id, '') IS NOT NULL, p.id
+			FROM sessions c
+			LEFT JOIN sessions p ON p.id = c.parent_session_id AND p.user_id = c.user_id AND p.deleted_at IS NULL
+			WHERE c.user_id = $1 AND c.deleted_at IS NULL AND c.id = ANY($2)`,
+			UserIDFromContext(ctx), sessionIDs)
+		if err != nil {
+			return fmt.Errorf("query session lineage: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			var recorded bool
+			var parent *string
+			if err := rows.Scan(&id, &recorded, &parent); err != nil {
+				return fmt.Errorf("scan session lineage: %w", err)
+			}
+			record := agent.SessionLineageRecord{ParentUnavailable: recorded && parent == nil}
+			if parent != nil {
+				record.ParentSessionID = *parent
+			}
+			result[id] = record
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("lookup session lineage: %w", err)
+	}
+	return result, nil
+}
+
 // ListSessions returns all session IDs ordered by most recently updated.
 // SessionExists reports whether any live session row has this id, regardless
 // of owner (see SessionStorage: an authorization primitive for resume gates,

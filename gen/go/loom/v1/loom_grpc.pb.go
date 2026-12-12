@@ -52,6 +52,7 @@ const (
 	LoomService_ProjectResolveExecutionGap_FullMethodName    = "/loom.v1.LoomService/ProjectResolveExecutionGap"
 	LoomService_GetSession_FullMethodName                    = "/loom.v1.LoomService/GetSession"
 	LoomService_ListSessions_FullMethodName                  = "/loom.v1.LoomService/ListSessions"
+	LoomService_LookupSessionLineage_FullMethodName          = "/loom.v1.LoomService/LookupSessionLineage"
 	LoomService_DeleteSession_FullMethodName                 = "/loom.v1.LoomService/DeleteSession"
 	LoomService_ResumeSession_FullMethodName                 = "/loom.v1.LoomService/ResumeSession"
 	LoomService_ResolveExecutionGap_FullMethodName           = "/loom.v1.LoomService/ResolveExecutionGap"
@@ -184,6 +185,8 @@ type LoomServiceClient interface {
 	GetSession(ctx context.Context, in *GetSessionRequest, opts ...grpc.CallOption) (*Session, error)
 	// ListSessions lists all sessions with optional filtering.
 	ListSessions(ctx context.Context, in *ListSessionsRequest, opts ...grpc.CallOption) (*ListSessionsResponse, error)
+	// LookupSessionLineage looks up recorded parent links for session IDs.
+	LookupSessionLineage(ctx context.Context, in *LookupSessionLineageRequest, opts ...grpc.CallOption) (*LookupSessionLineageResponse, error)
 	// DeleteSession deletes a session and its history.
 	DeleteSession(ctx context.Context, in *DeleteSessionRequest, opts ...grpc.CallOption) (*DeleteSessionResponse, error)
 	// ResumeSession finishes a conversation turn that a crash interrupted, using
@@ -623,6 +626,16 @@ func (c *loomServiceClient) ListSessions(ctx context.Context, in *ListSessionsRe
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListSessionsResponse)
 	err := c.cc.Invoke(ctx, LoomService_ListSessions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *loomServiceClient) LookupSessionLineage(ctx context.Context, in *LookupSessionLineageRequest, opts ...grpc.CallOption) (*LookupSessionLineageResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LookupSessionLineageResponse)
+	err := c.cc.Invoke(ctx, LoomService_LookupSessionLineage_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1560,6 +1573,8 @@ type LoomServiceServer interface {
 	GetSession(context.Context, *GetSessionRequest) (*Session, error)
 	// ListSessions lists all sessions with optional filtering.
 	ListSessions(context.Context, *ListSessionsRequest) (*ListSessionsResponse, error)
+	// LookupSessionLineage looks up recorded parent links for session IDs.
+	LookupSessionLineage(context.Context, *LookupSessionLineageRequest) (*LookupSessionLineageResponse, error)
 	// DeleteSession deletes a session and its history.
 	DeleteSession(context.Context, *DeleteSessionRequest) (*DeleteSessionResponse, error)
 	// ResumeSession finishes a conversation turn that a crash interrupted, using
@@ -1851,6 +1866,9 @@ func (UnimplementedLoomServiceServer) GetSession(context.Context, *GetSessionReq
 }
 func (UnimplementedLoomServiceServer) ListSessions(context.Context, *ListSessionsRequest) (*ListSessionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListSessions not implemented")
+}
+func (UnimplementedLoomServiceServer) LookupSessionLineage(context.Context, *LookupSessionLineageRequest) (*LookupSessionLineageResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LookupSessionLineage not implemented")
 }
 func (UnimplementedLoomServiceServer) DeleteSession(context.Context, *DeleteSessionRequest) (*DeleteSessionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteSession not implemented")
@@ -2424,6 +2442,24 @@ func _LoomService_ListSessions_Handler(srv interface{}, ctx context.Context, dec
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(LoomServiceServer).ListSessions(ctx, req.(*ListSessionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LoomService_LookupSessionLineage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LookupSessionLineageRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LoomServiceServer).LookupSessionLineage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LoomService_LookupSessionLineage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LoomServiceServer).LookupSessionLineage(ctx, req.(*LookupSessionLineageRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3971,6 +4007,10 @@ var LoomService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListSessions",
 			Handler:    _LoomService_ListSessions_Handler,
+		},
+		{
+			MethodName: "LookupSessionLineage",
+			Handler:    _LoomService_LookupSessionLineage_Handler,
 		},
 		{
 			MethodName: "DeleteSession",
