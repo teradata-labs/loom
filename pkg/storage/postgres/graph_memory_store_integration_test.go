@@ -264,3 +264,64 @@ func TestGraphMemory_RecallHonorsBelowSalience(t *testing.T) {
 		assert.Equal(t, eligibleID, got[0].ID)
 	})
 }
+
+// TestGraphMemory_FTSMatchesAnyWord checks that recall and entity search
+// match a row that contains any word of the query, as the SQLite store does,
+// not only rows that contain every word.
+func TestGraphMemory_FTSMatchesAnyWord(t *testing.T) {
+	pool := testPool(t)
+	store := NewGraphMemoryStore(pool, nil, nil)
+
+	ctx := ContextWithUserID(context.Background(), uniqueID("graph-user"))
+	agentID := uniqueID("graph-agent")
+
+	lesson, err := store.Remember(ctx, &memory.Memory{
+		AgentID:    agentID,
+		Content:    "Numeric overflow on an INTEGER id column: declare the column BIGINT",
+		MemoryType: memory.MemoryTypeLesson,
+		Source:     "lesson_mined",
+		Salience:   0.8,
+	})
+	require.NoError(t, err)
+
+	t.Run("recall with the error-lane query finds the lesson", func(t *testing.T) {
+		// errorLessonQuery (pkg/agent) output for the tool error
+		// "tool error: execute_sql failed: db_error: [Version 20.0.0.12]
+		// [Session 41927] [Teradata Database] [Error 2616] Numeric overflow
+		// occurred during computation."
+		const errorLaneQuery = "tool error execute_sql failed db_error Version Session 41927 Teradata Database 2616 Numeric overflow occurred during computation"
+		got, err := store.Recall(ctx, memory.RecallOpts{
+			AgentID:     agentID,
+			Query:       errorLaneQuery,
+			MemoryType:  memory.MemoryTypeLesson,
+			MinSalience: 0.01,
+			Limit:       5,
+		})
+		require.NoError(t, err)
+		require.Len(t, got, 1, "a lesson sharing some of the query's words must be recalled")
+		assert.Equal(t, lesson.ID, got[0].ID)
+	})
+
+	t.Run("recall still finds nothing when no word matches", func(t *testing.T) {
+		got, err := store.Recall(ctx, memory.RecallOpts{
+			AgentID:     agentID,
+			Query:       "timeout waiting for websocket handshake",
+			MemoryType:  memory.MemoryTypeLesson,
+			MinSalience: 0.01,
+			Limit:       5,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("entity search matches any word of the query", func(t *testing.T) {
+		name := uniqueID("warehouse")
+		_, err := store.CreateEntity(ctx, &memory.Entity{AgentID: agentID, Name: name, EntityType: "system"})
+		require.NoError(t, err)
+
+		got, err := store.SearchEntities(ctx, agentID, name+" unrelated words", 10)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, name, got[0].Name)
+	})
+}
