@@ -221,6 +221,14 @@ func registerYAMLBuiltinTools(
 		"contact_human":                   "HITL store (registerContactHumanFromYAML)",
 		"run_lua":                         "Lua subsystem (tools.lua.enabled, registerLuaTools)",
 		"manage_lua_scripts":              "Lua subsystem (saved scripts; not available yet)",
+		// Registered by the agent itself; declaring one keeps it surfaced
+		// under tools.minimal/none (agent.SuppressedFor).
+		"task_board":        "agent (task board, with memory.task_board.enabled)",
+		"query_tool_result": "agent (this turn's large results)",
+		"recall":            "agent (summary-cited conversation spans)",
+		"graph_memory":      "agent (graph memory)",
+		"manage_skills":     "agent (skill orchestrator)",
+		"load_pattern":      "agent (pattern orchestrator)",
 	}
 
 	logger.Info(indent+"Registering builtin tools", zap.Int("count", len(cfg.Tools.Builtin)))
@@ -2487,7 +2495,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// over-coupled to subsystem wiring). tools.none additionally hides
 				// the other progressive-disclosure tools so the LLM only sees what
 				// the YAML explicitly declared.
-				for _, name := range builtinToolsToSuppress() {
+				for _, name := range agent.SuppressedFor(builtinToolsToSuppress(), cfg) {
 					agentOpts = append(agentOpts, agent.WithoutBuiltinTool(name))
 				}
 
@@ -3735,7 +3743,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			}
 
 			// Tool-surface gating — see builtinToolsToSuppress() for policy.
-			for _, name := range builtinToolsToSuppress() {
+			for _, name := range agent.SuppressedFor(builtinToolsToSuppress(), agentConfig) {
 				agentOpts = append(agentOpts, agent.WithoutBuiltinTool(name))
 			}
 
