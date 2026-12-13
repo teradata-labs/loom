@@ -531,8 +531,13 @@ func (s *TraceDBStore) SetOwner(ctx context.Context, from, to string) (int, int,
 			return err
 		}
 		spans, _ = res.RowsAffected()
-		_, err = tx.ExecContext(ctx, `UPDATE trace_imports SET owner_user_id = ? WHERE owner_user_id = ?`, to, from)
-		return err
+		for _, table := range []string{"trace_imports", "trace_annotations", "trace_session_annotations", "trace_sessions", "trace_span_costs"} {
+			// #nosec G202 -- table is one of the constants above
+			if _, err = tx.ExecContext(ctx, `UPDATE `+table+` SET owner_user_id = ? WHERE owner_user_id = ?`, to, from); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return int(traces), int(spans), err
 }
@@ -900,13 +905,14 @@ func phoenixTime(s string) *int64 {
 }
 
 // ImportPhoenix imports the spans of an Arize Phoenix SQLite database
-// (spans, traces, projects tables). Nested attributes are flattened to dotted
+// (spans, traces, projects tables), then its trace and session annotations,
+// per-span cost records and session groupings. Nested attributes are flattened to dotted
 // keys, and the Phoenix project and span kind are kept as phoenix.project and
 // phoenix.span_kind when the span does not carry them.
 func (s *TraceDBStore) ImportPhoenix(ctx context.Context, path string, opts tracedb.ImportOptions) (*tracedb.ImportResult, error) {
 	ctx, end := s.span(ctx, "import_phoenix")
 	defer end()
-	return s.runImport(ctx, path, "phoenix", "phoenix", opts, func(ctx context.Context, add func(*tracedb.Span) error, lines *int) error {
+	res, err := s.runImport(ctx, path, "phoenix", "phoenix", opts, func(ctx context.Context, add func(*tracedb.Span) error, lines *int) error {
 		src, err := sql.Open("sqlite3", sqlitedriver.DSN("file:"+path+"?mode=ro", sqlitedriver.Options{BusyTimeoutMS: 5000}))
 		if err != nil {
 			return err
@@ -967,4 +973,13 @@ func (s *TraceDBStore) ImportPhoenix(ctx context.Context, path string, opts trac
 		}
 		return rows.Err()
 	})
+	if err != nil {
+		return nil, err
+	}
+	// Annotations, cost records and sessions are imported on every run, so a
+	// database whose spans were imported before they existed still gets them.
+	if err := s.importPhoenixEvaluations(ctx, path, opts, res); err != nil {
+		return nil, fmt.Errorf("Phoenix evaluations: %w", err)
+	}
+	return res, nil
 }

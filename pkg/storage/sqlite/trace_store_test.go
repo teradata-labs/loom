@@ -216,6 +216,97 @@ func TestTraceDBStore_ImportPhoenix(t *testing.T) {
 	assert.EqualValues(t, 11, page.Items[0].InputTokens)
 }
 
+// A Phoenix database's annotations, cost records and sessions come in with its
+// spans, belong to the import's owner, are added even when the spans were
+// imported earlier, and never repeat or overwrite.
+func TestTraceDBStore_ImportPhoenixEvaluations(t *testing.T) {
+	s, ctx := newTraceTestStore(t)
+	p := filepath.Join(t.TempDir(), "phoenix.db")
+	src, err := sql.Open("sqlite3", p)
+	require.NoError(t, err)
+	_, err = src.Exec(`
+		CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+		CREATE TABLE traces (id INTEGER PRIMARY KEY, project_rowid INTEGER NOT NULL, trace_id TEXT NOT NULL, start_time TIMESTAMP, end_time TIMESTAMP);
+		CREATE TABLE spans (id INTEGER PRIMARY KEY, trace_rowid INTEGER NOT NULL, span_id TEXT NOT NULL, parent_id TEXT, name TEXT NOT NULL,
+			span_kind TEXT NOT NULL, start_time TIMESTAMP NOT NULL, end_time TIMESTAMP NOT NULL, attributes TEXT NOT NULL, events TEXT NOT NULL,
+			status_code TEXT NOT NULL, status_message TEXT NOT NULL);
+		INSERT INTO projects VALUES (2, 'loom-dev');
+		INSERT INTO traces VALUES (1, 2, 'AAAA', '2026-10-16 17:18:08', '2026-10-16 17:18:09'), (2, 2, 'bbbb', '2026-10-16 17:18:08', '2026-10-16 17:18:09');
+		INSERT INTO spans VALUES (1, 1, 's1', NULL, 'llm', 'LLM', '2026-10-16 17:18:08', '2026-10-16 17:18:09', '{}', '[]', 'OK', ''),
+			(2, 2, 's2', NULL, 'llm', 'LLM', '2026-10-16 17:18:08', '2026-10-16 17:18:09', '{}', '[]', 'OK', '');`)
+	require.NoError(t, err)
+	require.NoError(t, src.Close())
+
+	// Trace bbbb already belongs to someone else: its spans and evaluations stay out.
+	require.NoError(t, s.PutSpans(ctx, []*tracedb.Span{{TraceID: "bbbb", SpanID: "live", Name: "n", Owner: "other", Source: "live"}}))
+
+	opts := tracedb.ImportOptions{Owner: "install:abc"}
+	res, err := s.ImportPhoenix(ctx, p, opts)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.SpansInserted)
+	assert.Zero(t, res.Annotations+res.SessionAnnotations+res.SpanCosts+res.Sessions, "a database without those tables imports cleanly")
+
+	// The same file gains evaluation tables later (its SHA changes, its spans do not).
+	src, err = sql.Open("sqlite3", p)
+	require.NoError(t, err)
+	_, err = src.Exec(`
+		CREATE TABLE project_sessions (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, project_id INTEGER NOT NULL, start_time TIMESTAMP NOT NULL, end_time TIMESTAMP NOT NULL);
+		CREATE TABLE project_session_annotations (id INTEGER PRIMARY KEY, project_session_id INTEGER NOT NULL, name TEXT NOT NULL, label TEXT, score FLOAT,
+			explanation TEXT, metadata JSONB NOT NULL, annotator_kind TEXT NOT NULL, user_id INTEGER, identifier TEXT NOT NULL DEFAULT '', source TEXT NOT NULL,
+			created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL);
+		CREATE TABLE trace_annotations (id INTEGER PRIMARY KEY, trace_rowid INTEGER NOT NULL, name TEXT NOT NULL, label TEXT, score FLOAT,
+			explanation TEXT, metadata JSONB NOT NULL, annotator_kind TEXT NOT NULL, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL,
+			user_id INTEGER, identifier TEXT NOT NULL DEFAULT '', source TEXT NOT NULL);
+		CREATE TABLE generative_models (id INTEGER PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL);
+		CREATE TABLE span_costs (id INTEGER PRIMARY KEY, span_rowid INTEGER NOT NULL, trace_rowid INTEGER NOT NULL, model_id INTEGER,
+			span_start_time TIMESTAMP NOT NULL, total_cost FLOAT, total_tokens FLOAT, prompt_cost FLOAT, prompt_tokens FLOAT, completion_cost FLOAT, completion_tokens FLOAT);
+		CREATE TABLE span_cost_details (id INTEGER PRIMARY KEY, span_cost_id INTEGER NOT NULL, token_type TEXT NOT NULL, is_prompt BOOLEAN NOT NULL,
+			cost FLOAT, tokens FLOAT, cost_per_token FLOAT);
+		INSERT INTO project_sessions VALUES (1, 'sess-1', 2, '2026-10-16 17:18:08', '2026-10-16 17:18:09');
+		INSERT INTO project_session_annotations VALUES (1, 1, 'helpfulness', 'good', 0.9, 'because', '{"k":1}', 'LLM', NULL, '', 'API', '2026-10-16 18:00:00', '2026-10-16 18:00:00');
+		INSERT INTO trace_annotations VALUES (1, 1, 'correctness', 'correct', 1.0, NULL, '{}', 'HUMAN', '2026-10-16 18:00:00', '2026-10-16 18:00:00', NULL, '', 'APP'),
+			(2, 2, 'correctness', 'wrong', 0.0, NULL, '{}', 'HUMAN', '2026-10-16 18:00:00', '2026-10-16 18:00:00', NULL, '', 'APP');
+		INSERT INTO generative_models VALUES (7, 'gpt-x', 'openai');
+		INSERT INTO span_costs VALUES (1, 1, 1, 7, '2026-10-16 17:18:08', 0.03, 30, 0.01, 10, 0.02, 20), (2, 2, 2, NULL, '2026-10-16 17:18:08', 1, 1, 1, 1, 1, 1);
+		INSERT INTO span_cost_details VALUES (1, 1, 'input', 1, 0.01, 10, 0.001), (2, 1, 'output', 0, 0.02, 20, 0.001);`)
+	require.NoError(t, err)
+	require.NoError(t, src.Close())
+
+	res, err = s.ImportPhoenix(ctx, p, opts)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.SpansPresent, "the spans were already stored")
+	assert.Equal(t, []int{1, 1, 1, 1, 2}, []int{res.Annotations, res.SessionAnnotations, res.SpanCosts, res.Sessions, res.EvaluationsSkipped})
+
+	var label, owner, traceID string
+	var score float64
+	require.NoError(t, s.db.QueryRow(`SELECT trace_id, label, score, owner_user_id FROM trace_annotations`).Scan(&traceID, &label, &score, &owner))
+	assert.Equal(t, []any{"aaaa", "correct", 1.0, "install:abc"}, []any{traceID, label, score, owner})
+	var model, provider, details string
+	var total float64
+	require.NoError(t, s.db.QueryRow(`SELECT model, provider, total_cost, details_json FROM trace_span_costs WHERE trace_id = 'aaaa' AND span_id = 's1'`).
+		Scan(&model, &provider, &total, &details))
+	assert.Equal(t, []any{"gpt-x", "openai", 0.03}, []any{model, provider, total})
+	assert.JSONEq(t, `[{"token_type":"input","is_prompt":true,"cost":0.01,"tokens":10,"cost_per_token":0.001},
+		{"token_type":"output","is_prompt":false,"cost":0.02,"tokens":20,"cost_per_token":0.001}]`, details)
+	var session, project, metadata string
+	require.NoError(t, s.db.QueryRow(`SELECT a.session_id, a.metadata_json, t.project FROM trace_session_annotations a
+		JOIN trace_sessions t ON t.session_id = a.session_id`).Scan(&session, &metadata, &project))
+	assert.Equal(t, []string{"sess-1", `{"k":1}`, "loom-dev"}, []string{session, metadata, project})
+
+	// A repeat adds nothing; a change of owner takes the evaluations along.
+	res, err = s.ImportPhoenix(ctx, p, opts)
+	require.NoError(t, err)
+	assert.True(t, res.AlreadyImported)
+	assert.Zero(t, res.Annotations+res.SessionAnnotations+res.SpanCosts+res.Sessions)
+	_, _, err = s.SetOwner(ctx, "install:abc", "default-user")
+	require.NoError(t, err)
+	for _, table := range []string{"trace_annotations", "trace_session_annotations", "trace_sessions", "trace_span_costs"} {
+		var n int
+		require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE owner_user_id = 'default-user'`).Scan(&n))
+		assert.Equal(t, 1, n, table)
+	}
+}
+
 func TestTraceDBStore_SetOwner(t *testing.T) {
 	s, ctx := newTraceTestStore(t)
 	archive := writeFile(t, "a.jsonl", `{"trace_id":"t1","span":{"id":"1","name":"n","startTimeUs":"1","endTimeUs":"2","durationUs":"1","status":"ok","attributes":{}}}`+"\n")

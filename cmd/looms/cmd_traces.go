@@ -225,6 +225,10 @@ func runTracesImport(cmd *cobra.Command, args []string) error {
 		_, _ = fmt.Fprintf(w, "%s -> %s\n  owner %s; %d lines; spans: %d inserted, %d already present, %d enriched, %d conflicting (kept, recorded), %d skipped; %d traces touched\n",
 			path, res.Source, opts.Owner, res.Lines, res.SpansInserted, res.SpansPresent, res.SpansEnriched, res.SpansConflict,
 			res.SpansSkipped, res.Traces)
+		if format == "phoenix" {
+			_, _ = fmt.Fprintf(w, "  evaluations added: %d trace annotations, %d session annotations, %d span costs, %d sessions; %d skipped\n",
+				res.Annotations, res.SessionAnnotations, res.SpanCosts, res.Sessions, res.EvaluationsSkipped)
+		}
 	}
 	return nil
 }

@@ -345,6 +345,12 @@ type ImportResult struct {
 	SpansConflict   int // already stored with other content; kept, this copy recorded
 	SpansSkipped    int // excluded or owned by another owner
 	Traces          int
+	// Phoenix evaluation data added by this run (rows already stored are not counted).
+	Annotations        int
+	SessionAnnotations int
+	SpanCosts          int
+	Sessions           int
+	EvaluationsSkipped int // rows of traces that are excluded or owned by another owner
 }
 
 // ImportOptions controls an import.
@@ -366,7 +372,7 @@ type Store interface {
 	Stats(ctx context.Context, a Access) ([]SourceStats, error)
 	ImportJSONL(ctx context.Context, path string, opts ImportOptions) (*ImportResult, error)
 	ImportPhoenix(ctx context.Context, path string, opts ImportOptions) (*ImportResult, error)
-	// SetOwner gives every trace owned by from to to, with its spans and
-	// import records, and returns how many traces and spans moved.
+	// SetOwner gives every trace owned by from to to, with its spans, import
+	// records and Phoenix evaluation data, and returns how many traces and spans moved.
 	SetOwner(ctx context.Context, from, to string) (traces, spans int, err error)
 }
