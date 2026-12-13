@@ -19,6 +19,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -34,6 +35,8 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/storage/postgres"
 	"github.com/teradata-labs/loom/pkg/storage/sqlite"
+	"github.com/teradata-labs/loom/pkg/tracedb"
+	"github.com/teradata-labs/loom/pkg/types"
 )
 
 func newPersistentTraceServer(t *testing.T, enforce bool) (*MultiAgentServer, *sqlite.TraceDBStore) {
@@ -121,4 +124,21 @@ func TestTracePersistence_NotConfiguredKeepsMemoryBehaviour(t *testing.T) {
 	srv.SetTracer(observability.NewMockTracer())
 	_, err := srv.GetTrace(context.Background(), &loomv1.GetTraceRequest{TraceId: "missing"})
 	assert.Equal(t, codes.NotFound, status.Code(err))
+}
+
+// Without authentication every caller carries the default user ID (the
+// user-ID interceptor sets it), so traces imported for that user are theirs.
+func TestTraceStoreService_LocalUserReadsImportedTraces(t *testing.T) {
+	srv, store := newPersistentTraceServer(t, false)
+	p := filepath.Join(t.TempDir(), "a.jsonl")
+	require.NoError(t, os.WriteFile(p, []byte(`{"trace_id":"t1","span":{"id":"1","name":"n","startTimeUs":"1","endTimeUs":"2","durationUs":"1","status":"ok","attributes":{}}}`+"\n"), 0o600))
+	_, err := store.ImportJSONL(context.Background(), p, tracedb.ImportOptions{Owner: types.DefaultUserID})
+	require.NoError(t, err)
+	local := postgres.ContextWithUserID(context.Background(), types.DefaultUserID)
+	page, err := NewTraceStoreService(srv, store).ListTraces(local, &loomv1.ListTracesRequest{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, page.GetTotalTraces())
+	got, err := srv.GetTrace(local, &loomv1.GetTraceRequest{TraceId: "t1"})
+	require.NoError(t, err)
+	assert.Len(t, got.GetSpans(), 1)
 }

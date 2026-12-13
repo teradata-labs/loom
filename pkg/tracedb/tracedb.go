@@ -366,4 +366,7 @@ type Store interface {
 	Stats(ctx context.Context, a Access) ([]SourceStats, error)
 	ImportJSONL(ctx context.Context, path string, opts ImportOptions) (*ImportResult, error)
 	ImportPhoenix(ctx context.Context, path string, opts ImportOptions) (*ImportResult, error)
+	// SetOwner gives every trace owned by from to to, with its spans and
+	// import records, and returns how many traces and spans moved.
+	SetOwner(ctx context.Context, from, to string) (traces, spans int, err error)
 }

@@ -509,6 +509,32 @@ func (s *TraceDBStore) Stats(ctx context.Context, a tracedb.Access) ([]tracedb.S
 	return out, rows.Err()
 }
 
+// SetOwner gives every trace owned by from to to, with its spans and import
+// records, in one transaction.
+func (s *TraceDBStore) SetOwner(ctx context.Context, from, to string) (int, int, error) {
+	ctx, end := s.span(ctx, "set_owner")
+	defer end()
+	if strings.TrimSpace(to) == "" || from == to {
+		return 0, 0, errors.New("set-owner needs a different, non-empty new owner")
+	}
+	var traces, spans int64
+	err := withTx(ctx, s.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE traces SET owner_user_id = ?, updated_at = ? WHERE owner_user_id = ?`,
+			to, s.now().UTC().Format(time.RFC3339Nano), from)
+		if err != nil {
+			return err
+		}
+		traces, _ = res.RowsAffected()
+		if res, err = tx.ExecContext(ctx, `UPDATE trace_spans SET owner_user_id = ? WHERE owner_user_id = ?`, to, from); err != nil {
+			return err
+		}
+		spans, _ = res.RowsAffected()
+		_, err = tx.ExecContext(ctx, `UPDATE trace_imports SET owner_user_id = ? WHERE owner_user_id = ?`, to, from)
+		return err
+	})
+	return int(traces), int(spans), err
+}
+
 // ---------------------------------------------------------------- imports
 
 func fileSHA(path string) (string, error) {

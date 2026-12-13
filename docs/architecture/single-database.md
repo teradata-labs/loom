@@ -84,7 +84,7 @@ The backend stores them in one transaction, records each file's hash in `_merge_
 - **API.** `TraceStoreService` (`proto/loom/v1/trace_store.proto`) serves `GET /v1/traces`, `POST /v1/traces:query`, `/v1/traces:overview` and `/v1/traces:stats`, filtered by owner. A single trace is still `GET /v1/traces/{trace_id}`.
 - **Imports.** `looms traces import <file>` reads Loom JSONL archives and Phoenix SQLite databases.
   - Each file is imported in one transaction and recorded by SHA-256, so a repeat import changes nothing.
-  - Imported traces are owned by the installation (`install:<install_id>`) unless `--owner` names a user.
+  - Imported traces are owned by the importing user. By default that is `default-user`, the identity every caller has when authentication is off. With authentication on, `--owner` names the user who should read them, and `looms traces set-owner` moves existing traces to a new owner.
   - A span already stored is kept. A copy with more attributes enriches it, and a copy with other content is recorded in `_merge_superseded_rows`.
   - `--exclude-manifest` skips trace IDs listed in a manifest, such as known synthetic test traces.
   - Imports are CLI-only, so the API can never be made to read arbitrary files.
@@ -93,7 +93,7 @@ Constraints agreed for this phase:
 
 - **Owner-only access.**
   - Every trace row carries an owner and is readable only by that owner, with the same check `GetTrace` applies. Spans are stored unredacted, so this check is what keeps them private.
-  - Archive imports get an explicit owner: the installation or the importing user. They are never readable by everyone.
+  - Archive imports get an explicit owner, the importing user (`default-user` on a local install without authentication). They are never readable by everyone.
 - **One span pipeline.**
   - Persisting traces extends the existing `SinkTracer` and trace-store path (`pkg/observability/span_sink.go`, `pkg/server/observability_rpc.go`; upstream #649). It does not add a second pipeline.
   - The embedded tracer's own SQLite span tables are either reused or replaced, not kept alongside.

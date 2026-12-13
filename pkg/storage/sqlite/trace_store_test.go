@@ -215,3 +215,23 @@ func TestTraceDBStore_ImportPhoenix(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 11, page.Items[0].InputTokens)
 }
+
+func TestTraceDBStore_SetOwner(t *testing.T) {
+	s, ctx := newTraceTestStore(t)
+	archive := writeFile(t, "a.jsonl", `{"trace_id":"t1","span":{"id":"1","name":"n","startTimeUs":"1","endTimeUs":"2","durationUs":"1","status":"ok","attributes":{}}}`+"\n")
+	_, err := s.ImportJSONL(ctx, archive, tracedb.ImportOptions{Owner: "install:x"})
+	require.NoError(t, err)
+	traces, spans, err := s.SetOwner(ctx, "install:x", "default-user")
+	require.NoError(t, err)
+	assert.Equal(t, 1, traces)
+	assert.Equal(t, 1, spans)
+	owner, _, found, err := s.Trace(ctx, "t1")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "default-user", owner)
+	var ledgerOwner string
+	require.NoError(t, s.db.QueryRow(`SELECT owner_user_id FROM trace_imports`).Scan(&ledgerOwner))
+	assert.Equal(t, "default-user", ledgerOwner)
+	_, _, err = s.SetOwner(ctx, "a", "")
+	assert.Error(t, err)
+}

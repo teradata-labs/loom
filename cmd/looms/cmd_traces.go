@@ -27,6 +27,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/storage/backend"
 	"github.com/teradata-labs/loom/pkg/tracedb"
+	"github.com/teradata-labs/loom/pkg/types"
 )
 
 var tracesCmd = &cobra.Command{
@@ -47,9 +48,9 @@ same file again changes nothing. A span already stored is kept; a copy with
 more attributes enriches it, and a copy with other content is recorded in
 _merge_superseded_rows instead of overwriting it.
 
-Imported traces need an owner: by default this installation
-(install:<install_id>), which callers can read while ownership is not
-enforced. Use --owner to give them to a user instead.
+Imported traces need an owner, the importing user: by default the local
+user every caller is when authentication is off (default-user). With
+authentication on, pass --owner with the user ID that should read them.
 
 Examples:
   looms traces import traces.jsonl
@@ -59,6 +60,21 @@ Examples:
 	RunE: runTracesImport,
 }
 
+var tracesSetOwnerCmd = &cobra.Command{
+	Use:   "set-owner --from <owner> --to <owner>",
+	Short: "Give every trace of one owner to another",
+	Long: `Give every trace owned by --from (with its spans and import records)
+to --to, in one transaction. For example, to hand imported traces to the
+user who should read them once authentication is turned on.`,
+	Args: cobra.NoArgs,
+	RunE: runTracesSetOwner,
+}
+
+var (
+	tracesSetOwnerFrom string
+	tracesSetOwnerTo   string
+)
+
 var (
 	tracesImportFormat   string
 	tracesImportOwner    string
@@ -67,10 +83,14 @@ var (
 
 func init() {
 	tracesImportCmd.Flags().StringVar(&tracesImportFormat, "format", "auto", "jsonl, phoenix, or auto (by file extension)")
-	tracesImportCmd.Flags().StringVar(&tracesImportOwner, "owner", "", "Owner of the imported traces (default: install:<install_id>)")
+	tracesImportCmd.Flags().StringVar(&tracesImportOwner, "owner", types.DefaultUserID, "User who owns the imported traces")
 	tracesImportCmd.Flags().StringVar(&tracesImportManifest, "exclude-manifest", "",
 		"JSON file whose \"trace_ids\" objects (at any depth) list trace IDs never to import, such as known synthetic test traces")
-	tracesCmd.AddCommand(tracesImportCmd)
+	tracesSetOwnerCmd.Flags().StringVar(&tracesSetOwnerFrom, "from", "", "Current owner (required)")
+	tracesSetOwnerCmd.Flags().StringVar(&tracesSetOwnerTo, "to", "", "New owner (required)")
+	_ = tracesSetOwnerCmd.MarkFlagRequired("from")
+	_ = tracesSetOwnerCmd.MarkFlagRequired("to")
+	tracesCmd.AddCommand(tracesImportCmd, tracesSetOwnerCmd)
 	rootCmd.AddCommand(tracesCmd)
 }
 
@@ -118,38 +138,55 @@ func manifestTraceIDs(path string) (map[string]bool, error) {
 	return out, nil
 }
 
-func runTracesImport(cmd *cobra.Command, args []string) error {
-	ctx := context.Background()
-	w := cmd.OutOrStdout()
+// openTraceDB opens the Loom database's trace store, migrated.
+func openTraceDB(ctx context.Context) (backend.StorageBackend, tracedb.Store, error) {
 	if !config.singleDatabase() {
-		return fmt.Errorf("traces are kept in the SQLite Loom database; this configuration (backend %q, encrypted=%v) has none",
+		return nil, nil, fmt.Errorf("traces are kept in the SQLite Loom database; this configuration (backend %q, encrypted=%v) has none",
 			config.Storage.Backend, config.Storage.SQLite.Encrypt)
 	}
 	sb, err := backend.NewStorageBackend(ctx, config.BuildProtoStorageConfig(), observability.NewNoOpTracer())
 	if err != nil {
-		return fmt.Errorf("open the Loom database: %w", err)
+		return nil, nil, fmt.Errorf("open the Loom database: %w", err)
 	}
-	defer func() { _ = sb.Close() }()
 	if err := sb.Migrate(ctx); err != nil {
-		return fmt.Errorf("migrate the Loom database: %w", err)
+		_ = sb.Close()
+		return nil, nil, fmt.Errorf("migrate the Loom database: %w", err)
 	}
 	tdp, ok := sb.(backend.TraceDBProvider)
 	if !ok || tdp.TraceDB() == nil {
-		return fmt.Errorf("this storage backend keeps no traces")
+		_ = sb.Close()
+		return nil, nil, fmt.Errorf("this storage backend keeps no traces")
 	}
-	store := tdp.TraceDB()
+	return sb, tdp.TraceDB(), nil
+}
+
+func runTracesSetOwner(cmd *cobra.Command, _ []string) error {
+	ctx := context.Background()
+	sb, store, err := openTraceDB(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sb.Close() }()
+	traces, spans, err := store.SetOwner(ctx, tracesSetOwnerFrom, tracesSetOwnerTo)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Moved %d traces (%d spans) from %s to %s\n", traces, spans, tracesSetOwnerFrom, tracesSetOwnerTo)
+	return nil
+}
+
+func runTracesImport(cmd *cobra.Command, args []string) error {
+	ctx := context.Background()
+	w := cmd.OutOrStdout()
+	sb, store, err := openTraceDB(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sb.Close() }()
 
 	opts := tracedb.ImportOptions{Owner: strings.TrimSpace(tracesImportOwner)}
 	if opts.Owner == "" {
-		wsp, ok := sb.(backend.WorkspaceStoreProvider)
-		if !ok || wsp.WorkspaceStore() == nil {
-			return fmt.Errorf("no installation identity to own the traces; pass --owner")
-		}
-		inst, err := wsp.WorkspaceStore().Installation(ctx)
-		if err != nil {
-			return err
-		}
-		opts.Owner = "install:" + inst.InstallID
+		return fmt.Errorf("--owner must name the user who owns the imported traces")
 	}
 	if tracesImportManifest != "" {
 		if opts.ExcludeTraceIDs, err = manifestTraceIDs(tracesImportManifest); err != nil {
