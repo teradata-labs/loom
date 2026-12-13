@@ -133,8 +133,10 @@ func ensureConfigDefaults(config *loomv1.AgentConfig) {
 		config.Tools = &loomv1.ToolsConfig{}
 	}
 	if config.Memory == nil {
+		// No Type: the agent uses the server's session store, like every agent
+		// loaded at startup, so its conversations survive a restart. Only a
+		// caller that asks for type "memory" gets sessions held in memory.
 		config.Memory = &loomv1.MemoryConfig{
-			Type:       "memory",
 			MaxHistory: 50,
 		}
 	}

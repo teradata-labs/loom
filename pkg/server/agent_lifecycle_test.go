@@ -17,6 +17,7 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"go.uber.org/zap/zaptest"
 	"google.golang.org/grpc/codes"
@@ -186,6 +187,49 @@ func TestAgentLifecycle_CreateAgentFromConfig_RuntimeSystemPrompt(t *testing.T) 
 		found = found || strings.Contains(msg, prompt)
 	}
 	assert.True(t, found, "LLM never received the configured system prompt")
+}
+
+// An agent created at runtime without a memory block keeps its conversations
+// in the server's session store, so they are still there after a restart. A
+// caller that asks for in-memory sessions still gets them.
+func TestAgentLifecycle_CreateAgentFromConfig_PersistsSessionsByDefault(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := agent.NewSessionStore(filepath.Join(tmpDir, "loom.db"), observability.NewNoOpTracer())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	registry, err := agent.NewRegistry(agent.RegistryConfig{
+		ConfigDir:    tmpDir,
+		DBPath:       filepath.Join(tmpDir, "registry.db"),
+		LLMProvider:  &systemPromptRecordingLLM{},
+		Logger:       zaptest.NewLogger(t),
+		SessionStore: store,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, registry.Close()) })
+
+	srv := newTestMultiAgentServer(t)
+	srv.SetAgentRegistry(registry)
+	ctx := context.Background()
+
+	chat := func(name string, memory *loomv1.MemoryConfig, sessionID string) {
+		resp, err := srv.CreateAgentFromConfig(ctx, &loomv1.CreateAgentRequest{
+			Config: &loomv1.AgentConfig{Name: name, SystemPrompt: "Answer briefly.", Memory: memory},
+		})
+		require.NoError(t, err)
+		ag, _, err := srv.getAgent(resp.Id)
+		require.NoError(t, err)
+		_, err = ag.Chat(ctx, sessionID, "hello")
+		require.NoError(t, err)
+	}
+	chat("persisted-by-default", nil, "sess-default")
+	chat("in-memory-on-request", &loomv1.MemoryConfig{Type: "memory"}, "sess-memory")
+
+	stored, err := store.LoadSession(ctx, "sess-default")
+	require.NoError(t, err, "a conversation with a runtime-created agent must reach the session store")
+	assert.NotEmpty(t, stored.Messages)
+
+	_, err = store.LoadSession(ctx, "sess-memory")
+	assert.ErrorIs(t, err, agent.ErrSessionNotFound, "type memory keeps the session out of the store")
 }
 
 func TestAgentLifecycle_DirectConfigKeepsROMAndMetadata(t *testing.T) {
@@ -1131,7 +1175,7 @@ func TestAgentLifecycle_B1_EnsureConfigDefaults(t *testing.T) {
 	assert.NotNil(t, config.Llm, "Llm should be non-nil after ensureConfigDefaults")
 	assert.NotNil(t, config.Tools, "Tools should be non-nil after ensureConfigDefaults")
 	assert.NotNil(t, config.Memory, "Memory should be non-nil after ensureConfigDefaults")
-	assert.Equal(t, "memory", config.Memory.Type, "Memory.Type should default to 'memory'")
+	assert.Empty(t, config.Memory.Type, "Memory.Type stays unset so the server's session store is used")
 	assert.Equal(t, int32(50), config.Memory.MaxHistory, "Memory.MaxHistory should default to 50")
 	assert.NotNil(t, config.Behavior, "Behavior should be non-nil after ensureConfigDefaults")
 	assert.Equal(t, int32(10), config.Behavior.MaxIterations, "Behavior.MaxIterations should default to 10")
