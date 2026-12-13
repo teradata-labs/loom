@@ -86,6 +86,21 @@ The backend stores them in one transaction, records each file's hash in `_merge_
 - **Import.** The 294,256-record JSONL archive and the two Phoenix databases are imported as separate sources.
 - **Iceberg store.** It stops being a store. The Ballista/DataFusion sidecar may stay as a read-only analytics engine over loom.db, or over exports of it.
 
+Constraints agreed for this phase:
+
+- **Owner-only access.**
+  - Every trace row carries an owner and is readable only by that owner, with the same check `GetTrace` applies. Spans are stored unredacted, so this check is what keeps them private.
+  - Archive imports get an explicit owner: the installation or the importing user. They are never readable by everyone.
+- **One span pipeline.**
+  - Persisting traces extends the existing `SinkTracer` and trace-store path (`pkg/observability/span_sink.go`, `pkg/server/observability_rpc.go`; upstream #649). It does not add a second pipeline.
+  - The embedded tracer's own SQLite span tables are either reused or replaced, not kept alongside.
+- **Identity and deduplication.**
+  - Rows are keyed by canonical trace ID and span ID.
+  - The import ledger is keyed by the archive file's SHA-256, so a repeat import changes nothing.
+  - Listings must match the existing JSONL trace index, derived from the data format itself.
+- **Synthetic test records.** The synthetic records in the installed app's trace store (12 traces, 36 spans, listed in a local cleanup manifest) are not imported as real data. Removing them needs the user's separate approval.
+- **Desktop.** Desktop's trace reading moves to the backend API in the same switch-over. The sidecar is retired only with the user's approval.
+
 ## Phase 4: retire the old stores (after verification)
 
 After each phase is verified row by row, its old store is removed:
