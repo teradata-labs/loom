@@ -191,9 +191,22 @@ func consolidateOne(ctx context.Context, conn *sql.Conn, s LegacySource) (Source
 
 	stats, _ := json.Marshal(res.Tables)
 	sums, _ := json.Marshal(map[string]string{"db": fileSum, "wal": walSum})
-	if _, err := conn.ExecContext(ctx,
-		`INSERT INTO _merge_sources(source, file, sha256, id_offset, rows_json) VALUES(?,?,?,0,?)`,
-		"legacy:"+s.Label, s.Path, string(sums), string(stats)); err != nil {
+	// One record per source (some databases declare source UNIQUE). A re-run
+	// of the same file leaves the first record, which holds the real counts;
+	// a changed file updates it.
+	var recordedSums sql.NullString
+	err = conn.QueryRowContext(ctx, `SELECT sha256 FROM _merge_sources WHERE source = ?`, "legacy:"+s.Label).Scan(&recordedSums)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		_, err = conn.ExecContext(ctx,
+			`INSERT INTO _merge_sources(source, file, sha256, id_offset, rows_json) VALUES(?,?,?,0,?)`,
+			"legacy:"+s.Label, s.Path, string(sums), string(stats))
+	case err == nil && recordedSums.String != string(sums):
+		_, err = conn.ExecContext(ctx,
+			`UPDATE _merge_sources SET file = ?, sha256 = ?, rows_json = ? WHERE source = ?`,
+			s.Path, string(sums), string(stats), "legacy:"+s.Label)
+	}
+	if err != nil {
 		return res, fmt.Errorf("record source: %w", err)
 	}
 

@@ -150,6 +150,32 @@ func TestConsolidateLegacy_KeepsMainRowAndRecordsConflictingLegacyRow(t *testing
 	assert.Equal(t, 3, n)
 }
 
+// A database whose _merge_sources declares source UNIQUE (as an earlier
+// history merge created it) can be consolidated twice: the re-run removes the
+// file instead of failing on the existing record.
+func TestConsolidateLegacy_RerunWithUniqueMergeSources(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "loom.db")
+	legacyPath := filepath.Join(dir, "loom.db.tools")
+	m := openTestDB(t, mainPath)
+	execAll(t, m, `CREATE TABLE _merge_sources(source TEXT PRIMARY KEY, file TEXT, sha256 TEXT, id_offset INTEGER, rows_json TEXT)`)
+	require.NoError(t, m.Close())
+	writeLegacyTools(t, legacyPath)
+	src := []LegacySource{{Label: "loom.db.tools", Path: legacyPath}}
+
+	_, err := ConsolidateLegacy(ctx, mainPath, src, ConsolidateOptions{KeepLegacy: true})
+	require.NoError(t, err)
+	res, err := ConsolidateLegacy(ctx, mainPath, src, ConsolidateOptions{})
+	require.NoError(t, err)
+	assert.True(t, res[0].Removed)
+
+	db := openTestDB(t, mainPath)
+	var rows string
+	require.NoError(t, db.QueryRow(`SELECT rows_json FROM _merge_sources WHERE source = 'legacy:loom.db.tools'`).Scan(&rows))
+	assert.Contains(t, rows, `"Inserted":2`, "the first run's counts are kept")
+}
+
 func TestConsolidateLegacy_SkipsMainMissingAndDryRun(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
