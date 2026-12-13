@@ -3616,16 +3616,18 @@ func (s *MultiAgentServer) ListSessions(ctx context.Context, req *loomv1.ListSes
 				continue
 			}
 			p := &loomv1.Session{
-				Id:                sum.ID,
-				Name:              sum.Name,
-				CreatedAt:         sum.CreatedAt.Unix(),
-				UpdatedAt:         sum.UpdatedAt.Unix(),
-				State:             "active",
-				TotalCostUsd:      knownCostUSD(sum.TotalCostUSD),
-				ConversationCount: sum.MessageCount,
-				AgentId:           sum.AgentID,
-				AgentName:         sum.AgentID,
-				StartedAt:         sum.CreatedAt.UTC().Format(time.RFC3339),
+				Id:        sum.ID,
+				Name:      sum.Name,
+				CreatedAt: sum.CreatedAt.Unix(),
+				UpdatedAt: sum.UpdatedAt.Unix(),
+				State:     "active",
+				// Scalar cost sources cannot distinguish a recorded zero from unknown.
+				TotalCostUsd:         sum.TotalCostUSD,
+				TotalCostUsdRecorded: sum.TotalCostUSD != 0,
+				ConversationCount:    sum.MessageCount,
+				AgentId:              sum.AgentID,
+				AgentName:            sum.AgentID,
+				StartedAt:            sum.CreatedAt.UTC().Format(time.RFC3339),
 			}
 			if enrichDisk {
 				mergeArtifactMetadataIntoProto(p, sum.ID)

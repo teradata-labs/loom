@@ -1261,13 +1261,16 @@ message CleanupConfig {
 // CostInfo tracks LLM and execution costs.
 message CostInfo {
   // Total cost (USD), when known.
-  optional double total_cost_usd = 1;
+  double total_cost_usd = 1;
 
   // LLM cost breakdown
   LLMCost llm_cost = 2;
 
   // Backend execution cost (if applicable)
   double backend_cost_usd = 3;
+
+  // True when total_cost_usd was recorded, including zero. Older servers omit this flag.
+  bool total_cost_usd_recorded = 4;
 }
 
 // LLMCost tracks token usage and costs.
@@ -1682,7 +1685,7 @@ message Session {
   string state = 6;
 
   // Total cost so far, when known.
-  optional double total_cost_usd = 7;
+  double total_cost_usd = 7;
 
   // Total number of messages (user, assistant, and tool messages)
   int32 conversation_count = 8;
@@ -1707,6 +1710,9 @@ message Session {
 
   // Count of indexed artifacts when present in session artifact metadata.
   int32 artifact_count = 15;
+
+  // True when total_cost_usd was recorded, including zero. Older servers omit this flag.
+  bool total_cost_usd_recorded = 16;
 }
 
 // GetSessionRequest retrieves a session.
@@ -2235,10 +2241,13 @@ message Trace {
   repeated Span spans = 4;
 
   // Total duration (milliseconds), when known.
-  optional int64 total_duration_ms = 5;
+  int64 total_duration_ms = 5;
 
   // Total cost
   CostInfo total_cost = 6;
+
+  // True when total_duration_ms was recorded, including zero. Older servers omit this flag.
+  bool total_duration_ms_recorded = 7;
 }
 
 // Span represents a trace span.
@@ -2256,10 +2265,10 @@ message Span {
   int64 start_time_us = 4;
 
   // End timestamp (Unix microseconds), when known.
-  optional int64 end_time_us = 5;
+  int64 end_time_us = 5;
 
   // Duration (microseconds), when known.
-  optional int64 duration_us = 6;
+  int64 duration_us = 6;
 
   // Status (ok, error)
   string status = 7;
@@ -2269,6 +2278,12 @@ message Span {
 
   // Events within this span
   repeated SpanEvent events = 9;
+
+  // True when end_time_us was recorded, including zero. Older servers omit this flag.
+  bool end_time_us_recorded = 10;
+
+  // True when duration_us was recorded, including zero. Older servers omit this flag.
+  bool duration_us_recorded = 11;
 }
 
 // SpanEvent represents an event within a span.
@@ -2277,10 +2292,13 @@ message SpanEvent {
   string name = 1;
 
   // Timestamp (Unix microseconds), when known.
-  optional int64 timestamp_us = 2;
+  int64 timestamp_us = 2;
 
   // Attributes
   map<string, string> attributes = 3;
+
+  // True when timestamp_us was recorded, including zero. Older servers omit this flag.
+  bool timestamp_us_recorded = 4;
 }
 
 // GetHealthRequest checks health.

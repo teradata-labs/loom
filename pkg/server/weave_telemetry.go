@@ -144,7 +144,9 @@ func buildWeaveCostInfo(provider, model string, resp *agent.Response) *loomv1.Co
 		usage = resp.Usage
 	}
 	return &loomv1.CostInfo{
-		TotalCostUsd: knownCostUSD(usage.CostUSD),
+		// Scalar cost sources cannot distinguish a recorded zero from unknown.
+		TotalCostUsd:         usage.CostUSD,
+		TotalCostUsdRecorded: usage.CostUSD != 0,
 		LlmCost: &loomv1.LLMCost{
 			Provider:                 provider,
 			Model:                    model,

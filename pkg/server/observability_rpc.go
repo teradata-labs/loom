@@ -441,7 +441,7 @@ func convertStoredTraceToProto(stored *storedTrace) *loomv1.Trace {
 			trace.RootSpan = protoSpan
 		}
 
-		if protoSpan.DurationUs == nil {
+		if !protoSpan.DurationUsRecorded {
 			durationKnown = false
 		} else {
 			totalDurationMs += span.Duration.Milliseconds()
@@ -449,7 +449,7 @@ func convertStoredTraceToProto(stored *storedTrace) *loomv1.Trace {
 	}
 
 	if durationKnown {
-		trace.TotalDurationMs = &totalDurationMs
+		trace.TotalDurationMs, trace.TotalDurationMsRecorded = totalDurationMs, true
 	}
 	if stored.Dropped > 0 && trace.RootSpan != nil {
 		if trace.RootSpan.Attributes == nil {
@@ -473,12 +473,12 @@ func convertSpanToProto(span *observability.Span) *loomv1.Span {
 
 	if !span.EndTime.IsZero() {
 		endTimeUs := span.EndTime.UnixMicro()
-		protoSpan.EndTimeUs = &endTimeUs
+		protoSpan.EndTimeUs, protoSpan.EndTimeUsRecorded = endTimeUs, true
 	}
 	// A zero duration is known only when both recorded timestamps coincide.
 	if span.Duration != 0 || (!span.StartTime.IsZero() && !span.EndTime.IsZero() && span.StartTime.Equal(span.EndTime)) {
 		durationUs := span.Duration.Microseconds()
-		protoSpan.DurationUs = &durationUs
+		protoSpan.DurationUs, protoSpan.DurationUsRecorded = durationUs, true
 	}
 
 	// Convert attributes (interface{} -> string)
@@ -496,7 +496,7 @@ func convertSpanToProto(span *observability.Span) *loomv1.Span {
 		}
 		if !event.Timestamp.IsZero() {
 			timestampUs := event.Timestamp.UnixMicro()
-			protoEvent.TimestampUs = &timestampUs
+			protoEvent.TimestampUs, protoEvent.TimestampUsRecorded = timestampUs, true
 		}
 		if len(event.Attributes) > 0 {
 			protoEvent.Attributes = make(map[string]string, len(event.Attributes))

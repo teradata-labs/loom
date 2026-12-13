@@ -1535,24 +1535,12 @@ func (s *Server) RequestToolPermission(ctx context.Context, req *loomv1.ToolPerm
 		return nil, status.Error(codes.InvalidArgument, "tool_name is required")
 	}
 
-	// TODO: Implement permission request mechanism
-	// This should:
-	// 1. Store the permission request
-	// 2. Send notification to client (via streaming or callback)
-	// 3. Wait for user response with timeout
-	// 4. Return the user's decision
-	return nil, status.Error(codes.Unimplemented, "tool permission requests not yet implemented")
+	// The single-agent server has no decision channel. Only MultiAgentServer
+	// supports this RPC. Return an explicit failure without granting consent.
+	return nil, status.Error(codes.Unimplemented, "single-agent server does not support tool permission requests")
 }
 
 // Helper functions
-
-// Scalar cost sources do not distinguish a recorded zero from an unknown cost.
-func knownCostUSD(cost float64) *float64 {
-	if cost == 0 {
-		return nil
-	}
-	return &cost
-}
 
 // ConvertSession converts an agent.Session to proto format, merging artifacts/sessions/<id>/metadata.json when present.
 func ConvertSession(s *agent.Session) *loomv1.Session {
@@ -1570,18 +1558,20 @@ func convertSession(s *agent.Session, enrichFromArtifactDisk bool) *loomv1.Sessi
 		backend = md["backend"]
 	}
 	p := &loomv1.Session{
-		Id:                s.ID,
-		Name:              s.Name,
-		Backend:           backend,
-		CreatedAt:         s.CreatedAt.Unix(),
-		UpdatedAt:         s.UpdatedAt.Unix(),
-		State:             "active",
-		TotalCostUsd:      knownCostUSD(s.TotalCostUSD),
-		ConversationCount: s.MessageCount(),
-		Metadata:          md,
-		AgentId:           s.AgentID,
-		AgentName:         artifacts.AgentNameFromSession(s),
-		StartedAt:         s.CreatedAt.UTC().Format(time.RFC3339),
+		Id:        s.ID,
+		Name:      s.Name,
+		Backend:   backend,
+		CreatedAt: s.CreatedAt.Unix(),
+		UpdatedAt: s.UpdatedAt.Unix(),
+		State:     "active",
+		// Scalar cost sources cannot distinguish a recorded zero from unknown.
+		TotalCostUsd:         s.TotalCostUSD,
+		TotalCostUsdRecorded: s.TotalCostUSD != 0,
+		ConversationCount:    s.MessageCount(),
+		Metadata:             md,
+		AgentId:              s.AgentID,
+		AgentName:            artifacts.AgentNameFromSession(s),
+		StartedAt:            s.CreatedAt.UTC().Format(time.RFC3339),
 	}
 	if enrichFromArtifactDisk && artifacts.SessionMetadataEnabled() {
 		mergeArtifactMetadataIntoProto(p, s.ID)

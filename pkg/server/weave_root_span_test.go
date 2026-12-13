@@ -191,7 +191,7 @@ func lastCallCost(t *testing.T, cost *loomv1.CostInfo) {
 	t.Helper()
 	require.NotNil(t, cost)
 	require.NotNil(t, cost.LlmCost)
-	require.NotNil(t, cost.TotalCostUsd, "a known cost is present")
+	require.True(t, cost.TotalCostUsdRecorded, "a known cost is present")
 	assert.InDelta(t, 0.002, cost.GetTotalCostUsd(), 1e-9)
 	assert.InDelta(t, 0.002, cost.LlmCost.CostUsd, 1e-9)
 	assert.Equal(t, int32(20), cost.LlmCost.InputTokens)

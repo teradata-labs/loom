@@ -5404,6 +5404,10 @@
           "type": "number",
           "format": "double",
           "title": "Backend execution cost (if applicable)"
+        },
+        "totalCostUsdRecorded": {
+          "type": "boolean",
+          "description": "True when total_cost_usd was recorded, including zero. Older servers omit this flag."
         }
       },
       "description": "CostInfo tracks LLM and execution costs."
@@ -9810,6 +9814,10 @@
           "type": "integer",
           "format": "int32",
           "description": "Count of indexed artifacts when present in session artifact metadata."
+        },
+        "totalCostUsdRecorded": {
+          "type": "boolean",
+          "description": "True when total_cost_usd was recorded, including zero. Older servers omit this flag."
         }
       },
       "description": "Session represents a conversation session."
@@ -10188,6 +10196,14 @@
             "$ref": "#/definitions/v1SpanEvent"
           },
           "title": "Events within this span"
+        },
+        "endTimeUsRecorded": {
+          "type": "boolean",
+          "description": "True when end_time_us was recorded, including zero. Older servers omit this flag."
+        },
+        "durationUsRecorded": {
+          "type": "boolean",
+          "description": "True when duration_us was recorded, including zero. Older servers omit this flag."
         }
       },
       "description": "Span represents a trace span."
@@ -10210,6 +10226,10 @@
             "type": "string"
           },
           "title": "Attributes"
+        },
+        "timestampUsRecorded": {
+          "type": "boolean",
+          "description": "True when timestamp_us was recorded, including zero. Older servers omit this flag."
         }
       },
       "description": "SpanEvent represents an event within a span."
@@ -11311,6 +11331,10 @@
         "totalCost": {
           "$ref": "#/definitions/v1CostInfo",
           "title": "Total cost"
+        },
+        "totalDurationMsRecorded": {
+          "type": "boolean",
+          "description": "True when total_duration_ms was recorded, including zero. Older servers omit this flag."
         }
       },
       "description": "Trace contains execution trace for observability."

@@ -56,19 +56,31 @@ func TestTelemetryPresenceGatewayJSON(t *testing.T) {
 		{name: "nonzero", time: proto.Int64(42), cost: proto.Float64(1.25), wantTime: "42", wantCost: 1.25},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &presenceGatewayServer{
-				trace: &loomv1.Trace{
-					TotalDurationMs: tt.time,
-					TotalCost:       &loomv1.CostInfo{TotalCostUsd: tt.cost},
-					Spans: []*loomv1.Span{{
-						EndTimeUs:  tt.time,
-						DurationUs: tt.time,
-						Events:     []*loomv1.SpanEvent{{TimestampUs: tt.time}},
-					}},
-				},
-				session: &loomv1.Session{TotalCostUsd: tt.cost},
+			event := &loomv1.SpanEvent{}
+			span := &loomv1.Span{Events: []*loomv1.SpanEvent{event}, Attributes: map[string]string{"duration_us_recorded": "true"}}
+			trace := &loomv1.Trace{Spans: []*loomv1.Span{span}, RootSpan: span, TotalCost: &loomv1.CostInfo{}}
+			session := &loomv1.Session{}
+			if tt.time != nil {
+				trace.TotalDurationMs, trace.TotalDurationMsRecorded = *tt.time, true
+				span.EndTimeUs, span.EndTimeUsRecorded = *tt.time, true
+				span.DurationUs, span.DurationUsRecorded = *tt.time, true
+				event.TimestampUs, event.TimestampUsRecorded = *tt.time, true
 			}
-			mux := runtime.NewServeMux(runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{}))
+			if tt.cost != nil {
+				trace.TotalCost.TotalCostUsd, trace.TotalCost.TotalCostUsdRecorded = *tt.cost, true
+				session.TotalCostUsd, session.TotalCostUsdRecorded = *tt.cost, true
+			}
+			// Check explicit zeros survive a real protobuf serialization boundary.
+			s := &presenceGatewayServer{trace: &loomv1.Trace{}, session: &loomv1.Session{}}
+			roundTrip := func(in, out proto.Message) {
+				t.Helper()
+				b, err := proto.Marshal(in)
+				require.NoError(t, err)
+				require.NoError(t, proto.Unmarshal(b, out))
+			}
+			roundTrip(trace, s.trace)
+			roundTrip(session, s.session)
+			mux := runtime.NewServeMux(runtime.WithForwardResponseRewriter(telemetryJSON), runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{}))
 			require.NoError(t, loomv1.RegisterLoomServiceHandlerServer(context.Background(), mux, s))
 
 			read := func(path string) map[string]any {
@@ -88,14 +100,15 @@ func TestTelemetryPresenceGatewayJSON(t *testing.T) {
 					require.Equal(t, want, got, "field %s", key)
 				}
 			}
-			trace := read("/v1/traces/test")
-			check(trace, "totalDurationMs", tt.wantTime)
-			check(trace["totalCost"].(map[string]any), "totalCostUsd", tt.wantCost)
-			span := trace["spans"].([]any)[0].(map[string]any)
-			check(span, "endTimeUs", tt.wantTime)
-			check(span, "durationUs", tt.wantTime)
-			event := span["events"].([]any)[0].(map[string]any)
-			check(event, "timestampUs", tt.wantTime)
+			result := read("/v1/traces/test")
+			check(result, "totalDurationMs", tt.wantTime)
+			check(result["totalCost"].(map[string]any), "totalCostUsd", tt.wantCost)
+			check(result["rootSpan"].(map[string]any), "durationUs", tt.wantTime)
+			spanJSON := result["spans"].([]any)[0].(map[string]any)
+			check(spanJSON, "endTimeUs", tt.wantTime)
+			check(spanJSON, "durationUs", tt.wantTime)
+			eventJSON := spanJSON["events"].([]any)[0].(map[string]any)
+			check(eventJSON, "timestampUs", tt.wantTime)
 			check(read("/v1/sessions/test"), "totalCostUsd", tt.wantCost)
 		})
 	}
@@ -116,16 +129,16 @@ func TestTelemetryPresenceSourceMapping(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := convertSpanToProto(tt.span)
-			require.Equal(t, tt.end, got.EndTimeUs)
-			require.Equal(t, tt.duration, got.DurationUs)
-			require.Equal(t, tt.event, got.Events[0].TimestampUs)
+			require.Equal(t, tt.end, recordedTime(got.EndTimeUs, got.EndTimeUsRecorded))
+			require.Equal(t, tt.duration, recordedTime(got.DurationUs, got.DurationUsRecorded))
+			require.Equal(t, tt.event, recordedTime(got.Events[0].TimestampUs, got.Events[0].TimestampUsRecorded))
 		})
 	}
 
 	zero := &observability.Span{StartTime: epoch, EndTime: epoch}
-	require.Nil(t, convertStoredTraceToProto(&storedTrace{}).TotalDurationMs)
-	require.Equal(t, proto.Int64(0), convertStoredTraceToProto(&storedTrace{Spans: []*observability.Span{zero}}).TotalDurationMs)
-	require.Nil(t, convertStoredTraceToProto(&storedTrace{Spans: []*observability.Span{zero, {}}}).TotalDurationMs)
-	require.Nil(t, knownCostUSD(0))
-	require.Equal(t, proto.Float64(1.25), knownCostUSD(1.25))
+	require.False(t, convertStoredTraceToProto(&storedTrace{}).TotalDurationMsRecorded)
+	known := convertStoredTraceToProto(&storedTrace{Spans: []*observability.Span{zero}})
+	require.True(t, known.TotalDurationMsRecorded)
+	require.Zero(t, known.TotalDurationMs)
+	require.False(t, convertStoredTraceToProto(&storedTrace{Spans: []*observability.Span{zero, {}}}).TotalDurationMsRecorded)
 }

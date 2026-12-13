@@ -122,20 +122,29 @@ func (p *tracePersister) close() {
 	})
 }
 
+// recordedTime retains the nullable SQLite representation, including an
+// explicitly measured zero.
+func recordedTime(value int64, recorded bool) *int64 {
+	if !recorded {
+		return nil
+	}
+	return &value
+}
+
 // spanToRecord converts a recorded span the way GetTrace presents it.
 func spanToRecord(owner string, span *observability.Span) *tracedb.Span {
 	ps := convertSpanToProto(span)
 	rec := &tracedb.Span{
 		TraceID: span.TraceID, SpanID: ps.Id, ParentID: ps.ParentId, Name: ps.Name, Status: ps.Status,
 		StatusMessage: span.Status.Message, Attributes: ps.Attributes, Owner: owner, Source: tracedb.SourceLive,
-		EndUs: ps.EndTimeUs, DurationUs: ps.DurationUs,
+		EndUs: recordedTime(ps.EndTimeUs, ps.EndTimeUsRecorded), DurationUs: recordedTime(ps.DurationUs, ps.DurationUsRecorded),
 	}
 	if !span.StartTime.IsZero() {
 		v := ps.StartTimeUs
 		rec.StartUs = &v
 	}
 	for _, e := range ps.Events {
-		rec.Events = append(rec.Events, tracedb.Event{Name: e.Name, TimestampUs: e.TimestampUs, Attributes: e.Attributes})
+		rec.Events = append(rec.Events, tracedb.Event{Name: e.Name, TimestampUs: recordedTime(e.TimestampUs, e.TimestampUsRecorded), Attributes: e.Attributes})
 	}
 	return rec
 }
@@ -217,13 +226,22 @@ func dbTraceToProto(traceID string, spans []*tracedb.Span) *loomv1.Trace {
 		return a != nil && (b == nil || *a < *b)
 	})
 	for _, sp := range spans {
-		ps := &loomv1.Span{Id: sp.SpanID, ParentId: sp.ParentID, Name: sp.Name, Status: sp.Status, EndTimeUs: sp.EndUs,
-			DurationUs: sp.DurationUs, Attributes: sp.Attributes}
+		ps := &loomv1.Span{Id: sp.SpanID, ParentId: sp.ParentID, Name: sp.Name, Status: sp.Status, Attributes: sp.Attributes}
+		if sp.EndUs != nil {
+			ps.EndTimeUs, ps.EndTimeUsRecorded = *sp.EndUs, true
+		}
+		if sp.DurationUs != nil {
+			ps.DurationUs, ps.DurationUsRecorded = *sp.DurationUs, true
+		}
 		if sp.StartUs != nil {
 			ps.StartTimeUs = *sp.StartUs
 		}
 		for _, e := range sp.Events {
-			ps.Events = append(ps.Events, &loomv1.SpanEvent{Name: e.Name, TimestampUs: e.TimestampUs, Attributes: e.Attributes})
+			event := &loomv1.SpanEvent{Name: e.Name, Attributes: e.Attributes}
+			if e.TimestampUs != nil {
+				event.TimestampUs, event.TimestampUsRecorded = *e.TimestampUs, true
+			}
+			ps.Events = append(ps.Events, event)
 		}
 		t.Spans = append(t.Spans, ps)
 		if sp.ParentID == "" && t.RootSpan == nil {
@@ -247,7 +265,7 @@ func dbTraceToProto(traceID string, spans []*tracedb.Span) *loomv1.Trace {
 		}
 	}
 	if known {
-		t.TotalDurationMs = &total
+		t.TotalDurationMs, t.TotalDurationMsRecorded = total, true
 	}
 	return t
 }

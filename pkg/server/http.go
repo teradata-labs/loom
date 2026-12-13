@@ -220,6 +220,7 @@ func (h *HTTPServer) newGatewayHandler(ctx context.Context) (http.Handler, error
 	// grpc-gateway already forwards Authorization directly and ignores
 	// arbitrary Grpc-Metadata-* headers. Keep its default matcher.
 	mux := runtime.NewServeMux(
+		runtime.WithForwardResponseRewriter(telemetryJSON),
 		runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{}),
 	)
 
