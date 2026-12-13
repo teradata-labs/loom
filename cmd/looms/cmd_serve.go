@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -75,6 +76,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/storage"
 	"github.com/teradata-labs/loom/pkg/storage/backend"
 	"github.com/teradata-labs/loom/pkg/storage/postgres"
+	sqlitestore "github.com/teradata-labs/loom/pkg/storage/sqlite"
 	"github.com/teradata-labs/loom/pkg/task"
 	"github.com/teradata-labs/loom/pkg/tls"
 	toolregistry "github.com/teradata-labs/loom/pkg/tools/registry"
@@ -1625,6 +1627,22 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Using defaults + environment variables")
 	}
 
+	// One database: fold the files older versions kept beside loom.db
+	// (hitl.db, scheduler.db, loom.db.tools, observability.db) into it before
+	// any store opens. A failed fold keeps the legacy files and is retried on
+	// the next start; their rows are never deleted unverified.
+	if config.Storage.Migration.AutoMigrate {
+		var report strings.Builder
+		folded, foldErr := config.consolidateLegacyStores(context.Background(), &report, sqlitestore.ConsolidateOptions{})
+		if foldErr != nil {
+			logger.Error("Failed to fold legacy database files into the main database; they are kept and the next start retries",
+				zap.Error(foldErr), zap.String("report", report.String()))
+		} else if len(folded) > 0 {
+			logger.Info("Folded legacy database files into the main database",
+				zap.String("database", config.resolveStoragePath()), zap.String("report", report.String()))
+		}
+	}
+
 	// Create tracer based on mode
 	var tracer observability.Tracer
 
@@ -1664,9 +1682,15 @@ func runServe(cmd *cobra.Command, args []string) {
 				}
 			}
 
+			// Eval runs live in the main database (observability.sqlite_path is
+			// folded into it); only an encrypted install keeps the separate file.
+			obsSQLitePath := config.Observability.SQLitePath
+			if storageType == "sqlite" {
+				obsSQLitePath = config.storePath(obsSQLitePath)
+			}
 			embeddedTracer, err := observability.NewEmbeddedTracer(&observability.EmbeddedConfig{
 				StorageType:   storageType,
-				SQLitePath:    config.Observability.SQLitePath,
+				SQLitePath:    obsSQLitePath,
 				FlushInterval: flushInterval,
 				Logger:        logger,
 			})
@@ -1889,8 +1913,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	// AUTHORIZATION state — it decides whether a held tool call executes — so it
 	// must live in the configured storage backend: under Postgres that store is
 	// tenant-scoped (user_id RLS), replicated with the rest of the data, and
-	// inside the transactional/backup boundary. Only the SQLite backend keeps
-	// the standalone node-local hitl.db (shared with the CLI's hitl list/respond).
+	// inside the transactional/backup boundary. On SQLite it is the same
+	// human_requests table in loom.db (shared with the CLI's hitl list/respond);
+	// only an encrypted install keeps the standalone node-local hitl.db.
 	// hitlStoreDesc travels to every log line that names where holds live, so
 	// the operator's evidence always points at the store the server writes.
 	var hitlStore shuttle.HumanRequestStore
@@ -1900,8 +1925,12 @@ func runServe(cmd *cobra.Command, args []string) {
 		hitlStoreDesc = "postgres (storage backend)"
 		logger.Info("HITL request store initialized on the storage backend",
 			zap.String("backend", config.Storage.Backend))
+	} else if config.singleDatabase() {
+		hitlStore = storageBackend.HumanRequestStore()
+		hitlStoreDesc = config.resolveStoragePath()
+		logger.Info("HITL request store initialized on the storage backend", zap.String("path", hitlStoreDesc))
 	} else {
-		hitlDBPath := filepath.Join(loomDataDir, "hitl.db")
+		hitlDBPath := config.hitlSQLitePath()
 		sqliteHITL, err := shuttle.NewSQLiteHumanRequestStore(shuttle.SQLiteConfig{
 			Path:   hitlDBPath,
 			Tracer: tracer,
@@ -2141,6 +2170,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		if config.Database.Path == "" {
 			toolDBPath = filepath.Join(loomconfig.GetLoomDataDir(), "tools.db")
 		}
+		toolDBPath = config.storePath(toolDBPath)
 
 		// Create builtin indexer
 		builtinIndexer := toolregistry.NewBuiltinIndexer(tracer)
@@ -3468,6 +3498,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		if schedulerDBPath == "" {
 			schedulerDBPath = filepath.Join(loomconfig.GetLoomDataDir(), "scheduler.db")
 		}
+		schedulerDBPath = config.storePath(schedulerDBPath)
 
 		// Create orchestrator for workflow execution
 		workflowOrchestrator := orchestration.NewOrchestrator(orchestration.Config{

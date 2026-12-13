@@ -32,12 +32,19 @@ var upgradeCmd = &cobra.Command{
 By default, creates a backup before applying migrations (SQLite only).
 Supports both SQLite and PostgreSQL backends.
 
+On SQLite, database files older versions kept beside loom.db (hitl.db,
+scheduler.db, loom.db.tools, observability.db) are folded into loom.db: every
+row is copied and verified, a row whose key loom.db already holds with other
+content is kept in _merge_superseded_rows, and each legacy file is removed only
+after its rows are verified (unless --keep-legacy).
+
 Examples:
   looms upgrade                 # Upgrade with backup (default)
   looms upgrade --dry-run       # Show pending migrations without applying
   looms upgrade --backup-only   # Only create a backup, don't migrate
   looms upgrade --no-backup     # Skip backup (not recommended)
-  looms upgrade --yes           # Skip confirmation prompt`,
+  looms upgrade --yes           # Skip confirmation prompt
+  looms upgrade --keep-legacy   # Fold legacy files in but leave them on disk`,
 	RunE: runUpgrade,
 }
 
@@ -46,6 +53,7 @@ var (
 	upgradeBackupOnly bool
 	upgradeNoBackup   bool
 	upgradeYes        bool
+	upgradeKeepLegacy bool
 )
 
 func init() {
@@ -53,6 +61,7 @@ func init() {
 	upgradeCmd.Flags().BoolVar(&upgradeBackupOnly, "backup-only", false, "Only create a backup, don't migrate")
 	upgradeCmd.Flags().BoolVar(&upgradeNoBackup, "no-backup", false, "Skip backup (not recommended)")
 	upgradeCmd.Flags().BoolVarP(&upgradeYes, "yes", "y", false, "Skip confirmation prompt")
+	upgradeCmd.Flags().BoolVar(&upgradeKeepLegacy, "keep-legacy", false, "Keep legacy database files after folding them into loom.db")
 
 	rootCmd.AddCommand(upgradeCmd)
 }
@@ -77,6 +86,22 @@ func runUpgrade(cmd *cobra.Command, _ []string) error {
 			return fmt.Errorf("--backup-only is only supported for SQLite backends")
 		}
 		return runSQLiteBackupOnly(cmd)
+	}
+
+	// Fold legacy database files into loom.db (SQLite, unencrypted).
+	if config.singleDatabase() {
+		_, _ = fmt.Fprintf(w, "Legacy database files:\n")
+		folded, err := config.consolidateLegacyStores(ctx, w, sqlite.ConsolidateOptions{
+			DryRun:     upgradeDryRun,
+			KeepLegacy: upgradeKeepLegacy,
+		})
+		if err != nil {
+			return fmt.Errorf("fold legacy database files into %s: %w", config.resolveStoragePath(), err)
+		}
+		if len(folded) == 0 {
+			_, _ = fmt.Fprintf(w, "  none\n")
+		}
+		_, _ = fmt.Fprintln(w)
 	}
 
 	// Create storage backend

@@ -1043,7 +1043,9 @@ type SchedulerConfig struct {
 	// Default: $LOOM_DATA_DIR/workflows/
 	WorkflowDir string `mapstructure:"workflow_dir"`
 
-	// DBPath is the path to the scheduler SQLite database
+	// DBPath is the path to the scheduler SQLite database. On a single-database
+	// install (SQLite backend, not encrypted) schedules live in loom.db and an
+	// existing file here is folded into it at startup.
 	// Default: $LOOM_DATA_DIR/scheduler.db
 	DBPath string `mapstructure:"db_path"`
 
@@ -2124,7 +2126,9 @@ func (c *Config) Validate() error {
 			if storageType == "" {
 				storageType = "memory" // Default to memory storage
 			}
-			if storageType == "sqlite" && c.Observability.SQLitePath == "" {
+			// On a single-database install eval runs go to loom.db and
+			// sqlite_path is not needed.
+			if storageType == "sqlite" && c.Observability.SQLitePath == "" && !c.singleDatabase() {
 				return fmt.Errorf("observability.sqlite_path is required when storage_type=sqlite")
 			}
 		case "service":

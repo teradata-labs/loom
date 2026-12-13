@@ -27,15 +27,18 @@ type Store struct {
 	logger *zap.Logger
 }
 
-// NewStore creates a new scheduler store with SQLite backend.
-// The dbPath should point to $LOOM_DATA_DIR/scheduler.db.
+// NewStore creates a new scheduler store with SQLite backend. dbPath is
+// normally the main Loom database (loom.db); its tables are scheduler-prefixed
+// and its schema changes never touch file-wide state, so it can share the file.
 func NewStore(ctx context.Context, dbPath string, logger *zap.Logger) (*Store, error) {
 	// Open database with SQLite-specific pragmas. WAL and busy_timeout ride
 	// in the DSN (sqlitedriver.DSN renders the active driver's syntax) so
 	// every pooled connection gets them; a post-open db.Exec would configure
 	// only one of the 25 pooled connections.
+	// No shared cache: the file is shared with Loom's other stores, and
+	// shared-cache table locks would surface as SQLITE_LOCKED between them.
 	dsn := sqlitedriver.DSN(
-		fmt.Sprintf("file:%s?cache=shared&mode=rwc", dbPath),
+		fmt.Sprintf("file:%s?mode=rwc", dbPath),
 		sqlitedriver.Options{BusyTimeoutMS: 5000, WAL: true},
 	)
 	db, err := sql.Open("sqlite3", dsn)
@@ -114,16 +117,21 @@ func (s *Store) initSchema(ctx context.Context) error {
 	return s.migrate(ctx)
 }
 
-// migrate applies incremental schema migrations using PRAGMA user_version.
+// migrate applies incremental schema migrations. It decides from the
+// columns present, not from PRAGMA user_version: the store shares loom.db
+// with other stores, and user_version is one value for the whole file.
 func (s *Store) migrate(ctx context.Context) error {
-	// Get current schema version
-	var version int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return fmt.Errorf("failed to get schema version: %w", err)
+	hasLastWorkflowID, err := s.hasColumn(ctx, "scheduled_workflows", "last_workflow_id")
+	if err != nil {
+		return err
+	}
+	hasWorkflowID, err := s.hasColumn(ctx, "schedule_executions", "workflow_id")
+	if err != nil {
+		return err
 	}
 
 	// Migration v1: Add session continuity columns
-	if version < 1 {
+	if !hasLastWorkflowID || !hasWorkflowID {
 		s.logger.Info("Applying migration v1: session continuity columns")
 
 		migrations := []string{
@@ -141,12 +149,18 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 
-		if _, err := s.db.ExecContext(ctx, "PRAGMA user_version = 1"); err != nil {
-			return fmt.Errorf("failed to update schema version: %w", err)
-		}
 	}
 
 	return nil
+}
+
+func (s *Store) hasColumn(ctx context.Context, table, column string) (bool, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
+		return false, fmt.Errorf("failed to inspect %s schema: %w", table, err)
+	}
+	return n > 0, nil
 }
 
 // isDuplicateColumnError checks if an error is a SQLite "duplicate column name" error.

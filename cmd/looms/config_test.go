@@ -468,8 +468,19 @@ func TestValidate_ObservabilityMode(t *testing.T) {
 		assert.Contains(t, err.Error(), "hawk_endpoint is required")
 	})
 
-	t.Run("enabled, mode=embedded, sqlite storage, no path -> error", func(t *testing.T) {
+	t.Run("enabled, mode=embedded, sqlite storage, no path, single database -> valid (eval runs go to loom.db)", func(t *testing.T) {
 		cfg := validBase()
+		cfg.Storage.Backend = "sqlite"
+		cfg.Storage.SQLite.Path = "/data/loom.db"
+		cfg.Observability = ObservabilityConfig{Enabled: true, Mode: "embedded", StorageType: "sqlite"}
+		assert.NoError(t, cfg.Validate())
+	})
+
+	t.Run("enabled, mode=embedded, sqlite storage, no path, encrypted database -> error", func(t *testing.T) {
+		cfg := validBase()
+		cfg.Storage.Backend = "sqlite"
+		cfg.Storage.SQLite.Path = "/data/loom.db"
+		cfg.Storage.SQLite.Encrypt = true
 		cfg.Observability = ObservabilityConfig{Enabled: true, Mode: "embedded", StorageType: "sqlite"}
 		err := cfg.Validate()
 		require.Error(t, err)
