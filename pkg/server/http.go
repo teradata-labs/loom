@@ -451,11 +451,18 @@ func (h *HTTPServer) Stop(ctx context.Context) error {
 
 // corsMiddleware adds CORS headers to HTTP responses
 func (h *HTTPServer) corsMiddleware(next http.Handler) http.Handler {
+	protection := http.NewCrossOriginProtection()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 
-		// Check if origin is allowed
+		// Omitting a CORS response header alone cannot prevent a simple
+		// cross-origin POST from reaching a state-changing handler.
+		w.Header().Add("Vary", "Origin")
 		allowedOrigin := h.getAllowedOrigin(origin)
+		if allowedOrigin == "" && protection.Check(r) != nil {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
 		if allowedOrigin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
 		}

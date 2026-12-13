@@ -3,8 +3,8 @@
 
 server:
   port: 9443
-  host: 0.0.0.0
-  enable_reflection: true
+  host: 127.0.0.1  # Other interfaces require server.auth with required JWTs.
+  enable_reflection: false
   tls:
     enabled: true
     mode: manual

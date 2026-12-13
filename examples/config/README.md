@@ -62,7 +62,9 @@ looms serve --config config/looms-tls-manual.yaml
 
 ### looms-production-cors.yaml - Production CORS Configuration
 
-Production-ready CORS (Cross-Origin Resource Sharing) configuration.
+This example binds beyond loopback. Set `LOOM_SERVER_AUTH_SUPABASE_PROJECT_REF`
+and configure your domain, TLS settings, allowed browser origins and tool
+allowlist before starting the server. See [server access](../../ENV_VARS.md#server-access).
 
 **Features:**
 - Secure CORS settings for production
@@ -86,9 +88,9 @@ All server configurations follow this structure:
 
 ```yaml
 server:
-  port: 9090              # gRPC server port
-  host: 0.0.0.0           # Bind address
-  enable_reflection: true # gRPC reflection for tools
+  port: 60051
+  host: 127.0.0.1
+  enable_reflection: false
 
 llm:
   provider: anthropic     # anthropic|bedrock|ollama
@@ -147,7 +149,7 @@ cp config/looms.yaml $LOOM_DATA_DIR/looms-prod.yaml
 - **Use TLS in production**: See `looms-tls-manual.yaml`
 - **Store secrets in environment variables**: Don't hardcode API keys
 - **Restrict server binding**: Use `127.0.0.1` for local-only access
-- **Enable authentication**: Configure API key authentication for production
+- Enable TLS and required JWT authentication before binding beyond loopback.
 
 ### Observability
 - **Enable Hawk tracing**: Essential for debugging multi-agent interactions

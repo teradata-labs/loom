@@ -197,6 +197,38 @@ func TestCORSMiddleware(t *testing.T) {
 	}
 }
 
+func TestCORSRestrictsCrossOriginWrites(t *testing.T) {
+	h := NewHTTPServerWithCORS(nil, "", "", nil, CORSConfig{
+		Enabled: true, AllowedOrigins: []string{"https://app.example"},
+	})
+	for _, tc := range []struct {
+		origin string
+		want   int
+	}{
+		{"https://unrelated.example", http.StatusForbidden},
+		{"https://app.example", http.StatusNoContent},
+		{"http://127.0.0.1:5006", http.StatusNoContent},
+		{"", http.StatusNoContent},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			handled := false
+			handler := h.gatewayHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				handled = true
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:5006/v1/sessions", nil)
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			require.Equal(t, tc.want, rec.Code)
+			require.Equal(t, tc.want == http.StatusNoContent, handled)
+			require.Contains(t, rec.Header().Values("Vary"), "Origin")
+		})
+	}
+}
+
 func TestDefaultCORSConfig(t *testing.T) {
 	config := DefaultCORSConfig()
 
