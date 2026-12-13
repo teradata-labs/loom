@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Both server listeners default to loopback. Non-loopback hosts require TLS and required JWT authentication. Reflection and CORS are opt-in.
+- Direct HTTP handlers verify credentials. Manual TLS enforces client certificate settings, including on the HTTP listener.
+- Static tool approval denies unlisted tools when interactive approval is unavailable and YOLO is off.
+
 ### Fixed
+
+- Restore the six v1 telemetry scalar types and use additive presence flags to preserve recorded zero values.
+- Return an explicit error when the agent judge is unavailable and omit its fabricated score from evaluation results.
+
 
 #### Observability: single `llm.completion` span per call across provider wrappers, judges, and skill routers
 - **`llm.NewInstrumentedProvider` no longer double-traces a provider that is already instrumented with the same tracer**, whether passed directly or wrapped inside a decorator implementing `Unwrap() llmtypes.LLMProvider`. Each LLM call emits one `llm.completion` span and records token and cost metrics once, while outer decorators still run.

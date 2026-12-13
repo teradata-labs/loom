@@ -69,10 +69,10 @@ The replay floor is 1, and successful reads identify the effective principal,
 request ID and server build.
 
 The HTTP gateway exposes the FeedService contract at `/openapi/feed.json` and
-includes its operations in `/openapi.json`. When the gRPC listener uses TLS,
-the gateway verifies its TLS certificate using configured trust material and
-hostname validation; do not expose a plaintext public HTTP endpoint, use an
-HTTPS reverse proxy or trusted loopback for the HTTP listener.
+includes its operations in `/openapi.json`. With TLS enabled, the public listener uses HTTPS
+and the gateway validates the gRPC server certificate. See the
+[manual TLS settings](tls.md#mutual-tls-mtls) for gateway credentials when
+client certificates are required.
 
 Audit entries are best-effort and use server-generated request IDs and stable
 outcome codes. Internal database errors are logged server-side, not returned

@@ -31,6 +31,24 @@ This document describes all environment variables used in the Loom project.
 
 ## Core Configuration
 
+### Server access
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LOOM_SERVER_HOST` | `127.0.0.1` | Bind address shared by gRPC and HTTP |
+| `LOOM_SERVER_ENABLE_REFLECTION` | `false` | Enable gRPC service discovery |
+| `LOOM_SERVER_CORS_ENABLED` | `false` | Enable CORS for configured browser origins |
+| `LOOM_SERVER_AUTH_ENABLED` | `false` | Verify bearer JWTs |
+| `LOOM_SERVER_AUTH_MODE` | `required` | Require a token when authentication is enabled. Optional mode is local only. |
+| `LOOM_SERVER_AUTH_SUPABASE_PROJECT_REF` | unset | Derive issuer and JWKS URL for the project |
+| `LOOM_SERVER_AUTH_SUPABASE_JWT_SECRET` | unset | Secret for HS256 verification. Keep this value private. |
+| `LOOM_SERVER_AUTH_SUPABASE_ISSUER` | derived from project | Expected token issuer |
+| `LOOM_SERVER_AUTH_SUPABASE_AUDIENCE` | `authenticated` | Expected token audience |
+
+For non-loopback access, enable required JWT authentication and configure
+`server.tls.enabled` with [TLS settings](docs/reference/tls.md) in the YAML file.
+For local access with authentication disabled, use a trusted single-user machine.
+
 ### LOOM_DATA_DIR
 **Default:** `$HOME/.loom`
 **Used in:** `pkg/config/paths.go`

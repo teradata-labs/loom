@@ -1,28 +1,19 @@
+# Security policy
 
-  # Security Policy
+## Version scope
 
-  ## Supported Versions
+This fork tracks the version in [VERSION](VERSION), currently 1.4.0.
+Include the commit SHA when reporting a problem so maintainers can distinguish
+fork changes from upstream releases.
 
-  | Version | Supported          |
-  | ------- | ------------------ |
-  | 1.0.2   | :white_check_mark: |
-  | 1.0.1   | :white_check_mark: |
-  | 1.0.0   | :white_check_mark: |
-  | < 1.0   | :x: |
-  | < 1.0   | :x:                |
+## Reporting a vulnerability
 
-  ## Reporting a Vulnerability
+Report fork-specific vulnerabilities privately to the fork maintainer.
+For issues affecting upstream Loom, contact security@teradata.com.
+Keep vulnerability details out of public issues and pull requests.
 
-  Please report security vulnerabilities to security@teradata.com
+Include the affected version and commit, the relevant configuration with secrets
+removed, steps to reproduce the problem and its potential impact.
 
-  **Do not** open public GitHub issues for security vulnerabilities.
-
-  Include:
-  - Description of the vulnerability
-  - Steps to reproduce
-  - Affected versions
-  - Potential impact
-
-  We will respond within 48 hours and aim to resolve critical issues within 7 days.
-
-  For general issues and questions, use [GitHub Issues](https://github.com/teradata-labs/loom/issues).
+See the [security model](docs/reference/security-model.md) for authentication,
+tool permissions and storage isolation.

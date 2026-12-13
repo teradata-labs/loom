@@ -1,7 +1,7 @@
 
 # Security Model Reference
 
-**Version**: v1.3.0
+**Version** v1.4.0
 
 Security model for Loom's multi-tenancy, user identity, and data isolation features.
 This document covers the trust model for `x-user-id`, PostgreSQL Row-Level Security (RLS),
@@ -31,47 +31,35 @@ admin token authentication, and deployment requirements.
 
 | Aspect | Status | Details |
 |--------|--------|---------|
-| User authentication | **Not performed by Loom** | Delegated to reverse proxy / API gateway |
-| User identity source | `x-user-id` gRPC metadata header | Trusted as-is from caller |
+| User authentication | Configurable | Required JWT authentication outside loopback |
+| User identity source | Verified JWT subject | Local legacy mode can trust `x-user-id` |
 | Identity validation | Input sanitization only | Max 256 chars, no control characters |
 | Data isolation (PostgreSQL) | Row-Level Security (RLS) | `set_config('app.current_user_id', $1, true)` per transaction |
 | Data isolation (SQLite) | **None** | Single-tenant mode, all data shared |
 | Admin authentication | `x-admin-token` gRPC metadata header | Compared against `LOOM_ADMIN_TOKEN` env var |
 | Transport security | TLS (configurable) | See `docs/reference/tls.md` |
-| JWT verification | **Not performed** | Must be done by upstream proxy |
+| JWT verification | Supabase | Verify issuer, audience, signature and subject |
 | OAuth/OIDC | **Not performed** | Must be done by upstream proxy |
 
 
 ## Trust Model: x-user-id Header
 
-Loom uses a **trusted header** model for user identity. The `x-user-id` gRPC metadata
-header is the sole source of user identity for all tenant-scoped operations.
+The default listener binds to `127.0.0.1`. Authentication is disabled locally
+unless enabled. In that mode, gRPC metadata such as `x-user-id` is a caller
+assertion. Anyone with local access can claim an identity. Optional mode
+permits the same fallback when no credentials are supplied. A malformed,
+invalid or duplicate bearer credential is rejected when auth is enabled.
 
-### How It Works
-
-1. A client sends a gRPC request with `x-user-id` metadata.
-2. Loom's `UserIDUnaryInterceptor` or `UserIDStreamInterceptor` extracts the value.
-3. The value is validated for length and character constraints (see [What Loom Validates](#what-loom-validates)).
-4. The validated user ID is stored in the Go `context.Context` via `postgres.ContextWithUserID()`.
-5. On every database transaction, `execInTx()` calls `SELECT pg_catalog.set_config('app.current_user_id', $1, true)` to activate RLS policies. This is equivalent to `SET LOCAL` but supports bind parameters (`$1`).
-
-### The Critical Assumption
-
-**Loom trusts whatever value arrives in the `x-user-id` header.**
-
-This means:
-
-- If a caller sends `x-user-id: alice`, Loom treats the request as belonging to user `alice`.
-- If a caller sends `x-user-id: bob`, Loom treats the request as belonging to user `bob`.
-- Loom does not verify that the caller is actually `alice` or `bob`.
-- There is no session token, JWT, cookie, or password check.
-
-This is the standard **API gateway pattern** used by systems like Envoy, Nginx, AWS API Gateway,
-and Google Cloud Endpoints. The gateway handles authentication (OAuth, JWT, mTLS, etc.) and
-injects a verified identity header before forwarding to the backend service.
+For remote access, enable `server.tls.enabled` and `server.auth.enabled`,
+set `server.auth.mode` to `required` and configure the Supabase project
+or an explicit verification source and issuer. See [environment variables](../../ENV_VARS.md#server-access).
+The verified JWT subject takes precedence over client identity headers.
+The PostgreSQL store applies that identity to RLS transactions. SQLite
+remains shared even if a JWT is required.
 
 ### Source Code
 
+- **JWT verification** in `pkg/server/auth_interceptor.go`
 - **Interceptors**: `pkg/server/interceptors.go` -- `UserIDUnaryInterceptor`, `UserIDStreamInterceptor`
 - **Context propagation**: `pkg/storage/postgres/tenant.go` -- `ContextWithUserID`, `UserIDFromContext`
 - **RLS activation**: `pkg/storage/postgres/tenant.go` -- `execInTx` (calls `set_config()` with `is_local=true`)
@@ -132,26 +120,19 @@ handled by an upstream reverse proxy or API gateway.
 | Function | Status | Who Must Provide |
 |----------|--------|-----------------|
 | Password authentication | Not implemented | Reverse proxy / identity provider |
-| JWT verification | Not implemented | Reverse proxy / API gateway |
 | OAuth 2.0 / OIDC | Not implemented | Reverse proxy / identity provider |
 | mTLS client certificate validation | Available via TLS config, but does not map cert to user ID | Reverse proxy or custom interceptor |
 | Session token management | Not implemented | Reverse proxy / application layer |
 | Rate limiting per user | Not implemented | Reverse proxy / API gateway |
 | IP allowlisting | Not implemented | Reverse proxy / firewall |
-| CORS headers | Not implemented | HTTP gateway or reverse proxy |
 
-### Direct Client Access Is Not Secure
+## Tool permissions
 
-If a client connects directly to the Loom gRPC server without a trusted proxy in front:
-
-- Any client can claim to be any user by setting `x-user-id` to any value.
-- There is no way for Loom to distinguish legitimate users from impersonators.
-- All RLS isolation is bypassed from a security perspective (the data is isolated per user ID,
-  but anyone can claim any user ID).
-
-**This is not a bug. It is the expected deployment model.** Loom is a backend service that
-sits behind an authenticating proxy.
-
+With `tools.permissions.require_approval: true` and YOLO disabled, the static
+checker hides and denies tools outside the allowlist. It cannot prompt a
+person. A timeout setting such as `default_action: allow` cannot authorize a
+request that was never made. The multi-agent permission RPC and the HTTP
+human-request endpoint have separate decision paths.
 
 ## Trust Model: Tool Servers
 
@@ -326,76 +307,25 @@ RLS policies may still allow queries depending on configuration.
 
 For multi-tenant deployments with per-user data isolation, the following are **required**:
 
-1. **Reverse proxy or API gateway** that authenticates users and injects the `x-user-id`
-   header with a verified identity.
-2. **PostgreSQL storage backend** with RLS migrations applied.
-3. **TLS** between the proxy and Loom (or mTLS for mutual authentication).
-4. **Network isolation** so that clients cannot bypass the proxy and connect directly
-   to the Loom gRPC port.
-
-### Reverse Proxy Responsibilities
-
-The proxy must:
-
-| Responsibility | Details |
-|---------------|---------|
-| Authenticate the user | JWT, OAuth, mTLS, SAML, or any identity protocol |
-| Set `x-user-id` header | With the verified user identity (e.g., email, sub claim, UUID) |
-| Strip client-provided `x-user-id` | Prevent clients from spoofing identity by sending their own header |
-| Forward to Loom gRPC | Over TLS or a trusted network |
-
-### What Happens Without a Proxy
-
-| Missing Component | Risk |
-|-------------------|------|
-| No reverse proxy | Any client can claim any user identity |
-| Proxy does not strip `x-user-id` | Client can override the proxy's injected identity |
-| Proxy does not authenticate | Unauthenticated users can access data under any user ID |
-| No network isolation | Clients can bypass the proxy entirely |
-| No TLS | User ID header transmitted in plaintext, vulnerable to interception |
-
+1. Require signed bearer JWTs with the expected issuer and audience.
+2. Use PostgreSQL with RLS migrations applied.
+3. Use TLS on both listeners and restrict access to the intended clients.
 
 ## Recommended Deployment Patterns
 
-### 1. Envoy Proxy with JWT Authentication
+### Authenticated remote access
 
-```
-Client --> Envoy (JWT verify, inject x-user-id from sub claim) --> Loom gRPC
-```
+Clients can connect over TLS directly or through a proxy that forwards one
+`Authorization` header and strips incoming identity overrides. Configure the
+proxy to preserve the original bearer token for Loom verification. An injected
+`x-user-id` alone cannot authenticate a request in required mode.
 
-Envoy validates the JWT, extracts the `sub` claim, and sets it as the `x-user-id` header.
-Envoy strips any client-provided `x-user-id` before forwarding.
+### Service authentication
 
-### 2. Nginx with OAuth2 Proxy
+Manual [mutual TLS](tls.md#mutual-tls-mtls) can additionally require a
+trusted client certificate. Keep required JWTs for user identity.
 
-```
-Client --> OAuth2 Proxy (OIDC login) --> Nginx (set x-user-id from X-Auth-Request-Email) --> Loom gRPC
-```
-
-OAuth2 Proxy handles the OIDC flow. Nginx reads the authenticated identity and sets
-the `x-user-id` header before proxying to Loom.
-
-### 3. Cloud API Gateway (AWS, GCP, Azure)
-
-```
-Client --> API Gateway (JWT/API key auth, inject x-user-id) --> Loom gRPC (via VPC)
-```
-
-The cloud gateway authenticates the request and injects the identity header. Loom runs
-in a private VPC/subnet that is not directly accessible from the internet.
-
-### 4. mTLS with Client Certificate Mapping
-
-```
-Client (with client cert) --> Loom (mTLS, custom interceptor maps cert CN to x-user-id)
-```
-
-This requires a custom gRPC interceptor that extracts the Common Name (CN) or Subject
-Alternative Name (SAN) from the client certificate and injects it as the user ID. Loom's
-built-in mTLS support (see `docs/reference/tls.md`) handles TLS termination, but does not
-automatically map certificates to user IDs.
-
-### 5. Single-User Development (No Proxy)
+### Single-User Development (No Proxy)
 
 ```
 Client --> Loom gRPC (require_user_id: false, default_user_id: "dev-user")
@@ -512,7 +442,7 @@ export LOOM_ADMIN_TOKEN="$(openssl rand -hex 32)"
 
 | Threat | Required Mitigation |
 |--------|-------------------|
-| User identity spoofing | Authenticating reverse proxy that strips and re-injects `x-user-id` |
+| User identity spoofing | Required JWT verification and a trusted issuer |
 | Direct client access bypassing proxy | Network-level isolation (firewall, VPC, private subnet) |
 | Admin token theft | Secure secret management, TLS in transit, limited admin network access |
 | Admin token expiration/rotation | External secret rotation; Loom reads `LOOM_ADMIN_TOKEN` at startup only |
