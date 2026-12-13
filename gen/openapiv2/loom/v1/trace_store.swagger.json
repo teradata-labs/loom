@@ -1,0 +1,623 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "loom/v1/trace_store.proto",
+    "version": "version not set"
+  },
+  "tags": [
+    {
+      "name": "TraceStoreService"
+    }
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "paths": {
+    "/v1/traces": {
+      "get": {
+        "summary": "ListTraces returns one page of trace summaries with facet counts.",
+        "operationId": "TraceStoreService_ListTraces",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListTracesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "search",
+            "description": "Case-insensitive substring of trace ID, root name, agent, project or session.",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "traceId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "referencedTraceIds",
+            "description": "Traces the client knows are referenced (for example by experiment\nevidence). They sort first and are marked referenced.",
+            "in": "query",
+            "required": false,
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "collectionFormat": "multi"
+          },
+          {
+            "name": "referencedOnly",
+            "in": "query",
+            "required": false,
+            "type": "boolean"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          },
+          {
+            "name": "limit",
+            "description": "Default 100, at most 1000.",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          },
+          {
+            "name": "includeFacets",
+            "description": "Facets are computed over every trace the caller may read.",
+            "in": "query",
+            "required": false,
+            "type": "boolean"
+          },
+          {
+            "name": "source",
+            "description": "Only traces from this source (live, archive:\u003csha256\u003e, ...).",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "TraceStoreService"
+        ]
+      }
+    },
+    "/v1/traces:overview": {
+      "get": {
+        "summary": "GetTraceOverview groups traces by project, agent and session.",
+        "operationId": "TraceStoreService_GetTraceOverview",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetTraceOverviewResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "project",
+            "description": "Scope; empty means any.",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "referencedTraceIds",
+            "in": "query",
+            "required": false,
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "collectionFormat": "multi"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          },
+          {
+            "name": "limit",
+            "description": "Default 200, at most 1000.",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "TraceStoreService"
+        ]
+      },
+      "post": {
+        "summary": "GetTraceOverview groups traces by project, agent and session.",
+        "operationId": "TraceStoreService_GetTraceOverview2",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetTraceOverviewResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1GetTraceOverviewRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TraceStoreService"
+        ]
+      }
+    },
+    "/v1/traces:query": {
+      "post": {
+        "summary": "ListTraces returns one page of trace summaries with facet counts.",
+        "operationId": "TraceStoreService_ListTraces2",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListTracesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListTracesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TraceStoreService"
+        ]
+      }
+    },
+    "/v1/traces:stats": {
+      "get": {
+        "summary": "GetTraceStoreStats counts traces and spans by source.",
+        "operationId": "TraceStoreService_GetTraceStoreStats",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetTraceStoreStatsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "tags": [
+          "TraceStoreService"
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "googlerpcStatus": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/protobufAny"
+          }
+        }
+      }
+    },
+    "protobufAny": {
+      "type": "object",
+      "properties": {
+        "@type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": {}
+    },
+    "v1GetTraceOverviewRequest": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Scope; empty means any."
+        },
+        "agent": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "referencedTraceIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "offset": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "limit": {
+          "type": "integer",
+          "format": "int32",
+          "description": "Default 200, at most 1000."
+        }
+      }
+    },
+    "v1GetTraceOverviewResponse": {
+      "type": "object",
+      "properties": {
+        "totalTraces": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "totalSpans": {
+          "type": "string",
+          "format": "int64"
+        },
+        "referencedCount": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "groupTotal": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TraceGroup"
+          }
+        }
+      }
+    },
+    "v1GetTraceStoreStatsResponse": {
+      "type": "object",
+      "properties": {
+        "totalTraces": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "totalSpans": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TraceSourceStats"
+          }
+        }
+      }
+    },
+    "v1ListTracesRequest": {
+      "type": "object",
+      "properties": {
+        "search": {
+          "type": "string",
+          "description": "Case-insensitive substring of trace ID, root name, agent, project or session."
+        },
+        "traceId": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "referencedTraceIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Traces the client knows are referenced (for example by experiment\nevidence). They sort first and are marked referenced."
+        },
+        "referencedOnly": {
+          "type": "boolean"
+        },
+        "offset": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "limit": {
+          "type": "integer",
+          "format": "int32",
+          "description": "Default 100, at most 1000."
+        },
+        "includeFacets": {
+          "type": "boolean",
+          "description": "Facets are computed over every trace the caller may read."
+        },
+        "source": {
+          "type": "string",
+          "description": "Only traces from this source (live, archive:\u003csha256\u003e, ...)."
+        }
+      }
+    },
+    "v1ListTracesResponse": {
+      "type": "object",
+      "properties": {
+        "totalTraces": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "totalSpans": {
+          "type": "string",
+          "format": "int64"
+        },
+        "matched": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "offset": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "limit": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TraceSummary"
+          }
+        },
+        "projects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TraceFacet"
+          }
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TraceFacet"
+          },
+          "description": "At most 25."
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TraceFacet"
+          },
+          "description": "At most 500."
+        },
+        "referencedCount": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "v1TraceFacet": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "v1TraceGroup": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "referenced": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "latestStartUs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1TraceSourceStats": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "traces": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "spans": {
+          "type": "string",
+          "format": "int64"
+        },
+        "firstStartUs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lastStartUs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1TraceSummary": {
+      "type": "object",
+      "properties": {
+        "traceId": {
+          "type": "string"
+        },
+        "rootName": {
+          "type": "string",
+          "description": "Name of the earliest parentless span (else the first span recorded)."
+        },
+        "startUs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "endUs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "durationUs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "spanCount": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "project": {
+          "type": "string",
+          "description": "phoenix.project of the first span that has one."
+        },
+        "agent": {
+          "type": "string",
+          "description": "gen_ai.agent.id of the first span that has one."
+        },
+        "session": {
+          "type": "string",
+          "description": "session.id of the first span that has one, else the archive line's\nsession_id, else the trace's single loom.session_id."
+        },
+        "hasError": {
+          "type": "boolean"
+        },
+        "referenced": {
+          "type": "boolean",
+          "description": "True when the trace is in the request's referenced_trace_ids."
+        },
+        "source": {
+          "type": "string",
+          "description": "live, archive:\u003csha256\u003e or phoenix:\u003csha256\u003e."
+        },
+        "inputTokens": {
+          "type": "string",
+          "format": "int64"
+        },
+        "outputTokens": {
+          "type": "string",
+          "format": "int64"
+        },
+        "totalTokens": {
+          "type": "string",
+          "format": "int64"
+        },
+        "costUsd": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "description": "TraceSummary is one trace's index row."
+    }
+  }
+}

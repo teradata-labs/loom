@@ -41,6 +41,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/task"
 	"github.com/teradata-labs/loom/pkg/tls"
 	toolregistry "github.com/teradata-labs/loom/pkg/tools/registry"
+	"github.com/teradata-labs/loom/pkg/tracedb"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -128,6 +129,10 @@ type MultiAgentServer struct {
 
 	// Local trace store for GetTrace RPC (the Tracer interface does not expose retrieval)
 	traceStoreLocal *traceStore
+	// traceDB keeps traces durable in the Loom database; tracePersist writes
+	// admitted spans to it in the background (see trace_persistence.go).
+	traceDB      tracedb.Store
+	tracePersist *tracePersister
 
 	// Pending tool permission requests for HITL workflows (mirrors pendingQuestions pattern)
 	pendingPermissions   map[string]*pendingPermission

@@ -33,6 +33,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/storage"
 	"github.com/teradata-labs/loom/pkg/storage/sqlite"
 	"github.com/teradata-labs/loom/pkg/task"
+	"github.com/teradata-labs/loom/pkg/tracedb"
 	"github.com/teradata-labs/loom/pkg/workspace"
 )
 
@@ -56,6 +57,7 @@ type SQLiteBackend struct {
 	feedStore           feed.Store
 	feedDB              *sql.DB                // owned connection for feed store; closed in Close()
 	workspaceStore      *sqlite.WorkspaceStore // workspace records, UI state, notes; owns its connection
+	traceDBStore        *sqlite.TraceDBStore   // persisted traces; owns its connection
 	migrator            *sqlite.Migrator
 	migratorDB          *sql.DB // owned connection backing migrator; closed in Close()
 	dbPath              string
@@ -256,6 +258,26 @@ func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Trac
 	}
 	workspaceStore := sqlite.NewWorkspaceStore(workspaceDB, tracer)
 
+	// Create trace store (persisted traces; same DB path, separate connection).
+	traceDB, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, errors.Join(
+			fmt.Errorf("failed to open DB for trace store: %w", err),
+			workspaceStore.Close(),
+			feedDB.Close(),
+			eventLogDB.Close(),
+			decisionDB.Close(),
+			checkpointDB.Close(),
+			taskDB.Close(),
+			graphMemDB.Close(),
+			migratorDB.Close(),
+			sessionStore.Close(),
+			artifactStore.Close(),
+			humanStore.Close(),
+		)
+	}
+	traceDBStore := sqlite.NewTraceDBStore(traceDB, tracer)
+
 	return &SQLiteBackend{
 		sessionStore:        sessionStore,
 		artifactStore:       artifactStore,
@@ -273,6 +295,7 @@ func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Trac
 		feedStore:           feedStore,
 		feedDB:              feedDB,
 		workspaceStore:      workspaceStore,
+		traceDBStore:        traceDBStore,
 		migrator:            migrator,
 		migratorDB:          migratorDB,
 		dbPath:              dbPath,
@@ -357,6 +380,11 @@ func (b *SQLiteBackend) Close() error {
 			firstErr = fmt.Errorf("workspace store close: %w", err)
 		}
 	}
+	if b.traceDBStore != nil {
+		if err := b.traceDBStore.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("trace store close: %w", err)
+		}
+	}
 
 	if err := b.sessionStore.Close(); err != nil && firstErr == nil {
 		firstErr = fmt.Errorf("session store close: %w", err)
@@ -414,6 +442,14 @@ func (b *SQLiteBackend) DecisionShadowStore() decision.ShadowStore {
 // GraphMemoryStore implements GraphMemoryProvider.
 func (b *SQLiteBackend) GraphMemoryStore() memory.GraphMemoryStore {
 	return b.graphMemoryStore
+}
+
+// TraceDB implements TraceDBProvider.
+func (b *SQLiteBackend) TraceDB() tracedb.Store {
+	if b.traceDBStore == nil {
+		return nil
+	}
+	return b.traceDBStore
 }
 
 // WorkspaceStore implements WorkspaceStoreProvider.

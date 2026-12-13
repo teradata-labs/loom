@@ -30,6 +30,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/memory"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/task"
+	"github.com/teradata-labs/loom/pkg/tracedb"
 	"github.com/teradata-labs/loom/pkg/workspace"
 )
 
@@ -92,6 +93,13 @@ type GraphMemoryProvider interface {
 type DecisionShadowProvider interface {
 	// DecisionShadowStore returns the shadow store, or nil if not available.
 	DecisionShadowStore() decision.ShadowStore
+}
+
+// TraceDBProvider is an optional interface for backends that keep traces
+// in the Loom database. Only the SQLite backend provides it today.
+type TraceDBProvider interface {
+	// TraceDB returns the trace store, or nil if not available.
+	TraceDB() tracedb.Store
 }
 
 // WorkspaceStoreProvider is an optional interface for backends that keep

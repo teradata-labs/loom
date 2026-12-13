@@ -136,8 +136,8 @@ func desktopFiles() (map[string][]byte, map[string]string) {
 		"canvas-layout.json": []byte(`{"n1":{"x":1,"y":2}}`),
 		"future.json":        []byte(`{"anything":true}`),
 	}, map[string]string{
-		"exp-work":   `{"e1":"w1"}`,
-		"chat-draft": "half a sentence",
+		"loom-ide-tauri:exp-work": `{"e1":"w1"}`,
+		"chat-draft":              "half a sentence",
 	}
 }
 

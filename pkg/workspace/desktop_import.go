@@ -31,6 +31,9 @@ const (
 	ScopeDesktopFile  = "desktop.file" // any file this mapping does not know, kept whole
 )
 
+// DesktopStoragePrefix is the prefix Loom Desktop gives its localStorage keys.
+const DesktopStoragePrefix = "loom-ide-tauri:"
+
 // DesktopState is Loom Desktop's local data mapped onto workspace records and
 // UI state. Nothing is dropped: a file this mapping does not know is kept
 // whole under ScopeDesktopFile, and every localStorage key under
@@ -53,10 +56,13 @@ func ParseDesktopState(files map[string][]byte, localStorage map[string]string) 
 	}
 	sort.Strings(names)
 
-	// experiment -> work item, from the webview's exp-work map.
+	// experiment -> work item, from the webview's exp-work map. Desktop keeps
+	// its localStorage keys under the "loom-ide-tauri:" prefix.
 	expWork := map[string]string{}
-	if raw, ok := localStorage["exp-work"]; ok {
-		_ = json.Unmarshal([]byte(raw), &expWork)
+	for _, key := range []string{"exp-work", DesktopStoragePrefix + "exp-work"} {
+		if raw, ok := localStorage[key]; ok {
+			_ = json.Unmarshal([]byte(raw), &expWork)
+		}
 	}
 
 	for _, name := range names {

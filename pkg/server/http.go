@@ -246,6 +246,9 @@ func (h *HTTPServer) newGatewayHandler(ctx context.Context) (http.Handler, error
 	if err := loomv1.RegisterNotesServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
 		return nil, fmt.Errorf("failed to register notes gateway: %w", err)
 	}
+	if err := loomv1.RegisterTraceStoreServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
+		return nil, fmt.Errorf("failed to register trace store gateway: %w", err)
+	}
 
 	var trajectories http.Handler
 	if h.trajectoriesEnabled {

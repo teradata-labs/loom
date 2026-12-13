@@ -1,6 +1,6 @@
 # One database for Loom
 
-Status: phases 1 and 2 built (2026-12-12); phases 3-4 proposed.
+Status: phases 1-3 built (2026-12-12); phase 4 (retiring old stores) follows verification.
 
 ## Decision
 
@@ -30,8 +30,6 @@ Existing files are folded in by `looms serve` (when auto-migrate is on) and by `
 - A legacy file is deleted only after every one of its rows is verified.
 
 An install with SQLCipher encryption enabled keeps the separate files, because those stores open the file without the key. Making every store key-aware is a follow-up.
-
-On this machine, 448,870 eval runs, 48 evals, 38 eval metrics, 10 tools and 2 tool sources were folded in and checked row by row. `hitl.db` was empty. The schema went from version 14 to 18.
 
 ## Phase 2: Desktop entities and notes (built)
 
@@ -77,14 +75,19 @@ When Desktop first connects to a backend on this version, it should send its JSO
 
 The backend stores them in one transaction, records each file's hash in `_merge_sources` (a repeated import adds nothing), and returns per-entity counts. Desktop removes its own files only after those counts match its own count of what it sent. That client side is the Desktop switch-over step and isn't built yet. The backend side is built and tested.
 
-## Phase 3: traces (proposed)
+## Phase 3: traces (built)
 
-- **Tables.** `trace_spans`, `traces`, `trace_index` and `trace_imports` in loom.db, following the trace-DB schema version 2:
-  - rows are keyed by install, source, trace and span;
-  - the original span JSON is kept, with typed token, cost and time columns.
-- **API.** A backend trace store and API serve Desktop's trace browser.
-- **Import.** The 294,256-record JSONL archive and the two Phoenix databases are imported as separate sources.
-- **Iceberg store.** It stops being a store. The Ballista/DataFusion sidecar may stay as a read-only analytics engine over loom.db, or over exports of it.
+- **Tables.** Migration 000020 adds `trace_spans`, `traces` and `trace_imports`:
+  - each span keeps its full hierarchy (parent ID), timestamps, attributes, events, status, token usage, cost and model, plus its source (`live`, `archive:<sha256>` or `phoenix:<sha256>`) and its trace's owner;
+  - `traces` is the index the trace browser lists. It is computed with the rules Loom Desktop applied to its JSONL archive: the earliest parentless span is the root; project, agent and session come from the first span that has them; any error status marks the trace.
+- **One span pipeline.** The GetTrace trace store hands every span it admits to a trace, with that trace's owner, to a background writer (`pkg/server/trace_persistence.go`). The writer persists the span to `loom.db`. GetTrace reads the database for traces no longer in memory, under the same owner rule. The embedded observability tracer stores eval runs, not spans, so there is no second span store.
+- **API.** `TraceStoreService` (`proto/loom/v1/trace_store.proto`) serves `GET /v1/traces`, `POST /v1/traces:query`, `/v1/traces:overview` and `/v1/traces:stats`, filtered by owner. A single trace is still `GET /v1/traces/{trace_id}`.
+- **Imports.** `looms traces import <file>` reads Loom JSONL archives and Phoenix SQLite databases.
+  - Each file is imported in one transaction and recorded by SHA-256, so a repeat import changes nothing.
+  - Imported traces are owned by the installation (`install:<install_id>`) unless `--owner` names a user.
+  - A span already stored is kept. A copy with more attributes enriches it, and a copy with other content is recorded in `_merge_superseded_rows`.
+  - `--exclude-manifest` skips trace IDs listed in a manifest, such as known synthetic test traces.
+  - Imports are CLI-only, so the API can never be made to read arbitrary files.
 
 Constraints agreed for this phase:
 

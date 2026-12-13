@@ -2930,6 +2930,18 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Task service registered")
 	}
 
+	// Durable traces: spans the GetTrace store admits are also written to the
+	// Loom database (one pipeline), GetTrace reads it for traces no longer in
+	// memory, and TraceStoreService lists them under the same owner rule.
+	if tdp, ok := storageBackend.(backend.TraceDBProvider); ok {
+		if tdb := tdp.TraceDB(); tdb != nil {
+			loomService.SetTraceDB(tdb)
+			defer loomService.CloseTraceDB()
+			loomv1.RegisterTraceStoreServiceServer(grpcServer, server.NewTraceStoreService(loomService, tdb))
+			logger.Info("Trace store service registered; traces are persisted in the Loom database")
+		}
+	}
+
 	// Register WorkspaceService and NotesService: Loom Desktop's projects,
 	// intents, work items, experiments, UI state and notes, kept in the Loom
 	// database (SQLite backend). Clients reach that data only through these.

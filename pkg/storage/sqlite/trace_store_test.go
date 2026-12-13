@@ -1,0 +1,217 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build fts5
+
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/internal/sqlitedriver"
+	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/tracedb"
+)
+
+func newTraceTestStore(t *testing.T) (*TraceDBStore, context.Context) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", sqlitedriver.DSN(filepath.Join(t.TempDir(), "loom.db"), sqlitedriver.Options{BusyTimeoutMS: 5000, WAL: true, ForeignKeys: true}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	m, err := NewMigrator(db, observability.NewNoOpTracer())
+	require.NoError(t, err)
+	require.NoError(t, m.MigrateUp(ctx))
+	return NewTraceDBStore(db, nil), ctx
+}
+
+func ip(v int64) *int64 { return &v }
+
+func TestTraceDBStore_LiveSpansOwnersAndRead(t *testing.T) {
+	s, ctx := newTraceTestStore(t)
+	require.NoError(t, s.PutSpans(ctx, []*tracedb.Span{
+		{TraceID: "t1", SpanID: "c", ParentID: "r", Name: "llm.completion", StartUs: ip(20), EndUs: ip(30), DurationUs: ip(10), Status: "ok",
+			Attributes: map[string]string{"llm.token_count.prompt": "7", "llm.token_count.completion": "3"}, Owner: "u1",
+			Events: []tracedb.Event{{Name: "chunk", TimestampUs: ip(25), Attributes: map[string]string{"n": "1"}}}},
+		{TraceID: "t1", SpanID: "r", Name: "server.Weave", StartUs: ip(10), EndUs: ip(40), DurationUs: ip(30), Status: "ok",
+			Attributes: map[string]string{"session.id": "sess-1", "phoenix.project": "loom"}, Owner: "u1"},
+	}))
+	// Another owner's span for the same trace is dropped.
+	require.NoError(t, s.PutSpans(ctx, []*tracedb.Span{{TraceID: "t1", SpanID: "x", Name: "intruder", Owner: "u2"}}))
+	// A duplicate span changes nothing.
+	require.NoError(t, s.PutSpans(ctx, []*tracedb.Span{{TraceID: "t1", SpanID: "r", Name: "changed", Owner: "u1"}}))
+
+	owner, spans, found, err := s.Trace(ctx, "T1")
+	require.NoError(t, err)
+	require.True(t, found, "lookup canonicalizes the trace ID")
+	assert.Equal(t, "u1", owner)
+	require.Len(t, spans, 2)
+	assert.Equal(t, "server.Weave", spans[0].Name, "start order")
+	assert.Equal(t, "chunk", spans[1].Events[0].Name)
+	assert.EqualValues(t, 25, *spans[1].Events[0].TimestampUs)
+	assert.Equal(t, tracedb.SourceLive, spans[0].Source)
+
+	page, err := s.List(ctx, tracedb.Access{Caller: "u1"}, tracedb.ListQuery{IncludeFacets: true})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	it := page.Items[0]
+	assert.Equal(t, "server.Weave", it.RootName)
+	assert.Equal(t, "sess-1", it.Session)
+	assert.Equal(t, "loom", it.Project)
+	assert.EqualValues(t, 10, it.InputTokens+it.OutputTokens)
+	assert.Equal(t, 2, it.SpanCount)
+
+	none, err := s.List(ctx, tracedb.Access{Enforce: true, Caller: "u2"}, tracedb.ListQuery{})
+	require.NoError(t, err)
+	assert.Zero(t, none.TotalTraces, "another owner sees nothing")
+	none, err = s.List(ctx, tracedb.Access{Enforce: true}, tracedb.ListQuery{})
+	require.NoError(t, err)
+	assert.Zero(t, none.TotalTraces, "a blank caller sees nothing when ownership is enforced")
+}
+
+func writeFile(t *testing.T, name, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+	return p
+}
+
+func TestTraceDBStore_ImportJSONL(t *testing.T) {
+	s, ctx := newTraceTestStore(t)
+	archive := writeFile(t, "traces.jsonl", strings.Join([]string{
+		`{"trace_id":"aa","span":{"id":"1","name":"queue.dequeue","startTimeUs":"100","endTimeUs":"130","durationUs":"30","status":"unset","attributes":{"phoenix.project":"loom-research","gen_ai.agent.id":"agent-x"}}}`,
+		`{"trace_id":"aa","session_id":"sess-a","span":{"id":"2","parentId":"1","name":"llm.completion","startTimeUs":"110","endTimeUs":"120","durationUs":"10","status":"error","attributes":{"llm.token_count.prompt":"5","phoenix.cumulative_llm_token_count.prompt":"5"},"events":[{"name":"exception","timestampUs":"115","attributes":{"exception.message":"boom"}}]}}`,
+		`{"trace_id":"bb","span":{"id":"3","name":"server.Weave","startTimeUs":"200","endTimeUs":"260","durationUs":"60","status":"ok","attributes":{"phoenix.project":"loom-dev"}}}`,
+		`{"trace_id":"synthetic","span":{"id":"r0","name":"native","startTimeUs":"1","endTimeUs":"2","durationUs":"1","status":"ok","attributes":{}}}`,
+	}, "\n")+"\n")
+	opts := tracedb.ImportOptions{Owner: "install:abc", ExcludeTraceIDs: map[string]bool{"synthetic": true}}
+	res, err := s.ImportJSONL(ctx, archive, opts)
+	require.NoError(t, err)
+	assert.Equal(t, 4, res.Lines)
+	assert.Equal(t, 3, res.SpansInserted)
+	assert.Equal(t, 1, res.SpansSkipped, "the excluded synthetic trace")
+	assert.Equal(t, 2, res.Traces)
+	assert.True(t, strings.HasPrefix(res.Source, "archive:"))
+
+	again, err := s.ImportJSONL(ctx, archive, opts)
+	require.NoError(t, err)
+	assert.True(t, again.AlreadyImported, "the ledger makes a repeat a no-op")
+
+	// The same spans with fewer attributes (an older export) are present; with
+	// more attributes they enrich the stored copy; with other content they conflict.
+	older := writeFile(t, "older.jsonl",
+		`{"trace_id":"aa","span":{"id":"2","parentId":"1","name":"llm.completion","startTimeUs":"110","endTimeUs":"120","durationUs":"10","status":"error","attributes":{"llm.token_count.prompt":"5"},"events":[{"name":"exception","timestampUs":"115","attributes":{"exception.message":"boom"}}]}}`+"\n"+
+			`{"trace_id":"bb","span":{"id":"3","name":"server.Weave","startTimeUs":"200","endTimeUs":"260","durationUs":"60","status":"ok","attributes":{"phoenix.project":"loom-dev","extra":"1"}}}`+"\n"+
+			`{"trace_id":"aa","span":{"id":"1","name":"renamed","startTimeUs":"100","endTimeUs":"130","durationUs":"30","status":"unset","attributes":{}}}`+"\n")
+	res, err = s.ImportJSONL(ctx, older, opts)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.SpansPresent)
+	assert.Equal(t, 1, res.SpansEnriched)
+	assert.Equal(t, 1, res.SpansConflict)
+	var superseded int
+	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM _merge_superseded_rows WHERE tbl = 'trace_spans'`).Scan(&superseded))
+	assert.Equal(t, 1, superseded, "the conflicting copy is kept, not lost")
+
+	_, spans, found, err := s.Trace(ctx, "aa")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, spans, 2)
+	assert.Equal(t, "queue.dequeue", spans[0].Name, "the stored span was not overwritten")
+	assert.Equal(t, "boom", spans[1].Events[0].Attributes["exception.message"])
+
+	page, err := s.List(ctx, tracedb.Access{}, tracedb.ListQuery{IncludeFacets: true, ReferencedIDs: []string{"bb"}})
+	require.NoError(t, err)
+	assert.Equal(t, 2, page.TotalTraces)
+	assert.EqualValues(t, 3, page.TotalSpans)
+	require.Len(t, page.Items, 2)
+	assert.Equal(t, "bb", page.Items[0].TraceID, "referenced traces sort first")
+	assert.True(t, page.Items[0].Referenced)
+	assert.Equal(t, 1, page.ReferencedCount)
+	aa := page.Items[1]
+	assert.Equal(t, "queue.dequeue", aa.RootName)
+	assert.Equal(t, "agent-x", aa.Agent)
+	assert.Equal(t, "sess-a", aa.Session, "the archive line's session_id")
+	assert.True(t, aa.HasError)
+	assert.EqualValues(t, 5, aa.InputTokens, "span usage, not Phoenix cumulative counts")
+	assert.Len(t, page.Projects, 2)
+
+	hit, err := s.List(ctx, tracedb.Access{}, tracedb.ListQuery{Search: "RESEARCH"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, hit.Matched)
+	ov, err := s.Overview(ctx, tracedb.Access{}, tracedb.OverviewQuery{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, ov.GroupTotal)
+	assert.Equal(t, "agent-x", ov.Groups[0].Agent, "linked groups first")
+	stats, err := s.Stats(ctx, tracedb.Access{})
+	require.NoError(t, err)
+	require.Len(t, stats, 1)
+	assert.Equal(t, 2, stats[0].Traces)
+
+	_, err = s.ImportJSONL(ctx, archive, tracedb.ImportOptions{})
+	assert.Error(t, err, "an import needs an explicit owner")
+	broken := writeFile(t, "broken.jsonl", "{not json\n")
+	_, err = s.ImportJSONL(ctx, broken, opts)
+	assert.Error(t, err)
+	var ledger int
+	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM trace_imports`).Scan(&ledger))
+	assert.Equal(t, 2, ledger, "a failed import records nothing")
+}
+
+func TestTraceDBStore_ImportPhoenix(t *testing.T) {
+	s, ctx := newTraceTestStore(t)
+	p := filepath.Join(t.TempDir(), "phoenix.db")
+	src, err := sql.Open("sqlite3", p)
+	require.NoError(t, err)
+	_, err = src.Exec(`
+		CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+		CREATE TABLE traces (id INTEGER PRIMARY KEY, project_rowid INTEGER NOT NULL, trace_id TEXT NOT NULL, start_time TIMESTAMP, end_time TIMESTAMP);
+		CREATE TABLE spans (id INTEGER PRIMARY KEY, trace_rowid INTEGER NOT NULL, span_id TEXT NOT NULL, parent_id TEXT, name TEXT NOT NULL,
+			span_kind TEXT NOT NULL, start_time TIMESTAMP NOT NULL, end_time TIMESTAMP NOT NULL, attributes TEXT NOT NULL, events TEXT NOT NULL,
+			status_code TEXT NOT NULL, status_message TEXT NOT NULL);
+		INSERT INTO projects VALUES (2, 'loom-dev');
+		INSERT INTO traces VALUES (1, 2, '4D0FE3EB', '2026-10-16 17:18:08.101158', '2026-10-16 17:18:08.113694');
+		INSERT INTO spans VALUES (1, 1, '3f3e', NULL, 'session_store.init_schema', 'UNKNOWN', '2026-10-16 17:18:08.101158',
+			'2026-10-16 17:18:08.113694', '{"loom":{"tables_created":"3","n":2},"llm":{"token_count":{"prompt":11}}}',
+			'[{"name":"exception","timestamp":"2026-10-16 17:18:08.110000","attributes":{"exception":{"message":"x"}}}]', 'ERROR', 'bad');`)
+	require.NoError(t, err)
+	require.NoError(t, src.Close())
+
+	res, err := s.ImportPhoenix(ctx, p, tracedb.ImportOptions{Owner: "install:abc"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.SpansInserted)
+	assert.True(t, strings.HasPrefix(res.Source, "phoenix:"))
+	owner, spans, found, err := s.Trace(ctx, "4d0fe3eb")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "install:abc", owner)
+	sp := spans[0]
+	assert.Equal(t, "3", sp.Attributes["loom.tables_created"])
+	assert.Equal(t, "2", sp.Attributes["loom.n"])
+	assert.Equal(t, "loom-dev", sp.Attributes["phoenix.project"])
+	assert.Equal(t, "UNKNOWN", sp.Attributes["phoenix.span_kind"])
+	assert.Equal(t, "error", sp.Status)
+	assert.EqualValues(t, 12536, *sp.DurationUs)
+	assert.Equal(t, "x", sp.Events[0].Attributes["exception.message"])
+	page, err := s.List(ctx, tracedb.Access{}, tracedb.ListQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 11, page.Items[0].InputTokens)
+}

@@ -63,6 +63,17 @@ type traceStore struct {
 	// Spans of traces no request records are never exposed and expire.
 	pending      map[string]*pendingTrace
 	pendingSpans int
+	// onAdmit, when set, receives every span admitted to a trace with that
+	// trace's owner (the durable copy in the Loom database). Called without
+	// the store's lock held.
+	onAdmit func(ownerUserID string, spans []*observability.Span)
+}
+
+// setAdmitHook sets the hook that receives admitted spans.
+func (ts *traceStore) setAdmitHook(h func(string, []*observability.Span)) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.onAdmit = h
 }
 
 // Bounds on what the store holds, so a burst of spans cannot grow memory
@@ -109,18 +120,20 @@ func newTraceStore(maxAge time.Duration) *traceStore {
 	}
 }
 
-// append adds a copy of span unless the trace already holds that span ID.
-// Callers hold ts.mu.
-func (trace *storedTrace) append(span *observability.Span) {
+// append adds a copy of span unless the trace already holds that span ID,
+// and returns the stored copy (nil when nothing was added). Callers hold ts.mu.
+func (trace *storedTrace) append(span *observability.Span) *observability.Span {
 	if _, dup := trace.spanIDs[span.SpanID]; dup {
-		return
+		return nil
 	}
 	if len(trace.Spans) >= maxSpansPerTrace {
 		trace.Dropped++
-		return
+		return nil
 	}
 	trace.spanIDs[span.SpanID] = struct{}{}
-	trace.Spans = append(trace.Spans, span.Snapshot())
+	snap := span.Snapshot()
+	trace.Spans = append(trace.Spans, snap)
+	return snap
 }
 
 // AddSpan stores a completed span owned by ownerUserID, grouping it by trace
@@ -134,7 +147,15 @@ func (ts *traceStore) AddSpan(ownerUserID string, span *observability.Span) {
 	}
 
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	var admitted []*observability.Span
+	hook := ts.onAdmit
+	var owner string
+	defer func() {
+		ts.mu.Unlock()
+		if hook != nil && len(admitted) > 0 {
+			hook(owner, admitted)
+		}
+	}()
 
 	trace, exists := ts.traces[span.TraceID]
 	if !exists {
@@ -150,13 +171,18 @@ func (ts *traceStore) AddSpan(ownerUserID string, span *observability.Span) {
 	} else if trace.OwnerUserID != ownerUserID {
 		return
 	}
-	trace.append(span)
+	owner = trace.OwnerUserID
+	if snap := trace.append(span); snap != nil {
+		admitted = append(admitted, snap)
+	}
 	if p, ok := ts.pending[span.TraceID]; ok {
 		delete(ts.pending, span.TraceID)
 		ts.pendingSpans -= len(p.spans)
 		for _, ps := range p.spans {
 			if ps.ownerUserID == "" || ps.ownerUserID == trace.OwnerUserID {
-				trace.append(ps.span)
+				if snap := trace.append(ps.span); snap != nil {
+					admitted = append(admitted, snap)
+				}
 			}
 		}
 	}
@@ -173,11 +199,20 @@ func (ts *traceStore) AddChildSpan(ownerUserID string, span *observability.Span)
 	}
 
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	var admitted *observability.Span
+	hook := ts.onAdmit
+	var owner string
+	defer func() {
+		ts.mu.Unlock()
+		if hook != nil && admitted != nil {
+			hook(owner, []*observability.Span{admitted})
+		}
+	}()
 
 	if trace, ok := ts.traces[span.TraceID]; ok {
 		if ownerUserID == "" || ownerUserID == trace.OwnerUserID {
-			trace.append(span)
+			owner = trace.OwnerUserID
+			admitted = trace.append(span)
 		}
 		return
 	}
@@ -353,8 +388,19 @@ func (s *MultiAgentServer) GetTrace(ctx context.Context, req *loomv1.GetTraceReq
 		return nil, status.Error(codes.FailedPrecondition, "trace store not initialized")
 	}
 
-	// Look up the trace; a foreign trace reads as not found.
+	// Look up the trace; a foreign trace reads as not found. A trace no
+	// longer in memory (expired, from before a restart, or imported) is read
+	// from the Loom database under the same owner rule.
 	stored := traceStoreLcl.GetTrace(req.GetTraceId())
+	if stored == nil {
+		persisted, err := s.storedTraceFromDB(ctx, req.GetTraceId())
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "read trace %q: %v", req.GetTraceId(), err)
+		}
+		if persisted != nil {
+			return persisted, nil
+		}
+	}
 	if stored == nil || !s.ownerAccessibleBy(postgres.UserIDFromContext(ctx), stored.OwnerUserID) {
 		return nil, status.Errorf(codes.NotFound, "trace %q not found", req.GetTraceId())
 	}
@@ -519,6 +565,7 @@ func (s *MultiAgentServer) SetTraceStore(maxAge time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.traceStoreLocal = newTraceStore(maxAge)
+	s.traceStoreLocal.onAdmit = s.admitHookLocked()
 }
 
 // RequestToolPermission requests user permission before executing a tool.
