@@ -75,7 +75,7 @@ func feedHTTPCall(t *testing.T, f feedHTTPFixture, method, path, token, body str
 	req.Header.Set("Grpc-Metadata-x-user-id", "forged-user")
 	res, err := f.http.Client().Do(req)
 	require.NoError(t, err)
-	defer res.Body.Close()
+	defer func() { require.NoError(t, res.Body.Close()) }()
 	b, err := io.ReadAll(res.Body)
 	require.NoError(t, err)
 	return res.StatusCode, b

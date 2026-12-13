@@ -66,7 +66,7 @@ func countIDs(ids []string) map[string]int {
 // add exports; the sink sees each span once, with its starting context.
 func TestSinkTracer_OTelExportsEachSpanOnce(t *testing.T) {
 	exp := tracetest.NewInMemoryExporter()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSyncer(exp))
 	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
 	otelTr := &OTelTracer{provider: provider, tracer: provider.Tracer("loom-test"), privacy: PrivacyConfig{RedactCredentials: true}}
 

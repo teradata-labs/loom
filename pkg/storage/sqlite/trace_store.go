@@ -123,6 +123,7 @@ func recomputeTraces(ctx context.Context, tx *sql.Tx, ids []string, now string) 
 		for j, id := range part {
 			args[j] = id
 		}
+		// #nosec G202 -- ph consists solely of comma-separated placeholders. IDs are bound in args.
 		rows, err := tx.QueryContext(ctx, `SELECT trace_id, parent_id, name, start_time_us, end_time_us, status, project,
 			agent_id, session_attr, loom_session_id, line_session_id, input_tokens, output_tokens, total_tokens, cost_usd,
 			owner_user_id, source FROM trace_spans WHERE trace_id IN (`+ph+`) ORDER BY trace_id, rowid`, args...)
@@ -329,10 +330,17 @@ func refsClause(ids []string) (string, []any) {
 }
 
 func (s *TraceDBStore) facets(ctx context.Context, col, accWhere string, accArgs []any, limit int) ([]tracedb.Facet, error) {
+	switch col {
+	case "t.project", "t.agent", "t.session":
+	default:
+		return nil, fmt.Errorf("invalid trace facet column")
+	}
+	// #nosec G202 -- col is allowlisted, accWhere is the fixed Access.SQL predicate with bound owner.
 	q := `SELECT ` + col + `, COUNT(*) FROM traces t WHERE ` + accWhere + ` AND ` + col + ` <> '' GROUP BY ` + col +
 		` ORDER BY COUNT(*) DESC, ` + col + ` ASC`
 	if limit > 0 {
-		q += fmt.Sprintf(" LIMIT %d", limit)
+		q += " LIMIT ?"
+		accArgs = append(accArgs, limit)
 	}
 	rows, err := s.db.QueryContext(ctx, q, accArgs...)
 	if err != nil {
@@ -399,6 +407,7 @@ func (s *TraceDBStore) List(ctx context.Context, a tracedb.Access, q tracedb.Lis
 	}
 
 	// Project rarity over every trace the caller may read; no project ranks last.
+	// #nosec G202 -- Access.SQL, refsClause and the filters above use only fixed predicates and placeholders. All values are bound in qargs.
 	query := `WITH pc AS (SELECT project, COUNT(*) AS c FROM traces t WHERE ` + accWhere + ` AND project <> '' GROUP BY project)
 		SELECT t.trace_id, t.root_name, t.start_us, t.end_us, t.span_count, t.project, t.agent, t.session, t.has_error,
 		` + refWhere + `, t.source, t.owner_user_id, t.input_tokens, t.output_tokens, t.total_tokens, t.cost_usd
@@ -471,6 +480,7 @@ func (s *TraceDBStore) Overview(ctx context.Context, a tracedb.Access, q tracedb
 		limit = defaultOverviewLimit
 	}
 	limit = min(limit, maxListLimit)
+	// #nosec G202 -- fixed owner/filter predicates and placeholders from refsClause. No caller text enters the SQL.
 	rows, err := s.db.QueryContext(ctx, `SELECT t.project, t.agent, t.session, COUNT(*), COALESCE(SUM(`+refWhere+`),0), MAX(t.start_us)
 		FROM traces t WHERE `+whereSQL+` GROUP BY t.project, t.agent, t.session
 		ORDER BY (t.agent <> '' OR t.session <> '') DESC, COUNT(*) DESC, t.project, t.agent, t.session LIMIT ? OFFSET ?`,
@@ -494,6 +504,7 @@ func (s *TraceDBStore) Stats(ctx context.Context, a tracedb.Access) ([]tracedb.S
 	ctx, end := s.span(ctx, "stats")
 	defer end()
 	accWhere, accArgs := a.SQL("t.owner_user_id")
+	// #nosec G202 -- Access.SQL is called with a constant column name and binds the caller ID in accArgs.
 	rows, err := s.db.QueryContext(ctx, `SELECT t.source, COUNT(*), COALESCE(SUM(t.span_count),0), COALESCE(MIN(t.start_us),0),
 		COALESCE(MAX(t.start_us),0) FROM traces t WHERE `+accWhere+` GROUP BY t.source ORDER BY t.source`, accArgs...)
 	if err != nil {
@@ -979,7 +990,7 @@ func (s *TraceDBStore) ImportPhoenix(ctx context.Context, path string, opts trac
 	// Annotations, cost records and sessions are imported on every run, so a
 	// database whose spans were imported before they existed still gets them.
 	if err := s.importPhoenixEvaluations(ctx, path, opts, res); err != nil {
-		return nil, fmt.Errorf("Phoenix evaluations: %w", err)
+		return nil, fmt.Errorf("import Phoenix evaluations: %w", err)
 	}
 	return res, nil
 }

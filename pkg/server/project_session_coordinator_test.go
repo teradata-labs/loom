@@ -24,7 +24,7 @@ func TestProjectTurnRejectsWorkflowCoordinator(t *testing.T) {
 	ctx := context.Background()
 	store, err := agent.NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
 	require.NoError(t, err)
-	defer store.Close()
+	defer func() { require.NoError(t, store.Close()) }()
 	require.NoError(t, store.InitializeProjectSessions(ctx))
 	registry, _, dir := newDeploymentRegistry(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0700))
@@ -54,7 +54,7 @@ func TestScopedSpawnUsesInitiatingProject(t *testing.T) {
 	ctx := context.Background()
 	store, err := agent.NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
 	require.NoError(t, err)
-	defer store.Close()
+	defer func() { require.NoError(t, store.Close()) }()
 	require.NoError(t, store.InitializeProjectSessions(ctx))
 	logger := zaptest.NewLogger(t)
 	registry, err := agent.NewRegistry(agent.RegistryConfig{
@@ -62,11 +62,11 @@ func TestScopedSpawnUsesInitiatingProject(t *testing.T) {
 		LLMProvider: &replyingLLM{}, SessionStore: store,
 	})
 	require.NoError(t, err)
-	defer registry.Close()
+	defer func() { require.NoError(t, registry.Close()) }()
 	registry.RegisterConfig(&loomv1.AgentConfig{Name: "helper"})
 	srv := NewMultiAgentServer(nil, store)
 	srv.registry, srv.logger = registry, logger
-	defer srv.ShutdownBackgroundWorkers(ctx)
+	defer func() { require.NoError(t, srv.ShutdownBackgroundWorkers(ctx)) }()
 	id, err := store.ProjectSessionStoreID(ctx)
 	require.NoError(t, err)
 	parent := agent.ProjectSessionRecord{StoreID: id, ProjectID: "project", SessionID: "parent", AgentID: "parent-agent"}

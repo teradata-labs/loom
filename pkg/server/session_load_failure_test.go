@@ -28,7 +28,7 @@ func TestSingleAgentLegacyTurnRejectsForeignCachedSession(t *testing.T) {
 	other := types.ContextWithUserID(context.Background(), "other")
 	store, err := agent.NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
 	require.NoError(t, err)
-	defer store.Close()
+	defer func() { require.NoError(t, store.Close()) }()
 	ag := agent.NewAgent(&mockBackend{}, &mockLLMProvider{responses: []string{"ok"}}, agent.WithMemory(agent.NewMemoryWithStore(store)))
 	_, err = ag.CreateSessionChecked(ctx, "owned", "")
 	require.NoError(t, err)
@@ -54,7 +54,7 @@ func TestLegacyTurnsDoNotCreateSessionOnLoadFailure(t *testing.T) {
 			ctx := context.Background()
 			store, err := agent.NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
 			require.NoError(t, err)
-			defer store.Close()
+			defer func() { require.NoError(t, store.Close()) }()
 			failing := failingSessionLoadStore{store}
 			ag := agent.NewAgent(&mockBackend{}, &mockLLMProvider{responses: []string{"ok"}}, agent.WithMemory(agent.NewMemoryWithStore(failing)))
 			var svc loomv1.LoomServiceServer

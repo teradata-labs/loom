@@ -81,7 +81,7 @@ func (c *Client) Models(ctx context.Context) ([]AccountModel, error) {
 	if err != nil {
 		return nil, errors.New("ChatGPT model catalog request failed")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("ChatGPT model catalog failed (HTTP %d)", resp.StatusCode)
 	}
@@ -335,7 +335,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []types.Message, tools
 	if err != nil {
 		return nil, errors.New("ChatGPT inference transport failed")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		var payload struct {
 			Error struct {

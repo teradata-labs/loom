@@ -309,19 +309,18 @@ func (s *SQLTrajectoryStore) List(ctx context.Context, owner, p, root, cursor st
 		}
 	}
 	err = s.tx(ctx, owner, func(t *sql.Tx) error {
-		q := "SELECT " + metaCols + " FROM trajectory_streams WHERE owner_id=$1 AND project=$2"
+		// Keep the two indexed query shapes. SQLite treats $N as a named
+		// parameter in encounter order, so bind the cursor timestamp twice.
+		const prefix = "SELECT " + metaCols + " FROM trajectory_streams WHERE owner_id=$1 AND project=$2"
+		const roots = prefix + " AND trace_id=root_trace_id AND (created_at>$3 OR (created_at=$4 AND trace_id>$5)) ORDER BY created_at,trace_id LIMIT $6"
+		const children = prefix + " AND root_trace_id=$3 AND (created_at>$4 OR (created_at=$5 AND trace_id>$6)) ORDER BY created_at,trace_id LIMIT $7"
+		n := TrajectoryLimit(limit)
+		q := roots
 		args := []any{owner, p}
-		if root == "" {
-			q += " AND trace_id=root_trace_id"
-		} else {
-			q += " AND root_trace_id=$3"
+		if root != "" {
+			q = children
 			args = append(args, root)
 		}
-		// Bind positions follow the optional root parameter. No SQL-text rewriting:
-		// quoted question marks and PostgreSQL JSON operators stay untouched.
-		first := len(args) + 1
-		q += fmt.Sprintf(" AND (created_at>$%d OR (created_at=$%d AND trace_id>$%d)) ORDER BY created_at,trace_id LIMIT $%d", first, first+1, first+2, first+3)
-		n := TrajectoryLimit(limit)
 		args = append(args, at, at, id, n+1)
 		rows, e := t.QueryContext(ctx, q, args...)
 		if e != nil {

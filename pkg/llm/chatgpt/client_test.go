@@ -61,7 +61,9 @@ func TestToolRoundTrip(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if requests == 1 {
-			fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[]},{"type":"function_call","call_id":"call_1","namespace":"loom","name":"mcp_echo","arguments":"{\"value\":\"hi\"}"}],"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120,"input_tokens_details":{"cached_tokens":30},"output_tokens_details":{"reasoning_tokens":5}}}}`+"\n\n")
+			if _, err := fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[]},{"type":"function_call","call_id":"call_1","namespace":"loom","name":"mcp_echo","arguments":"{\"value\":\"hi\"}"}],"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120,"input_tokens_details":{"cached_tokens":30},"output_tokens_details":{"reasoning_tokens":5}}}}`+"\n\n"); err != nil {
+				t.Error(err)
+			}
 		} else {
 			var call, output, reasoning bool
 			for _, raw := range input {
@@ -78,7 +80,9 @@ func TestToolRoundTrip(t *testing.T) {
 			if !call || !output || !reasoning {
 				t.Error("tool or encrypted reasoning history lost")
 			}
-			fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done\"}]}]}}\n\n")
+			if _, err := fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done\"}]}]}}\n\n"); err != nil {
+				t.Error(err)
+			}
 		}
 	}))
 	defer server.Close()
@@ -148,7 +152,9 @@ func TestAccountModelCatalog(t *testing.T) {
 		if r.URL.Path != "/models" {
 			t.Error(r.URL.Path)
 		}
-		fmt.Fprint(w, `{"models":[{"slug":"visible","display_name":"Visible","visibility":"list"},{"slug":"hidden","visibility":"hidden"}]}`)
+		if _, err := fmt.Fprint(w, `{"models":[{"slug":"visible","display_name":"Visible","visibility":"list"},{"slug":"hidden","visibility":"hidden"}]}`); err != nil {
+			t.Error(err)
+		}
 	}))
 	defer server.Close()
 	c := &Client{auth: fixedToken("t"), http: server.Client(), endpoint: server.URL, model: "visible"}

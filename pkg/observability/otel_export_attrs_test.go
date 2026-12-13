@@ -528,7 +528,7 @@ func TestOTelTracerExportsTypedArraysWithRedaction(t *testing.T) {
 	t.Cleanup(func() { otel.SetErrorHandler(previous) })
 
 	exp := tracetest.NewInMemoryExporter()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSyncer(exp))
 	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
 	tr := &OTelTracer{
 		provider: provider,

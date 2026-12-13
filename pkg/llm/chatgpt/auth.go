@@ -93,7 +93,7 @@ func atomicJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	if err = f.Chmod(0600); err == nil {
 		_, err = f.Write(b)
 	}
@@ -160,7 +160,7 @@ func (a *Auth) hostID() (string, error) {
 	var h struct {
 		ID string `json:"id"`
 	}
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(filepath.Clean(p))
 	if err == nil {
 		if json.Unmarshal(b, &h) != nil || h.ID == "" {
 			return "", errors.New("invalid ChatGPT host ID")
@@ -201,7 +201,7 @@ func (a *Auth) token(ctx context.Context, values url.Values) (*tokenReply, error
 	if err != nil {
 		return nil, errors.New("ChatGPT token request failed")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("ChatGPT token exchange failed (HTTP %d); sign in again if the session was revoked", resp.StatusCode)
 	}
@@ -283,13 +283,13 @@ func (a *Auth) Login(ctx context.Context, openBrowser func(string) error) error 
 		accepted := false
 		once.Do(func() { accepted = true; result <- c })
 		if !accepted {
-			http.Error(w, "Callback already consumed", 409)
+			http.Error(w, "Callback already consumed", http.StatusConflict)
 			return
 		}
-		fmt.Fprintln(w, "Authorization received. Return to Loom to check the result.")
+		_, _ = fmt.Fprintln(w, "Authorization received. Return to Loom to check the result.")
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	go func() { _ = srv.Serve(ln) }()
 	if err = openBrowser(a.base + "/api/accounts/authorize?" + q.Encode()); err != nil {
 		return errors.New("could not open browser for ChatGPT sign-in")
@@ -332,7 +332,7 @@ func (a *Auth) validateID(ctx context.Context, raw, clientID, nonce string) (*id
 	if err != nil {
 		return nil, errors.New("could not retrieve OpenAI signing keys")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var keys struct {
 		Keys []struct{ Kty, Kid, N, E string }
 	}
@@ -431,8 +431,9 @@ func (a *Auth) Logout(ctx context.Context) error {
 			if resp.StatusCode == 200 {
 				_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&d)
 			}
-			resp.Body.Close()
-			endpoint = d.RevocationEndpoint
+			if err := resp.Body.Close(); err == nil {
+				endpoint = d.RevocationEndpoint
+			}
 		}
 		u, e := url.Parse(endpoint)
 		base, _ := url.Parse(a.base)
@@ -445,8 +446,7 @@ func (a *Auth) Logout(ctx context.Context) error {
 			if e != nil {
 				remoteErr = errors.New("remote revocation was not confirmed; disconnect Loom in ChatGPT Settings")
 			} else {
-				resp.Body.Close()
-				if resp.StatusCode != 200 {
+				if err := resp.Body.Close(); err != nil || resp.StatusCode != http.StatusOK {
 					remoteErr = errors.New("remote revocation was not confirmed; disconnect Loom in ChatGPT Settings")
 				}
 			}

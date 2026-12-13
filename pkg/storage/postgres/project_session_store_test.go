@@ -27,7 +27,7 @@ func projectMigratedAdminPool(t *testing.T) *pgxpool.Pool {
 	ctx := context.Background()
 	tx, err := pool.Begin(ctx)
 	require.NoError(t, err)
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }() // Already closed after a successful commit.
 	_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('loom.project_sessions.test_schema'))")
 	require.NoError(t, err)
 	var installed bool

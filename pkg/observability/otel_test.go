@@ -584,7 +584,7 @@ func TestThreeGenerationChain(t *testing.T) {
 
 func TestOTelTracerExportsParentChildLinkage(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithIDGenerator(loomIDGenerator{}))
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSyncer(exporter), sdktrace.WithIDGenerator(loomIDGenerator{}))
 	tr := &OTelTracer{
 		provider: provider,
 		tracer:   provider.Tracer("loom-test"),

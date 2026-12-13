@@ -50,7 +50,9 @@ func TestLoginValidationAndRegistrationReuse(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/.well-known/jwks.json":
-					json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]string{"kty": "RSA", "kid": "key", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes())}}})
+					if err := json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]string{"kty": "RSA", "kid": "key", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes())}}}); err != nil {
+						t.Error(err)
+					}
 				case "/api/accounts/oauth/token":
 					if err := r.ParseForm(); err != nil {
 						t.Error(err)
@@ -86,7 +88,9 @@ func TestLoginValidationAndRegistrationReuse(t *testing.T) {
 					if scenario == "scope" {
 						scope = "openid"
 					}
-					json.NewEncoder(w).Encode(tokenReply{AccessToken: "access", RefreshToken: "refresh", IDToken: raw, Scope: scope, TokenType: "Bearer", ExpiresIn: 3600})
+					if err := json.NewEncoder(w).Encode(tokenReply{AccessToken: "access", RefreshToken: "refresh", IDToken: raw, Scope: scope, TokenType: "Bearer", ExpiresIn: 3600}); err != nil {
+						t.Error(err)
+					}
 				default:
 					http.NotFound(w, r)
 				}
@@ -129,7 +133,9 @@ func TestLoginValidationAndRegistrationReuse(t *testing.T) {
 				if e != nil {
 					return e
 				}
-				resp.Body.Close()
+				if err := resp.Body.Close(); err != nil {
+					t.Error(err)
+				}
 				if resp.StatusCode != 400 {
 					t.Error("accepted wrong state")
 				}
@@ -140,7 +146,9 @@ func TestLoginValidationAndRegistrationReuse(t *testing.T) {
 				cb.RawQuery = v.Encode()
 				resp, e = http.Get(cb.String())
 				if e == nil {
-					resp.Body.Close()
+					if err := resp.Body.Close(); err != nil {
+						t.Error(err)
+					}
 				}
 				return e
 			}
@@ -187,11 +195,15 @@ func TestRefreshSerializedAcrossAuthInstances(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		r.ParseForm()
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
 		if r.Form.Get("grant_type") != "refresh_token" || r.Form.Get("refresh_token") != "old-refresh" || r.Form.Get("client_id") != "oaiapp_test" || r.Form.Get("scope") != "" {
 			t.Error("wrong refresh grant")
 		}
-		json.NewEncoder(w).Encode(tokenReply{AccessToken: "new", RefreshToken: "new-refresh", TokenType: "Bearer", ExpiresIn: 3600})
+		if err := json.NewEncoder(w).Encode(tokenReply{AccessToken: "new", RefreshToken: "new-refresh", TokenType: "Bearer", ExpiresIn: 3600}); err != nil {
+			t.Error(err)
+		}
 	}))
 	defer server.Close()
 	a.base = server.URL
@@ -225,17 +237,25 @@ func TestRefreshSerializedAcrossAuthInstances(t *testing.T) {
 }
 func TestLogoutRetainsIdentityAndHost(t *testing.T) {
 	a := testAuth(t)
-	os.MkdirAll(a.dir, 0700)
-	atomicJSON(a.path(), &Session{ClientID: "client", Subject: "user", AccessToken: "access", RefreshToken: "refresh"})
+	if err := os.MkdirAll(a.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicJSON(a.path(), &Session{ClientID: "client", Subject: "user", AccessToken: "access", RefreshToken: "refresh"}); err != nil {
+		t.Fatal(err)
+	}
 	host, _ := a.hostID()
 	revoked := false
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "well-known") {
-			fmt.Fprintf(w, `{"revocation_endpoint":%q}`, server.URL+"/revoke")
+			if _, err := fmt.Fprintf(w, `{"revocation_endpoint":%q}`, server.URL+"/revoke"); err != nil {
+				t.Error(err)
+			}
 			return
 		}
-		r.ParseForm()
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
 		revoked = r.Form.Get("token") == "refresh" && r.Form.Get("client_id") == "client"
 		w.WriteHeader(200)
 	}))
@@ -256,7 +276,9 @@ func TestProfilesAndCancellation(t *testing.T) {
 	if _, err := NewAuth("../escape"); err == nil {
 		t.Fatal("accepted path traversal")
 	}
-	os.MkdirAll(filepath.Join(a.dir, ".lock"), 0700)
+	if err := os.MkdirAll(filepath.Join(a.dir, ".lock"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := a.Token(ctx); err == nil {
@@ -266,7 +288,9 @@ func TestProfilesAndCancellation(t *testing.T) {
 
 func TestHostNamedProfileCannotOverwriteInstallationID(t *testing.T) {
 	a := testAuth(t)
-	os.MkdirAll(a.dir, 0700)
+	if err := os.MkdirAll(a.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	host, err := a.hostID()
 	if err != nil {
 		t.Fatal(err)

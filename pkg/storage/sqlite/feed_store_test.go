@@ -663,7 +663,7 @@ func TestFeedStore_RevokedWriterDeniedAtCommitBoundary(t *testing.T) {
 	// concurrent append must wait, then observe revocation in its own tx.
 	tx, err := store.beginWrite(ctx)
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }() // Already closed after a successful commit.
 	_, err = tx.Exec("UPDATE feed_project_acl SET can_append=0 WHERE project='proj' AND principal='writer'")
 	require.NoError(t, err)
 	done := make(chan error, 1)

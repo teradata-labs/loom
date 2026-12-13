@@ -266,7 +266,7 @@ func TestConvertSessionWithNilFields(t *testing.T) {
 		t.Errorf("Expected empty ID, got %s", protoSession.Id)
 	}
 
-	if protoSession.TotalCostUsd != nil {
+	if protoSession.TotalCostUsdRecorded || protoSession.TotalCostUsd != 0 {
 		t.Errorf("Expected unknown cost, got %f", protoSession.GetTotalCostUsd())
 	}
 

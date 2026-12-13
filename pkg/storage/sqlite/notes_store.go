@@ -513,6 +513,7 @@ func (s *WorkspaceStore) ListAssociations(ctx context.Context, noteID, entityTyp
 	if len(where) == 0 {
 		return nil, fmt.Errorf("%w: give a note_id or an entity", workspace.ErrInvalid)
 	}
+	// #nosec G202 -- where contains only the three fixed column predicates above. All filter values are bound.
 	rows, err := s.db.QueryContext(ctx, `SELECT note_id, entity_type, entity_id, created_by, created_at FROM note_associations
 		WHERE `+strings.Join(where, " AND ")+` ORDER BY created_at, note_id`, args...)
 	if err != nil {

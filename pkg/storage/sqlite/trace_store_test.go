@@ -346,3 +346,28 @@ func TestTraceDBStore_ListFindsDashedLiveIDs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, page.Matched, "a different spelling of a dashed live ID is not invented")
 }
+
+func TestTraceDBStoreFiltersBindCallerValues(t *testing.T) {
+	s, ctx := newTraceTestStore(t)
+	const literal = "a' OR 1=1 --"
+	require.NoError(t, s.PutSpans(ctx, []*tracedb.Span{
+		{TraceID: "abc", SpanID: "a", Owner: literal, Attributes: map[string]string{"phoenix.project": literal}},
+		{TraceID: "def", SpanID: "b", Owner: "other", Attributes: map[string]string{"phoenix.project": literal}},
+	}))
+	access := tracedb.Access{Enforce: true, Caller: literal}
+	q := tracedb.ListQuery{Project: literal, IncludeFacets: true, ReferencedOnly: true, ReferencedIDs: []string{literal, "abc"}}
+	list, err := s.List(ctx, access, q)
+	require.NoError(t, err)
+	require.Len(t, list.Items, 1)
+	require.Equal(t, "abc", list.Items[0].TraceID)
+	require.Len(t, list.Projects, 1)
+	require.Equal(t, literal, list.Projects[0].Value)
+	overview, err := s.Overview(ctx, access, tracedb.OverviewQuery{Project: literal, ReferencedIDs: q.ReferencedIDs})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, overview.TotalTraces)
+	require.EqualValues(t, 1, overview.ReferencedCount)
+	stats, err := s.Stats(ctx, access)
+	require.NoError(t, err)
+	require.Len(t, stats, 1)
+	require.EqualValues(t, 1, stats[0].Traces)
+}

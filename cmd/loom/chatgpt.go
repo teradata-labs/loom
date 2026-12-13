@@ -24,13 +24,15 @@ func newChatGPTCommand() *cobra.Command {
 		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
 		defer cancel()
-		fmt.Fprintln(cmd.OutOrStdout(), "Opening ChatGPT sign-in. Approve plan usage in your browser. This consumes your ChatGPT allowance.")
+		if _, err := fmt.Fprintln(cmd.OutOrStdout(), "Opening ChatGPT sign-in. Approve plan usage in your browser. This consumes your ChatGPT allowance."); err != nil {
+			return err
+		}
 		if err = a.Login(ctx, browser.OpenURL); err != nil {
 			return err
 		}
 		email, _, _, err := a.Account(ctx)
 		if err == nil {
-			fmt.Fprintf(cmd.OutOrStdout(), "ChatGPT connected: %s (profile %s)\n", email, profile)
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "ChatGPT connected: %s (profile %s)\n", email, profile)
 		}
 		return err
 	}})
@@ -41,7 +43,7 @@ func newChatGPTCommand() *cobra.Command {
 		}
 		email, id, signedIn, err := a.Account(cmd.Context())
 		if err == nil {
-			fmt.Fprintf(cmd.OutOrStdout(), "Profile: %s\nAccount: %s\nRegistration: %s\nCredentials present: %t\n", profile, email, id, signedIn)
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Profile: %s\nAccount: %s\nRegistration: %s\nCredentials present: %t\n", profile, email, id, signedIn)
 		}
 		return err
 	}})
@@ -53,8 +55,8 @@ func newChatGPTCommand() *cobra.Command {
 		if err = a.Logout(cmd.Context()); err != nil {
 			return err
 		}
-		fmt.Fprintln(cmd.OutOrStdout(), "ChatGPT signed out.")
-		return nil
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), "ChatGPT signed out.")
+		return err
 	}})
 	cmd.AddCommand(&cobra.Command{Use: "models", Short: "List models available to this ChatGPT account", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		c, err := chatgpt.NewClient(chatgpt.Config{Profile: profile, Model: "catalog"})
@@ -66,7 +68,9 @@ func newChatGPTCommand() *cobra.Command {
 			return err
 		}
 		for _, m := range models {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", m.Slug, m.DisplayName)
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", m.Slug, m.DisplayName); err != nil {
+				return err
+			}
 		}
 		return nil
 	}})

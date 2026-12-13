@@ -44,7 +44,7 @@ func (s competingSessionCreate) SessionExists(ctx context.Context, id string) (b
 	if err != nil || exists {
 		return exists, err
 	}
-	if err := s.SessionStorage.SaveSession(s.winnerCtx, s.winner); err != nil {
+	if err := s.SaveSession(s.winnerCtx, s.winner); err != nil {
 		return false, err
 	}
 	return false, nil

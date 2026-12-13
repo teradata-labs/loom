@@ -23,7 +23,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
-	"google.golang.org/protobuf/proto"
 )
 
 // mockLoomServiceServer is a mock implementation for testing.
@@ -36,7 +35,7 @@ func (m *mockLoomServiceServer) Weave(ctx context.Context, req *loomv1.WeaveRequ
 		Text:      "Mock response to: " + req.Query,
 		SessionId: req.SessionId,
 		Cost: &loomv1.CostInfo{
-			TotalCostUsd: proto.Float64(0.001),
+			TotalCostUsd: 0.001,
 			LlmCost: &loomv1.LLMCost{
 				InputTokens:  10,
 				OutputTokens: 20,

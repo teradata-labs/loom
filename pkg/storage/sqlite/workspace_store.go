@@ -257,11 +257,13 @@ func (s *WorkspaceStore) ListRecords(ctx context.Context, f workspace.RecordFilt
 	}
 	q := `SELECT ` + recordCols + ` FROM workspace_records`
 	if len(where) > 0 {
+		// #nosec G202 -- where contains fixed record column predicates. All filter and pagination values are bound.
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
 	q += " ORDER BY updated_at DESC, kind, id"
 	if f.Limit > 0 {
-		q += fmt.Sprintf(" LIMIT %d OFFSET %d", f.Limit, max(f.Offset, 0))
+		q += " LIMIT ? OFFSET ?"
+		args = append(args, f.Limit, max(f.Offset, 0))
 	}
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
