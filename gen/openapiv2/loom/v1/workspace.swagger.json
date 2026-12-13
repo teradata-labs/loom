@@ -1,0 +1,1640 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "loom/v1/workspace.proto",
+    "version": "version not set"
+  },
+  "tags": [
+    {
+      "name": "WorkspaceService"
+    },
+    {
+      "name": "NotesService"
+    }
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "paths": {
+    "/v1/notes": {
+      "get": {
+        "summary": "ListNotes lists a project's notes.",
+        "operationId": "NotesService_ListNotes",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListNotesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "includeDeleted",
+            "in": "query",
+            "required": false,
+            "type": "boolean"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      },
+      "post": {
+        "summary": "SaveNote creates a note or appends a version to it.",
+        "operationId": "NotesService_SaveNote",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1SaveNoteResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1SaveNoteRequest"
+            }
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes/{association.noteId}/associations": {
+      "post": {
+        "summary": "AssociateNote ties a note to another Loom entity.",
+        "operationId": "NotesService_AssociateNote",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1AssociateNoteResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "association.noteId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/NotesServiceAssociateNoteBody"
+            }
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes/{id}": {
+      "get": {
+        "summary": "GetNote returns a note at its current version, or at a given version.",
+        "operationId": "NotesService_GetNote",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetNoteResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "version",
+            "description": "0 for the current version.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "int64"
+          },
+          {
+            "name": "projectId",
+            "description": "Alternative to id.",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      },
+      "delete": {
+        "summary": "DeleteNote hides a note. Its history stays and RestoreNote brings it back.",
+        "operationId": "NotesService_DeleteNote",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1DeleteNoteResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes/{id}/history": {
+      "get": {
+        "summary": "GetNoteHistory returns every version of a note, oldest first.",
+        "operationId": "NotesService_GetNoteHistory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetNoteHistoryResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes/{id}/links": {
+      "get": {
+        "summary": "GetNoteLinks returns a note's outgoing links and its backlinks.",
+        "operationId": "NotesService_GetNoteLinks",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetNoteLinksResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes/{id}:restore": {
+      "post": {
+        "summary": "RestoreNote brings back a deleted note.",
+        "operationId": "NotesService_RestoreNote",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RestoreNoteResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/NotesServiceRestoreNoteBody"
+            }
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes/{noteId}/associations/{entityType}/{entityId}": {
+      "delete": {
+        "summary": "DissociateNote removes an association.",
+        "operationId": "NotesService_DissociateNote",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1DissociateNoteResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "noteId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "entityType",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "entityId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes:associations": {
+      "get": {
+        "summary": "ListNoteAssociations lists a note's associations, or the notes\nassociated with an entity.",
+        "operationId": "NotesService_ListNoteAssociations",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListNoteAssociationsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "noteId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "entityType",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "entityId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes:exportMarkdown": {
+      "get": {
+        "summary": "ExportMarkdown returns a project's notes as Markdown files.",
+        "operationId": "NotesService_ExportMarkdown",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ExportMarkdownResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes:importMarkdown": {
+      "post": {
+        "summary": "ImportMarkdown imports an Obsidian-style vault into a project.",
+        "operationId": "NotesService_ImportMarkdown",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ImportMarkdownResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ImportMarkdownRequest"
+            }
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/notes:search": {
+      "get": {
+        "summary": "SearchNotes finds notes by their current title and content.",
+        "operationId": "NotesService_SearchNotes",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1SearchNotesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "projectId",
+            "description": "Empty searches every project.",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "NotesService"
+        ]
+      }
+    },
+    "/v1/workspace/installation": {
+      "get": {
+        "summary": "GetInstallation returns this installation's identity.",
+        "operationId": "WorkspaceService_GetInstallation",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetInstallationResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "tags": [
+          "WorkspaceService"
+        ]
+      }
+    },
+    "/v1/workspace/records": {
+      "get": {
+        "summary": "ListRecords lists records, filtered by kind and relationships.",
+        "operationId": "WorkspaceService_ListRecords",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListRecordsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "projectId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "intentId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "workItemId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "experimentId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "sessionId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "includeDeleted",
+            "in": "query",
+            "required": false,
+            "type": "boolean"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "WorkspaceService"
+        ]
+      }
+    },
+    "/v1/workspace/records/{kind}/{id}": {
+      "get": {
+        "summary": "GetRecord returns one record.",
+        "operationId": "WorkspaceService_GetRecord",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetRecordResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WorkspaceService"
+        ]
+      },
+      "delete": {
+        "summary": "DeleteRecord marks a record deleted (kept, with its history).",
+        "operationId": "WorkspaceService_DeleteRecord",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1DeleteRecordResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "changedBy",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WorkspaceService"
+        ]
+      }
+    },
+    "/v1/workspace/records/{kind}/{id}/history": {
+      "get": {
+        "summary": "GetRecordHistory returns every version of a record, oldest first.",
+        "operationId": "WorkspaceService_GetRecordHistory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetRecordHistoryResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WorkspaceService"
+        ]
+      }
+    },
+    "/v1/workspace/records/{record.kind}/{record.id}": {
+      "put": {
+        "summary": "PutRecord creates a record or stores a new version of it.",
+        "operationId": "WorkspaceService_PutRecord",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1PutRecordResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "record.kind",
+            "description": "project, intent, work_item, attention_item or experiment.",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "record.id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/WorkspaceServicePutRecordBody"
+            }
+          }
+        ],
+        "tags": [
+          "WorkspaceService"
+        ]
+      }
+    },
+    "/v1/workspace/ui-state": {
+      "get": {
+        "summary": "ListUIState lists client state values in a scope (all when empty).",
+        "operationId": "WorkspaceService_ListUIState",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListUIStateResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WorkspaceService"
+        ]
+      }
+    },
+    "/v1/workspace/ui-state/{scope}/{key}": {
+      "delete": {
+        "summary": "DeleteUIState removes one client state value.",
+        "operationId": "WorkspaceService_DeleteUIState",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1DeleteUIStateResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "WorkspaceService"
+        ]
+      }
+    },
+    "/v1/workspace/ui-state/{state.scope}/{state.key}": {
+      "put": {
+        "summary": "PutUIState stores one client state value.",
+        "operationId": "WorkspaceService_PutUIState",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1PutUIStateResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "state.scope",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "state.key",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/WorkspaceServicePutUIStateBody"
+            }
+          }
+        ],
+        "tags": [
+          "WorkspaceService"
+        ]
+      }
+    },
+    "/v1/workspace:importDesktopState": {
+      "post": {
+        "summary": "ImportDesktopState stores Loom Desktop's local JSON files and webview\nlocalStorage in one transaction. Importing the same content again changes\nnothing. The client may remove its local copies once the returned counts\nmatch what it sent.",
+        "operationId": "WorkspaceService_ImportDesktopState",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ImportDesktopStateResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/googlerpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ImportDesktopStateRequest"
+            }
+          }
+        ],
+        "tags": [
+          "WorkspaceService"
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "NotesServiceAssociateNoteBody": {
+      "type": "object",
+      "properties": {
+        "association": {
+          "type": "object",
+          "properties": {
+            "entityType": {
+              "type": "string",
+              "description": "project, agent, session, experiment, trace, memory, task, work_item, intent, ..."
+            },
+            "entityId": {
+              "type": "string"
+            },
+            "createdBy": {
+              "type": "string"
+            },
+            "createdAtMs": {
+              "type": "string",
+              "format": "int64"
+            }
+          }
+        }
+      }
+    },
+    "NotesServiceRestoreNoteBody": {
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": "string"
+        }
+      }
+    },
+    "WorkspaceServicePutRecordBody": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "type": "object",
+          "properties": {
+            "projectId": {
+              "type": "string"
+            },
+            "intentId": {
+              "type": "string"
+            },
+            "workItemId": {
+              "type": "string"
+            },
+            "experimentId": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "executionId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            },
+            "dataJson": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string",
+              "format": "int64"
+            },
+            "origin": {
+              "type": "string",
+              "description": "live, import:\u003csha256\u003e or archive:\u003cname\u003e."
+            },
+            "createdAtMs": {
+              "type": "string",
+              "format": "int64"
+            },
+            "updatedAtMs": {
+              "type": "string",
+              "format": "int64"
+            },
+            "deletedAtMs": {
+              "type": "string",
+              "format": "int64",
+              "description": "0 when not deleted."
+            }
+          },
+          "description": "WorkspaceRecord is one workspace entity. data_json is the entity as the\nclient defines it (a JSON object); the relationship fields are columns."
+        },
+        "expectedVersion": {
+          "type": "string",
+          "format": "int64",
+          "description": "When \u003e 0 the put fails with ABORTED unless this is the current version."
+        },
+        "changedBy": {
+          "type": "string",
+          "description": "Who made the change: a user, or agent:\u003cid\u003e."
+        }
+      }
+    },
+    "WorkspaceServicePutUIStateBody": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "object",
+          "properties": {
+            "valueJson": {
+              "type": "string",
+              "description": "Any JSON value."
+            },
+            "updatedAtMs": {
+              "type": "string",
+              "format": "int64"
+            }
+          }
+        }
+      }
+    },
+    "googlerpcStatus": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/protobufAny"
+          }
+        }
+      }
+    },
+    "protobufAny": {
+      "type": "object",
+      "properties": {
+        "@type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": {}
+    },
+    "v1AssociateNoteResponse": {
+      "type": "object"
+    },
+    "v1DeleteNoteResponse": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "$ref": "#/definitions/v1Note"
+        }
+      }
+    },
+    "v1DeleteRecordResponse": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "$ref": "#/definitions/v1WorkspaceRecord"
+        }
+      }
+    },
+    "v1DeleteUIStateResponse": {
+      "type": "object"
+    },
+    "v1DissociateNoteResponse": {
+      "type": "object"
+    },
+    "v1ExportMarkdownResponse": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1MarkdownFile"
+          }
+        }
+      }
+    },
+    "v1GetInstallationResponse": {
+      "type": "object",
+      "properties": {
+        "installation": {
+          "$ref": "#/definitions/v1Installation"
+        }
+      }
+    },
+    "v1GetNoteHistoryResponse": {
+      "type": "object",
+      "properties": {
+        "versions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1NoteVersion"
+          }
+        }
+      }
+    },
+    "v1GetNoteLinksResponse": {
+      "type": "object",
+      "properties": {
+        "outgoing": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1NoteLink"
+          }
+        },
+        "backlinks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1NoteLink"
+          }
+        }
+      }
+    },
+    "v1GetNoteResponse": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "$ref": "#/definitions/v1Note"
+        }
+      }
+    },
+    "v1GetRecordHistoryResponse": {
+      "type": "object",
+      "properties": {
+        "versions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1WorkspaceRecordVersion"
+          }
+        }
+      }
+    },
+    "v1GetRecordResponse": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "$ref": "#/definitions/v1WorkspaceRecord"
+        }
+      }
+    },
+    "v1ImportDesktopStateRequest": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "File name (projects.json, intents.json, work.json, experiments.json,\ninstallation.json, workspace.json, canvas-layout.json, ...) to its exact\ncontents. A file the backend does not know is kept whole as UI state."
+        },
+        "localStorage": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The webview's localStorage, key to raw value."
+        }
+      }
+    },
+    "v1ImportDesktopStateResponse": {
+      "type": "object",
+      "properties": {
+        "counts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "description": "Records, UI state values and identity fields stored, by kind."
+        },
+        "alreadyImported": {
+          "type": "boolean",
+          "description": "True when this exact content was imported before; nothing changed."
+        },
+        "sourceSha256": {
+          "type": "string"
+        }
+      }
+    },
+    "v1ImportMarkdownRequest": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1MarkdownFile"
+          }
+        },
+        "author": {
+          "type": "string"
+        }
+      }
+    },
+    "v1ImportMarkdownResponse": {
+      "type": "object",
+      "properties": {
+        "counts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "alreadyImported": {
+          "type": "boolean"
+        },
+        "sourceSha256": {
+          "type": "string"
+        }
+      }
+    },
+    "v1Installation": {
+      "type": "object",
+      "properties": {
+        "installId": {
+          "type": "string"
+        },
+        "createdAtMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1ListNoteAssociationsResponse": {
+      "type": "object",
+      "properties": {
+        "associations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1NoteAssociation"
+          }
+        }
+      }
+    },
+    "v1ListNotesResponse": {
+      "type": "object",
+      "properties": {
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Note"
+          }
+        }
+      }
+    },
+    "v1ListRecordsResponse": {
+      "type": "object",
+      "properties": {
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1WorkspaceRecord"
+          }
+        }
+      }
+    },
+    "v1ListUIStateResponse": {
+      "type": "object",
+      "properties": {
+        "states": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1UIStateValue"
+          }
+        }
+      }
+    },
+    "v1MarkdownFile": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "markdown": {
+          "type": "string"
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Earlier contents, oldest first, imported as earlier versions."
+        }
+      }
+    },
+    "v1Note": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "description": "Vault-relative path with forward slashes, ending in .md."
+        },
+        "title": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string",
+          "format": "int64",
+          "description": "The version this message shows (the current one unless asked otherwise)."
+        },
+        "markdown": {
+          "type": "string"
+        },
+        "frontmatterJson": {
+          "type": "string"
+        },
+        "author": {
+          "type": "string",
+          "description": "Author of this version: a user, or agent:\u003cid\u003e."
+        },
+        "origin": {
+          "type": "string"
+        },
+        "createdAtMs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "updatedAtMs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "deletedAtMs": {
+          "type": "string",
+          "format": "int64",
+          "description": "0 when not deleted."
+        }
+      }
+    },
+    "v1NoteAssociation": {
+      "type": "object",
+      "properties": {
+        "noteId": {
+          "type": "string"
+        },
+        "entityType": {
+          "type": "string",
+          "description": "project, agent, session, experiment, trace, memory, task, work_item, intent, ..."
+        },
+        "entityId": {
+          "type": "string"
+        },
+        "createdBy": {
+          "type": "string"
+        },
+        "createdAtMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1NoteLink": {
+      "type": "object",
+      "properties": {
+        "sourceNoteId": {
+          "type": "string"
+        },
+        "targetName": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "description": "wikilink, embed or tag."
+        },
+        "targetNoteId": {
+          "type": "string",
+          "description": "Empty when the target is not a note in the same project."
+        }
+      }
+    },
+    "v1NoteVersion": {
+      "type": "object",
+      "properties": {
+        "noteId": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string",
+          "format": "int64"
+        },
+        "markdown": {
+          "type": "string"
+        },
+        "frontmatterJson": {
+          "type": "string"
+        },
+        "author": {
+          "type": "string"
+        },
+        "createdAtMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1PutRecordResponse": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "$ref": "#/definitions/v1WorkspaceRecord"
+        }
+      }
+    },
+    "v1PutUIStateResponse": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/definitions/v1UIStateValue"
+        }
+      }
+    },
+    "v1RestoreNoteResponse": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "$ref": "#/definitions/v1Note"
+        }
+      }
+    },
+    "v1SaveNoteRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Give id to update a known note; otherwise (project_id, path) identifies\nthe note and a missing one is created."
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string",
+          "description": "Optional; else the frontmatter title, the first heading or the file name."
+        },
+        "markdown": {
+          "type": "string"
+        },
+        "author": {
+          "type": "string"
+        },
+        "expectedVersion": {
+          "type": "string",
+          "format": "int64",
+          "description": "When \u003e 0 the save fails with ABORTED unless this is the current version."
+        }
+      }
+    },
+    "v1SaveNoteResponse": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "$ref": "#/definitions/v1Note"
+        }
+      }
+    },
+    "v1SearchNotesResponse": {
+      "type": "object",
+      "properties": {
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Note"
+          }
+        }
+      }
+    },
+    "v1UIStateValue": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "valueJson": {
+          "type": "string",
+          "description": "Any JSON value."
+        },
+        "updatedAtMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1WorkspaceRecord": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "project, intent, work_item, attention_item or experiment."
+        },
+        "id": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "intentId": {
+          "type": "string"
+        },
+        "workItemId": {
+          "type": "string"
+        },
+        "experimentId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "executionId": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "dataJson": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string",
+          "format": "int64"
+        },
+        "origin": {
+          "type": "string",
+          "description": "live, import:\u003csha256\u003e or archive:\u003cname\u003e."
+        },
+        "createdAtMs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "updatedAtMs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "deletedAtMs": {
+          "type": "string",
+          "format": "int64",
+          "description": "0 when not deleted."
+        }
+      },
+      "description": "WorkspaceRecord is one workspace entity. data_json is the entity as the\nclient defines it (a JSON object); the relationship fields are columns."
+    },
+    "v1WorkspaceRecordVersion": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string",
+          "format": "int64"
+        },
+        "dataJson": {
+          "type": "string"
+        },
+        "deleted": {
+          "type": "boolean"
+        },
+        "changedBy": {
+          "type": "string"
+        },
+        "changedAtMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    }
+  }
+}

@@ -1,6 +1,6 @@
 # One database for Loom
 
-Status: phase 1 done (2026-12-12); phases 2-4 proposed.
+Status: phases 1 and 2 built (2026-12-12); phases 3-4 proposed.
 
 ## Decision
 
@@ -33,31 +33,29 @@ An install with SQLCipher encryption enabled keeps the separate files, because t
 
 On this machine, 448,870 eval runs, 48 evals, 38 eval metrics, 10 tools and 2 tool sources were folded in and checked row by row. `hitl.db` was empty. The schema went from version 14 to 18.
 
-## Phase 2: Desktop entities and notes (proposed)
+## Phase 2: Desktop entities and notes (built)
 
-A new migration adds the tables below. A new `WorkspaceService` and `NotesService` (gRPC plus HTTP gateway routes under `/v1/workspace` and `/v1/notes`) are their only way in.
+Migration 000019 adds the tables below. `WorkspaceService` and `NotesService` (`proto/loom/v1/workspace.proto`; HTTP routes under `/v1/workspace` and `/v1/notes`) are the only way in. The store is `pkg/storage/sqlite/workspace_store.go` and `notes_store.go`, with its types in `pkg/workspace`.
 
 ### Workspace tables
 
-Each row carries `origin`: `live`, `import:<file sha>` or `archive:<name>`.
+- **`installation`**: key/value pairs. `install_id` is taken over from Desktop's `installation.json`, so trace keys stay valid. If an ID already exists, Desktop's is kept as `desktop_install_id`.
+- **`workspace_records`**: one row per project, intent, work item, attention item or experiment.
+  - The entity is stored as Desktop defines it, in `data_json`. Desktop's model therefore isn't duplicated field by field here.
+  - Its relationships are real indexed columns: `project_id`, `intent_id`, `work_item_id`, `experiment_id`, `session_id` and `execution_id`. The webview's `exp-work` map becomes `experiment.work_item_id`.
+  - `origin` says where a row came from: `live`, `import:<sha256>` or `archive:<name>`. That, with the project and experiment columns, keeps experiments separate from live work.
+  - Writes take an expected version, so a stale write is refused instead of overwriting newer data.
+- **`workspace_record_versions`**: every version of every record, including deletes. Append-only. A delete only marks the record and adds a version.
+- **`ui_state`**: (scope, key, value_json). This covers the active project and intent, the workspace root, the canvas layout, every localStorage key and any Desktop file the import doesn't recognise, kept whole.
 
-- **`installation`**: key/value pairs, including `install_id` (taken over from Desktop's `installation.json`, so trace keys stay valid) and `created_at`.
-- **`projects`**: id, name, data_json, created_at, updated_at, deleted_at. Also `project_trace_links`. The active project goes in `ui_state`.
-- **`intents`, `intent_versions` and `acceptance_criteria`**: every version is kept, and versions are never overwritten.
-- **`work_items` and `attention_items`**:
-  - `project_id`, `intent_id` and `session_id` are real columns;
-  - `artifact_ids` and `autonomy_history` become child tables;
-  - `execution_id` takes over from the localStorage `exec-work` map.
-- **`experiments` and `experiment_arms`**: `project_id` and `work_item_id` are real columns, replacing the localStorage `exp-work` map. Evidence files are referenced by path and hash.
-- **`ui_state`**: (scope, key, value_json, updated_at). This covers the canvas layout, the active project, layers, chat drafts and the other localStorage keys worth keeping. Purely visual preferences, such as theme, may stay in the webview.
-
-### Notes: dedicated tables, not graph memory
+### Notes: dedicated tables, not graph memory (built)
 
 - **`notes`**: id, path (unique per project), title, project_id, created_at, updated_at, deleted_at. Deleting a note only sets `deleted_at`.
 - **`note_versions`**: note_id, version, markdown, frontmatter_json, author (a user or an agent ID), created_at. Each save appends a version.
-- **`note_links`**: source_note_id, target_note_id or an unresolved target name, kind (`wikilink`, `embed`, `tag`). Backlinks come from the same table, so links work in both directions.
+- **`note_links`**: source_note_id, target_name, kind (`wikilink`, `embed`, `tag`), and target_note_id once the target resolves. Links resolve the way Obsidian resolves them: by file name, case-insensitive, within the project. A dangling link resolves when its target note appears. Backlinks come from the same table, so links work in both directions.
 - **`note_associations`**: note_id, entity_type (`project`, `agent`, `session`, `experiment`, `trace`, `memory`, `task`) and entity_id.
 - **`notes_fts`**: an FTS5 index over the current version's title and markdown.
+- **Frontmatter**: read from YAML (Obsidian) or JSON (Loom Desktop) blocks.
 - **Obsidian compatibility**:
   - import reads a vault: frontmatter, `[[wikilinks]]`, embeds and tags;
   - export writes `.md` files plus attachments;
@@ -72,12 +70,12 @@ Notes still join the knowledge graph: a note can be associated with graph entiti
 
 ### Moving Desktop's data in
 
-When Desktop first connects to a backend on this version, it sends its JSON files to `WorkspaceService.ImportDesktopState`:
+When Desktop first connects to a backend on this version, it should send its JSON files to `WorkspaceService.ImportDesktopState`:
 - `projects.json`, `work.json`, `intents.json`, `experiments.json`, `canvas-layout.json`, `installation.json`;
 - the knowledge vault's ledger and history;
 - the localStorage keys listed above.
 
-The backend stores them in one transaction, records each file's hash in `_merge_sources` (a repeated import adds nothing), and returns per-entity counts. Desktop removes its own files only after those counts match its own count of what it sent.
+The backend stores them in one transaction, records each file's hash in `_merge_sources` (a repeated import adds nothing), and returns per-entity counts. Desktop removes its own files only after those counts match its own count of what it sent. That client side is the Desktop switch-over step and isn't built yet. The backend side is built and tested.
 
 ## Phase 3: traces (proposed)
 

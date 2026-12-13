@@ -33,6 +33,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/storage"
 	"github.com/teradata-labs/loom/pkg/storage/sqlite"
 	"github.com/teradata-labs/loom/pkg/task"
+	"github.com/teradata-labs/loom/pkg/workspace"
 )
 
 // SQLiteBackend implements StorageBackend by wrapping existing SQLite stores.
@@ -53,7 +54,8 @@ type SQLiteBackend struct {
 	eventLogStore       eventlog.EventLogStore
 	eventLogDB          *sql.DB // owned connection for event log store; closed in Close()
 	feedStore           feed.Store
-	feedDB              *sql.DB // owned connection for feed store; closed in Close()
+	feedDB              *sql.DB                // owned connection for feed store; closed in Close()
+	workspaceStore      *sqlite.WorkspaceStore // workspace records, UI state, notes; owns its connection
 	migrator            *sqlite.Migrator
 	migratorDB          *sql.DB // owned connection backing migrator; closed in Close()
 	dbPath              string
@@ -235,6 +237,25 @@ func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Trac
 	}
 	feedStore := sqlite.NewFeedStore(feedDB)
 
+	// Create workspace store (Desktop data and notes; same DB path, separate connection).
+	workspaceDB, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, errors.Join(
+			fmt.Errorf("failed to open DB for workspace store: %w", err),
+			feedDB.Close(),
+			eventLogDB.Close(),
+			decisionDB.Close(),
+			checkpointDB.Close(),
+			taskDB.Close(),
+			graphMemDB.Close(),
+			migratorDB.Close(),
+			sessionStore.Close(),
+			artifactStore.Close(),
+			humanStore.Close(),
+		)
+	}
+	workspaceStore := sqlite.NewWorkspaceStore(workspaceDB, tracer)
+
 	return &SQLiteBackend{
 		sessionStore:        sessionStore,
 		artifactStore:       artifactStore,
@@ -251,6 +272,7 @@ func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Trac
 		eventLogDB:          eventLogDB,
 		feedStore:           feedStore,
 		feedDB:              feedDB,
+		workspaceStore:      workspaceStore,
 		migrator:            migrator,
 		migratorDB:          migratorDB,
 		dbPath:              dbPath,
@@ -330,6 +352,12 @@ func (b *SQLiteBackend) Ping(ctx context.Context) error {
 func (b *SQLiteBackend) Close() error {
 	var firstErr error
 
+	if b.workspaceStore != nil {
+		if err := b.workspaceStore.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("workspace store close: %w", err)
+		}
+	}
+
 	if err := b.sessionStore.Close(); err != nil && firstErr == nil {
 		firstErr = fmt.Errorf("session store close: %w", err)
 	}
@@ -386,6 +414,14 @@ func (b *SQLiteBackend) DecisionShadowStore() decision.ShadowStore {
 // GraphMemoryStore implements GraphMemoryProvider.
 func (b *SQLiteBackend) GraphMemoryStore() memory.GraphMemoryStore {
 	return b.graphMemoryStore
+}
+
+// WorkspaceStore implements WorkspaceStoreProvider.
+func (b *SQLiteBackend) WorkspaceStore() workspace.Store {
+	if b.workspaceStore == nil {
+		return nil
+	}
+	return b.workspaceStore
 }
 
 // TaskStore implements TaskStoreProvider.

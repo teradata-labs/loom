@@ -30,6 +30,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/memory"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/task"
+	"github.com/teradata-labs/loom/pkg/workspace"
 )
 
 // MigrationInspector is an optional interface that StorageBackend implementations
@@ -91,6 +92,14 @@ type GraphMemoryProvider interface {
 type DecisionShadowProvider interface {
 	// DecisionShadowStore returns the shadow store, or nil if not available.
 	DecisionShadowStore() decision.ShadowStore
+}
+
+// WorkspaceStoreProvider is an optional interface for backends that keep
+// workspace data (Loom Desktop's records, UI state, notes) in the Loom
+// database. Only the SQLite backend provides it today.
+type WorkspaceStoreProvider interface {
+	// WorkspaceStore returns the workspace store, or nil if not available.
+	WorkspaceStore() workspace.Store
 }
 
 // TaskStoreProvider is an optional interface that StorageBackend implementations

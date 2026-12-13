@@ -1,0 +1,9 @@
+DROP TABLE IF EXISTS notes_fts;
+DROP TABLE IF EXISTS note_associations;
+DROP TABLE IF EXISTS note_links;
+DROP TABLE IF EXISTS note_versions;
+DROP TABLE IF EXISTS notes;
+DROP TABLE IF EXISTS ui_state;
+DROP TABLE IF EXISTS workspace_record_versions;
+DROP TABLE IF EXISTS workspace_records;
+DROP TABLE IF EXISTS installation;

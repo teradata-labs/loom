@@ -2930,6 +2930,18 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Task service registered")
 	}
 
+	// Register WorkspaceService and NotesService: Loom Desktop's projects,
+	// intents, work items, experiments, UI state and notes, kept in the Loom
+	// database (SQLite backend). Clients reach that data only through these.
+	if wsp, ok := storageBackend.(backend.WorkspaceStoreProvider); ok {
+		if ws := wsp.WorkspaceStore(); ws != nil {
+			workspaceService, notesService := server.NewWorkspaceServices(ws, logger.Named("workspace"))
+			loomv1.RegisterWorkspaceServiceServer(grpcServer, workspaceService)
+			loomv1.RegisterNotesServiceServer(grpcServer, notesService)
+			logger.Info("Workspace and notes services registered")
+		}
+	}
+
 	// Register FeedService for the durable project event log.
 	if feedLedger != nil {
 		feedService := server.NewFeedServiceImpl(feedLedger, logger)

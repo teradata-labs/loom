@@ -238,6 +238,14 @@ func (h *HTTPServer) newGatewayHandler(ctx context.Context) (http.Handler, error
 	if err := loomv1.RegisterSkillsImportServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
 		return nil, fmt.Errorf("failed to register skills gateway: %w", err)
 	}
+	// Workspace and notes data (registered in cmd_serve.go on the SQLite
+	// backend; elsewhere the gateway answers Unimplemented).
+	if err := loomv1.RegisterWorkspaceServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
+		return nil, fmt.Errorf("failed to register workspace gateway: %w", err)
+	}
+	if err := loomv1.RegisterNotesServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
+		return nil, fmt.Errorf("failed to register notes gateway: %w", err)
+	}
 
 	var trajectories http.Handler
 	if h.trajectoriesEnabled {
