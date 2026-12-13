@@ -195,6 +195,86 @@ func TestWorkspaceStore_ImportDesktopState(t *testing.T) {
 	assert.Len(t, hist, 1, "a repeated import adds no versions")
 }
 
+func TestWorkspaceStore_DesktopImportPreservesEditsAndDeletes(t *testing.T) {
+	s, ctx := newWorkspaceTestStore(t)
+	files, ls := desktopFiles()
+	first, err := s.ImportDesktopState(ctx, files, ls)
+	require.NoError(t, err)
+
+	w, err := s.GetRecord(ctx, workspace.KindWorkItem, "w1")
+	require.NoError(t, err)
+	w.Title, w.DataJSON = "Edited", `{"id":"w1","title":"Edited"}`
+	edited, err := s.PutRecord(ctx, w, 1, "user")
+	require.NoError(t, err)
+	deleted, err := s.DeleteRecord(ctx, workspace.KindProject, "p1", "user")
+	require.NoError(t, err)
+	_, err = s.PutUIState(ctx, &workspace.UIState{Scope: "workspace", Key: "root", ValueJSON: `"new root"`})
+	require.NoError(t, err)
+
+	// The first startup after upgrading has no client marker. Only a draft changed.
+	ls["chat-draft"] = "new draft"
+	restart, err := s.ImportDesktopState(ctx, files, ls)
+	require.NoError(t, err)
+	require.NotEqual(t, first.SourceSHA256, restart.SourceSHA256)
+	assert.Equal(t, 1, restart.Counts["work_item_skipped_existing"])
+	assert.Equal(t, 1, restart.Counts["project_skipped_deleted"])
+	assert.Equal(t, 1, restart.Counts["intent_unchanged"])
+	assert.Zero(t, restart.Counts["ui_state"])
+	assert.Equal(t, first.Counts["ui_state"], restart.Counts["ui_state_skipped_existing"])
+	got, err := s.GetRecord(ctx, w.Kind, w.ID)
+	require.NoError(t, err)
+	assert.Equal(t, edited, got)
+	ui, err := s.ListUIState(ctx, "workspace")
+	require.NoError(t, err)
+	require.Len(t, ui, 1)
+	assert.Equal(t, `"new root"`, ui[0].ValueJSON)
+
+	// A changed file can introduce a new ID alongside a previously deleted one.
+	files["projects.json"] = []byte(`{"projects":[{"id":"p1","name":"Stale"},{"id":"p2","name":"New"}]}`)
+	ls["new-key"] = "first value"
+	changed, err := s.ImportDesktopState(ctx, files, ls)
+	require.NoError(t, err)
+	assert.Equal(t, 1, changed.Counts["ui_state"])
+	assert.Equal(t, 1, changed.Counts["project"])
+	assert.Equal(t, 1, changed.Counts["project_skipped_deleted"])
+	p, err := s.GetRecord(ctx, workspace.KindProject, "p2")
+	require.NoError(t, err)
+	assert.Equal(t, "New", p.Title)
+	assert.EqualValues(t, 1, p.Version)
+	for _, want := range []*workspace.Record{edited, deleted} {
+		got, err := s.GetRecord(ctx, want.Kind, want.ID)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+		history, err := s.RecordHistory(ctx, want.Kind, want.ID)
+		require.NoError(t, err)
+		assert.Len(t, history, 2)
+	}
+	again, err := s.ImportDesktopState(ctx, files, ls)
+	require.NoError(t, err)
+	assert.True(t, again.AlreadyImported)
+	assert.Equal(t, changed.Counts, again.Counts)
+}
+
+func TestWorkspaceStore_FirstDesktopImportIntoPopulatedBackend(t *testing.T) {
+	s, ctx := newWorkspaceTestStore(t)
+	live, err := s.PutRecord(ctx, &workspace.Record{
+		Kind: workspace.KindProject, ID: "shared", Title: "Live", DataJSON: `{"id":"shared","name":"Live"}`,
+	}, 0, "user")
+	require.NoError(t, err)
+	files := map[string][]byte{
+		"projects.json": []byte(`{"projects":[{"id":"shared","name":"Stale"},{"id":"new","name":"New"}]}`),
+		"work.json":     []byte(`[{"id":"shared","title":"Different kind"}]`),
+	}
+	res, err := s.ImportDesktopState(ctx, files, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Counts["project_skipped_existing"])
+	assert.Equal(t, 1, res.Counts["project"])
+	assert.Equal(t, 1, res.Counts["work_item"])
+	got, err := s.GetRecord(ctx, live.Kind, live.ID)
+	require.NoError(t, err)
+	assert.Equal(t, live, got)
+}
+
 func TestWorkspaceStore_ImportDesktopStateRejectsBrokenFile(t *testing.T) {
 	s, ctx := newWorkspaceTestStore(t)
 	_, err := s.ImportDesktopState(ctx, map[string][]byte{"work.json": []byte(`[{"title":"no id"}]`)}, nil)

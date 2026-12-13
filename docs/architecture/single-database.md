@@ -73,7 +73,9 @@ When Desktop first connects to a backend on this version, it should send its JSO
 - the knowledge vault's ledger and history;
 - the localStorage keys listed above.
 
-The backend stores them in one transaction, records each file's hash in `_merge_sources` (a repeated import adds nothing), and returns per-entity counts. Desktop removes its own files only after those counts match its own count of what it sent. That client side is the Desktop switch-over step and isn't built yet. The backend side is built and tested.
+The backend processes the snapshot in one transaction. It records a single hash of the files and localStorage in `_merge_sources`. An exact retry returns the original counts with `already_imported` set. A different hash does not establish which records are newer. Legacy snapshots lack a backend base version, so the importer inserts only missing `(kind, id)` pairs and missing UI state keys. Normal versioned writes remain available for edits.
+
+The count for each record kind covers new rows. Suffixes distinguish identical rows (`_unchanged`), conflicting live rows (`_skipped_existing`) and soft deletes (`_skipped_deleted`). Existing UI keys count as `ui_state_skipped_existing`. Desktop should retain the source files for reconciliation when values were skipped. A populated database alone does not establish that this snapshot was processed.
 
 ## Phase 3: traces (built)
 

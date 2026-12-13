@@ -171,14 +171,21 @@ func (s *WorkspaceStore) PutRecord(ctx context.Context, r *workspace.Record, exp
 	var out *workspace.Record
 	err := withTx(ctx, s.db, func(tx *sql.Tx) error {
 		var err error
-		out, _, err = s.putRecordTx(ctx, tx, r, expectedVersion, changedBy)
+		out, _, err = s.putRecordTx(ctx, tx, r, expectedVersion, changedBy, upsertRecord)
 		return err
 	})
 	return out, err
 }
 
+type recordWriteMode int
+
+const (
+	upsertRecord recordWriteMode = iota
+	insertMissingRecord
+)
+
 // putRecordTx reports whether it wrote anything.
-func (s *WorkspaceStore) putRecordTx(ctx context.Context, tx *sql.Tx, r *workspace.Record, expectedVersion int64, changedBy string) (*workspace.Record, bool, error) {
+func (s *WorkspaceStore) putRecordTx(ctx context.Context, tx *sql.Tx, r *workspace.Record, expectedVersion int64, changedBy string, mode recordWriteMode) (*workspace.Record, bool, error) {
 	now := s.ts()
 	cur, err := getRecordTx(ctx, tx, r.Kind, r.ID)
 	switch {
@@ -202,6 +209,10 @@ func (s *WorkspaceStore) putRecordTx(ctx context.Context, tx *sql.Tx, r *workspa
 		}
 	case err != nil:
 		return nil, false, err
+	case mode == insertMissingRecord:
+		// Legacy snapshots have no backend base version. Even version 1 may
+		// belong to a different client. A soft delete also owns its ID.
+		return cur, false, nil
 	default:
 		if expectedVersion > 0 && expectedVersion != cur.Version {
 			return nil, false, fmt.Errorf("%w: %s %s is at version %d, not %d", workspace.ErrVersionConflict, r.Kind, r.ID, cur.Version, expectedVersion)
@@ -451,9 +462,9 @@ func desktopStateSHA(files map[string][]byte, localStorage map[string]string) st
 }
 
 // ImportDesktopState stores Loom Desktop's local files and localStorage in
-// one transaction. Importing the same content again changes nothing. A record
-// that already exists with other content gets the imported content as a new
-// version, so both stay in its history. Desktop's install_id becomes this
+// one transaction. Only missing records and UI keys are inserted, even when
+// changes to localStorage or files produce a new snapshot hash. Existing
+// records retain their history and deletion state. Desktop's install_id becomes this
 // installation's identity unless one is already set, in which case it is kept
 // as desktop_install_id.
 func (s *WorkspaceStore) ImportDesktopState(ctx context.Context, files map[string][]byte, localStorage map[string]string) (*workspace.ImportResult, error) {
@@ -476,24 +487,37 @@ func (s *WorkspaceStore) ImportDesktopState(ctx context.Context, files map[strin
 		}
 		for _, r := range parsed.Records {
 			r.Origin = "import:" + sum
-			_, wrote, err := s.putRecordTx(ctx, tx, r, 0, "import:desktop")
+			cur, wrote, err := s.putRecordTx(ctx, tx, r, 0, "import:desktop", insertMissingRecord)
 			if err != nil {
 				return fmt.Errorf("%s %s: %w", r.Kind, r.ID, err)
 			}
-			if wrote {
+			switch {
+			case wrote:
 				res.Counts[r.Kind]++
-			} else {
+			case cur.DeletedAt != nil:
+				res.Counts[r.Kind+"_skipped_deleted"]++
+			case sameRecordContent(cur, r):
 				res.Counts[r.Kind+"_unchanged"]++
+			default:
+				res.Counts[r.Kind+"_skipped_existing"]++
 			}
 		}
 		now := s.ts()
 		for _, u := range parsed.UIState {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO ui_state(scope, key, value_json, updated_at) VALUES (?,?,?,?)
-				ON CONFLICT(scope, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-				u.Scope, u.Key, u.ValueJSON, now); err != nil {
+			result, err := tx.ExecContext(ctx, `INSERT INTO ui_state(scope, key, value_json, updated_at) VALUES (?,?,?,?)
+				ON CONFLICT(scope, key) DO NOTHING`, u.Scope, u.Key, u.ValueJSON, now)
+			if err != nil {
 				return err
 			}
-			res.Counts["ui_state"]++
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				res.Counts["ui_state_skipped_existing"]++
+			} else {
+				res.Counts["ui_state"]++
+			}
 		}
 		if parsed.InstallID != "" {
 			var existing string
