@@ -1,6 +1,8 @@
 module github.com/teradata-labs/loom
 
-go 1.26.12
+go 1.26.7
+
+toolchain go1.26.12
 
 require (
 	github.com/google/uuid v1.6.0
