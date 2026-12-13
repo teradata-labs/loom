@@ -3521,8 +3521,6 @@ func (s *MultiAgentServer) GetSession(ctx context.Context, req *loomv1.GetSessio
 
 	// Try to find the session in any agent
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	for _, ag := range s.agents {
 		session, ok := ag.GetSession(req.SessionId)
 		if ok {
@@ -3530,12 +3528,49 @@ func (s *MultiAgentServer) GetSession(ctx context.Context, req *loomv1.GetSessio
 			if !s.sessionAccessibleBy(callerUserID, session) {
 				continue
 			}
+			s.mu.RUnlock()
 			return ConvertSession(session), nil
 		}
+	}
+	s.mu.RUnlock()
+
+	// A session no agent has loaded (every earlier session after a restart)
+	// is still the caller's: read it from the store.
+	if stored := s.loadPersistedSession(ctx, callerUserID, req.SessionId); stored != nil {
+		return ConvertSession(stored), nil
 	}
 
 	return nil, status.Error(codes.NotFound, "session not found")
 }
+
+// loadPersistedSession returns the caller's stored session, or nil when the
+// store has none the caller may read. The store's load is scoped to the
+// caller and the server's owner rule is applied on top, so a session of
+// another user, a missing one and a failed load all read the same: nil.
+func (s *MultiAgentServer) loadPersistedSession(ctx context.Context, callerUserID, sessionID string) *agent.Session {
+	if s.sessionStore == nil {
+		return nil
+	}
+	stored, err := s.sessionStore.LoadSession(ctx, sessionID)
+	if err != nil || stored == nil {
+		if err != nil && !errors.Is(err, agent.ErrSessionNotFound) && s.logger != nil {
+			s.logger.Warn("could not read a persisted session", zap.String("session_id", sessionID), zap.Error(err))
+		}
+		return nil
+	}
+	if !s.sessionAccessibleBy(callerUserID, stored) {
+		return nil
+	}
+	return stored
+}
+
+// sessionSummaryLister is the optional store capability ListSessions uses to
+// include persisted sessions that no agent has loaded.
+type sessionSummaryLister interface {
+	ListSessionSummaries(ctx context.Context) ([]agent.SessionSummary, error)
+}
+
+var _ sessionSummaryLister = (*agent.SessionStore)(nil)
 
 // ListSessions lists all sessions across all agents.
 func (s *MultiAgentServer) ListSessions(ctx context.Context, req *loomv1.ListSessionsRequest) (*loomv1.ListSessionsResponse, error) {
@@ -3562,8 +3597,41 @@ func (s *MultiAgentServer) ListSessions(ctx context.Context, req *loomv1.ListSes
 	s.mu.RUnlock()
 
 	allSessions := make([]*loomv1.Session, 0, len(memSessions))
+	inMemory := make(map[string]bool, len(memSessions))
 	for _, sess := range memSessions {
+		inMemory[sess.ID] = true
 		allSessions = append(allSessions, convertSession(sess, enrichDisk))
+	}
+
+	// Persisted sessions that no agent has loaded: after a restart that is
+	// every earlier session. The store lists the caller's own; the server's
+	// owner rule is applied on top.
+	if lister, ok := s.sessionStore.(sessionSummaryLister); ok {
+		summaries, err := lister.ListSessionSummaries(ctx)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to list persisted sessions: %v", err)
+		}
+		for _, sum := range summaries {
+			if inMemory[sum.ID] || !s.ownerAccessibleBy(callerUserID, sum.UserID) {
+				continue
+			}
+			p := &loomv1.Session{
+				Id:                sum.ID,
+				Name:              sum.Name,
+				CreatedAt:         sum.CreatedAt.Unix(),
+				UpdatedAt:         sum.UpdatedAt.Unix(),
+				State:             "active",
+				TotalCostUsd:      knownCostUSD(sum.TotalCostUSD),
+				ConversationCount: sum.MessageCount,
+				AgentId:           sum.AgentID,
+				AgentName:         sum.AgentID,
+				StartedAt:         sum.CreatedAt.UTC().Format(time.RFC3339),
+			}
+			if enrichDisk {
+				mergeArtifactMetadataIntoProto(p, sum.ID)
+			}
+			allSessions = append(allSessions, p)
+		}
 	}
 
 	filtered := filterListSessions(allSessions, req)
@@ -3663,32 +3731,39 @@ func (s *MultiAgentServer) GetConversationHistory(ctx context.Context, req *loom
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	found := false
 	for _, ag := range s.agents {
 		session, ok := ag.GetSession(req.SessionId)
-		if ok {
-			if !s.sessionAccessibleBy(callerUserID, session) {
-				continue
-			}
-			// Reload messages from database to ensure IDs are populated
-			// (in-memory messages don't have database IDs until reloaded)
-			messages, err := s.sessionStore.LoadMessages(ctx, req.SessionId)
-			if err != nil {
-				return nil, status.Errorf(codes.Internal, "failed to load messages: %v", err)
-			}
-
-			protoMessages := make([]*loomv1.Message, len(messages))
-			for i, msg := range messages {
-				protoMessages[i] = ConvertMessage(&msg)
-			}
-
-			return &loomv1.ConversationHistory{
-				SessionId: req.SessionId,
-				Messages:  protoMessages,
-			}, nil
+		if ok && s.sessionAccessibleBy(callerUserID, session) {
+			found = true
+			break
 		}
 	}
+	// A session no agent has loaded is read from the store, under the same
+	// owner rule (see loadPersistedSession).
+	if !found && s.loadPersistedSession(ctx, callerUserID, req.SessionId) != nil {
+		found = true
+	}
+	if !found {
+		return nil, status.Error(codes.NotFound, "session not found")
+	}
 
-	return nil, status.Error(codes.NotFound, "session not found")
+	// Load messages from the database so their IDs are populated
+	// (in-memory messages have no database IDs until reloaded).
+	messages, err := s.sessionStore.LoadMessages(ctx, req.SessionId)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to load messages: %v", err)
+	}
+
+	protoMessages := make([]*loomv1.Message, len(messages))
+	for i, msg := range messages {
+		protoMessages[i] = ConvertMessage(&msg)
+	}
+
+	return &loomv1.ConversationHistory{
+		SessionId: req.SessionId,
+		Messages:  protoMessages,
+	}, nil
 }
 
 // ListTools lists all registered tools from the default agent.

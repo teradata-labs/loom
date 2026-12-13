@@ -1785,6 +1785,64 @@ func (s *SessionStore) ListSessions(ctx context.Context) ([]string, error) {
 	return sessionIDs, nil
 }
 
+// SessionSummary is one persisted session without its messages: what a
+// session list shows.
+type SessionSummary struct {
+	ID           string
+	Name         string
+	AgentID      string
+	UserID       string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	TotalCostUSD float64
+	MessageCount int32
+}
+
+// ListSessionSummaries returns the caller's persisted sessions, newest first,
+// in one query and without loading any message. It lets a server list
+// sessions that are stored but not loaded into an agent's memory, such as
+// every earlier session after a restart.
+func (s *SessionStore) ListSessionSummaries(ctx context.Context) ([]SessionSummary, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "session_store.list_session_summaries")
+	defer s.tracer.EndSpan(span)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	owner := storeUserID(ctx)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT s.id, COALESCE(s.name, ''), COALESCE(s.agent_id, ''), s.created_at, s.updated_at,
+		       COALESCE(s.total_cost_usd, 0),
+		       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+		FROM sessions s
+		WHERE s.user_id = ?
+		ORDER BY s.updated_at DESC, s.id`, owner)
+	if err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("failed to query session summaries: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []SessionSummary
+	for rows.Next() {
+		sum := SessionSummary{UserID: owner}
+		var createdAt, updatedAt int64
+		if err := rows.Scan(&sum.ID, &sum.Name, &sum.AgentID, &createdAt, &updatedAt, &sum.TotalCostUSD, &sum.MessageCount); err != nil {
+			span.RecordError(err)
+			return nil, fmt.Errorf("failed to scan session summary: %w", err)
+		}
+		sum.CreatedAt = time.Unix(createdAt, 0)
+		sum.UpdatedAt = time.Unix(updatedAt, 0)
+		out = append(out, sum)
+	}
+	if err := rows.Err(); err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("error iterating session summaries: %w", err)
+	}
+	span.SetAttribute("session_count", fmt.Sprintf("%d", len(out)))
+	return out, nil
+}
+
 // FoldMessages writes summary version n (snapshot_type='fold', content = JSON
 // {"n","text"}) and sets the region's folded flags in ONE transaction (HLD
 // §5.4.6) — never a fold that evaporates on reload.
