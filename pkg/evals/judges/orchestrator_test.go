@@ -79,6 +79,35 @@ func TestOrchestrator_Evaluate_EmptyJudges(t *testing.T) {
 	assert.Contains(t, err.Error(), "no judges found")
 }
 
+func TestOrchestrator_UnavailableAgentContributesNoScore(t *testing.T) {
+	orch := NewOrchestrator(nil)
+	unavailable, err := NewAgentJudge(createMockAgent(), &loomv1.JudgeConfig{
+		Id: "agent", Name: "Agent", Weight: 100,
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, orch.registry.Register(unavailable))
+	req := &loomv1.EvaluateRequest{
+		Context:       &loomv1.EvaluationContext{Prompt: "prompt", Response: "response"},
+		JudgeIds:      []string{"agent"},
+		ExecutionMode: loomv1.ExecutionMode_EXECUTION_MODE_SYNCHRONOUS,
+		Aggregation:   loomv1.AggregationStrategy_AGGREGATION_STRATEGY_WEIGHTED_AVERAGE,
+	}
+	result, err := orch.Evaluate(t.Context(), req)
+	require.ErrorIs(t, err, ErrAgentJudgeUnavailable)
+	require.Nil(t, result)
+
+	scored := &testJudge{id: "scored", name: "Scored", weight: 1,
+		verdict: &loomv1.JudgeResult{JudgeId: "scored", Verdict: "PASS", OverallScore: 92},
+	}
+	require.NoError(t, orch.registry.Register(scored))
+	req.JudgeIds = append(req.JudgeIds, scored.id)
+	result, err = orch.Evaluate(t.Context(), req)
+	require.NoError(t, err)
+	require.Len(t, result.Verdicts, 1)
+	require.Equal(t, "scored", result.Verdicts[0].JudgeId)
+	require.Equal(t, 92.0, result.FinalScore)
+}
+
 func TestOrchestrator_Evaluate_Synchronous(t *testing.T) {
 	// Create orchestrator with registry
 	orch := NewOrchestrator(nil)
@@ -1021,18 +1050,14 @@ func TestOrchestrator_HawkExport_ExportToHawkTrue(t *testing.T) {
 	defer mockServer.Close()
 
 	// Create Hawk exporter
-	exporter, err := observability.NewLLMJudgeExporter(&observability.HawkJudgeExporterConfig{
+	exporter := observability.NewHawkJudgeExporter(&observability.HawkJudgeExporterConfig{
 		Endpoint:      mockServer.URL,
 		APIKey:        "test-api-key",
 		BatchSize:     10,
 		FlushInterval: 100 * time.Millisecond,
 		BufferSize:    50,
 	})
-	if err != nil && err.Error() == "hawk judge exporter not compiled in (rebuild with -tags hawk)" {
-		t.Skip("Hawk not compiled in - skipping test")
-	}
-	require.NoError(t, err)
-	ctx := context.Background()
+	ctx := t.Context()
 	exporter.Start(ctx)
 	defer func() { _ = exporter.Stop(ctx) }()
 
@@ -1108,18 +1133,14 @@ func TestOrchestrator_HawkExport_ExportToHawkFalse(t *testing.T) {
 	defer mockServer.Close()
 
 	// Create Hawk exporter
-	exporter, err := observability.NewLLMJudgeExporter(&observability.HawkJudgeExporterConfig{
+	exporter := observability.NewHawkJudgeExporter(&observability.HawkJudgeExporterConfig{
 		Endpoint:      mockServer.URL,
 		APIKey:        "test-api-key",
 		BatchSize:     10,
 		FlushInterval: 100 * time.Millisecond,
 		BufferSize:    50,
 	})
-	if err != nil && err.Error() == "hawk judge exporter not compiled in (rebuild with -tags hawk)" {
-		t.Skip("Hawk not compiled in - skipping test")
-	}
-	require.NoError(t, err)
-	ctx := context.Background()
+	ctx := t.Context()
 	exporter.Start(ctx)
 	defer func() { _ = exporter.Stop(ctx) }()
 
