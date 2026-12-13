@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	cryptotls "crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -289,6 +291,9 @@ func serveAgentConfig(cfg *loomv1.AgentConfig, tracing bool) *agent.Config {
 // Returns nil if tool permissions are not configured.
 func createPermissionChecker(config *Config, logger *zap.Logger) *shuttle.PermissionChecker {
 	if config.Tools.Permissions.YOLO || config.Tools.Permissions.RequireApproval || len(config.Tools.Permissions.AllowedTools) > 0 || len(config.Tools.Permissions.DisabledTools) > 0 {
+		if config.Tools.Permissions.RequireApproval && !config.Tools.Permissions.YOLO {
+			logger.Warn("Interactive tool approval is unavailable. Only allowlisted tools can run, regardless of default_action")
+		}
 		logger.Info("Tool permissions configuration",
 			zap.Bool("yolo", config.Tools.Permissions.YOLO),
 			zap.Bool("require_approval", config.Tools.Permissions.RequireApproval),
@@ -1607,6 +1612,13 @@ func runServe(cmd *cobra.Command, args []string) {
 	// gap during initial diagnosis.
 	zap.ReplaceGlobals(logger)
 
+	host := config.Server.bindHost()
+	if !config.Server.Auth.Enabled {
+		logger.Warn("Authentication disabled. Local single-user mode trusts callers on this machine", zap.String("host", host))
+	} else if !isLoopbackHost(host) {
+		logger.Warn("Listening beyond loopback with TLS and required JWT authentication", zap.String("host", host))
+	}
+
 	// The scheduler registry's logger must be installed BEFORE any agent or
 	// LLM client is constructed: scopes are created lazily at client build
 	// time, and Registry.SetLogger only affects schedulers created after the
@@ -2740,9 +2752,10 @@ func runServe(cmd *cobra.Command, args []string) {
 		switch config.Server.TLS.Mode {
 		case "manual":
 			tlsConfig.Manual = &loomv1.ManualTLSConfig{
-				CertFile: config.Server.TLS.Manual.CertFile,
-				KeyFile:  config.Server.TLS.Manual.KeyFile,
-				CaFile:   config.Server.TLS.Manual.CAFile,
+				CertFile:          config.Server.TLS.Manual.CertFile,
+				KeyFile:           config.Server.TLS.Manual.KeyFile,
+				CaFile:            config.Server.TLS.Manual.CAFile,
+				RequireClientCert: config.Server.TLS.Manual.RequireClientCert,
 			}
 			logger.Info("  Manual TLS configuration",
 				zap.String("cert", config.Server.TLS.Manual.CertFile),
@@ -3574,11 +3587,11 @@ func runServe(cmd *cobra.Command, args []string) {
 	// Always set server config so GetServerConfig RPC returns network info.
 	// The TUI "Browse Apps" command uses Network.HttpAddress to build app URLs.
 	{
-		grpcAddr := fmt.Sprintf("%s:%d", config.Server.Host, config.Server.Port)
+		grpcAddr := net.JoinHostPort(host, strconv.Itoa(config.Server.Port))
 		httpAddr := ""
 		httpEnabled := config.Server.HTTPPort > 0
 		if httpEnabled {
-			httpAddr = fmt.Sprintf("%s:%d", config.Server.Host, config.Server.HTTPPort)
+			httpAddr = net.JoinHostPort(host, strconv.Itoa(config.Server.HTTPPort))
 		}
 		loomService.SetServerConfig(&loomv1.ServerConfig{
 			Name: "looms",
@@ -3602,9 +3615,10 @@ func runServe(cmd *cobra.Command, args []string) {
 		switch config.Server.TLS.Mode {
 		case "manual":
 			tlsProtoConfig.Manual = &loomv1.ManualTLSConfig{
-				CertFile: config.Server.TLS.Manual.CertFile,
-				KeyFile:  config.Server.TLS.Manual.KeyFile,
-				CaFile:   config.Server.TLS.Manual.CAFile,
+				CertFile:          config.Server.TLS.Manual.CertFile,
+				KeyFile:           config.Server.TLS.Manual.KeyFile,
+				CaFile:            config.Server.TLS.Manual.CAFile,
+				RequireClientCert: config.Server.TLS.Manual.RequireClientCert,
 			}
 		case "letsencrypt":
 			tlsProtoConfig.Letsencrypt = &loomv1.LetsEncryptConfig{
@@ -4063,7 +4077,7 @@ func runServe(cmd *cobra.Command, args []string) {
 	}
 
 	// Start server
-	addr := fmt.Sprintf("%s:%d", config.Server.Host, config.Server.Port)
+	addr := net.JoinHostPort(host, strconv.Itoa(config.Server.Port))
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		logger.Fatal("Failed to listen", zap.String("address", addr), zap.Error(err))
@@ -4078,7 +4092,7 @@ func runServe(cmd *cobra.Command, args []string) {
 	// Start HTTP server with SSE support (if enabled)
 	var httpSrv *server.HTTPServer
 	if config.Server.HTTPPort > 0 {
-		httpAddr := fmt.Sprintf("%s:%d", config.Server.Host, config.Server.HTTPPort)
+		httpAddr := net.JoinHostPort(host, strconv.Itoa(config.Server.HTTPPort))
 
 		// Convert config CORS settings to server CORS config
 		corsConfig := server.CORSConfig{
@@ -4160,10 +4174,20 @@ func runServe(cmd *cobra.Command, args []string) {
 		} else {
 			logger.Info("HITL HTTP responses disabled; configure LOOM_HITL_HTTP_OPERATORS to opt in")
 		}
+		scheme := "http"
 		if tlsManager != nil {
-			clientTLS, err := tlsManager.GatewayClientTLSConfig(config.Server.Host)
+			scheme = "https"
+			httpSrv.SetTLSConfig(tlsManager.TLSConfig())
+			clientTLS, err := tlsManager.GatewayClientTLSConfig(host)
 			if err != nil {
 				logger.Fatal("failed to configure gateway TLS", zap.Error(err))
+			}
+			if manual := config.Server.TLS.Manual; manual.RequireClientCert {
+				pair, err := cryptotls.LoadX509KeyPair(manual.GatewayClientCertFile, manual.GatewayClientKeyFile)
+				if err != nil {
+					logger.Fatal("failed to load gateway client credentials", zap.Error(err))
+				}
+				clientTLS.Certificates = []cryptotls.Certificate{pair}
 			}
 			httpSrv.SetGatewayTransportCredentials(credentials.NewTLS(clientTLS))
 		}
@@ -4172,7 +4196,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
 			httpSrv.SetAppHTMLProvider(uiRegistry)
 			logger.Info("UI apps available via HTTP",
-				zap.String("url", fmt.Sprintf("http://%s/apps/", httpAddr)))
+				zap.String("url", fmt.Sprintf("%s://%s/apps/", scheme, httpAddr)))
 		}
 
 		go func() {
@@ -4185,8 +4209,8 @@ func runServe(cmd *cobra.Command, args []string) {
 		// Wait a moment for HTTP server to start
 		time.Sleep(100 * time.Millisecond)
 		logger.Info("HTTP/REST+SSE endpoints available",
-			zap.String("sse_endpoint", fmt.Sprintf("http://%s/v1/weave:stream", httpAddr)),
-			zap.String("health_endpoint", fmt.Sprintf("http://%s/health", httpAddr)))
+			zap.String("sse_endpoint", fmt.Sprintf("%s://%s/v1/weave:stream", scheme, httpAddr)),
+			zap.String("health_endpoint", fmt.Sprintf("%s://%s/health", scheme, httpAddr)))
 	}
 
 	// Start soft-delete cleanup goroutine if storage supports it (PostgreSQL)

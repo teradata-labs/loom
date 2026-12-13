@@ -92,13 +92,14 @@ func TestPermissionChecker_Advertisable(t *testing.T) {
 	assert.True(t, open.Advertisable("anything"), "unlisted tool advertised when approval not required")
 	assert.False(t, open.Advertisable("shell_execute"), "disabled tool hidden even when approval not required")
 
-	// default_action=allow: unlisted tools are advertised even with approval on.
+	// A timeout default cannot grant approval without a prompt.
 	defAllow := NewPermissionChecker(PermissionConfig{
 		RequireApproval: true,
 		DefaultAction:   "allow",
 		DisabledTools:   []string{"shell_execute"},
 	})
-	assert.True(t, defAllow.Advertisable("unlisted_tool"), "unlisted advertised when default action is allow")
+	assert.False(t, defAllow.Advertisable("unlisted_tool"))
+	require.ErrorContains(t, defAllow.CheckPermission(t.Context(), "unlisted_tool", nil), "requires user approval")
 	assert.False(t, defAllow.Advertisable("shell_execute"), "disabled still hidden under default allow")
 
 	// YOLO advertises everything, including disabled.

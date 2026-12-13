@@ -141,14 +141,23 @@ func (a *Authenticator) ValidateToken(raw string) (jwt.MapClaims, error) {
 // for RLS). When the token is missing and auth is optional, ctx is returned
 // unchanged so the legacy x-user-id path applies.
 func (a *Authenticator) authenticate(ctx context.Context) (context.Context, error) {
-	raw := bearerFromContext(ctx)
-	if raw == "" {
-		if a.required {
-			return nil, status.Error(codes.Unauthenticated, "authorization bearer token required")
-		}
+	return a.authenticateHeaders(ctx, metadata.ValueFromIncomingContext(ctx, authMetadataKey))
+}
+
+// Optional authentication permits an absent credential only. Never treat a
+// malformed or ambiguous credential as permission to fall back to x-user-id.
+func (a *Authenticator) authenticateHeaders(ctx context.Context, values []string) (context.Context, error) {
+	if len(values) == 0 && !a.required {
+		a.logger.Warn("No bearer token supplied. Optional authentication is using legacy identity")
 		return ctx, nil
 	}
-
+	var raw string
+	if len(values) == 1 {
+		raw = parseBearer(values[0])
+	}
+	if raw == "" {
+		return nil, status.Error(codes.Unauthenticated, "authorization bearer token required")
+	}
 	claims, err := a.ValidateToken(raw)
 	if err != nil {
 		// Never log the token; log only the reason.
@@ -174,29 +183,10 @@ func (a *Authenticator) authenticate(ctx context.Context) (context.Context, erro
 // the HTTP/SSE path, which reaches the service directly and bypasses the gRPC
 // interceptor chain, so it must verify the bearer itself.
 func (a *Authenticator) AuthenticateHTTP(ctx context.Context, authorizationHeader string) (context.Context, error) {
-	raw := parseBearer(authorizationHeader)
-	if raw == "" {
-		if a.required {
-			return nil, status.Error(codes.Unauthenticated, "authorization bearer token required")
-		}
-		return ctx, nil
+	if authorizationHeader == "" {
+		return a.authenticateHeaders(ctx, nil)
 	}
-	claims, err := a.ValidateToken(raw)
-	if err != nil {
-		// Never log the token; log only the reason.
-		a.logger.Debug("jwt validation failed", zap.Error(err))
-		return nil, status.Error(codes.Unauthenticated, "invalid authentication token")
-	}
-	sub, err := claims.GetSubject()
-	if err != nil || sub == "" {
-		return nil, status.Error(codes.Unauthenticated, "token missing subject (sub) claim")
-	}
-	if err := validateUserID(sub); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid subject claim: %v", err)
-	}
-	ctx = postgres.ContextWithUserID(ctx, sub)
-	ctx = supabase.WithJWT(ctx, map[string]interface{}(claims))
-	return ctx, nil
+	return a.authenticateHeaders(ctx, []string{authorizationHeader})
 }
 
 // UnaryServerInterceptor authenticates unary RPCs.
@@ -229,7 +219,7 @@ func bearerFromContext(ctx context.Context) string {
 		return ""
 	}
 	vals := md.Get(authMetadataKey)
-	if len(vals) == 0 {
+	if len(vals) != 1 {
 		return ""
 	}
 	return parseBearer(vals[0])

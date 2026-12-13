@@ -428,9 +428,8 @@ func buildAgentWithMemory(t *testing.T, llm agent.LLMProvider, store *agent.Sess
 	// A permission checker that is NOT in YOLO mode: without one the high-risk
 	// gate is disabled by design, and a HIGH skill would load body and all.
 	checker := shuttle.NewPermissionChecker(shuttle.PermissionConfig{
-		RequireApproval: true,
-		YOLO:            false,
-		DefaultAction:   "allow", // ordinary tools still run; only the skill gate matters here
+		RequireApproval: false, // ordinary tools run without a prompt
+		YOLO:            false, // high-risk skills still require approval
 	})
 
 	mem := agent.NewMemoryWithStore(store)

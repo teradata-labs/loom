@@ -494,8 +494,8 @@ func generateCustomConfig(llmProvider string, backends []string) string {
 
 server:
   port: 60051
-  host: 0.0.0.0
-  enable_reflection: true
+  host: 127.0.0.1
+  enable_reflection: false
 
 llm:
 `

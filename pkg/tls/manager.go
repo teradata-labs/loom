@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
-	"os"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 )
@@ -104,7 +103,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 
 // TLSConfig returns a *tls.Config for use with gRPC/HTTP servers.
 func (m *Manager) TLSConfig() *tls.Config {
-	return &tls.Config{
+	cfg := &tls.Config{
 		GetCertificate: m.provider.GetCertificate,
 		MinVersion:     tls.VersionTLS12,
 		CipherSuites: []uint16{
@@ -114,6 +113,14 @@ func (m *Manager) TLSConfig() *tls.Config {
 			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
 		},
 	}
+	if manual, ok := m.provider.(*ManualProvider); ok && manual.clientCAs != nil {
+		cfg.ClientCAs = manual.clientCAs
+		cfg.ClientAuth = tls.VerifyClientCertIfGiven
+		if manual.config.RequireClientCert {
+			cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		}
+	}
+	return cfg
 }
 
 // GatewayClientTLSConfig creates a verified client config for the same
@@ -149,19 +156,10 @@ func (m *Manager) GatewayClientTLSConfig(host string) (*tls.Config, error) {
 				name = leaf.IPAddresses[0].String()
 			}
 		}
-		if m.config.Mode == "manual" && m.config.Manual.CaFile != "" {
-			pem, err := os.ReadFile(m.config.Manual.CaFile)
-			if err != nil {
-				return nil, err
-			}
-			if !roots.AppendCertsFromPEM(pem) {
-				return nil, fmt.Errorf("invalid gateway TLS CA")
-			}
-		} else {
-			// The configured local certificate is explicitly trusted, not a
-			// network-fetched certificate; normal hostname verification still runs.
-			roots.AddCert(leaf)
-		}
+		// The manual CA authenticates incoming clients, which may use a
+		// different issuer from the server. Trust our own configured leaf
+		// for this internal connection and still check its hostname.
+		roots.AddCert(leaf)
 	}
 	if name == "" {
 		return nil, fmt.Errorf("gateway TLS requires a server name")

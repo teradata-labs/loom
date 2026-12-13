@@ -200,8 +200,8 @@ func TestCORSMiddleware(t *testing.T) {
 func TestDefaultCORSConfig(t *testing.T) {
 	config := DefaultCORSConfig()
 
-	assert.True(t, config.Enabled, "CORS should be enabled by default")
-	assert.Contains(t, config.AllowedOrigins, "*", "should allow all origins by default")
+	assert.False(t, config.Enabled)
+	assert.Empty(t, config.AllowedOrigins)
 	assert.Contains(t, config.AllowedMethods, "GET", "should allow GET by default")
 	assert.Contains(t, config.AllowedMethods, "POST", "should allow POST by default")
 	assert.Contains(t, config.AllowedHeaders, "*", "should allow all headers by default")
@@ -298,7 +298,7 @@ func TestNewHTTPServer(t *testing.T) {
 	httpServer := NewHTTPServer(nil, "localhost:8080", "localhost:9090", nil)
 
 	require.NotNil(t, httpServer)
-	assert.True(t, httpServer.corsConfig.Enabled, "CORS should be enabled by default")
+	assert.False(t, httpServer.corsConfig.Enabled, "CORS must be explicitly enabled")
 	assert.NotNil(t, httpServer.httpServer)
 }
 

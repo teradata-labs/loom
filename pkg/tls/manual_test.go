@@ -18,10 +18,13 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -233,19 +236,59 @@ func TestManualProvider_WithCA(t *testing.T) {
 	tempDir := t.TempDir()
 	certPath, keyPath := createTestCertificate(t, tempDir)
 
-	// Create CA certificate (just reuse the test cert for simplicity)
-	caPath := filepath.Join(tempDir, "ca.crt")
-	err := os.WriteFile(caPath, []byte{}, 0644) // Empty CA file (just for path validation)
-	require.NoError(t, err)
+	manual := &loomv1.ManualTLSConfig{CertFile: certPath, KeyFile: keyPath, RequireClientCert: true}
+	_, err := NewManualProvider(manual)
+	require.ErrorContains(t, err, "ca_file")
+	manual.CaFile = keyPath
+	_, err = NewManualProvider(manual)
+	require.ErrorContains(t, err, "no valid certificates")
 
-	config := &loomv1.ManualTLSConfig{
-		CertFile: certPath,
-		KeyFile:  keyPath,
-		CaFile:   caPath,
+	// Independently issue a client certificate so server trust cannot be
+	// mistaken for the CA used to authenticate incoming clients.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "client CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.PublicKey, key)
+	require.NoError(t, err)
+	manual.CaFile = filepath.Join(tempDir, "client-ca.pem")
+	require.NoError(t, os.WriteFile(manual.CaFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600))
+	clientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, KeyUsage: x509.KeyUsageDigitalSignature}
+	clientDER, err := x509.CreateCertificate(rand.Reader, leaf, ca, &clientKey.PublicKey, key)
+	require.NoError(t, err)
+	manager, err := NewManager(&loomv1.TLSConfig{Enabled: true, Mode: "manual", Manual: manual})
+	require.NoError(t, err)
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.TLS.VerifiedChains) == 0 {
+			t.Error("unverified client reached handler")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	ts.TLS = manager.TLSConfig()
+	require.Equal(t, tls.RequireAndVerifyClientCert, ts.TLS.ClientAuth)
+	ts.StartTLS()
+	defer ts.Close()
+	clientConfig, err := manager.GatewayClientTLSConfig("localhost")
+	require.NoError(t, err)
+	get := func(c *tls.Config) error {
+		tr := &http.Transport{TLSClientConfig: c}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+		res, err := client.Get(ts.URL)
+		if err != nil {
+			return err
+		}
+		defer func() { require.NoError(t, res.Body.Close()) }()
+		require.Equal(t, http.StatusNoContent, res.StatusCode)
+		return nil
 	}
-
-	provider, err := NewManualProvider(config)
+	require.Error(t, get(clientConfig.Clone()))
+	clientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{clientDER}, PrivateKey: clientKey}}
+	require.NoError(t, get(clientConfig))
+	manual.RequireClientCert = false
+	optional, err := NewManager(&loomv1.TLSConfig{Enabled: true, Mode: "manual", Manual: manual})
 	require.NoError(t, err)
-	require.NotNil(t, provider)
-	assert.Equal(t, caPath, provider.config.CaFile)
+	require.Equal(t, tls.VerifyClientCertIfGiven, optional.TLSConfig().ClientAuth)
 }

@@ -217,8 +217,7 @@ func TestHITLHTTPRealSQLiteTwoOperators(t *testing.T) {
 		if err != nil {
 			return 0, err
 		}
-		defer res.Body.Close()
-		return res.StatusCode, nil
+		return res.StatusCode, res.Body.Close()
 	}
 	got, err := call("invalid", `{"status":"approved"}`)
 	require.NoError(t, err)
@@ -346,7 +345,7 @@ func TestStreamWeaveSSETraceAndRetry(t *testing.T) {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		require.Equal(t, 200, rec.Code)
-		var final loomv1.WeaveProgress
+		var final *loomv1.WeaveProgress
 		for _, line := range strings.Split(rec.Body.String(), "\n") {
 			if !strings.HasPrefix(line, "data: ") {
 				continue
@@ -354,7 +353,7 @@ func TestStreamWeaveSSETraceAndRetry(t *testing.T) {
 			var event loomv1.WeaveProgress
 			require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event))
 			if event.Stage == loomv1.ExecutionStage_EXECUTION_STAGE_COMPLETED {
-				final = event
+				final = &event
 			}
 		}
 		require.NotEmpty(t, final.GetTraceId())
@@ -365,7 +364,7 @@ func TestStreamWeaveSSETraceAndRetry(t *testing.T) {
 			require.Equal(t, traceID, final.TraceId)
 		}
 		// Validate the generated protobuf descriptor too, not only encoding/json.
-		wire, err := proto.Marshal(&final)
+		wire, err := proto.Marshal(final)
 		require.NoError(t, err)
 		var decoded loomv1.WeaveProgress
 		require.NoError(t, proto.Unmarshal(wire, &decoded))

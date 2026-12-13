@@ -31,8 +31,6 @@ type PermissionChecker struct {
 	allowedPrefix   []string        // allowed prefixes from "<prefix>*" entries
 	disabledExact   map[string]bool // tool names never allowed (exact)
 	disabledPrefix  []string        // disabled prefixes from "<prefix>*" entries
-	defaultAction   string          // "allow" or "deny" - default action on timeout/no response
-	timeoutSeconds  int             // How long to wait for user response
 }
 
 // splitPatterns separates a tool-pattern list into exact-match names and
@@ -69,8 +67,9 @@ type PermissionConfig struct {
 	YOLO            bool
 	AllowedTools    []string
 	DisabledTools   []string
-	DefaultAction   string // "allow" or "deny"
-	TimeoutSeconds  int
+	// Retained for config compatibility. No timeout policy applies without a prompt.
+	DefaultAction  string
+	TimeoutSeconds int
 }
 
 // NewPermissionChecker creates a new permission checker.
@@ -79,14 +78,6 @@ func NewPermissionChecker(config PermissionConfig) *PermissionChecker {
 	allowedExact, allowedPrefix := splitPatterns(config.AllowedTools)
 	disabledExact, disabledPrefix := splitPatterns(config.DisabledTools)
 
-	// Set defaults
-	if config.DefaultAction == "" {
-		config.DefaultAction = "deny"
-	}
-	if config.TimeoutSeconds == 0 {
-		config.TimeoutSeconds = 300
-	}
-
 	return &PermissionChecker{
 		requireApproval: config.RequireApproval,
 		yolo:            config.YOLO,
@@ -94,8 +85,6 @@ func NewPermissionChecker(config PermissionConfig) *PermissionChecker {
 		allowedPrefix:   allowedPrefix,
 		disabledExact:   disabledExact,
 		disabledPrefix:  disabledPrefix,
-		defaultAction:   config.DefaultAction,
-		timeoutSeconds:  config.TimeoutSeconds,
 	}
 }
 
@@ -126,14 +115,9 @@ func (pc *PermissionChecker) Advertisable(toolName string) bool {
 	if matchPattern(toolName, pc.allowedExact, pc.allowedPrefix) {
 		return true
 	}
-	// Not allow-listed: offered only when approval isn't required. When approval
-	// IS required there is no callback mechanism yet, so a non-allow-listed tool
-	// would always be denied unless the default action is "allow"; advertising it
-	// otherwise only produces denial noise.
-	if !pc.requireApproval {
-		return true
-	}
-	return pc.defaultAction == "allow"
+	// No interactive prompt is wired to this checker. Never advertise a
+	// tool that would require a decision we cannot obtain.
+	return !pc.requireApproval
 }
 
 // CheckPermission checks if a tool can be executed.
@@ -166,15 +150,8 @@ func (pc *PermissionChecker) checkPermissionNames(ctx context.Context, toolName,
 		return nil
 	}
 
-	// require_approval is true and tool is not in allowed list
-	// TODO: Implement actual permission request mechanism (tracked as tech debt)
-	// For now, use default action
-	if pc.defaultAction == "allow" {
-		return nil
-	}
-
-	// Default action is "deny" - tool requires approval but callback mechanism not implemented
-	return fmt.Errorf("tool '%s' requires user approval (tools.permissions.require_approval=true) but permission request mechanism is not yet implemented. To bypass: set tools.permissions.yolo=true or add '%s' to tools.permissions.allowed_tools", toolName, toolName)
+	// A timeout policy cannot stand in for an approval that was never requested.
+	return fmt.Errorf("tool %q requires user approval, but interactive approval is unavailable in this checker", toolName)
 }
 
 func (pc *PermissionChecker) matchesAny(toolName, canonicalToolName string, exact map[string]bool, prefixes []string) bool {

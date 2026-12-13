@@ -9,10 +9,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"google.golang.org/protobuf/encoding/protojson"
 	"html"
 	"io"
 	"mime"
@@ -37,6 +37,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // CORSConfig holds CORS configuration
@@ -50,11 +51,10 @@ type CORSConfig struct {
 	MaxAge           int
 }
 
-// DefaultCORSConfig returns a permissive CORS configuration
+// DefaultCORSConfig keeps browser requests same-origin unless explicitly configured.
 func DefaultCORSConfig() CORSConfig {
 	return CORSConfig{
-		Enabled:          true,
-		AllowedOrigins:   []string{"*"},
+		Enabled:          false,
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"},
 		AllowedHeaders:   []string{"*"},
 		ExposedHeaders:   []string{"Content-Length", "Content-Type"},
@@ -116,6 +116,12 @@ func NewHTTPServerWithCORS(grpcServer *MultiAgentServer, httpAddr, grpcAddr stri
 // Must be called before Start(); not safe for concurrent use.
 func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 	h.appHTMLProvider = p
+}
+
+// SetTLSConfig protects the client-facing HTTP listener. The gateway's own
+// connection to gRPC is configured independently. Call before Start.
+func (h *HTTPServer) SetTLSConfig(config *tls.Config) {
+	h.httpServer.TLSConfig = config
 }
 
 // SetGatewayTransportCredentials configures verified transport security for
@@ -184,9 +190,8 @@ func (h *HTTPServer) SetHumanRequestAuthenticator(auth *Authenticator) {
 // EnableTrajectories must be called before Start.
 func (h *HTTPServer) EnableTrajectories() { h.trajectoriesEnabled = true }
 
-// SetAuthenticator enables JWT verification on the HTTP/SSE endpoints that
-// bypass the gRPC interceptor chain (the SSE weave stream). Must be called
-// before Start; nil keeps the legacy unauthenticated behavior.
+// SetAuthenticator enables JWT verification for direct HTTP handlers, including
+// streams, apps and API documentation. Call before Start.
 func (h *HTTPServer) SetAuthenticator(a *Authenticator) { h.auth = a }
 
 // Start starts the HTTP server
@@ -197,7 +202,13 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 	}
 	h.httpServer.Handler = handler
 	h.logger.Info("Starting HTTP server", zap.String("addr", h.httpServer.Addr))
-	if err := h.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if h.httpServer.TLSConfig != nil {
+		// The TLS manager provides certificates via GetCertificate.
+		err = h.httpServer.ListenAndServeTLS("", "")
+	} else {
+		err = h.httpServer.ListenAndServe()
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("HTTP server failed: %w", err)
 	}
 	return nil
@@ -206,7 +217,8 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 // newGatewayHandler dials the gRPC server, registers every HTTP-annotated
 // service on a grpc-gateway mux, and wraps it with the custom routes.
 func (h *HTTPServer) newGatewayHandler(ctx context.Context) (http.Handler, error) {
-	// Create gRPC-gateway mux
+	// grpc-gateway already forwards Authorization directly and ignores
+	// arbitrary Grpc-Metadata-* headers. Keep its default matcher.
 	mux := runtime.NewServeMux(
 		runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{}),
 	)
@@ -278,6 +290,32 @@ func (h *HTTPServer) gatewayHandler(mux http.Handler) http.Handler {
 	return h.routeHandler(mux, nil)
 }
 
+// directHandler authenticates handlers that bypass the gRPC interceptors.
+// PostgreSQL streaming also needs a verified tenant when JWTs are optional.
+func (h *HTTPServer) directHandler(next http.HandlerFunc, stream bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		auth := h.auth
+		requireTenant := stream && h.hitlAuth != nil
+		if requireTenant {
+			auth = h.hitlAuth
+		}
+		if auth != nil {
+			ctx, err := auth.authenticateHeaders(r.Context(), r.Header.Values("Authorization"))
+			if err != nil || (requireTenant && postgres.UserIDFromContext(ctx) == "") {
+				if status.Code(err) == codes.InvalidArgument {
+					http.Error(w, status.Convert(err).Message(), http.StatusBadRequest)
+				} else {
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					http.Error(w, "Unauthorized", http.StatusUnauthorized)
+				}
+				return
+			}
+			r = r.WithContext(ctx)
+		}
+		next(w, r)
+	}
+}
+
 // routeHandler builds the custom HTTP routes around the grpc-gateway mux.
 // trajectories is nil unless trajectory routes are enabled.
 func (h *HTTPServer) routeHandler(mux, trajectories http.Handler) http.Handler {
@@ -297,16 +335,17 @@ func (h *HTTPServer) routeHandler(mux, trajectories http.Handler) http.Handler {
 	})
 
 	// Swagger UI endpoint
-	rootMux.HandleFunc("/swagger-ui", h.handleSwaggerUI)
-	rootMux.HandleFunc("/swagger-ui/", h.handleSwaggerUI)
-	rootMux.HandleFunc("/openapi.json", h.handleOpenAPISpec)
-	rootMux.HandleFunc("/openapi/feed.json", h.handleFeedOpenAPISpec)
+	rootMux.HandleFunc("/swagger-ui", h.directHandler(h.handleSwaggerUI, false))
+	rootMux.HandleFunc("/swagger-ui/", h.directHandler(h.handleSwaggerUI, false))
+	rootMux.HandleFunc("/openapi.json", h.directHandler(h.handleOpenAPISpec, false))
+	rootMux.HandleFunc("/openapi/feed.json", h.directHandler(h.handleFeedOpenAPISpec, false))
 
 	// SSE endpoint for streaming (custom handler)
-	rootMux.HandleFunc("/v1/weave:stream", h.handleStreamWeaveSSE)
+	rootMux.HandleFunc("/v1/weave:stream", h.directHandler(h.handleStreamWeaveSSE, true))
+	projectStream := h.directHandler(h.handleStreamProjectWeaveSSE, true)
 	rootMux.HandleFunc("/v1/project-sessions/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, ":streamWeave") {
-			h.handleStreamProjectWeaveSSE(w, r)
+			projectStream(w, r)
 			return
 		}
 		if r.Method == http.MethodPost && projectSessionsUnavailable() == nil {
@@ -325,10 +364,10 @@ func (h *HTTPServer) routeHandler(mux, trajectories http.Handler) http.Handler {
 
 	// UI Apps browser endpoint
 	if h.appHTMLProvider != nil {
-		rootMux.HandleFunc("/apps/", h.handleApps)
-		rootMux.HandleFunc("/apps", func(w http.ResponseWriter, r *http.Request) {
+		rootMux.HandleFunc("/apps/", h.directHandler(h.handleApps, false))
+		rootMux.HandleFunc("/apps", h.directHandler(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/apps/", http.StatusMovedPermanently)
-		})
+		}, false))
 	}
 
 	// Skills imports mutate server-global filesystem state. Only individually
@@ -347,12 +386,11 @@ func (h *HTTPServer) routeHandler(mux, trajectories http.Handler) http.Handler {
 	rootMux.Handle("/", mux)
 
 	// Wrap with CORS middleware if enabled
-	var handler http.Handler = rootMux
 	if h.corsConfig.Enabled {
-		handler = h.corsMiddleware(rootMux)
+		return h.corsMiddleware(rootMux)
 	}
-
-	return handler
+	// A cross-origin simple POST can reach the service without a preflight.
+	return http.NewCrossOriginProtection().Handler(rootMux)
 }
 
 // validateProjectGatewayBody checks a supplied body path before the gateway
@@ -634,9 +672,8 @@ func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Re
 		// Match the configured gRPC JWT validator and carry the verified user
 		// into the Postgres store context; without this the RLS query cannot
 		// locate the held request. Optional JWT mode is still strict here.
-		incoming := metadata.NewIncomingContext(ctx, metadata.Pairs(authMetadataKey, r.Header.Get("Authorization")))
 		var err error
-		ctx, err = h.hitlAuth.authenticate(incoming)
+		ctx, err = h.hitlAuth.authenticateHeaders(ctx, r.Header.Values("Authorization"))
 		if err != nil || postgres.UserIDFromContext(ctx) == "" {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -746,22 +783,7 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Authenticate (when enabled) before doing any work: the SSE stream reaches
-	// the service directly and bypasses the gRPC interceptor chain, so it must
-	// verify the bearer itself.
 	ctx := withHTTPSlotOrigin(r.Context(), r)
-	if h.auth != nil {
-		var err error
-		ctx, err = h.auth.AuthenticateHTTP(ctx, r.Header.Get("Authorization"))
-		if err != nil {
-			code := http.StatusUnauthorized
-			if status.Code(err) == codes.InvalidArgument {
-				code = http.StatusBadRequest
-			}
-			http.Error(w, status.Convert(err).Message(), code)
-			return
-		}
-	}
 
 	// Parse request body
 	var req loomv1.WeaveRequest
@@ -804,17 +826,6 @@ func (h *HTTPServer) handleStreamProjectWeaveSSE(w http.ResponseWriter, r *http.
 }
 
 func (h *HTTPServer) serveWeaveSSE(ctx context.Context, w http.ResponseWriter, r *http.Request, run func(*sseStreamWrapper) error) {
-	if h.hitlAuth != nil {
-		md, _ := metadata.FromIncomingContext(ctx)
-		md = md.Copy()
-		md.Set(authMetadataKey, r.Header.Get("Authorization"))
-		var err error
-		ctx, err = h.hitlAuth.authenticate(metadata.NewIncomingContext(ctx, md))
-		if err != nil || postgres.UserIDFromContext(ctx) == "" {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-	}
 	if key := r.Header.Get("X-Loom-Idempotency-Key"); key != "" {
 		md, _ := metadata.FromIncomingContext(ctx)
 		md = md.Copy()
@@ -1097,7 +1108,7 @@ func (h *HTTPServer) handleRetiredTrajectoryAppend(w http.ResponseWriter, r *htt
 		http.Error(w, "bearer token required", http.StatusUnauthorized)
 		return
 	}
-	if _, err := h.auth.AuthenticateHTTP(r.Context(), r.Header.Get("Authorization")); err != nil {
+	if _, err := h.auth.authenticateHeaders(r.Context(), r.Header.Values("Authorization")); err != nil {
 		code := http.StatusUnauthorized
 		if status.Code(err) == codes.InvalidArgument {
 			code = http.StatusBadRequest

@@ -63,9 +63,9 @@ Support:
 
 	// Server flags
 	rootCmd.PersistentFlags().Int("port", 60051, "gRPC server port")
-	rootCmd.PersistentFlags().String("host", "0.0.0.0", "gRPC server host")
+	rootCmd.PersistentFlags().String("host", defaultServerHost, "gRPC and HTTP bind host (remote access requires TLS and required JWT auth)")
 	rootCmd.PersistentFlags().Int("http-port", 5006, "HTTP/REST+SSE server port (0=disabled)")
-	rootCmd.PersistentFlags().Bool("reflection", true, "enable gRPC reflection")
+	rootCmd.PersistentFlags().Bool("reflection", false, "enable gRPC reflection")
 
 	// LLM flags
 	rootCmd.PersistentFlags().String("llm-provider", "anthropic", "LLM provider (anthropic, bedrock, bedrock-mantle, ollama, openai, azure-openai, mistral, gemini, huggingface, litellm, vercel-ai-gateway)")
