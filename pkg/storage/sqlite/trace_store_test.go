@@ -235,3 +235,23 @@ func TestTraceDBStore_SetOwner(t *testing.T) {
 	_, _, err = s.SetOwner(ctx, "a", "")
 	assert.Error(t, err)
 }
+
+// Live traces keep the tracer's ID, dashes included; filters and references
+// must find them by that ID as well as by the canonical form.
+func TestTraceDBStore_ListFindsDashedLiveIDs(t *testing.T) {
+	s, ctx := newTraceTestStore(t)
+	id := "1523bf6d-65e5-4606-b68e-42eecae50093"
+	require.NoError(t, s.PutSpans(ctx, []*tracedb.Span{{TraceID: id, SpanID: "r", Name: "server.Weave", StartUs: ip(1), Owner: "u"}}))
+	for _, q := range []string{id, strings.ToUpper(id)} {
+		page, err := s.List(ctx, tracedb.Access{}, tracedb.ListQuery{TraceID: q, ReferencedIDs: []string{q}})
+		require.NoError(t, err)
+		if q == id {
+			assert.Equal(t, 1, page.Matched, "found by its own ID")
+			require.Len(t, page.Items, 1)
+			assert.True(t, page.Items[0].Referenced)
+		}
+	}
+	page, err := s.List(ctx, tracedb.Access{}, tracedb.ListQuery{TraceID: "1523BF6D65E54606B68E42EECAE50093"})
+	require.NoError(t, err)
+	assert.Equal(t, 0, page.Matched, "a different spelling of a dashed live ID is not invented")
+}

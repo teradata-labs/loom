@@ -319,11 +319,13 @@ func refsClause(ids []string) (string, []any) {
 	if len(ids) > maxReferencedIDs {
 		ids = ids[:maxReferencedIDs]
 	}
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		args[i] = tracedb.CanonicalTraceID(id)
+	// Match each ID as given and canonicalized: live traces keep the ID the
+	// tracer gave them (which may contain dashes), imports are canonical.
+	args := make([]any, 0, 2*len(ids))
+	for _, id := range ids {
+		args = append(args, strings.TrimSpace(id), tracedb.CanonicalTraceID(id))
 	}
-	return "t.trace_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")", args
+	return "t.trace_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(args)), ",") + ")", args
 }
 
 func (s *TraceDBStore) facets(ctx context.Context, col, accWhere string, accArgs []any, limit int) ([]tracedb.Facet, error) {
@@ -380,7 +382,7 @@ func (s *TraceDBStore) List(ctx context.Context, a tracedb.Access, q tracedb.Lis
 		add(refWhere, refArgs...)
 	}
 	if id := strings.TrimSpace(q.TraceID); id != "" {
-		add("t.trace_id = ?", tracedb.CanonicalTraceID(id))
+		add("t.trace_id IN (?, ?)", id, tracedb.CanonicalTraceID(id))
 	}
 	for _, f := range []struct{ col, val string }{{"t.project", q.Project}, {"t.agent", q.Agent}, {"t.session", q.Session}, {"t.source", q.Source}} {
 		if v := strings.TrimSpace(f.val); v != "" {
