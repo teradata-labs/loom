@@ -1666,10 +1666,6 @@ func runServe(cmd *cobra.Command, args []string) {
 
 		switch mode {
 		case "embedded":
-			logger.Info("Observability enabled with embedded storage",
-				zap.String("storage_type", config.Observability.StorageType),
-				zap.String("sqlite_path", config.Observability.SQLitePath))
-
 			storageType := config.Observability.StorageType
 			if storageType == "" {
 				storageType = "memory"
@@ -1688,6 +1684,9 @@ func runServe(cmd *cobra.Command, args []string) {
 			if storageType == "sqlite" {
 				obsSQLitePath = config.storePath(obsSQLitePath)
 			}
+			logger.Info("Observability enabled with embedded storage",
+				zap.String("storage_type", storageType),
+				zap.String("sqlite_path", obsSQLitePath))
 			embeddedTracer, err := observability.NewEmbeddedTracer(&observability.EmbeddedConfig{
 				StorageType:   storageType,
 				SQLitePath:    obsSQLitePath,
