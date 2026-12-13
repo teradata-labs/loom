@@ -126,7 +126,7 @@ func TestWorkspaceStore_UIState(t *testing.T) {
 }
 
 func desktopFiles() (map[string][]byte, map[string]string) {
-	return map[string][]byte{
+	files := map[string][]byte{
 		"projects.json":      []byte(`{"version":1,"active_project_id":"p1","projects":[{"id":"p1","name":"Loom","description":"","trace_projects":[{"source":"live","project":"default"}]}]}`),
 		"intents.json":       []byte(`{"active_intent_id":"i1","intents":[{"id":"i1","statement":"Ship it","status":"active","version":2,"history":[{"version":1,"statement":"Ship"}]}]}`),
 		"work.json":          []byte(`[{"id":"w1","title":"Review a PR","status":"active","session_id":"sess_1","intent_id":"i1","autonomy_history":[]}]`),
@@ -135,10 +135,12 @@ func desktopFiles() (map[string][]byte, map[string]string) {
 		"workspace.json":     []byte(`{"root":"C:/Users/me/Documents/Loom"}`),
 		"canvas-layout.json": []byte(`{"n1":{"x":1,"y":2}}`),
 		"future.json":        []byte(`{"anything":true}`),
-	}, map[string]string{
+	}
+	localStorage := map[string]string{
 		"loom-ide-tauri:exp-work": `{"e1":"w1"}`,
 		"chat-draft":              "half a sentence",
 	}
+	return files, localStorage
 }
 
 func TestWorkspaceStore_ImportDesktopState(t *testing.T) {

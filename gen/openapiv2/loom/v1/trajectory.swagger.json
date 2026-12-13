@@ -18,6 +18,7 @@
   "paths": {
     "/v1/projects/{metadata.project}/trajectories:append": {
       "post": {
+        "summary": "Retired external append endpoint; the native archive is read-only.",
         "operationId": "TrajectoryService_AppendTrajectory",
         "responses": {
           "200": {
@@ -29,7 +30,7 @@
           "default": {
             "description": "An unexpected error response.",
             "schema": {
-              "$ref": "#/definitions/rpcStatus"
+              "$ref": "#/definitions/googlerpcStatus"
             }
           }
         },
@@ -67,7 +68,7 @@
           "default": {
             "description": "An unexpected error response.",
             "schema": {
-              "$ref": "#/definitions/rpcStatus"
+              "$ref": "#/definitions/googlerpcStatus"
             }
           }
         },
@@ -116,7 +117,7 @@
           "default": {
             "description": "An unexpected error response.",
             "schema": {
-              "$ref": "#/definitions/rpcStatus"
+              "$ref": "#/definitions/googlerpcStatus"
             }
           }
         },
@@ -152,7 +153,7 @@
           "default": {
             "description": "An unexpected error response.",
             "schema": {
-              "$ref": "#/definitions/rpcStatus"
+              "$ref": "#/definitions/googlerpcStatus"
             }
           }
         },
@@ -200,10 +201,12 @@
               "type": "string"
             },
             "sourceInstanceId": {
-              "type": "string"
+              "type": "string",
+              "description": "Stable Loom archive runtime UUID, shared across replicas."
             },
             "sourceSessionId": {
-              "type": "string"
+              "type": "string",
+              "description": "Stable Loom session incarnation identifier; loom_session_id is the public session ID."
             },
             "rootSourceSessionId": {
               "type": "string"
@@ -213,7 +216,8 @@
             },
             "sourceFormatVersion": {
               "type": "integer",
-              "format": "int32"
+              "format": "int32",
+              "description": "Native Loom trajectory format version (1)."
             },
             "schemaVersion": {
               "type": "integer",
@@ -253,16 +257,7 @@
         }
       }
     },
-    "protobufAny": {
-      "type": "object",
-      "properties": {
-        "@type": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": true
-    },
-    "rpcStatus": {
+    "googlerpcStatus": {
       "type": "object",
       "properties": {
         "code": {
@@ -280,6 +275,15 @@
           }
         }
       }
+    },
+    "protobufAny": {
+      "type": "object",
+      "properties": {
+        "@type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": {}
     },
     "v1AppendTrajectoryResponse": {
       "type": "object",
@@ -397,10 +401,12 @@
           "type": "string"
         },
         "sourceInstanceId": {
-          "type": "string"
+          "type": "string",
+          "description": "Stable Loom archive runtime UUID, shared across replicas."
         },
         "sourceSessionId": {
-          "type": "string"
+          "type": "string",
+          "description": "Stable Loom session incarnation identifier; loom_session_id is the public session ID."
         },
         "rootSourceSessionId": {
           "type": "string"
@@ -410,7 +416,8 @@
         },
         "sourceFormatVersion": {
           "type": "integer",
-          "format": "int32"
+          "format": "int32",
+          "description": "Native Loom trajectory format version (1)."
         },
         "schemaVersion": {
           "type": "integer",

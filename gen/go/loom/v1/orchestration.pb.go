@@ -2871,14 +2871,14 @@ type WorkflowCost struct {
 	// retries, and stage attempts that a retry replaced.
 	//
 	// Not counted:
-	// - LLM calls an agent makes outside its conversation loop (see
-	//   AgentExecutionCost.llm_calls).
-	// - The losing calls of a leveled stage. Their USD is in total_cost_usd;
-	//   their calls and tokens are not.
-	// - Debate, pair-programming and teacher-student runs, which report an
-	//   empty cost.
-	// - After a HITL resume, the executor's own calls made before the
-	//   suspension. They are not checkpointed.
+	//   - LLM calls an agent makes outside its conversation loop (see
+	//     AgentExecutionCost.llm_calls).
+	//   - The losing calls of a leveled stage. Their USD is in total_cost_usd;
+	//     their calls and tokens are not.
+	//   - Debate, pair-programming and teacher-student runs, which report an
+	//     empty cost.
+	//   - After a HITL resume, the executor's own calls made before the
+	//     suspension. They are not checkpointed.
 	LlmCalls      int32 `protobuf:"varint,4,opt,name=llm_calls,json=llmCalls,proto3" json:"llm_calls,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
