@@ -221,6 +221,16 @@ func (s *GraphMemoryStore) ListEntities(ctx context.Context, agentID, entityType
 	return entities, total, nil
 }
 
+// anyWordTSQuery returns a tsquery expression for the query text in $argN
+// that matches a row containing ANY of its words. plainto_tsquery joins the
+// words with & (every word must match), which almost never finds a short
+// lesson for a long error-text query; turning each & into | matches the
+// SQLite store, which ORs its FTS5 terms. Ranking keeps the same formula
+// (ts_rank over the same tsquery).
+func anyWordTSQuery(argN int) string {
+	return fmt.Sprintf("replace(plainto_tsquery('english', $%d)::text, ' & ', ' | ')::tsquery", argN)
+}
+
 func (s *GraphMemoryStore) SearchEntities(ctx context.Context, agentID, query string, limit int) ([]*memory.Entity, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "pg.graph_memory.search_entities")
 	defer s.tracer.EndSpan(span)
@@ -232,14 +242,15 @@ func (s *GraphMemoryStore) SearchEntities(ctx context.Context, agentID, query st
 	var entities []*memory.Entity
 	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
-			`SELECT id, agent_id, name, entity_type, COALESCE(properties_json::text, '{}'),
-			        COALESCE(owner, ''), created_at, updated_at
-			 FROM graph_entities
-			 WHERE entity_search @@ plainto_tsquery('english', $1)
-			   AND agent_id = $2
-			   AND deleted_at IS NULL
-			 ORDER BY ts_rank(entity_search, plainto_tsquery('english', $1)) DESC
-			 LIMIT $3`,
+			fmt.Sprintf( // #nosec G201 -- placeholders are $N only
+				`SELECT id, agent_id, name, entity_type, COALESCE(properties_json::text, '{}'),
+				        COALESCE(owner, ''), created_at, updated_at
+				 FROM graph_entities
+				 WHERE entity_search @@ %[1]s
+				   AND agent_id = $2
+				   AND deleted_at IS NULL
+				 ORDER BY ts_rank(entity_search, %[1]s) DESC
+				 LIMIT $3`, anyWordTSQuery(1)),
 			query, agentID, limit,
 		)
 		if err != nil {
@@ -589,9 +600,9 @@ func (s *GraphMemoryStore) Recall(ctx context.Context, opts memory.RecallOpts) (
 				        COALESCE(m.properties_json::text, '{}'),
 				        m.created_at, m.accessed_at, m.expires_at
 				 FROM graph_memories m
-				 WHERE m.memory_search @@ plainto_tsquery('english', $%d) AND %s
-				 ORDER BY (m.salience::float * ts_rank(m.memory_search, plainto_tsquery('english', $%d))) DESC, m.created_at DESC
-				 LIMIT $%d`, argN, where, argN, argN+1)
+				 WHERE m.memory_search @@ %[1]s AND %[2]s
+				 ORDER BY (m.salience::float * ts_rank(m.memory_search, %[1]s)) DESC, m.created_at DESC
+				 LIMIT $%[3]d`, anyWordTSQuery(argN), where, argN+1)
 			args = append(args, opts.Query, opts.Limit)
 		} else {
 			query = fmt.Sprintf(
