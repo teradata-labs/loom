@@ -118,17 +118,23 @@ func SpanUsage(attrs map[string]string) Usage {
 		return 0
 	}
 	u := Usage{
-		InputTokens:  num("llm.token_count.prompt", "gen_ai.usage.input_tokens"),
-		OutputTokens: num("llm.token_count.completion", "gen_ai.usage.output_tokens"),
-		TotalTokens:  num("llm.token_count.total"),
-		Model:        firstNonEmpty(attrs["llm.model_name"], attrs["gen_ai.request.model"]),
+		// OpenInference / GenAI keys (Phoenix exports), then Loom's native
+		// llm.completion keys. Loom's root-span usage.* keys are turn totals
+		// and are not read, so a turn is never counted twice.
+		InputTokens:  num("llm.token_count.prompt", "gen_ai.usage.input_tokens", "llm.tokens.input"),
+		OutputTokens: num("llm.token_count.completion", "gen_ai.usage.output_tokens", "llm.tokens.output"),
+		TotalTokens:  num("llm.token_count.total", "llm.tokens.total"),
+		Model:        firstNonEmpty(attrs["llm.model_name"], attrs["gen_ai.request.model"], attrs["llm.model"]),
 	}
 	if u.TotalTokens == 0 {
 		u.TotalTokens = u.InputTokens + u.OutputTokens
 	}
-	if v, ok := attrs["llm.cost.total"]; ok {
-		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
-			u.CostUSD = f
+	for _, k := range []string{"llm.cost.total", "llm.cost.usd"} {
+		if v, ok := attrs[k]; ok {
+			if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				u.CostUSD = f
+				break
+			}
 		}
 	}
 	return u

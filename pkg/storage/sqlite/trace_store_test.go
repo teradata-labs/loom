@@ -330,6 +330,49 @@ func TestTraceDBStore_LiveTraceProjectAndAgent(t *testing.T) {
 	assert.EqualValues(t, 1, ov.TotalTraces)
 }
 
+// BackfillLiveTraces repairs live traces recorded by older builds: span usage
+// comes from the stored native llm.* attributes, totals are recomputed, and an
+// empty owner becomes the default owner. Imported traces are not touched, and
+// a second run changes nothing.
+func TestTraceDBStore_BackfillLiveTraces(t *testing.T) {
+	s, ctx := newTraceTestStore(t)
+	_, err := s.db.Exec(`
+		INSERT INTO trace_spans(trace_id, span_id, parent_id, name, attributes_json, owner_user_id, source, recorded_at) VALUES
+			('live-1', 'r', '', 'server.StreamWeave', '{"usage.input_tokens":"3","usage.cost_usd":"0.5"}', '', 'live', 'x'),
+			('live-1', 'a', 'r', 'llm.completion', '{"llm.tokens.input":"100","llm.tokens.output":"20","llm.tokens.total":"120","llm.cost.usd":"0.01","llm.model":"m1"}', '', 'live', 'x'),
+			('live-1', 'b', 'r', 'llm.completion', '{"llm.tokens.input":"50","llm.tokens.output":"5","llm.cost.usd":"0.002","llm.model":"m1"}', '', 'live', 'x'),
+			('arch-1', 'r', '', 'x', '{"llm.tokens.input":"7"}', 'someone', 'archive:abc', 'x');
+		INSERT INTO traces(trace_id, owner_user_id, source, updated_at) VALUES ('live-1', '', 'live', 'x'), ('arch-1', 'someone', 'archive:abc', 'x');`)
+	require.NoError(t, err)
+
+	n, err := s.BackfillLiveTraces(ctx, "default-user")
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+
+	var owner string
+	var in, out, total int64
+	var cost float64
+	require.NoError(t, s.db.QueryRow(`SELECT owner_user_id, input_tokens, output_tokens, total_tokens, cost_usd FROM traces WHERE trace_id = 'live-1'`).
+		Scan(&owner, &in, &out, &total, &cost))
+	assert.Equal(t, "default-user", owner)
+	assert.Equal(t, []int64{150, 25, 175}, []int64{in, out, total}, "the root's usage.* turn totals are not added")
+	assert.InDelta(t, 0.012, cost, 1e-9)
+	var model, spanOwner string
+	require.NoError(t, s.db.QueryRow(`SELECT model, owner_user_id FROM trace_spans WHERE trace_id = 'live-1' AND span_id = 'a'`).Scan(&model, &spanOwner))
+	assert.Equal(t, "m1", model)
+	assert.Equal(t, "default-user", spanOwner)
+
+	var archIn int64
+	require.NoError(t, s.db.QueryRow(`SELECT input_tokens FROM trace_spans WHERE trace_id = 'arch-1'`).Scan(&archIn))
+	assert.Zero(t, archIn, "imported spans are not rewritten")
+	require.NoError(t, s.db.QueryRow(`SELECT owner_user_id FROM traces WHERE trace_id = 'arch-1'`).Scan(&owner))
+	assert.Equal(t, "someone", owner)
+
+	n, err = s.BackfillLiveTraces(ctx, "default-user")
+	require.NoError(t, err)
+	assert.Zero(t, n, "a second run changes nothing")
+}
+
 func TestTraceDBStore_SetOwner(t *testing.T) {
 	s, ctx := newTraceTestStore(t)
 	archive := writeFile(t, "a.jsonl", `{"trace_id":"t1","span":{"id":"1","name":"n","startTimeUs":"1","endTimeUs":"2","durationUs":"1","status":"ok","attributes":{}}}`+"\n")

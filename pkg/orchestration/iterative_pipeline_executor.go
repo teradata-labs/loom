@@ -1036,7 +1036,14 @@ func (e *IterativePipelineExecutor) subscribeToRestarts(ctx context.Context, top
 				_ = e.messageBus.Unsubscribe(ctx, sub.ID)
 				unsubscribed = true
 				return
-			case msg := <-sub.Channel:
+			case msg, ok := <-sub.Channel:
+				// A closed channel means the bus already unsubscribed us
+				// (for example on shutdown): stop instead of reading a nil
+				// message.
+				if !ok || msg == nil {
+					unsubscribed = !ok
+					return
+				}
 				// Decode restart request
 				var restartReq loomv1.RestartRequest
 				if err := json.Unmarshal(msg.Payload.GetValue(), &restartReq); err != nil {

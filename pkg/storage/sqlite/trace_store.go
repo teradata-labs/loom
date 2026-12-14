@@ -553,6 +553,98 @@ func (s *TraceDBStore) SetOwner(ctx context.Context, from, to string) (int, int,
 	return int(traces), int(spans), err
 }
 
+// BackfillLiveTraces repairs live traces recorded by older builds, in one
+// transaction, and reports how many traces it changed:
+//   - a live span whose usage columns are zero is re-indexed from its stored
+//     attributes (Loom's native llm.tokens.* / llm.cost.usd / llm.model keys
+//     were not read before);
+//   - a live span or trace with no owner gets defaultOwner when it is set:
+//     on single-tenant SQLite every other path records the caller as that
+//     user, and only the SSE stream stored none.
+//
+// The touched traces' totals are recomputed. Running it again changes nothing.
+func (s *TraceDBStore) BackfillLiveTraces(ctx context.Context, defaultOwner string) (int, error) {
+	ctx, end := s.span(ctx, "backfill_live_traces")
+	defer end()
+	touched := map[string]bool{}
+	err := withTx(ctx, s.db, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT rowid, trace_id, attributes_json FROM trace_spans
+			WHERE source = ? AND input_tokens = 0 AND output_tokens = 0 AND cost_usd = 0 AND model = ''
+			AND attributes_json LIKE '%llm.%'`, tracedb.SourceLive)
+		if err != nil {
+			return err
+		}
+		type fix struct {
+			rowid int64
+			trace string
+			usage tracedb.Usage
+		}
+		var fixes []fix
+		for rows.Next() {
+			var f fix
+			var raw string
+			if err := rows.Scan(&f.rowid, &f.trace, &raw); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			attrs := map[string]string{}
+			if json.Unmarshal([]byte(raw), &attrs) != nil {
+				continue
+			}
+			f.usage = tracedb.SpanUsage(attrs)
+			if f.usage != (tracedb.Usage{}) {
+				fixes = append(fixes, f)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, f := range fixes {
+			if _, err := tx.ExecContext(ctx, `UPDATE trace_spans SET input_tokens = ?, output_tokens = ?, total_tokens = ?,
+				cost_usd = ?, model = ? WHERE rowid = ?`, f.usage.InputTokens, f.usage.OutputTokens, f.usage.TotalTokens,
+				f.usage.CostUSD, f.usage.Model, f.rowid); err != nil {
+				return err
+			}
+			touched[f.trace] = true
+		}
+		if strings.TrimSpace(defaultOwner) != "" {
+			ids, err := tx.QueryContext(ctx, `SELECT trace_id FROM traces WHERE source = ? AND owner_user_id = ''`, tracedb.SourceLive)
+			if err != nil {
+				return err
+			}
+			for ids.Next() {
+				var id string
+				if err := ids.Scan(&id); err != nil {
+					_ = ids.Close()
+					return err
+				}
+				touched[id] = true
+			}
+			if err := ids.Close(); err != nil {
+				return err
+			}
+			for _, q := range []string{
+				`UPDATE trace_spans SET owner_user_id = ? WHERE source = ? AND owner_user_id = ''`,
+				`UPDATE traces SET owner_user_id = ? WHERE source = ? AND owner_user_id = ''`,
+			} {
+				if _, err := tx.ExecContext(ctx, q, defaultOwner, tracedb.SourceLive); err != nil {
+					return err
+				}
+			}
+		}
+		ids := make([]string, 0, len(touched))
+		for id := range touched {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		return recomputeTraces(ctx, tx, ids, s.now().UTC().Format(time.RFC3339Nano))
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(touched), nil
+}
+
 // ---------------------------------------------------------------- imports
 
 func fileSHA(path string) (string, error) {

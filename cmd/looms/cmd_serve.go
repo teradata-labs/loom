@@ -2950,6 +2950,24 @@ func runServe(cmd *cobra.Command, args []string) {
 		if tdb := tdp.TraceDB(); tdb != nil {
 			loomService.SetTraceDB(tdb)
 			defer loomService.CloseTraceDB()
+			// Repair live traces older builds stored with no usage or owner.
+			// The owner fix applies only where callers get a default user.
+			if bf, ok := tdb.(interface {
+				BackfillLiveTraces(context.Context, string) (int, error)
+			}); ok {
+				owner := ""
+				if !userIDCfg.RequireUserID {
+					owner = userIDCfg.DefaultUserID
+					if owner == "" {
+						owner = "default-user"
+					}
+				}
+				if n, err := bf.BackfillLiveTraces(context.Background(), owner); err != nil {
+					logger.Warn("Could not backfill live traces", zap.Error(err))
+				} else if n > 0 {
+					logger.Info("Backfilled live traces", zap.Int("traces", n))
+				}
+			}
 			loomv1.RegisterTraceStoreServiceServer(grpcServer, server.NewTraceStoreService(loomService, tdb))
 			logger.Info("Trace store service registered; traces are persisted in the Loom database")
 		}
@@ -4133,6 +4151,15 @@ func runServe(cmd *cobra.Command, args []string) {
 		}
 
 		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
+		// The SSE weave stream bypasses the gRPC interceptors; give it the same
+		// default identity, so its sessions and traces belong to the same user.
+		if !userIDCfg.RequireUserID {
+			def := userIDCfg.DefaultUserID
+			if def == "" {
+				def = "default-user"
+			}
+			httpSrv.SetDefaultUserID(def)
+		}
 		if trajectoryService != nil {
 			httpSrv.EnableTrajectories()
 		}
