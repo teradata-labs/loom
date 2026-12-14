@@ -125,6 +125,10 @@ type RunLuaToolOptions struct {
 	// Progress receives each run's activity. It may be nil and must not
 	// block.
 	Progress func(luasandbox.ProgressEvent)
+	// Pinned, when set, fixes which scripts may run and the exact source each
+	// must have (W6.4.1). nil keeps the generic behavior: inline source and
+	// any resolvable saved script.
+	Pinned *PinnedScripts
 }
 
 // RunLuaTool is the run_lua builtin: it runs one Lua script whose tool calls
@@ -283,6 +287,11 @@ func (t *RunLuaTool) Execute(ctx context.Context, params map[string]interface{})
 	if err != nil {
 		return luaFailure(span, start, ResolvedScript{}, LuaCodeInvalidParams, err.Error(), "", false), nil
 	}
+	if p.script != "" {
+		if refused := t.refuseInlineIfPinned(span, start); refused != nil {
+			return refused, nil
+		}
+	}
 	script := ResolvedScript{Name: "inline", Source: p.script, Trust: luasandbox.TrustInline}
 	if p.name != "" {
 		var refused *shuttle.Result
@@ -352,6 +361,10 @@ func (t *RunLuaTool) resolve(ctx context.Context, span *observability.Span, star
 func (t *RunLuaTool) runResolved(ctx context.Context, span *observability.Span, start time.Time, script ResolvedScript, args map[string]any, timeout time.Duration) *shuttle.Result {
 	span.SetAttribute("lua.script", script.Name)
 	span.SetAttribute("lua.trust", script.Trust.String())
+
+	if refused := t.checkPinned(span, start, script); refused != nil {
+		return refused
+	}
 
 	sessionID, _ := ctx.Value("session_id").(string)
 	if sessionID == "" {

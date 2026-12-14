@@ -165,7 +165,21 @@ type Registry struct {
 	// entry. Subsystems (extractor, task manager, error store) keep running
 	// regardless. Set by SetSuppressedBuiltinTools. Protected by mu.
 	suppressedBuiltinTools []string
+
+	// serverToolFactory builds tools.builtin entries that need server wiring
+	// and so cannot come from builtin.ByName as declared. Without it,
+	// registry-built agents such as workflow stages silently lose those
+	// tools. Set by SetServerToolFactory. Protected by mu.
+	serverToolFactory ServerToolFactory
 }
+
+// ServerToolFactory builds a builtin tool that needs server wiring. buildAgent
+// consults it before builtin.ByName for every tools.builtin entry, so it may
+// replace a tool ByName also knows (agent_management with the server's
+// skill-write hook) or build one ByName does not know. It returns (nil, nil)
+// for a name it does not build, and an error when it builds the name but
+// cannot configure it; the tool is then left out and logged.
+type ServerToolFactory func(name string) (shuttle.Tool, error)
 
 // AgentInstanceInfo tracks runtime information about an agent instance
 type AgentInstanceInfo struct {
@@ -368,6 +382,15 @@ func (r *Registry) SetDecisionShadowStore(store decision.ShadowStore) {
 	r.decisionShadowStore = store
 	r.logger.Info("Decision shadow store configured in registry",
 		zap.Bool("store_present", store != nil))
+}
+
+// SetServerToolFactory installs the factory buildAgent consults for each
+// tools.builtin entry before builtin.ByName. Call it before agents are
+// created; agents already built keep the tools they have.
+func (r *Registry) SetServerToolFactory(f ServerToolFactory) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.serverToolFactory = f
 }
 
 // SetSuppressedBuiltinTools configures the server-level tool-surface policy.
@@ -1425,6 +1448,9 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	for _, name := range suppressedTools {
 		opts = append(opts, WithoutBuiltinTool(name))
 	}
+	if config.GetTools().GetDisabled() {
+		opts = append(opts, WithoutTools())
+	}
 
 	// Create memory with session storage for trace persistence
 	var memory *Memory
@@ -1576,6 +1602,9 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	// Only register tools explicitly listed in config.Tools.Builtin
 	// Pass agent's PromptRegistry for externalized tool descriptions
 	if config.Tools != nil && len(config.Tools.Builtin) > 0 {
+		r.mu.RLock()
+		serverToolFactory := r.serverToolFactory
+		r.mu.RUnlock()
 		// Filter builtin tools based on config
 		for _, toolName := range config.Tools.Builtin {
 			// The server constructs this tool later with request-scoped session
@@ -1590,7 +1619,25 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 			if toolName == ManageLuaScriptsToolName {
 				continue // registered with the saved-script tools below
 			}
-			tool := builtin.ByName(toolName)
+			// Tools that need server wiring come first; the factory declines
+			// (nil, nil) every other name. A tool it cannot configure is left
+			// out: a call to it then fails as "tool not found" instead of
+			// running a half-wired tool.
+			var tool shuttle.Tool
+			if serverToolFactory != nil {
+				built, err := serverToolFactory(toolName)
+				if err != nil {
+					r.logger.Warn("Server-built tool not registered",
+						zap.String("tool", toolName),
+						zap.String("agent", config.Name),
+						zap.Error(err))
+					continue
+				}
+				tool = built
+			}
+			if tool == nil {
+				tool = builtin.ByName(toolName)
+			}
 			if tool != nil {
 				// Wrap with PromptAwareTool if prompts registry available
 				if agent.prompts != nil {

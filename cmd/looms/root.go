@@ -71,7 +71,7 @@ Support:
 	rootCmd.PersistentFlags().String("llm-provider", "anthropic", "LLM provider (anthropic, bedrock, bedrock-mantle, ollama, openai, azure-openai, mistral, gemini, huggingface, litellm, vercel-ai-gateway)")
 	rootCmd.PersistentFlags().String("anthropic-key", "", "Anthropic API key (or use keyring/env)")
 	rootCmd.PersistentFlags().String("anthropic-model", "claude-sonnet-4-5-20250929", "Anthropic model")
-	rootCmd.PersistentFlags().Float64("temperature", 1.0, "LLM temperature")
+	rootCmd.PersistentFlags().Float64("temperature", 0, "LLM temperature (0 = the model's default; Bedrock then sends no temperature)")
 	rootCmd.PersistentFlags().Int("max-tokens", 4096, "Maximum tokens per request")
 
 	// Database flags

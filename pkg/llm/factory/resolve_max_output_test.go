@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestResolveMaxOutput exercises the precedence rules for the output token cap
@@ -105,4 +106,24 @@ func TestResolveMaxOutput(t *testing.T) {
 			assert.Equal(t, tt.wantMaxOutputCap, got, tt.description)
 		})
 	}
+}
+
+// The factory backs runtime model switching (the server's model-switch RPCs
+// build providers through it); an unset temperature must reach the provider
+// as 0 so Bedrock leaves the field out (gpt-6-astra rejects it). The Bedrock
+// clients' own tests pin that a 0 is then omitted from the request.
+func TestNewProviderFactory_LeavesUnsetTemperatureUnset(t *testing.T) {
+	f := NewProviderFactory(FactoryConfig{
+		DefaultProvider:    "bedrock",
+		BedrockRegion:      "us-west-2",
+		BedrockBearerToken: "test-token-not-real", // bearer auth: no credential lookup
+	})
+	assert.Equal(t, 0.0, f.config.Temperature, "0 means not configured; the provider decides")
+
+	p, err := f.CreateProvider("bedrock", "us.openai.gpt-6-astra")
+	require.NoError(t, err, "a model that rejects temperature is still a valid switch target")
+	require.NotNil(t, p)
+
+	f = NewProviderFactory(FactoryConfig{Temperature: 0.4})
+	assert.Equal(t, 0.4, f.config.Temperature, "a configured temperature is kept")
 }

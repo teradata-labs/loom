@@ -45,6 +45,21 @@ type LuaToolsConfig struct {
 	ScriptsDir string `mapstructure:"scripts_dir"`
 	// Scripts controls saved scripts.
 	Scripts LuaScriptsConfig `mapstructure:"scripts"`
+	// Pinned is the fixed-script mode for a profile that promises reviewed
+	// scripts (W6.4.1). Unset, run_lua behaves generically.
+	Pinned LuaPinnedConfig `mapstructure:"pinned"`
+}
+
+// LuaPinnedConfig is tools.lua.pinned. When Scripts is non-empty or
+// InlineAllowed is false, run_lua refuses inline source (unless allowed) and
+// runs a named script only when its source hashes to the pinned sha256.
+type LuaPinnedConfig struct {
+	// InlineAllowed keeps `script` (inline source) available. Default true;
+	// a reviewed-script profile sets it false.
+	InlineAllowed bool `mapstructure:"inline_allowed"`
+	// Scripts maps a script name to the lowercase hex sha256 of its exact
+	// reviewed source.
+	Scripts map[string]string `mapstructure:"scripts"`
 }
 
 // LuaScriptsConfig is tools.lua.scripts.
@@ -176,6 +191,7 @@ func setLuaDefaults() {
 	viper.SetDefault("tools.lua.scripts_dir", "")
 	viper.SetDefault("tools.lua.scripts.save_enabled", true)
 	viper.SetDefault("tools.lua.scripts.publish_as_tool_enabled", false)
+	viper.SetDefault("tools.lua.pinned.inline_allowed", true)
 }
 
 // limits converts the config to engine limits (normalized).
@@ -248,6 +264,13 @@ func newLuaRuntime(c LuaToolsConfig, guards luaGuards, memLimit uint64, dataDir 
 	if err := pol.Validate(); err != nil {
 		return nil, fmt.Errorf("tools.lua.tools: %w", err)
 	}
+	var pinned *agent.PinnedScripts
+	if len(c.Pinned.Scripts) > 0 || !c.Pinned.InlineAllowed {
+		pinned = &agent.PinnedScripts{InlineAllowed: c.Pinned.InlineAllowed, Hashes: c.Pinned.Scripts}
+		if err := pinned.Validate(); err != nil {
+			return nil, fmt.Errorf("tools.lua.pinned: %w", err)
+		}
+	}
 	slots, runMem := luasandbox.DeriveCapacity(memLimit, pol.Limits.MemoryBytes)
 	if slots == 0 {
 		// The process is too small for even two minimum-budget runs within
@@ -284,6 +307,7 @@ func newLuaRuntime(c LuaToolsConfig, guards luaGuards, memLimit uint64, dataDir 
 			Policy:  func(context.Context) (luasandbox.Policy, error) { return pol, nil },
 			Gate:    luasandbox.NewGate(slots, perKey),
 			Resolve: agent.StoreScriptResolver(st),
+			Pinned:  pinned,
 		},
 		scripts: agent.LuaScriptsOptions{
 			Store:          st,

@@ -1,5 +1,6 @@
 // Modified for loom, 2026: table.sort refuses a length longer than an int (golua PR #136);
-// table.create charges the table header under a memory quota.
+// table.create charges the table header under a memory quota; table.concat of a table
+// without a metatable charges, then allocates the result once (loom-only).
 // See third_party/golua/README.md for the list of changes from upstream.
 
 package tablelib
@@ -45,7 +46,7 @@ func concat(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 	if err := c.Check1Arg(); err != nil {
 		return nil, err
 	}
-	_, err := c.TableArg(0)
+	tbl, err := c.TableArg(0)
 	if err != nil {
 		return nil, err
 	}
@@ -81,6 +82,13 @@ func concat(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 		var item rt.Value
 		if i > j {
 			return c.PushingNext1(t.Runtime, rt.StringValue("")), nil
+		}
+		if tbl.Metatable() == nil {
+			s, err := concatRaw(t, tbl, sep, i, j)
+			if err != nil {
+				return nil, err
+			}
+			return c.PushingNext1(t.Runtime, rt.StringValue(s)), nil
 		}
 		item, err = rt.Index(t, tblVal, rt.IntValue(i))
 		if err != nil {
@@ -118,6 +126,50 @@ func concat(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 		return c.PushingNext1(t.Runtime, rt.StringValue(sb.String())), nil
 	}
 	return nil, err
+}
+
+// concatRaw concatenates items i to j of a table that has no metatable
+// (loom-only). Reading such a table cannot run Lua code, so the items are
+// read twice: first to charge their memory and CPU exactly as the general
+// path does (in the same order) and to sum the result length, then to copy
+// them into a buffer allocated once at its final size. The general path
+// appends to a strings.Builder, whose growth keeps the old and the new buffer
+// (and earlier ones, until the collector runs) alive at once: a budget-killed
+// table.concat reached 3.1 times its memory budget in process memory on
+// linux/amd64, above the PeakMemoryOverhead the sandbox gate plans for. Here
+// the limit fires before the buffer exists.
+func concatRaw(t *rt.Thread, tbl *rt.Table, sep string, i, j int64) (string, error) {
+	total := 0
+	for k := i; ; k++ {
+		if k > i {
+			t.RequireBytes(len(sep))
+			total += len(sep)
+		}
+		t.RequireCPU(1) // what rt.Index charges for a raw read
+		item := rt.RawGet(tbl, rt.IntValue(k))
+		s, ok := item.ToString()
+		if !ok {
+			return "", errInvalidConcatValue(item, k)
+		}
+		t.RequireBytes(len(s))
+		total += len(s)
+		if k == j || k == math.MaxInt64 {
+			break
+		}
+	}
+	var sb strings.Builder
+	sb.Grow(total)
+	for k := i; ; k++ {
+		if k > i {
+			sb.WriteString(sep)
+		}
+		s, _ := rt.RawGet(tbl, rt.IntValue(k)).ToString()
+		sb.WriteString(s)
+		if k == j || k == math.MaxInt64 {
+			break
+		}
+	}
+	return sb.String(), nil
 }
 
 func errInvalidConcatValue(v rt.Value, i int64) error {

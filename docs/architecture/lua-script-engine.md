@@ -249,6 +249,14 @@ and tail; structured data becomes a summary with a JSON preview). Converting Lua
 Go stops at the first entry that cannot fit and charges CPU per entry visited, so
 `json.encode` of a huge table fails fast instead of building uncharged temporaries.
 
+The size of a host result is measured without encoding it, so the measurement must
+equal what `encoding/json` would write. The bytes it writes for control characters,
+`<`, `>`, `&`, U+2028, U+2029 and invalid UTF-8 changed between Go releases: Go 1.22
+writes backspace and form feed as two-byte escapes, and Go 1.27 writes an invalid byte
+as a raw U+FFFD (3 bytes) instead of a six-byte escape. The measurer therefore reads
+those lengths from `encoding/json` when the package loads. Before, they were written
+down: the measurement was 3 bytes long for each invalid byte on Go 1.27, and 4 bytes
+long for each backspace or form feed on every release since Go 1.22.
 ### Agent bridge (`pkg/agent`)
 
 `Agent.NewLuaHost(ctx, LuaHostOptions)` builds the `Host` for one run, and `RunLuaTool`
@@ -348,6 +356,13 @@ bound.
 | Internal panics end the run as `engine_error`, not `host_error` | `TestInternalPanicsAreEngineErrors`, `TestFormatPWithoutArgumentIsAnError` |
 | Error text is bounded and carries no heap addresses | `TestErrorTextIsBounded` |
 | Converting a huge table fails fast | `TestConversionIsBoundedBeforeAllocating` |
+| `table.concat` gives the same results and errors on both paths, and a budget-killed concat of a plain table allocates no result | `TestConcatPathsAgree`, `TestConcatChargesBeforeAllocating` |
+| A failed or cancelled host yields no accepted result, even when the script hides the failure | `TestFailedOrCancelledHostYieldsNoAcceptedResult`, `TestNoToolCallStartsAfterCancellation`, `TestToolLevelFailureIsDataNotAcceptance` |
+| The worst measured process memory of a budget-killed run stays within `PeakMemoryOverhead` (normal builds) | `TestMeasureMemoryHeadroom` (opt-in) |
+| Measured JSON size equals `encoding/json` on the toolchain that built the binary (every byte, U+2028/U+2029, cut and invalid sequences, 2000 seeded strings) | `TestQuotedLenMatchesEncodingJSONOnThisToolchain`, `TestMeasureJSONMatchesEncodingJSON` |
+| `gsub` string replacements give the same results and errors as upstream's regexp expansion | `TestGsubReplacementMatchesUpstream` |
+| `gsub` with only empty substitutions returns `""` | `TestGsubEmptyResult` |
+| `gsub` is charged CPU per match, and a CPU budget stops a `gsub` loop | `TestGsubChargesCPUPerMatch`, `TestGsubTicksPerSecondNearPlainLua` |
 | Nesting limits cannot multiply across levels; long flat scripts pass | `TestSourceGuardBoundsTotalNesting`, `TestSourceGuardAllowsLongFlatScripts` |
 
 ## Measured Behaviour
@@ -360,6 +375,8 @@ Apple M-series, `CGO_ENABLED=0`, vendored golua (probes on Go 1.25.3, tests on G
 | CPU ticks per second of plain Lua | about 2×10⁸ (call-heavy code about 6×10⁷) |
 | Peak process memory of a budget-killed run, tables | 0.8× to 1.25× the budget |
 | Peak process memory of a budget-killed run, small strings and closures | 2.0× to 2.7× the budget (golua does not charge string headers or the full closure size) |
+| Same, measured 2026-11-06 at a 32 MiB budget, go1.26.5 (`TestMeasureMemoryHeadroom`, `LUASANDBOX_MEASURE=1`) | worst case closures, 2.5× to 2.6× on windows/amd64 and linux/amd64; `table.concat` was 2.1× to 3.13× on linux/amd64 before the exact-size path and is now below 0.1× |
+| Same under the race detector | process memory up to 4.5× (`table.concat`, before the fix) while heap ratios match normal builds; the race runtime changes allocation and release timing, so the factor is checked on normal builds only |
 | Go-function and nested-loop nesting | capped at 1000 levels ("stack overflow" Lua error) |
 
 `DeriveCapacity` plans for 3× (the worst measured ratio, rounded up): concurrent runs at

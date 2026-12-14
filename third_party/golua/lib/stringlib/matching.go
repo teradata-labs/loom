@@ -1,6 +1,9 @@
 // Modified for loom, 2026: init positions saturate and gsub formats integers in 64 bits (golua PR #136);
 // string.match fails for a start past the end instead of slicing out of range;
-// pattern matches poll for a stop request (loom-only).
+// pattern matches poll for a stop request (loom-only); gsub parses a string
+// replacement once per call instead of running a regexp at every match, and a
+// gsub whose substitutions are all empty returns "" instead of its input, and
+// gsub charges CPU for each match (loom-only).
 // See third_party/golua/README.md for the list of changes from upstream.
 
 package stringlib
@@ -8,7 +11,6 @@ package stringlib
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -239,6 +241,12 @@ func gsub(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 	var replF func([]pattern.Capture) (string, bool, error)
 
 	if replString, ok := repl.TryString(); ok {
+		// The replacement is parsed once per call (loom-only). Upstream ran a
+		// Go regexp over it at every match, which cost several times the
+		// interpreter work it charged as CPU; under the race detector a
+		// million-match gsub took 33 times longer instead of about 10. The
+		// parts, their order, the charges and the errors are unchanged.
+		parts := parseReplacement(replString)
 		replF = func(captures []pattern.Capture) (string, bool, error) {
 			cStrings := [10]string{}
 			maxIndex := len(captures) - 1
@@ -255,33 +263,28 @@ func gsub(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 				cStrings[1] = cStrings[0]
 				maxIndex = 1
 			}
-			var err error
 			t.RequireCPU(uint64(len(replString)))
 			t.RequireBytes(len(replString))
-			return gsubPtn.ReplaceAllStringFunc(replString, func(x string) string {
-				if err != nil {
-					return ""
-				}
-				b := x[1]
-				switch {
-				case '0' <= b && b <= '9':
-					idx := int(b - '0')
-					if idx > maxIndex {
-						err = pattern.ErrInvalidCaptureIdx(idx)
-						return ""
+			var out strings.Builder
+			out.Grow(len(replString))
+			for _, p := range parts {
+				switch p.kind {
+				case replLiteral:
+					out.WriteString(p.text)
+				case replInvalid:
+					return "", false, pattern.ErrInvalidPct
+				case replCapture:
+					if p.index > maxIndex {
+						return "", false, pattern.ErrInvalidCaptureIdx(p.index)
 					}
-					s := cStrings[b-'0']
-					if len(s) > 2 {
-						t.RequireBytes(len(s) - 2)
+					cs := cStrings[p.index]
+					if len(cs) > 2 {
+						t.RequireBytes(len(cs) - 2)
 					}
-					return s
-				case b == '%':
-					return x[1:]
-				default:
-					err = pattern.ErrInvalidPct
+					out.WriteString(cs)
 				}
-				return x[1:]
-			}), false, err
+			}
+			return out.String(), false, nil
 		}
 	} else if replTable, ok := repl.TryTable(); ok {
 		replF = func(captures []pattern.Capture) (string, bool, error) {
@@ -324,6 +327,7 @@ func gsub(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 		sb         strings.Builder // Build the result string into this
 		matchCount int64
 		allowEmpty = true
+		replaced   bool // a substitution wrote to sb (loom-only; see below)
 	)
 	// We require memory for the string we build as we go along.  In order to
 	// save allocations in case there are no substitutions, we do not start
@@ -336,6 +340,7 @@ func gsub(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 		if len(captures) == 0 {
 			break
 		}
+		t.RequireCPU(gsubMatchCPU)
 		gc := captures[0]
 		start, end := gc.Start(), gc.End()
 		if allowEmpty || start != si || end != si {
@@ -350,6 +355,7 @@ func gsub(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 				_, _ = sb.WriteString(s[sj:start])
 				_, _ = sb.WriteString(sub)
 				sj = end
+				replaced = true
 			}
 		}
 		allowEmpty = start >= end
@@ -361,8 +367,11 @@ func gsub(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 	}
 	var res rt.Value
 	switch {
-	case sb.Len() == 0:
-		// We return the input string to save an allocation.
+	case !replaced:
+		// No substitution: return the input string to save an allocation.
+		// Upstream tested sb.Len() == 0, which also holds when every
+		// substitution was empty, so ("ab"):gsub(".", "") returned "ab"
+		// instead of "" (loom-only fix).
 		res = c.Arg(0)
 	case sj < len(s):
 		t.RequireBytes(len(s) - sj)
@@ -378,7 +387,65 @@ func gsub(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 	return next, nil
 }
 
-var gsubPtn = regexp.MustCompile("%.")
+// gsubMatchCPU is the CPU charged for each gsub match on top of the matcher's
+// own steps (loom-only). The substitution loop runs in Go, so it takes no
+// interpreter steps: upstream charged about 2 ticks for a match that costs
+// about 200 ns, against about 10 ns per tick of plain Lua (measured with Go
+// 1.26.5 on windows/amd64). 16 ticks per match keeps a gsub-heavy script
+// within about 2x of plain Lua's ticks per second, so the CPU budget, and not
+// only the wall budget, bounds it.
+const gsubMatchCPU = 16
+
+// replPart is one piece of a gsub replacement string: literal text, a
+// capture reference (%0 to %9) or an invalid escape.
+type replPart struct {
+	kind  replKind
+	text  string
+	index int
+}
+
+type replKind uint8
+
+const (
+	replLiteral replKind = iota
+	replCapture
+	replInvalid
+)
+
+// parseReplacement splits a gsub replacement string the way upstream's
+// regexp "%." did, so the result is the same for every input: "%" and the
+// next character form an escape, except that a "%" at the end or before a
+// newline (which "." does not match) is literal. "%%" is a literal "%", "%"
+// and a digit is a capture reference, and any other escape is invalid. The
+// error is raised only when a substitution uses the replacement, as before.
+func parseReplacement(r string) []replPart {
+	var parts []replPart
+	lit := 0 // start of the pending literal text
+	flush := func(end int) {
+		if end > lit {
+			parts = append(parts, replPart{kind: replLiteral, text: r[lit:end]})
+		}
+	}
+	for i := 0; i < len(r); i++ {
+		if r[i] != '%' || i+1 >= len(r) || r[i+1] == '\n' {
+			continue
+		}
+		flush(i)
+		b := r[i+1]
+		switch {
+		case '0' <= b && b <= '9':
+			parts = append(parts, replPart{kind: replCapture, index: int(b - '0')})
+		case b == '%':
+			parts = append(parts, replPart{kind: replLiteral, text: "%"})
+		default:
+			parts = append(parts, replPart{kind: replInvalid})
+		}
+		i++
+		lit = i + 1
+	}
+	flush(len(r))
+	return parts
+}
 
 func subToString(r *rt.Runtime, key string, val rt.Value) (string, bool, error) {
 	if !rt.Truth(val) {

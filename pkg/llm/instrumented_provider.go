@@ -15,6 +15,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -607,18 +608,44 @@ func lastUserMessagePreview(messages []llmtypes.Message) string {
 		if m.Role != "user" {
 			continue
 		}
-		if m.Content != "" {
-			return truncatePreview(m.Content)
-		}
-		var parts []string
-		for _, b := range m.ContentBlocks {
-			if b.Type == "text" && b.Text != "" {
-				parts = append(parts, b.Text)
-			}
-		}
-		return truncatePreview(strings.Join(parts, " "))
+		return truncatePreview(messageText(m))
 	}
 	return ""
+}
+
+// messageText returns a message's text, joining text blocks of multi-modal
+// messages and skipping image blocks.
+func messageText(m llmtypes.Message) string {
+	if m.Content != "" {
+		return m.Content
+	}
+	var parts []string
+	for _, b := range m.ContentBlocks {
+		if b.Type == "text" && b.Text != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// setInputMessages records every message sent to the model as OpenInference
+// llm.input_messages attributes, which Phoenix renders as the span's chat
+// input. Each content and tool-argument value is bounded by truncatePreview.
+func setInputMessages(span *observability.Span, messages []llmtypes.Message) {
+	for i, m := range messages {
+		prefix := fmt.Sprintf("llm.input_messages.%d.message.", i)
+		span.SetAttribute(prefix+"role", m.Role)
+		if text := messageText(m); text != "" {
+			span.SetAttribute(prefix+"content", truncatePreview(text))
+		}
+		for j, tc := range m.ToolCalls {
+			tcPrefix := fmt.Sprintf("%stool_calls.%d.tool_call.", prefix, j)
+			span.SetAttribute(tcPrefix+"function.name", tc.Name)
+			if args, err := json.Marshal(tc.Input); err == nil {
+				span.SetAttribute(tcPrefix+"function.arguments", truncatePreview(string(args)))
+			}
+		}
+	}
 }
 
 // Ensure InstrumentedProvider implements LLMProvider interface

@@ -1440,3 +1440,78 @@ func TestOTelTracerExportsRedactedTypedValues(t *testing.T) {
 func TestOTelTracerImplementsTracer(t *testing.T) {
 	var _ Tracer = (*OTelTracer)(nil) // compile-time check duplicated for clarity
 }
+
+// TestOpenInferenceAttrs verifies the span kind, input and output Phoenix reads.
+func TestOpenInferenceAttrs(t *testing.T) {
+	tr, exp := newInMemoryOTelTracer(t)
+
+	cases := []struct {
+		name, kind, in, out string
+	}{
+		{"llm.completion", "LLM", "hi", "hello"},
+		{"agent.chat_with_progress", "AGENT", "question", "answer"},
+		{"agent.tool_execution", "TOOL", `{"q":1}`, `{"success":true}`},
+		{"session_store.save_message", "CHAIN", "", ""},
+	}
+	for _, c := range cases {
+		_, s := tr.StartSpan(context.Background(), c.name)
+		if c.in != "" {
+			s.SetAttribute("message.preview", c.in)
+			s.SetAttribute("response.preview", c.out)
+		}
+		tr.EndSpan(s)
+	}
+
+	got := map[string]map[string]string{}
+	for _, s := range exp.GetSpans() {
+		m := map[string]string{}
+		for _, kv := range s.Attributes {
+			m[string(kv.Key)] = kv.Value.Emit()
+		}
+		got[s.Name] = m
+	}
+	for _, c := range cases {
+		a := got[c.name]
+		if a["openinference.span.kind"] != c.kind {
+			t.Errorf("%s: kind = %q, want %q", c.name, a["openinference.span.kind"], c.kind)
+		}
+		if a["input.value"] != c.in || a["output.value"] != c.out {
+			t.Errorf("%s: input/output = %q/%q, want %q/%q", c.name, a["input.value"], a["output.value"], c.in, c.out)
+		}
+		if _, ok := a["input.mime_type"]; ok != (c.in != "") {
+			t.Errorf("%s: input.mime_type present = %v", c.name, ok)
+		}
+	}
+}
+
+func TestTruncatePreviewUsesConfiguredLimit(t *testing.T) {
+	t.Cleanup(func() { SetPreviewMaxChars(0) })
+	if got := TruncatePreview(strings.Repeat("a", DefaultPreviewMaxChars)); got != strings.Repeat("a", DefaultPreviewMaxChars) {
+		t.Errorf("default limit cut a %d-rune value", DefaultPreviewMaxChars)
+	}
+	SetPreviewMaxChars(3)
+	if got := TruncatePreview("界界界界"); got != "界界界…" {
+		t.Errorf("TruncatePreview = %q, want 3 runes plus ellipsis", got)
+	}
+	SetPreviewMaxChars(-1)
+	if PreviewMaxChars() != DefaultPreviewMaxChars {
+		t.Errorf("non-positive limit should restore the default, got %d", PreviewMaxChars())
+	}
+}
+
+func TestInputMessagesExportedUnprefixed(t *testing.T) {
+	tr, exp := newInMemoryOTelTracer(t)
+	_, s := tr.StartSpan(context.Background(), "llm.completion")
+	s.SetAttribute("llm.input_messages.0.message.role", "system")
+	s.SetAttribute("llm.input_messages.1.message.content", "hi")
+	tr.EndSpan(s)
+	keys := map[string]bool{}
+	for _, kv := range exp.GetSpans()[0].Attributes {
+		keys[string(kv.Key)] = true
+	}
+	for _, k := range []string{"llm.input_messages.0.message.role", "llm.input_messages.1.message.content"} {
+		if !keys[k] {
+			t.Errorf("%s not exported as-is", k)
+		}
+	}
+}

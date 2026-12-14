@@ -213,7 +213,7 @@ func TestRegisterYAMLBuiltinTools_SkipsLuaTools(t *testing.T) {
 	withViperMinimalMode(t, false, false)
 	core, logs := observer.New(zapcore.DebugLevel)
 	ag := agent.NewAgent(nil, nil)
-	registerYAMLBuiltinTools(ag, newCfg("run_lua", "manage_lua_scripts"), nil, zap.New(core), "  ", "agent_management")
+	registerYAMLBuiltinTools(ag, newCfg("run_lua", "manage_lua_scripts"), nil, zap.New(core), "  ", "agent_management", nil)
 	assert.Empty(t, logs.FilterMessage("  Unknown builtin tool").All())
 	assert.False(t, hasTool(ag, agent.RunLuaToolName))
 }

@@ -195,34 +195,74 @@ func (m *jsonMeasure) quoted(s string) {
 }
 
 // quotedLen is len(json.Marshal(s)) without allocating it.
+//
+// The bytes encoding/json writes for a control character, an HTML-sensitive
+// character, U+2028, U+2029 or an invalid UTF-8 byte differ between Go
+// releases: Go 1.22 writes backspace and form feed as two-byte escapes, and
+// Go 1.27 writes an invalid byte as a raw U+FFFD instead of a six-byte
+// escape. So the lengths are measured from encoding/json itself when the
+// package loads, not written down here, and the count matches the toolchain
+// that built the binary.
 func quotedLen(s string) int {
 	n := 2
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c < utf8.RuneSelf {
-			switch {
-			case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t':
-				n += 2
-			case c < 0x20 || c == '<' || c == '>' || c == '&':
-				n += 6
-			default:
-				n++
-			}
+			n += escLen.ascii[c]
 			i++
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		switch {
 		case r == utf8.RuneError && size == 1:
-			n += 6 // �
-		case r == ' ' || r == ' ':
-			n += 6
+			n += escLen.invalid
+		case r == lineSeparator:
+			n += escLen.lineSep
+		case r == paragraphSeparator:
+			n += escLen.paraSep
 		default:
 			n += size
 		}
 		i += size
 	}
 	return n
+}
+
+// U+2028 and U+2029 are valid JSON but end a line in JavaScript, so
+// encoding/json escapes them.
+const (
+	lineSeparator      = rune(0x2028)
+	paragraphSeparator = rune(0x2029)
+)
+
+// escLen holds the encoded length of each input whose encoding is
+// toolchain-dependent. Every other valid rune encodes as itself.
+var escLen = measureEscapes()
+
+type escapeLengths struct {
+	ascii                     [utf8.RuneSelf]int
+	invalid, lineSep, paraSep int
+}
+
+func measureEscapes() escapeLengths {
+	var e escapeLengths
+	for c := range e.ascii {
+		e.ascii[c] = encodedLen(string([]byte{byte(c)}))
+	}
+	e.invalid = encodedLen(string([]byte{0xff}))
+	e.lineSep = encodedLen(string(lineSeparator))
+	e.paraSep = encodedLen(string(paragraphSeparator))
+	return e
+}
+
+// encodedLen is the length of s as encoding/json writes it, without quotes.
+func encodedLen(s string) int {
+	b, err := json.Marshal(s)
+	if err != nil {
+		// A Go string always encodes; this would be a broken toolchain.
+		panic("luasandbox: encoding/json rejected a string: " + err.Error())
+	}
+	return len(b) - 2
 }
 
 func mapKeys(m map[string]any) func(func(string) bool) {

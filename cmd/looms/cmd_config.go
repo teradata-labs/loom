@@ -344,7 +344,11 @@ func runConfigShow(cmd *cobra.Command, args []string) {
 			fmt.Printf("  API Key: (not set)\n")
 		}
 	}
-	fmt.Printf("  Temperature: %.1f\n", config.LLM.Temperature)
+	if config.LLM.Temperature > 0 {
+		fmt.Printf("  Temperature: %.1f\n", config.LLM.Temperature)
+	} else {
+		fmt.Printf("  Temperature: (model default)\n")
+	}
 	fmt.Printf("  Max Tokens: %d\n", config.LLM.MaxTokens)
 	fmt.Println()
 
@@ -532,8 +536,7 @@ llm:
 `
 	}
 
-	config += `  temperature: 1.0
-  max_tokens: 4096
+	config += `  max_tokens: 4096
   timeout_seconds: 60
 
 database:
