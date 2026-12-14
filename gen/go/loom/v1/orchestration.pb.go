@@ -325,8 +325,9 @@ func (ToolRouteOn) EnumDescriptor() ([]byte, []int) {
 	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{4}
 }
 
-// Why a run suspended. Every value is a place a human or supervising agent
-// takes over; none of them is a failure.
+// Why a run suspended. Every value but TIMER is a place a human or
+// supervising agent takes over; TIMER is a place the host's clock does. None
+// of them is a failure.
 type SuspendReason int32
 
 const (
@@ -353,6 +354,12 @@ const (
 	// before it kept, and `error` says what happened. Approving re-enters the
 	// state; nothing earlier is paid for again.
 	SuspendReason_SUSPEND_REASON_ERROR SuspendReason = 7
+	// A wait state (WaitState) is entered, its time has not come, and the host
+	// does not wait in the process. The checkpoint's resume_at_ms is the time
+	// the wait ends. Approving goes on along the state's route "done", at any
+	// time; REVISE is refused. No host in this repository takes such a run up
+	// by itself.
+	SuspendReason_SUSPEND_REASON_TIMER SuspendReason = 8
 )
 
 // Enum value maps for SuspendReason.
@@ -366,6 +373,7 @@ var (
 		5: "SUSPEND_REASON_NESTED",
 		6: "SUSPEND_REASON_BUBBLED",
 		7: "SUSPEND_REASON_ERROR",
+		8: "SUSPEND_REASON_TIMER",
 	}
 	SuspendReason_value = map[string]int32{
 		"SUSPEND_REASON_UNSPECIFIED":     0,
@@ -376,6 +384,7 @@ var (
 		"SUSPEND_REASON_NESTED":          5,
 		"SUSPEND_REASON_BUBBLED":         6,
 		"SUSPEND_REASON_ERROR":           7,
+		"SUSPEND_REASON_TIMER":           8,
 	}
 )
 
@@ -1423,8 +1432,15 @@ type WorkflowCheckpoint struct {
 	// checkpoint of that run: a resume of it would run the steps after it a
 	// second time. `looms workflow resume` does so for a state machine.
 	RunFinishedAtMs int64 `protobuf:"varint,37,opt,name=run_finished_at_ms,json=runFinishedAtMs,proto3" json:"run_finished_at_ms,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The time the wait ends (Unix milliseconds), when suspend_reason is TIMER;
+	// 0 on every other checkpoint. It is never before the time the engine
+	// worked out: a fraction of a millisecond is rounded up. On a checkpoint
+	// around a child's TIMER park (suspend_reason NESTED) it is 0, and the
+	// time is in nested_checkpoint. A host reads it with
+	// orchestration.TimerParkOf, which goes down to the run that waits.
+	ResumeAtMs    int64 `protobuf:"varint,38,opt,name=resume_at_ms,json=resumeAtMs,proto3" json:"resume_at_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkflowCheckpoint) Reset() {
@@ -1614,6 +1630,13 @@ func (x *WorkflowCheckpoint) GetError() string {
 func (x *WorkflowCheckpoint) GetRunFinishedAtMs() int64 {
 	if x != nil {
 		return x.RunFinishedAtMs
+	}
+	return 0
+}
+
+func (x *WorkflowCheckpoint) GetResumeAtMs() int64 {
+	if x != nil {
+		return x.ResumeAtMs
 	}
 	return 0
 }
@@ -4145,6 +4168,7 @@ type WorkflowState struct {
 	//	*WorkflowState_Agent
 	//	*WorkflowState_Tool
 	//	*WorkflowState_Delegate
+	//	*WorkflowState_Wait
 	Body isWorkflowState_Body `protobuf_oneof:"body"`
 	// signal -> transition. The keys ARE the legal signal vocabulary: a signal
 	// absent from this map is unroutable by definition, which is what makes
@@ -4167,7 +4191,8 @@ type WorkflowState struct {
 	// output_var are not a failed call: they stop the run or escalate, as in
 	// the other mode.
 	Route map[string]*Transition `protobuf:"bytes,4,rep,name=route,proto3" json:"route,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// Optional human gate evaluated after the body, before routing.
+	// Optional human gate evaluated after the body, before routing. A wait
+	// state has none: the definition check refuses it.
 	HitlGate *HITLGate `protobuf:"bytes,5,opt,name=hitl_gate,json=hitlGate,proto3" json:"hitl_gate,omitempty"`
 	// Terminal states end the run and return their output. route is ignored.
 	Terminal bool `protobuf:"varint,6,opt,name=terminal,proto3" json:"terminal,omitempty"`
@@ -4253,6 +4278,15 @@ func (x *WorkflowState) GetDelegate() *DelegateState {
 	return nil
 }
 
+func (x *WorkflowState) GetWait() *WaitState {
+	if x != nil {
+		if x, ok := x.Body.(*WorkflowState_Wait); ok {
+			return x.Wait
+		}
+	}
+	return nil
+}
+
 func (x *WorkflowState) GetRoute() map[string]*Transition {
 	if x != nil {
 		return x.Route
@@ -4302,11 +4336,19 @@ type WorkflowState_Delegate struct {
 	Delegate *DelegateState `protobuf:"bytes,3,opt,name=delegate,proto3,oneof"`
 }
 
+type WorkflowState_Wait struct {
+	// Wait for a time, and then go on along the route "done". It runs no
+	// model and no tool, and costs nothing.
+	Wait *WaitState `protobuf:"bytes,8,opt,name=wait,proto3,oneof"`
+}
+
 func (*WorkflowState_Agent) isWorkflowState_Body() {}
 
 func (*WorkflowState_Tool) isWorkflowState_Body() {}
 
 func (*WorkflowState_Delegate) isWorkflowState_Body() {}
+
+func (*WorkflowState_Wait) isWorkflowState_Body() {}
 
 // An agent turn.
 type AgentState struct {
@@ -4526,6 +4568,95 @@ func (x *ToolState) GetRouteOn() ToolRouteOn {
 	return ToolRouteOn_TOOL_ROUTE_ON_UNSPECIFIED
 }
 
+// A wait for a time: a state that does nothing until a point in time, and
+// then goes on.
+//
+// Exactly one of seconds, until and from_var is set; the definition check
+// refuses none of them and more than one. A wait state has the route "done"
+// and no other, and it has no hitl_gate, no vocab and is not terminal.
+//
+// When the walk enters the state, the engine works out the time the wait
+// ends. A time that has passed ends the state at once with "done". Otherwise
+// a host that waits in the process (orchestration.Config.WaitInProcess)
+// sleeps in the state until that time, and every other host gets the run
+// parked: suspend_reason TIMER, with the time in the checkpoint's
+// resume_at_ms. A resume with APPROVE goes on along "done" whatever the clock
+// says: the host is the one that knows whether it is time. REJECT ends the
+// run. REVISE is refused.
+//
+// A wait adds nothing to the data: the state after it is given the message
+// that the wait state was entered with, unchanged. The engine does not read
+// that message for a signal, for "vars" or for a list.
+type WaitState struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// A length of time in whole seconds, counted from the moment the walk
+	// enters the state. At least 1 and at most 315360000 (ten years of 365
+	// days, orchestration.MaxWaitSeconds).
+	Seconds int64 `protobuf:"varint,1,opt,name=seconds,proto3" json:"seconds,omitempty"`
+	// A point in time, in RFC 3339 ("2027-01-31T09:00:00Z"). A time that has
+	// passed when the state is entered ends the wait at once.
+	Until string `protobuf:"bytes,2,opt,name=until,proto3" json:"until,omitempty"`
+	// The name of a run variable. When the state is entered, the variable
+	// holds a whole number of seconds (the bounds of seconds apply) or an
+	// RFC 3339 time. A variable that the run does not have, or that holds
+	// neither, stops the state: it is a step that could not run. Surrounding
+	// spaces of the name are removed.
+	FromVar       string `protobuf:"bytes,3,opt,name=from_var,json=fromVar,proto3" json:"from_var,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WaitState) Reset() {
+	*x = WaitState{}
+	mi := &file_loom_v1_orchestration_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WaitState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WaitState) ProtoMessage() {}
+
+func (x *WaitState) ProtoReflect() protoreflect.Message {
+	mi := &file_loom_v1_orchestration_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WaitState.ProtoReflect.Descriptor instead.
+func (*WaitState) Descriptor() ([]byte, []int) {
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *WaitState) GetSeconds() int64 {
+	if x != nil {
+		return x.Seconds
+	}
+	return 0
+}
+
+func (x *WaitState) GetUntil() string {
+	if x != nil {
+		return x.Until
+	}
+	return ""
+}
+
+func (x *WaitState) GetFromVar() string {
+	if x != nil {
+		return x.FromVar
+	}
+	return ""
+}
+
 // Delegate to another workflow.
 //
 // One child or a hundred is the same step: a single child is a set of one.
@@ -4592,7 +4723,7 @@ type DelegateState struct {
 
 func (x *DelegateState) Reset() {
 	*x = DelegateState{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[40]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4604,7 +4735,7 @@ func (x *DelegateState) String() string {
 func (*DelegateState) ProtoMessage() {}
 
 func (x *DelegateState) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[40]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4617,7 +4748,7 @@ func (x *DelegateState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DelegateState.ProtoReflect.Descriptor instead.
 func (*DelegateState) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{40}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *DelegateState) GetWorkflow() *WorkflowPattern {
@@ -4726,7 +4857,7 @@ type Transition struct {
 
 func (x *Transition) Reset() {
 	*x = Transition{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[41]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4738,7 +4869,7 @@ func (x *Transition) String() string {
 func (*Transition) ProtoMessage() {}
 
 func (x *Transition) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[41]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4751,7 +4882,7 @@ func (x *Transition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Transition.ProtoReflect.Descriptor instead.
 func (*Transition) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{41}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *Transition) GetTarget() isTransition_Target {
@@ -4896,8 +5027,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x06action\x18\x01 \x01(\x0e2\x13.loom.v1.GateActionR\x06action\x12\x1a\n" +
 	"\bfeedback\x18\x02 \x01(\tR\bfeedback\x12\x1d\n" +
 	"\n" +
-	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\xf2\n" +
-	"\n" +
+	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\x94\v\n" +
 	"\x12WorkflowCheckpoint\x12-\n" +
 	"\x12checkpoint_version\x18\x01 \x01(\x05R\x11checkpointVersion\x12-\n" +
 	"\x12config_fingerprint\x18\x02 \x01(\tR\x11configFingerprint\x12\x1f\n" +
@@ -4926,7 +5056,9 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x13granted_transitions\x18\" \x01(\x05R\x12grantedTransitions\x129\n" +
 	"\x04vars\x18# \x03(\v2%.loom.v1.WorkflowCheckpoint.VarsEntryR\x04vars\x12\x14\n" +
 	"\x05error\x18$ \x01(\tR\x05error\x12+\n" +
-	"\x12run_finished_at_ms\x18% \x01(\x03R\x0frunFinishedAtMs\x1a=\n" +
+	"\x12run_finished_at_ms\x18% \x01(\x03R\x0frunFinishedAtMs\x12 \n" +
+	"\fresume_at_ms\x18& \x01(\x03R\n" +
+	"resumeAtMs\x1a=\n" +
 	"\x0fModelsUsedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aE\n" +
@@ -5167,11 +5299,12 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12+\n" +
 	"\x05value\x18\x02 \x01(\v2\x15.loom.v1.SignalFieldsR\x05value:\x028\x01\"&\n" +
 	"\fSignalFields\x12\x16\n" +
-	"\x06fields\x18\x01 \x03(\tR\x06fields\"\x8e\x03\n" +
+	"\x06fields\x18\x01 \x03(\tR\x06fields\"\xb8\x03\n" +
 	"\rWorkflowState\x12+\n" +
 	"\x05agent\x18\x01 \x01(\v2\x13.loom.v1.AgentStateH\x00R\x05agent\x12(\n" +
 	"\x04tool\x18\x02 \x01(\v2\x12.loom.v1.ToolStateH\x00R\x04tool\x124\n" +
-	"\bdelegate\x18\x03 \x01(\v2\x16.loom.v1.DelegateStateH\x00R\bdelegate\x127\n" +
+	"\bdelegate\x18\x03 \x01(\v2\x16.loom.v1.DelegateStateH\x00R\bdelegate\x12(\n" +
+	"\x04wait\x18\b \x01(\v2\x12.loom.v1.WaitStateH\x00R\x04wait\x127\n" +
 	"\x05route\x18\x04 \x03(\v2!.loom.v1.WorkflowState.RouteEntryR\x05route\x12.\n" +
 	"\thitl_gate\x18\x05 \x01(\v2\x11.loom.v1.HITLGateR\bhitlGate\x12\x1a\n" +
 	"\bterminal\x18\x06 \x01(\bR\bterminal\x12\x14\n" +
@@ -5196,7 +5329,11 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\broute_on\x18\x05 \x01(\x0e2\x14.loom.v1.ToolRouteOnR\arouteOn\x1a9\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x96\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"V\n" +
+	"\tWaitState\x12\x18\n" +
+	"\aseconds\x18\x01 \x01(\x03R\aseconds\x12\x14\n" +
+	"\x05until\x18\x02 \x01(\tR\x05until\x12\x19\n" +
+	"\bfrom_var\x18\x03 \x01(\tR\afromVar\"\x96\x03\n" +
 	"\rDelegateState\x124\n" +
 	"\bworkflow\x18\x01 \x01(\v2\x18.loom.v1.WorkflowPatternR\bworkflow\x12#\n" +
 	"\rworkflow_name\x18\t \x01(\tR\fworkflowName\x12\x1b\n" +
@@ -5250,7 +5387,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\vToolRouteOn\x12\x1d\n" +
 	"\x19TOOL_ROUTE_ON_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14TOOL_ROUTE_ON_SIGNAL\x10\x01\x12\x18\n" +
-	"\x14TOOL_ROUTE_ON_STATUS\x10\x02*\xf9\x01\n" +
+	"\x14TOOL_ROUTE_ON_STATUS\x10\x02*\x93\x02\n" +
 	"\rSuspendReason\x12\x1e\n" +
 	"\x1aSUSPEND_REASON_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13SUSPEND_REASON_GATE\x10\x01\x12\x1d\n" +
@@ -5259,7 +5396,8 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x1eSUSPEND_REASON_MAX_TRANSITIONS\x10\x04\x12\x19\n" +
 	"\x15SUSPEND_REASON_NESTED\x10\x05\x12\x1a\n" +
 	"\x16SUSPEND_REASON_BUBBLED\x10\x06\x12\x18\n" +
-	"\x14SUSPEND_REASON_ERROR\x10\aB5Z3github.com/teradata-labs/loom/gen/go/loom/v1;loomv1b\x06proto3"
+	"\x14SUSPEND_REASON_ERROR\x10\a\x12\x18\n" +
+	"\x14SUSPEND_REASON_TIMER\x10\bB5Z3github.com/teradata-labs/loom/gen/go/loom/v1;loomv1b\x06proto3"
 
 var (
 	file_loom_v1_orchestration_proto_rawDescOnce sync.Once
@@ -5274,7 +5412,7 @@ func file_loom_v1_orchestration_proto_rawDescGZIP() []byte {
 }
 
 var file_loom_v1_orchestration_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_loom_v1_orchestration_proto_msgTypes = make([]protoimpl.MessageInfo, 61)
+var file_loom_v1_orchestration_proto_msgTypes = make([]protoimpl.MessageInfo, 62)
 var file_loom_v1_orchestration_proto_goTypes = []any{
 	(GateTimeoutAction)(0),           // 0: loom.v1.GateTimeoutAction
 	(GateAction)(0),                  // 1: loom.v1.GateAction
@@ -5322,39 +5460,40 @@ var file_loom_v1_orchestration_proto_goTypes = []any{
 	(*WorkflowState)(nil),            // 43: loom.v1.WorkflowState
 	(*AgentState)(nil),               // 44: loom.v1.AgentState
 	(*ToolState)(nil),                // 45: loom.v1.ToolState
-	(*DelegateState)(nil),            // 46: loom.v1.DelegateState
-	(*Transition)(nil),               // 47: loom.v1.Transition
-	nil,                              // 48: loom.v1.WorkflowCheckpoint.ModelsUsedEntry
-	nil,                              // 49: loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
-	nil,                              // 50: loom.v1.WorkflowCheckpoint.VarsEntry
-	nil,                              // 51: loom.v1.CheckpointMemoryEntry.MetadataEntry
-	nil,                              // 52: loom.v1.RestartRequest.ParametersEntry
-	nil,                              // 53: loom.v1.AgentTask.MetadataEntry
-	nil,                              // 54: loom.v1.LevelingPolicy.TierPoliciesEntry
-	nil,                              // 55: loom.v1.ConditionalPattern.BranchesEntry
-	nil,                              // 56: loom.v1.WorkflowResult.MetadataEntry
-	nil,                              // 57: loom.v1.WorkflowResult.ModelsUsedEntry
-	nil,                              // 58: loom.v1.AgentResult.MetadataEntry
-	nil,                              // 59: loom.v1.WorkflowCost.AgentCostsUsdEntry
-	nil,                              // 60: loom.v1.ExecuteWorkflowRequest.VariablesEntry
-	nil,                              // 61: loom.v1.ScheduleConfig.VariablesEntry
-	nil,                              // 62: loom.v1.StateMachinePattern.StatesEntry
-	nil,                              // 63: loom.v1.StateMachinePattern.SignalFieldsEntry
-	nil,                              // 64: loom.v1.WorkflowState.RouteEntry
-	nil,                              // 65: loom.v1.ToolState.ParamsEntry
-	nil,                              // 66: loom.v1.DelegateState.VarsEntry
-	(*SwarmPattern)(nil),             // 67: loom.v1.SwarmPattern
-	(*PairProgrammingPattern)(nil),   // 68: loom.v1.PairProgrammingPattern
-	(*TeacherStudentPattern)(nil),    // 69: loom.v1.TeacherStudentPattern
-	(*OutputPolicy)(nil),             // 70: loom.v1.OutputPolicy
-	(*OutputRetryPolicy)(nil),        // 71: loom.v1.OutputRetryPolicy
-	(LLMRole)(0),                     // 72: loom.v1.LLMRole
-	(*SwarmResult)(nil),              // 73: loom.v1.SwarmResult
-	(*PairProgrammingResult)(nil),    // 74: loom.v1.PairProgrammingResult
-	(*TeacherStudentResult)(nil),     // 75: loom.v1.TeacherStudentResult
-	(*CollaborationMetrics)(nil),     // 76: loom.v1.CollaborationMetrics
-	(*DebateRound)(nil),              // 77: loom.v1.DebateRound
-	(*structpb.Struct)(nil),          // 78: google.protobuf.Struct
+	(*WaitState)(nil),                // 46: loom.v1.WaitState
+	(*DelegateState)(nil),            // 47: loom.v1.DelegateState
+	(*Transition)(nil),               // 48: loom.v1.Transition
+	nil,                              // 49: loom.v1.WorkflowCheckpoint.ModelsUsedEntry
+	nil,                              // 50: loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
+	nil,                              // 51: loom.v1.WorkflowCheckpoint.VarsEntry
+	nil,                              // 52: loom.v1.CheckpointMemoryEntry.MetadataEntry
+	nil,                              // 53: loom.v1.RestartRequest.ParametersEntry
+	nil,                              // 54: loom.v1.AgentTask.MetadataEntry
+	nil,                              // 55: loom.v1.LevelingPolicy.TierPoliciesEntry
+	nil,                              // 56: loom.v1.ConditionalPattern.BranchesEntry
+	nil,                              // 57: loom.v1.WorkflowResult.MetadataEntry
+	nil,                              // 58: loom.v1.WorkflowResult.ModelsUsedEntry
+	nil,                              // 59: loom.v1.AgentResult.MetadataEntry
+	nil,                              // 60: loom.v1.WorkflowCost.AgentCostsUsdEntry
+	nil,                              // 61: loom.v1.ExecuteWorkflowRequest.VariablesEntry
+	nil,                              // 62: loom.v1.ScheduleConfig.VariablesEntry
+	nil,                              // 63: loom.v1.StateMachinePattern.StatesEntry
+	nil,                              // 64: loom.v1.StateMachinePattern.SignalFieldsEntry
+	nil,                              // 65: loom.v1.WorkflowState.RouteEntry
+	nil,                              // 66: loom.v1.ToolState.ParamsEntry
+	nil,                              // 67: loom.v1.DelegateState.VarsEntry
+	(*SwarmPattern)(nil),             // 68: loom.v1.SwarmPattern
+	(*PairProgrammingPattern)(nil),   // 69: loom.v1.PairProgrammingPattern
+	(*TeacherStudentPattern)(nil),    // 70: loom.v1.TeacherStudentPattern
+	(*OutputPolicy)(nil),             // 71: loom.v1.OutputPolicy
+	(*OutputRetryPolicy)(nil),        // 72: loom.v1.OutputRetryPolicy
+	(LLMRole)(0),                     // 73: loom.v1.LLMRole
+	(*SwarmResult)(nil),              // 74: loom.v1.SwarmResult
+	(*PairProgrammingResult)(nil),    // 75: loom.v1.PairProgrammingResult
+	(*TeacherStudentResult)(nil),     // 76: loom.v1.TeacherStudentResult
+	(*CollaborationMetrics)(nil),     // 77: loom.v1.CollaborationMetrics
+	(*DebateRound)(nil),              // 78: loom.v1.DebateRound
+	(*structpb.Struct)(nil),          // 79: google.protobuf.Struct
 }
 var file_loom_v1_orchestration_proto_depIdxs = []int32{
 	7,  // 0: loom.v1.WorkflowPattern.debate:type_name -> loom.v1.DebatePattern
@@ -5362,93 +5501,94 @@ var file_loom_v1_orchestration_proto_depIdxs = []int32{
 	9,  // 2: loom.v1.WorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
 	21, // 3: loom.v1.WorkflowPattern.parallel:type_name -> loom.v1.ParallelPattern
 	26, // 4: loom.v1.WorkflowPattern.conditional:type_name -> loom.v1.ConditionalPattern
-	67, // 5: loom.v1.WorkflowPattern.swarm:type_name -> loom.v1.SwarmPattern
-	68, // 6: loom.v1.WorkflowPattern.pair_programming:type_name -> loom.v1.PairProgrammingPattern
-	69, // 7: loom.v1.WorkflowPattern.teacher_student:type_name -> loom.v1.TeacherStudentPattern
+	68, // 5: loom.v1.WorkflowPattern.swarm:type_name -> loom.v1.SwarmPattern
+	69, // 6: loom.v1.WorkflowPattern.pair_programming:type_name -> loom.v1.PairProgrammingPattern
+	70, // 7: loom.v1.WorkflowPattern.teacher_student:type_name -> loom.v1.TeacherStudentPattern
 	17, // 8: loom.v1.WorkflowPattern.iterative:type_name -> loom.v1.IterativeWorkflowPattern
 	41, // 9: loom.v1.WorkflowPattern.state_machine:type_name -> loom.v1.StateMachinePattern
 	2,  // 10: loom.v1.DebatePattern.merge_strategy:type_name -> loom.v1.MergeStrategy
 	2,  // 11: loom.v1.ForkJoinPattern.merge_strategy:type_name -> loom.v1.MergeStrategy
-	70, // 12: loom.v1.ForkJoinPattern.agent_output_policy:type_name -> loom.v1.OutputPolicy
+	71, // 12: loom.v1.ForkJoinPattern.agent_output_policy:type_name -> loom.v1.OutputPolicy
 	10, // 13: loom.v1.PipelinePattern.stages:type_name -> loom.v1.PipelineStage
-	71, // 14: loom.v1.PipelineStage.retry_policy:type_name -> loom.v1.OutputRetryPolicy
-	70, // 15: loom.v1.PipelineStage.output_policy:type_name -> loom.v1.OutputPolicy
+	72, // 14: loom.v1.PipelineStage.retry_policy:type_name -> loom.v1.OutputRetryPolicy
+	71, // 15: loom.v1.PipelineStage.output_policy:type_name -> loom.v1.OutputPolicy
 	11, // 16: loom.v1.PipelineStage.hitl_gate:type_name -> loom.v1.HITLGate
 	25, // 17: loom.v1.PipelineStage.leveling_policy:type_name -> loom.v1.LevelingPolicy
 	0,  // 18: loom.v1.HITLGate.on_timeout:type_name -> loom.v1.GateTimeoutAction
 	1,  // 19: loom.v1.GateDecision.action:type_name -> loom.v1.GateAction
 	15, // 20: loom.v1.WorkflowCheckpoint.stage_snapshots:type_name -> loom.v1.CheckpointStageSnapshot
 	29, // 21: loom.v1.WorkflowCheckpoint.all_results:type_name -> loom.v1.AgentResult
-	48, // 22: loom.v1.WorkflowCheckpoint.models_used:type_name -> loom.v1.WorkflowCheckpoint.ModelsUsedEntry
-	49, // 23: loom.v1.WorkflowCheckpoint.gate_revision_counts:type_name -> loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
+	49, // 22: loom.v1.WorkflowCheckpoint.models_used:type_name -> loom.v1.WorkflowCheckpoint.ModelsUsedEntry
+	50, // 23: loom.v1.WorkflowCheckpoint.gate_revision_counts:type_name -> loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
 	12, // 24: loom.v1.WorkflowCheckpoint.pending_gate:type_name -> loom.v1.HITLGateRequest
 	16, // 25: loom.v1.WorkflowCheckpoint.shared_memory:type_name -> loom.v1.CheckpointMemoryEntry
 	5,  // 26: loom.v1.WorkflowCheckpoint.suspend_reason:type_name -> loom.v1.SuspendReason
 	14, // 27: loom.v1.WorkflowCheckpoint.nested_checkpoint:type_name -> loom.v1.WorkflowCheckpoint
-	50, // 28: loom.v1.WorkflowCheckpoint.vars:type_name -> loom.v1.WorkflowCheckpoint.VarsEntry
-	51, // 29: loom.v1.CheckpointMemoryEntry.metadata:type_name -> loom.v1.CheckpointMemoryEntry.MetadataEntry
+	51, // 28: loom.v1.WorkflowCheckpoint.vars:type_name -> loom.v1.WorkflowCheckpoint.VarsEntry
+	52, // 29: loom.v1.CheckpointMemoryEntry.metadata:type_name -> loom.v1.CheckpointMemoryEntry.MetadataEntry
 	9,  // 30: loom.v1.IterativeWorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
 	18, // 31: loom.v1.IterativeWorkflowPattern.restart_policy:type_name -> loom.v1.RestartPolicy
-	52, // 32: loom.v1.RestartRequest.parameters:type_name -> loom.v1.RestartRequest.ParametersEntry
+	53, // 32: loom.v1.RestartRequest.parameters:type_name -> loom.v1.RestartRequest.ParametersEntry
 	22, // 33: loom.v1.ParallelPattern.tasks:type_name -> loom.v1.AgentTask
 	2,  // 34: loom.v1.ParallelPattern.merge_strategy:type_name -> loom.v1.MergeStrategy
-	53, // 35: loom.v1.AgentTask.metadata:type_name -> loom.v1.AgentTask.MetadataEntry
-	70, // 36: loom.v1.AgentTask.output_policy:type_name -> loom.v1.OutputPolicy
+	54, // 35: loom.v1.AgentTask.metadata:type_name -> loom.v1.AgentTask.MetadataEntry
+	71, // 36: loom.v1.AgentTask.output_policy:type_name -> loom.v1.OutputPolicy
 	25, // 37: loom.v1.AgentTask.leveling_policy:type_name -> loom.v1.LevelingPolicy
-	72, // 38: loom.v1.LevelingRung.role:type_name -> loom.v1.LLMRole
+	73, // 38: loom.v1.LevelingRung.role:type_name -> loom.v1.LLMRole
 	23, // 39: loom.v1.LevelingPolicy.ladder:type_name -> loom.v1.LevelingRung
-	54, // 40: loom.v1.LevelingPolicy.tier_policies:type_name -> loom.v1.LevelingPolicy.TierPoliciesEntry
-	55, // 41: loom.v1.ConditionalPattern.branches:type_name -> loom.v1.ConditionalPattern.BranchesEntry
+	55, // 40: loom.v1.LevelingPolicy.tier_policies:type_name -> loom.v1.LevelingPolicy.TierPoliciesEntry
+	56, // 41: loom.v1.ConditionalPattern.branches:type_name -> loom.v1.ConditionalPattern.BranchesEntry
 	6,  // 42: loom.v1.ConditionalPattern.default_branch:type_name -> loom.v1.WorkflowPattern
-	71, // 43: loom.v1.ConditionalPattern.retry_policy:type_name -> loom.v1.OutputRetryPolicy
+	72, // 43: loom.v1.ConditionalPattern.retry_policy:type_name -> loom.v1.OutputRetryPolicy
 	29, // 44: loom.v1.WorkflowResult.agent_results:type_name -> loom.v1.AgentResult
-	56, // 45: loom.v1.WorkflowResult.metadata:type_name -> loom.v1.WorkflowResult.MetadataEntry
+	57, // 45: loom.v1.WorkflowResult.metadata:type_name -> loom.v1.WorkflowResult.MetadataEntry
 	31, // 46: loom.v1.WorkflowResult.cost:type_name -> loom.v1.WorkflowCost
 	28, // 47: loom.v1.WorkflowResult.debate_result:type_name -> loom.v1.DebateResult
-	73, // 48: loom.v1.WorkflowResult.swarm_result:type_name -> loom.v1.SwarmResult
-	74, // 49: loom.v1.WorkflowResult.pair_programming_result:type_name -> loom.v1.PairProgrammingResult
-	75, // 50: loom.v1.WorkflowResult.teacher_student_result:type_name -> loom.v1.TeacherStudentResult
-	76, // 51: loom.v1.WorkflowResult.metrics:type_name -> loom.v1.CollaborationMetrics
-	57, // 52: loom.v1.WorkflowResult.models_used:type_name -> loom.v1.WorkflowResult.ModelsUsedEntry
-	77, // 53: loom.v1.DebateResult.rounds:type_name -> loom.v1.DebateRound
-	58, // 54: loom.v1.AgentResult.metadata:type_name -> loom.v1.AgentResult.MetadataEntry
+	74, // 48: loom.v1.WorkflowResult.swarm_result:type_name -> loom.v1.SwarmResult
+	75, // 49: loom.v1.WorkflowResult.pair_programming_result:type_name -> loom.v1.PairProgrammingResult
+	76, // 50: loom.v1.WorkflowResult.teacher_student_result:type_name -> loom.v1.TeacherStudentResult
+	77, // 51: loom.v1.WorkflowResult.metrics:type_name -> loom.v1.CollaborationMetrics
+	58, // 52: loom.v1.WorkflowResult.models_used:type_name -> loom.v1.WorkflowResult.ModelsUsedEntry
+	78, // 53: loom.v1.DebateResult.rounds:type_name -> loom.v1.DebateRound
+	59, // 54: loom.v1.AgentResult.metadata:type_name -> loom.v1.AgentResult.MetadataEntry
 	30, // 55: loom.v1.AgentResult.cost:type_name -> loom.v1.AgentExecutionCost
-	59, // 56: loom.v1.WorkflowCost.agent_costs_usd:type_name -> loom.v1.WorkflowCost.AgentCostsUsdEntry
+	60, // 56: loom.v1.WorkflowCost.agent_costs_usd:type_name -> loom.v1.WorkflowCost.AgentCostsUsdEntry
 	6,  // 57: loom.v1.WorkflowExecution.pattern:type_name -> loom.v1.WorkflowPattern
 	27, // 58: loom.v1.WorkflowExecution.result:type_name -> loom.v1.WorkflowResult
 	6,  // 59: loom.v1.ExecuteWorkflowRequest.pattern:type_name -> loom.v1.WorkflowPattern
-	60, // 60: loom.v1.ExecuteWorkflowRequest.variables:type_name -> loom.v1.ExecuteWorkflowRequest.VariablesEntry
+	61, // 60: loom.v1.ExecuteWorkflowRequest.variables:type_name -> loom.v1.ExecuteWorkflowRequest.VariablesEntry
 	34, // 61: loom.v1.ListWorkflowsResponse.workflows:type_name -> loom.v1.WorkflowSummary
 	27, // 62: loom.v1.ExecuteWorkflowResponse.result:type_name -> loom.v1.WorkflowResult
-	61, // 63: loom.v1.ScheduleConfig.variables:type_name -> loom.v1.ScheduleConfig.VariablesEntry
+	62, // 63: loom.v1.ScheduleConfig.variables:type_name -> loom.v1.ScheduleConfig.VariablesEntry
 	3,  // 64: loom.v1.ScheduleConfig.session_mode:type_name -> loom.v1.ScheduledSessionMode
 	6,  // 65: loom.v1.ScheduledWorkflow.pattern:type_name -> loom.v1.WorkflowPattern
 	38, // 66: loom.v1.ScheduledWorkflow.schedule:type_name -> loom.v1.ScheduleConfig
 	40, // 67: loom.v1.ScheduledWorkflow.stats:type_name -> loom.v1.ScheduleStats
-	62, // 68: loom.v1.StateMachinePattern.states:type_name -> loom.v1.StateMachinePattern.StatesEntry
-	63, // 69: loom.v1.StateMachinePattern.signal_fields:type_name -> loom.v1.StateMachinePattern.SignalFieldsEntry
+	63, // 68: loom.v1.StateMachinePattern.states:type_name -> loom.v1.StateMachinePattern.StatesEntry
+	64, // 69: loom.v1.StateMachinePattern.signal_fields:type_name -> loom.v1.StateMachinePattern.SignalFieldsEntry
 	44, // 70: loom.v1.WorkflowState.agent:type_name -> loom.v1.AgentState
 	45, // 71: loom.v1.WorkflowState.tool:type_name -> loom.v1.ToolState
-	46, // 72: loom.v1.WorkflowState.delegate:type_name -> loom.v1.DelegateState
-	64, // 73: loom.v1.WorkflowState.route:type_name -> loom.v1.WorkflowState.RouteEntry
-	11, // 74: loom.v1.WorkflowState.hitl_gate:type_name -> loom.v1.HITLGate
-	65, // 75: loom.v1.ToolState.params:type_name -> loom.v1.ToolState.ParamsEntry
-	78, // 76: loom.v1.ToolState.args:type_name -> google.protobuf.Struct
-	4,  // 77: loom.v1.ToolState.route_on:type_name -> loom.v1.ToolRouteOn
-	6,  // 78: loom.v1.DelegateState.workflow:type_name -> loom.v1.WorkflowPattern
-	66, // 79: loom.v1.DelegateState.vars:type_name -> loom.v1.DelegateState.VarsEntry
-	45, // 80: loom.v1.Transition.next_tool:type_name -> loom.v1.ToolState
-	45, // 81: loom.v1.Transition.hook:type_name -> loom.v1.ToolState
-	24, // 82: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
-	6,  // 83: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
-	43, // 84: loom.v1.StateMachinePattern.StatesEntry.value:type_name -> loom.v1.WorkflowState
-	42, // 85: loom.v1.StateMachinePattern.SignalFieldsEntry.value:type_name -> loom.v1.SignalFields
-	47, // 86: loom.v1.WorkflowState.RouteEntry.value:type_name -> loom.v1.Transition
-	87, // [87:87] is the sub-list for method output_type
-	87, // [87:87] is the sub-list for method input_type
-	87, // [87:87] is the sub-list for extension type_name
-	87, // [87:87] is the sub-list for extension extendee
-	0,  // [0:87] is the sub-list for field type_name
+	47, // 72: loom.v1.WorkflowState.delegate:type_name -> loom.v1.DelegateState
+	46, // 73: loom.v1.WorkflowState.wait:type_name -> loom.v1.WaitState
+	65, // 74: loom.v1.WorkflowState.route:type_name -> loom.v1.WorkflowState.RouteEntry
+	11, // 75: loom.v1.WorkflowState.hitl_gate:type_name -> loom.v1.HITLGate
+	66, // 76: loom.v1.ToolState.params:type_name -> loom.v1.ToolState.ParamsEntry
+	79, // 77: loom.v1.ToolState.args:type_name -> google.protobuf.Struct
+	4,  // 78: loom.v1.ToolState.route_on:type_name -> loom.v1.ToolRouteOn
+	6,  // 79: loom.v1.DelegateState.workflow:type_name -> loom.v1.WorkflowPattern
+	67, // 80: loom.v1.DelegateState.vars:type_name -> loom.v1.DelegateState.VarsEntry
+	45, // 81: loom.v1.Transition.next_tool:type_name -> loom.v1.ToolState
+	45, // 82: loom.v1.Transition.hook:type_name -> loom.v1.ToolState
+	24, // 83: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
+	6,  // 84: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
+	43, // 85: loom.v1.StateMachinePattern.StatesEntry.value:type_name -> loom.v1.WorkflowState
+	42, // 86: loom.v1.StateMachinePattern.SignalFieldsEntry.value:type_name -> loom.v1.SignalFields
+	48, // 87: loom.v1.WorkflowState.RouteEntry.value:type_name -> loom.v1.Transition
+	88, // [88:88] is the sub-list for method output_type
+	88, // [88:88] is the sub-list for method input_type
+	88, // [88:88] is the sub-list for extension type_name
+	88, // [88:88] is the sub-list for extension extendee
+	0,  // [0:88] is the sub-list for field type_name
 }
 
 func init() { file_loom_v1_orchestration_proto_init() }
@@ -5481,8 +5621,9 @@ func file_loom_v1_orchestration_proto_init() {
 		(*WorkflowState_Agent)(nil),
 		(*WorkflowState_Tool)(nil),
 		(*WorkflowState_Delegate)(nil),
+		(*WorkflowState_Wait)(nil),
 	}
-	file_loom_v1_orchestration_proto_msgTypes[41].OneofWrappers = []any{
+	file_loom_v1_orchestration_proto_msgTypes[42].OneofWrappers = []any{
 		(*Transition_NextState)(nil),
 		(*Transition_NextTool)(nil),
 	}
@@ -5492,7 +5633,7 @@ func file_loom_v1_orchestration_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_loom_v1_orchestration_proto_rawDesc), len(file_loom_v1_orchestration_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   61,
+			NumMessages:   62,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

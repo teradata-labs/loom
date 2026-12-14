@@ -143,6 +143,12 @@ func TestRejectSaysWhatWasRejected(t *testing.T) {
 			want:    "workflow rejected by human at state DEPLOY, where it parked on a step that could not run",
 		},
 		{
+			name:    "SUSPEND_REASON_TIMER",
+			pattern: machine,
+			ckpt:    parkedMachine("COOL_DOWN", loomv1.SuspendReason_SUSPEND_REASON_TIMER),
+			want:    "workflow rejected by human at state COOL_DOWN, where it parked on a timer wait",
+		},
+		{
 			name:    "SUSPEND_REASON_UNSPECIFIED: a checkpoint a host kept on an edge",
 			pattern: machine,
 			ckpt:    parkedMachine("NEXT", loomv1.SuspendReason_SUSPEND_REASON_UNSPECIFIED),

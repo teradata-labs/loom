@@ -409,6 +409,14 @@ message WorkflowCheckpoint {
   // checkpoint of that run: a resume of it would run the steps after it a
   // second time. `looms workflow resume` does so for a state machine.
   int64 run_finished_at_ms = 37;
+
+  // The time the wait ends (Unix milliseconds), when suspend_reason is TIMER;
+  // 0 on every other checkpoint. It is never before the time the engine
+  // worked out: a fraction of a millisecond is rounded up. On a checkpoint
+  // around a child's TIMER park (suspend_reason NESTED) it is 0, and the
+  // time is in nested_checkpoint. A host reads it with
+  // orchestration.TimerParkOf, which goes down to the run that waits.
+  int64 resume_at_ms = 38;
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.
@@ -1143,6 +1151,10 @@ message WorkflowState {
 
     // Hand the work to another workflow — once, or once per item.
     DelegateState delegate = 3;
+
+    // Wait for a time, and then go on along the route "done". It runs no
+    // model and no tool, and costs nothing.
+    WaitState wait = 8;
   }
 
   // signal -> transition. The keys ARE the legal signal vocabulary: a signal
@@ -1167,7 +1179,8 @@ message WorkflowState {
   // the other mode.
   map<string, Transition> route = 4;
 
-  // Optional human gate evaluated after the body, before routing.
+  // Optional human gate evaluated after the body, before routing. A wait
+  // state has none: the definition check refuses it.
   HITLGate hitl_gate = 5;
 
   // Terminal states end the run and return their output. route is ignored.
@@ -1309,6 +1322,43 @@ enum ToolRouteOn {
   TOOL_ROUTE_ON_STATUS = 2;
 }
 
+// A wait for a time: a state that does nothing until a point in time, and
+// then goes on.
+//
+// Exactly one of seconds, until and from_var is set; the definition check
+// refuses none of them and more than one. A wait state has the route "done"
+// and no other, and it has no hitl_gate, no vocab and is not terminal.
+//
+// When the walk enters the state, the engine works out the time the wait
+// ends. A time that has passed ends the state at once with "done". Otherwise
+// a host that waits in the process (orchestration.Config.WaitInProcess)
+// sleeps in the state until that time, and every other host gets the run
+// parked: suspend_reason TIMER, with the time in the checkpoint's
+// resume_at_ms. A resume with APPROVE goes on along "done" whatever the clock
+// says: the host is the one that knows whether it is time. REJECT ends the
+// run. REVISE is refused.
+//
+// A wait adds nothing to the data: the state after it is given the message
+// that the wait state was entered with, unchanged. The engine does not read
+// that message for a signal, for "vars" or for a list.
+message WaitState {
+  // A length of time in whole seconds, counted from the moment the walk
+  // enters the state. At least 1 and at most 315360000 (ten years of 365
+  // days, orchestration.MaxWaitSeconds).
+  int64 seconds = 1;
+
+  // A point in time, in RFC 3339 ("2027-01-31T09:00:00Z"). A time that has
+  // passed when the state is entered ends the wait at once.
+  string until = 2;
+
+  // The name of a run variable. When the state is entered, the variable
+  // holds a whole number of seconds (the bounds of seconds apply) or an
+  // RFC 3339 time. A variable that the run does not have, or that holds
+  // neither, stops the state: it is a step that could not run. Surrounding
+  // spaces of the name are removed.
+  string from_var = 3;
+}
+
 // Delegate to another workflow.
 //
 // One child or a hundred is the same step: a single child is a set of one.
@@ -1431,8 +1481,9 @@ message Transition {
   string enter = 6;
 }
 
-// Why a run suspended. Every value is a place a human or supervising agent
-// takes over; none of them is a failure.
+// Why a run suspended. Every value but TIMER is a place a human or
+// supervising agent takes over; TIMER is a place the host's clock does. None
+// of them is a failure.
 enum SuspendReason {
   SUSPEND_REASON_UNSPECIFIED = 0;
 
@@ -1464,6 +1515,13 @@ enum SuspendReason {
   // before it kept, and `error` says what happened. Approving re-enters the
   // state; nothing earlier is paid for again.
   SUSPEND_REASON_ERROR = 7;
+
+  // A wait state (WaitState) is entered, its time has not come, and the host
+  // does not wait in the process. The checkpoint's resume_at_ms is the time
+  // the wait ends. Approving goes on along the state's route "done", at any
+  // time; REVISE is refused. No host in this repository takes such a run up
+  // by itself.
+  SUSPEND_REASON_TIMER = 8;
 }
 
 // Reserved parameter names the engine supplies to every tool call a state
