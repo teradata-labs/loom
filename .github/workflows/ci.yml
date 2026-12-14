@@ -138,6 +138,70 @@ jobs:
           bash deploy/longmemeval/slice-loop-test.sh
 
   # ============================================================================
+  # Postgres store tests on stock Postgres and on pgvector
+  # ============================================================================
+  # Migration 000033 adds the embedding column only when pgvector is present.
+  # Both paths ship (managed Postgres often lacks the extension), so the
+  # postgres store tests, including the integration-tagged ones, run against
+  # each. Images are pinned by digest so a moving tag cannot change results.
+  postgres-store:
+    name: Postgres store (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: stock postgres 16
+            image: postgres:16-alpine@sha256:97ff59a4e30e08d1c11bdcd9455e7832368c0572b576c9092cde2df4ae5552a3
+          - name: pgvector pg16
+            image: pgvector/pgvector:pg16@sha256:c3c84b85691a264aa3c5b8fc1d611e67d42b0cca8596e3d3d22dc2424c12c4e2
+    services:
+      postgres:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_USER: loom
+          POSTGRES_PASSWORD: loom_ci
+          POSTGRES_DB: loom_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U loom"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Cache buf modules
+        uses: ./.github/actions/buf-cache
+
+      - name: Setup Buf
+        uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate Proto Files
+        run: buf generate
+
+      - name: Vet with the integration tag
+        # Integration-tagged files are not built by the default test run, so a
+        # compile error in them would otherwise go unnoticed.
+        run: go vet -tags "fts5 integration" ./pkg/storage/... ./pkg/failurerecovery/... ./pkg/agent/...
+
+      - name: Postgres store tests
+        env:
+          TEST_POSTGRES_URL: postgres://loom:loom_ci@localhost:5432/loom_test?sslmode=disable
+        run: go test -tags "fts5 integration" -count=1 -timeout=15m ./pkg/storage/postgres/...
+
+  # ============================================================================
   # Job 3: Unit Tests with Race Detection
   # ============================================================================
   test:
@@ -152,8 +216,11 @@ jobs:
       # behavior (HITL resolve CAS, tenant scoping, ExpireRequest) must be
       # asserted against a real postgres, not compile-checked. Tests gate on
       # TEST_POSTGRES_URL and skip when it is unset (local runs without one).
+      # The pgvector image lets migration 000033 create the embedding column,
+      # so vector storage and cosine recall are exercised, not just the
+      # keyword fallback.
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:pg16@sha256:c3c84b85691a264aa3c5b8fc1d611e67d42b0cca8596e3d3d22dc2424c12c4e2
         env:
           POSTGRES_USER: loom
           POSTGRES_PASSWORD: loom_ci

@@ -188,8 +188,8 @@ func (t *GraphMemoryTool) executeRemember(ctx context.Context, input map[string]
 	// told why.
 	if isMinerOnlyMemoryType(getStr(input, "memory_type")) {
 		return errorResult("INVALID_PARAMETER",
-			"memory_type \"lesson\" is reserved for verified lessons mined from observed error→fix "+
-				"transitions in the tool ledger; store this as fact, observation, or decision instead"), nil
+			"memory_types \"lesson\" and \"failure_recovery\" are reserved for rows the runtime writes itself "+
+				"(mined error→fix transitions, failure-recovery lessons); store this as fact, observation, or decision instead"), nil
 	}
 
 	mem := &memory.Memory{

@@ -1646,9 +1646,10 @@ type TurnReminder struct {
 
 // Reminder kinds the agent sends at most once per turn (TurnReminder.Kind).
 const (
-	ReminderGraphMemory = "graph_memory"
-	ReminderToolBudget  = "tool_budget"
-	ReminderTurnBudget  = "turn_budget"
+	ReminderGraphMemory     = "graph_memory"
+	ReminderFailureRecovery = "failure_recovery"
+	ReminderToolBudget      = "tool_budget"
+	ReminderTurnBudget      = "turn_budget"
 )
 
 // key is what makes two reminders the same: the kind, or for an event note

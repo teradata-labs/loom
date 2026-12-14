@@ -1416,6 +1416,20 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		}
 	}
 
+	// Wire failure-recovery memory (off unless behavior.failure_recovery.enabled)
+	// through the shared helper also used by cmd/looms/cmd_serve.go. The Registry
+	// holds no prompt registry, so agents built here use the built-in prompt text;
+	// cmd_serve passes its registry for the agents it builds directly.
+	opts = append(opts, BuildFailureRecoveryOptions(FailureRecoveryWiringDeps{
+		Behavior:   config.GetBehavior(),
+		Store:      gmStore,
+		Embedder:   gmEmbedder,
+		PrimaryLLM: llmProvider,
+		AgentName:  config.GetName(),
+		Logger:     r.logger,
+		Tracer:     r.tracer,
+	})...)
+
 	// Apply server-level tool-surface policy. WithoutBuiltinTool hides a
 	// tool from the LLM's tool list without disabling its subsystem.
 	for _, name := range suppressedTools {
@@ -3133,6 +3147,23 @@ func (r *Registry) loadAgentsFromDB() error {
 // Close closes the registry and cleans up resources
 func (r *Registry) Close() error {
 	return errors.Join(r.watcher.Close(), r.db.Close())
+}
+
+// WaitFailureRecovery blocks until every registered agent's background
+// failure-recovery lesson writes have finished. Called on shutdown, before the
+// stores close, so a recovery learned in the last turn is not lost.
+func (r *Registry) WaitFailureRecovery() {
+	r.mu.RLock()
+	agents := make([]*Agent, 0, len(r.agents))
+	for _, a := range r.agents {
+		if a != nil {
+			agents = append(agents, a)
+		}
+	}
+	r.mu.RUnlock()
+	for _, a := range agents {
+		a.failureRecovery.Wait()
+	}
 }
 
 // WaitDecisionShadows blocks until every registered agent's in-flight

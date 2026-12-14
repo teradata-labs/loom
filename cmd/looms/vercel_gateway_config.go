@@ -65,6 +65,17 @@ func newVercelGatewayEmbedder(c *Config) (*embedding.OpenAIEmbedder, error) {
 	}), nil
 }
 
+// bedrockEmbeddingModel returns the Bedrock embedding model ID for the
+// configured embedding.model. The viper default for that key is the OpenAI
+// model, which must never be sent to Bedrock, so an empty value or the OpenAI
+// default selects the Titan V2 default.
+func bedrockEmbeddingModel(configured string) string {
+	if configured == "" || configured == "text-embedding-3-small" {
+		return embedding.DefaultTitanModelID
+	}
+	return configured
+}
+
 // GatewayRoutingConfig is llm.vercel_gateway_routing in looms.yaml: the typed
 // routing options (proto LLMGatewayRouting) sent as providerOptions.gateway.
 type GatewayRoutingConfig struct {
