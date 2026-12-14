@@ -310,6 +310,11 @@ func (r *Runner) Run(ctx context.Context, entries []Entry, resultCh chan<- Entry
 	if err := checkConcurrency(r.config.Concurrency); err != nil {
 		return err
 	}
+	// A mode the runner does not have runs no entry: every entry would end
+	// with "unknown mode" in its result, and the run would return nil.
+	if err := checkMode(r.config.Mode); err != nil {
+		return err
+	}
 	sem := make(chan struct{}, r.config.Concurrency)
 	var wg sync.WaitGroup
 	var completed atomic.Int64
@@ -371,6 +376,26 @@ func checkConcurrency(n int) error {
 		return fmt.Errorf("concurrency must be at least 1 (got %d)", n)
 	}
 	return nil
+}
+
+// runModes are the modes runEntry has a case for, in the order the --mode
+// flag's help names them.
+var runModes = []RunMode{ModeIngest, ModeMultiSession, ModeConversation, ModeContextStuffing}
+
+// checkMode refuses a mode the runner does not have. The run command checks
+// it before it does anything, and Runner.Run checks it again for a caller
+// that builds a Runner itself. Without the check every entry failed with
+// "unknown mode", the results file was written with those failures, and the
+// command exited 0.
+func checkMode(m RunMode) error {
+	names := make([]string, 0, len(runModes))
+	for _, known := range runModes {
+		if m == known {
+			return nil
+		}
+		names = append(names, string(known))
+	}
+	return fmt.Errorf("unknown mode %q: --mode takes one of %s", string(m), strings.Join(names, ", "))
 }
 
 // acquireSlot takes one slot of sem for the next entry and reports whether

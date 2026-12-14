@@ -376,6 +376,9 @@ func runBenchmark(cmd *cobra.Command, args []string) error {
 	if err := checkConcurrency(concurrency); err != nil {
 		return err
 	}
+	if err := checkMode(RunMode(mode)); err != nil {
+		return err
+	}
 
 	// Resolve dataset path
 	path := dataset

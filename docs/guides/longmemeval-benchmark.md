@@ -259,6 +259,8 @@ Selected with `--mode`:
 | `conversation` | Replays every haystack turn, in order, into one continuous session — user turns as user messages and the original assistant turns recorded verbatim (generation-free), never regenerated. The question is asked in the same thread. Unlike the blob-per-session modes, this exercises the memory pipeline as a live chat would: salience accumulates turn-by-turn and context compression fires as the thread grows. Requires `server.allow_assistant_override: true` (plus `server.allow_time_override: true` for date anchoring). | Evaluating memory under realistic accumulation (salience + compression), not just retrieval over a static transcript. |
 | `context-stuffing` | All session history is injected directly into one Weave call as prompt context; no memory system involved. | Baseline comparison. |
 
+Any other word for `--mode` is refused before the dataset is read or a file is written.
+
 Additional run flags:
 
 | Flag | Default | What it does |

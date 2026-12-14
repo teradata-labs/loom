@@ -512,6 +512,74 @@ func TestRunBenchmark_ABadConcurrencyIsRefusedBeforeAnyOutputIsWritten(t *testin
 	}
 }
 
+// checkMode takes the four modes runEntry has a case for and refuses every
+// other word, with the word and the modes in the message.
+func TestCheckMode(t *testing.T) {
+	for _, m := range []RunMode{ModeIngest, ModeMultiSession, ModeConversation, ModeContextStuffing} {
+		assert.NoError(t, checkMode(m), "mode %q", m)
+	}
+	for _, m := range []RunMode{"", "Ingest", "ingest ", "multisession", "replay"} {
+		err := checkMode(m)
+		require.Error(t, err, "mode %q", m)
+		assert.Contains(t, err.Error(), fmt.Sprintf("unknown mode %q", string(m)))
+		assert.Contains(t, err.Error(), "ingest, multi-session, conversation, context-stuffing")
+	}
+}
+
+// A run in a mode the runner does not have is refused before any work.
+// Before, every entry ended with "unknown mode" in its result and Run
+// returned nil.
+func TestRun_RefusesAnUnknownMode(t *testing.T) {
+	fake := &fakeLoomClient{}
+	r := &Runner{
+		config: RunConfig{Mode: "replay", Concurrency: 1},
+		logger: zap.NewNop(),
+		client: fake,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	results := make(chan EntryResult, 1)
+	err := r.Run(ctx, []Entry{testEntry("q1")}, results)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unknown mode "replay"`)
+	assert.Empty(t, fake.snapshotWeaveReqs(), "a refused run must send nothing")
+	assert.Empty(t, results, "a refused run must report no entry")
+}
+
+// The run command refuses an unknown --mode before it reads the dataset,
+// asks the server or writes anything: a results file from an earlier run at
+// the same path keeps its bytes. Before, the command ran, wrote a results
+// file in which every entry had failed with "unknown mode", and exited 0.
+func TestRunBenchmark_AnUnknownModeIsRefusedBeforeAnyOutputIsWritten(t *testing.T) {
+	saved := struct {
+		concurrency                   int
+		mode, output, dataset, server string
+	}{concurrency, mode, output, dataset, serverAddr}
+	t.Cleanup(func() {
+		concurrency, mode, output, dataset, serverAddr = saved.concurrency, saved.mode, saved.output, saved.dataset, saved.server
+	})
+
+	dir := t.TempDir()
+	earlier := []byte("{\"question_id\":\"kept\"}\n")
+	out := filepath.Join(dir, "results.jsonl")
+	require.NoError(t, os.WriteFile(out, earlier, 0o600))
+
+	concurrency = 1
+	mode = "replay"
+	output = out
+	dataset = filepath.Join(dir, "no-such-dataset.json") // never read
+	serverAddr = "127.0.0.1:1"                           // never dialled
+
+	err := runBenchmark(nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unknown mode "replay"`)
+
+	got, readErr := os.ReadFile(out)
+	require.NoError(t, readErr)
+	assert.Equal(t, earlier, got, "the earlier results file was changed")
+}
+
 // An aborted run starts no further entry, also when the abort and a free slot
 // are both ready at the moment the dispatch loop looks. That is the state a
 // worker leaves behind when it aborts and frees its slot before the loop
