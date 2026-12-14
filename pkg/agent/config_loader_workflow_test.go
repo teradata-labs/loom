@@ -85,6 +85,23 @@ workflow:
 		assert.Equal(t, "dnd-game-master-workflow", subAgent.Metadata["workflow"])
 	}
 
+	// Each agent of the workflow section is its own sub-agent, in the file's
+	// order: its name after the workflow's, its own tools, and its role as
+	// the system prompt (the agent's name when the file gives no role).
+	narrator, keeper := subAgents[0], subAgents[1]
+	assert.Equal(t, "dnd-game-master-workflow:narrator", narrator.Name)
+	assert.Equal(t, "narrator", narrator.Metadata["agent_id"])
+	assert.Equal(t, []string{"file_read"}, narrator.GetTools().GetBuiltin(), "the narrator keeps its own tools")
+	assert.Equal(t, "storyteller", narrator.SystemPrompt, "the role is the system prompt")
+
+	assert.Equal(t, "dnd-game-master-workflow:rules-keeper", keeper.Name)
+	assert.Equal(t, "rules-keeper", keeper.Metadata["agent_id"])
+	assert.Empty(t, keeper.GetTools().GetBuiltin(), "an agent with no tools in the file has none")
+	assert.Equal(t, "rules-keeper", keeper.SystemPrompt, "with no role, the name is the system prompt")
+
+	// The coordinator keeps the tools of the file's root, not a sub-agent's.
+	assert.Equal(t, []string{"shell_execute"}, coordinator.GetTools().GetBuiltin())
+
 	t.Logf("✓ Coordinator: %s", coordinator.Name)
 	t.Logf("✓ Sub-agents (%d):", len(subAgents))
 	for _, sa := range subAgents {

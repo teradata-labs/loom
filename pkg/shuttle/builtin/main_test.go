@@ -51,8 +51,11 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "create a temporary loom data directory: %v\n", err)
 		os.Exit(1)
 	}
-	// The resolved path: on macOS the temporary folder is under /var, a link
-	// to /private/var, and shell_execute compares resolved paths.
+	// The resolved path, as the TestMains of pkg/shelljail and pkg/agent set
+	// it: on macOS the temporary folder is under /var, a link to
+	// /private/var. shell_execute resolves both sides before it compares
+	// them, so the tests pass without this; it keeps what a test reads from
+	// the variable equal to what the tool reports.
 	if resolved, err := filepath.EvalSymlinks(dataDir); err == nil {
 		dataDir = resolved
 	}
