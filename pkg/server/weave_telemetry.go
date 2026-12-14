@@ -15,11 +15,15 @@ package server
 
 import (
 	"context"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/tracedb"
 	"github.com/teradata-labs/loom/pkg/types"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -50,7 +54,48 @@ func startWeaveSpan(
 	if req.GetSessionId() != "" {
 		opts = append(opts, observability.WithAttribute(observability.AttrSessionID, req.GetSessionId()))
 	}
+	if project := weaveProject(req); project != "" {
+		opts = append(opts, observability.WithAttribute(tracedb.AttrLoomProject, project))
+	}
 	return tracer.StartSpan(ctx, spanName, opts...)
+}
+
+// maxWeaveProjectLen bounds the project label a client attaches to a request.
+const maxWeaveProjectLen = 256
+
+// weaveProject is the project the client says the request runs in (request
+// context key "project"), trimmed, with control characters removed and cut
+// to maxWeaveProjectLen bytes. It only labels the caller's own trace so the
+// trace can be listed under its project; it grants nothing and is not part
+// of the prompt.
+func weaveProject(req *loomv1.WeaveRequest) string {
+	raw := strings.TrimSpace(req.GetContext()["project"])
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxWeaveProjectLen {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// setWeaveSpanAgent records the name of the agent that runs the turn as
+// gen_ai.agent.id, the key the trace index groups agents by. agent.id keeps
+// the registry's ID.
+func setWeaveSpanAgent(span *observability.Span, ag *agent.Agent) {
+	if span == nil || ag == nil {
+		return
+	}
+	if name := strings.TrimSpace(ag.GetName()); name != "" {
+		span.SetAttribute(tracedb.AttrAgent, name)
+	}
 }
 
 // setWeaveSpanRouting records the turn's session ID and the selected or owner

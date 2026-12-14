@@ -102,7 +102,7 @@ const insertSpanSQL = `INSERT OR IGNORE INTO trace_spans(trace_id, span_id, pare
 func (s *TraceDBStore) insertSpan(ctx context.Context, stmt *sql.Stmt, sp *tracedb.Span, row spanRow) (bool, error) {
 	a := sp.Attributes
 	res, err := stmt.ExecContext(ctx, sp.TraceID, sp.SpanID, sp.ParentID, sp.Name, nullInt(sp.StartUs), nullInt(sp.EndUs),
-		nullInt(sp.DurationUs), sp.Status, sp.StatusMessage, row.attrs, row.events, a[tracedb.AttrProject], a[tracedb.AttrAgent],
+		nullInt(sp.DurationUs), sp.Status, sp.StatusMessage, row.attrs, row.events, tracedb.SpanProject(a), a[tracedb.AttrAgent],
 		a[tracedb.AttrSession], a[tracedb.AttrLoomSession], sp.LineSessionID, row.usage.InputTokens, row.usage.OutputTokens,
 		row.usage.TotalTokens, row.usage.CostUSD, row.usage.Model, sp.Owner, sp.Source, s.now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
@@ -670,7 +670,7 @@ func (im *importer) add(ctx context.Context, sp *tracedb.Span) error {
 		if _, err := im.tx.ExecContext(ctx, `UPDATE trace_spans SET attributes_json = ?, project = ?, agent_id = ?, session_attr = ?,
 			loom_session_id = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?, cost_usd = ?, model = ?,
 			line_session_id = CASE WHEN line_session_id = '' THEN ? ELSE line_session_id END
-			WHERE trace_id = ? AND span_id = ?`, row.attrs, a[tracedb.AttrProject], a[tracedb.AttrAgent], a[tracedb.AttrSession],
+			WHERE trace_id = ? AND span_id = ?`, row.attrs, tracedb.SpanProject(a), a[tracedb.AttrAgent], a[tracedb.AttrSession],
 			a[tracedb.AttrLoomSession], row.usage.InputTokens, row.usage.OutputTokens, row.usage.TotalTokens, row.usage.CostUSD,
 			row.usage.Model, sp.LineSessionID, sp.TraceID, sp.SpanID); err != nil {
 			return err

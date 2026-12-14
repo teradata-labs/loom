@@ -307,6 +307,29 @@ func TestTraceDBStore_ImportPhoenixEvaluations(t *testing.T) {
 	}
 }
 
+// A live trace is filed under loom.project (the project the request named),
+// which wins over phoenix.project, and under the agent named by gen_ai.agent.id.
+func TestTraceDBStore_LiveTraceProjectAndAgent(t *testing.T) {
+	s, ctx := newTraceTestStore(t)
+	require.NoError(t, s.PutSpans(ctx, []*tracedb.Span{
+		{TraceID: "live-1", SpanID: "c", ParentID: "r", Name: "llm.completion", StartUs: ip(20), EndUs: ip(30), Owner: "u1", Source: tracedb.SourceLive},
+		{TraceID: "live-1", SpanID: "r", Name: "server.StreamWeave", StartUs: ip(10), EndUs: ip(40), Owner: "u1", Source: tracedb.SourceLive,
+			Attributes: map[string]string{"session.id": "sess-1", "loom.project": "new test project", "phoenix.project": "other", "gen_ai.agent.id": "weaver"}},
+		{TraceID: "live-2", SpanID: "r", Name: "server.Weave", StartUs: ip(50), EndUs: ip(60), Owner: "u1", Source: tracedb.SourceLive,
+			Attributes: map[string]string{"session.id": "sess-2"}},
+	}))
+	page, err := s.List(ctx, tracedb.Access{Caller: "u1"}, tracedb.ListQuery{Project: "new test project"})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, "live-1", page.Items[0].TraceID)
+	assert.Equal(t, "new test project", page.Items[0].Project)
+	assert.Equal(t, "weaver", page.Items[0].Agent)
+
+	ov, err := s.Overview(ctx, tracedb.Access{Caller: "u1"}, tracedb.OverviewQuery{Project: "new test project"})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, ov.TotalTraces)
+}
+
 func TestTraceDBStore_SetOwner(t *testing.T) {
 	s, ctx := newTraceTestStore(t)
 	archive := writeFile(t, "a.jsonl", `{"trace_id":"t1","span":{"id":"1","name":"n","startTimeUs":"1","endTimeUs":"2","durationUs":"1","status":"ok","attributes":{}}}`+"\n")

@@ -1291,6 +1291,7 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 		sessionID = GenerateSessionID()
 	}
 	setWeaveSpanRouting(span, sessionID, agentID)
+	setWeaveSpanAgent(span, ag)
 
 	// Slot scheduling: install this turn's SlotInfo (origin from the
 	// client's own report — gRPC metadata "loom-slot-origin"; a resumed
@@ -1518,6 +1519,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		sessionID = GenerateSessionID()
 	}
 	setWeaveSpanRouting(span, sessionID, resolvedAgentID)
+	setWeaveSpanAgent(span, ag)
 
 	// Slot scheduling: install this turn's SlotInfo. Origin comes from the
 	// client's own report (gRPC metadata "loom-slot-origin"): "interactive"

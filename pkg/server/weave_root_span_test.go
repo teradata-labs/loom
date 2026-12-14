@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/tracedb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -38,13 +40,24 @@ import (
 // twoCallToolLLM makes two provider calls per turn: the first asks for
 // noop_tool, the second answers. Both report usage, including cached input.
 type twoCallToolLLM struct {
-	mu    sync.Mutex
-	calls int
+	mu      sync.Mutex
+	calls   int
+	content []string
 }
 
-func (m *twoCallToolLLM) Chat(_ context.Context, _ []llmtypes.Message, _ []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+// prompts returns the content of every message the LLM was sent.
+func (m *twoCallToolLLM) prompts() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.content...)
+}
+
+func (m *twoCallToolLLM) Chat(_ context.Context, msgs []llmtypes.Message, _ []shuttle.Tool) (*llmtypes.LLMResponse, error) {
 	m.mu.Lock()
 	m.calls++
+	for _, msg := range msgs {
+		m.content = append(m.content, msg.Content)
+	}
 	call := m.calls
 	m.mu.Unlock()
 
@@ -580,4 +593,50 @@ func TestServer_ConcurrentSetTracerAndWeave(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+// The root span of a turn names the project the client sent in the request
+// context and the agent that ran it, so live traces list under that project
+// and agent. The project label is cleaned and bounded and never reaches the
+// prompt.
+func TestWeaveRootSpan_RecordsProjectAndAgentName(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		project string
+		want    string
+	}{
+		{"named project", "  new test project  ", "new test project"},
+		{"control characters are dropped", "proj\x00ect\nname", "projectname"},
+		{"no project", "", ""},
+		{"bounded", strings.Repeat("é", 200), strings.Repeat("é", maxWeaveProjectLen/2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, streaming := range []bool{false, true} {
+				tr := observability.NewMockTracer()
+				llm := &twoCallToolLLM{}
+				ag := agent.NewAgent(&mockBackend{}, llm, agent.WithTracer(tr), agent.WithName("weaver"))
+				ag.RegisterTool(noopTestTool{})
+				srv := NewMultiAgentServer(map[string]*agent.Agent{"default": ag}, nil)
+				srv.SetTracer(tr)
+				req := &loomv1.WeaveRequest{Query: "run tool then answer", Context: map[string]string{"project": tc.project}}
+				rootName := "server.Weave"
+				if streaming {
+					rootName = "server.StreamWeave"
+					require.NoError(t, srv.StreamWeave(req, &mockStreamWeaveStream{ctx: context.Background()}))
+				} else {
+					_, err := srv.Weave(context.Background(), req)
+					require.NoError(t, err)
+				}
+				root := rootSpan(t, tr, rootName)
+				got, _ := root.Attributes[tracedb.AttrLoomProject].(string)
+				assert.Equal(t, tc.want, got, rootName)
+				assert.Equal(t, "weaver", root.Attributes[tracedb.AttrAgent], rootName)
+				for _, prompt := range llm.prompts() {
+					if tc.want != "" {
+						assert.NotContains(t, prompt, tc.want, "the project label is not part of the prompt")
+					}
+				}
+			}
+		})
+	}
 }

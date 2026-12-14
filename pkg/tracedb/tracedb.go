@@ -31,11 +31,24 @@ const (
 
 // Attribute keys the trace index reads.
 const (
-	AttrProject     = "phoenix.project"
+	AttrProject = "phoenix.project"
+	// AttrLoomProject is the project a live Loom request ran in, as the
+	// client named it (Loom Desktop sends its active project). It wins over
+	// AttrProject, which only the Phoenix exporter sets.
+	AttrLoomProject = "loom.project"
 	AttrAgent       = "gen_ai.agent.id"
 	AttrSession     = "session.id"
 	AttrLoomSession = "loom.session_id"
 )
+
+// SpanProject is the project a span is filed under: loom.project when the
+// request named one, else phoenix.project.
+func SpanProject(attrs map[string]string) string {
+	if p := strings.TrimSpace(attrs[AttrLoomProject]); p != "" {
+		return p
+	}
+	return attrs[AttrProject]
+}
 
 // Event is a span event.
 type Event struct {
