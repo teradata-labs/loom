@@ -1466,7 +1466,7 @@ func TestOpenInferenceAttrs(t *testing.T) {
 	for _, s := range exp.GetSpans() {
 		m := map[string]string{}
 		for _, kv := range s.Attributes {
-			m[string(kv.Key)] = kv.Value.Emit()
+			m[string(kv.Key)] = kv.Value.String()
 		}
 		got[s.Name] = m
 	}

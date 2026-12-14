@@ -41,7 +41,6 @@ return {status = "collected", files = {"a.go"}}`
 		ctx     func() (context.Context, context.CancelFunc)
 		src     string
 		outcome Outcome
-		limit   string
 	}
 	bg := func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }
 	cancelSoon := func() (context.Context, context.CancelFunc) {
