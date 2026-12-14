@@ -85,7 +85,17 @@ type HTTPServer struct {
 	trajectoriesEnabled bool
 	auth                *Authenticator
 	gatewayCredentials  credentials.TransportCredentials
+	// defaultUserID is the identity a direct handler (the SSE weave stream)
+	// uses when no authenticator established one, as the gRPC user-ID
+	// interceptor does for every other route. Empty: none is applied.
+	defaultUserID string
 }
+
+// SetDefaultUserID makes the handlers that bypass the gRPC interceptors use
+// id when the request carries no verified identity, the same fallback the
+// user-ID interceptor applies. Call it only where that interceptor does not
+// require a user ID. Must be called before Start.
+func (h *HTTPServer) SetDefaultUserID(id string) { h.defaultUserID = id }
 
 // NewHTTPServer creates an HTTP server that proxies to gRPC
 func NewHTTPServer(grpcServer *MultiAgentServer, httpAddr, grpcAddr string, logger *zap.Logger) *HTTPServer {
@@ -312,6 +322,9 @@ func (h *HTTPServer) directHandler(next http.HandlerFunc, stream bool) http.Hand
 				return
 			}
 			r = r.WithContext(ctx)
+		}
+		if h.defaultUserID != "" && postgres.UserIDFromContext(r.Context()) == "" {
+			r = r.WithContext(postgres.ContextWithUserID(r.Context(), h.defaultUserID))
 		}
 		next(w, r)
 	}

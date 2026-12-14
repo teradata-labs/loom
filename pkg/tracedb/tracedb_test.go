@@ -76,3 +76,20 @@ func TestSpanUsage(t *testing.T) {
 		"llm.model_name": "m", "phoenix.cumulative_llm_token_count.prompt": "999999"})
 	assert.Equal(t, Usage{InputTokens: 12254, OutputTokens: 346, TotalTokens: 12600, CostUSD: 0.07, Model: "m"}, u)
 }
+
+// Loom's native llm.completion keys are indexed; the root span's usage.*
+// turn totals are not, so a turn is never counted twice.
+func TestSpanUsage_LoomNativeKeys(t *testing.T) {
+	u := SpanUsage(map[string]string{"llm.tokens.input": "191", "llm.tokens.output": "6", "llm.tokens.total": "197",
+		"llm.cost.usd": "0.0012155", "llm.model": "us.anthropic.claude-opus-4-5-20251101-v1:0"})
+	if u.InputTokens != 191 || u.OutputTokens != 6 || u.TotalTokens != 197 || u.CostUSD != 0.0012155 || u.Model != "us.anthropic.claude-opus-4-5-20251101-v1:0" {
+		t.Fatalf("native usage not read: %+v", u)
+	}
+	root := SpanUsage(map[string]string{"usage.input_tokens": "3", "usage.output_tokens": "10", "usage.cost_usd": "0.036"})
+	if root != (Usage{}) {
+		t.Fatalf("root-span turn totals must not be counted: %+v", root)
+	}
+	if got := SpanUsage(map[string]string{"llm.cost.total": "1.5", "llm.cost.usd": "9"}).CostUSD; got != 1.5 {
+		t.Fatalf("llm.cost.total wins over llm.cost.usd, got %v", got)
+	}
+}
