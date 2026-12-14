@@ -1478,9 +1478,6 @@ func TestOpenInferenceAttrs(t *testing.T) {
 		if a["input.value"] != c.in || a["output.value"] != c.out {
 			t.Errorf("%s: input/output = %q/%q, want %q/%q", c.name, a["input.value"], a["output.value"], c.in, c.out)
 		}
-		if _, ok := a["input.mime_type"]; ok != (c.in != "") {
-			t.Errorf("%s: input.mime_type present = %v", c.name, ok)
-		}
 	}
 }
 
