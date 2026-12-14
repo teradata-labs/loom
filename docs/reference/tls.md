@@ -1,10 +1,15 @@
 
 # TLS/HTTPS Configuration Reference
 
-**Version**: v1.3.0
+**Version** v1.4.0
 
 Reference for TLS/HTTPS configuration in Loom -- securing gRPC and HTTP connections with manual certificates, Let's Encrypt, self-signed certificates, and mutual TLS (mTLS).
 
+
+TLS applies to both gRPC and HTTP. The examples below show transport settings.
+For any non-loopback host, also enable required [JWT authentication](security-model.md)
+with a verification source. A client certificate authenticates the connection.
+The verified JWT subject identifies the user.
 
 ## Table of Contents
 
@@ -1036,7 +1041,12 @@ Self-signed certificates are generated **in-memory only** and are **not persiste
 
 ## Mutual TLS (mTLS)
 
-> **Warning: mTLS is not yet implemented.** The `ca_file` and `require_client_cert` fields are accepted in configuration but are currently ignored. The server never sets `ClientAuth` or `ClientCAs` on the TLS config. See `pkg/tls/manual.go` for the TODO.
+Manual TLS verifies client certificates against `ca_file` when clients
+supply them. Set `require_client_cert: true` to reject connections without a
+trusted certificate on both listeners. With HTTP enabled the gateway also
+connects as a gRPC client. Give it a dedicated client certificate and key
+signed by the trusted client CA. For a gRPC-only deployment, set
+`server.http_port: 0` and omit the gateway credentials.
 
 ### Overview
 
@@ -1065,7 +1075,9 @@ server:
       cert_file: /etc/loom/certs/server.crt
       key_file: /etc/loom/certs/server.key
       ca_file: /etc/loom/certs/client-ca.crt  # CA for client certs
-      require_client_cert: true               # Enforce mTLS
+      require_client_cert: true
+      gateway_client_cert_file: /etc/loom/certs/gateway-client.crt
+      gateway_client_key_file: /etc/loom/certs/gateway-client.key
 ```
 
 **Parameters**:
@@ -1658,9 +1670,7 @@ nmap --script ssl-enum-ciphers -p 60051 loom.example.com
 
 ### 6. Enable mTLS for Service-to-Service
 
-> **Note**: mTLS is 📋 Planned but not yet implemented. The `ca_file` and `require_client_cert` fields are accepted in configuration but currently ignored. See the [mTLS section](#mutual-tls-mtls) for details.
-
-**Recommendation** (once implemented): Use mTLS for service-to-service communication in zero-trust networks.
+Use [mutual TLS](#mutual-tls-mtls) when both services should verify their peers.
 
 **Configuration**:
 ```yaml
@@ -1673,6 +1683,8 @@ server:
       key_file: /etc/loom/certs/server.key
       ca_file: /etc/loom/certs/service-ca.crt
       require_client_cert: true
+      gateway_client_cert_file: /etc/loom/certs/gateway-client.crt
+      gateway_client_key_file: /etc/loom/certs/gateway-client.key
 ```
 
 
@@ -2008,8 +2020,6 @@ Error: too many certificates already issued for: loom.example.com
 
 
 ### ERR_MTLS_CLIENT_CERT_REQUIRED
-
-> **Note**: This error cannot currently occur because mTLS is 📋 Planned but not yet implemented.
 
 **Code**: `mtls_client_cert_required`
 **HTTP Status**: N/A (connection error)

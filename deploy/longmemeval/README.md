@@ -9,6 +9,14 @@ and results that survive pod restarts.
 **Why not a laptop:** a multi-day run dies on sleep/network blips. This rig's
 runner is a k8s Job that resumes at chunk granularity after any interruption.
 
+## Listener prerequisite
+
+The sample `server-config.yaml` binds to all interfaces. Current builds reject
+that configuration until you enable [TLS](../../docs/reference/tls.md) and
+[required JWT authentication](../../docs/reference/security-model.md).
+Provision the runner with a trusted server CA and bearer token before
+running across pods. Keep unauthenticated tests on loopback.
+
 ## Quick start
 
 ```bash

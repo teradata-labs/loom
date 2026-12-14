@@ -1145,6 +1145,7 @@ enum ExecutionStage {
   EXECUTION_STAGE_SELF_CORRECTION = 6;   // Self-correction in progress
   EXECUTION_STAGE_COMPLETED = 7;
   EXECUTION_STAGE_FAILED = 8;
+  EXECUTION_STAGE_CONTEXT_FOLD = 10;     // The agent folded its context
 }
 ```
 

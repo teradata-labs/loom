@@ -155,8 +155,8 @@ func TestWeave(t *testing.T) {
 		t.Errorf("Expected session sess_123, got: %s", resp.SessionId)
 	}
 
-	if resp.Cost.TotalCostUsd != 0.001 {
-		t.Errorf("Expected cost 0.001, got: %f", resp.Cost.TotalCostUsd)
+	if resp.Cost.GetTotalCostUsd() != 0.001 {
+		t.Errorf("Expected cost 0.001, got: %f", resp.Cost.GetTotalCostUsd())
 	}
 }
 

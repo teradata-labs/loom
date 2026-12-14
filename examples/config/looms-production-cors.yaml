@@ -4,6 +4,11 @@
 server:
   port: 60051
   host: "0.0.0.0"
+  # Set LOOM_SERVER_AUTH_SUPABASE_PROJECT_REF for the issuer and JWKS URL.
+  auth:
+    enabled: true
+    mode: required
+    provider: supabase
   http_port: 5006  # HTTP/REST+SSE+Swagger UI port
 
   # Secure CORS configuration for production
@@ -45,7 +50,7 @@ server:
     # Preflight cache duration (24 hours)
     max_age: 86400
 
-# TLS is recommended for production
+  # TLS is required for this bind address.
   tls:
     enabled: true
     mode: "letsencrypt"  # or "manual" with your own certs
@@ -66,5 +71,6 @@ logging:
 
 tools:
   permissions:
-    yolo: false  # Require approval in production
+    # Add permitted tool names to allowed_tools. Unlisted tools are denied.
+    yolo: false
     require_approval: true

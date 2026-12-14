@@ -230,6 +230,139 @@ func TestInstrumentedProvider_BoundsPromptAndCompletionPreviews(t *testing.T) {
 	assert.Equal(t, want, tracer.spans[0].Attributes["response.preview"])
 }
 
+type mockStreamingLLMProvider struct {
+	*mockLLMProvider
+	chunks []string
+}
+
+func (m *mockStreamingLLMProvider) ChatStream(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool, tokenCallback llmtypes.TokenCallback) (*llmtypes.LLMResponse, error) {
+	for _, chunk := range m.chunks {
+		if tokenCallback != nil {
+			tokenCallback(chunk)
+		}
+	}
+	return m.Chat(ctx, messages, tools)
+}
+
+func TestInstrumentedProvider_RedactsPreviewAcrossTruncationEdge(t *testing.T) {
+	pad := strings.Repeat("a", maxPreviewRunes-10)
+	cases := []struct {
+		name      string
+		content   string
+		forbidden string
+	}{
+		{
+			name:      "credit card across 200-rune edge",
+			content:   pad + " 4111 1111 1111 1111 trailing",
+			forbidden: "4111",
+		},
+		{
+			name:      "email across 200-rune edge",
+			content:   pad + " jane.doe@example.com trailing",
+			forbidden: "jane.doe",
+		},
+		{
+			name:      "api key across 200-rune edge",
+			content:   pad + " sk-ant-api03-abcdefghijklmnop1234567890 trailing",
+			forbidden: "sk-ant-",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, stream := range []bool{false, true} {
+				base := &mockLLMProvider{
+					name:     "test-provider",
+					model:    "test-model",
+					response: &llmtypes.LLMResponse{Content: tc.content},
+				}
+				tracer := newMockTracer()
+				var p *InstrumentedProvider
+				if stream {
+					p = NewInstrumentedProvider(&mockStreamingLLMProvider{mockLLMProvider: base, chunks: []string{"ok"}}, tracer)
+				} else {
+					p = NewInstrumentedProvider(base, tracer)
+				}
+
+				msgs := []llmtypes.Message{{Role: "user", Content: tc.content}}
+				var err error
+				if stream {
+					_, err = p.ChatStream(context.Background(), msgs, nil, nil)
+				} else {
+					_, err = p.Chat(context.Background(), msgs, nil)
+				}
+				require.NoError(t, err)
+				require.Len(t, tracer.spans, 1)
+
+				for _, attr := range []string{"message.preview", "response.preview"} {
+					got, ok := tracer.spans[0].Attributes[attr].(string)
+					require.True(t, ok, "%s must be recorded", attr)
+					assert.LessOrEqual(t, len([]rune(got)), maxPreviewRunes+1)
+					assert.NotContains(t, got, tc.forbidden, "%s leaked fragment across truncation edge", attr)
+				}
+			}
+		})
+	}
+}
+
+func TestInstrumentedProvider_BoundsAndRedactsThinkingEvent(t *testing.T) {
+	pad := strings.Repeat("x", maxPreviewRunes-10)
+	thinking := pad + " 4111 1111 1111 1111 " + strings.Repeat("reasoning ", 600)
+
+	for _, mode := range []struct {
+		name   string
+		stream bool
+	}{
+		{name: "Chat", stream: false},
+		{name: "ChatStream", stream: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			base := &mockLLMProvider{
+				name:  "test-provider",
+				model: "test-model",
+				response: &llmtypes.LLMResponse{
+					Content:  "final answer",
+					Thinking: thinking,
+				},
+			}
+			tracer := newMockTracer()
+			var p *InstrumentedProvider
+			if mode.stream {
+				p = NewInstrumentedProvider(&mockStreamingLLMProvider{mockLLMProvider: base, chunks: []string{"final"}}, tracer)
+			} else {
+				p = NewInstrumentedProvider(base, tracer)
+			}
+
+			msgs := []llmtypes.Message{{Role: "user", Content: "question"}}
+			var err error
+			if mode.stream {
+				_, err = p.ChatStream(context.Background(), msgs, nil, nil)
+			} else {
+				_, err = p.Chat(context.Background(), msgs, nil)
+			}
+			require.NoError(t, err)
+			require.Len(t, tracer.spans, 1)
+
+			span := tracer.spans[0]
+			assert.Equal(t, len(thinking), span.Attributes["llm.thinking.length"])
+
+			var thinkingContent string
+			var found bool
+			for _, ev := range span.Events {
+				if ev.Name == "llm.thinking" {
+					found = true
+					thinkingContent, _ = ev.Attributes["content"].(string)
+					break
+				}
+			}
+			require.True(t, found, "expected llm.thinking event")
+			assert.LessOrEqual(t, len([]rune(thinkingContent)), maxPreviewRunes+1)
+			assert.True(t, strings.HasSuffix(thinkingContent, "…"))
+			assert.NotContains(t, thinkingContent, "4111")
+		})
+	}
+}
+
 func TestInstrumentedProvider_WithToolCalls(t *testing.T) {
 	// Create mock provider with tool calls
 	mockProvider := &mockLLMProvider{
@@ -521,4 +654,108 @@ func TestInstrumentedProvider_UnwrapProvider(t *testing.T) {
 	inner := &mockLLMProvider{name: "inner", model: "m"}
 	p := NewInstrumentedProvider(inner, observability.NewNoOpTracer())
 	assert.Same(t, inner, p.UnwrapProvider().(*mockLLMProvider))
+	assert.Same(t, inner, p.Unwrap().(*mockLLMProvider))
+}
+
+type streamableMockLLMProvider struct {
+	mockLLMProvider
+	chunks []string
+}
+
+func (s *streamableMockLLMProvider) ChatStream(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool, cb llmtypes.TokenCallback) (*llmtypes.LLMResponse, error) {
+	for _, chunk := range s.chunks {
+		if cb != nil {
+			cb(chunk)
+		}
+	}
+	return s.Chat(ctx, messages, tools)
+}
+
+func sumCostMetrics(tr *mockTracer) float64 {
+	var total float64
+	for _, m := range tr.metrics {
+		if m.name == observability.MetricLLMCost {
+			total += m.value
+		}
+	}
+	return total
+}
+
+type quotaWrapperProvider struct {
+	inner    llmtypes.LLMProvider
+	calls    int
+	streamed int
+}
+
+func (w *quotaWrapperProvider) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	w.calls++
+	return w.inner.Chat(ctx, messages, tools)
+}
+
+func (w *quotaWrapperProvider) ChatStream(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool, cb llmtypes.TokenCallback) (*llmtypes.LLMResponse, error) {
+	w.streamed++
+	if sp, ok := w.inner.(llmtypes.StreamingLLMProvider); ok {
+		return sp.ChatStream(ctx, messages, tools, cb)
+	}
+	return w.inner.Chat(ctx, messages, tools)
+}
+
+func (w *quotaWrapperProvider) Name() string                 { return w.inner.Name() }
+func (w *quotaWrapperProvider) Model() string                { return w.inner.Model() }
+func (w *quotaWrapperProvider) Unwrap() llmtypes.LLMProvider { return w.inner }
+
+func TestNewInstrumentedProvider_DoesNotWrapTwice(t *testing.T) {
+	base := &mockLLMProvider{
+		name:  "test-provider",
+		model: "test-model",
+		response: &llmtypes.LLMResponse{
+			Content: "ok",
+			Usage:   llmtypes.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15, CostUSD: 0.002},
+		},
+	}
+	tracer := newMockTracer()
+	once := NewInstrumentedProvider(base, tracer)
+	twice := NewInstrumentedProvider(once, tracer)
+	thrice := NewInstrumentedProvider(twice, tracer)
+
+	_, err := thrice.Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil)
+	require.NoError(t, err)
+	require.Len(t, tracer.spans, 1, "one llm.completion span per call, however often it is wrapped")
+	assert.InDelta(t, 0.002, sumCostMetrics(tracer), 1e-9, "cost counted once")
+
+	other := newMockTracer()
+	_, err = NewInstrumentedProvider(once, other).Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil)
+	require.NoError(t, err)
+	assert.Len(t, other.spans, 1, "a different tracer still traces the call")
+}
+
+func TestNewInstrumentedProvider_UnwrapsDecoratorChain(t *testing.T) {
+	base := &streamableMockLLMProvider{
+		mockLLMProvider: mockLLMProvider{
+			name:  "wrapped-provider",
+			model: "wrapped-model",
+			response: &llmtypes.LLMResponse{
+				Content: "wrapped ok",
+				Usage:   llmtypes.Usage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30, CostUSD: 0.005},
+			},
+		},
+		chunks: []string{"wrapped ", "ok"},
+	}
+	tracer := newMockTracer()
+	innerInstrumented := NewInstrumentedProvider(base, tracer)
+	wrapper := &quotaWrapperProvider{inner: innerInstrumented}
+	outerInstrumented := NewInstrumentedProvider(wrapper, tracer)
+
+	resp, err := outerInstrumented.Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "wrapped ok", resp.Content)
+	assert.Equal(t, 1, wrapper.calls, "decorator wrapper must execute")
+	require.Len(t, tracer.spans, 1, "wrapped instrumented provider must emit exactly one llm.completion span")
+	assert.InDelta(t, 0.005, sumCostMetrics(tracer), 1e-9, "cost must be counted once")
+
+	_, err = outerInstrumented.ChatStream(context.Background(), []llmtypes.Message{{Role: "user", Content: "stream"}}, nil, func(string) {})
+	require.NoError(t, err)
+	assert.Equal(t, 1, wrapper.streamed, "decorator streaming wrapper must execute")
+	require.Len(t, tracer.spans, 2, "streaming call through wrapped instrumented provider must emit one span")
+	assert.InDelta(t, 0.010, sumCostMetrics(tracer), 1e-9, "streaming cost must be counted once")
 }

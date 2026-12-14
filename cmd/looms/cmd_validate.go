@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/teradata-labs/loom/pkg/agent"
 	loomconfig "github.com/teradata-labs/loom/pkg/config"
 	"github.com/teradata-labs/loom/pkg/evals"
 	"github.com/teradata-labs/loom/pkg/fabric"
@@ -41,7 +42,8 @@ var validateFileCmd = &cobra.Command{
 	Long: `Validate a single configuration file.
 
 The command automatically detects the file type by reading the 'kind' field:
-- kind: Agent -> Agent configuration (tools, prompts, schemas)
+- kind: Agent -> Agent configuration (tools, prompts, schemas); the file is
+  also loaded and validated the way 'looms serve' loads it at start
 - kind: Workflow -> Workflow configuration (orchestration, coordination)
 - kind: Skill -> Skill configuration (behavioral constraints)
 - kind: Project -> Project configuration
@@ -238,17 +240,35 @@ func validateSingleFile(path string) error {
 			}
 			fmt.Printf("⚠️  %s: %s\n", filepath.Base(path), msg)
 		}
+		if kind == "Agent" {
+			return validateAgentFile(path)
+		}
 		return nil
 
 	case "":
-		// Check for legacy agent format (agent: instead of kind:)
+		// Legacy agent format (agent: instead of kind:). The structure
+		// checks above are for the k8s-style layout; the loader reads both.
 		if strings.Contains(content, "\nagent:") || strings.HasPrefix(content, "agent:") {
-			// Legacy format — valid YAML but not k8s-style; skip deep validation
-			return nil
+			return validateAgentFile(path)
 		}
 		return fmt.Errorf("no 'kind' field found in YAML")
 
 	default:
 		return fmt.Errorf("unknown kind: %s (expected: Agent, Workflow, Skill, Project, Backend, PatternLibrary, or EvalSuite)", kind)
 	}
+}
+
+// validateAgentFile runs the two checks that `looms serve` runs on an agent
+// file at start: agent.LoadAgentConfig (the YAML loader, which fails on a bad
+// value such as an out-of-range memory_compression key) and
+// agent.ValidateAgentConfig. validateSingleFile calls it for `kind: Agent`
+// and for the legacy `agent:` layout, so `looms validate` refuses every agent
+// file that the server would refuse to load. The loader expands environment
+// variables, so run the command in the server's environment.
+func validateAgentFile(path string) error {
+	config, err := agent.LoadAgentConfig(path)
+	if err != nil {
+		return err
+	}
+	return agent.ValidateAgentConfig(config)
 }

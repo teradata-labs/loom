@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -28,7 +27,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
-	loomconfig "github.com/teradata-labs/loom/pkg/config"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/storage/backend"
@@ -154,13 +152,11 @@ func init() {
 	hitlCmd.AddCommand(hitlRespondCmd)
 	hitlCmd.AddCommand(hitlExpireCmd)
 
-	defaultHITLDB := filepath.Join(loomconfig.GetLoomDataDir(), "hitl.db")
-
 	// Every subcommand opens the SAME store the server writes: the configured
-	// storage backend on postgres, the node-local hitl.db on SQLite. --db is a
-	// SQLite-only override; --user selects the tenant on postgres.
+	// storage backend on postgres, loom.db on SQLite (hitl.db on an encrypted
+	// install). --db is a SQLite-only override; --user selects the tenant on postgres.
 	for _, c := range []*cobra.Command{hitlListCmd, hitlShowCmd, hitlRespondCmd, hitlExpireCmd} {
-		c.Flags().StringVar(&hitlCLIDBPath, "db", defaultHITLDB, "Path to HITL SQLite database (SQLite backend only)")
+		c.Flags().StringVar(&hitlCLIDBPath, "db", "", "Path to the SQLite database holding HITL requests (default: the main Loom database; SQLite backend only)")
 		c.Flags().StringVar(&hitlUser, "user", "", "Tenant user ID whose requests to operate on (required on the postgres backend)")
 	}
 
@@ -198,8 +194,12 @@ func openHITLStore(ctx context.Context, tracer observability.Tracer) (shuttle.Hu
 			nil
 	}
 
+	dbPath := hitlCLIDBPath
+	if dbPath == "" {
+		dbPath = config.hitlSQLitePath()
+	}
 	store, err := shuttle.NewSQLiteHumanRequestStore(shuttle.SQLiteConfig{
-		Path:   hitlCLIDBPath,
+		Path:   dbPath,
 		Tracer: tracer,
 	})
 	if err != nil {
@@ -569,14 +569,16 @@ func runHitlRespond(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	// Respond to request. The store's conditional write is a deliberate no-op
-	// for an already-decided or expired request, so success is judged by
-	// reading the row back — never by the write returning nil.
-	err = store.RespondToRequest(ctx, requestID, hitlStatus, hitlMessage, respondedBy, responseData)
-	if err != nil {
-		span.RecordError(err)
+	// The same store-owned outcome contract as the HTTP decision route.
+	decisions, ok := store.(shuttle.HumanDecisionStore)
+	if !ok {
+		fmt.Fprintln(os.Stderr, "Store does not support explicit decision outcomes")
+		os.Exit(1)
+	}
+	outcome, err := decisions.DecideRequest(ctx, requestID, hitlStatus, hitlMessage, respondedBy, responseData)
+	if err != nil || outcome != shuttle.DecisionApplied {
 		span.SetAttribute("success", false)
-		fmt.Fprintf(os.Stderr, "Error responding to request: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Response NOT recorded: %s (%v)\n", outcome, err)
 		os.Exit(1)
 	}
 

@@ -133,8 +133,10 @@ func ensureConfigDefaults(config *loomv1.AgentConfig) {
 		config.Tools = &loomv1.ToolsConfig{}
 	}
 	if config.Memory == nil {
+		// No Type: the agent uses the server's session store, like every agent
+		// loaded at startup, so its conversations survive a restart. Only a
+		// caller that asks for type "memory" gets sessions held in memory.
 		config.Memory = &loomv1.MemoryConfig{
-			Type:       "memory",
 			MaxHistory: 50,
 		}
 	}
@@ -148,21 +150,20 @@ func ensureConfigDefaults(config *loomv1.AgentConfig) {
 	}
 }
 
+// directAgentOptions are the options of an agent that a server with no
+// registry builds from a config: CreateAgentFromConfig and ReloadAgent call
+// it on that path. The agent's runtime Config is built by
+// agent.RegistryAgentConfig, the builder the registry and looms serve use, so
+// the request's behavior limits, LLM window figures, metadata switches and
+// memory_compression.disable_auto_fold reach the agent. Before, only the
+// name, description, system prompt, ROM and metadata did, and the RPC still
+// answered success.
+//
+// What this path still does not build, because it has no registry: an LLM
+// provider, tools, a session store and the compression profile (thresholds,
+// protected_recent_turns, max_failed_fold_rounds) on the agent's memory.
 func directAgentOptions(config *loomv1.AgentConfig) []agent.Option {
-	opts := []agent.Option{agent.WithName(config.Name)}
-	if config.Description != "" {
-		opts = append(opts, agent.WithDescription(config.Description))
-	}
-	if config.SystemPrompt != "" {
-		opts = append(opts, agent.WithSystemPrompt(config.SystemPrompt))
-	}
-	if config.Rom != "" {
-		opts = append(opts, agent.WithROM(config.Rom))
-	}
-	if len(config.Metadata) > 0 {
-		opts = append(opts, agent.WithMetadata(config.Metadata))
-	}
-	return opts
+	return []agent.Option{agent.WithConfig(agent.RegistryAgentConfig(config, nil))}
 }
 
 // CreateAgentFromConfig creates a new agent from the provided configuration or config file path.
@@ -235,7 +236,7 @@ func (s *MultiAgentServer) CreateAgentFromConfig(ctx context.Context, req *loomv
 	// Fallback: create agent directly without registry (for testing or simple setups)
 	agentID := uuid.New().String()
 
-	ag := agent.NewAgent(nil, nil, directAgentOptions(agentConfig)...)
+	ag := agent.NewAgent(nil, nil, s.directAgentOptions(agentConfig)...)
 	ag.SetID(agentID)
 
 	s.AddAgent(agentID, ag)
@@ -610,7 +611,7 @@ func (s *MultiAgentServer) ReloadAgent(ctx context.Context, req *loomv1.ReloadAg
 			ag = newAgent
 		} else {
 			// Simple reload without registry: create new agent with updated opts
-			newAgent := agent.NewAgent(nil, nil, directAgentOptions(newConfig)...)
+			newAgent := agent.NewAgent(nil, nil, s.directAgentOptions(newConfig)...)
 			newAgent.SetID(resolvedID)
 
 			if updateErr := s.UpdateAgent(resolvedID, newAgent); updateErr != nil {
@@ -688,4 +689,17 @@ func (s *MultiAgentServer) SetAgentConfig(agentID string, cfg *loomv1.AgentConfi
 		UpdatedAt: now,
 		Config:    cfg,
 	}
+}
+
+func (s *MultiAgentServer) directAgentOptions(config *loomv1.AgentConfig) []agent.Option {
+	opts := directAgentOptions(config)
+	s.mu.RLock()
+	recorder := s.trajectoryRecorder
+	s.mu.RUnlock()
+	if recorder != nil && s.sessionStore != nil {
+		// Native stream identity is derived from persisted session rows.
+		// Direct agents need the same session store as the server to record.
+		opts = append(opts, agent.WithMemory(agent.NewMemoryWithStore(s.sessionStore)))
+	}
+	return append(opts, agent.WithTrajectoryRecorder(recorder))
 }

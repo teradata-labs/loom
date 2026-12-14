@@ -27,15 +27,19 @@ import (
 // create.
 //
 // It returns false for:
+//
 //   - bedrock-mantle: an operator selects Mantle to keep model traffic in
 //     their AWS account;
+//
 //   - vercel-ai-gateway (and its alias): the routing block can restrict
 //     upstreams or require zero data retention.
 //
-// A silent move to another provider would bypass either choice.
+//   - chatgpt: the user chose subscription allowance rather than API billing.
+//
+// A silent move to another provider would bypass these choices.
 func LLMProviderAllowsFallback(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(llm.NormalizeProviderName(provider))) {
-	case "bedrock-mantle", llm.ProviderVercelAIGateway:
+	case "chatgpt", "bedrock-mantle", llm.ProviderVercelAIGateway:
 		return false
 	}
 	return true

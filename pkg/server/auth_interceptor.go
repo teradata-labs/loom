@@ -141,14 +141,23 @@ func (a *Authenticator) ValidateToken(raw string) (jwt.MapClaims, error) {
 // for RLS). When the token is missing and auth is optional, ctx is returned
 // unchanged so the legacy x-user-id path applies.
 func (a *Authenticator) authenticate(ctx context.Context) (context.Context, error) {
-	raw := bearerFromContext(ctx)
-	if raw == "" {
-		if a.required {
-			return nil, status.Error(codes.Unauthenticated, "authorization bearer token required")
-		}
+	return a.authenticateHeaders(ctx, metadata.ValueFromIncomingContext(ctx, authMetadataKey))
+}
+
+// Optional authentication permits an absent credential only. Never treat a
+// malformed or ambiguous credential as permission to fall back to x-user-id.
+func (a *Authenticator) authenticateHeaders(ctx context.Context, values []string) (context.Context, error) {
+	if len(values) == 0 && !a.required {
+		a.logger.Warn("No bearer token supplied. Optional authentication is using legacy identity")
 		return ctx, nil
 	}
-
+	var raw string
+	if len(values) == 1 {
+		raw = parseBearer(values[0])
+	}
+	if raw == "" {
+		return nil, status.Error(codes.Unauthenticated, "authorization bearer token required")
+	}
 	claims, err := a.ValidateToken(raw)
 	if err != nil {
 		// Never log the token; log only the reason.
@@ -167,6 +176,17 @@ func (a *Authenticator) authenticate(ctx context.Context) (context.Context, erro
 	ctx = postgres.ContextWithUserID(ctx, sub)
 	ctx = supabase.WithJWT(ctx, map[string]interface{}(claims))
 	return ctx, nil
+}
+
+// AuthenticateHTTP validates a raw Authorization header and returns a context
+// carrying the authenticated user id and claims. It mirrors authenticate for
+// the HTTP/SSE path, which reaches the service directly and bypasses the gRPC
+// interceptor chain, so it must verify the bearer itself.
+func (a *Authenticator) AuthenticateHTTP(ctx context.Context, authorizationHeader string) (context.Context, error) {
+	if authorizationHeader == "" {
+		return a.authenticateHeaders(ctx, nil)
+	}
+	return a.authenticateHeaders(ctx, []string{authorizationHeader})
 }
 
 // UnaryServerInterceptor authenticates unary RPCs.
@@ -199,7 +219,7 @@ func bearerFromContext(ctx context.Context) string {
 		return ""
 	}
 	vals := md.Get(authMetadataKey)
-	if len(vals) == 0 {
+	if len(vals) != 1 {
 		return ""
 	}
 	return parseBearer(vals[0])

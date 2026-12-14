@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -83,7 +84,9 @@ func TestWorkflowVisualizationTool_BasicFunctionality(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	started := time.Now()
 	result, err := tool.Execute(ctx, params)
+	elapsed := time.Since(started)
 	require.NoError(t, err)
 	assert.True(t, result.Success)
 
@@ -117,8 +120,9 @@ func TestWorkflowVisualizationTool_BasicFunctionality(t *testing.T) {
 	assert.Contains(t, htmlStr, "Quality Analysis")
 	assert.Contains(t, htmlStr, "Generate Insights")
 
-	// Verify execution time is recorded
-	assert.Greater(t, result.ExecutionTimeMs, int64(0))
+	// A sub-millisecond execution rounds down to zero.
+	assert.GreaterOrEqual(t, result.ExecutionTimeMs, int64(0))
+	assert.LessOrEqual(t, result.ExecutionTimeMs, elapsed.Milliseconds())
 }
 
 // TestWorkflowVisualizationTool_MissingWorkflowPath tests error when workflow_path is missing.

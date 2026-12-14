@@ -28,7 +28,7 @@ Architecture for exporting Loom traces via OpenTelemetry Protocol (OTLP), enabli
   - [Span Mapping Table](#span-mapping-table)
 - [Algorithms](#algorithms)
   - [Loom-to-OTel Span Bridge](#loom-to-otel-span-bridge)
-  - [GenAI Attribute Translation](#genai-attribute-translation)
+  - [GenAI and OpenInference Attribute Export](#genai-and-openinference-attribute-export)
 - [Design Trade-offs](#design-trade-offs)
 - [Constraints and Limitations](#constraints-and-limitations)
 - [Performance Characteristics](#performance-characteristics)
@@ -53,10 +53,10 @@ The primary motivation is **backend freedom**: a Loom deployment wired for Opik 
 ## Design Goals
 
 1. **Backend-agnostic**: Any OTLP HTTP endpoint works without code changes
-2. **Standard attribute mapping**: Loom attributes translate to OTel GenAI semantic conventions (`gen_ai.*`) so backends render LLM/tool spans correctly out of the box
+2. **Standard attribute mapping**: Loom attributes translate to OTel GenAI semantic conventions (`gen_ai.*`), and OpenInference attributes (`openinference.span.kind`, `input.value`, `llm.token_count.*`) are derived for backends that read them, such as Arize Phoenix
 3. **Zero instrumentation change**: Existing `StartSpan` / `EndSpan` call sites are untouched
 4. **Consistent config pattern**: `mode: otel` follows the same `looms.yaml` / env var pattern as `mode: service` and `mode: embedded`
-5. **Privacy preservation**: PII redaction applied before export, same policy as HawkTracer
+5. **Privacy preservation**: Configured credential and PII redaction applied before OTLP export; Hawk shares the credential-key rule but has different value coverage
 6. **No new required dependencies**: OTel SDK packages are already in `go.mod` as indirect deps
 
 **Non-goals**:
@@ -95,7 +95,7 @@ cmd/looms/config.go   ✅  ObservabilityConfig.Provider = "hawk, otlp" (comment 
 
 ```
 pkg/observability/otel.go         ✅  OTelTracer implementation
-pkg/observability/otel_attrs.go   ✅  Loom AttrLLM* → gen_ai.* translation map
+pkg/observability/otel_attrs.go   ✅  Loom → gen_ai.* / OpenInference export (exportAttributes)
 pkg/observability/otel_config.go  ✅  OTelConfig struct + env var loading
 pkg/observability/otel_test.go    ✅  Unit tests, including exported parent linkage
 
@@ -227,7 +227,7 @@ The `OTelTracer` owns an OTel `TracerProvider` internally. On `StartSpan`, it cr
 │    1. Calculate duration (same as all tracers)       │
 │    2. Apply privacy redaction                        │
 │    3. Load otelSpan from activeSpans                 │
-│    4. Call translateAttrs(otelSpan, span.Attributes) │
+│    4. exportAttributes(name, attrs) → SetAttributes  │
 │    5. Set OTel span status from span.Status          │
 │    6. Call otelSpan.End()                            │
 │                                                      │
@@ -263,7 +263,11 @@ Cross-process children derive a remote parent from Loom IDs when no active paren
 
 ### Attribute Translation Layer
 
-**Responsibility**: Map Loom's internal attribute constants (`AttrLLM*`, `AttrTool*`, etc.) to OTel's GenAI semantic conventions (`gen_ai.*`). This layer is what makes traces render correctly in Opik, Grafana, and other backends without custom configuration.
+**Responsibility**: Map Loom's internal attribute constants (`AttrLLM*`, `AttrTool*`, etc.) to OTel's GenAI semantic conventions (`gen_ai.*`) and derive the OpenInference attributes Arize Phoenix reads. One mapping serves every OTLP backend; there is no per-backend configuration.
+
+**Target vocabularies**:
+- OTel GenAI registry at revision `e6658f14c9d9ea0760825f029cb82e7673f48fab` (2026-11-06). These conventions have Development status, not Stable: recheck the revision before changing a `gen_ai.*` name or value.
+- OpenInference semantic conventions (`openinference.span.kind`, `input.value`, `output.value`, `llm.token_count.*`, `llm.cost.total`, `tool.name`, `metadata`).
 
 **File**: `pkg/observability/otel_attrs.go`
 
@@ -403,7 +407,7 @@ Agent Code      OTelTracer       OTel SDK          OTLP HTTP
     ├─ EndSpan ─────▶│                │                  │
     │               ├─ calcDuration   │                  │
     │               ├─ redact(span)   │                  │
-    │               ├─ translateAttrs │                  │
+    │               ├─ exportAttrs    │                  │
     │               ├─ load otelSpan  │                  │
     │               ├─ otelSpan.SetAttributes            │
     │               ├─ otelSpan.SetStatus                │
@@ -423,24 +427,29 @@ Agent Code      OTelTracer       OTel SDK          OTLP HTTP
 ### Attribute Translation Flow
 
 ```
-Loom Span.Attributes        translateAttrs()        OTel Span
-  {                               │                  .SetAttribute(
-    "llm.provider": "anthropic"   ├── gen_ai.system      "gen_ai.system", "anthropic")
-    "llm.model": "claude-..."     ├── gen_ai.request.model  "claude-...")
-    "llm.tokens.input": 1234      ├── gen_ai.usage.input_tokens  1234)
-    "llm.tokens.output": 567      ├── gen_ai.usage.output_tokens  567)
-    "llm.cost": 0.0023            ├── (pass-through as "loom.llm.cost")
-    "tool.name": "query_db"       ├── gen_ai.tool.name  "query_db")
-    "session.id": "abc-123"       ├── session.id  "abc-123")
-    "error.message": "timeout"    └── exception.message  "timeout")
-  }
+Loom Span (redacted)                exportAttributes(name, attrs)              OTel span
+┌──────────────────────────┐      ┌──────────────────────────────────┐      ┌────────────────────┐
+│ name: "llm.completion"   │      │ 1. kind = explicit               │      │ one attribute per  │
+│ llm.provider: "gemini"   │─────▶│    openinference.span.kind,      │─────▶│ key, sorted by key │
+│ llm.tokens.input: 240    │      │    else table by exact name,     │      │                    │
+│ llm.tokens.cache_read:   │      │    else CHAIN                    │      │ gen_ai.system /    │
+│   1600                   │      │ 2. each Loom key, sorted:        │      │ gen_ai.provider.   │
+│ llm.tokens.output: 112   │      │    loomToGenAI │ llmUsageToGenAI │      │   name: gcp.gemini │
+│ llm.tokens.input_        │      │    (LLM only) │ passthrough │    │      │ gen_ai.usage.      │
+│   includes_cache: false  │      │    "loom." + key; plus           │      │   input_tokens 1840│
+│ message.preview: "..."   │      │    loomAlsoExport second keys    │      │ llm.token_count.   │
+│ llm.tools.names: [a, b]  │      │ 3. derived values fill free keys │      │   prompt 1840      │
+└──────────────────────────┘      │    (kind, input/output.value,    │      │ input.value "..."  │
+                                  │    LLM token counts and cost)    │      │ loom.llm.tools.    │
+                                  └──────────────────────────────────┘      │   names [a, b]     │
+                                                                            └────────────────────┘
 ```
 
-**Pass-through rule**: Loom attributes with no OTel equivalent are forwarded with a `loom.` prefix. This preserves Loom-specific metadata (e.g., `loom.llm.cost`, `loom.pattern.name`) without polluting the `gen_ai.*` namespace.
-
-**Privacy-first ordering**: Redaction runs before translation. Attributes removed by the redactor are never passed to `translateAttrs`.
-
-
+**Key rules**:
+- **Mapped keys**: `loomToGenAI` applies on every span. Per-call usage keys (`llm.tokens.*`, `llm.cost.usd`) map to `gen_ai.usage.*` on LLM spans only; on other spans they stay `loom.*`.
+- **Pass-through**: keys that already have OpenInference or OTel names export unchanged: `openinference.*`, `input.*`, `output.*`, `llm.token_count.*`, `llm.cost.*` (Loom's own `llm.cost.usd` excepted), `llm.invocation_parameters`, `llm.input_messages.*`, `llm.output_messages.*`, `llm.prompt_template.*`, `tool.parameters`, `tool.description`, `tool.id`, `retrieval.documents.*`, `reranker.*`, `embedding.*`, `graph.node.*`, `agent.name`, `metadata` (exact; `metadata.*` stays prefixed), `tag.tags`, `gen_ai.*`.
+- **Everything else** is forwarded with a `loom.` prefix, so Loom-specific metadata (`loom.llm.duration_ms`, `loom.pattern.name`, `loom.conversation.*`) never collides with a standard name.
+- **Privacy-first ordering**: redaction runs before export. Attributes the redactor removes never reach `exportAttributes`. The previews are redacted as text by `PrivacyConfig`; the mapping itself is not a privacy control.
 ## Data Structures
 
 ### OTelConfig Struct
@@ -469,27 +478,55 @@ MaxBatchSize > 0                 (defaults to 512 if zero)
 
 ### Span Mapping Table
 
-Loom attribute constants (`pkg/observability/instrumentation.go`) → OTel GenAI semantic conventions (OTel semconv v1.28+):
+Loom attribute keys (`pkg/observability/instrumentation.go`, `pkg/llm/instrumented_provider.go`) → exported keys:
 
-| Loom Constant | Loom Value | OTel Attribute | Notes |
-|---|---|---|---|
-| `AttrLLMProvider` | `"anthropic"` | `gen_ai.system` | |
-| `AttrLLMModel` | `"claude-sonnet-4-5"` | `gen_ai.request.model` | |
-| `AttrLLMInputTokens` | `1234` | `gen_ai.usage.input_tokens` | |
-| `AttrLLMOutputTokens` | `567` | `gen_ai.usage.output_tokens` | |
-| `AttrLLMCacheReadTokens` | `890` | `gen_ai.usage.cache_read_input_tokens` | |
-| `AttrLLMTemperature` | `0.7` | `gen_ai.request.temperature` | |
-| `AttrLLMMaxTokens` | `4096` | `gen_ai.request.max_tokens` | |
-| `AttrLLMStopReason` | `"end_turn"` | `gen_ai.response.finish_reasons` | wrapped as array |
-| `AttrToolName` | `"query_db"` | `gen_ai.tool.name` | |
-| `AttrSessionID` | `"sess-abc"` | `session.id` | resource attr |
-| `AttrAgentID` | `"agent-1"` | `loom.agent.id` | no OTel equiv → prefix |
-| `AttrLLMCost` | `0.0023` | `loom.llm.cost` | no OTel equiv → prefix |
-| `AttrPatternName` | `"sql-analysis"` | `loom.pattern.name` | no OTel equiv → prefix |
-| `AttrErrorMessage` | `"timeout"` | `exception.message` | OTel exception semconv |
-| `AttrErrorType` | `"DeadlineExceeded"` | `exception.type` | |
-| `ResourceAttrServiceName` | `"looms"` | `service.name` | resource attribute |
-| `ResourceAttrServiceVersion` | `"1.3.0"` | `service.version` | resource attribute |
+| Loom key | Exported as | Notes |
+|---|---|---|
+| `llm.provider` | `gen_ai.system` and `gen_ai.provider.name` | value normalized: `bedrock`, `bedrock-mantle` → `aws.bedrock`; `azure-openai` → `azure.ai.openai`; `gemini` → `gcp.gemini`; `huggingface` → `hugging_face`; `anthropic`, `openai`, `ollama`, `mistral` unchanged |
+| `llm.model` | `gen_ai.request.model` | |
+| `llm.operation` | `gen_ai.operation.name` | |
+| `llm.temperature`, `llm.max_tokens` | `gen_ai.request.temperature`, `gen_ai.request.max_tokens` | |
+| `llm.stop_reason` | `gen_ai.response.finish_reasons` | |
+| `llm.tokens.input` | `gen_ai.usage.input_tokens` (LLM spans) | cache-inclusive prompt total; see [Token Normalization](#token-normalization). `loom.llm.tokens.input` when the total is not known |
+| `llm.tokens.output` | `gen_ai.usage.output_tokens` (LLM spans) | |
+| `llm.tokens.cache_read` | `gen_ai.usage.cache_read.input_tokens` (LLM spans) | |
+| `llm.tokens.cache_write` | `gen_ai.usage.cache_write.input_tokens` (LLM spans) | |
+| `llm.tokens.total` | `gen_ai.usage.total_tokens` (LLM spans) | recomputed as normalized input + output; a compatibility key the pinned registry does not define. `loom.llm.tokens.total` when not computable |
+| `llm.tokens.input_includes_cache` | `loom.llm.tokens.input_includes_cache` | declares the input semantics; read by the exporter |
+| `llm.cost.usd` | `gen_ai.usage.cost` (LLM spans) | also derives `llm.cost.total` |
+| `message.preview`, `response.preview` | `gen_ai.prompt`, `gen_ai.completion` | Opik's Input/Output columns; also derive `input.value`, `output.value` |
+| `tool.name` | `gen_ai.tool.name` and `tool.name` | `tool.name` is the OpenInference key naming a TOOL span's tool |
+| `mcp.tool.name`, `mcp.tool.args` | `gen_ai.tool.name`, `gen_ai.tool.call.arguments` | |
+| `mcp.server.name`, `mcp.server.version` | `server.address`, `server.version` | OTel RPC semconv |
+| `agent.id`, `agent_id` | `gen_ai.agent.id` | |
+| `agent.name` | `agent.name` and `gen_ai.agent.name` | |
+| `error.message`, `error.type`, `error.stack` | `exception.message`, `exception.type`, `exception.stacktrace` | OTel exception semconv |
+| `session.id`, `user.id`, `trace.id` | unchanged | indexed by backends without a prefix |
+| `conversation.tokens.*`, `conversation.cost.usd`, `conversation.stop_reason` | `loom.conversation.*` | turn totals; not `gen_ai.usage.*`, so a backend summing usage over a trace counts each LLM call once |
+| any other key, e.g. `pattern.name`, `llm.tools.names` | `loom.<key>` | |
+| resource attributes (`service.name`, `service.version`, `agent.id`, ...) | unchanged | set from `Span.ResourceAttributes` |
+
+**OpenInference span kind** (`openinference.span.kind`), by exact span name:
+
+| Span name | Kind |
+|---|---|
+| `llm.completion` | `LLM` |
+| `agent.chat`, `agent.chat_with_progress`, `agent.chat_with_content_blocks`, `agent.conversation.resume` | `AGENT` |
+| `agent.tool_execution`, `tool.execute`, `mcp.tools.call` | `TOOL` |
+| `graph_memory.recall`, `memory.search_messages` | `RETRIEVER` |
+| `memory.rerank_search_results` | `RERANKER` |
+| any other name (including `agent.chat_*` names not listed) | `CHAIN` |
+
+A non-empty `openinference.span.kind` set on the span wins. Token derivation applies to spans whose kind is `LLM`.
+
+**Not derived**: `llm.provider`, `llm.system`, `llm.model_name`. Phoenix derives them from `gen_ai.provider.name` / `gen_ai.system` and `gen_ai.request.model`; an explicit value would override that mapping.
+
+**Value types**:
+- `string`, integers, floats and `bool` export as scalars.
+- `[]string`, `[]int`, `[]int64`, `[]float64` and `[]bool` export as typed OTLP arrays. The redactor keeps the numeric and bool slices typed.
+- Maps with string keys and other JSON-marshalable composites export as compact JSON strings (keys sorted, as `encoding/json` writes them).
+- `error` and `fmt.Stringer` values export as their text.
+- A value that cannot be encoded (a channel, a function, a non-finite float) is omitted and reported through `otel.Handle`. It is never formatted with `%v`.
 
 **Span name pass-through**: Loom span names (`llm.completion`, `tool.execute`, `agent.chat`, etc.) are forwarded as-is to OTel. These are already meaningful; backends display them in their trace UIs without transformation.
 
@@ -504,11 +541,26 @@ Loom attribute constants (`pkg/observability/instrumentation.go`) → OTel GenAI
 
 ```
 StartSpan(ctx, name, opts):
-  loomSpan = newLoomSpan(ctx, name, opts)          // same as NoOpTracer
-  otelCtx, otelSpan = t.tracer.Start(ctx, name,
+  loomSpan = newLoomSpan(name, opts)
+  otelCtx = ctx
+  if parent = SpanFromContext(ctx):
+    inheritParentSessionID(loomSpan, parent)       // session.id, if the child has none
+    if parent is in t.activeSpans:
+      otelCtx = trace.ContextWithSpan(ctx, liveParent)
+    else:                                          // parent ended or came from another tracer
+      otelCtx = trace.ContextWithRemoteSpanContext(ctx, buildOTelSpanContext(parent.TraceID, parent.SpanID))
+  else if override = ContextWithTraceID value:
+    if override is valid, non-zero 32-hex:
+      otelCtx = ctx with no SDK span + override for loomIDGenerator
+    else:
+      loomSpan.SetAttribute("loom.trace_id_override", override)
+  otelCtx, otelSpan = t.tracer.Start(otelCtx, name,
     trace.WithTimestamp(loomSpan.StartTime),
     trace.WithSpanKind(spanKindFor(name)),
   )
+  sc = otelSpan.SpanContext()
+  loomSpan.TraceID = sc.TraceID().String()         // 32-hex OTel trace ID
+  loomSpan.SpanID = sc.SpanID().String()           // 16-hex OTel span ID
   t.activeSpans.Store(loomSpan.SpanID, otelSpan)
   return ContextWithSpan(otelCtx, loomSpan), loomSpan
 
@@ -519,11 +571,13 @@ EndSpan(span):
   raw, ok = t.activeSpans.LoadAndDelete(span.SpanID)
   if !ok: return                                   // span was never started (no-op)
   otelSpan = raw.(trace.Span)
-  translateAttrs(otelSpan, redacted.Attributes)
+  attrs, invalid = exportAttributes(redacted.Name, redacted.Attributes)
+  report each invalid value to otel.Handle   // omitted, never %v-formatted
+  otelSpan.SetAttributes(attrs...)
   for _, event := range redacted.Events:
     otelSpan.AddEvent(event.Name, ...)
-  if span.Status.Code == StatusError:
-    otelSpan.SetStatus(codes.Error, span.Status.Message)
+  if redacted.Status.Code == StatusError:
+    otelSpan.SetStatus(codes.Error, redacted.Status.Message)
   otelSpan.End(trace.WithTimestamp(span.EndTime))
   t.activeSpans.Delete(span.SpanID)                // cleanup (LoadAndDelete covers this)
 ```
@@ -532,28 +586,131 @@ EndSpan(span):
 
 **Race safety**: `sync.Map` is goroutine-safe. Loom's context propagation ensures `EndSpan` is called by the same goroutine that called `StartSpan` (via `defer`), so no concurrent access to the same `SpanID` entry occurs in practice. `sync.Map` handles the edge case where it could.
 
-**TraceID / SpanID format**: OTel uses 128-bit trace IDs and 64-bit span IDs in W3C hex format. Loom uses UUID strings. The bridge converts Loom UUIDs to OTel IDs by stripping hyphens and truncating / zero-padding to the required byte lengths.
+**TraceID / SpanID format**: OTel uses 128-bit trace IDs (32 lowercase hex characters) and 64-bit span IDs (16 lowercase hex characters) in W3C format.
+
+- `OTelTracer.StartSpan` sets `Span.TraceID` and `Span.SpanID` to the IDs of the exported OTel span. `TraceIDFromContext` and the trace IDs Loom returns are the IDs the OTLP backend stores.
+- A child whose parent is active in the tracer is linked through the parent's live SDK span.
+- A child whose parent is not active (the parent ended first, as asynchronous memory extraction can; or the parent came from another tracer) is linked through `buildOTelSpanContext`. It accepts the parent's 32/16-hex IDs or dashed UUIDs (dashes removed, first 32 / 16 hex characters). Because the parent carries its exported IDs, the child is exported in the parent's trace with the parent's span ID as parent.
+- Other tracers (embedded, Hawk, NoOp, mock) keep dashed UUIDs.
+
+**`ContextWithTraceID` override rule** (`OTelTracer` only):
+
+- It applies only to a root span (no parent span in the context). With a parent, the parent's trace wins and the override is ignored.
+- A valid, non-zero 32-hex value (any case) becomes the root's trace ID. The tracer provider's `IDGenerator` (`loomIDGenerator`) assigns it, so the exported root has no parent span.
+- Any other value (a dashed UUID, 32 zeros, a short string) is recorded on the root span as `loom.trace_id_override`, and the SDK assigns a valid 32-hex trace ID. The first such value is also logged at debug level.
+
+**`session.id` inheritance**: every tracer copies the parent's `session.id` onto a child that sets none, when the child starts.
+
+- `Span.SetAttribute` caches a string `session.id` atomically, and the child reads that cache, so a concurrent `SetAttribute` on the parent does not race with the child's `StartSpan`.
+- A `session.id` set on the parent after a child started does not reach that child.
+- A parent without `session.id` gives its children none.
 
 
-### GenAI Attribute Translation
+### GenAI and OpenInference Attribute Export
 
-**Problem**: Backends identify LLM spans by the presence of `gen_ai.*` attributes. Without translation, Opik and Grafana would show raw Loom attribute names (`llm.model`, `llm.tokens.input`) instead of recognised GenAI fields.
+**Problem**: Backends classify spans from different vocabularies. Opik and Grafana read `gen_ai.*`; Phoenix reads OpenInference. Before this mapping:
+- Phoenix classified `agent.chat` as an LLM span (it carried `gen_ai.request.model`) and counted the turn's tokens twice.
+- Turn totals were exported as `gen_ai.usage.*`, so a backend summing usage over a trace counted them on top of the LLM spans.
+- Every other span was `UNKNOWN`, and Phoenix's Input/Output columns were empty.
+- The prompt count left out cache reads and writes.
+- Slices were Go `%v` strings, and two Loom keys mapped to one OTel key resolved by map iteration order.
 
-**Solution**: Static lookup table applied at `EndSpan`.
+**Solution**: `exportAttributes` returns one attribute per exported key, sorted by key.
 
 ```
-translateAttrs(otelSpan trace.Span, attrs map[string]interface{}):
-  for key, value in attrs:
-    if otelKey = loomToGenAI[key]; otelKey != "":
-      otelSpan.SetAttribute(otelKey, value)
-    else:
-      otelSpan.SetAttribute("loom." + key, value)   // preserve with namespace
+exportAttributes(name, attrs) → (attributes, invalid values):
+  kind  = openInferenceKind(name, attrs)
+  isLLM = kind == "LLM"
+  for key in sorted(attrs):
+    skip openinference.span.kind              // exported once, below
+    on LLM spans skip llm.tokens.input/total  // normalized, below
+    value = normalize provider name if key == llm.provider
+    (otelKey, direct) = exportKey(key, isLLM)
+    put(otelKey, value, direct)
+    put(loomAlsoExport[key], value)           // second key, if any
+  derive(openinference.span.kind, kind)
+  derive(input.value,  message.preview)
+  derive(output.value, response.preview)
+  if isLLM: exportLLMUsage(attrs)
+  return sorted(exported), invalid
+
+put(key, value, direct):    keep an existing direct value; a direct value
+                            replaces a mapped one; else first (lexically
+                            first Loom key) wins
+derive(key, value):         only if no span key exports key
 ```
 
-`loomToGenAI` is a `map[string]string` constant defined in `otel_attrs.go`. Lookups are O(1). The table is initialised once at package init.
+**Precedence rule**:
+1. A key the span sets under its exported name (pass-through, for example an explicit `gen_ai.tool.name`) wins over a mapped alias.
+2. Between mapped aliases, the lexically first Loom key wins (`mcp.tool.name` before `tool.name` for `gen_ai.tool.name`; `agent.id` before `agent_id` for `gen_ai.agent.id`).
+3. Derived values fill only keys the span does not export.
 
-**Invariant**: Every Loom attribute is represented in the exported OTel span — either under its canonical `gen_ai.*` name or under a `loom.*` prefixed fallback. No data is silently dropped.
+Supported, permitted attributes are exported under their canonical `gen_ai.*`
+name or a `loom.*` fallback. Privacy rules can remove attributes, and values
+that cannot be encoded are omitted and reported.
 
+**Invariant**: for a given span name and attribute map the output is identical on every run: same keys, same values, same order. Each key appears once.
+
+#### Token Normalization
+
+The pinned GenAI registry defines `gen_ai.usage.input_tokens` as the prompt total including cached input. Loom's `types.Usage` keeps the cache buckets out of `InputTokens`. Whether a span's `llm.tokens.input` includes cached tokens is declared on the span, at the provider boundary, in `llm.tokens.input_includes_cache`:
+
+| Declaration | Normalized input |
+|---|---|
+| `false` | `llm.tokens.input` + each reported cache bucket (`llm.tokens.cache_read`, `llm.tokens.cache_write`), each added once. A bucket the span does not set separated no tokens. |
+| `true` | `llm.tokens.input` as is. Cache buckets are details, not added again. |
+| absent | unknown: no `gen_ai.usage.input_tokens`, no derived prompt or total; the raw value exports as `loom.llm.tokens.input`. |
+
+`InstrumentedProvider` declares `false` on every `llm.completion` span, following the `types.Usage` contract: clients that parse cache fields subtract them from `InputTokens`, and clients that parse none (Azure OpenAI, Ollama) report no buckets and a whole-prompt `InputTokens`. The exporter never infers the semantics from the numbers.
+
+**OpenInference counts on LLM spans**:
+- **Prompt** (`llm.token_count.prompt`): explicit value, else explicit `gen_ai.usage.input_tokens`, else normalized input.
+- **Completion** (`llm.token_count.completion`): explicit value, else explicit `gen_ai.usage.output_tokens`, else `llm.tokens.output`.
+- **Total** (`llm.token_count.total`): explicit value; else prompt + completion when both are known, using the values chosen above.
+- **Cache details** (`llm.token_count.prompt_details.cache_read` / `.cache_write`): the reported bucket values.
+- **Cost** (`llm.cost.total`): explicit value, else `llm.cost.usd`.
+- `gen_ai.usage.total_tokens` is recomputed the same way from the `gen_ai.usage.input_tokens` and `.output_tokens` values.
+
+**Missing versus zero**: a count or cost that is not reported is omitted, never exported as `0`. An explicitly reported `0` is exported.
+
+**Explicit values are authoritative**: an explicit `llm.token_count.prompt` of 100 next to counters summing to 10 exports 100, and the derived total uses 100. Only derived counts are guaranteed to equal the component arithmetic.
+
+Worked example (one `llm.completion` span, exclusive input):
+
+```
+llm.tokens.input 240, llm.tokens.cache_read 1600, llm.tokens.output 112,
+llm.tokens.input_includes_cache false
+  → gen_ai.usage.input_tokens               1840   (240 + 1600)
+    gen_ai.usage.cache_read.input_tokens    1600
+    gen_ai.usage.total_tokens               1952
+    llm.token_count.prompt                  1840
+    llm.token_count.completion               112
+    llm.token_count.total                   1952
+    llm.token_count.prompt_details.cache_read 1600
+    openinference.span.kind                  LLM
+```
+
+**Complexity**: O(n log n) per span for n attributes (two sorts); n is typically under 30.
+
+Supported, permitted attributes are exported under a standard name or a
+`loom.*` fallback. Privacy rules can remove attributes, and values that cannot
+be encoded are omitted and reported.
+
+#### Compatibility with Non-Phoenix Consumers
+
+The mapping is shared by every OTLP backend. Compared with the earlier export, for an Opik deployment (Opik reads `gen_ai.*` and `gen_ai.prompt` / `gen_ai.completion`):
+
+| Unchanged | Changed |
+|---|---|
+| `gen_ai.request.model`, `gen_ai.operation.name`, `gen_ai.response.finish_reasons` on LLM spans | `gen_ai.usage.input_tokens` on LLM spans includes cached input (larger when the call read or wrote the cache) |
+| `gen_ai.prompt`, `gen_ai.completion` | cache keys renamed to `gen_ai.usage.cache_read.input_tokens` / `cache_write.input_tokens` |
+| `gen_ai.usage.output_tokens`, `gen_ai.usage.cost` on LLM spans | `gen_ai.usage.total_tokens` recomputed from the inclusive input |
+| `gen_ai.tool.name`, `exception.*`, `session.id`, `user.id`, `server.*` | `agent.chat` no longer carries `gen_ai.usage.*` or `gen_ai.response.finish_reasons` (now `loom.conversation.*`) |
+| all other `loom.*` keys | provider values `azure.ai.openai`, `gcp.gemini`; new `gen_ai.provider.name`; `gen_ai.agent.id` / `gen_ai.agent.name` replace `loom.agent.id` / `loom.agent.name` |
+| | slices are OTLP arrays and maps are JSON strings, not `%v` strings |
+| | additional OpenInference keys (`openinference.span.kind`, `input.value`, `llm.token_count.*`, `tool.name`, ...) |
+
+`TestExportAttributesUnaffectedOpikKeys` pins the unchanged keys; the changed ones have their own tests in `otel_export_attrs_test.go`. Dashboards keyed on the old names need updating (see the CHANGELOG).
 
 ## Design Trade-offs
 
@@ -657,7 +814,7 @@ translateAttrs(otelSpan trace.Span, attrs map[string]interface{}):
 
 **Impact**: Multi-agent workflows where agents run in separate processes will show disconnected traces in the backend.
 
-**Workaround**: Manual TraceID correlation using `ContextWithTraceID`.
+**Workaround**: Manual TraceID correlation using `ContextWithTraceID`. Under `OTelTracer` the value must be a valid, non-zero 32-hex trace ID; see the override rule in [Loom-to-OTel Span Bridge](#loom-to-otel-span-bridge).
 
 ---
 
@@ -676,7 +833,7 @@ translateAttrs(otelSpan trace.Span, attrs map[string]interface{}):
 |---|---|---|
 | `StartSpan` | +2–5µs | OTel SDK span start + `sync.Map` store |
 | `EndSpan` (no redaction) | +5–15µs | Attribute translation + OTel span end + BatchProc.OnEnd |
-| `EndSpan` (with PII redaction) | +15–60µs | Regex matching added on top |
+| `EndSpan` (with redaction) | Not measured for the current implementation | Pattern matching and nested-value inspection add work |
 | Background batch export | 0 (async) | BatchSpanProcessor goroutine, does not block caller |
 
 These are additive to the existing NoOpTracer baseline (~1µs per StartSpan / EndSpan).
@@ -746,11 +903,195 @@ The `OTelTracer` follows the same best-effort strategy as `HawkTracer`:
 
 ## Security Considerations
 
-### PII Redaction
+### Export-time redaction
 
-`PrivacyConfig` is applied by `redactOTelSpan` in `OTelTracer.EndSpan` before attributes are passed to the OTel SDK. Credential and PII redaction default to enabled when no privacy configuration is supplied.
+When a privacy flag is enabled, `OTelTracer.EndSpan` applies `PrivacyConfig`
+to a copy before translating span and event attributes and exporting the
+status message. Credential redaction drops recognized credential-named span
+and event keys and replaces recognized credential values in text and supported
+JSON-marshalable nested maps and lists. PII redaction replaces supported
+email, phone, SSN and card patterns in strings, including nested map keys,
+nested values and the status message.
+Nested values are encoded as JSON for OTLP. A top-level `error` or
+`fmt.Stringer` value without its own JSON or text encoding is exported as its
+string form (an error as its message, a `time.Duration` as `1.5s`), and that
+string goes through the same redaction; JSON would encode these as `{}` or a
+nanosecond count. Such values nested inside a map or list are still encoded
+as JSON. A value whose JSON form is a string, such as a `time.Time`, exports
+as that string without JSON quotes (`2026-12-02T10:30:00Z`), with or without
+redaction. Before #643 these values exported as their `%v` text (for
+`time.Time`, `2026-12-02 10:30:00 +0000 UTC`), so consumers that parse that
+format need to change. A `[]string` value exports as an OTLP string array;
+before #643 it was one `%v` string (`"[file_read graph_memory]"`), so
+queries on `loom.llm.tools.names` and `loom.llm.tool_calls.names` change.
+Attributes containing nonempty
+byte slices or byte arrays that may be serialized are omitted when privacy is
+enabled, since encoding them first could hide credentials in base64 or numeric
+data; `json.RawMessage` is inspected as JSON instead. Attributes that cannot
+be inspected or encoded, including objects whose redacted keys collide, are
+omitted and reported through the OpenTelemetry error handler without their
+contents. The caller's span and event attributes are not mutated.
 
-The redaction function operates on a copy so exporting a span does not mutate the caller-owned span or event attributes.
+The shared credential-key rule normalizes separators and camelCase before
+matching. Substrings such as `password`, `secret` and `cookie` mark a
+credential anywhere in a key, which also drops keys such as `password_policy`
+and `secretary`; the rule drops a value rather than risk exporting it. Any key
+containing `token` is a credential (`token_value`, `access_token_value`,
+`csrftoken`), as in Hawk's filter before #643, with one explicit exception: an
+LLM token count. A count is a key with a `tokens` segment and a counter
+segment such as `max`, `input`, `output`, `total`, `llm`, `usage`, `estimate`,
+`target` or `saved` (`max_tokens`, `llm.tokens.input`, `estimate_tokens`,
+`tokens_saved`), or a `token` segment followed by a count
+word (`input_token_count`, `token_usage`), and no credential qualifier such as
+`access`, `refresh`, `session` or `api`. A plural key without counter context
+(`github_tokens`, `bot_tokens`) is a credential.
+
+The exception needs a count as the value. A token-count name, or a bare
+`tokens` key (which several Loom spans and events use for a count), is kept
+only when its value is a whole number: an integer, or a string of digits,
+which is what Loom's producers record under these names. Any other value
+under such a name is dropped: a string, a fraction, a boolean, null, an
+object or an array. A name that reads as a metric says nothing about its
+value, so `{"max_tokens":"<secret>"}` is redacted. The same decision is used
+for OTLP span and event attributes, nested values, JSON in text and
+`name=value` text, and by Hawk, for attribute keys and string values, when
+`RedactCredentials` is on. As an
+accepted trade-off, a secret made only of digits under a count name is
+exported as a count. API keys are matched by segment: an
+`api` segment followed later by `key`, or a segment ending in `apikey`, so
+`rapid_key` is not an API key. Opaque secrets under keys that are not
+credential-named may still not match any value pattern.
+
+`HawkTracer` uses the same key rule. With `RedactCredentials` on it now also
+redacts recognized credentials in string span and event attribute values and
+in the status message; before #643 it only dropped credential-named span
+attributes and left values and event attributes unchanged. Hawk queries or
+dashboards that match on such values may see `[REDACTED]` where they saw the
+original text. Hawk does not apply the OTLP nested-value pass.
+
+The shipped entry points do not turn Hawk's export pass on. `looms serve` and
+`looms workflow` with `mode: service`, the HITL command, and
+`NewAutoSelectTracer` in service mode without `AutoSelectConfig.Privacy`
+build `HawkConfig` with no `PrivacyConfig`, so `RedactCredentials` and
+`RedactPII` are both false and Hawk's export pass does not run (reconciling
+older architecture docs and deciding whether shipped Hawk entry points should
+enable `PrivacyConfig` is tracked in
+[#716](https://github.com/teradata-labs/loom/issues/716)). The record-time
+fields (`message.preview`, `response.preview`, `recall.query`, the
+`llm.thinking` event `content`, and `turn.llm_response` `response_preview`
+and `thinking`) are redacted before any tracer sees them, Hawk included.
+Every other attribute and the status message go to Hawk from these binaries
+unredacted, as on `main`. The Hawk export behaviour described above applies
+only to code that sets `HawkConfig.Privacy` itself.
+
+Value patterns include `name=value` and `name: value` pairs anywhere in text,
+including after an earlier `label:` clause (`auth failed: password=…`), and
+the password in URL userinfo (`postgres://user:…@host`, the user name is
+kept). The userinfo password runs to the last `@` before the host, so a raw
+`@`, `/` or `#` in the password is covered. A port of at most five digits
+followed by `/`, `?` or `#` is read as host and port, not a password, so
+`https://host:8080/p?email=a@b.com` is kept whole; as a consequence, a
+password such as `8080/x` is not redacted. DSNs without a scheme are covered
+in two forms, `user:password@tcp(host:port)/db` (also `unix` and `udp`) and
+`user:password@host:port`; the password may contain `:` and `@`.
+
+JSON keys in text are read as the decoder reads them in a complete document.
+The text patterns accept a key written with `\uXXXX` or `\/` escapes and
+decode it before it is classified, and they accept keys that contain a space,
+`/` or `:`, which the key rule folds to `_`. `{"pass\u0077ord":"x"}` and
+`{"api key":"x"}` are therefore redacted when the JSON is embedded in text,
+escaped inside a string, or cut by the preview window, as they are when the
+value is a complete JSON document. A number or literal under a credential key
+in escaped JSON is redacted too. Keys that use other escapes, or that are not
+quoted, are matched by their literal characters only.
+
+The `name=value` scan is linear in the length of the text: it matches a value
+only after a credential name, so a chain such as `a=a=a=…` is not rescanned
+once per name. Before this, 16 KB of such a chain took about 1.3 s on the
+span-end path. The closing parentheses kept after an unquoted credential
+value (`connect(password=…)`) are taken as one slice; building them one at a
+time made `password=x` followed by 100,000 `)` allocate about 10 GB.
+
+`AllowedAttributes` bypasses both rules of the export-time pass for the named
+span or event attribute. The record-time previews Loom writes are already
+redacted when they are written, so allow-listing one of their keys
+(`message.preview`, `response.preview`, `recall.query`, the `llm.thinking`
+content and the `turn.llm_response` fields) does not export it unredacted
+(making record-time redaction follow `PrivacyConfig` is tracked in
+[#721](https://github.com/teradata-labs/loom/issues/721)). `query.preview`,
+the workflow prompt attributes and any attribute an embedder sets directly are
+not redacted at record time, so allow-listing them exports them as written
+(redacting the first two at record time is tracked in
+[#725](https://github.com/teradata-labs/loom/issues/725)).
+It is currently programmatic-only; exposing an allow-list key in `looms.yaml`
+is tracked in [#717](https://github.com/teradata-labs/loom/issues/717).
+Resource attributes are outside this pass. `looms serve` enables both flags;
+auto-selection enables both when its privacy setting is omitted. A directly
+constructed `OTelConfig` uses its supplied flags, whose zero values are false.
+Patterns do **not** detect every secret or PII value, including secrets encoded
+in formats the patterns do not recognize.
+
+### Record-time previews and local storage
+
+`RedactPreview` and `RedactPreviewWhole` are separate record-time helpers: they
+redact at most the first 4,096 runes, with at most one rune of lookahead to
+detect additional content, then retain up to 200 redacted runes and append an
+ellipsis if the redacted window is longer.
+`RedactText` makes at most eight passes; if the eighth still changes the text,
+it returns `[REDACTED]` for the whole input. Bounding the window limits preview
+work independently of the remaining document length. An unfinished recognized
+credential value at the window edge is conservatively removed.
+
+The `pkg/agent` (`message.preview`, `response.preview`, `recall.query`) and
+`pkg/llm` (`message.preview`, `response.preview`, and the `llm.thinking` event
+`content`) preview call sites use `RedactPreview` before truncating so values
+crossing the 200-rune edge are not cut into unredacted fragments and
+`llm.thinking` event content stays bounded (`llm.thinking.length` records the
+full byte length). The `turn.llm_response` event keeps its own limits
+(`response_preview` 500 bytes, `thinking` 2,000 bytes, `...` marker) and
+redacts first with `RedactWindow`, which is the redaction step of
+`RedactPreview` without the truncation: it redacts the first 4,096 runes and
+returns them, and the caller truncates the result. A producer that truncates
+first exports the head of a credential, card number or email address that
+crosses its cut, because the exporter cannot recognize the fragment.
+Record-time redaction happens before the span reaches a tracer, so these
+previews are redacted for every tracer, including Hawk and the embedded
+tracer, whatever their privacy settings.
+
+Two producers still truncate before export and can leave such a fragment:
+`query.preview` in `pkg/fabric` (500 bytes) and the workflow prompt
+attributes in `pkg/orchestration` (`pipeline.initial_prompt`,
+`fork_join.prompt`, `swarm.question`, `conditional.condition_prompt`, 100
+bytes). Redacting them at record time would also change what the Hawk and
+embedded tracers store, so they are not changed here. The planned
+input/output instrumentation in
+[#645](https://github.com/teradata-labs/loom/issues/645) will use the helpers.
+
+Redaction runs every credential and PII pattern over the window, so the
+agent and LLM call sites build no preview for a span from a tracer that
+drops spans: `Span.IsRecording()` is false only for nil spans and spans from
+`NoOpTracer`, which is the tracer when tracing is off. Export-time redaction does not rewrite the local
+`eval_runs` record or automatically protect other stores.
+
+`GetTrace` reads the server's in-memory trace store:
+
+- ✅ It returns a request's whole span tree (model calls, tool executions,
+  memory retrieval, session store work, nested agent spans, error spans).
+  `looms serve` wraps its one tracer in `observability.SinkTracer`, which
+  reports every ended span to the store; the configured tracer (embedded,
+  Hawk, OTLP or no-op) still receives each span once, unchanged.
+- ✅ Only traces a request records (`server.Weave`, `server.StreamWeave`,
+  `server.ResumeSession`) are served, to the caller that made the request
+  ([#601](https://github.com/teradata-labs/loom/issues/601)). A span started
+  under another caller identity never joins the trace. Spans of traces no
+  request records are held for 10 minutes and never served.
+- ⚠️ The store keeps spans as recorded. Export-time redaction does not apply
+  to it, so it is an owner-only view, like session history; redaction is not
+  a substitute for the owner check.
+- ⚠️ Traces stay for one hour and are lost when the server restarts. Up to
+  10,000 spans per trace are kept; the root span reports any others in
+  `loom.trace.spans_dropped`. Reloading persisted traces is tracked in
+  [#649](https://github.com/teradata-labs/loom/issues/649).
 
 ### Transport Security
 

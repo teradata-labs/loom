@@ -38,6 +38,13 @@ option go_package = "github.com/teradata-labs/loom/gen/go/loom/v1;loomv1";
 service LoomService {
   // Weave executes a user query by selecting patterns, executing tools,
   // and weaving LLM intelligence with domain knowledge.
+  //
+  // With a session_id, the session is resolved for the caller before an
+  // agent is selected. An id the session store does not have starts a new
+  // session. A session of another user is NOT_FOUND. UNAVAILABLE when the
+  // session store cannot load the caller's own session, or cannot answer at
+  // all: no turn runs and nothing is stored, so retry once the store
+  // answers.
   rpc Weave(WeaveRequest) returns (WeaveResponse) {
     option (google.api.http) = {
       post: "/v1/weave"
@@ -46,6 +53,8 @@ service LoomService {
   }
 
   // StreamWeave executes a query and streams incremental progress updates.
+  // It resolves a session_id as Weave does, with the same NOT_FOUND and
+  // UNAVAILABLE statuses.
   rpc StreamWeave(WeaveRequest) returns (stream WeaveProgress) {
     option (google.api.http) = {
       post: "/v1/weave:stream"
@@ -104,6 +113,56 @@ service LoomService {
     };
   }
 
+  // GetProjectSessionCapabilities reports support and the durable store identity.
+  rpc GetProjectSessionCapabilities(GetProjectSessionCapabilitiesRequest) returns (ProjectSessionCapabilities) {
+    option (google.api.http) = {get: "/v1/project-sessions/capabilities"};
+  }
+
+  // CreateProjectSession creates or reconciles a project-scoped session.
+  rpc CreateProjectSession(CreateProjectSessionRequest) returns (ProjectSession) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions"
+      body: "*"
+    };
+  }
+
+  // GetProjectSession retrieves recorded creation details from the specified store.
+  rpc GetProjectSession(GetProjectSessionRequest) returns (ProjectSession) {
+    option (google.api.http) = {get: "/v1/project-sessions/{session_id}"};
+  }
+
+  // ProjectWeave runs a turn only after verifying its recorded project lineage.
+  rpc ProjectWeave(ProjectWeaveRequest) returns (WeaveResponse) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions/{path_session_id}:weave"
+      body: "*"
+    };
+  }
+
+  // StreamProjectWeave streams a project-qualified turn.
+  rpc StreamProjectWeave(ProjectWeaveRequest) returns (stream WeaveProgress) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions/{path_session_id}:streamWeave"
+      body: "*"
+    };
+  }
+
+  // ProjectResumeSession resumes a recorded project turn.
+  rpc ProjectResumeSession(ProjectResumeSessionRequest) returns (ResumeSessionResponse) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions/{scope.path_session_id}:resume"
+      body: "*"
+    };
+  }
+
+  // ProjectResolveExecutionGap records a resolution for a project turn.
+  rpc ProjectResolveExecutionGap(ProjectResolveExecutionGapRequest) returns (ResolveExecutionGapResponse) {
+    option (google.api.http) = {
+      post: "/v1/project-sessions/{scope.path_session_id}:resolveExecutionGap"
+      body: "*"
+    };
+  }
+
   // GetSession retrieves session details.
   rpc GetSession(GetSessionRequest) returns (Session) {
     option (google.api.http) = {get: "/v1/sessions/{session_id}"};
@@ -112,6 +171,14 @@ service LoomService {
   // ListSessions lists all sessions with optional filtering.
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse) {
     option (google.api.http) = {get: "/v1/sessions"};
+  }
+
+  // LookupSessionLineage looks up recorded parent links for session IDs.
+  rpc LookupSessionLineage(LookupSessionLineageRequest) returns (LookupSessionLineageResponse) {
+    option (google.api.http) = {
+      post: "/v1/sessions:lookupLineage"
+      body: "*"
+    };
   }
 
   // DeleteSession deletes a session and its history.
@@ -124,7 +191,10 @@ service LoomService {
   // the turn ran). Calls recorded as complete are backfilled from the log,
   // calls never started are dispatched, and the turn's reply is produced. A
   // call whose outcome is unknown is reported as an execution gap, to be
-  // settled with ResolveExecutionGap before resuming again.
+  // settled with ResolveExecutionGap before resuming again. A session that is
+  // missing or another user's is NOT_FOUND, with no difference between the
+  // two. UNAVAILABLE when the session store cannot load the caller's own
+  // session, or cannot answer at all (retry once it answers).
   rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse) {
     option (google.api.http) = {
       post: "/v1/sessions/{session_id}:resume"
@@ -134,7 +204,9 @@ service LoomService {
 
   // ResolveExecutionGap records an operator's finding for the tool call that
   // ResumeSession reported as an execution gap, so ResumeSession can continue
-  // the turn.
+  // the turn. A session that is missing or another user's is NOT_FOUND, with
+  // no difference between the two. UNAVAILABLE when the session store cannot
+  // load the caller's own session, or cannot answer at all.
   //
   // The recorded result is the caller's assertion, not tool output, but the
   // agent treats it as real tool output. It is stored marked as manually
@@ -162,12 +234,15 @@ service LoomService {
   }
 
   // CompactSession compacts a session's context on request, between turns:
-  // older tool results become re-fetchable stubs and older turns fold into the
-  // running summary, while the system prompt, the summary and the newest
-  // keep_turns turns stay verbatim. Folding makes an LLM call. Refused while a
-  // turn runs on the session (ABORTED) or while it waits for a human decision
-  // (FAILED_PRECONDITION); UNAVAILABLE when no summary could be produced or the
-  // result could not be saved, in which case history is unchanged.
+  // older turns fold into the running summary, while the system prompt, the
+  // summary and the newest keep_turns turns stay verbatim. It folds only; no
+  // tool result is stubbed. Folding makes an LLM call, and it never drops a
+  // turn without a summary. Refused while a turn runs on the session (ABORTED)
+  // or while it waits for a human decision (FAILED_PRECONDITION); UNAVAILABLE
+  // when no summary could be produced, the result could not be saved, or the
+  // session store cannot load the caller's own session or cannot answer at
+  // all; in each case history is unchanged. A session that is missing or
+  // another user's is NOT_FOUND, with no difference between the two.
   rpc CompactSession(CompactSessionRequest) returns (CompactSessionResponse) {
     option (google.api.http) = {
       post: "/v1/sessions/{session_id}:compact"
@@ -860,7 +935,11 @@ message WeaveProgress {
   // Current stage
   ExecutionStage stage = 1;
 
-  // Progress percentage (0-100)
+  // Progress percentage (0-100). Each stage has its own figures inside that
+  // range, and a stage a turn repeats is held at the top of its band: LLM
+  // generation at 40 and tool execution at 80, however long the turn runs.
+  // The one value outside the range is -1, on the "Still executing" message a
+  // long tool call sends every 10 seconds: it means that no figure is known.
   int32 progress = 2;
 
   // Current operation description
@@ -966,13 +1045,29 @@ message WeaveProgress {
   // progress event to its tool-started event
   // by tool_call_id. On providers that deliver calls in order (Anthropic,
   // Bedrock, Gemini, Ollama) the index matches position when nothing is
-  // dropped. Gemini repeats the function name in tool_call_id, so two
-  // parallel calls to the same tool share an ID and only this index tells
-  // them apart. The agent's throttling keys on the same index, so events for
-  // one call never interleave with another's. A bare activity pulse (no
+  // dropped. The Gemini client makes the tool_call_id of every call, and
+  // the Ollama client makes one for a call that Ollama returns without an
+  // id ("loomcall_" and 24 hex characters); a made id is not repeated. Every
+  // other tool_call_id is the provider's id, passed through unchecked, so
+  // it is as unique as the provider makes it. Two parallel calls to the
+  // same tool differ in this index on every provider, and in tool_call_id
+  // where the ids are unique. The index is still what orders the
+  // calls of a response, and what identifies a call whose id has not
+  // arrived yet (an OpenAI-compatible proxy can send arguments before the
+  // id). The agent's throttling keys on the same index, so events for
+  // one call never interleave with another's. A session stored before
+  // Gemini calls had their own ids holds the function name as the id of
+  // each of its Gemini calls. A bare activity pulse (no
   // tool_call_id, no tool_name, 0 bytes) carries index 0 without being call
   // 0; skip pulses.
   int32 tool_call_index = 24;
+
+  // Trace ID of the turn: the request's root span (server.StreamWeave), or
+  // the agent's turn span when the server has no tracer. Set on the terminal
+  // COMPLETED event and on the FAILED event sent before an error status;
+  // empty on intermediate events and when no tracer recorded the turn. A
+  // joiner of a de-duplicated request receives the original turn's ID.
+  string trace_id = 25;
 }
 
 // HITLRequestInfo carries information about a human-in-the-loop request.
@@ -1037,6 +1132,14 @@ enum ExecutionStage {
   EXECUTION_STAGE_SELF_CORRECTION = 6;
   EXECUTION_STAGE_COMPLETED = 7;
   EXECUTION_STAGE_FAILED = 8;
+  // The agent folded its context during the turn: the settled past is now a
+  // summary. One message is sent for each fold the turn commits, when it
+  // commits: a fold the agent made at the start mark, or a relief pass after
+  // the provider refused a prompt as too long. message gives the fold's
+  // number in the turn and the estimated context size after it. The turn goes
+  // on with the next stage. A compaction the caller asks for (CompactSession)
+  // is not part of a turn and sends no message.
+  EXECUTION_STAGE_CONTEXT_FOLD = 10;
 }
 
 // ExecutionResult contains domain-specific execution results.
@@ -1157,7 +1260,7 @@ message CleanupConfig {
 
 // CostInfo tracks LLM and execution costs.
 message CostInfo {
-  // Total cost (USD)
+  // Total cost (USD), when known.
   double total_cost_usd = 1;
 
   // LLM cost breakdown
@@ -1165,6 +1268,9 @@ message CostInfo {
 
   // Backend execution cost (if applicable)
   double backend_cost_usd = 3;
+
+  // True when total_cost_usd was recorded, including zero. Older servers omit this flag.
+  bool total_cost_usd_recorded = 4;
 }
 
 // LLMCost tracks token usage and costs.
@@ -1487,6 +1593,77 @@ message CreateSessionRequest {
   string agent_id = 5;
 }
 
+// GetProjectSessionCapabilitiesRequest requests the project-session API version.
+message GetProjectSessionCapabilitiesRequest {}
+
+// ProjectSessionCapabilities identifies the backing store and supported contract.
+message ProjectSessionCapabilities {
+  // Version 1 supports the project session operations below.
+  uint32 version = 1;
+  // Identifies the persisted store, not a physical installation. Copies retain it.
+  string store_id = 2;
+}
+
+// CreateProjectSessionRequest contains immutable creation parameters.
+message CreateProjectSessionRequest {
+  string store_id = 1;
+  string session_id = 2;
+  string project_id = 3;
+  // Empty only for the project's root session.
+  string parent_session_id = 4;
+  string name = 5;
+  string agent_id = 6;
+}
+
+// GetProjectSessionRequest qualifies a session ID with its expected store.
+message GetProjectSessionRequest {
+  string store_id = 1;
+  string session_id = 2;
+}
+
+// ProjectSession reports immutable parameters recorded at creation.
+message ProjectSession {
+  string store_id = 1;
+  string session_id = 2;
+  string project_id = 3;
+  string parent_session_id = 4;
+  string name = 5;
+  string agent_id = 6;
+}
+
+// ProjectWeaveRequest qualifies a turn with its recorded project and store.
+message ProjectWeaveRequest {
+  string store_id = 1;
+  string session_id = 2;
+  string project_id = 3;
+  string parent_session_id = 4;
+  WeaveRequest request = 5;
+  // Must match session_id and request.session_id.
+  string path_session_id = 6;
+}
+
+// ProjectExecutionScope qualifies a session by its recorded store and lineage.
+message ProjectExecutionScope {
+  string store_id = 1;
+  string session_id = 2;
+  string project_id = 3;
+  string parent_session_id = 4;
+  // Must match session_id and the nested request's session_id.
+  string path_session_id = 5;
+}
+
+// ProjectResumeSessionRequest resumes the qualified interrupted turn.
+message ProjectResumeSessionRequest {
+  ProjectExecutionScope scope = 1;
+  ResumeSessionRequest request = 2;
+}
+
+// ProjectResolveExecutionGapRequest resolves the qualified session's gap.
+message ProjectResolveExecutionGapRequest {
+  ProjectExecutionScope scope = 1;
+  ResolveExecutionGapRequest request = 2;
+}
+
 // Session represents a conversation session.
 message Session {
   // Session ID
@@ -1507,7 +1684,7 @@ message Session {
   // Session state (active, idle, closed)
   string state = 6;
 
-  // Total cost so far
+  // Total cost so far, when known.
   double total_cost_usd = 7;
 
   // Total number of messages (user, assistant, and tool messages)
@@ -1533,6 +1710,9 @@ message Session {
 
   // Count of indexed artifacts when present in session artifact metadata.
   int32 artifact_count = 15;
+
+  // True when total_cost_usd was recorded, including zero. Older servers omit this flag.
+  bool total_cost_usd_recorded = 16;
 }
 
 // GetSessionRequest retrieves a session.
@@ -1573,6 +1753,34 @@ message ListSessionsResponse {
   // Total number of sessions matching the request filters (before applying offset/limit).
   // int32 is sufficient for in-memory listings; values above 2^31-1 are not expected.
   int32 total_count = 2;
+}
+
+// LookupSessionLineageRequest requests 1 to 200 nonempty session IDs, each at most 512 bytes.
+message LookupSessionLineageRequest {
+  repeated string session_ids = 1;
+}
+
+// SessionLineage describes only a recorded relationship, not historical roots.
+message SessionLineage {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    // Both the session and its recorded parent are accessible to the caller.
+    STATUS_PARENT_RECORDED = 1;
+    // The accessible session has no parent recorded; it may not be a historical root.
+    STATUS_NO_PARENT_RECORDED = 2;
+    // The session or its recorded parent is missing or inaccessible.
+    STATUS_UNAVAILABLE = 3;
+  }
+
+  string session_id = 1;
+  Status status = 2;
+  // Set only when status is STATUS_PARENT_RECORDED.
+  string parent_session_id = 3;
+}
+
+message LookupSessionLineageResponse {
+  // One entry per requested ID, in request order, including duplicates.
+  repeated SessionLineage sessions = 1;
 }
 
 // DeleteSessionRequest deletes a session.
@@ -1773,7 +1981,10 @@ message CompactSessionResponse {
   // Older turns were folded into the running summary.
   bool turns_folded = 3;
 
-  // Newest turns left verbatim.
+  // Newest turns left verbatim. A long region is folded in chunks; when a
+  // later chunk cannot be summarized or saved, the earlier chunks stay folded
+  // and this counts every turn still verbatim, which can be more than
+  // keep_turns. The call still succeeds.
   int32 turns_kept = 4;
 
   // Estimated context size before the compaction.
@@ -2029,11 +2240,14 @@ message Trace {
   // All spans (flat list)
   repeated Span spans = 4;
 
-  // Total duration (milliseconds)
+  // Total duration (milliseconds), when known.
   int64 total_duration_ms = 5;
 
   // Total cost
   CostInfo total_cost = 6;
+
+  // True when total_duration_ms was recorded, including zero. Older servers omit this flag.
+  bool total_duration_ms_recorded = 7;
 }
 
 // Span represents a trace span.
@@ -2050,10 +2264,10 @@ message Span {
   // Start timestamp (Unix microseconds)
   int64 start_time_us = 4;
 
-  // End timestamp (Unix microseconds)
+  // End timestamp (Unix microseconds), when known.
   int64 end_time_us = 5;
 
-  // Duration (microseconds)
+  // Duration (microseconds), when known.
   int64 duration_us = 6;
 
   // Status (ok, error)
@@ -2064,6 +2278,12 @@ message Span {
 
   // Events within this span
   repeated SpanEvent events = 9;
+
+  // True when end_time_us was recorded, including zero. Older servers omit this flag.
+  bool end_time_us_recorded = 10;
+
+  // True when duration_us was recorded, including zero. Older servers omit this flag.
+  bool duration_us_recorded = 11;
 }
 
 // SpanEvent represents an event within a span.
@@ -2071,11 +2291,14 @@ message SpanEvent {
   // Event name
   string name = 1;
 
-  // Timestamp (Unix microseconds)
+  // Timestamp (Unix microseconds), when known.
   int64 timestamp_us = 2;
 
   // Attributes
   map<string, string> attributes = 3;
+
+  // True when timestamp_us was recorded, including zero. Older servers omit this flag.
+  bool timestamp_us_recorded = 4;
 }
 
 // GetHealthRequest checks health.

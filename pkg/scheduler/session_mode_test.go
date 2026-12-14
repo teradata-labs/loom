@@ -138,11 +138,12 @@ func TestStore_Migration_V1(t *testing.T) {
 			"expected sql.ErrNoRows (column exists but table is empty), got: %v", err)
 	}
 
-	// Verify schema version was bumped to at least 1
+	// The store shares loom.db with Loom's other stores, so it must not claim
+	// the file-wide PRAGMA user_version.
 	var version int
 	err = store.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, version, 1, "schema version should be >= 1 after migration")
+	assert.Equal(t, 0, version, "the scheduler must not set the file-wide user_version")
 }
 
 func TestStore_RecordExecution_WithWorkflowID(t *testing.T) {
@@ -197,4 +198,49 @@ func TestStore_RecordExecution_WithWorkflowID(t *testing.T) {
 	assert.Equal(t, "wf-session-456", history[0].WorkflowId)
 	assert.Equal(t, exec.ExecutionId, history[0].ExecutionId)
 	assert.Equal(t, exec.Status, history[0].Status)
+}
+
+// A pre-v1 schedule table (no session-continuity columns) in a file whose
+// user_version another store owns still gets the columns, and the scheduler
+// leaves that user_version alone.
+func TestStore_Migration_V1_SharedFile(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "loom.db")
+	logger := zaptest.NewLogger(t)
+
+	raw, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	_, err = raw.Exec(`
+		CREATE TABLE scheduled_workflows (
+			id TEXT PRIMARY KEY, workflow_name TEXT NOT NULL, yaml_path TEXT,
+			pattern_json TEXT NOT NULL, schedule_json TEXT NOT NULL,
+			last_execution_at INTEGER DEFAULT 0, next_execution_at INTEGER DEFAULT 0,
+			current_execution_id TEXT, total_executions INTEGER DEFAULT 0,
+			successful_executions INTEGER DEFAULT 0, failed_executions INTEGER DEFAULT 0,
+			skipped_executions INTEGER DEFAULT 0, last_status TEXT, last_error TEXT,
+			created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+		CREATE TABLE schedule_executions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, schedule_id TEXT NOT NULL,
+			execution_id TEXT NOT NULL, started_at INTEGER NOT NULL,
+			completed_at INTEGER DEFAULT 0, status TEXT NOT NULL, error TEXT,
+			duration_ms INTEGER DEFAULT 0);
+		PRAGMA user_version = 7;`)
+	require.NoError(t, err)
+	require.NoError(t, raw.Close())
+
+	store, err := NewStore(ctx, dbPath, logger)
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	for _, tc := range []struct{ table, column string }{
+		{"scheduled_workflows", "last_workflow_id"},
+		{"schedule_executions", "workflow_id"},
+	} {
+		ok, err := store.hasColumn(ctx, tc.table, tc.column)
+		require.NoError(t, err)
+		assert.True(t, ok, "%s.%s should have been added", tc.table, tc.column)
+	}
+	var version int
+	require.NoError(t, store.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version))
+	assert.Equal(t, 7, version, "the scheduler must leave the file's user_version alone")
 }

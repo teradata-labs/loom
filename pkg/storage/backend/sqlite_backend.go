@@ -26,12 +26,15 @@ import (
 	"github.com/teradata-labs/loom/pkg/checkpoint"
 	"github.com/teradata-labs/loom/pkg/decision"
 	"github.com/teradata-labs/loom/pkg/eventlog"
+	"github.com/teradata-labs/loom/pkg/feed"
 	"github.com/teradata-labs/loom/pkg/memory"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/storage"
 	"github.com/teradata-labs/loom/pkg/storage/sqlite"
 	"github.com/teradata-labs/loom/pkg/task"
+	"github.com/teradata-labs/loom/pkg/tracedb"
+	"github.com/teradata-labs/loom/pkg/workspace"
 )
 
 // SQLiteBackend implements StorageBackend by wrapping existing SQLite stores.
@@ -51,6 +54,10 @@ type SQLiteBackend struct {
 	decisionDB          *sql.DB // owned connection for the shadow store; closed in Close()
 	eventLogStore       eventlog.EventLogStore
 	eventLogDB          *sql.DB // owned connection for event log store; closed in Close()
+	feedStore           feed.Store
+	feedDB              *sql.DB                // owned connection for feed store; closed in Close()
+	workspaceStore      *sqlite.WorkspaceStore // workspace records, UI state, notes; owns its connection
+	traceDBStore        *sqlite.TraceDBStore   // persisted traces; owns its connection
 	migrator            *sqlite.Migrator
 	migratorDB          *sql.DB // owned connection backing migrator; closed in Close()
 	dbPath              string
@@ -214,6 +221,63 @@ func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Trac
 	}
 	eventLogStore := sqlite.NewEventLogStore(eventLogDB, tracer)
 
+	// Create feed store (uses same DB path, separate connection).
+	feedDB, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, errors.Join(
+			fmt.Errorf("failed to open DB for feed store: %w", err),
+			eventLogDB.Close(),
+			decisionDB.Close(),
+			checkpointDB.Close(),
+			taskDB.Close(),
+			graphMemDB.Close(),
+			migratorDB.Close(),
+			sessionStore.Close(),
+			artifactStore.Close(),
+			humanStore.Close(),
+		)
+	}
+	feedStore := sqlite.NewFeedStore(feedDB)
+
+	// Create workspace store (Desktop data and notes; same DB path, separate connection).
+	workspaceDB, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, errors.Join(
+			fmt.Errorf("failed to open DB for workspace store: %w", err),
+			feedDB.Close(),
+			eventLogDB.Close(),
+			decisionDB.Close(),
+			checkpointDB.Close(),
+			taskDB.Close(),
+			graphMemDB.Close(),
+			migratorDB.Close(),
+			sessionStore.Close(),
+			artifactStore.Close(),
+			humanStore.Close(),
+		)
+	}
+	workspaceStore := sqlite.NewWorkspaceStore(workspaceDB, tracer)
+
+	// Create trace store (persisted traces; same DB path, separate connection).
+	traceDB, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, errors.Join(
+			fmt.Errorf("failed to open DB for trace store: %w", err),
+			workspaceStore.Close(),
+			feedDB.Close(),
+			eventLogDB.Close(),
+			decisionDB.Close(),
+			checkpointDB.Close(),
+			taskDB.Close(),
+			graphMemDB.Close(),
+			migratorDB.Close(),
+			sessionStore.Close(),
+			artifactStore.Close(),
+			humanStore.Close(),
+		)
+	}
+	traceDBStore := sqlite.NewTraceDBStore(traceDB, tracer)
+
 	return &SQLiteBackend{
 		sessionStore:        sessionStore,
 		artifactStore:       artifactStore,
@@ -228,6 +292,10 @@ func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Trac
 		decisionDB:          decisionDB,
 		eventLogStore:       eventLogStore,
 		eventLogDB:          eventLogDB,
+		feedStore:           feedStore,
+		feedDB:              feedDB,
+		workspaceStore:      workspaceStore,
+		traceDBStore:        traceDBStore,
 		migrator:            migrator,
 		migratorDB:          migratorDB,
 		dbPath:              dbPath,
@@ -307,6 +375,17 @@ func (b *SQLiteBackend) Ping(ctx context.Context) error {
 func (b *SQLiteBackend) Close() error {
 	var firstErr error
 
+	if b.workspaceStore != nil {
+		if err := b.workspaceStore.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("workspace store close: %w", err)
+		}
+	}
+	if b.traceDBStore != nil {
+		if err := b.traceDBStore.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("trace store close: %w", err)
+		}
+	}
+
 	if err := b.sessionStore.Close(); err != nil && firstErr == nil {
 		firstErr = fmt.Errorf("session store close: %w", err)
 	}
@@ -341,6 +420,11 @@ func (b *SQLiteBackend) Close() error {
 			firstErr = fmt.Errorf("event log db close: %w", err)
 		}
 	}
+	if b.feedDB != nil {
+		if err := b.feedDB.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("feed db close: %w", err)
+		}
+	}
 	if b.migratorDB != nil {
 		if err := b.migratorDB.Close(); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("migrator db close: %w", err)
@@ -360,6 +444,22 @@ func (b *SQLiteBackend) GraphMemoryStore() memory.GraphMemoryStore {
 	return b.graphMemoryStore
 }
 
+// TraceDB implements TraceDBProvider.
+func (b *SQLiteBackend) TraceDB() tracedb.Store {
+	if b.traceDBStore == nil {
+		return nil
+	}
+	return b.traceDBStore
+}
+
+// WorkspaceStore implements WorkspaceStoreProvider.
+func (b *SQLiteBackend) WorkspaceStore() workspace.Store {
+	if b.workspaceStore == nil {
+		return nil
+	}
+	return b.workspaceStore
+}
+
 // TaskStore implements TaskStoreProvider.
 func (b *SQLiteBackend) TaskStore() task.TaskStore {
 	return b.taskStore
@@ -375,6 +475,11 @@ func (b *SQLiteBackend) EventLogStore() eventlog.EventLogStore {
 	return b.eventLogStore
 }
 
+// FeedStore implements backend.FeedProvider.
+func (b *SQLiteBackend) FeedStore() feed.Store {
+	return b.feedStore
+}
+
 // Compile-time checks
 var _ StorageBackend = (*SQLiteBackend)(nil)
 var _ MigrationInspector = (*SQLiteBackend)(nil)
@@ -383,3 +488,12 @@ var _ GraphMemoryProvider = (*SQLiteBackend)(nil)
 var _ TaskStoreProvider = (*SQLiteBackend)(nil)
 var _ CheckpointStoreProvider = (*SQLiteBackend)(nil)
 var _ EventLogProvider = (*SQLiteBackend)(nil)
+
+// TrajectoryStore returns the trajectory archive store. It shares the
+// event-log database handle (separate trajectory tables, same DB file);
+// recovery pruning only touches execution tables, never trajectory rows.
+func (b *SQLiteBackend) TrajectoryStore() eventlog.TrajectoryStore {
+	return eventlog.NewSQLTrajectoryStore(b.eventLogDB, false)
+}
+
+var _ FeedProvider = (*SQLiteBackend)(nil)

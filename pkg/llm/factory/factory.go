@@ -14,6 +14,7 @@
 package factory
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
 	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
 	"github.com/teradata-labs/loom/pkg/llm/catalog"
+	"github.com/teradata-labs/loom/pkg/llm/chatgpt"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
 	"github.com/teradata-labs/loom/pkg/llm/huggingface"
 	"github.com/teradata-labs/loom/pkg/llm/litellm"
@@ -47,6 +49,8 @@ type ProviderFactory struct {
 
 // FactoryConfig holds configuration for creating LLM providers.
 type FactoryConfig struct {
+	ChatGPTProfile string
+	ChatGPTModel   string
 	// Default provider to use
 	DefaultProvider string
 	DefaultModel    string
@@ -207,7 +211,14 @@ func (f *ProviderFactory) CreateProvider(provider, model string) (interface{}, e
 		provider = f.config.DefaultProvider
 	}
 	if model == "" {
-		model = f.config.DefaultModel
+		if provider == chatgpt.ProviderName {
+			model = f.config.ChatGPTModel
+			if model == "" && f.config.DefaultProvider == chatgpt.ProviderName {
+				model = f.config.DefaultModel
+			}
+		} else {
+			model = f.config.DefaultModel
+		}
 	}
 
 	switch vercelgateway.NormalizeProviderName(provider) {
@@ -221,6 +232,8 @@ func (f *ProviderFactory) CreateProvider(provider, model string) (interface{}, e
 		return f.createBedrockMantleProvider(model)
 	case "ollama":
 		return f.createOllamaProvider(model)
+	case chatgpt.ProviderName:
+		return chatgpt.NewClient(chatgpt.Config{Profile: f.config.ChatGPTProfile, Model: model, Timeout: time.Duration(f.config.Timeout) * time.Second})
 	case "openai":
 		return f.createOpenAIProvider(model)
 	case "azure-openai", "azureopenai":
@@ -591,6 +604,20 @@ func (f *ProviderFactory) createVercelGatewayProvider(model string) (interface{}
 
 // IsProviderAvailable checks if a provider is available (credentials/config present).
 func (f *ProviderFactory) IsProviderAvailable(provider string) bool {
+	if provider == chatgpt.ProviderName {
+		a, err := chatgpt.NewAuth(f.config.ChatGPTProfile)
+		if err != nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, _, connected, err := a.Account(ctx)
+		if err != nil || !connected {
+			return false
+		}
+		_, err = f.CreateProvider(provider, "")
+		return err == nil
+	}
 	_, err := f.CreateProvider(provider, "")
 	return err == nil
 }

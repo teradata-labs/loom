@@ -313,6 +313,274 @@ func local_request_LoomService_CreateSession_0(ctx context.Context, marshaler ru
 	return msg, metadata, err
 }
 
+func request_LoomService_GetProjectSessionCapabilities_0(ctx context.Context, marshaler runtime.Marshaler, client LoomServiceClient, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq GetProjectSessionCapabilitiesRequest
+		metadata runtime.ServerMetadata
+	)
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+	}
+	msg, err := client.GetProjectSessionCapabilities(ctx, &protoReq, grpc.Header(&metadata.HeaderMD), grpc.Trailer(&metadata.TrailerMD))
+	return msg, metadata, err
+}
+
+func local_request_LoomService_GetProjectSessionCapabilities_0(ctx context.Context, marshaler runtime.Marshaler, server LoomServiceServer, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq GetProjectSessionCapabilitiesRequest
+		metadata runtime.ServerMetadata
+	)
+	msg, err := server.GetProjectSessionCapabilities(ctx, &protoReq)
+	return msg, metadata, err
+}
+
+func request_LoomService_CreateProjectSession_0(ctx context.Context, marshaler runtime.Marshaler, client LoomServiceClient, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq CreateProjectSessionRequest
+		metadata runtime.ServerMetadata
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+	}
+	msg, err := client.CreateProjectSession(ctx, &protoReq, grpc.Header(&metadata.HeaderMD), grpc.Trailer(&metadata.TrailerMD))
+	return msg, metadata, err
+}
+
+func local_request_LoomService_CreateProjectSession_0(ctx context.Context, marshaler runtime.Marshaler, server LoomServiceServer, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq CreateProjectSessionRequest
+		metadata runtime.ServerMetadata
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	msg, err := server.CreateProjectSession(ctx, &protoReq)
+	return msg, metadata, err
+}
+
+var filter_LoomService_GetProjectSession_0 = &utilities.DoubleArray{Encoding: map[string]int{"session_id": 0}, Base: []int{1, 1, 0}, Check: []int{0, 1, 2}}
+
+func request_LoomService_GetProjectSession_0(ctx context.Context, marshaler runtime.Marshaler, client LoomServiceClient, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq GetProjectSessionRequest
+		metadata runtime.ServerMetadata
+		err      error
+	)
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+	}
+	val, ok := pathParams["session_id"]
+	if !ok {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "session_id")
+	}
+	protoReq.SessionId, err = runtime.String(val)
+	if err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "session_id", err)
+	}
+	if err := req.ParseForm(); err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if err := runtime.PopulateQueryParameters(&protoReq, req.Form, filter_LoomService_GetProjectSession_0); err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	msg, err := client.GetProjectSession(ctx, &protoReq, grpc.Header(&metadata.HeaderMD), grpc.Trailer(&metadata.TrailerMD))
+	return msg, metadata, err
+}
+
+func local_request_LoomService_GetProjectSession_0(ctx context.Context, marshaler runtime.Marshaler, server LoomServiceServer, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq GetProjectSessionRequest
+		metadata runtime.ServerMetadata
+		err      error
+	)
+	val, ok := pathParams["session_id"]
+	if !ok {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "session_id")
+	}
+	protoReq.SessionId, err = runtime.String(val)
+	if err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "session_id", err)
+	}
+	if err := req.ParseForm(); err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if err := runtime.PopulateQueryParameters(&protoReq, req.Form, filter_LoomService_GetProjectSession_0); err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	msg, err := server.GetProjectSession(ctx, &protoReq)
+	return msg, metadata, err
+}
+
+func request_LoomService_ProjectWeave_0(ctx context.Context, marshaler runtime.Marshaler, client LoomServiceClient, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq ProjectWeaveRequest
+		metadata runtime.ServerMetadata
+		err      error
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+	}
+	val, ok := pathParams["path_session_id"]
+	if !ok {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "path_session_id")
+	}
+	protoReq.PathSessionId, err = runtime.String(val)
+	if err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "path_session_id", err)
+	}
+	msg, err := client.ProjectWeave(ctx, &protoReq, grpc.Header(&metadata.HeaderMD), grpc.Trailer(&metadata.TrailerMD))
+	return msg, metadata, err
+}
+
+func local_request_LoomService_ProjectWeave_0(ctx context.Context, marshaler runtime.Marshaler, server LoomServiceServer, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq ProjectWeaveRequest
+		metadata runtime.ServerMetadata
+		err      error
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	val, ok := pathParams["path_session_id"]
+	if !ok {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "path_session_id")
+	}
+	protoReq.PathSessionId, err = runtime.String(val)
+	if err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "path_session_id", err)
+	}
+	msg, err := server.ProjectWeave(ctx, &protoReq)
+	return msg, metadata, err
+}
+
+func request_LoomService_StreamProjectWeave_0(ctx context.Context, marshaler runtime.Marshaler, client LoomServiceClient, req *http.Request, pathParams map[string]string) (LoomService_StreamProjectWeaveClient, runtime.ServerMetadata, error) {
+	var (
+		protoReq ProjectWeaveRequest
+		metadata runtime.ServerMetadata
+		err      error
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+	}
+	val, ok := pathParams["path_session_id"]
+	if !ok {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "path_session_id")
+	}
+	protoReq.PathSessionId, err = runtime.String(val)
+	if err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "path_session_id", err)
+	}
+	stream, err := client.StreamProjectWeave(ctx, &protoReq)
+	if err != nil {
+		return nil, metadata, err
+	}
+	header, err := stream.Header()
+	if err != nil {
+		return nil, metadata, err
+	}
+	metadata.HeaderMD = header
+	return stream, metadata, nil
+}
+
+func request_LoomService_ProjectResumeSession_0(ctx context.Context, marshaler runtime.Marshaler, client LoomServiceClient, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq ProjectResumeSessionRequest
+		metadata runtime.ServerMetadata
+		err      error
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+	}
+	val, ok := pathParams["scope.path_session_id"]
+	if !ok {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "scope.path_session_id")
+	}
+	err = runtime.PopulateFieldFromPath(&protoReq, "scope.path_session_id", val)
+	if err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "scope.path_session_id", err)
+	}
+	msg, err := client.ProjectResumeSession(ctx, &protoReq, grpc.Header(&metadata.HeaderMD), grpc.Trailer(&metadata.TrailerMD))
+	return msg, metadata, err
+}
+
+func local_request_LoomService_ProjectResumeSession_0(ctx context.Context, marshaler runtime.Marshaler, server LoomServiceServer, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq ProjectResumeSessionRequest
+		metadata runtime.ServerMetadata
+		err      error
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	val, ok := pathParams["scope.path_session_id"]
+	if !ok {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "scope.path_session_id")
+	}
+	err = runtime.PopulateFieldFromPath(&protoReq, "scope.path_session_id", val)
+	if err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "scope.path_session_id", err)
+	}
+	msg, err := server.ProjectResumeSession(ctx, &protoReq)
+	return msg, metadata, err
+}
+
+func request_LoomService_ProjectResolveExecutionGap_0(ctx context.Context, marshaler runtime.Marshaler, client LoomServiceClient, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq ProjectResolveExecutionGapRequest
+		metadata runtime.ServerMetadata
+		err      error
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+	}
+	val, ok := pathParams["scope.path_session_id"]
+	if !ok {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "scope.path_session_id")
+	}
+	err = runtime.PopulateFieldFromPath(&protoReq, "scope.path_session_id", val)
+	if err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "scope.path_session_id", err)
+	}
+	msg, err := client.ProjectResolveExecutionGap(ctx, &protoReq, grpc.Header(&metadata.HeaderMD), grpc.Trailer(&metadata.TrailerMD))
+	return msg, metadata, err
+}
+
+func local_request_LoomService_ProjectResolveExecutionGap_0(ctx context.Context, marshaler runtime.Marshaler, server LoomServiceServer, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq ProjectResolveExecutionGapRequest
+		metadata runtime.ServerMetadata
+		err      error
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	val, ok := pathParams["scope.path_session_id"]
+	if !ok {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "missing parameter %s", "scope.path_session_id")
+	}
+	err = runtime.PopulateFieldFromPath(&protoReq, "scope.path_session_id", val)
+	if err != nil {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "type mismatch, parameter: %s, error: %v", "scope.path_session_id", err)
+	}
+	msg, err := server.ProjectResolveExecutionGap(ctx, &protoReq)
+	return msg, metadata, err
+}
+
 func request_LoomService_GetSession_0(ctx context.Context, marshaler runtime.Marshaler, client LoomServiceClient, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
 	var (
 		protoReq GetSessionRequest
@@ -384,6 +652,33 @@ func local_request_LoomService_ListSessions_0(ctx context.Context, marshaler run
 		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
 	msg, err := server.ListSessions(ctx, &protoReq)
+	return msg, metadata, err
+}
+
+func request_LoomService_LookupSessionLineage_0(ctx context.Context, marshaler runtime.Marshaler, client LoomServiceClient, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq LookupSessionLineageRequest
+		metadata runtime.ServerMetadata
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+	}
+	msg, err := client.LookupSessionLineage(ctx, &protoReq, grpc.Header(&metadata.HeaderMD), grpc.Trailer(&metadata.TrailerMD))
+	return msg, metadata, err
+}
+
+func local_request_LoomService_LookupSessionLineage_0(ctx context.Context, marshaler runtime.Marshaler, server LoomServiceServer, req *http.Request, pathParams map[string]string) (proto.Message, runtime.ServerMetadata, error) {
+	var (
+		protoReq LookupSessionLineageRequest
+		metadata runtime.ServerMetadata
+	)
+	if err := marshaler.NewDecoder(req.Body).Decode(&protoReq); err != nil && !errors.Is(err, io.EOF) {
+		return nil, metadata, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	msg, err := server.LookupSessionLineage(ctx, &protoReq)
 	return msg, metadata, err
 }
 
@@ -3664,6 +3959,133 @@ func RegisterLoomServiceHandlerServer(ctx context.Context, mux *runtime.ServeMux
 		}
 		forward_LoomService_CreateSession_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
 	})
+	mux.Handle(http.MethodGet, pattern_LoomService_GetProjectSessionCapabilities_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		var stream runtime.ServerTransportStream
+		ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateIncomingContext(ctx, mux, req, "/loom.v1.LoomService/GetProjectSessionCapabilities", runtime.WithHTTPPathPattern("/v1/project-sessions/capabilities"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := local_request_LoomService_GetProjectSessionCapabilities_0(annotatedContext, inboundMarshaler, server, req, pathParams)
+		md.HeaderMD, md.TrailerMD = metadata.Join(md.HeaderMD, stream.Header()), metadata.Join(md.TrailerMD, stream.Trailer())
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_GetProjectSessionCapabilities_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_CreateProjectSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		var stream runtime.ServerTransportStream
+		ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateIncomingContext(ctx, mux, req, "/loom.v1.LoomService/CreateProjectSession", runtime.WithHTTPPathPattern("/v1/project-sessions"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := local_request_LoomService_CreateProjectSession_0(annotatedContext, inboundMarshaler, server, req, pathParams)
+		md.HeaderMD, md.TrailerMD = metadata.Join(md.HeaderMD, stream.Header()), metadata.Join(md.TrailerMD, stream.Trailer())
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_CreateProjectSession_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodGet, pattern_LoomService_GetProjectSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		var stream runtime.ServerTransportStream
+		ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateIncomingContext(ctx, mux, req, "/loom.v1.LoomService/GetProjectSession", runtime.WithHTTPPathPattern("/v1/project-sessions/{session_id}"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := local_request_LoomService_GetProjectSession_0(annotatedContext, inboundMarshaler, server, req, pathParams)
+		md.HeaderMD, md.TrailerMD = metadata.Join(md.HeaderMD, stream.Header()), metadata.Join(md.TrailerMD, stream.Trailer())
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_GetProjectSession_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_ProjectWeave_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		var stream runtime.ServerTransportStream
+		ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateIncomingContext(ctx, mux, req, "/loom.v1.LoomService/ProjectWeave", runtime.WithHTTPPathPattern("/v1/project-sessions/{path_session_id}:weave"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := local_request_LoomService_ProjectWeave_0(annotatedContext, inboundMarshaler, server, req, pathParams)
+		md.HeaderMD, md.TrailerMD = metadata.Join(md.HeaderMD, stream.Header()), metadata.Join(md.TrailerMD, stream.Trailer())
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_ProjectWeave_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+
+	mux.Handle(http.MethodPost, pattern_LoomService_StreamProjectWeave_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		err := status.Error(codes.Unimplemented, "streaming calls are not yet supported in the in-process transport")
+		_, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+		return
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_ProjectResumeSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		var stream runtime.ServerTransportStream
+		ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateIncomingContext(ctx, mux, req, "/loom.v1.LoomService/ProjectResumeSession", runtime.WithHTTPPathPattern("/v1/project-sessions/{scope.path_session_id}:resume"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := local_request_LoomService_ProjectResumeSession_0(annotatedContext, inboundMarshaler, server, req, pathParams)
+		md.HeaderMD, md.TrailerMD = metadata.Join(md.HeaderMD, stream.Header()), metadata.Join(md.TrailerMD, stream.Trailer())
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_ProjectResumeSession_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_ProjectResolveExecutionGap_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		var stream runtime.ServerTransportStream
+		ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateIncomingContext(ctx, mux, req, "/loom.v1.LoomService/ProjectResolveExecutionGap", runtime.WithHTTPPathPattern("/v1/project-sessions/{scope.path_session_id}:resolveExecutionGap"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := local_request_LoomService_ProjectResolveExecutionGap_0(annotatedContext, inboundMarshaler, server, req, pathParams)
+		md.HeaderMD, md.TrailerMD = metadata.Join(md.HeaderMD, stream.Header()), metadata.Join(md.TrailerMD, stream.Trailer())
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_ProjectResolveExecutionGap_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
 	mux.Handle(http.MethodGet, pattern_LoomService_GetSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
 		ctx, cancel := context.WithCancel(req.Context())
 		defer cancel()
@@ -3703,6 +4125,26 @@ func RegisterLoomServiceHandlerServer(ctx context.Context, mux *runtime.ServeMux
 			return
 		}
 		forward_LoomService_ListSessions_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_LookupSessionLineage_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		var stream runtime.ServerTransportStream
+		ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateIncomingContext(ctx, mux, req, "/loom.v1.LoomService/LookupSessionLineage", runtime.WithHTTPPathPattern("/v1/sessions:lookupLineage"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := local_request_LoomService_LookupSessionLineage_0(annotatedContext, inboundMarshaler, server, req, pathParams)
+		md.HeaderMD, md.TrailerMD = metadata.Join(md.HeaderMD, stream.Header()), metadata.Join(md.TrailerMD, stream.Trailer())
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_LookupSessionLineage_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
 	})
 	mux.Handle(http.MethodDelete, pattern_LoomService_DeleteSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
 		ctx, cancel := context.WithCancel(req.Context())
@@ -5582,6 +6024,125 @@ func RegisterLoomServiceHandlerClient(ctx context.Context, mux *runtime.ServeMux
 		}
 		forward_LoomService_CreateSession_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
 	})
+	mux.Handle(http.MethodGet, pattern_LoomService_GetProjectSessionCapabilities_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateContext(ctx, mux, req, "/loom.v1.LoomService/GetProjectSessionCapabilities", runtime.WithHTTPPathPattern("/v1/project-sessions/capabilities"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := request_LoomService_GetProjectSessionCapabilities_0(annotatedContext, inboundMarshaler, client, req, pathParams)
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_GetProjectSessionCapabilities_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_CreateProjectSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateContext(ctx, mux, req, "/loom.v1.LoomService/CreateProjectSession", runtime.WithHTTPPathPattern("/v1/project-sessions"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := request_LoomService_CreateProjectSession_0(annotatedContext, inboundMarshaler, client, req, pathParams)
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_CreateProjectSession_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodGet, pattern_LoomService_GetProjectSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateContext(ctx, mux, req, "/loom.v1.LoomService/GetProjectSession", runtime.WithHTTPPathPattern("/v1/project-sessions/{session_id}"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := request_LoomService_GetProjectSession_0(annotatedContext, inboundMarshaler, client, req, pathParams)
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_GetProjectSession_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_ProjectWeave_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateContext(ctx, mux, req, "/loom.v1.LoomService/ProjectWeave", runtime.WithHTTPPathPattern("/v1/project-sessions/{path_session_id}:weave"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := request_LoomService_ProjectWeave_0(annotatedContext, inboundMarshaler, client, req, pathParams)
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_ProjectWeave_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_StreamProjectWeave_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateContext(ctx, mux, req, "/loom.v1.LoomService/StreamProjectWeave", runtime.WithHTTPPathPattern("/v1/project-sessions/{path_session_id}:streamWeave"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := request_LoomService_StreamProjectWeave_0(annotatedContext, inboundMarshaler, client, req, pathParams)
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_StreamProjectWeave_0(annotatedContext, mux, outboundMarshaler, w, req, func() (proto.Message, error) { return resp.Recv() }, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_ProjectResumeSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateContext(ctx, mux, req, "/loom.v1.LoomService/ProjectResumeSession", runtime.WithHTTPPathPattern("/v1/project-sessions/{scope.path_session_id}:resume"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := request_LoomService_ProjectResumeSession_0(annotatedContext, inboundMarshaler, client, req, pathParams)
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_ProjectResumeSession_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_ProjectResolveExecutionGap_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateContext(ctx, mux, req, "/loom.v1.LoomService/ProjectResolveExecutionGap", runtime.WithHTTPPathPattern("/v1/project-sessions/{scope.path_session_id}:resolveExecutionGap"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := request_LoomService_ProjectResolveExecutionGap_0(annotatedContext, inboundMarshaler, client, req, pathParams)
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_ProjectResolveExecutionGap_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
 	mux.Handle(http.MethodGet, pattern_LoomService_GetSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
 		ctx, cancel := context.WithCancel(req.Context())
 		defer cancel()
@@ -5615,6 +6176,23 @@ func RegisterLoomServiceHandlerClient(ctx context.Context, mux *runtime.ServeMux
 			return
 		}
 		forward_LoomService_ListSessions_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
+	})
+	mux.Handle(http.MethodPost, pattern_LoomService_LookupSessionLineage_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		inboundMarshaler, outboundMarshaler := runtime.MarshalerForRequest(mux, req)
+		annotatedContext, err := runtime.AnnotateContext(ctx, mux, req, "/loom.v1.LoomService/LookupSessionLineage", runtime.WithHTTPPathPattern("/v1/sessions:lookupLineage"))
+		if err != nil {
+			runtime.HTTPError(ctx, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		resp, md, err := request_LoomService_LookupSessionLineage_0(annotatedContext, inboundMarshaler, client, req, pathParams)
+		annotatedContext = runtime.NewServerMetadataContext(annotatedContext, md)
+		if err != nil {
+			runtime.HTTPError(annotatedContext, mux, outboundMarshaler, w, req, err)
+			return
+		}
+		forward_LoomService_LookupSessionLineage_0(annotatedContext, mux, outboundMarshaler, w, req, resp, mux.GetForwardResponseOptions()...)
 	})
 	mux.Handle(http.MethodDelete, pattern_LoomService_DeleteSession_0, func(w http.ResponseWriter, req *http.Request, pathParams map[string]string) {
 		ctx, cancel := context.WithCancel(req.Context())
@@ -7048,199 +7626,215 @@ func RegisterLoomServiceHandlerClient(ctx context.Context, mux *runtime.ServeMux
 }
 
 var (
-	pattern_LoomService_Weave_0                       = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "weave"}, ""))
-	pattern_LoomService_StreamWeave_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "weave"}, "stream"))
-	pattern_LoomService_LoadPatterns_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "patterns"}, "load"))
-	pattern_LoomService_ListPatterns_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "patterns"}, ""))
-	pattern_LoomService_GetPattern_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "patterns", "name"}, ""))
-	pattern_LoomService_CreatePattern_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "patterns"}, ""))
-	pattern_LoomService_StreamPatternUpdates_0        = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "patterns"}, "stream"))
-	pattern_LoomService_AnswerClarificationQuestion_0 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "clarifications", "session_id", "answer"}, ""))
-	pattern_LoomService_CreateSession_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "sessions"}, ""))
-	pattern_LoomService_GetSession_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, ""))
-	pattern_LoomService_ListSessions_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "sessions"}, ""))
-	pattern_LoomService_DeleteSession_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, ""))
-	pattern_LoomService_ResumeSession_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "resume"))
-	pattern_LoomService_ResolveExecutionGap_0         = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "resolveExecutionGap"))
-	pattern_LoomService_SubscribeToSession_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "subscribe"))
-	pattern_LoomService_GetConversationHistory_0      = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "sessions", "session_id", "history"}, ""))
-	pattern_LoomService_CompactSession_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "compact"))
-	pattern_LoomService_RegisterTool_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "tools"}, "register"))
-	pattern_LoomService_ListTools_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "tools"}, ""))
-	pattern_LoomService_GetTrace_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "traces", "trace_id"}, ""))
-	pattern_LoomService_GetHealth_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "health"}, ""))
-	pattern_LoomService_GetServerConfig_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "config"}, ""))
-	pattern_LoomService_GetTLSStatus_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "tls"}, ""))
-	pattern_LoomService_RenewCertificate_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "tls"}, "renew"))
-	pattern_LoomService_GetStorageStatus_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "storage"}, ""))
-	pattern_LoomService_RunMigration_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "storage"}, "migrate"))
-	pattern_LoomService_CreateAgentFromConfig_0       = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "agents"}, ""))
-	pattern_LoomService_ListAgents_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "agents"}, ""))
-	pattern_LoomService_GetAgent_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, ""))
-	pattern_LoomService_StartAgent_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, "start"))
-	pattern_LoomService_StopAgent_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, "stop"))
-	pattern_LoomService_DeleteAgent_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, ""))
-	pattern_LoomService_ReloadAgent_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, "reload"))
-	pattern_LoomService_SwitchModel_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "switch-model"))
-	pattern_LoomService_ListAvailableModels_0         = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "models"}, ""))
-	pattern_LoomService_ListProviders_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "providers"}, ""))
-	pattern_LoomService_ABTest_0                      = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "providers"}, "abtest"))
-	pattern_LoomService_RequestToolPermission_0       = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "tools"}, "request-permission"))
-	pattern_LoomService_ListMCPServers_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "mcp", "servers"}, ""))
-	pattern_LoomService_GetMCPServer_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "mcp", "servers", "server_name"}, ""))
-	pattern_LoomService_AddMCPServer_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "mcp", "servers"}, ""))
-	pattern_LoomService_UpdateMCPServer_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "mcp", "servers", "server_name"}, ""))
-	pattern_LoomService_DeleteMCPServer_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "mcp", "servers", "server_name"}, ""))
-	pattern_LoomService_RestartMCPServer_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "mcp", "servers", "server_name"}, "restart"))
-	pattern_LoomService_HealthCheckMCPServers_0       = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "mcp", "servers"}, "health"))
-	pattern_LoomService_TestMCPServerConnection_0     = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "mcp", "servers"}, "test"))
-	pattern_LoomService_ListMCPServerTools_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3, 2, 4}, []string{"v1", "mcp", "servers", "server_name", "tools"}, ""))
-	pattern_LoomService_ExecuteWorkflow_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "workflows"}, "execute"))
-	pattern_LoomService_StreamWorkflow_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "workflows"}, "stream"))
-	pattern_LoomService_GetWorkflowExecution_0        = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "executions", "execution_id"}, ""))
-	pattern_LoomService_ListWorkflowExecutions_0      = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "workflows", "executions"}, ""))
-	pattern_LoomService_ListWorkflows_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "workflows"}, ""))
-	pattern_LoomService_ScheduleWorkflow_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "workflows", "schedules"}, ""))
-	pattern_LoomService_UpdateScheduledWorkflow_0     = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, ""))
-	pattern_LoomService_GetScheduledWorkflow_0        = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, ""))
-	pattern_LoomService_ListScheduledWorkflows_0      = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "workflows", "schedules"}, ""))
-	pattern_LoomService_DeleteScheduledWorkflow_0     = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, ""))
-	pattern_LoomService_TriggerScheduledWorkflow_0    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, "trigger"))
-	pattern_LoomService_PauseSchedule_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, "pause"))
-	pattern_LoomService_ResumeSchedule_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, "resume"))
-	pattern_LoomService_GetScheduleHistory_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3, 2, 4}, []string{"v1", "workflows", "schedules", "schedule_id", "history"}, ""))
-	pattern_LoomService_CancelScheduledExecution_0    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 2, 3, 1, 0, 4, 1, 5, 4}, []string{"v1", "workflows", "schedules", "executions", "execution_id"}, "cancel"))
-	pattern_LoomService_Publish_0                     = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "bus", "publish"}, ""))
-	pattern_LoomService_Subscribe_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "bus", "subscribe"}, ""))
-	pattern_LoomService_Unsubscribe_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "bus", "unsubscribe"}, ""))
-	pattern_LoomService_ListTopics_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "bus", "topics"}, ""))
-	pattern_LoomService_GetTopicStats_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3, 2, 4}, []string{"v1", "bus", "topics", "topic", "stats"}, ""))
-	pattern_LoomService_SendAsync_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "messages"}, "sendAsync"))
-	pattern_LoomService_SendAndReceive_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "messages"}, "sendAndReceive"))
-	pattern_LoomService_PutSharedMemory_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "shared-memory", "namespace", "key"}, ""))
-	pattern_LoomService_GetSharedMemory_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "shared-memory", "namespace", "key"}, ""))
-	pattern_LoomService_DeleteSharedMemory_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "shared-memory", "namespace", "key"}, ""))
-	pattern_LoomService_WatchSharedMemory_0           = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "shared-memory"}, "watch"))
-	pattern_LoomService_ListSharedMemoryKeys_0        = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "shared-memory", "namespace", "keys"}, ""))
-	pattern_LoomService_GetSharedMemoryStats_0        = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "shared-memory", "namespace", "stats"}, ""))
-	pattern_LoomService_ListArtifacts_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "artifacts"}, ""))
-	pattern_LoomService_GetArtifact_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "artifacts", "id"}, ""))
-	pattern_LoomService_UploadArtifact_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "artifacts"}, ""))
-	pattern_LoomService_DeleteArtifact_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "artifacts", "id"}, ""))
-	pattern_LoomService_SearchArtifacts_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "artifacts"}, "search"))
-	pattern_LoomService_GetArtifactContent_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "artifacts", "id", "content"}, ""))
-	pattern_LoomService_GetArtifactStats_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "artifacts", "stats"}, ""))
-	pattern_LoomService_ListUIApps_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "apps"}, ""))
-	pattern_LoomService_GetUIApp_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "apps", "name"}, ""))
-	pattern_LoomService_CreateUIApp_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "apps"}, ""))
-	pattern_LoomService_UpdateUIApp_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "apps", "name"}, ""))
-	pattern_LoomService_DeleteUIApp_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "apps", "name"}, ""))
-	pattern_LoomService_ListLuaScripts_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "lua-scripts"}, ""))
-	pattern_LoomService_GetLuaScript_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "lua-scripts", "name"}, ""))
-	pattern_LoomService_SaveLuaScript_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "lua-scripts"}, ""))
-	pattern_LoomService_DeleteLuaScript_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "lua-scripts", "name"}, ""))
-	pattern_LoomService_ListComponentTypes_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "apps", "component-types"}, ""))
-	pattern_LoomService_ListAgentPresets_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "presets", "agents"}, ""))
-	pattern_LoomService_ListWorkflowTemplates_0       = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "templates", "workflows"}, ""))
-	pattern_LoomService_CreateWorkflowFromTemplate_0  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "templates", "workflows"}, "apply"))
+	pattern_LoomService_Weave_0                         = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "weave"}, ""))
+	pattern_LoomService_StreamWeave_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "weave"}, "stream"))
+	pattern_LoomService_LoadPatterns_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "patterns"}, "load"))
+	pattern_LoomService_ListPatterns_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "patterns"}, ""))
+	pattern_LoomService_GetPattern_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "patterns", "name"}, ""))
+	pattern_LoomService_CreatePattern_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "patterns"}, ""))
+	pattern_LoomService_StreamPatternUpdates_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "patterns"}, "stream"))
+	pattern_LoomService_AnswerClarificationQuestion_0   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "clarifications", "session_id", "answer"}, ""))
+	pattern_LoomService_CreateSession_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "sessions"}, ""))
+	pattern_LoomService_GetProjectSessionCapabilities_0 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "project-sessions", "capabilities"}, ""))
+	pattern_LoomService_CreateProjectSession_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "project-sessions"}, ""))
+	pattern_LoomService_GetProjectSession_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "project-sessions", "session_id"}, ""))
+	pattern_LoomService_ProjectWeave_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "project-sessions", "path_session_id"}, "weave"))
+	pattern_LoomService_StreamProjectWeave_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "project-sessions", "path_session_id"}, "streamWeave"))
+	pattern_LoomService_ProjectResumeSession_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "project-sessions", "scope.path_session_id"}, "resume"))
+	pattern_LoomService_ProjectResolveExecutionGap_0    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "project-sessions", "scope.path_session_id"}, "resolveExecutionGap"))
+	pattern_LoomService_GetSession_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, ""))
+	pattern_LoomService_ListSessions_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "sessions"}, ""))
+	pattern_LoomService_LookupSessionLineage_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "sessions"}, "lookupLineage"))
+	pattern_LoomService_DeleteSession_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, ""))
+	pattern_LoomService_ResumeSession_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "resume"))
+	pattern_LoomService_ResolveExecutionGap_0           = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "resolveExecutionGap"))
+	pattern_LoomService_SubscribeToSession_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "subscribe"))
+	pattern_LoomService_GetConversationHistory_0        = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "sessions", "session_id", "history"}, ""))
+	pattern_LoomService_CompactSession_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "compact"))
+	pattern_LoomService_RegisterTool_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "tools"}, "register"))
+	pattern_LoomService_ListTools_0                     = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "tools"}, ""))
+	pattern_LoomService_GetTrace_0                      = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "traces", "trace_id"}, ""))
+	pattern_LoomService_GetHealth_0                     = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "health"}, ""))
+	pattern_LoomService_GetServerConfig_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "config"}, ""))
+	pattern_LoomService_GetTLSStatus_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "tls"}, ""))
+	pattern_LoomService_RenewCertificate_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "tls"}, "renew"))
+	pattern_LoomService_GetStorageStatus_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "storage"}, ""))
+	pattern_LoomService_RunMigration_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "server", "storage"}, "migrate"))
+	pattern_LoomService_CreateAgentFromConfig_0         = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "agents"}, ""))
+	pattern_LoomService_ListAgents_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "agents"}, ""))
+	pattern_LoomService_GetAgent_0                      = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, ""))
+	pattern_LoomService_StartAgent_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, "start"))
+	pattern_LoomService_StopAgent_0                     = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, "stop"))
+	pattern_LoomService_DeleteAgent_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, ""))
+	pattern_LoomService_ReloadAgent_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "agents", "agent_id"}, "reload"))
+	pattern_LoomService_SwitchModel_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "sessions", "session_id"}, "switch-model"))
+	pattern_LoomService_ListAvailableModels_0           = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "models"}, ""))
+	pattern_LoomService_ListProviders_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "providers"}, ""))
+	pattern_LoomService_ABTest_0                        = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "providers"}, "abtest"))
+	pattern_LoomService_RequestToolPermission_0         = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "tools"}, "request-permission"))
+	pattern_LoomService_ListMCPServers_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "mcp", "servers"}, ""))
+	pattern_LoomService_GetMCPServer_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "mcp", "servers", "server_name"}, ""))
+	pattern_LoomService_AddMCPServer_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "mcp", "servers"}, ""))
+	pattern_LoomService_UpdateMCPServer_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "mcp", "servers", "server_name"}, ""))
+	pattern_LoomService_DeleteMCPServer_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "mcp", "servers", "server_name"}, ""))
+	pattern_LoomService_RestartMCPServer_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "mcp", "servers", "server_name"}, "restart"))
+	pattern_LoomService_HealthCheckMCPServers_0         = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "mcp", "servers"}, "health"))
+	pattern_LoomService_TestMCPServerConnection_0       = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "mcp", "servers"}, "test"))
+	pattern_LoomService_ListMCPServerTools_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3, 2, 4}, []string{"v1", "mcp", "servers", "server_name", "tools"}, ""))
+	pattern_LoomService_ExecuteWorkflow_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "workflows"}, "execute"))
+	pattern_LoomService_StreamWorkflow_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "workflows"}, "stream"))
+	pattern_LoomService_GetWorkflowExecution_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "executions", "execution_id"}, ""))
+	pattern_LoomService_ListWorkflowExecutions_0        = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "workflows", "executions"}, ""))
+	pattern_LoomService_ListWorkflows_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "workflows"}, ""))
+	pattern_LoomService_ScheduleWorkflow_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "workflows", "schedules"}, ""))
+	pattern_LoomService_UpdateScheduledWorkflow_0       = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, ""))
+	pattern_LoomService_GetScheduledWorkflow_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, ""))
+	pattern_LoomService_ListScheduledWorkflows_0        = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "workflows", "schedules"}, ""))
+	pattern_LoomService_DeleteScheduledWorkflow_0       = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, ""))
+	pattern_LoomService_TriggerScheduledWorkflow_0      = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, "trigger"))
+	pattern_LoomService_PauseSchedule_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, "pause"))
+	pattern_LoomService_ResumeSchedule_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "workflows", "schedules", "schedule_id"}, "resume"))
+	pattern_LoomService_GetScheduleHistory_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3, 2, 4}, []string{"v1", "workflows", "schedules", "schedule_id", "history"}, ""))
+	pattern_LoomService_CancelScheduledExecution_0      = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 2, 3, 1, 0, 4, 1, 5, 4}, []string{"v1", "workflows", "schedules", "executions", "execution_id"}, "cancel"))
+	pattern_LoomService_Publish_0                       = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "bus", "publish"}, ""))
+	pattern_LoomService_Subscribe_0                     = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "bus", "subscribe"}, ""))
+	pattern_LoomService_Unsubscribe_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "bus", "unsubscribe"}, ""))
+	pattern_LoomService_ListTopics_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "bus", "topics"}, ""))
+	pattern_LoomService_GetTopicStats_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2, 1, 0, 4, 1, 5, 3, 2, 4}, []string{"v1", "bus", "topics", "topic", "stats"}, ""))
+	pattern_LoomService_SendAsync_0                     = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "messages"}, "sendAsync"))
+	pattern_LoomService_SendAndReceive_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "messages"}, "sendAndReceive"))
+	pattern_LoomService_PutSharedMemory_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "shared-memory", "namespace", "key"}, ""))
+	pattern_LoomService_GetSharedMemory_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "shared-memory", "namespace", "key"}, ""))
+	pattern_LoomService_DeleteSharedMemory_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 1, 0, 4, 1, 5, 3}, []string{"v1", "shared-memory", "namespace", "key"}, ""))
+	pattern_LoomService_WatchSharedMemory_0             = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "shared-memory"}, "watch"))
+	pattern_LoomService_ListSharedMemoryKeys_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "shared-memory", "namespace", "keys"}, ""))
+	pattern_LoomService_GetSharedMemoryStats_0          = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "shared-memory", "namespace", "stats"}, ""))
+	pattern_LoomService_ListArtifacts_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "artifacts"}, ""))
+	pattern_LoomService_GetArtifact_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "artifacts", "id"}, ""))
+	pattern_LoomService_UploadArtifact_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "artifacts"}, ""))
+	pattern_LoomService_DeleteArtifact_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "artifacts", "id"}, ""))
+	pattern_LoomService_SearchArtifacts_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "artifacts"}, "search"))
+	pattern_LoomService_GetArtifactContent_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2, 2, 3}, []string{"v1", "artifacts", "id", "content"}, ""))
+	pattern_LoomService_GetArtifactStats_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "artifacts", "stats"}, ""))
+	pattern_LoomService_ListUIApps_0                    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "apps"}, ""))
+	pattern_LoomService_GetUIApp_0                      = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "apps", "name"}, ""))
+	pattern_LoomService_CreateUIApp_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "apps"}, ""))
+	pattern_LoomService_UpdateUIApp_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "apps", "name"}, ""))
+	pattern_LoomService_DeleteUIApp_0                   = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "apps", "name"}, ""))
+	pattern_LoomService_ListLuaScripts_0                = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "lua-scripts"}, ""))
+	pattern_LoomService_GetLuaScript_0                  = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "lua-scripts", "name"}, ""))
+	pattern_LoomService_SaveLuaScript_0                 = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1}, []string{"v1", "lua-scripts"}, ""))
+	pattern_LoomService_DeleteLuaScript_0               = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 1, 0, 4, 1, 5, 2}, []string{"v1", "lua-scripts", "name"}, ""))
+	pattern_LoomService_ListComponentTypes_0            = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "apps", "component-types"}, ""))
+	pattern_LoomService_ListAgentPresets_0              = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "presets", "agents"}, ""))
+	pattern_LoomService_ListWorkflowTemplates_0         = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "templates", "workflows"}, ""))
+	pattern_LoomService_CreateWorkflowFromTemplate_0    = runtime.MustPattern(runtime.NewPattern(1, []int{2, 0, 2, 1, 2, 2}, []string{"v1", "templates", "workflows"}, "apply"))
 )
 
 var (
-	forward_LoomService_Weave_0                       = runtime.ForwardResponseMessage
-	forward_LoomService_StreamWeave_0                 = runtime.ForwardResponseStream
-	forward_LoomService_LoadPatterns_0                = runtime.ForwardResponseMessage
-	forward_LoomService_ListPatterns_0                = runtime.ForwardResponseMessage
-	forward_LoomService_GetPattern_0                  = runtime.ForwardResponseMessage
-	forward_LoomService_CreatePattern_0               = runtime.ForwardResponseMessage
-	forward_LoomService_StreamPatternUpdates_0        = runtime.ForwardResponseStream
-	forward_LoomService_AnswerClarificationQuestion_0 = runtime.ForwardResponseMessage
-	forward_LoomService_CreateSession_0               = runtime.ForwardResponseMessage
-	forward_LoomService_GetSession_0                  = runtime.ForwardResponseMessage
-	forward_LoomService_ListSessions_0                = runtime.ForwardResponseMessage
-	forward_LoomService_DeleteSession_0               = runtime.ForwardResponseMessage
-	forward_LoomService_ResumeSession_0               = runtime.ForwardResponseMessage
-	forward_LoomService_ResolveExecutionGap_0         = runtime.ForwardResponseMessage
-	forward_LoomService_SubscribeToSession_0          = runtime.ForwardResponseStream
-	forward_LoomService_GetConversationHistory_0      = runtime.ForwardResponseMessage
-	forward_LoomService_CompactSession_0              = runtime.ForwardResponseMessage
-	forward_LoomService_RegisterTool_0                = runtime.ForwardResponseMessage
-	forward_LoomService_ListTools_0                   = runtime.ForwardResponseMessage
-	forward_LoomService_GetTrace_0                    = runtime.ForwardResponseMessage
-	forward_LoomService_GetHealth_0                   = runtime.ForwardResponseMessage
-	forward_LoomService_GetServerConfig_0             = runtime.ForwardResponseMessage
-	forward_LoomService_GetTLSStatus_0                = runtime.ForwardResponseMessage
-	forward_LoomService_RenewCertificate_0            = runtime.ForwardResponseMessage
-	forward_LoomService_GetStorageStatus_0            = runtime.ForwardResponseMessage
-	forward_LoomService_RunMigration_0                = runtime.ForwardResponseMessage
-	forward_LoomService_CreateAgentFromConfig_0       = runtime.ForwardResponseMessage
-	forward_LoomService_ListAgents_0                  = runtime.ForwardResponseMessage
-	forward_LoomService_GetAgent_0                    = runtime.ForwardResponseMessage
-	forward_LoomService_StartAgent_0                  = runtime.ForwardResponseMessage
-	forward_LoomService_StopAgent_0                   = runtime.ForwardResponseMessage
-	forward_LoomService_DeleteAgent_0                 = runtime.ForwardResponseMessage
-	forward_LoomService_ReloadAgent_0                 = runtime.ForwardResponseMessage
-	forward_LoomService_SwitchModel_0                 = runtime.ForwardResponseMessage
-	forward_LoomService_ListAvailableModels_0         = runtime.ForwardResponseMessage
-	forward_LoomService_ListProviders_0               = runtime.ForwardResponseMessage
-	forward_LoomService_ABTest_0                      = runtime.ForwardResponseStream
-	forward_LoomService_RequestToolPermission_0       = runtime.ForwardResponseMessage
-	forward_LoomService_ListMCPServers_0              = runtime.ForwardResponseMessage
-	forward_LoomService_GetMCPServer_0                = runtime.ForwardResponseMessage
-	forward_LoomService_AddMCPServer_0                = runtime.ForwardResponseMessage
-	forward_LoomService_UpdateMCPServer_0             = runtime.ForwardResponseMessage
-	forward_LoomService_DeleteMCPServer_0             = runtime.ForwardResponseMessage
-	forward_LoomService_RestartMCPServer_0            = runtime.ForwardResponseMessage
-	forward_LoomService_HealthCheckMCPServers_0       = runtime.ForwardResponseMessage
-	forward_LoomService_TestMCPServerConnection_0     = runtime.ForwardResponseMessage
-	forward_LoomService_ListMCPServerTools_0          = runtime.ForwardResponseMessage
-	forward_LoomService_ExecuteWorkflow_0             = runtime.ForwardResponseMessage
-	forward_LoomService_StreamWorkflow_0              = runtime.ForwardResponseStream
-	forward_LoomService_GetWorkflowExecution_0        = runtime.ForwardResponseMessage
-	forward_LoomService_ListWorkflowExecutions_0      = runtime.ForwardResponseMessage
-	forward_LoomService_ListWorkflows_0               = runtime.ForwardResponseMessage
-	forward_LoomService_ScheduleWorkflow_0            = runtime.ForwardResponseMessage
-	forward_LoomService_UpdateScheduledWorkflow_0     = runtime.ForwardResponseMessage
-	forward_LoomService_GetScheduledWorkflow_0        = runtime.ForwardResponseMessage
-	forward_LoomService_ListScheduledWorkflows_0      = runtime.ForwardResponseMessage
-	forward_LoomService_DeleteScheduledWorkflow_0     = runtime.ForwardResponseMessage
-	forward_LoomService_TriggerScheduledWorkflow_0    = runtime.ForwardResponseMessage
-	forward_LoomService_PauseSchedule_0               = runtime.ForwardResponseMessage
-	forward_LoomService_ResumeSchedule_0              = runtime.ForwardResponseMessage
-	forward_LoomService_GetScheduleHistory_0          = runtime.ForwardResponseMessage
-	forward_LoomService_CancelScheduledExecution_0    = runtime.ForwardResponseMessage
-	forward_LoomService_Publish_0                     = runtime.ForwardResponseMessage
-	forward_LoomService_Subscribe_0                   = runtime.ForwardResponseStream
-	forward_LoomService_Unsubscribe_0                 = runtime.ForwardResponseMessage
-	forward_LoomService_ListTopics_0                  = runtime.ForwardResponseMessage
-	forward_LoomService_GetTopicStats_0               = runtime.ForwardResponseMessage
-	forward_LoomService_SendAsync_0                   = runtime.ForwardResponseMessage
-	forward_LoomService_SendAndReceive_0              = runtime.ForwardResponseMessage
-	forward_LoomService_PutSharedMemory_0             = runtime.ForwardResponseMessage
-	forward_LoomService_GetSharedMemory_0             = runtime.ForwardResponseMessage
-	forward_LoomService_DeleteSharedMemory_0          = runtime.ForwardResponseMessage
-	forward_LoomService_WatchSharedMemory_0           = runtime.ForwardResponseStream
-	forward_LoomService_ListSharedMemoryKeys_0        = runtime.ForwardResponseMessage
-	forward_LoomService_GetSharedMemoryStats_0        = runtime.ForwardResponseMessage
-	forward_LoomService_ListArtifacts_0               = runtime.ForwardResponseMessage
-	forward_LoomService_GetArtifact_0                 = runtime.ForwardResponseMessage
-	forward_LoomService_UploadArtifact_0              = runtime.ForwardResponseMessage
-	forward_LoomService_DeleteArtifact_0              = runtime.ForwardResponseMessage
-	forward_LoomService_SearchArtifacts_0             = runtime.ForwardResponseMessage
-	forward_LoomService_GetArtifactContent_0          = runtime.ForwardResponseMessage
-	forward_LoomService_GetArtifactStats_0            = runtime.ForwardResponseMessage
-	forward_LoomService_ListUIApps_0                  = runtime.ForwardResponseMessage
-	forward_LoomService_GetUIApp_0                    = runtime.ForwardResponseMessage
-	forward_LoomService_CreateUIApp_0                 = runtime.ForwardResponseMessage
-	forward_LoomService_UpdateUIApp_0                 = runtime.ForwardResponseMessage
-	forward_LoomService_DeleteUIApp_0                 = runtime.ForwardResponseMessage
-	forward_LoomService_ListLuaScripts_0              = runtime.ForwardResponseMessage
-	forward_LoomService_GetLuaScript_0                = runtime.ForwardResponseMessage
-	forward_LoomService_SaveLuaScript_0               = runtime.ForwardResponseMessage
-	forward_LoomService_DeleteLuaScript_0             = runtime.ForwardResponseMessage
-	forward_LoomService_ListComponentTypes_0          = runtime.ForwardResponseMessage
-	forward_LoomService_ListAgentPresets_0            = runtime.ForwardResponseMessage
-	forward_LoomService_ListWorkflowTemplates_0       = runtime.ForwardResponseMessage
-	forward_LoomService_CreateWorkflowFromTemplate_0  = runtime.ForwardResponseMessage
+	forward_LoomService_Weave_0                         = runtime.ForwardResponseMessage
+	forward_LoomService_StreamWeave_0                   = runtime.ForwardResponseStream
+	forward_LoomService_LoadPatterns_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_ListPatterns_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_GetPattern_0                    = runtime.ForwardResponseMessage
+	forward_LoomService_CreatePattern_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_StreamPatternUpdates_0          = runtime.ForwardResponseStream
+	forward_LoomService_AnswerClarificationQuestion_0   = runtime.ForwardResponseMessage
+	forward_LoomService_CreateSession_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_GetProjectSessionCapabilities_0 = runtime.ForwardResponseMessage
+	forward_LoomService_CreateProjectSession_0          = runtime.ForwardResponseMessage
+	forward_LoomService_GetProjectSession_0             = runtime.ForwardResponseMessage
+	forward_LoomService_ProjectWeave_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_StreamProjectWeave_0            = runtime.ForwardResponseStream
+	forward_LoomService_ProjectResumeSession_0          = runtime.ForwardResponseMessage
+	forward_LoomService_ProjectResolveExecutionGap_0    = runtime.ForwardResponseMessage
+	forward_LoomService_GetSession_0                    = runtime.ForwardResponseMessage
+	forward_LoomService_ListSessions_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_LookupSessionLineage_0          = runtime.ForwardResponseMessage
+	forward_LoomService_DeleteSession_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_ResumeSession_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_ResolveExecutionGap_0           = runtime.ForwardResponseMessage
+	forward_LoomService_SubscribeToSession_0            = runtime.ForwardResponseStream
+	forward_LoomService_GetConversationHistory_0        = runtime.ForwardResponseMessage
+	forward_LoomService_CompactSession_0                = runtime.ForwardResponseMessage
+	forward_LoomService_RegisterTool_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_ListTools_0                     = runtime.ForwardResponseMessage
+	forward_LoomService_GetTrace_0                      = runtime.ForwardResponseMessage
+	forward_LoomService_GetHealth_0                     = runtime.ForwardResponseMessage
+	forward_LoomService_GetServerConfig_0               = runtime.ForwardResponseMessage
+	forward_LoomService_GetTLSStatus_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_RenewCertificate_0              = runtime.ForwardResponseMessage
+	forward_LoomService_GetStorageStatus_0              = runtime.ForwardResponseMessage
+	forward_LoomService_RunMigration_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_CreateAgentFromConfig_0         = runtime.ForwardResponseMessage
+	forward_LoomService_ListAgents_0                    = runtime.ForwardResponseMessage
+	forward_LoomService_GetAgent_0                      = runtime.ForwardResponseMessage
+	forward_LoomService_StartAgent_0                    = runtime.ForwardResponseMessage
+	forward_LoomService_StopAgent_0                     = runtime.ForwardResponseMessage
+	forward_LoomService_DeleteAgent_0                   = runtime.ForwardResponseMessage
+	forward_LoomService_ReloadAgent_0                   = runtime.ForwardResponseMessage
+	forward_LoomService_SwitchModel_0                   = runtime.ForwardResponseMessage
+	forward_LoomService_ListAvailableModels_0           = runtime.ForwardResponseMessage
+	forward_LoomService_ListProviders_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_ABTest_0                        = runtime.ForwardResponseStream
+	forward_LoomService_RequestToolPermission_0         = runtime.ForwardResponseMessage
+	forward_LoomService_ListMCPServers_0                = runtime.ForwardResponseMessage
+	forward_LoomService_GetMCPServer_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_AddMCPServer_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_UpdateMCPServer_0               = runtime.ForwardResponseMessage
+	forward_LoomService_DeleteMCPServer_0               = runtime.ForwardResponseMessage
+	forward_LoomService_RestartMCPServer_0              = runtime.ForwardResponseMessage
+	forward_LoomService_HealthCheckMCPServers_0         = runtime.ForwardResponseMessage
+	forward_LoomService_TestMCPServerConnection_0       = runtime.ForwardResponseMessage
+	forward_LoomService_ListMCPServerTools_0            = runtime.ForwardResponseMessage
+	forward_LoomService_ExecuteWorkflow_0               = runtime.ForwardResponseMessage
+	forward_LoomService_StreamWorkflow_0                = runtime.ForwardResponseStream
+	forward_LoomService_GetWorkflowExecution_0          = runtime.ForwardResponseMessage
+	forward_LoomService_ListWorkflowExecutions_0        = runtime.ForwardResponseMessage
+	forward_LoomService_ListWorkflows_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_ScheduleWorkflow_0              = runtime.ForwardResponseMessage
+	forward_LoomService_UpdateScheduledWorkflow_0       = runtime.ForwardResponseMessage
+	forward_LoomService_GetScheduledWorkflow_0          = runtime.ForwardResponseMessage
+	forward_LoomService_ListScheduledWorkflows_0        = runtime.ForwardResponseMessage
+	forward_LoomService_DeleteScheduledWorkflow_0       = runtime.ForwardResponseMessage
+	forward_LoomService_TriggerScheduledWorkflow_0      = runtime.ForwardResponseMessage
+	forward_LoomService_PauseSchedule_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_ResumeSchedule_0                = runtime.ForwardResponseMessage
+	forward_LoomService_GetScheduleHistory_0            = runtime.ForwardResponseMessage
+	forward_LoomService_CancelScheduledExecution_0      = runtime.ForwardResponseMessage
+	forward_LoomService_Publish_0                       = runtime.ForwardResponseMessage
+	forward_LoomService_Subscribe_0                     = runtime.ForwardResponseStream
+	forward_LoomService_Unsubscribe_0                   = runtime.ForwardResponseMessage
+	forward_LoomService_ListTopics_0                    = runtime.ForwardResponseMessage
+	forward_LoomService_GetTopicStats_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_SendAsync_0                     = runtime.ForwardResponseMessage
+	forward_LoomService_SendAndReceive_0                = runtime.ForwardResponseMessage
+	forward_LoomService_PutSharedMemory_0               = runtime.ForwardResponseMessage
+	forward_LoomService_GetSharedMemory_0               = runtime.ForwardResponseMessage
+	forward_LoomService_DeleteSharedMemory_0            = runtime.ForwardResponseMessage
+	forward_LoomService_WatchSharedMemory_0             = runtime.ForwardResponseStream
+	forward_LoomService_ListSharedMemoryKeys_0          = runtime.ForwardResponseMessage
+	forward_LoomService_GetSharedMemoryStats_0          = runtime.ForwardResponseMessage
+	forward_LoomService_ListArtifacts_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_GetArtifact_0                   = runtime.ForwardResponseMessage
+	forward_LoomService_UploadArtifact_0                = runtime.ForwardResponseMessage
+	forward_LoomService_DeleteArtifact_0                = runtime.ForwardResponseMessage
+	forward_LoomService_SearchArtifacts_0               = runtime.ForwardResponseMessage
+	forward_LoomService_GetArtifactContent_0            = runtime.ForwardResponseMessage
+	forward_LoomService_GetArtifactStats_0              = runtime.ForwardResponseMessage
+	forward_LoomService_ListUIApps_0                    = runtime.ForwardResponseMessage
+	forward_LoomService_GetUIApp_0                      = runtime.ForwardResponseMessage
+	forward_LoomService_CreateUIApp_0                   = runtime.ForwardResponseMessage
+	forward_LoomService_UpdateUIApp_0                   = runtime.ForwardResponseMessage
+	forward_LoomService_DeleteUIApp_0                   = runtime.ForwardResponseMessage
+	forward_LoomService_ListLuaScripts_0                = runtime.ForwardResponseMessage
+	forward_LoomService_GetLuaScript_0                  = runtime.ForwardResponseMessage
+	forward_LoomService_SaveLuaScript_0                 = runtime.ForwardResponseMessage
+	forward_LoomService_DeleteLuaScript_0               = runtime.ForwardResponseMessage
+	forward_LoomService_ListComponentTypes_0            = runtime.ForwardResponseMessage
+	forward_LoomService_ListAgentPresets_0              = runtime.ForwardResponseMessage
+	forward_LoomService_ListWorkflowTemplates_0         = runtime.ForwardResponseMessage
+	forward_LoomService_CreateWorkflowFromTemplate_0    = runtime.ForwardResponseMessage
 )
 
 // RegisterAdminServiceHandlerFromEndpoint is same as RegisterAdminServiceHandler but

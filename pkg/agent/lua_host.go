@@ -207,6 +207,14 @@ func (h *luaHost) CallTool(ctx context.Context, name string, args map[string]any
 		span.SetAttribute("lua.decision", res.Decision)
 		return res, nil
 	}
+	if err := h.agent.authorizeProjectTool(ctx, tool.Name()); err != nil {
+		span.SetAttribute("lua.decision", "deny")
+		return &luasandbox.CallResult{
+			OK:       false,
+			Error:    &luasandbox.CallError{Code: luasandbox.CodePermissionDenied, Message: err.Error()},
+			Decision: "deny",
+		}, nil
+	}
 
 	// An approval granted for the run_lua call itself never covers the calls
 	// the script makes.
@@ -343,6 +351,29 @@ func (h *luaHost) TurnResult(_ context.Context, messageID int64) (*luasandbox.Ca
 				Error: &luasandbox.CallError{
 					Code:       "NOT_FOUND",
 					Message:    fmt.Sprintf("message %d is not a tool result from the current turn", messageID),
+					Suggestion: "turn.result reads only this turn's tool results; call the tool again instead",
+				},
+			}, nil
+		}
+		return nil, err
+	}
+	return &luasandbox.CallResult{OK: true, Data: payload}, nil
+}
+
+var _ luasandbox.ToolUseResultHost = (*luaHost)(nil)
+
+// TurnResultByToolUseID returns the result of call toolUseID from earlier in
+// the current turn: the whole of a cut result, which the tail names by that
+// id (InTurnPayloadByToolUseID). turn.result calls it for a string argument.
+func (h *luaHost) TurnResultByToolUseID(_ context.Context, toolUseID string) (*luasandbox.CallResult, error) {
+	payload, err := h.agent.InTurnPayloadByToolUseID(h.sessionID, toolUseID)
+	if err != nil {
+		if errors.Is(err, ErrNotThisTurn) {
+			return &luasandbox.CallResult{
+				OK: false,
+				Error: &luasandbox.CallError{
+					Code:       "NOT_FOUND",
+					Message:    fmt.Sprintf("tool_use_id %q is not a tool result from the current turn", toolUseID),
 					Suggestion: "turn.result reads only this turn's tool results; call the tool again instead",
 				},
 			}, nil

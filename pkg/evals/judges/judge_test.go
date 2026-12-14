@@ -21,7 +21,6 @@
 package judges
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -142,70 +141,6 @@ func TestAgentJudge_Defaults(t *testing.T) {
 	criteria := judge.Criteria()
 	require.Len(t, criteria, 1)
 	assert.Equal(t, "agent evaluation", criteria[0])
-}
-
-func TestAgentJudge_Evaluate(t *testing.T) {
-	config := &loomv1.JudgeConfig{
-		Name:     "Test Judge",
-		Criteria: "test criteria",
-	}
-
-	judge, err := NewAgentJudge(createMockAgent(), config, nil)
-	require.NoError(t, err)
-
-	evalCtx := &loomv1.EvaluationContext{
-		AgentId:     "test-agent",
-		Prompt:      "test prompt",
-		Response:    "test response",
-		PatternUsed: "test-pattern",
-		ToolsUsed:   []string{"tool1", "tool2"},
-		CostUsd:     0.05,
-		LatencyMs:   1500,
-	}
-
-	ctx := context.Background()
-	result, err := judge.Evaluate(ctx, evalCtx)
-
-	// AgentJudge.Evaluate() has TODO - returns placeholder
-	require.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.Equal(t, judge.ID(), result.JudgeId)
-	assert.Equal(t, "Test Judge", result.JudgeName)
-	assert.Equal(t, "agent-judge", result.JudgeModel)
-	assert.Equal(t, "PASS", result.Verdict)
-	assert.Greater(t, result.OverallScore, 0.0)
-}
-
-func TestAgentJudge_BuildEvaluationPrompt(t *testing.T) {
-	config := &loomv1.JudgeConfig{
-		Name:     "Test Judge",
-		Criteria: "output correctness and completeness",
-	}
-
-	judge, err := NewAgentJudge(createMockAgent(), config, nil)
-	require.NoError(t, err)
-
-	evalCtx := &loomv1.EvaluationContext{
-		Prompt:      "Generate SQL query",
-		Response:    "SELECT * FROM users",
-		PatternUsed: "sql-pattern",
-		ToolsUsed:   []string{"sql-validator"},
-		CostUsd:     0.02,
-		LatencyMs:   500,
-	}
-
-	prompt := judge.buildEvaluationPrompt(evalCtx)
-
-	// Verify prompt contains all key information
-	assert.Contains(t, prompt, "Generate SQL query")
-	assert.Contains(t, prompt, "SELECT * FROM users")
-	assert.Contains(t, prompt, "sql-pattern")
-	assert.Contains(t, prompt, "sql-validator")
-	assert.Contains(t, prompt, "0.0200")
-	assert.Contains(t, prompt, "500ms")
-	assert.Contains(t, prompt, "output correctness and completeness")
-	assert.Contains(t, prompt, "Overall score (0-100)")
-	assert.Contains(t, prompt, "Verdict (PASS/FAIL/PARTIAL)")
 }
 
 func TestLLMJudge_Getters(t *testing.T) {

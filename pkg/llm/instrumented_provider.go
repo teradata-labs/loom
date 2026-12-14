@@ -16,6 +16,7 @@ package llm
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -38,14 +39,64 @@ type InstrumentedProvider struct {
 
 	// tracer is used for creating spans
 	tracer observability.Tracer
+
+	// passthrough is true when provider is a non-InstrumentedProvider wrapper
+	// whose Unwrap() chain already contains an *InstrumentedProvider for the
+	// same tracer; Chat and ChatStream delegate to provider without starting
+	// a second llm.completion span.
+	passthrough bool
 }
 
-// NewInstrumentedProvider creates a new instrumented LLM provider.
+// NewInstrumentedProvider creates a new instrumented LLM provider. If provider
+// (or any layer in its Unwrap() chain) is already instrumented with the same
+// tracer, the call will not emit a duplicate llm.completion span.
 func NewInstrumentedProvider(provider llmtypes.LLMProvider, tracer observability.Tracer) *InstrumentedProvider {
-	return &InstrumentedProvider{
-		provider: provider,
-		tracer:   tracer,
+	if inner, ok := provider.(*InstrumentedProvider); ok && sameTracer(inner.tracer, tracer) {
+		c := *inner
+		return &c
 	}
+	return &InstrumentedProvider{
+		provider:    provider,
+		tracer:      tracer,
+		passthrough: findInstrumentedProvider(provider, tracer) != nil,
+	}
+}
+
+// Unwrap returns the underlying LLMProvider wrapped by p.
+func (p *InstrumentedProvider) Unwrap() llmtypes.LLMProvider {
+	if p == nil {
+		return nil
+	}
+	return p.provider
+}
+
+// findInstrumentedProvider walks the Unwrap() chain of provider and returns
+// the first *InstrumentedProvider that uses tracer, or nil.
+func findInstrumentedProvider(provider llmtypes.LLMProvider, tracer observability.Tracer) *InstrumentedProvider {
+	type unwrapper interface {
+		Unwrap() llmtypes.LLMProvider
+	}
+	for depth := 0; provider != nil && depth < 32; depth++ {
+		if ip, ok := provider.(*InstrumentedProvider); ok && sameTracer(ip.tracer, tracer) {
+			return ip
+		}
+		u, ok := provider.(unwrapper)
+		if !ok {
+			return nil
+		}
+		provider = u.Unwrap()
+	}
+	return nil
+}
+
+// sameTracer reports whether a and b are the same tracer. Tracers of a
+// non-comparable dynamic type are treated as different rather than compared.
+func sameTracer(a, b observability.Tracer) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta := reflect.TypeOf(a)
+	return ta == reflect.TypeOf(b) && ta.Comparable() && a == b
 }
 
 // Name returns the underlying provider name.
@@ -69,6 +120,9 @@ func (p *InstrumentedProvider) HealthCheck(ctx context.Context) error {
 
 // Chat sends a conversation to the LLM and captures detailed observability data.
 func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	if p.passthrough {
+		return p.provider.Chat(ctx, messages, tools)
+	}
 	// Start span — propagate context so the LLM span is a proper child
 	// of whatever parent span exists (e.g., agent.conversation).
 	ctx, span := p.tracer.StartSpan(ctx, observability.SpanLLMCompletion)
@@ -95,10 +149,7 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 		span.SetAttribute("llm.tools.names", toolNames)
 	}
 
-	// Last user message — maps to gen_ai.prompt → Opik input column.
-	if preview := lastUserMessagePreview(messages); preview != "" {
-		span.SetAttribute("message.preview", preview)
-	}
+	setRequestPreviews(span, messages)
 
 	// Record event: LLM call started
 	span.AddEvent("llm.call.started", map[string]interface{}{
@@ -147,6 +198,10 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 
 	// Capture usage metrics
 	span.SetAttribute("llm.tokens.input", resp.Usage.InputTokens)
+	// types.Usage keeps the cache buckets out of InputTokens (a client that
+	// parses no cache fields reports none, and its InputTokens is the whole
+	// prompt), so the exporter adds the buckets set below once.
+	span.SetAttribute(observability.AttrLLMTokensInputIncludesCache, false)
 	span.SetAttribute("llm.tokens.output", resp.Usage.OutputTokens)
 	span.SetAttribute("llm.tokens.total", resp.Usage.TotalTokens)
 	span.SetAttribute("llm.cost.usd", resp.Usage.CostUSD)
@@ -173,20 +228,13 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 		span.SetAttribute("llm.tool_calls.names", toolCallNames)
 	}
 
-	// Bounded response preview — maps to gen_ai.completion → Opik output column.
-	if preview := truncatePreview(resp.Content); preview != "" {
-		span.SetAttribute("response.preview", preview)
-	}
+	setResponsePreviews(span, resp)
 
 	// Capture content length (for analysis)
 	span.SetAttribute("llm.content.length", len(resp.Content))
 
-	// Capture thinking content if present (extended thinking models like Claude)
 	if resp.Thinking != "" {
 		span.SetAttribute("llm.thinking.length", len(resp.Thinking))
-		span.AddEvent("llm.thinking", map[string]interface{}{
-			"content": resp.Thinking,
-		})
 	}
 
 	// Record success event
@@ -258,6 +306,9 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	if !ok {
 		return nil, fmt.Errorf("provider %s does not support streaming", p.provider.Name())
 	}
+	if p.passthrough {
+		return streamingProvider.ChatStream(ctx, messages, tools, tokenCallback)
+	}
 
 	// Start span — propagate context so the streaming span is a proper child
 	ctx, span := p.tracer.StartSpan(ctx, observability.SpanLLMCompletion)
@@ -289,10 +340,7 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 		span.SetAttribute("llm.tools.names", toolNames)
 	}
 
-	// Last user message — maps to gen_ai.prompt → Opik input column.
-	if preview := lastUserMessagePreview(messages); preview != "" {
-		span.SetAttribute("message.preview", preview)
-	}
+	setRequestPreviews(span, messages)
 
 	// Record event: streaming started
 	span.AddEvent("stream.started", map[string]interface{}{
@@ -369,6 +417,10 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 
 	// Capture usage metrics
 	span.SetAttribute("llm.tokens.input", resp.Usage.InputTokens)
+	// types.Usage keeps the cache buckets out of InputTokens (a client that
+	// parses no cache fields reports none, and its InputTokens is the whole
+	// prompt), so the exporter adds the buckets set below once.
+	span.SetAttribute(observability.AttrLLMTokensInputIncludesCache, false)
 	span.SetAttribute("llm.tokens.output", resp.Usage.OutputTokens)
 	span.SetAttribute("llm.tokens.total", resp.Usage.TotalTokens)
 	span.SetAttribute("llm.cost.usd", resp.Usage.CostUSD)
@@ -420,20 +472,13 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 		span.SetAttribute("llm.tool_calls.names", toolCallNames)
 	}
 
-	// Bounded response preview — maps to gen_ai.completion → Opik output column.
-	if preview := truncatePreview(resp.Content); preview != "" {
-		span.SetAttribute("response.preview", preview)
-	}
+	setResponsePreviews(span, resp)
 
 	// Capture content length (for analysis)
 	span.SetAttribute("llm.content.length", len(resp.Content))
 
-	// Capture thinking content if present (extended thinking models like Claude)
 	if resp.Thinking != "" {
 		span.SetAttribute("llm.thinking.length", len(resp.Thinking))
-		span.AddEvent("llm.thinking", map[string]interface{}{
-			"content": resp.Thinking,
-		})
 	}
 
 	// Record success event
@@ -505,15 +550,53 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	return resp, nil
 }
 
-const maxPreviewRunes = 200
+const maxPreviewRunes = observability.DefaultMaxContentLength
 
-// truncatePreview bounds content exported to observability backends.
+// redactPreview builds every content preview on LLM spans. Tests replace it
+// to count preview work.
+var redactPreview = observability.RedactPreview //nolint:gochecknoglobals
+
+// truncatePreview redacts credentials and PII before bounding content exported
+// to observability backends, so sensitive values crossing the truncation edge
+// do not leak fragments.
 func truncatePreview(content string) string {
-	runes := []rune(content)
-	if len(runes) <= maxPreviewRunes {
-		return content
+	return redactPreview(content)
+}
+
+// setRequestPreviews records the last user message as message.preview, which
+// maps to gen_ai.prompt (the Opik input column).
+//
+// Nothing is built for a span that is not exported. A preview is redacted
+// before it is bounded, which runs every credential and PII pattern over up
+// to observability.RedactionWindowRunes runes; the truncation it replaced only
+// counted runes. Every LLM call goes through this wrapper, also when tracing
+// is off (NoOpTracer), so the unguarded call would add that cost to each call
+// for text that is then dropped.
+func setRequestPreviews(span *observability.Span, messages []llmtypes.Message) {
+	if !span.IsRecording() {
+		return
 	}
-	return string(runes[:maxPreviewRunes]) + "…"
+	if preview := lastUserMessagePreview(messages); preview != "" {
+		span.SetAttribute("message.preview", preview)
+	}
+}
+
+// setResponsePreviews records the response text as response.preview, which
+// maps to gen_ai.completion (the Opik output column), and the thinking text of
+// extended-thinking models as the llm.thinking event. Nothing is built for a
+// span that is not exported (see setRequestPreviews).
+func setResponsePreviews(span *observability.Span, resp *llmtypes.LLMResponse) {
+	if !span.IsRecording() || resp == nil {
+		return
+	}
+	if preview := truncatePreview(resp.Content); preview != "" {
+		span.SetAttribute("response.preview", preview)
+	}
+	if resp.Thinking != "" {
+		span.AddEvent("llm.thinking", map[string]interface{}{
+			"content": truncatePreview(resp.Thinking),
+		})
+	}
 }
 
 // lastUserMessagePreview returns a bounded preview of the last user message.
@@ -543,6 +626,38 @@ var _ llmtypes.LLMProvider = (*InstrumentedProvider)(nil)
 
 // Ensure InstrumentedProvider implements StreamingLLMProvider interface
 var _ llmtypes.StreamingLLMProvider = (*InstrumentedProvider)(nil)
+
+// MaxTokens forwards the max_tokens the wrapped provider sends on each request
+// (llmtypes.MaxTokensReporter), so an agent whose client is instrumented fits
+// a step in flight against the same figure. 0 when the wrapped provider does
+// not report it (the agent then uses its configured figure).
+func (p *InstrumentedProvider) MaxTokens() int {
+	if r, ok := p.provider.(llmtypes.MaxTokensReporter); ok {
+		return r.MaxTokens()
+	}
+	return 0
+}
+
+// ThinkingOffWhenSuppressed forwards the wrapped provider's answer
+// (llmtypes.ThinkingSuppressionReporter), or false when it does not report
+// it, so an instrumented client is traced as the client it wraps.
+func (p *InstrumentedProvider) ThinkingOffWhenSuppressed() bool {
+	if r, ok := p.provider.(llmtypes.ThinkingSuppressionReporter); ok {
+		return r.ThinkingOffWhenSuppressed()
+	}
+	return false
+}
+
+// ThinkingForm forwards the wrapped provider's thinking form
+// (llmtypes.ThinkingSuppressionReporter), or llmtypes.ThinkingFormUnknown
+// when it does not report it, so an instrumented client is traced as the
+// client it wraps.
+func (p *InstrumentedProvider) ThinkingForm() string {
+	if r, ok := p.provider.(llmtypes.ThinkingSuppressionReporter); ok {
+		return r.ThinkingForm()
+	}
+	return llmtypes.ThinkingFormUnknown
+}
 
 // SchedulerScope forwards the wrapped provider's quota-boundary scope so
 // slot scheduling keys grants to the same scope its capacity telemetry

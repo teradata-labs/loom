@@ -976,6 +976,65 @@ func TestClient_ConvertMessages_EmptyToolCallIDsPairByPosition(t *testing.T) {
 	assert.Empty(t, converted[3].ToolCallID)
 }
 
+// TestClient_ConvertMessages_EmptyIDResultTakesOnlyAnEmptyIDCall pins the
+// pairing rule for a batch that mixes calls with and without an id: a result
+// with no id answers the next call with no id, never a call that has one.
+func TestClient_ConvertMessages_EmptyIDResultTakesOnlyAnEmptyIDCall(t *testing.T) {
+	tests := []struct {
+		name     string
+		messages []llmtypes.Message
+		want     []string // tool_name of each tool message, in order
+	}{
+		{
+			name: "a call with an id, then a call without one",
+			messages: []llmtypes.Message{
+				{Role: "assistant", ToolCalls: []llmtypes.ToolCall{
+					{ID: "call_1", Name: "get_weather"},
+					{ID: "", Name: "get_time"},
+				}},
+				{Role: "tool", ToolUseID: "call_1", Content: "sunny"},
+				{Role: "tool", Content: "noon"},
+			},
+			want: []string{"get_weather", "get_time"},
+		},
+		{
+			name: "the result without an id comes first",
+			messages: []llmtypes.Message{
+				{Role: "assistant", ToolCalls: []llmtypes.ToolCall{
+					{ID: "call_1", Name: "get_weather"},
+					{ID: "", Name: "get_time"},
+				}},
+				{Role: "tool", Content: "noon"},
+				{Role: "tool", ToolUseID: "call_1", Content: "sunny"},
+			},
+			want: []string{"get_time", "get_weather"},
+		},
+		{
+			name: "only a call with an id: a result without one names no tool",
+			messages: []llmtypes.Message{
+				{Role: "assistant", ToolCalls: []llmtypes.ToolCall{
+					{ID: "call_1", Name: "get_weather"},
+				}},
+				{Role: "tool", Content: "stray"},
+				{Role: "tool", ToolUseID: "call_1", Content: "sunny"},
+			},
+			want: []string{"", "get_weather"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := NewClient(Config{ToolMode: ToolModeNative})
+			var got []string
+			for _, m := range client.convertMessages(tt.messages, true) {
+				if m.Role == "tool" {
+					got = append(got, m.ToolName)
+				}
+			}
+			assert.Equal(t, tt.want, got, "each result names the call it answers")
+		})
+	}
+}
+
 func TestClient_SupportsNativeTools_ExplicitModes(t *testing.T) {
 	client := NewClient(Config{Model: "unknown-model", ToolMode: ToolModeNative})
 	d := client.resolveToolMode(context.Background())

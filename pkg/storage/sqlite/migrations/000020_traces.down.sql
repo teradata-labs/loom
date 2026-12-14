@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS trace_imports;
+DROP TABLE IF EXISTS traces;
+DROP TABLE IF EXISTS trace_spans;

@@ -20,6 +20,7 @@ package judges
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	llmjudge "github.com/teradata-labs/loom/pkg/evals/judges/llm"
+	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -114,6 +116,9 @@ func NewLLMJudge(llmProvider types.LLMProvider, config *loomv1.JudgeConfig, trac
 
 	if effectiveProvider == nil {
 		return nil, fmt.Errorf("LLM provider required: no fallback provider and no llm_config in judge config")
+	}
+	if tracer != nil {
+		effectiveProvider = llm.NewInstrumentedProvider(effectiveProvider, tracer)
 	}
 
 	// Phase 8: Validate custom dimension configuration
@@ -317,11 +322,13 @@ func (h *LLMJudge) convertVerdictToResult(verdict *llmjudge.Verdict, evalCtx *lo
 	}
 }
 
-// AgentJudge uses a Loom agent as a judge.
-// This allows agents to evaluate other agents, enabling meta-evaluation.
+// ErrAgentJudgeUnavailable means no evaluation took place. A missing
+// verdict must never contribute to a score or a pass rate.
+var ErrAgentJudgeUnavailable = errors.New("agent-based evaluation is not implemented")
+
+// AgentJudge retains the agent judge configuration API until execution is available.
 type AgentJudge struct {
 	id     string
-	agent  *agent.Agent
 	config *loomv1.JudgeConfig
 	tracer observability.Tracer
 }
@@ -362,7 +369,6 @@ func NewAgentJudge(agent *agent.Agent, config *loomv1.JudgeConfig, tracer observ
 
 	return &AgentJudge{
 		id:     id,
-		agent:  agent,
 		config: config,
 		tracer: tracer,
 	}, nil
@@ -409,72 +415,18 @@ func (a *AgentJudge) Config() *loomv1.JudgeConfig {
 	return a.config
 }
 
-// Evaluate performs the evaluation using the agent
-func (a *AgentJudge) Evaluate(ctx context.Context, evalCtx *loomv1.EvaluationContext) (*loomv1.JudgeResult, error) {
-	// Start tracing
+// Evaluate returns no verdict until the agent can produce a real evaluation.
+// The orchestrator excludes failed evaluations from aggregation.
+func (a *AgentJudge) Evaluate(ctx context.Context, _ *loomv1.EvaluationContext) (*loomv1.JudgeResult, error) {
 	_, span := a.tracer.StartSpan(ctx, observability.SpanJudgeEvaluation)
 	defer a.tracer.EndSpan(span)
-
 	if span != nil {
 		span.SetAttribute("judge.name", a.Name())
 		span.SetAttribute("judge.id", a.ID())
 		span.SetAttribute("judge.type", "agent")
+		span.RecordError(ErrAgentJudgeUnavailable)
 	}
-
-	startTime := time.Now()
-
-	// Build evaluation prompt for agent
-	evaluationPrompt := a.buildEvaluationPrompt(evalCtx)
-
-	// Execute agent (this would use agent.Process() method in real implementation)
-	// For now, return a placeholder result
-	// TODO: Implement agent execution once agent package is integrated
-
-	result := &loomv1.JudgeResult{
-		JudgeId:         a.ID(),
-		JudgeName:       a.Name(),
-		JudgeModel:      "agent-judge",
-		Criteria:        a.Criteria(),
-		OverallScore:    80.0, // Placeholder
-		Verdict:         "PASS",
-		Reasoning:       "Agent-based evaluation not yet fully implemented",
-		ExecutionTimeMs: time.Since(startTime).Milliseconds(),
-		JudgedAt:        timestamppb.Now(),
-		Error:           "", // Empty string for now, will be populated when agent execution is implemented
-	}
-
-	_ = evaluationPrompt // Suppress unused variable warning
-
-	return result, nil
-}
-
-// buildEvaluationPrompt builds the evaluation prompt for the agent
-func (a *AgentJudge) buildEvaluationPrompt(evalCtx *loomv1.EvaluationContext) string {
-	return fmt.Sprintf(`Evaluate this agent output:
-
-Prompt: %s
-Response: %s
-Pattern Used: %s
-Tools Used: %v
-Cost: $%.4f
-Latency: %dms
-
-Criteria: %s
-
-Provide a structured evaluation with:
-1. Overall score (0-100)
-2. Verdict (PASS/FAIL/PARTIAL)
-3. Reasoning
-4. Specific issues (if any)
-5. Suggestions for improvement`,
-		evalCtx.Prompt,
-		evalCtx.Response,
-		evalCtx.PatternUsed,
-		evalCtx.ToolsUsed,
-		evalCtx.CostUsd,
-		evalCtx.LatencyMs,
-		a.config.Criteria,
-	)
+	return nil, ErrAgentJudgeUnavailable
 }
 
 // validateCustomDimensions validates custom dimension configuration (Phase 8).

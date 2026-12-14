@@ -204,6 +204,7 @@ func (t *EmbeddedTracer) StartSpan(ctx context.Context, name string, opts ...Spa
 	if parent := SpanFromContext(ctx); parent != nil {
 		span.TraceID = parent.TraceID
 		span.ParentID = parent.SpanID
+		inheritParentSessionID(span, parent)
 		// Inherit resource attributes from parent when child has none set
 		if len(parent.ResourceAttributes) > 0 && len(span.ResourceAttributes) == 0 {
 			span.ResourceAttributes = make(map[string]string, len(parent.ResourceAttributes))
@@ -308,8 +309,17 @@ func (t *EmbeddedTracer) spanToEvalRun(span *Span) *storage.EvalRun {
 		tokenCount = tokens
 	}
 
-	// Serialize configuration
-	configJSON, _ := json.Marshal(span.Attributes)
+	// Keep the hierarchy and precise timing alongside attributes so persisted
+	// spans can be reconstructed without the live tracer's in-memory state.
+	config := make(map[string]interface{}, len(span.Attributes)+1)
+	for key, value := range span.Attributes {
+		config[key] = value
+	}
+	config["loom.span"] = map[string]interface{}{
+		"trace_id": span.TraceID, "span_id": span.SpanID, "parent_id": span.ParentID,
+		"name": span.Name, "start_time": span.StartTime, "end_time": span.EndTime,
+	}
+	configJSON, _ := json.Marshal(config)
 
 	return &storage.EvalRun{
 		ID:                span.SpanID,

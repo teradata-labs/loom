@@ -368,8 +368,8 @@ func TestGetTrace(t *testing.T) {
 						},
 					},
 				}
-				server.traceStoreLocal.AddSpan(rootSpan)
-				server.traceStoreLocal.AddSpan(childSpan)
+				server.traceStoreLocal.AddSpan("", rootSpan)
+				server.traceStoreLocal.AddSpan("", childSpan)
 			}
 
 			req := &loomv1.GetTraceRequest{
@@ -419,7 +419,7 @@ func TestGetTrace(t *testing.T) {
 			assert.Equal(t, "token.received", childProto.Events[0].Name)
 
 			// Verify total duration is calculated
-			assert.True(t, resp.TotalDurationMs > 0)
+			assert.True(t, resp.GetTotalDurationMs() > 0)
 		})
 	}
 }
@@ -443,7 +443,7 @@ func TestGetTrace_SpanConversion(t *testing.T) {
 			"numeric":       42,
 		},
 	}
-	server.traceStoreLocal.AddSpan(errorSpan)
+	server.traceStoreLocal.AddSpan("", errorSpan)
 
 	resp, err := server.GetTrace(ctx, &loomv1.GetTraceRequest{TraceId: "trace-err"})
 	require.NoError(t, err)
@@ -455,9 +455,9 @@ func TestGetTrace_SpanConversion(t *testing.T) {
 	assert.Equal(t, "connection refused", span.Attributes["error.message"])
 	assert.Equal(t, "web_search", span.Attributes["tool.name"])
 	assert.Equal(t, "42", span.Attributes["numeric"]) // interface{} -> fmt.Sprintf("%v", ...)
-	assert.True(t, span.DurationUs > 0)
+	assert.True(t, span.GetDurationUs() > 0)
 	assert.True(t, span.StartTimeUs > 0)
-	assert.True(t, span.EndTimeUs > 0)
+	assert.True(t, span.GetEndTimeUs() > 0)
 }
 
 func TestGetTrace_ConcurrentAccess(t *testing.T) {
@@ -476,7 +476,7 @@ func TestGetTrace_ConcurrentAccess(t *testing.T) {
 			Status:     observability.Status{Code: observability.StatusOK},
 			Attributes: map[string]interface{}{},
 		}
-		server.traceStoreLocal.AddSpan(span)
+		server.traceStoreLocal.AddSpan("", span)
 	}
 
 	// Read concurrently
@@ -508,7 +508,7 @@ func TestTraceStore_AddAndGet(t *testing.T) {
 			observability.AttrSessionID: "session-1",
 		},
 	}
-	store.AddSpan(span)
+	store.AddSpan("", span)
 
 	stored := store.GetTrace("trace-1")
 	require.NotNil(t, stored)
@@ -519,7 +519,7 @@ func TestTraceStore_AddAndGet(t *testing.T) {
 
 func TestTraceStore_NilSpan(t *testing.T) {
 	store := newTraceStore(1 * time.Hour)
-	store.AddSpan(nil) // Should not panic
+	store.AddSpan("", nil) // Should not panic
 
 	stored := store.GetTrace("any-id")
 	assert.Nil(t, stored)
@@ -535,7 +535,7 @@ func TestTraceStore_MultipleSpansSameTrace(t *testing.T) {
 			Name:       "operation",
 			Attributes: map[string]interface{}{},
 		}
-		store.AddSpan(span)
+		store.AddSpan("", span)
 	}
 
 	stored := store.GetTrace("shared-trace")
@@ -551,7 +551,7 @@ func TestTraceStore_EvictExpired(t *testing.T) {
 		SpanID:     "span-old",
 		Attributes: map[string]interface{}{},
 	}
-	store.AddSpan(span)
+	store.AddSpan("", span)
 
 	// Wait for expiry
 	time.Sleep(100 * time.Millisecond)
@@ -571,7 +571,7 @@ func TestTraceStore_EvictExpired_KeepRecent(t *testing.T) {
 		SpanID:     "span-recent",
 		Attributes: map[string]interface{}{},
 	}
-	store.AddSpan(span)
+	store.AddSpan("", span)
 
 	evicted := store.EvictExpired()
 	assert.Equal(t, 0, evicted)
@@ -595,7 +595,7 @@ func TestTraceStore_ConcurrentReadWrite(t *testing.T) {
 				SpanID:     "span-" + string(rune('A'+idx)),
 				Attributes: map[string]interface{}{},
 			}
-			store.AddSpan(span)
+			store.AddSpan("", span)
 		}(i)
 	}
 
@@ -1084,10 +1084,10 @@ func TestConvertSpanToProto_FullSpan(t *testing.T) {
 	assert.Equal(t, "parent-span", proto.ParentId)
 	assert.Equal(t, "llm.completion", proto.Name)
 	assert.Equal(t, "ok", proto.Status)
-	assert.True(t, proto.DurationUs > 0)
+	assert.True(t, proto.GetDurationUs() > 0)
 	assert.True(t, proto.StartTimeUs > 0)
-	assert.True(t, proto.EndTimeUs > 0)
-	assert.True(t, proto.EndTimeUs > proto.StartTimeUs)
+	assert.True(t, proto.GetEndTimeUs() > 0)
+	assert.True(t, proto.GetEndTimeUs() > proto.StartTimeUs)
 
 	// Check attributes were converted to strings
 	assert.Equal(t, "claude-3", proto.Attributes["llm.model"])

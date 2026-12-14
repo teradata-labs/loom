@@ -403,3 +403,38 @@ func TestNewMigrator_NilTracer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, latestMigrationVersion(t), version, "migration should succeed with nil tracer fallback")
 }
+
+func TestMigrateUp_IntegratesFeedAfterTrajectories(t *testing.T) {
+	for _, existingFeedVersion := range []int{0, 15, 16} {
+		t.Run(strconv.Itoa(existingFeedVersion), func(t *testing.T) {
+			db := newTestDB(t)
+			ctx := context.Background()
+			baseline, err := NewMigrator(db, nil)
+			require.NoError(t, err)
+			var migrations []Migration
+			for _, migration := range baseline.migrations {
+				if migration.Version >= 15 && migration.Version <= 17 && migration.Version > existingFeedVersion {
+					continue
+				}
+				migrations = append(migrations, migration)
+			}
+			baseline.migrations = migrations
+			require.NoError(t, baseline.MigrateUp(ctx))
+			_, err = db.Exec("INSERT INTO trajectory_runtime(singleton,instance_id) VALUES(1,'preserved-runtime')")
+			require.NoError(t, err)
+			integrated, err := NewMigrator(db, nil)
+			require.NoError(t, err)
+			require.NoError(t, integrated.MigrateUp(ctx))
+			require.NoError(t, integrated.MigrateUp(ctx), "restart must be idempotent")
+			for _, table := range []string{"feed_events", "feed_evidence", "feed_project_acl", "feed_projects", "feed_metadata"} {
+				require.True(t, tableExists(t, db, table), table)
+			}
+			var runtime string
+			require.NoError(t, db.QueryRow("SELECT instance_id FROM trajectory_runtime WHERE singleton=1").Scan(&runtime))
+			require.Equal(t, "preserved-runtime", runtime)
+			var applied int
+			require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE version BETWEEN 15 AND 18").Scan(&applied))
+			require.Equal(t, 4, applied)
+		})
+	}
+}

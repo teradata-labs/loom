@@ -23,6 +23,7 @@ Salience-driven graph-backed episodic memory for persistent, cross-session agent
   - [FTS5 Search](#fts5-search)
   - [Agent Tool](#agent-tool)
   - [Context Injection](#context-injection)
+  - [Tool-Cadence Extraction](#tool-cadence-extraction)
 - [Key Interactions](#key-interactions)
   - [Remember Flow](#remember-flow)
   - [Recall Flow](#recall-flow)
@@ -372,7 +373,7 @@ Uses multiplicative combination (`CombineScores` in `pkg/memory/salience.go:122`
 1. Extract topic from the most recent user message (truncated to 200 chars)
 2. Query `ContextFor()` on the agent's own entity name, using topic as search filter
 3. Format result via `EntityRecall.Format()` into structured text
-4. Return the note `[Graph Memory Context]\n{formatted_recall}`. The turn's first LLM call sends it as a `<system-reminder>` user message after the user message, and every later call of the turn, the synthesis call included, sends it at that same position (`SegmentedMemory.PinTurnNotes`). Soft reminders and the tool-change note are pinned the same way, after the rows of the call that first sent them. A status reminder whose text changes from call to call (the tool and turn budget reminders, the context relief warning) is sent once per turn with the first call's figures, since a later call can't replace it; event notes (a repeat-call hint, a tool-set delta) are sent on every call that carries one, except a resend after a refusal, which adds no row and repeats none of them (`TurnReminder` in `pkg/agent/context_compilation.go`). It is never added to the stored session, so it is not persisted and a resumed turn recalls again. When the next turn starts, the turn's reminders are no longer compiled.
+4. Return the note `[Graph Memory Context]\n{formatted_recall}`. The turn's first LLM call sends it as a `<system-reminder>` user message after the user message, and every later call of the turn, the synthesis call included, sends it at that same position (`SegmentedMemory.PinTurnNotes`). Soft reminders and the tool-change note are pinned the same way, after the rows of the call that first sent them. A status reminder whose text changes from call to call (the tool and turn budget reminders) is sent once per turn with the first call's figures, since a later call can't replace it; event notes (a repeat-call hint, a tool-set delta) are sent on every call that carries one, except a resend after a refusal, which adds no row and repeats none of them (`TurnReminder` in `pkg/agent/context_compilation.go`). It is never added to the stored session, so it is not persisted and a resumed turn recalls again. When the next turn starts, the turn's reminders are no longer compiled.
 
    The reminder stays in place for the whole turn because of preserved thinking (https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): a thinking block stays valid only while everything sent before it is unchanged, and removing a text block from an earlier user turn invalidates the thinking blocks after it. A reminder appended to the end of each call and dropped on the next would do that on the second call of every tool turn, which is a 400 `invalid_request_error` for accounts created on or after 2026-08-31 on Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1. Pinned in place, the request only grows within a turn. The thinking fingerprint (`thinkingPrefix`) includes the pinned reminders, so a settled turn's thinking written after a reminder is left out once the reminder is gone.
 
@@ -400,6 +401,12 @@ Uses multiplicative combination (`CombineScores` in `pkg/memory/salience.go:122`
 
 **Implementation**: `pkg/agent/agent.go:graphMemoryNote()` (per-turn context)
 
+
+### Tool-Cadence Extraction
+
+When automatic graph extraction is enabled, each in-memory session counts its own tool executions across turns, excluding `graph_memory`. Reaching the cadence resets that session's count and starts extraction against its recent conversation. Extraction preserves the request's identity for row-level security and can outlive request cancellation, but remains bounded by its extraction timeout. The count is not persisted with session history.
+
+Extraction reads only the session instance that reached the cadence. It begins only if that instance is still registered under its ID when it starts: a session deleted before then is not extracted, and a session recreated under the same ID does not receive the extraction of its predecessor. Deleting a session after extraction has started does not cancel the in-flight extraction.
 
 ## Key Interactions
 

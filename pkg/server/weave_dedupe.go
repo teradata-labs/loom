@@ -99,7 +99,7 @@ func (e *weaveDedupeEntry) finish(resp *loomv1.WeaveResponse, err error) {
 // code — an %v-wrapped Internal, a mid-stream Send failure surfacing as
 // Unavailable — but a dead request context means the outcome was never
 // delivered and is not durable, whatever the error looks like.
-func (d *weaveDeduper) finishAndRelease(ctx context.Context, scopeKey string, entry *weaveDedupeEntry, resp *loomv1.WeaveResponse, err error) {
+func (d *weaveDeduper) finishAndRelease(ctx context.Context, scopeKey weaveDedupeKey, entry *weaveDedupeEntry, resp *loomv1.WeaveResponse, err error) {
 	if resp == nil && (isTransientOutcome(err) || ctx.Err() != nil) {
 		d.mu.Lock()
 		// Guard against releasing a successor entry that reused the key
@@ -132,6 +132,15 @@ func (d *weaveDeduper) finishAndRelease(ctx context.Context, scopeKey string, en
 // capacity failure or stale busy rejection, and clients can tell "retry later"
 // from a deterministic agent failure by status alone.
 func wrapAgentError(err error) error {
+	if errors.Is(err, agent.ErrProjectSessionConflict) || errors.Is(err, agent.ErrProjectSessionStoreMismatch) {
+		return status.Error(codes.FailedPrecondition, "project session authorization failed")
+	}
+	if errors.Is(err, agent.ErrProjectSessionNotFound) {
+		return status.Error(codes.NotFound, "project session not found")
+	}
+	if errors.Is(err, agent.ErrSessionNotFound) {
+		return status.Error(codes.NotFound, "session not found")
+	}
 	if errors.Is(err, context.Canceled) {
 		return status.Errorf(codes.Canceled, "agent execution canceled: %v", err)
 	}
@@ -143,6 +152,9 @@ func wrapAgentError(err error) error {
 	}
 	if isSessionLeaseError(err) {
 		return status.Errorf(codes.Aborted, "session is not available to this turn: %v", err)
+	}
+	if errors.Is(err, agent.ErrSessionNotLoaded) {
+		return status.Errorf(codes.Unavailable, "the store cannot load the session yet: %v", err)
 	}
 	switch llm.ClassifyProviderFailure(err) {
 	case llm.ProviderFailureThrottled:
@@ -191,12 +203,24 @@ func isTransientOutcome(err error) bool {
 // (caller identity, idempotency key), with bounded admission.
 type weaveDeduper struct {
 	mu        sync.Mutex
-	entries   map[string]*weaveDedupeEntry
+	entries   map[weaveDedupeKey]*weaveDedupeEntry
 	lastSweep time.Time
 }
 
+type weaveDedupeKey struct {
+	scope     string
+	storeID   string
+	sessionID string
+	scoped    bool
+}
+
+func weaveTurnDedupeKey(ctx context.Context, scope string) weaveDedupeKey {
+	record, scoped := agent.ProjectExecution(ctx)
+	return weaveDedupeKey{scope: scope, storeID: record.StoreID, sessionID: record.SessionID, scoped: scoped}
+}
+
 func newWeaveDeduper() *weaveDeduper {
-	return &weaveDeduper{entries: make(map[string]*weaveDedupeEntry), lastSweep: time.Now()}
+	return &weaveDeduper{entries: make(map[weaveDedupeKey]*weaveDedupeEntry), lastSweep: time.Now()}
 }
 
 // begin registers interest in a logical weave. admitted is false when the
@@ -204,8 +228,8 @@ func newWeaveDeduper() *weaveDeduper {
 // runs): the caller executes without dedupe — at-least-once, exactly as a
 // key-less request. isOwner is true for the first admitted arrival, which
 // must call finish exactly once; joiners wait on the returned entry.
-func (d *weaveDeduper) begin(scopeKey string) (entry *weaveDedupeEntry, isOwner, admitted bool) {
-	if len(scopeKey) > weaveDedupeMaxKeyLen {
+func (d *weaveDeduper) begin(scopeKey weaveDedupeKey) (entry *weaveDedupeEntry, isOwner, admitted bool) {
+	if len(scopeKey.scope)+len(scopeKey.storeID)+len(scopeKey.sessionID) > weaveDedupeMaxKeyLen {
 		return nil, false, false
 	}
 
@@ -256,14 +280,14 @@ func (d *weaveDeduper) sweepLocked(nowNano int64) {
 // closest to expiry; in-flight entries are never evicted (a joiner may be
 // waiting on them). The caller holds d.mu.
 func (d *weaveDeduper) evictOldestCompletedLocked() {
-	var oldestKey string
+	var oldestKey weaveDedupeKey
 	var oldestExp int64
 	for k, e := range d.entries {
 		if exp := e.expiresAtNano.Load(); exp != 0 && (oldestExp == 0 || exp < oldestExp) {
 			oldestKey, oldestExp = k, exp
 		}
 	}
-	if oldestKey != "" {
+	if oldestExp != 0 {
 		delete(d.entries, oldestKey)
 	}
 }
@@ -312,6 +336,7 @@ func completedProgressFromResponse(resp *loomv1.WeaveResponse) *loomv1.WeaveProg
 			Type:     "text",
 			DataJson: resp.Text,
 		},
+		TraceId:        resp.TraceId,
 		PartialContent: resp.Text,
 		ContextState:   resp.ContextState,
 		Cost:           resp.Cost,

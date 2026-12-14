@@ -17,11 +17,13 @@ package server
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/storage/postgres"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -55,55 +57,195 @@ type traceStore struct {
 	mu     sync.RWMutex
 	traces map[string]*storedTrace // trace ID -> stored trace
 	maxAge time.Duration           // Maximum age before traces are evicted
+	// pending holds spans of traces whose owned root has not been recorded
+	// yet. A request's child spans end before its root span, so they wait
+	// here until the root (recorded with the caller's identity) admits them.
+	// Spans of traces no request records are never exposed and expire.
+	pending      map[string]*pendingTrace
+	pendingSpans int
+	// onAdmit, when set, receives every span admitted to a trace with that
+	// trace's owner (the durable copy in the Loom database). Called without
+	// the store's lock held.
+	onAdmit func(ownerUserID string, spans []*observability.Span)
+}
+
+// setAdmitHook sets the hook that receives admitted spans.
+func (ts *traceStore) setAdmitHook(h func(string, []*observability.Span)) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.onAdmit = h
+}
+
+// Bounds on what the store holds, so a burst of spans cannot grow memory
+// without limit. Spans past a bound are dropped and counted.
+const (
+	maxSpansPerTrace      = 10000
+	maxPendingSpans       = 200000
+	pendingTraceMaxAge    = 10 * time.Minute
+	attrTraceSpansDropped = "loom.trace.spans_dropped"
+)
+
+type pendingSpan struct {
+	ownerUserID string
+	span        *observability.Span
+}
+
+type pendingTrace struct {
+	spans     []pendingSpan
+	createdAt time.Time
 }
 
 // storedTrace holds all spans associated with a single trace ID.
 type storedTrace struct {
 	ID        string
 	SessionID string
-	Spans     []*observability.Span
-	CreatedAt time.Time
+	// OwnerUserID is the caller identity of the request whose first span
+	// created the trace ("" when it was recorded without one). GetTrace
+	// returns the trace only to callers that ownerAccessibleBy admits.
+	OwnerUserID string
+	Spans       []*observability.Span
+	CreatedAt   time.Time
+	// Dropped counts spans not kept because the trace reached
+	// maxSpansPerTrace.
+	Dropped int
+	spanIDs map[string]struct{}
 }
 
 // newTraceStore creates a new trace store with the given maximum trace age.
 func newTraceStore(maxAge time.Duration) *traceStore {
 	return &traceStore{
-		traces: make(map[string]*storedTrace),
-		maxAge: maxAge,
+		traces:  make(map[string]*storedTrace),
+		maxAge:  maxAge,
+		pending: make(map[string]*pendingTrace),
 	}
 }
 
-// AddSpan stores a completed span, grouping it by trace ID.
-func (ts *traceStore) AddSpan(span *observability.Span) {
-	if span == nil {
+// append adds a copy of span unless the trace already holds that span ID,
+// and returns the stored copy (nil when nothing was added). Callers hold ts.mu.
+func (trace *storedTrace) append(span *observability.Span) *observability.Span {
+	if _, dup := trace.spanIDs[span.SpanID]; dup {
+		return nil
+	}
+	if len(trace.Spans) >= maxSpansPerTrace {
+		trace.Dropped++
+		return nil
+	}
+	trace.spanIDs[span.SpanID] = struct{}{}
+	snap := span.Snapshot()
+	trace.Spans = append(trace.Spans, snap)
+	return snap
+}
+
+// AddSpan stores a completed span owned by ownerUserID, grouping it by trace
+// ID. The first span of a trace fixes the trace's owner; a later span recorded
+// under a different identity is dropped, so one caller's content never joins
+// another caller's trace. Recording a span this way also admits the trace's
+// pending child spans that carry the same identity or none.
+func (ts *traceStore) AddSpan(ownerUserID string, span *observability.Span) {
+	if span == nil || span.TraceID == "" || span.SpanID == "" {
 		return
 	}
 
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	var admitted []*observability.Span
+	hook := ts.onAdmit
+	var owner string
+	defer func() {
+		ts.mu.Unlock()
+		if hook != nil && len(admitted) > 0 {
+			hook(owner, admitted)
+		}
+	}()
 
 	trace, exists := ts.traces[span.TraceID]
 	if !exists {
 		sessionID, _ := span.Attributes[observability.AttrSessionID].(string)
 		trace = &storedTrace{
-			ID:        span.TraceID,
-			SessionID: sessionID,
-			CreatedAt: time.Now(),
+			ID:          span.TraceID,
+			SessionID:   sessionID,
+			OwnerUserID: ownerUserID,
+			CreatedAt:   time.Now(),
+			spanIDs:     make(map[string]struct{}),
 		}
 		ts.traces[span.TraceID] = trace
+	} else if trace.OwnerUserID != ownerUserID {
+		return
 	}
-	trace.Spans = append(trace.Spans, span)
+	owner = trace.OwnerUserID
+	if snap := trace.append(span); snap != nil {
+		admitted = append(admitted, snap)
+	}
+	if p, ok := ts.pending[span.TraceID]; ok {
+		delete(ts.pending, span.TraceID)
+		ts.pendingSpans -= len(p.spans)
+		for _, ps := range p.spans {
+			if ps.ownerUserID == "" || ps.ownerUserID == trace.OwnerUserID {
+				if snap := trace.append(ps.span); snap != nil {
+					admitted = append(admitted, snap)
+				}
+			}
+		}
+	}
 }
 
-// GetTrace retrieves a stored trace by ID. Returns nil if not found.
+// AddChildSpan records a span reported by the tracer when it ended. A span
+// of a stored trace joins it when it carries the trace owner's identity or
+// none (work continuing a request after its root ended); a span of a trace
+// not stored yet waits until that trace's root is recorded through AddSpan.
+// A span under a different identity never joins a trace.
+func (ts *traceStore) AddChildSpan(ownerUserID string, span *observability.Span) {
+	if span == nil || span.TraceID == "" || span.SpanID == "" {
+		return
+	}
+
+	ts.mu.Lock()
+	var admitted *observability.Span
+	hook := ts.onAdmit
+	var owner string
+	defer func() {
+		ts.mu.Unlock()
+		if hook != nil && admitted != nil {
+			hook(owner, []*observability.Span{admitted})
+		}
+	}()
+
+	if trace, ok := ts.traces[span.TraceID]; ok {
+		if ownerUserID == "" || ownerUserID == trace.OwnerUserID {
+			owner = trace.OwnerUserID
+			admitted = trace.append(span)
+		}
+		return
+	}
+	p, ok := ts.pending[span.TraceID]
+	if !ok {
+		p = &pendingTrace{createdAt: time.Now()}
+		ts.pending[span.TraceID] = p
+	}
+	if len(p.spans) >= maxSpansPerTrace || ts.pendingSpans >= maxPendingSpans {
+		return
+	}
+	p.spans = append(p.spans, pendingSpan{ownerUserID: ownerUserID, span: span.Snapshot()})
+	ts.pendingSpans++
+}
+
+// GetTrace returns a consistent copy of a stored trace, or nil if not found.
+// The copy can be read without the store's lock while spans keep arriving.
 func (ts *traceStore) GetTrace(traceID string) *storedTrace {
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
 
-	return ts.traces[traceID]
+	trace := ts.traces[traceID]
+	if trace == nil {
+		return nil
+	}
+	snap := *trace
+	snap.Spans = append([]*observability.Span(nil), trace.Spans...)
+	snap.spanIDs = nil
+	return &snap
 }
 
-// EvictExpired removes traces older than maxAge. Should be called periodically.
+// EvictExpired removes traces older than maxAge and pending spans whose root
+// was never recorded. Should be called periodically.
 func (ts *traceStore) EvictExpired() int {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -114,6 +256,13 @@ func (ts *traceStore) EvictExpired() int {
 		if trace.CreatedAt.Before(cutoff) {
 			delete(ts.traces, id)
 			evicted++
+		}
+	}
+	pendingCutoff := time.Now().Add(-pendingTraceMaxAge)
+	for id, p := range ts.pending {
+		if p.createdAt.Before(pendingCutoff) {
+			ts.pendingSpans -= len(p.spans)
+			delete(ts.pending, id)
 		}
 	}
 	return evicted
@@ -207,7 +356,13 @@ func (s *MultiAgentServer) RegisterTool(ctx context.Context, req *loomv1.Registe
 // GetTrace retrieves a trace by ID from the server's local trace store.
 // The observability.Tracer interface does not support trace retrieval, so the server
 // maintains its own trace store. If no trace store is initialized, it returns
-// FailedPrecondition. If the trace is not found, it returns NotFound.
+// FailedPrecondition. If the trace is not found, or the caller may not read it,
+// it returns NotFound.
+//
+// A trace is readable by the callers that ownerAccessibleBy admits for its
+// owner, the same per-user rule the session RPCs apply. A foreign trace gets the
+// same NotFound as an unknown ID, so a caller cannot probe for other callers'
+// trace IDs.
 func (s *MultiAgentServer) GetTrace(ctx context.Context, req *loomv1.GetTraceRequest) (*loomv1.Trace, error) {
 	if s.logger != nil {
 		s.logger.Info("GetTrace RPC invoked",
@@ -233,9 +388,20 @@ func (s *MultiAgentServer) GetTrace(ctx context.Context, req *loomv1.GetTraceReq
 		return nil, status.Error(codes.FailedPrecondition, "trace store not initialized")
 	}
 
-	// Look up the trace
+	// Look up the trace; a foreign trace reads as not found. A trace no
+	// longer in memory (expired, from before a restart, or imported) is read
+	// from the Loom database under the same owner rule.
 	stored := traceStoreLcl.GetTrace(req.GetTraceId())
 	if stored == nil {
+		persisted, err := s.storedTraceFromDB(ctx, req.GetTraceId())
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "read trace %q: %v", req.GetTraceId(), err)
+		}
+		if persisted != nil {
+			return persisted, nil
+		}
+	}
+	if stored == nil || !s.ownerAccessibleBy(postgres.UserIDFromContext(ctx), stored.OwnerUserID) {
 		return nil, status.Errorf(codes.NotFound, "trace %q not found", req.GetTraceId())
 	}
 
@@ -259,8 +425,14 @@ func convertStoredTraceToProto(stored *storedTrace) *loomv1.Trace {
 	}
 
 	var totalDurationMs int64
+	durationKnown := len(stored.Spans) > 0
 
-	for _, span := range stored.Spans {
+	// Children are recorded as they end, before their parents; present the
+	// spans in start order (recording order breaks ties).
+	spans := append([]*observability.Span(nil), stored.Spans...)
+	sort.SliceStable(spans, func(i, j int) bool { return spans[i].StartTime.Before(spans[j].StartTime) })
+
+	for _, span := range spans {
 		protoSpan := convertSpanToProto(span)
 		trace.Spans = append(trace.Spans, protoSpan)
 
@@ -269,10 +441,22 @@ func convertStoredTraceToProto(stored *storedTrace) *loomv1.Trace {
 			trace.RootSpan = protoSpan
 		}
 
-		totalDurationMs += span.Duration.Milliseconds()
+		if !protoSpan.DurationUsRecorded {
+			durationKnown = false
+		} else {
+			totalDurationMs += span.Duration.Milliseconds()
+		}
 	}
 
-	trace.TotalDurationMs = totalDurationMs
+	if durationKnown {
+		trace.TotalDurationMs, trace.TotalDurationMsRecorded = totalDurationMs, true
+	}
+	if stored.Dropped > 0 && trace.RootSpan != nil {
+		if trace.RootSpan.Attributes == nil {
+			trace.RootSpan.Attributes = map[string]string{}
+		}
+		trace.RootSpan.Attributes[attrTraceSpansDropped] = fmt.Sprintf("%d", stored.Dropped)
+	}
 
 	return trace
 }
@@ -284,9 +468,17 @@ func convertSpanToProto(span *observability.Span) *loomv1.Span {
 		ParentId:    span.ParentID,
 		Name:        span.Name,
 		StartTimeUs: span.StartTime.UnixMicro(),
-		EndTimeUs:   span.EndTime.UnixMicro(),
-		DurationUs:  span.Duration.Microseconds(),
 		Status:      span.Status.Code.String(),
+	}
+
+	if !span.EndTime.IsZero() {
+		endTimeUs := span.EndTime.UnixMicro()
+		protoSpan.EndTimeUs, protoSpan.EndTimeUsRecorded = endTimeUs, true
+	}
+	// A zero duration is known only when both recorded timestamps coincide.
+	if span.Duration != 0 || (!span.StartTime.IsZero() && !span.EndTime.IsZero() && span.StartTime.Equal(span.EndTime)) {
+		durationUs := span.Duration.Microseconds()
+		protoSpan.DurationUs, protoSpan.DurationUsRecorded = durationUs, true
 	}
 
 	// Convert attributes (interface{} -> string)
@@ -300,8 +492,11 @@ func convertSpanToProto(span *observability.Span) *loomv1.Span {
 	// Convert events
 	for _, event := range span.Events {
 		protoEvent := &loomv1.SpanEvent{
-			Name:        event.Name,
-			TimestampUs: event.Timestamp.UnixMicro(),
+			Name: event.Name,
+		}
+		if !event.Timestamp.IsZero() {
+			timestampUs := event.Timestamp.UnixMicro()
+			protoEvent.TimestampUs, protoEvent.TimestampUsRecorded = timestampUs, true
 		}
 		if len(event.Attributes) > 0 {
 			protoEvent.Attributes = make(map[string]string, len(event.Attributes))
@@ -315,9 +510,20 @@ func convertSpanToProto(span *observability.Span) *loomv1.Span {
 	return protoSpan
 }
 
-// RecordTraceSpan records a completed span in the server's local trace store.
-// Call this after ending a span to make it available via the GetTrace RPC.
+// RecordTraceSpan records a completed span in the server's local trace store
+// with no owner. Such a trace follows the rule for an unowned session: every
+// caller can read it in single-tenant mode, and no caller can read it when
+// ownership is enforced. Use RecordTraceSpanContext to record the caller as
+// the trace's owner.
 func (s *MultiAgentServer) RecordTraceSpan(span *observability.Span) {
+	s.RecordTraceSpanContext(context.Background(), span)
+}
+
+// RecordTraceSpanContext records a completed span in the server's local trace
+// store, owned by the caller identity in ctx (postgres.UserIDFromContext). Call
+// it after ending a span, with the request's context, to make the span
+// available via the GetTrace RPC to that caller.
+func (s *MultiAgentServer) RecordTraceSpanContext(ctx context.Context, span *observability.Span) {
 	s.mu.RLock()
 	traceStoreLcl := s.traceStoreLocal
 	s.mu.RUnlock()
@@ -326,7 +532,31 @@ func (s *MultiAgentServer) RecordTraceSpan(span *observability.Span) {
 		return
 	}
 
-	traceStoreLcl.AddSpan(span)
+	// An early rejection (occurred_at or replay override refused) can end the
+	// span with a nil context; record it as an unowned trace instead of
+	// panicking in UserIDFromContext.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	traceStoreLcl.AddSpan(postgres.UserIDFromContext(ctx), span)
+}
+
+// SpanEnded implements observability.SpanSink: every span the process's
+// tracer ends is offered to the local trace store with the caller identity
+// of the context it was started in. Only spans of traces a request records
+// (see RecordTraceSpanContext) become visible through GetTrace.
+func (s *MultiAgentServer) SpanEnded(ctx context.Context, span *observability.Span) {
+	s.mu.RLock()
+	traceStoreLcl := s.traceStoreLocal
+	s.mu.RUnlock()
+
+	if traceStoreLcl == nil || span == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	traceStoreLcl.AddChildSpan(postgres.UserIDFromContext(ctx), span)
 }
 
 // SetTraceStore initializes the server's local trace store for GetTrace RPC support.
@@ -335,6 +565,7 @@ func (s *MultiAgentServer) SetTraceStore(maxAge time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.traceStoreLocal = newTraceStore(maxAge)
+	s.traceStoreLocal.onAdmit = s.admitHookLocked()
 }
 
 // RequestToolPermission requests user permission before executing a tool.

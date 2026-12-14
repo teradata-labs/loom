@@ -31,6 +31,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/task"
 	"github.com/teradata-labs/loom/pkg/types"
+	"go.uber.org/zap"
 )
 
 // validSQLIdentifier matches only safe SQL identifiers (alphanumeric and underscores).
@@ -82,6 +83,21 @@ func (s *SessionStore) ownsSession(ctx context.Context, sessionID string) (bool,
 		return false, err
 	}
 	return true, nil
+}
+
+// CallerOwnsSession reports whether the context identity owns a session row
+// with this id. The server asks it after a LoadSession that failed
+// (MultiAgentServer.findSessionOwner), to tell the caller's own unreadable
+// session, which is retried, from a session that is missing or another
+// user's, which is not found. The query is scoped to the caller and reads no
+// session data (ownsSession), so the answer never depends on what another
+// user's row holds, and a true result is proof of the caller's own ownership.
+func (s *SessionStore) CallerOwnsSession(ctx context.Context, sessionID string) (bool, error) {
+	owned, err := s.ownsSession(ctx, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("session ownership check: %w", err)
+	}
+	return owned, nil
 }
 
 // requireOwnedSession is ownsSession for write paths: the not-owned case is
@@ -549,6 +565,18 @@ func (s *SessionStore) initSchema() error {
 
 // SaveSession persists a session to the database.
 func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error {
+	_, err := s.saveSession(ctx, session, false)
+	return err
+}
+
+// CreateSessionIfAbsent inserts session's row when no row has its id and
+// leaves an existing row unchanged (AtomicSessionCreator, SessionRowCreator).
+// It reports whether it inserted.
+func (s *SessionStore) CreateSessionIfAbsent(ctx context.Context, session *Session) (bool, error) {
+	return s.saveSession(ctx, session, true)
+}
+
+func (s *SessionStore) saveSession(ctx context.Context, session *Session, createOnly bool) (bool, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "session_store.save_session")
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("session_id", session.ID)
@@ -559,7 +587,7 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 	if err != nil {
 		s.mu.Unlock()
 		span.RecordError(err)
-		return fmt.Errorf("failed to marshal context: %w", err)
+		return false, fmt.Errorf("failed to marshal context: %w", err)
 	}
 
 	// The upsert is ownership-guarded: a conflicting row belonging to a
@@ -578,6 +606,13 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 			total_tokens = excluded.total_tokens
 		WHERE sessions.user_id = excluded.user_id
 	`
+	if createOnly {
+		query = `
+			INSERT INTO sessions (id, name, agent_id, parent_session_id, context_json, created_at, updated_at, total_cost_usd, total_tokens, user_id, incarnation)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO NOTHING
+		`
+	}
 
 	// Handle NULL for empty optional fields (SQLite compatibility)
 	var sessionName, agentID, parentSessionID interface{}
@@ -602,7 +637,7 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 		owner = types.DefaultUserID
 	}
 
-	_, err = s.db.ExecContext(ctx, query,
+	result, err := s.db.ExecContext(ctx, query,
 		session.ID,
 		sessionName,
 		agentID,
@@ -619,7 +654,17 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 
 	if err != nil {
 		span.RecordError(err)
-		return fmt.Errorf("failed to save session: %w", err)
+		return false, fmt.Errorf("failed to save session: %w", err)
+	}
+	if createOnly {
+		n, err := result.RowsAffected()
+		if err != nil {
+			span.RecordError(err)
+			return false, fmt.Errorf("check session creation: %w", err)
+		}
+		if n == 0 {
+			return false, nil
+		}
 	}
 
 	if err := artifacts.SyncSessionArtifactMetadata(ctx, session); err != nil {
@@ -629,8 +674,10 @@ func (s *SessionStore) SaveSession(ctx context.Context, session *Session) error 
 
 	span.SetAttribute("cost_usd", fmt.Sprintf("%.4f", session.TotalCostUSD))
 	span.SetAttribute("total_tokens", fmt.Sprintf("%d", session.TotalTokens))
-	return nil
+	return true, nil
 }
+
+var _ SessionRowCreator = (*SessionStore)(nil)
 
 // LoadSession loads a session from the database.
 func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Session, error) {
@@ -683,7 +730,7 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Sess
 
 	if err == sql.ErrNoRows {
 		span.SetAttribute("found", "false")
-		return nil, fmt.Errorf("session not found: %s", sessionID)
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	}
 	if err != nil {
 		span.RecordError(err)
@@ -712,12 +759,63 @@ func (s *SessionStore) LoadSession(ctx context.Context, sessionID string) (*Sess
 	return &session, nil
 }
 
+// LookupSessionLineage reads parent links without loading session contents.
+func (s *SessionStore) LookupSessionLineage(ctx context.Context, sessionIDs []string) (map[string]SessionLineageRecord, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "session_store.lookup_session_lineage")
+	defer s.tracer.EndSpan(span)
+	result := make(map[string]SessionLineageRecord)
+	if len(sessionIDs) == 0 {
+		return result, nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	args := make([]interface{}, 0, len(sessionIDs)+1)
+	args = append(args, storeUserID(ctx))
+	for _, id := range sessionIDs {
+		args = append(args, id)
+	}
+	query := `SELECT c.id, NULLIF(c.parent_session_id, '') IS NOT NULL, p.id
+		FROM sessions c
+		LEFT JOIN sessions p ON p.id = c.parent_session_id AND p.user_id = c.user_id
+		WHERE c.user_id = ? AND c.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(sessionIDs)), ",") + `)`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("lookup session lineage: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var recorded bool
+		var parent sql.NullString
+		if err := rows.Scan(&id, &recorded, &parent); err != nil {
+			span.RecordError(err)
+			return nil, fmt.Errorf("scan session lineage: %w", err)
+		}
+		result[id] = SessionLineageRecord{ParentSessionID: parent.String, ParentUnavailable: recorded && !parent.Valid}
+	}
+	if err := rows.Err(); err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("read session lineage: %w", err)
+	}
+	return result, nil
+}
+
 // SaveMessage persists a message to the database.
 // The row's turn is derived at insert (HLD §4.5): turnStart — passed only by
 // the Chat()-entry persist site, the only turn-incrementing event — adds 1 to
 // the session's MAX(turn); every other site stamps MAX(turn) unchanged. The
 // derived seq (messages.id) and turn are stamped back onto msg.
 func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool) error {
+	return s.saveMessage(ctx, sessionID, msg, turnStart, nil)
+}
+
+func (s *SessionStore) SaveProjectTurnMessage(ctx context.Context, sessionID string, msg *Message, parentContext string) error {
+	return s.saveMessage(ctx, sessionID, msg, true, &parentContext)
+}
+
+func (s *SessionStore) saveMessage(ctx context.Context, sessionID string, msg *Message, turnStart bool, parentContext *string) error {
 	ctx, span := s.tracer.StartSpan(ctx, "session_store.save_message")
 	defer s.tracer.EndSpan(span)
 	span.SetAttribute("session_id", sessionID)
@@ -805,7 +903,21 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 			(SELECT COALESCE(MAX(turn), 0) + ? FROM messages WHERE session_id = ?))
 	`
 
-	res, err := s.db.ExecContext(ctx, query,
+	var tx *sql.Tx
+	var db interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+		QueryRowContext(context.Context, string, ...any) *sql.Row
+	} = s.db
+	if parentContext != nil {
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin project turn transaction: %w", err)
+		}
+		defer tx.Rollback()
+		db = tx
+	}
+	res, err := db.ExecContext(ctx, query,
 		sessionID,
 		msg.Role,
 		msg.Content,
@@ -838,22 +950,52 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 		return fmt.Errorf("failed to save message: %w", err)
 	}
 
-	// Stamp the derived seq and turn onto the in-memory message — wiring needed
-	// anyway so the offload stub can print its message_id (HLD §4.5). The
-	// read-back runs under the store lock; a session is single-writer and
-	// messages persist sequentially (the bundled SQLite predates RETURNING).
+	// Stamp the derived seq and turn onto the in-memory message (HLD §4.5).
+	// The read-back runs under the store lock; a session is single-writer and
+	// messages persist sequentially (the bundled SQLite, 3.33, predates
+	// RETURNING, so the insert and the read-back are two statements).
+	//
+	// The row is committed from here on, so an error from here would tell the
+	// caller "not written" for a written row: the agent would then move the
+	// row's cost to another row (moveRefusedRowCost) and the stored rows would
+	// hold it twice. So the read-back does not take the caller's cancellation,
+	// and a read-back that still fails keeps the turn the caller stamped
+	// (appendMessage derives it with the same arithmetic) and is logged, not
+	// returned. An error from SaveMessage always means the row is not stored.
 	seq, err := res.LastInsertId()
 	if err != nil {
+		// The SQLite driver reads the id from the connection and does not
+		// fail here in practice. If it did, the row is stored with no id on
+		// msg: storeOnLastRow then skips it as a target (it needs a seq), so
+		// a later amount goes on an earlier stored row instead.
 		span.RecordError(err)
-		return fmt.Errorf("failed to read message seq: %w", err)
-	}
-	var turn int64
-	if err := s.db.QueryRowContext(ctx, "SELECT turn FROM messages WHERE id = ?", seq).Scan(&turn); err != nil {
-		span.RecordError(err)
-		return fmt.Errorf("failed to read message turn: %w", err)
+		zap.L().Warn("message saved; its seq could not be read back",
+			zap.String("session_id", sessionID), zap.Error(err))
+		return nil
 	}
 	msg.ID = fmt.Sprintf("%d", seq)
-	msg.Turn = turn
+	var turn int64
+	if err := db.QueryRowContext(context.WithoutCancel(ctx), "SELECT turn FROM messages WHERE id = ?", seq).Scan(&turn); err != nil {
+		span.RecordError(err)
+		zap.L().Warn("message saved; its turn could not be read back, the caller's turn stands",
+			zap.String("session_id", sessionID), zap.Int64("seq", seq), zap.Error(err))
+	} else {
+		msg.Turn = turn
+	}
+	if parentContext != nil {
+		// A project turn's row and its parent-context snapshot commit together.
+		// Until the commit the row is not stored, so an error here is returned
+		// and the message keeps no id.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO memory_snapshots (session_id, snapshot_type, content, token_count, created_at)
+			VALUES (?, ?, ?, ?, ?)`, sessionID, projectParentSnapshotType(msg.ID), *parentContext, tokenFigure(len(*parentContext)), time.Now().Unix()); err != nil {
+			msg.ID = ""
+			return fmt.Errorf("save project turn parent context: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			msg.ID = ""
+			return fmt.Errorf("commit project turn: %w", err)
+		}
+	}
 
 	span.SetAttribute("tokens", fmt.Sprintf("%d", msg.TokenCount))
 	span.SetAttribute("cost_usd", fmt.Sprintf("%.4f", msg.CostUSD))
@@ -1000,48 +1142,8 @@ func (s *SessionStore) loadMessagesLocked(ctx context.Context, sessionID string)
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("error iterating messages: %w", err)
 	}
-	_ = rows.Close()
-
-	// A call with no result among the loaded rows either never finished or had
-	// its result folded. The folded flag says which: a folded result's call
-	// was removed by the fold, and is removed here too.
-	if orphans := CallsWithoutResult(messages); len(orphans) > 0 {
-		folded, err := s.foldedResultIDsLocked(ctx, sessionID, orphans)
-		if err != nil {
-			return nil, err
-		}
-		DropFoldedCalls(messages, folded)
-	}
 
 	return messages, nil
-}
-
-// foldedResultIDsLocked returns which of the tool-call ids have a folded
-// result row in the session. The caller holds s.mu.
-func (s *SessionStore) foldedResultIDsLocked(ctx context.Context, sessionID string, ids []string) (map[string]bool, error) {
-	placeholders := make([]string, len(ids))
-	args := make([]interface{}, 0, len(ids)+1)
-	args = append(args, sessionID)
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args = append(args, id)
-	}
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT tool_use_id FROM messages WHERE session_id = ? AND folded = 1 AND tool_use_id IN ("+strings.Join(placeholders, ", ")+")",
-		args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query folded results: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	folded := make(map[string]bool)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("failed to scan folded result: %w", err)
-		}
-		folded[id] = true
-	}
-	return folded, rows.Err()
 }
 
 var _ CostStorage = (*SessionStore)(nil)
@@ -1257,7 +1359,7 @@ func (s *SessionStore) LoadMessagesForAgent(ctx context.Context, agentID string)
 			)
 			AND m.session_context IN ('coordinator', 'shared')
 		))
-		ORDER BY m.timestamp ASC
+		ORDER BY m.timestamp ASC, m.id ASC
 	`
 
 	uid := storeUserID(ctx)
@@ -1410,13 +1512,14 @@ func (s *SessionStore) LoadMessagesFromParentSession(ctx context.Context, sessio
 		       session_context, agent_id, timestamp, token_count, cost_usd,
 		       input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, turn
 		FROM messages
-		WHERE session_id = ? AND folded = 0
+		WHERE session_id = ? AND (folded = 0 OR ?)
 		AND session_context IN ('coordinator', 'shared')
 		AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id AND user_id = ?)
-		ORDER BY timestamp ASC
+		ORDER BY CASE WHEN ? THEN id END ASC, CASE WHEN NOT ? THEN timestamp END ASC, id ASC
 	`
 
-	rows, err := s.db.QueryContext(ctx, query, parentSessionID.String, storeUserID(ctx))
+	_, scoped := ProjectExecution(ctx)
+	rows, err := s.db.QueryContext(ctx, query, parentSessionID.String, scoped, storeUserID(ctx), scoped, scoped)
 	if err != nil {
 		span.RecordError(err)
 		return nil, fmt.Errorf("failed to query parent messages: %w", err)
@@ -1682,12 +1785,62 @@ func (s *SessionStore) ListSessions(ctx context.Context) ([]string, error) {
 	return sessionIDs, nil
 }
 
-// MarkEvicted does nothing: a tool result is bounded once at arrival and
-// never evicted afterwards. It is here for SessionStorage implementations
-// written against it.
-func (s *SessionStore) MarkEvicted(ctx context.Context, sessionID string, seqs []int64) error {
-	warnDeprecatedOnce("SessionStore.MarkEvicted", "nothing is evicted; results are bounded at arrival")
-	return nil
+// SessionSummary is one persisted session without its messages: what a
+// session list shows.
+type SessionSummary struct {
+	ID           string
+	Name         string
+	AgentID      string
+	UserID       string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	TotalCostUSD float64
+	MessageCount int32
+}
+
+// ListSessionSummaries returns the caller's persisted sessions, newest first,
+// in one query and without loading any message. It lets a server list
+// sessions that are stored but not loaded into an agent's memory, such as
+// every earlier session after a restart.
+func (s *SessionStore) ListSessionSummaries(ctx context.Context) ([]SessionSummary, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "session_store.list_session_summaries")
+	defer s.tracer.EndSpan(span)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	owner := storeUserID(ctx)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT s.id, COALESCE(s.name, ''), COALESCE(s.agent_id, ''), s.created_at, s.updated_at,
+		       COALESCE(s.total_cost_usd, 0),
+		       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+		FROM sessions s
+		WHERE s.user_id = ?
+		ORDER BY s.updated_at DESC, s.id`, owner)
+	if err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("failed to query session summaries: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []SessionSummary
+	for rows.Next() {
+		sum := SessionSummary{UserID: owner}
+		var createdAt, updatedAt int64
+		if err := rows.Scan(&sum.ID, &sum.Name, &sum.AgentID, &createdAt, &updatedAt, &sum.TotalCostUSD, &sum.MessageCount); err != nil {
+			span.RecordError(err)
+			return nil, fmt.Errorf("failed to scan session summary: %w", err)
+		}
+		sum.CreatedAt = time.Unix(createdAt, 0)
+		sum.UpdatedAt = time.Unix(updatedAt, 0)
+		out = append(out, sum)
+	}
+	if err := rows.Err(); err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("error iterating session summaries: %w", err)
+	}
+	span.SetAttribute("session_count", fmt.Sprintf("%d", len(out)))
+	return out, nil
 }
 
 // FoldMessages writes summary version n (snapshot_type='fold', content = JSON
@@ -1762,9 +1915,42 @@ func (s *SessionStore) RewriteToolResults(ctx context.Context, sessionID string,
 	defer s.mu.Unlock()
 	query, args := seqUpdateQuery("UPDATE messages SET content = ?, tool_result_json = NULL WHERE role = 'tool' AND session_id = ? AND id IN", sessionID, seqs)
 	args = append([]interface{}{content}, args...)
-	if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
 		span.RecordError(err)
 		return fmt.Errorf("failed to rewrite tool results: %w", err)
+	}
+	if n, raErr := res.RowsAffected(); raErr == nil && n == 0 {
+		return fmt.Errorf("%w: session %s, %d rows named", ErrNoToolResultsRewritten, sessionID, len(seqs))
+	}
+	return nil
+}
+
+var _ RowUsageAdder = (*SessionStore)(nil)
+
+// AddRowUsage implements RowUsageAdder: the row seq of an owned session gets
+// u's cost, total, output and thinking tokens added, in one statement. A row
+// that is not there is an error, so the caller knows the amount is on no row.
+func (s *SessionStore) AddRowUsage(ctx context.Context, sessionID string, seq int64, u Usage) error {
+	ctx, span := s.tracer.StartSpan(ctx, "session_store.add_row_usage")
+	defer s.tracer.EndSpan(span)
+	span.SetAttribute("session_id", sessionID)
+	if err := s.requireOwnedSession(ctx, sessionID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET cost_usd = COALESCE(cost_usd, 0) + ?, token_count = COALESCE(token_count, 0) + ?,
+		 output_tokens = output_tokens + ?, thinking_tokens = thinking_tokens + ?
+		 WHERE session_id = ? AND id = ?`,
+		u.CostUSD, u.TotalTokens, u.OutputTokens, u.ThinkingTokens, sessionID, seq)
+	if err != nil {
+		span.RecordError(err)
+		return fmt.Errorf("failed to add usage to row %d: %w", seq, err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("add usage: row %d of session %s not found", seq, sessionID)
 	}
 	return nil
 }

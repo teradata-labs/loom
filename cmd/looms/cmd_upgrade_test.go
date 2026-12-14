@@ -19,6 +19,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -35,6 +36,8 @@ import (
 func setupUpgradeTestConfig(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
+	// Never let an upgrade test see the real ~/.loom (legacy files there would be folded in).
+	t.Setenv("LOOM_DATA_DIR", dir)
 	config = &Config{
 		DataDir: dir,
 		Storage: StorageBackendConfig{
@@ -53,8 +56,10 @@ func setupUpgradeTestConfig(t *testing.T) {
 	origBackupOnly := upgradeBackupOnly
 	origNoBackup := upgradeNoBackup
 	origYes := upgradeYes
+	origKeepLegacy := upgradeKeepLegacy
 
 	t.Cleanup(func() {
+		upgradeKeepLegacy = origKeepLegacy
 		upgradeDryRun = origDryRun
 		upgradeBackupOnly = origBackupOnly
 		upgradeNoBackup = origNoBackup
@@ -66,6 +71,7 @@ func setupUpgradeTestConfig(t *testing.T) {
 	upgradeBackupOnly = false
 	upgradeNoBackup = false
 	upgradeYes = false
+	upgradeKeepLegacy = false
 }
 
 func TestUpgradeCmd_DryRun(t *testing.T) {
@@ -166,4 +172,70 @@ func extractBackupPathFromOutput(output string) string {
 		}
 	}
 	return ""
+}
+
+// looms upgrade folds the files older versions kept beside loom.db into it and
+// removes each one only after its rows are verified.
+func TestUpgradeCmd_FoldsLegacyDatabaseFiles(t *testing.T) {
+	setupUpgradeTestConfig(t)
+	upgradeYes = true
+	upgradeNoBackup = true
+
+	hitlPath := filepath.Join(config.DataDir, "hitl.db")
+	toolsPath := config.Storage.SQLite.Path + ".tools"
+	for path, ddl := range map[string]string{
+		hitlPath: `CREATE TABLE human_requests (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
+			question TEXT NOT NULL, context_json TEXT, request_type TEXT NOT NULL, priority TEXT NOT NULL,
+			timeout_ms INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL,
+			response TEXT, response_data_json TEXT, responded_at INTEGER, responded_by TEXT);
+			INSERT INTO human_requests(id, agent_id, session_id, question, request_type, priority, timeout_ms, created_at, expires_at, status)
+			VALUES ('r1', 'a', 's', 'Deploy?', 'approval', 'normal', 1000, 1, 2, 'pending');`,
+		toolsPath: `CREATE TABLE tools (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+			INSERT INTO tools VALUES ('builtin:http', 'http_request');`,
+	} {
+		db, err := sql.Open("sqlite3", path)
+		require.NoError(t, err)
+		_, err = db.Exec(ddl)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+	}
+
+	buf := new(bytes.Buffer)
+	upgradeCmd.SetOut(buf)
+	upgradeCmd.SetErr(buf)
+	require.NoError(t, runUpgrade(upgradeCmd, nil))
+	out := buf.String()
+	assert.Contains(t, out, "verified; legacy file removed")
+
+	for _, p := range []string{hitlPath, toolsPath} {
+		_, err := os.Stat(p)
+		assert.True(t, os.IsNotExist(err), "%s should be removed", p)
+	}
+	db, err := sql.Open("sqlite3", config.Storage.SQLite.Path)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	var n int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM human_requests WHERE id = 'r1'`).Scan(&n))
+	assert.Equal(t, 1, n)
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM tools`).Scan(&n))
+	assert.Equal(t, 1, n)
+}
+
+func TestConfig_LegacyStoreSources(t *testing.T) {
+	setupUpgradeTestConfig(t)
+	config.Observability.SQLitePath = filepath.Join(config.DataDir, "observability.db") // duplicate of the default
+	config.Scheduler.DBPath = config.Storage.SQLite.Path                                // already the main file
+
+	var labels []string
+	for _, s := range config.legacyStoreSources() {
+		assert.True(t, strings.HasPrefix(s.Path, config.DataDir), "%s must stay inside the config's data dir", s.Path)
+		labels = append(labels, s.Label)
+	}
+	assert.Equal(t, []string{"hitl.db", "scheduler.db", "loom.db.tools", "tools.db", "observability.db"}, labels)
+
+	assert.True(t, config.singleDatabase())
+	assert.Equal(t, config.Storage.SQLite.Path, config.storePath("elsewhere.db"))
+	config.Storage.SQLite.Encrypt = true
+	assert.False(t, config.singleDatabase(), "an encrypted install keeps the separate files")
+	assert.Equal(t, "elsewhere.db", config.storePath("elsewhere.db"))
 }

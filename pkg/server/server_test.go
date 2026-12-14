@@ -87,8 +87,8 @@ func TestConvertSession(t *testing.T) {
 		t.Errorf("Expected state active, got %s", protoSession.State)
 	}
 
-	if protoSession.TotalCostUsd != 0.0123 {
-		t.Errorf("Expected cost 0.0123, got %f", protoSession.TotalCostUsd)
+	if protoSession.GetTotalCostUsd() != 0.0123 {
+		t.Errorf("Expected cost 0.0123, got %f", protoSession.GetTotalCostUsd())
 	}
 
 	if protoSession.ConversationCount != 2 {
@@ -266,8 +266,8 @@ func TestConvertSessionWithNilFields(t *testing.T) {
 		t.Errorf("Expected empty ID, got %s", protoSession.Id)
 	}
 
-	if protoSession.TotalCostUsd != 0.0 {
-		t.Errorf("Expected zero cost, got %f", protoSession.TotalCostUsd)
+	if protoSession.TotalCostUsdRecorded || protoSession.TotalCostUsd != 0 {
+		t.Errorf("Expected unknown cost, got %f", protoSession.GetTotalCostUsd())
 	}
 
 	if protoSession.ConversationCount != 0 {

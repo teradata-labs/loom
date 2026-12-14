@@ -282,7 +282,7 @@ func (s *SQLiteHumanRequestStore) Get(ctx context.Context, id string) (*HumanReq
 	if errors.Is(err, sql.ErrNoRows) {
 		span.SetAttribute("success", false)
 		span.SetAttribute("error", "not_found")
-		return nil, fmt.Errorf("request not found: %s", id)
+		return nil, fmt.Errorf("%w: %s", ErrHumanRequestNotFound, id)
 	}
 	if err != nil {
 		span.RecordError(err)
@@ -457,6 +457,11 @@ func (s *SQLiteHumanRequestStore) ListBySession(ctx context.Context, sessionID s
 // On an already-decided or expired request it is a no-op returning nil, so the
 // caller reads current state via Get. Errors only on a missing request.
 func (s *SQLiteHumanRequestStore) RespondToRequest(ctx context.Context, requestID, status, response, respondedBy string, responseData map[string]interface{}) error {
+	_, err := s.DecideRequest(ctx, requestID, status, response, respondedBy, responseData)
+	return err
+}
+
+func (s *SQLiteHumanRequestStore) DecideRequest(ctx context.Context, requestID, status, response, respondedBy string, responseData map[string]interface{}) (DecisionOutcome, error) {
 	ctx, span := s.tracer.StartSpan(ctx, "hitl_store.respond")
 	defer s.tracer.EndSpan(span)
 
@@ -473,11 +478,9 @@ func (s *SQLiteHumanRequestStore) RespondToRequest(ctx context.Context, requestI
 		responseDataJSON, err = json.Marshal(responseData)
 		if err != nil {
 			span.RecordError(err)
-			return fmt.Errorf("failed to marshal response data: %w", err)
+			return "", fmt.Errorf("failed to marshal response data: %w", err)
 		}
 	}
-
-	now := time.Now().UnixMilli()
 
 	// Atomic conditional update: resolve only a pending, non-expired row. A
 	// decided or expired row matches zero rows and is left untouched, and under
@@ -487,47 +490,50 @@ func (s *SQLiteHumanRequestStore) RespondToRequest(ctx context.Context, requestI
 	query := `
 		UPDATE human_requests
 		SET status = ?, response = ?, response_data_json = ?,
-		    responded_at = ?, responded_by = ?
-		WHERE id = ? AND status = 'pending' AND expires_at > ?
+		    responded_at = CAST(strftime('%s','now') AS INTEGER)*1000 + CAST(substr(strftime('%f','now'),4,3) AS INTEGER), responded_by = ?
+		WHERE id = ? AND status = 'pending' AND expires_at > CAST(strftime('%s','now') AS INTEGER)*1000 + CAST(substr(strftime('%f','now'),4,3) AS INTEGER)
 	`
 
 	result, err := s.db.ExecContext(ctx, query,
 		status, response, string(responseDataJSON),
-		now, respondedBy, requestID, now,
+		respondedBy, requestID,
 	)
 	if err != nil {
 		span.RecordError(err)
 		span.SetAttribute("success", false)
-		return fmt.Errorf("failed to respond to request: %w", err)
+		return "", fmt.Errorf("failed to respond to request: %w", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()
 	if err != nil {
 		span.RecordError(err)
-		return err
+		return "", err
 	}
 	if rowsAffected == 1 {
 		span.SetAttribute("success", true)
-		return nil
+		return DecisionApplied, nil
 	}
 
 	// No row resolved: the request is missing, already-decided, or expired.
 	// Existence makes this a no-op; absence is the only error.
-	var exists int
-	err = s.db.QueryRowContext(ctx, "SELECT 1 FROM human_requests WHERE id = ?", requestID).Scan(&exists)
+	var currentStatus string
+	err = s.db.QueryRowContext(ctx, "SELECT status FROM human_requests WHERE id = ?", requestID).Scan(&currentStatus)
 	if err == sql.ErrNoRows {
 		span.SetAttribute("success", false)
 		span.SetAttribute("error", "not_found")
-		return fmt.Errorf("request not found: %s", requestID)
+		return "", fmt.Errorf("%w: %s", ErrHumanRequestNotFound, requestID)
 	}
 	if err != nil {
 		span.RecordError(err)
 		span.SetAttribute("success", false)
-		return fmt.Errorf("failed to check request status: %w", err)
+		return "", fmt.Errorf("failed to check request status: %w", err)
 	}
 
 	span.SetAttribute("success", true)
-	return nil
+	if currentStatus != "pending" {
+		return DecisionAlreadyDecided, nil
+	}
+	return DecisionExpired, nil
 }
 
 // ExpireRequest terminally closes a pending row as "timeout" regardless of its

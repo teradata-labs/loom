@@ -2,11 +2,11 @@
 
 The Loom HTTP server provides REST API access (via gRPC-gateway), Server-Sent Events (SSE) streaming, CORS support, and Swagger UI documentation.
 
-**Version**: v1.3.0
+**Version** v1.4.0
 
 ## Feature Status
 
-- ✅ HTTP/REST gateway for LoomService (via grpc-gateway)
+- ✅ HTTP/REST gateway for registered services via grpc-gateway
 - ✅ SSE streaming for `/v1/weave:stream`
 - ✅ CORS middleware with configurable origins, methods, headers
 - ✅ Swagger UI served from CDN
@@ -27,6 +27,25 @@ looms serve --http-port 5006
 looms serve --http-port 0
 ```
 
+## Listener and identity
+
+Both listeners default to `127.0.0.1`. For a non-loopback host, including
+`0.0.0.0`, enable TLS and required JWT verification. Enabling TLS serves HTTPS
+on the HTTP port and protects the gateway connection to gRPC. The certificate
+must cover the name used by the gateway. See [TLS configuration](tls.md).
+
+Send one `Authorization: Bearer <token>` header. The generated gateway forwards
+it to gRPC. Direct handlers for both SSE streams, apps, Swagger UI and OpenAPI
+verify the same credential. With required auth, a missing or invalid token
+returns 401. The static `/health` probe is public at the application layer.
+Human approval responses have a separate operator policy. See the
+[security model](security-model.md) for the limits of local mode.
+
+The v1 trace, session and cost messages keep their original scalar types.
+For example, a recorded zero cost has `totalCostUsd: 0` and
+`totalCostUsdRecorded: true`. An unknown cost omits both fields. Older senders
+can still supply a nonzero value without a presence flag.
+
 ## Endpoints
 
 ### Core Endpoints
@@ -39,7 +58,9 @@ looms serve --http-port 0
 
 ### API Endpoints
 
-LoomService gRPC endpoints are available via HTTP/REST through the grpc-gateway. Only LoomService is registered with the HTTP gateway (other gRPC services like ToolRegistryService are gRPC-only). Example endpoints:
+The gateway registers Loom, Task, SkillsImport, Workspace, Notes, TraceStore
+and Feed services. Trajectory routes depend on configuration. Available
+operations also depend on the services enabled in the server.
 
 - `POST /v1/weave` - Execute agent query
 - `POST /v1/sessions` - Create session
@@ -48,7 +69,30 @@ LoomService gRPC endpoints are available via HTTP/REST through the grpc-gateway.
 - `DELETE /v1/sessions/{session_id}` - Delete session
 - `POST /v1/weave:stream` - Stream agent execution (SSE)
 
-This is a subset; LoomService exposes 38 HTTP path patterns via gRPC-gateway. See `/swagger-ui` for the full LoomService API. (The generated OpenAPI spec is built from all annotated protos, so `/swagger-ui` also lists endpoints for services such as TaskService and SkillsImportService that are *not* HTTP-registered and are reachable over gRPC only.)
+When a session is not already in memory, a storage load or authorization error
+stops the turn instead of starting a fresh conversation under that session ID.
+This changes previous fallback behavior during storage failures. Restore storage
+access before retrying; an unresolved parked approval remains pending.
+For Go integrations, `Memory.GetOrCreateSessionWithAgentChecked` and
+`Agent.CreateSessionChecked` return the storage error. The older pointer-returning
+methods log the failure and return `nil`. Custom `SessionStorage`
+implementations must return `(nil, nil)` or `agent.ErrSessionNotFound` for an
+absent or inaccessible session and return other errors for failed reads.
+SQLite and PostgreSQL use atomic insert-if-absent when creating a session; on
+a concurrent collision, Loom loads the existing session for the caller instead
+of overwriting it. Custom stores can implement `agent.AtomicSessionCreator`
+to provide the same guarantee. Stores without it retain the legacy upsert
+fallback, which is not safe against concurrent creation of the same ID.
+In PostgreSQL, a soft-deleted session retains its ID until purge; creation with
+that ID fails rather than implicitly restoring or replacing the deleted session.
+
+Project-session capability discovery, creation, lookup, project-qualified turns,
+and project-qualified recovery currently return `UNIMPLEMENTED` (HTTP 501).
+Do not fall back to legacy session
+creation when project lineage is required. Project-session schema is not
+initialized by default while this feature is unavailable.
+
+The generated API specification can include services that are disabled at runtime.
 
 #### List sessions (`GET /v1/sessions`)
 
@@ -77,24 +121,18 @@ The `/apps/` endpoint serves the HTML UI for Loom apps. Requests to `/apps` (wit
 
 ## CORS Configuration
 
-### Development (Default)
+### Local development
 
-By default, CORS is permissive for developer experience:
+CORS is off by default. The server rejects unsafe cross-origin browser requests.
+To use a browser client on a separate origin, enable CORS and list its origin.
 
 ```yaml
 server:
   http_port: 5006
   cors:
     enabled: true
-    allowed_origins: ["*"]  # ⚠️ INSECURE for production!
-    allowed_methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"]
-    allowed_headers: ["*"]
-    exposed_headers: ["Content-Length", "Content-Type"]
-    allow_credentials: false
-    max_age: 86400  # 24 hours
+    allowed_origins: ["http://localhost:5173"]
 ```
-
-**⚠️ Security Warning**: Wildcard origins allow any website to access your API. The server logs a warning on startup.
 
 ### Production Configuration
 
@@ -142,8 +180,8 @@ server:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `enabled` | bool | `true` | Enable/disable CORS |
-| `allowed_origins` | []string | `["*"]` | Allowed origin domains (wildcard or specific) |
+| `enabled` | bool | `false` | Enable/disable CORS |
+| `allowed_origins` | []string | `[]` | Allowed origin domains (wildcard or specific) |
 | `allowed_methods` | []string | `["GET", "POST", ...]` | Allowed HTTP methods |
 | `allowed_headers` | []string | `["*"]` | Allowed request headers |
 | `exposed_headers` | []string | `["Content-Length", ...]` | Headers exposed to browser |
@@ -332,9 +370,7 @@ curl -N -X POST http://localhost:5006/v1/weave:stream \
 ```javascript
 // Configure API client with CORS
 // Note: withCredentials requires the server's allowed_origins to list your
-// exact origin (not "*") and allow_credentials: true. The default CORS config
-// uses wildcard origins with allow_credentials: false, so omit withCredentials
-// unless you have configured specific origins.
+// exact origin and allow_credentials: true. CORS defaults to disabled.
 const api = axios.create({
   baseURL: 'http://localhost:5006',
   headers: {

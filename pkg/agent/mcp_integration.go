@@ -26,6 +26,16 @@ import (
 	"go.uber.org/zap"
 )
 
+// MCPRegistersAllTools reports whether an agent's tools.mcp entry asks for every
+// tool of its server: an empty tools list, or exactly ["*"]
+// (loomv1.MCPToolConfig.tools). A list that names tools, including one that
+// mixes "*" with names, registers only the named tools. Every path that turns
+// an agent config into registered MCP tools (the registry and looms serve, at
+// startup and on reload) decides with this function, so they cannot disagree.
+func MCPRegistersAllTools(tools []string) bool {
+	return len(tools) == 0 || (len(tools) == 1 && tools[0] == "*")
+}
+
 // MCPServerConfig configures an MCP server connection
 type MCPServerConfig struct {
 	// Name is the unique identifier for this MCP server

@@ -440,12 +440,17 @@ func (o *Orchestrator) executeSyncJudges(
 		}(judge)
 	}
 
-	// Collect results
+	// A failed judge contributes no score. If every judge fails, report the
+	// failure instead of turning an empty set of verdicts into a zero score.
+	var firstErr error
 	verdicts := make([]*loomv1.JudgeResult, 0, len(judges))
 	for i := 0; i < len(judges); i++ {
 		result := <-resultChan
 
 		if result.err != nil {
+			if firstErr == nil {
+				firstErr = result.err
+			}
 			o.logger.Warn("Judge execution failed",
 				zap.String("judge", result.judge.Name()),
 				zap.Error(result.err))
@@ -459,6 +464,9 @@ func (o *Orchestrator) executeSyncJudges(
 		verdicts = append(verdicts, result.verdict)
 	}
 
+	if len(verdicts) == 0 {
+		return nil, fmt.Errorf("no judge produced a verdict: %w", firstErr)
+	}
 	return verdicts, nil
 }
 

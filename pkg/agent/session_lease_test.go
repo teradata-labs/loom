@@ -18,15 +18,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/teradata-labs/loom/pkg/eventlog"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
@@ -371,4 +377,108 @@ func TestLeaseLostError_DropsTheChainOfAStructuredError(t *testing.T) {
 	var got *SessionParkedError
 	require.False(t, errors.As(err, &got), "the structured error's chain is dropped")
 	require.Contains(t, err.Error(), parked.Error(), "its text is kept")
+}
+
+// takeoverLLM blocks the turn's LLM call until the turn loses its lease. Then
+// it writes the session row as the new holder would (a total and a context),
+// and returns the turn's error.
+type takeoverLLM struct {
+	started chan struct{}
+	store   *SessionStore
+	t       *testing.T
+}
+
+func (l *takeoverLLM) Chat(ctx context.Context, _ []llmtypes.Message, _ []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	close(l.started)
+	<-ctx.Done()
+	b, err := l.store.LoadSession(context.Background(), "s-lease-takeover")
+	require.NoError(l.t, err)
+	b.TotalCostUSD = 9.99
+	b.Context = map[string]interface{}{"written_by": "B"}
+	b.UpdatedAt = time.Now()
+	require.NoError(l.t, l.store.SaveSession(context.Background(), b))
+	return nil, ctx.Err()
+}
+func (l *takeoverLLM) Name() string  { return "blocking" }
+func (l *takeoverLLM) Model() string { return "blocking-v1" }
+
+// A turn that lost its session lease must stop writing what the new holder
+// owns. Its failed exit does not persist the session: the new holder's total
+// and context stay, and the loop span says the write was skipped.
+func TestATurnThatLostItsLeaseDoesNotOverwriteTheNewHolder(t *testing.T) {
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	log := newLeaseScriptLog()
+	llm := &takeoverLLM{started: make(chan struct{}), store: store, t: t}
+	cfg := DefaultConfig()
+	cfg.PatternConfig = DefaultPatternConfig()
+	cfg.PatternConfig.UseLLMClassifier = false
+	cfg.Retry.Enabled = false
+	tracer := observability.NewMockTracer()
+	ag := NewAgent(&mockBackend{}, llm, WithConfig(cfg), WithEventLog(log), WithMemory(NewMemoryWithStore(store)), WithTracer(tracer))
+	ag.leaseTTL = 30 * time.Millisecond
+	go func() { <-llm.started; log.renewHeld.Store(false) }()
+
+	_, err = ag.Chat(context.Background(), "s-lease-takeover", "go")
+	require.ErrorIs(t, err, ErrSessionLeaseLost, "the turn did not end on the lost lease")
+	got, err := store.LoadSession(context.Background(), "s-lease-takeover")
+	require.NoError(t, err)
+	assert.InDelta(t, 9.99, got.TotalCostUSD, 1e-9, "the turn that lost the lease overwrote the new holder's session total")
+	assert.Equal(t, "B", got.Context["written_by"], "the turn that lost the lease overwrote the new holder's session context")
+
+	skipped := false
+	for _, s := range tracer.GetSpans() {
+		if v, ok := s.Attributes["session.persist_skipped"]; ok && v == "lease_lost" {
+			skipped = true
+		}
+	}
+	assert.True(t, skipped, "no span says that the session write was skipped for the lost lease")
+}
+
+// persistAfterFailure checks the lease and then writes, and the write drops
+// the turn's cancellation. That gap is safe only because the write ends
+// before another process can acquire the lease: holdSessionLease cancels the
+// turn at most ttl - ttl/3 after the last renewal that held, and the lease
+// lasts ttl from then, so ttl/3 is left for a write that passed the check.
+// This test pins that bound, which the comment at the check states, so a
+// change to either figure that breaks it fails here.
+func TestPersistAfterFailureWriteEndsBeforeTheLeaseCanExpire(t *testing.T) {
+	t.Parallel()
+	ttl := eventlog.DefaultSessionLeaseTTL
+	cancelBy := ttl - ttl/3 // margin in holdSessionLease
+	leftAfterCancel := ttl - cancelBy
+	assert.Less(t, unbilledWriteTimeout, leftAfterCancel,
+		"the session write after a failed turn can outlast the lease after the cancel, so a new holder could already own the session")
+}
+
+// When the row of a session cannot be created before the lease, the refusal
+// is logged at error level on the Memory's logger (Memory.SetLogger), with
+// the session id, and the lease is not taken.
+func TestHoldSessionLease_LogsAMissingRowOnTheMemoryLogger(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err, "the store must open")
+	t.Cleanup(func() { _ = sqlite.Close() })
+	probe := &rowProbeStore{SessionStore: sqlite}
+	probe.failSaves.Store(1)
+	core, logs := observer.New(zapcore.ErrorLevel)
+	m := NewMemoryWithStore(probe)
+	m.SetLogger(zap.New(core))
+	m.GetOrCreateSession(ctx, "s") // the first save fails: no row
+	probe.existsErr.Store(true)
+
+	leases := newLeaseScriptLog()
+	a := leaseTestAgent(leases, time.Minute)
+	a.memory = m
+	_, _, err = a.holdSessionLease(ctx, "s")
+
+	require.Error(t, err, "the lease must be refused while the row cannot be created")
+	assert.Contains(t, err.Error(), "taking the session lease", "the error must name the step")
+	lines := logs.FilterMessageSnippet("could not create the missing row of a session").All()
+	require.Len(t, lines, 1, "the refusal must be logged once on the Memory's logger")
+	assert.Equal(t, "s", lines[0].ContextMap()["session_id"], "the line must name the session")
+	won, err := leases.AcquireSessionLease(ctx, "s", "another-holder", time.Minute)
+	require.NoError(t, err, "the lease store must answer")
+	assert.True(t, won, "the refused turn must not hold the lease")
 }

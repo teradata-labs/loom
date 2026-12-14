@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -79,6 +80,24 @@ type HumanRequest struct {
 	TaskID string `json:"task_id,omitempty"`
 }
 
+// ErrHumanRequestNotFound distinguishes an absent/inaccessible request from a storage failure.
+var ErrHumanRequestNotFound = errors.New("human request not found")
+
+// DecisionOutcome reports the result of the store-owned conditional write.
+type DecisionOutcome string
+
+const (
+	DecisionApplied        DecisionOutcome = "applied"
+	DecisionAlreadyDecided DecisionOutcome = "already_decided"
+	DecisionExpired        DecisionOutcome = "expired"
+)
+
+// HumanDecisionStore is the explicit outcome contract used by operator-facing
+// decision paths. Legacy automation can continue using RespondToRequest.
+type HumanDecisionStore interface {
+	DecideRequest(ctx context.Context, requestID, status, response, respondedBy string, responseData map[string]interface{}) (DecisionOutcome, error)
+}
+
 // HumanRequestStore manages storage and retrieval of human requests.
 type HumanRequestStore interface {
 	// Store saves a new human request
@@ -87,8 +106,8 @@ type HumanRequestStore interface {
 	// Get retrieves a human request by ID. Absence contract: the postgres
 	// store returns (nil, nil) for a missing row so callers can distinguish
 	// absence from a store failure; the sqlite and in-memory stores return an
-	// error. Callers must treat BOTH a nil request and an error as
-	// possibly-absent (the ask waiter does), never dereference unchecked.
+	// wrapped ErrHumanRequestNotFound. Other errors are storage failures.
+	// Callers must never dereference an unchecked result.
 	Get(ctx context.Context, id string) (*HumanRequest, error)
 
 	// Update updates an existing human request
@@ -605,7 +624,7 @@ func (s *InMemoryHumanRequestStore) Get(ctx context.Context, id string) (*HumanR
 
 	req, exists := s.requests[id]
 	if !exists {
-		return nil, fmt.Errorf("request not found: %s", id)
+		return nil, fmt.Errorf("%w: %s", ErrHumanRequestNotFound, id)
 	}
 
 	return cloneHumanRequest(req), nil
@@ -655,26 +674,30 @@ func (s *InMemoryHumanRequestStore) ListBySession(ctx context.Context, sessionID
 // expiry guard is the store's own: no status value in the caller's payload can
 // lift it — terminal closes past expiry go through ExpireRequest.
 func (s *InMemoryHumanRequestStore) RespondToRequest(ctx context.Context, requestID, status, response, respondedBy string, responseData map[string]interface{}) error {
+	_, err := s.DecideRequest(ctx, requestID, status, response, respondedBy, responseData)
+	return err
+}
+
+func (s *InMemoryHumanRequestStore) DecideRequest(ctx context.Context, requestID, status, response, respondedBy string, responseData map[string]interface{}) (DecisionOutcome, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	req, exists := s.requests[requestID]
 	if !exists {
-		return fmt.Errorf("request not found: %s", requestID)
+		return "", fmt.Errorf("%w: %s", ErrHumanRequestNotFound, requestID)
 	}
-
 	now := time.Now()
-	if req.Status != "pending" || now.After(req.ExpiresAt) {
-		return nil
+	if req.Status != "pending" {
+		return DecisionAlreadyDecided, nil
 	}
-
+	if !now.Before(req.ExpiresAt) {
+		return DecisionExpired, nil
+	}
 	req.Status = status
 	req.Response = response
 	req.ResponseData = cloneResponseData(responseData)
 	req.RespondedAt = &now
 	req.RespondedBy = respondedBy
-
-	return nil
+	return DecisionApplied, nil
 }
 
 // ExpireRequest terminally closes a pending request as "timeout" regardless of

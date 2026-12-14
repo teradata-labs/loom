@@ -14,17 +14,27 @@
 package observability
 
 import (
+	"compress/gzip"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	oteltrace "go.opentelemetry.io/otel/trace"
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // ---------------------------------------------------------------------------
@@ -117,27 +127,16 @@ func TestSpanKindFor(t *testing.T) {
 
 func TestLoomToGenAIMappings(t *testing.T) {
 	expected := map[string]string{
-		// LLM span — required OTel GenAI spec attributes
-		"llm.provider":  "gen_ai.system",
-		"llm.model":     "gen_ai.request.model",
-		"llm.operation": "gen_ai.operation.name",
-		// Token usage
-		"llm.tokens.input":       "gen_ai.usage.input_tokens",
-		"llm.tokens.output":      "gen_ai.usage.output_tokens",
-		"llm.tokens.total":       "gen_ai.usage.total_tokens",
-		"llm.tokens.cache_read":  "gen_ai.usage.cache_read_input_tokens",
-		"llm.tokens.cache_write": "gen_ai.usage.cache_creation_input_tokens",
-		"llm.stop_reason":        "gen_ai.response.finish_reasons",
-		"llm.cost.usd":           "gen_ai.usage.cost",
-		// Input/Output columns (Opik + standard content representation)
+		// LLM span identity and request parameters
+		"llm.provider":    "gen_ai.system",
+		"llm.model":       "gen_ai.request.model",
+		"llm.operation":   "gen_ai.operation.name",
+		"llm.temperature": "gen_ai.request.temperature",
+		"llm.max_tokens":  "gen_ai.request.max_tokens",
+		"llm.stop_reason": "gen_ai.response.finish_reasons",
+		// Input/Output columns (Opik)
 		"message.preview":  "gen_ai.prompt",
 		"response.preview": "gen_ai.completion",
-		// Conversation span token aggregates
-		"conversation.tokens.input":  "gen_ai.usage.input_tokens",
-		"conversation.tokens.output": "gen_ai.usage.output_tokens",
-		"conversation.tokens.total":  "gen_ai.usage.total_tokens",
-		"conversation.cost.usd":      "gen_ai.usage.cost",
-		"conversation.stop_reason":   "gen_ai.response.finish_reasons",
 		// Tool/MCP
 		"tool.name":     "gen_ai.tool.name",
 		"mcp.tool.name": "gen_ai.tool.name",
@@ -145,8 +144,9 @@ func TestLoomToGenAIMappings(t *testing.T) {
 		// MCP server (OTel RPC semconv)
 		"mcp.server.name":    "server.address",
 		"mcp.server.version": "server.version",
-		// Agent identity (OTel GenAI agent semconv, draft)
+		// Agent identity
 		"agent_id": "gen_ai.agent.id",
+		"agent.id": "gen_ai.agent.id",
 		// Error / exception semconv
 		"error.message": "exception.message",
 		"error.type":    "exception.type",
@@ -160,6 +160,26 @@ func TestLoomToGenAIMappings(t *testing.T) {
 			t.Errorf("loomToGenAI[%q] = %q, want %q", loomKey, got, otelKey)
 		}
 	}
+	// Usage keys map on LLM spans only, and turn totals not at all.
+	for _, k := range []string{"llm.tokens.input", "llm.tokens.output", "llm.tokens.total",
+		"llm.tokens.cache_read", "llm.tokens.cache_write", "llm.cost.usd",
+		"conversation.tokens.input", "conversation.tokens.output", "conversation.tokens.total",
+		"conversation.cost.usd", "conversation.stop_reason"} {
+		if got, ok := loomToGenAI[k]; ok {
+			t.Errorf("loomToGenAI[%q] = %q; usage keys must not map on every span", k, got)
+		}
+	}
+	wantUsage := map[string]string{
+		"llm.tokens.output":      "gen_ai.usage.output_tokens",
+		"llm.tokens.cache_read":  "gen_ai.usage.cache_read.input_tokens",
+		"llm.tokens.cache_write": "gen_ai.usage.cache_write.input_tokens",
+		"llm.cost.usd":           "gen_ai.usage.cost",
+	}
+	for loomKey, otelKey := range wantUsage {
+		if got := llmUsageToGenAI[loomKey]; got != otelKey {
+			t.Errorf("llmUsageToGenAI[%q] = %q, want %q", loomKey, got, otelKey)
+		}
+	}
 }
 
 func TestGenAISystemNormalization(t *testing.T) {
@@ -167,15 +187,15 @@ func TestGenAISystemNormalization(t *testing.T) {
 		provider string
 		want     string
 	}{
-		{"anthropic", "anthropic"},         // already matches spec — no normalization
-		{"openai", "openai"},               // already matches spec
-		{"ollama", "ollama"},               // community convention, kept as-is
-		{"mistral", "mistral"},             // kept as-is
-		{"bedrock", "aws.bedrock"},         // normalized
-		{"bedrock-mantle", "aws.bedrock"},  // normalized (Mantle endpoint of the same service)
-		{"azure-openai", "azure_openai"},   // normalized
-		{"gemini", "google.generative_ai"}, // normalized
-		{"huggingface", "hugging_face"},    // normalized
+		{"anthropic", "anthropic"},          // already matches spec — no normalization
+		{"openai", "openai"},                // already matches spec
+		{"ollama", "ollama"},                // community convention, kept as-is
+		{"mistral", "mistral"},              // kept as-is
+		{"bedrock", "aws.bedrock"},          // normalized
+		{"bedrock-mantle", "aws.bedrock"},   // normalized (Mantle endpoint of the same service)
+		{"azure-openai", "azure.ai.openai"}, // normalized
+		{"gemini", "gcp.gemini"},            // normalized
+		{"huggingface", "hugging_face"},     // normalized
 	}
 	for _, tc := range tests {
 		t.Run(tc.provider, func(t *testing.T) {
@@ -459,6 +479,7 @@ func newInMemoryOTelTracer(t *testing.T) (*OTelTracer, *tracetest.InMemoryExport
 	provider := sdktrace.NewTracerProvider(
 		sdktrace.WithSyncer(exp), // synchronous export so spans are available immediately
 		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithIDGenerator(loomIDGenerator{}),
 	)
 	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
 	return &OTelTracer{
@@ -563,7 +584,7 @@ func TestThreeGenerationChain(t *testing.T) {
 
 func TestOTelTracerExportsParentChildLinkage(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSyncer(exporter), sdktrace.WithIDGenerator(loomIDGenerator{}))
 	tr := &OTelTracer{
 		provider: provider,
 		tracer:   provider.Tracer("loom-test"),
@@ -594,6 +615,262 @@ func TestOTelTracerExportsParentChildLinkage(t *testing.T) {
 	}
 	if childSpan.Parent.SpanID() != parentSpan.SpanContext.SpanID() {
 		t.Fatalf("child parent ID %s does not match parent span ID %s", childSpan.Parent.SpanID(), parentSpan.SpanContext.SpanID())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Exported OTel IDs and ContextWithTraceID overrides
+// ---------------------------------------------------------------------------
+
+func exportedByName(exp *tracetest.InMemoryExporter) map[string]tracetest.SpanStub {
+	byName := make(map[string]tracetest.SpanStub)
+	for _, s := range exp.GetSpans() {
+		byName[s.Name] = s
+	}
+	return byName
+}
+
+func TestStartSpan_SyncsLoomAndOTelIDs(t *testing.T) {
+	tr, exp := newInMemoryOTelTracer(t)
+
+	ctx, root := tr.StartSpan(context.Background(), "server.Weave", WithAttribute(AttrSessionID, "sess-sync"))
+	childCtx, child := tr.StartSpan(ctx, "agent.chat")
+	if got := TraceIDFromContext(ctx); got != root.TraceID {
+		t.Errorf("TraceIDFromContext(root ctx) = %s, want %s", got, root.TraceID)
+	}
+	if got := TraceIDFromContext(childCtx); got != root.TraceID {
+		t.Errorf("TraceIDFromContext(child ctx) = %s, want root trace %s", got, root.TraceID)
+	}
+	if got := child.Attributes[AttrSessionID]; got != "sess-sync" {
+		t.Errorf("child session.id = %v, want sess-sync", got)
+	}
+	tr.EndSpan(child)
+	tr.EndSpan(root)
+
+	byName := exportedByName(exp)
+	for _, loomSpan := range []*Span{root, child} {
+		stub, ok := byName[loomSpan.Name]
+		if !ok {
+			t.Fatalf("%s not exported", loomSpan.Name)
+		}
+		if len(loomSpan.TraceID) != 32 || len(loomSpan.SpanID) != 16 {
+			t.Errorf("%s: Loom IDs %q/%q, want 32-hex trace ID and 16-hex span ID", loomSpan.Name, loomSpan.TraceID, loomSpan.SpanID)
+		}
+		if got := stub.SpanContext.TraceID().String(); got != loomSpan.TraceID {
+			t.Errorf("%s: exported trace ID %s, Loom trace ID %s", loomSpan.Name, got, loomSpan.TraceID)
+		}
+		if got := stub.SpanContext.SpanID().String(); got != loomSpan.SpanID {
+			t.Errorf("%s: exported span ID %s, Loom span ID %s", loomSpan.Name, got, loomSpan.SpanID)
+		}
+	}
+	if child.ParentID != root.SpanID {
+		t.Errorf("child.ParentID = %s, want %s", child.ParentID, root.SpanID)
+	}
+	if got := byName["agent.chat"].Parent.SpanID().String(); got != root.SpanID {
+		t.Errorf("exported child parent = %s, want %s", got, root.SpanID)
+	}
+}
+
+func TestStartSpan_LateChildAfterParentEndSharesTraceID(t *testing.T) {
+	tr, exp := newInMemoryOTelTracer(t)
+
+	parentCtx, parent := tr.StartSpan(context.Background(), "agent.chat", WithAttribute(AttrSessionID, "sess-late"))
+	tr.EndSpan(parent)
+
+	_, late := tr.StartSpan(parentCtx, "graph_memory.extract")
+	tr.EndSpan(late)
+
+	byName := exportedByName(exp)
+	parentStub, lateStub := byName["agent.chat"], byName["graph_memory.extract"]
+	if lateStub.SpanContext.TraceID() != parentStub.SpanContext.TraceID() {
+		t.Errorf("late child trace %s, parent trace %s: child was split into a new trace",
+			lateStub.SpanContext.TraceID(), parentStub.SpanContext.TraceID())
+	}
+	if lateStub.Parent.SpanID() != parentStub.SpanContext.SpanID() {
+		t.Errorf("late child parent %s, want exported parent span %s",
+			lateStub.Parent.SpanID(), parentStub.SpanContext.SpanID())
+	}
+	if late.TraceID != parent.TraceID || late.ParentID != parent.SpanID {
+		t.Errorf("late child Loom IDs trace=%s parent=%s, want trace=%s parent=%s",
+			late.TraceID, late.ParentID, parent.TraceID, parent.SpanID)
+	}
+	if got := late.Attributes[AttrSessionID]; got != "sess-late" {
+		t.Errorf("late child session.id = %v, want sess-late", got)
+	}
+}
+
+func TestStartSpan_InheritsParentSessionIDConcurrently(t *testing.T) {
+	tr, _ := newInMemoryOTelTracer(t)
+	parentCtx, parent := tr.StartSpan(context.Background(), "agent.conversation_loop")
+	parent.SetAttribute(AttrSessionID, "sess-concurrent")
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			childCtx, child := tr.StartSpan(parentCtx, "graph_memory.extract")
+			if got := child.Attributes[AttrSessionID]; got != "sess-concurrent" {
+				t.Errorf("child session.id = %v, want sess-concurrent", got)
+			}
+			_, grandChild := tr.StartSpan(childCtx, SpanLLMCompletion)
+			if got := grandChild.Attributes[AttrSessionID]; got != "sess-concurrent" {
+				t.Errorf("grandchild session.id = %v, want sess-concurrent", got)
+			}
+			tr.EndSpan(grandChild)
+			tr.EndSpan(child)
+		}
+	}()
+	for i := 0; i < 1000; i++ {
+		parent.SetAttribute("conversation.turns", i)
+	}
+	wg.Wait()
+	tr.EndSpan(parent)
+}
+
+func TestStartSpan_ContextWithTraceIDOverride(t *testing.T) {
+	t.Run("valid 32-hex override becomes the trace ID of a root without parent", func(t *testing.T) {
+		tr, exp := newInMemoryOTelTracer(t)
+		const hexTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+		ctx := ContextWithTraceID(context.Background(), strings.ToUpper(hexTraceID))
+		spanCtx, root := tr.StartSpan(ctx, "server.Weave")
+		tr.EndSpan(root)
+
+		if root.TraceID != hexTraceID {
+			t.Fatalf("root.TraceID = %s, want %s", root.TraceID, hexTraceID)
+		}
+		if got := TraceIDFromContext(spanCtx); got != hexTraceID {
+			t.Fatalf("TraceIDFromContext = %s, want %s", got, hexTraceID)
+		}
+		if _, ok := root.Attributes["loom.trace_id_override"]; ok {
+			t.Fatal("valid override must not be recorded in loom.trace_id_override")
+		}
+		spans := exp.GetSpans()
+		if len(spans) != 1 {
+			t.Fatalf("exported spans = %d, want 1", len(spans))
+		}
+		if got := spans[0].SpanContext.TraceID().String(); got != hexTraceID {
+			t.Fatalf("exported TraceID = %s, want %s", got, hexTraceID)
+		}
+		if spans[0].Parent.IsValid() {
+			t.Fatalf("exported root has parent span %s (remote=%t), want invalid parent",
+				spans[0].Parent.SpanID(), spans[0].Parent.IsRemote())
+		}
+	})
+
+	for _, tc := range []struct{ name, override string }{
+		{"dashed UUID", "550e8400-e29b-41d4-a716-446655440000"},
+		{"all-zero 32-hex", "00000000000000000000000000000000"},
+		{"short hex", "4bf92f35"},
+	} {
+		t.Run(tc.name+" override is recorded and SDK assigns a valid ID", func(t *testing.T) {
+			tr, exp := newInMemoryOTelTracer(t)
+
+			ctx := ContextWithTraceID(context.Background(), tc.override)
+			_, root := tr.StartSpan(ctx, "server.Weave")
+			tr.EndSpan(root)
+
+			if root.TraceID == tc.override || len(root.TraceID) != 32 {
+				t.Fatalf("root.TraceID = %q, want a 32-hex SDK trace ID", root.TraceID)
+			}
+			if got := root.Attributes["loom.trace_id_override"]; got != tc.override {
+				t.Fatalf("loom.trace_id_override = %v, want %q", got, tc.override)
+			}
+			spans := exp.GetSpans()
+			if len(spans) != 1 {
+				t.Fatalf("exported spans = %d, want 1", len(spans))
+			}
+			if !spans[0].SpanContext.TraceID().IsValid() {
+				t.Fatal("exported trace ID is not valid")
+			}
+			if got := spans[0].SpanContext.TraceID().String(); got != root.TraceID {
+				t.Fatalf("exported TraceID = %s, want %s", got, root.TraceID)
+			}
+			if spans[0].Parent.IsValid() {
+				t.Fatal("exported root has a parent, want none")
+			}
+			if got := spanStubAttr(spans[0], "loom.trace_id_override"); got != tc.override {
+				t.Fatalf("exported loom.trace_id_override = %q, want %q", got, tc.override)
+			}
+		})
+	}
+
+	t.Run("active parent wins over ContextWithTraceID", func(t *testing.T) {
+		tr, exp := newInMemoryOTelTracer(t)
+		parentCtx, parent := tr.StartSpan(context.Background(), "server.Weave")
+		overrideCtx := ContextWithTraceID(parentCtx, "4bf92f3577b34da6a3ce929d0e0e4736")
+		_, child := tr.StartSpan(overrideCtx, "agent.chat")
+		tr.EndSpan(child)
+		tr.EndSpan(parent)
+
+		if child.TraceID != parent.TraceID || child.ParentID != parent.SpanID {
+			t.Fatalf("child trace=%s parent=%s, want trace=%s parent=%s",
+				child.TraceID, child.ParentID, parent.TraceID, parent.SpanID)
+		}
+		if _, ok := child.Attributes["loom.trace_id_override"]; ok {
+			t.Fatal("override must be ignored, not recorded, when a parent exists")
+		}
+		byName := exportedByName(exp)
+		for _, s := range byName {
+			if got := s.SpanContext.TraceID().String(); got != parent.TraceID {
+				t.Fatalf("exported %s TraceID = %s, want %s", s.Name, got, parent.TraceID)
+			}
+		}
+		if got := byName["agent.chat"].Parent.SpanID().String(); got != parent.SpanID {
+			t.Fatalf("exported child parent = %s, want %s", got, parent.SpanID)
+		}
+	})
+
+	t.Run("ended parent wins over ContextWithTraceID", func(t *testing.T) {
+		tr, exp := newInMemoryOTelTracer(t)
+		parentCtx, parent := tr.StartSpan(context.Background(), "agent.chat")
+		tr.EndSpan(parent)
+		overrideCtx := ContextWithTraceID(parentCtx, "4bf92f3577b34da6a3ce929d0e0e4736")
+		_, late := tr.StartSpan(overrideCtx, "graph_memory.extract")
+		tr.EndSpan(late)
+
+		byName := exportedByName(exp)
+		lateStub := byName["graph_memory.extract"]
+		if got := lateStub.SpanContext.TraceID().String(); got != parent.TraceID {
+			t.Fatalf("late child exported TraceID = %s, want parent trace %s", got, parent.TraceID)
+		}
+		if got := lateStub.Parent.SpanID().String(); got != parent.SpanID {
+			t.Fatalf("late child exported parent = %s, want %s", got, parent.SpanID)
+		}
+	})
+}
+
+func spanStubAttr(s tracetest.SpanStub, key string) string {
+	for _, kv := range s.Attributes {
+		if string(kv.Key) == key {
+			return kv.Value.AsString()
+		}
+	}
+	return ""
+}
+
+func TestLoomIDGenerator(t *testing.T) {
+	gen := loomIDGenerator{}
+	want, err := oteltrace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tid, sid := gen.NewIDs(context.WithValue(context.Background(), rootTraceIDOverrideKey{}, want))
+	if tid != want || !sid.IsValid() {
+		t.Fatalf("NewIDs with override = %s/%s, want %s and a valid span ID", tid, sid, want)
+	}
+	tid, sid = gen.NewIDs(context.WithValue(context.Background(), rootTraceIDOverrideKey{}, oteltrace.TraceID{}))
+	if !tid.IsValid() || tid == want || !sid.IsValid() {
+		t.Fatalf("NewIDs with zero override = %s/%s, want random valid IDs", tid, sid)
+	}
+	tid, _ = gen.NewIDs(context.Background())
+	if !tid.IsValid() {
+		t.Fatal("NewIDs without override returned an invalid trace ID")
+	}
+	if sid := gen.NewSpanID(context.Background(), want); !sid.IsValid() {
+		t.Fatal("NewSpanID returned an invalid span ID")
 	}
 }
 
@@ -738,6 +1015,422 @@ func TestResolveOTelConfigInsecure(t *testing.T) {
 			t.Error("explicit Insecure=true should not be overwritten")
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// OTLP/HTTP receiver: path, project header and payload reach the backend
+// ---------------------------------------------------------------------------
+
+type otlpRequest struct {
+	method      string
+	path        string
+	contentType string
+	project     string
+	body        []byte
+	err         error
+}
+
+// otlpReceiver is an in-process OTLP/HTTP receiver. It keeps the first request
+// for inspection and counts every request.
+type otlpReceiver struct {
+	srv   *httptest.Server
+	first chan otlpRequest
+	count atomic.Int64
+}
+
+// maxOTLPTestBody bounds how much of a request body the receiver reads, so a
+// misbehaving exporter cannot make the test allocate without limit.
+const maxOTLPTestBody = 4 << 20
+
+func newOTLPReceiver(t *testing.T) *otlpReceiver {
+	t.Helper()
+	rcv := &otlpReceiver{first: make(chan otlpRequest, 1)}
+	rcv.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rcv.count.Add(1)
+		rec := otlpRequest{
+			method:      r.Method,
+			path:        r.URL.Path,
+			contentType: r.Header.Get("Content-Type"),
+			project:     r.Header.Get("x-project-name"),
+		}
+		var reader io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gz, err := gzip.NewReader(r.Body)
+			if err != nil {
+				rec.err = err
+			} else {
+				defer func() { _ = gz.Close() }()
+				reader = gz
+			}
+		}
+		if rec.err == nil {
+			rec.body, rec.err = io.ReadAll(io.LimitReader(reader, maxOTLPTestBody))
+		}
+		// Never block the handler: a blocked handler would make srv.Close in
+		// the test cleanup wait forever. Only the first request is inspected;
+		// any later one (a second batch) is counted above and dropped here.
+		select {
+		case rcv.first <- rec:
+		default:
+		}
+		// The record is stored before the response is written, so once the
+		// exporter's request has returned, the record is already in rcv.first.
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(rcv.srv.Close)
+	return rcv
+}
+
+// exportedSpanNames decodes an OTLP/HTTP protobuf body and returns its span names.
+func exportedSpanNames(t *testing.T, body []byte) []string {
+	t.Helper()
+	var payload coltracepb.ExportTraceServiceRequest
+	if err := proto.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("decoding OTLP payload: %v", err)
+	}
+	var names []string
+	for _, rs := range payload.GetResourceSpans() {
+		for _, ss := range rs.GetScopeSpans() {
+			for _, s := range ss.GetSpans() {
+				names = append(names, s.GetName())
+			}
+		}
+	}
+	return names
+}
+
+func TestOTelTracerExportsToOTLPReceiver(t *testing.T) {
+	// Keep the test hermetic. Header env vars would replace the configured
+	// headers, and endpoint env vars would otherwise depend on the SDK letting
+	// the explicit endpoint option win over them.
+	for _, k := range []string{
+		"OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS", "LOOM_OTLP_HEADERS",
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "LOOM_OTLP_ENDPOINT",
+	} {
+		t.Setenv(k, "")
+	}
+
+	// /v1/traces is the path Phoenix serves, but it is also the path the OTLP
+	// SDK uses when it is given no path at all. A test with only that path
+	// would still pass if Loom dropped the configured path, so a second case
+	// uses a path no SDK default produces (a reverse proxy in front of Phoenix
+	// is the real-world case).
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "Phoenix path /v1/traces", path: "/v1/traces"},
+		{name: "non-default path", path: "/loom-test/otlp/spans"},
+	} {
+		t.Run("mode otel sends the span to the configured endpoint, "+tc.name, func(t *testing.T) {
+			rcv := newOTLPReceiver(t)
+
+			tr, err := NewAutoSelectTracer(&AutoSelectConfig{
+				Mode:         TracerModeOTel,
+				OTLPEndpoint: rcv.srv.URL + tc.path,
+				OTLPHeaders:  map[string]string{"x-project-name": "loom-receiver-test"},
+				OTLPInsecure: true,
+				ServiceName:  "loom-test",
+			})
+			if err != nil {
+				t.Fatalf("NewAutoSelectTracer: %v", err)
+			}
+			otelTracer, ok := tr.(*OTelTracer)
+			if !ok {
+				t.Fatalf("mode otel returned %T, want *OTelTracer", tr)
+			}
+			// Registered after newOTLPReceiver's srv.Close, so it runs first
+			// (cleanups run last-in, first-out): the exporter stops while the
+			// receiver can still answer. The timeout keeps a stuck export from
+			// hanging the test.
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = otelTracer.Shutdown(ctx)
+			})
+
+			_, span := tr.StartSpan(context.Background(), "agent.chat")
+			tr.EndSpan(span)
+
+			// Flush exports synchronously and returns the export error, so a
+			// nil error means the receiver has answered the request.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := tr.Flush(ctx); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+
+			var rec otlpRequest
+			select {
+			case rec = <-rcv.first:
+			default:
+				t.Fatal("receiver got no request after Flush")
+			}
+			if rec.err != nil {
+				t.Fatalf("reading request body: %v", rec.err)
+			}
+			if rec.method != http.MethodPost {
+				t.Errorf("request method = %q, want POST", rec.method)
+			}
+			if rec.path != tc.path {
+				t.Errorf("request path = %q, want %q", rec.path, tc.path)
+			}
+			if rec.contentType != "application/x-protobuf" {
+				t.Errorf("Content-Type = %q, want application/x-protobuf", rec.contentType)
+			}
+			if rec.project != "loom-receiver-test" {
+				t.Errorf("x-project-name header = %q, want loom-receiver-test", rec.project)
+			}
+
+			names := exportedSpanNames(t, rec.body)
+			if len(names) == 0 {
+				t.Fatal("decoded OTLP payload has no spans")
+			}
+			found := false
+			for _, n := range names {
+				if n == "agent.chat" {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("exported spans %v do not include agent.chat", names)
+			}
+		})
+	}
+
+	t.Run("mode none sends no request", func(t *testing.T) {
+		rcv := newOTLPReceiver(t)
+
+		tr, err := NewAutoSelectTracer(&AutoSelectConfig{
+			Mode:         TracerModeNone,
+			OTLPEndpoint: rcv.srv.URL + "/v1/traces",
+			OTLPHeaders:  map[string]string{"x-project-name": "loom-receiver-test"},
+			OTLPInsecure: true,
+			ServiceName:  "loom-test",
+		})
+		if err != nil {
+			t.Fatalf("NewAutoSelectTracer: %v", err)
+		}
+		_, span := tr.StartSpan(context.Background(), "agent.chat")
+		tr.EndSpan(span)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tr.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+
+		// Close waits for in-flight requests, so the count read after it is
+		// final: no sleep and no timing window decide this assertion.
+		rcv.srv.Close()
+		if n := rcv.count.Load(); n != 0 {
+			t.Fatalf("mode none sent %d request(s) to the receiver", n)
+		}
+	})
+}
+
+type failingAttributeMarshaler struct{}
+
+func (failingAttributeMarshaler) MarshalJSON() ([]byte, error) {
+	return nil, errors.New("private-marshaler-error")
+}
+
+type panickingAttributeMarshaler struct{}
+
+func (panickingAttributeMarshaler) MarshalJSON() ([]byte, error) {
+	panic("private-marshaler-panic")
+}
+
+type typedAttributeBytes []byte
+
+type attributeWithBytes struct {
+	Data []byte `json:"data"`
+}
+
+type attributeWithIgnoredBytes struct {
+	Name   string `json:"name"`
+	Secret []byte `json:"-"`
+	hidden []byte
+}
+
+type attributeWithPrivateMarshaledBytes struct {
+	secret []byte
+}
+
+func (v attributeWithPrivateMarshaledBytes) MarshalJSON() ([]byte, error) {
+	return json.Marshal(v.secret)
+}
+
+func TestOTelTracerExportsRedactedTypedValues(t *testing.T) {
+	for _, k := range []string{"OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS", "LOOM_OTLP_HEADERS"} {
+		t.Setenv(k, "")
+	}
+	var mu sync.Mutex
+	var reported []error
+	previous := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reported = append(reported, err)
+	}))
+	t.Cleanup(func() { otel.SetErrorHandler(previous) })
+
+	rcv := newOTLPReceiver(t)
+	tr, err := NewOTelTracer(OTelConfig{
+		Endpoint:    rcv.srv.URL + "/v1/traces",
+		ServiceName: "redaction-test",
+		Insecure:    true,
+		Privacy:     PrivacyConfig{RedactCredentials: true, RedactPII: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Shutdown(context.Background()) })
+
+	input := map[string]interface{}{
+		"typed": []string{"password=hunter2", "email=user@example.com"},
+		"nested": []map[string]string{{
+			"accessToken": "opaque-nested-secret",
+			"contact":     "other@example.com",
+			"safe":        "preserved",
+		}},
+		"nested_keys": map[string]string{
+			"password=secret-in-key": "safe",
+			"owner@example.com":      "safe",
+		},
+	}
+	_, span := tr.StartSpan(context.Background(), "redaction.test")
+	span.SetAttribute("payload", input)
+	span.SetAttribute("list", []string{"password=hunter2", "user@example.com"})
+	span.SetAttribute("accessToken", "opaque-key-secret")
+	span.SetAttribute("bad", make(chan int))
+	span.SetAttribute("nested_bad", map[string]interface{}{"value": make(chan int)})
+	span.SetAttribute("marshal_error", failingAttributeMarshaler{})
+	span.SetAttribute("marshal_panic", panickingAttributeMarshaler{})
+	byteSecret := []byte("password=secret-in-bytes")
+	span.SetAttribute("bytes", byteSecret)
+	span.SetAttribute("nested_bytes", map[string]interface{}{
+		"items": []interface{}{map[string]interface{}{"value": typedAttributeBytes(byteSecret)}},
+	})
+	span.SetAttribute("struct_bytes", attributeWithBytes{Data: byteSecret})
+	span.SetAttribute("embedded_bytes", struct{ attributeWithBytes }{attributeWithBytes{Data: byteSecret}})
+	span.SetAttribute("array_bytes", [4]byte{'s', 'a', 'f', 'e'})
+	overlapping := []interface{}{"safe", byteSecret}
+	span.SetAttribute("overlapping", []interface{}{overlapping[:1], overlapping[:2]})
+	span.SetAttribute("colliding_keys", map[string]string{"password=first-secret": "a", "password=second-secret": "b"})
+	span.SetAttribute("raw_json", json.RawMessage(`{"password":"raw-json-secret","safe":"preserved"}`))
+	span.SetAttribute("ignored_bytes", attributeWithIgnoredBytes{Name: "preserved", Secret: byteSecret, hidden: byteSecret})
+	span.SetAttribute("custom_bytes", attributeWithPrivateMarshaledBytes{secret: byteSecret})
+	span.SetAttribute("timestamp", time.Unix(1, 0).In(time.FixedZone("test", 0)))
+	cyclic := make(map[string]interface{})
+	cyclic["self"] = cyclic
+	span.SetAttribute("cyclic", cyclic)
+	dynamicType := reflect.StructOf([]reflect.StructField{{
+		Name: "Value",
+		Type: reflect.TypeOf(make(chan int)),
+		Tag:  `json:"password=secret-in-type-tag"`,
+	}})
+	span.SetAttribute("dynamic_bad", reflect.New(dynamicType).Elem().Interface())
+	span.AddEvent("result", map[string]interface{}{
+		"payload":      input,
+		"refreshToken": "opaque-key-secret",
+		"bad":          make(chan int),
+		"bytes":        byteSecret,
+		"nested_bytes": map[string]interface{}{"value": &attributeWithBytes{Data: byteSecret}},
+	})
+	span.Status = Status{Code: StatusError, Message: "password=hunter2 contact user@example.com"}
+	tr.EndSpan(span)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := tr.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var rec otlpRequest
+	select {
+	case rec = <-rcv.first:
+	case <-ctx.Done():
+		t.Fatal("receiver did not get a redacted span")
+	}
+	if rec.err != nil {
+		t.Fatal(rec.err)
+	}
+	for _, secret := range []string{"hunter2", "user@example.com", "other@example.com", "opaque-nested-secret",
+		"opaque-key-secret", "raw-json-secret", "secret-in-key", "owner@example.com", "first-secret", "second-secret",
+		string(byteSecret), base64.StdEncoding.EncodeToString(byteSecret)} {
+		if strings.Contains(string(rec.body), secret) {
+			t.Errorf("secret %q appeared in the OTLP payload", secret)
+		}
+	}
+	var payload coltracepb.ExportTraceServiceRequest
+	if err := proto.Unmarshal(rec.body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	resources := payload.GetResourceSpans()
+	if len(resources) != 1 || len(resources[0].GetScopeSpans()) != 1 || len(resources[0].GetScopeSpans()[0].GetSpans()) != 1 {
+		t.Fatal("expected exactly one exported span")
+	}
+	exported := resources[0].GetScopeSpans()[0].GetSpans()[0]
+	spanValues := make(map[string]string)
+	for _, attr := range exported.GetAttributes() {
+		spanValues[attr.GetKey()] = attr.GetValue().GetStringValue()
+	}
+	events := exported.GetEvents()
+	if len(events) != 1 {
+		t.Fatal("expected one exported event")
+	}
+	eventValues := make(map[string]string)
+	for _, attr := range events[0].GetAttributes() {
+		eventValues[attr.GetKey()] = attr.GetValue().GetStringValue()
+	}
+	for _, data := range []string{spanValues["loom.payload"], eventValues["payload"]} {
+		var decoded map[string]interface{}
+		if err := json.Unmarshal([]byte(data), &decoded); err != nil {
+			t.Fatalf("nested value is not exported as JSON: %q: %v", data, err)
+		}
+		if !strings.Contains(data, RedactedValue) || !strings.Contains(data, "[EMAIL_REDACTED]") || !strings.Contains(data, "preserved") {
+			t.Errorf("typed values were not correctly redacted: %q", data)
+		}
+	}
+	for _, key := range []string{"loom.accessToken", "loom.bad", "loom.nested_bad", "loom.marshal_error", "loom.marshal_panic",
+		"loom.bytes", "loom.nested_bytes", "loom.struct_bytes", "loom.embedded_bytes", "loom.array_bytes", "loom.overlapping", "loom.colliding_keys", "loom.cyclic", "loom.custom_bytes", "loom.dynamic_bad"} {
+		if _, ok := spanValues[key]; ok {
+			t.Errorf("unsafe span attribute %q survived", key)
+		}
+	}
+	if raw := spanValues["loom.raw_json"]; !strings.Contains(raw, RedactedValue) || !strings.Contains(raw, "preserved") {
+		t.Errorf("inspectable raw JSON was not preserved and redacted: %q", raw)
+	}
+	if ignored := spanValues["loom.ignored_bytes"]; !strings.Contains(ignored, "preserved") {
+		t.Errorf("struct with non-serialized bytes was not preserved: %q", ignored)
+	}
+	if spanValues["loom.timestamp"] != "1970-01-01T00:00:01Z" {
+		t.Errorf("inspectable marshaler was not preserved: %q", spanValues["loom.timestamp"])
+	}
+	for _, key := range []string{"refreshToken", "bad", "bytes", "nested_bytes"} {
+		if _, ok := eventValues[key]; ok {
+			t.Errorf("unsafe event attribute %q survived", key)
+		}
+	}
+	if strings.Contains(exported.GetStatus().GetMessage(), "hunter2") || strings.Contains(exported.GetStatus().GetMessage(), "user@example.com") {
+		t.Errorf("status message was not redacted: %q", exported.GetStatus().GetMessage())
+	}
+	if input["typed"].([]string)[0] != "password=hunter2" ||
+		span.Events[0].Attributes["refreshToken"] != "opaque-key-secret" {
+		t.Error("redaction modified the caller's nested values or event")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) < 17 {
+		t.Errorf("reported %d conversion failures, want at least 17", len(reported))
+	}
+	for _, err := range reported {
+		for _, secret := range []string{"private-marshaler", "secret-in-bytes", "first-secret", "second-secret", "secret-in-type-tag"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error handler exposed a value or marshaler message: %v", err)
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------

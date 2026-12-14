@@ -267,3 +267,88 @@ func TestParseBearer(t *testing.T) {
 		assert.Equal(t, want, parseBearer(in), "parseBearer(%q)", in)
 	}
 }
+
+func TestAuthenticator_AuthenticateHTTP(t *testing.T) {
+	secret := []byte("secret")
+	a := testHS256Authenticator(t, secret)
+	token := mintHS256(t, secret, validClaims())
+
+	t.Run("valid bearer sets user id from sub", func(t *testing.T) {
+		ctx, err := a.AuthenticateHTTP(context.Background(), "Bearer "+token)
+		require.NoError(t, err)
+		assert.Equal(t, "user-123", postgres.UserIDFromContext(ctx))
+	})
+
+	t.Run("missing bearer is Unauthenticated when required", func(t *testing.T) {
+		_, err := a.AuthenticateHTTP(context.Background(), "")
+		require.Error(t, err)
+		assert.Equal(t, codes.Unauthenticated, status.Code(err))
+	})
+
+	t.Run("invalid bearer is Unauthenticated", func(t *testing.T) {
+		_, err := a.AuthenticateHTTP(context.Background(), "Bearer not-a-jwt")
+		require.Error(t, err)
+		assert.Equal(t, codes.Unauthenticated, status.Code(err))
+	})
+}
+
+func TestDirectHTTPAuthentication(t *testing.T) {
+	secret := []byte("test-secret")
+	auth := testHS256Authenticator(t, secret)
+	valid := "Bearer " + mintHS256(t, secret, validClaims())
+	h := NewHTTPServer(nil, "", "", nil)
+	h.SetAuthenticator(auth)
+	h.SetAppHTMLProvider(newTestProvider())
+	handler := h.gatewayHandler(http.NotFoundHandler())
+	for _, tt := range []struct {
+		method, path string
+		status       int
+	}{
+		{"GET", "/apps", http.StatusMovedPermanently}, {"GET", "/apps/", http.StatusOK},
+		{"GET", "/apps/data-chart", http.StatusOK}, {"GET", "/swagger-ui", http.StatusOK},
+		{"POST", "/v1/weave:stream", http.StatusBadRequest}, // Empty body, only parsed after auth.
+		{"POST", "/v1/project-sessions/s:streamWeave", http.StatusNotImplemented},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			for _, values := range [][]string{nil, {"Basic unrelated"}, {"Bearer bad"}, {valid, valid}, {valid}} {
+				req := httptest.NewRequest(tt.method, tt.path, nil)
+				req.Header.Set("Grpc-Metadata-X-User-Id", "other")
+				for _, val := range values {
+					req.Header.Add("Authorization", val)
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if len(values) == 1 && values[0] == valid {
+					require.Equal(t, tt.status, rec.Code)
+					continue
+				}
+				require.Equal(t, http.StatusUnauthorized, rec.Code)
+				require.Equal(t, "Bearer", rec.Header().Get("WWW-Authenticate"))
+				require.NotContains(t, rec.Body.String(), valid)
+			}
+		})
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/health", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestOptionalAuthRejectsAmbiguousCredentials(t *testing.T) {
+	a, err := NewAuthenticator(t.Context(), AuthConfig{HS256Secret: []byte("test"), Required: false})
+	require.NoError(t, err)
+	for _, value := range []string{"Basic wrong", "Bearer ", "invalid"} {
+		_, err := a.AuthenticateHTTP(t.Context(), value)
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+		_, err = a.authenticate(metadata.NewIncomingContext(t.Context(), metadata.Pairs(authMetadataKey, value, UserIDHeader, "other")))
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+	}
+}
+
+func TestLocalHTTPRejectsCrossOriginPost(t *testing.T) {
+	h := NewHTTPServer(nil, "", "", nil)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:5006/v1/weave:stream", nil)
+	req.Header.Set("Origin", "https://unrelated.example")
+	rec := httptest.NewRecorder()
+	h.gatewayHandler(http.NotFoundHandler()).ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+}

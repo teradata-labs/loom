@@ -264,6 +264,8 @@ type TUIConfig struct {
 	Theme string `mapstructure:"theme"`
 }
 
+const defaultServerHost = "127.0.0.1"
+
 // ServerConfig holds server-specific configuration.
 type ServerConfig struct {
 	Port              int    `mapstructure:"port"`
@@ -305,14 +307,10 @@ type SupabaseAuthConfig struct {
 
 // CORSServerConfig holds CORS configuration for HTTP endpoints.
 //
-// SECURITY WARNING: The default configuration uses wildcard origins (["*"]) which is
-// ONLY appropriate for development environments or purely public APIs. For production:
-//   - Set allowed_origins to specific domains: ["https://yourdomain.com"]
-//   - NEVER use ["*"] with allow_credentials: true (browser will reject it)
-//   - Consider using environment-based configuration
+// Browser access from a different origin requires an explicit allowlist.
 type CORSServerConfig struct {
-	Enabled          bool     `mapstructure:"enabled"`           // Enable CORS (default: true)
-	AllowedOrigins   []string `mapstructure:"allowed_origins"`   // Allowed origins (default: ["*"] - INSECURE for production!)
+	Enabled          bool     `mapstructure:"enabled"`           // Enable CORS (default: false)
+	AllowedOrigins   []string `mapstructure:"allowed_origins"`   // Explicitly allowed browser origins
 	AllowedMethods   []string `mapstructure:"allowed_methods"`   // Allowed HTTP methods (default: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])
 	AllowedHeaders   []string `mapstructure:"allowed_headers"`   // Allowed headers (default: ["*"])
 	ExposedHeaders   []string `mapstructure:"exposed_headers"`   // Exposed headers (default: ["Content-Length", "Content-Type"])
@@ -344,6 +342,9 @@ type ManualTLSConfig struct {
 	KeyFile           string `mapstructure:"key_file"`            // Path to private key file
 	CAFile            string `mapstructure:"ca_file"`             // Path to CA certificate (optional, for mTLS)
 	RequireClientCert bool   `mapstructure:"require_client_cert"` // Require client certificates (mTLS)
+	// Separate credentials for the HTTP gateway when it dials our gRPC listener.
+	GatewayClientCertFile string `mapstructure:"gateway_client_cert_file"`
+	GatewayClientKeyFile  string `mapstructure:"gateway_client_key_file"`
 }
 
 // LetsEncryptConfig holds Let's Encrypt configuration.
@@ -374,8 +375,11 @@ type ProviderPoolEntry struct {
 
 // LLMConfig holds LLM provider configuration.
 type LLMConfig struct {
-	Provider string `mapstructure:"provider"` // anthropic, bedrock, ollama
-	Model    string `mapstructure:"model"`    // Deprecated: use provider-specific model fields
+	// ChatGPT uses a local OAuth profile, independent of OpenAI API credentials.
+	ChatGPTProfile string `mapstructure:"chatgpt_profile"`
+	ChatGPTModel   string `mapstructure:"chatgpt_model"`
+	Provider       string `mapstructure:"provider"` // anthropic, bedrock, ollama
+	Model          string `mapstructure:"model"`    // Deprecated: use provider-specific model fields
 
 	// Anthropic-specific
 	AnthropicAPIKey string `mapstructure:"anthropic_api_key"` // From CLI/env/keyring only
@@ -1040,7 +1044,9 @@ type SchedulerConfig struct {
 	// Default: $LOOM_DATA_DIR/workflows/
 	WorkflowDir string `mapstructure:"workflow_dir"`
 
-	// DBPath is the path to the scheduler SQLite database
+	// DBPath is the path to the scheduler SQLite database. On a single-database
+	// install (SQLite backend, not encrypted) schedules live in loom.db and an
+	// existing file here is folded into it at startup.
 	// Default: $LOOM_DATA_DIR/scheduler.db
 	DBPath string `mapstructure:"db_path"`
 
@@ -1386,8 +1392,8 @@ func malformedMapEnvVars(err error) []string {
 func setDefaults() {
 	// Server defaults
 	viper.SetDefault("server.port", 60051)
-	viper.SetDefault("server.host", "0.0.0.0")
-	viper.SetDefault("server.enable_reflection", true)
+	viper.SetDefault("server.host", defaultServerHost)
+	viper.SetDefault("server.enable_reflection", false)
 	viper.SetDefault("server.insecure_admin", false)
 	viper.SetDefault("server.allow_time_override", false)
 	viper.SetDefault("server.allow_assistant_override", false)
@@ -1403,11 +1409,9 @@ func setDefaults() {
 	viper.SetDefault("server.clarification.rpc_timeout_seconds", 5)
 	viper.SetDefault("server.clarification.channel_send_timeout_ms", 100)
 
-	// CORS defaults (permissive for development, MUST be configured for production)
-	// SECURITY WARNING: Defaults to wildcard origins for best DX - change in production!
-	// Set LOOM_CORS_ORIGINS env var or server.cors.allowed_origins in config for production.
-	viper.SetDefault("server.cors.enabled", true)
-	viper.SetDefault("server.cors.allowed_origins", []string{"*"}) // INSECURE for production!
+	// A browser on the same machine can reach a loopback server.
+	viper.SetDefault("server.cors.enabled", false)
+	viper.SetDefault("server.cors.allowed_origins", []string{})
 	viper.SetDefault("server.cors.allowed_methods", []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"})
 	viper.SetDefault("server.cors.allowed_headers", []string{"*"})
 	viper.SetDefault("server.cors.exposed_headers", []string{"Content-Length", "Content-Type"})
@@ -1462,6 +1466,8 @@ func setDefaults() {
 	viper.SetDefault("llm.bedrock_secret_access_key", "")
 	viper.SetDefault("llm.bedrock_session_token", "")
 	viper.SetDefault("llm.bedrock_bearer_token", "")
+	viper.SetDefault("llm.chatgpt_profile", "default")
+	viper.SetDefault("llm.chatgpt_model", "")
 	viper.SetDefault("llm.openai_api_key", "")
 	viper.SetDefault("llm.azure_openai_api_key", "")
 	viper.SetDefault("llm.azure_openai_entra_token", "")
@@ -1808,9 +1814,21 @@ func GetSecretMappings() []SecretMapping {
 	}
 }
 
-// validateAuth checks the endpoint authentication configuration when enabled.
+// bindHost keeps an empty configuration local. Passing an empty string to
+// net.Listen would silently bind every interface.
+func (s *ServerConfig) bindHost() string {
+	if s.Host == "" {
+		return defaultServerHost
+	}
+	return s.Host
+}
+
+// validateAuth checks the configuration of both listeners.
 func (c *Config) validateAuth() error {
 	a := c.Server.Auth
+	if !isLoopbackHost(c.Server.bindHost()) && (!a.Enabled || a.Mode != "required") {
+		return fmt.Errorf("non-loopback server.host %q requires server.auth.enabled=true, server.auth.mode=required and TLS. Use 127.0.0.1 for local access", c.Server.Host)
+	}
 	if !a.Enabled {
 		return nil
 	}
@@ -1828,7 +1846,7 @@ func (c *Config) validateAuth() error {
 		return fmt.Errorf("server.auth requires issuer and audience: set server.auth.supabase.project_ref to derive them, or set them explicitly")
 	}
 	// Tokens must not traverse a non-loopback interface in plaintext.
-	if !c.Server.TLS.Enabled && !isLoopbackHost(c.Server.Host) {
+	if !c.Server.TLS.Enabled && !isLoopbackHost(c.Server.bindHost()) {
 		return fmt.Errorf("server.auth.enabled requires TLS when server.host is not loopback (got %q); "+
 			"set server.tls.enabled=true or bind server.host to 127.0.0.1", c.Server.Host)
 	}
@@ -1961,6 +1979,16 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	if c.Server.TLS.Manual.RequireClientCert {
+		manual := c.Server.TLS.Manual
+		if !c.Server.TLS.Enabled || c.Server.TLS.Mode != "manual" || manual.CAFile == "" {
+			return fmt.Errorf("require_client_cert needs manual TLS with a client ca_file")
+		}
+		if c.Server.HTTPPort > 0 && (manual.GatewayClientCertFile == "" || manual.GatewayClientKeyFile == "") {
+			return fmt.Errorf("HTTP with required mTLS needs server.tls.manual.gateway_client_cert_file and gateway_client_key_file, or set server.http_port=0")
+		}
+	}
+
 	if err := c.validateShellExecute(); err != nil {
 		return err
 	}
@@ -2006,6 +2034,10 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("ollama model is required (set llm.ollama_model in config)")
 		}
 
+	case "chatgpt":
+		if c.LLM.ChatGPTModel == "" {
+			return fmt.Errorf("chatgpt_model is required; run loom chatgpt models after loom chatgpt login")
+		}
 	case "openai":
 		if c.LLM.OpenAIAPIKey == "" {
 			return fmt.Errorf("openai API key is required (set via --openai-key, LOOM_LLM_OPENAI_API_KEY, or save to keyring with 'looms config set-key openai_api_key')")
@@ -2046,7 +2078,7 @@ func (c *Config) Validate() error {
 		}
 
 	default:
-		return fmt.Errorf("unsupported LLM provider: %s (must be anthropic, bedrock, bedrock-mantle, ollama, openai, azure-openai, mistral, gemini, huggingface, litellm, or vercel-ai-gateway)", c.LLM.Provider)
+		return fmt.Errorf("unsupported LLM provider: %s (must be anthropic, bedrock, bedrock-mantle, ollama, openai, chatgpt, azure-openai, mistral, gemini, huggingface, litellm, or vercel-ai-gateway)", c.LLM.Provider)
 	}
 
 	// Door admission knobs: a negative value is a configuration error, not a
@@ -2115,7 +2147,9 @@ func (c *Config) Validate() error {
 			if storageType == "" {
 				storageType = "memory" // Default to memory storage
 			}
-			if storageType == "sqlite" && c.Observability.SQLitePath == "" {
+			// On a single-database install eval runs go to loom.db and
+			// sqlite_path is not needed.
+			if storageType == "sqlite" && c.Observability.SQLitePath == "" && !c.singleDatabase() {
 				return fmt.Errorf("observability.sqlite_path is required when storage_type=sqlite")
 			}
 		case "service":
@@ -2227,14 +2261,14 @@ func GenerateExampleConfig() string {
 
 server:
   port: 60051
-  host: 0.0.0.0
-  enable_reflection: true
+  host: 127.0.0.1
+  enable_reflection: false
   # insecure_admin: false  # Set to true to allow admin endpoints without LOOM_ADMIN_TOKEN (NOT recommended for production)
   # allow_time_override: false  # Set to true to honor WeaveRequest.occurred_at (replayed/imported conversations only)
   # allow_assistant_override: false  # Set to true to honor WeaveRequest.replay_assistant_message (generation-free conversation replay only)
 
 llm:
-  # Provider options: anthropic, bedrock, bedrock-mantle, ollama, openai, azure-openai, mistral, gemini, huggingface, litellm, vercel-ai-gateway
+  # Provider options: anthropic, bedrock, bedrock-mantle, ollama, openai, chatgpt, azure-openai, mistral, gemini, huggingface, litellm, vercel-ai-gateway
   provider: anthropic
 
   # Anthropic configuration

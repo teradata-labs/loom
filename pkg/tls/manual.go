@@ -19,9 +19,10 @@ import (
 
 // ManualProvider loads certificates from files specified in configuration.
 type ManualProvider struct {
-	config   *loomv1.ManualTLSConfig
-	cert     *tls.Certificate
-	x509Cert *x509.Certificate
+	config    *loomv1.ManualTLSConfig
+	cert      *tls.Certificate
+	x509Cert  *x509.Certificate
+	clientCAs *x509.CertPool
 }
 
 // NewManualProvider creates a manual certificate provider.
@@ -48,13 +49,25 @@ func NewManualProvider(config *loomv1.ManualTLSConfig) (*ManualProvider, error) 
 		}
 	}
 
-	// TODO: If CA file specified (for mTLS), implement client certificate verification
-	// This would set up ClientAuth and ClientCAs in the TLS config
+	var clientCAs *x509.CertPool
+	if config.CaFile != "" {
+		pem, err := os.ReadFile(filepath.Clean(config.CaFile))
+		if err != nil {
+			return nil, fmt.Errorf("read client CA: %w", err)
+		}
+		clientCAs = x509.NewCertPool()
+		if !clientCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("client ca_file contains no valid certificates")
+		}
+	} else if config.RequireClientCert {
+		return nil, fmt.Errorf("ca_file is required for mutual TLS")
+	}
 
 	return &ManualProvider{
-		config:   config,
-		cert:     &cert,
-		x509Cert: x509Cert,
+		config:    config,
+		cert:      &cert,
+		x509Cert:  x509Cert,
+		clientCAs: clientCAs,
 	}, nil
 }
 

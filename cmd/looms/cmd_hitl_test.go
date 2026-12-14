@@ -62,12 +62,28 @@ func TestOpenHITLStore_SQLiteBranch(t *testing.T) {
 // The serve process derives its SQLite path as GetLoomDataDir()/hitl.db; the
 // CLI's --db default must name the SAME file, or the operator reads an empty
 // database while the server's holds sit unanswered in another.
+// The CLI and serve open the same HITL file: with no --db the CLI resolves
+// it through hitlSQLitePath, as serve does, which is loom.db on a
+// single-database install (where serve uses the backend's own store on that
+// file) and hitl.db on an encrypted one.
 func TestHITLSQLitePath_CLIAndServeAgree(t *testing.T) {
-	servePath := filepath.Join(loomconfig.GetLoomDataDir(), "hitl.db")
 	cliDefault := hitlListCmd.Flags().Lookup("db")
 	require.NotNil(t, cliDefault)
-	require.Equal(t, servePath, cliDefault.DefValue,
-		"the CLI's default --db and serve's hitl.db derivation must name one file")
+	require.Empty(t, cliDefault.DefValue, "with no --db the CLI must resolve the path the way serve does")
+
+	origConfig := config
+	t.Cleanup(func() { config = origConfig })
+	dir := t.TempDir()
+	t.Setenv("LOOM_DATA_DIR", dir)
+	config = &Config{DataDir: dir}
+	config.Storage.Backend = "sqlite"
+	config.Storage.SQLite.Path = filepath.Join(dir, "loom.db")
+	require.Equal(t, config.resolveStoragePath(), config.hitlSQLitePath(),
+		"single-database install: HITL rows live in loom.db")
+
+	config.Storage.SQLite.Encrypt = true
+	require.Equal(t, filepath.Join(loomconfig.GetLoomDataDir(), "hitl.db"), config.hitlSQLitePath(),
+		"encrypted install: HITL rows stay in hitl.db")
 }
 
 func TestOpenHITLStore_PostgresRequiresUser(t *testing.T) {

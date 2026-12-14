@@ -30,6 +30,12 @@ func TestRegisterMCPTools_WildcardHandling(t *testing.T) {
 		description       string
 	}{
 		{
+			name:              "nil list registers all",
+			toolsConfig:       nil,
+			expectRegisterAll: true,
+			description:       "An entry with no tools key should register all tools from server",
+		},
+		{
 			name:              "empty list registers all",
 			toolsConfig:       []string{},
 			expectRegisterAll: true,
@@ -69,11 +75,8 @@ func TestRegisterMCPTools_WildcardHandling(t *testing.T) {
 				Tools:  tt.toolsConfig,
 			}
 
-			// Verify the logic matches expectations
-			shouldRegisterAll := len(mcpConfig.Tools) == 0 ||
-				(len(mcpConfig.Tools) == 1 && mcpConfig.Tools[0] == "*")
-
-			assert.Equal(t, tt.expectRegisterAll, shouldRegisterAll, tt.description)
+			// The rule every registration path applies.
+			assert.Equal(t, tt.expectRegisterAll, MCPRegistersAllTools(mcpConfig.Tools), tt.description)
 		})
 	}
 }
@@ -102,9 +105,6 @@ func TestRegisterMCPTools_WildcardBugFix(t *testing.T) {
 		Tools:  []string{"*"},
 	}
 
-	shouldRegisterAll := len(wildcardConfig.Tools) == 0 ||
-		(len(wildcardConfig.Tools) == 1 && wildcardConfig.Tools[0] == "*")
-
-	assert.True(t, shouldRegisterAll,
+	assert.True(t, MCPRegistersAllTools(wildcardConfig.Tools),
 		"tools: ['*'] must be treated as 'register all tools', not as a literal tool name")
 }

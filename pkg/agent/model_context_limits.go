@@ -237,14 +237,7 @@ func EffectiveOutputReservation(provider, model string, configuredMaxTokens, con
 // only when none was resolved is one derived from the listing. Returns 0 when
 // no window is known.
 func ProviderPromptCeiling(provider, model string, reserved, configuredWindow, servedWindow int) int {
-	window := 0
-	if servedWindow > 0 {
-		window = servedWindow
-	} else if info := catalog.Lookup(provider, model); info != nil && info.ContextWindow > 0 {
-		window = int(info.ContextWindow)
-	} else if limits := GetModelContextLimits(model); limits != nil {
-		window = limits.MaxContextTokens
-	}
+	window := modelWindow(provider, model, servedWindow)
 	if window <= 0 {
 		window = configuredWindow
 	}
@@ -258,6 +251,24 @@ func ProviderPromptCeiling(provider, model string, reserved, configuredWindow, s
 		reserved = window / 2
 	}
 	return window - reserved
+}
+
+// modelWindow is the window provider+model is served with: servedWindow
+// (max_model_context_tokens) when set, else the catalog's listing, else the
+// prefix-matched table's. Returns 0 when nothing knows the model.
+// ProviderPromptCeiling and the runtime model switch (switchLimitsLocked)
+// call it, so both read one rule.
+func modelWindow(provider, model string, servedWindow int) int {
+	if servedWindow > 0 {
+		return servedWindow
+	}
+	if info := catalog.Lookup(provider, model); info != nil && info.ContextWindow > 0 {
+		return int(info.ContextWindow)
+	}
+	if limits := GetModelContextLimits(model); limits != nil {
+		return limits.MaxContextTokens
+	}
+	return 0
 }
 
 // budgetWindowSource names where gatewayBudgetWindow took the fold window
@@ -307,8 +318,9 @@ const (
 //
 // It returns window 0 when the provider is not the gateway, when the catalog
 // has no entry, or when the catalog's window is not below the default, so
-// the caller keeps today's default. NewAgent calls it through
-// applyGatewayBudgetWindow. Other providers are unchanged: their budget
+// the caller keeps today's default. gatewayBudgetLimits calls it, for NewAgent
+// (applyGatewayBudgetWindow) and for a runtime model switch
+// (Agent.switchLimitsLocked). Other providers are unchanged: their budget
 // default is a separate decision.
 //
 // listed is the catalog entry for the model, read from the catalog of the
@@ -331,6 +343,52 @@ func gatewayBudgetWindow(provider string, listed *loomv1.ModelInfo, configured, 
 		return 0, budgetWindowCatalogNotSmaller
 	}
 	return int(listed.ContextWindow), budgetWindowCatalog
+}
+
+// gatewayBudgetLimits returns the window and the reply reservation that the
+// memory of an agent on provider+model budgets against, and where the window
+// came from (gatewayBudgetWindow has the order). It is the one rule for a
+// Vercel AI Gateway model. NewAgent calls it for the model the agent is built
+// on (applyGatewayBudgetWindow), and a runtime model switch calls it for the
+// model switched to (Agent.switchLimitsLocked), so an agent switched to a
+// gateway model budgets as a new agent on that model does. The switch caps
+// a configured window at the model's listed window before it calls this
+// function; construction does not.
+//
+// window is max_context_tokens (0 = not set). reserved is the reply
+// reservation as the agent's builder resolved it (RegistryAgentConfig, with
+// EffectiveOutputReservation; 0 = nothing known). served is
+// max_model_context_tokens, and maxTokens is the max_tokens the client
+// sends. listed is the model's entry in the catalog of the client's own
+// endpoint (gatewayCatalogEntry), nil when there is none.
+//
+// When the window is derived (the served window, or the catalog's when it is
+// below the default), the reservation is derived with it. The builder
+// resolved reserved with no window, so it holds no tenth-of-the-window
+// floor. The reservation is the one of a configured window with no reserve
+// set, and reserved is kept when it is larger (a configured
+// reserved_output_tokens, or the catalog max output). reserved does not say
+// whether the operator set it, so a configured reserve below a tenth of the
+// window is raised to that tenth; a configured window would keep it.
+//
+// In every other case window and reserved are returned as given: a
+// configured window is used as is, and with no window the memory's default
+// applies (normalizeContextLimits).
+//
+// The function runs under the Memory's lock (the rule of a model switch).
+// It takes no lock of the agent or the Memory. When maxTokens is 0 it reads
+// the model catalog (EffectiveOutputReservation, catalog.Lookup) under the
+// catalog's own read lock; that is a leaf lock, so a caller may hold another.
+func gatewayBudgetLimits(provider, model string, listed *loomv1.ModelInfo, window, reserved, served, maxTokens int) (int, int, budgetWindowSource) {
+	derived, src := gatewayBudgetWindow(provider, listed, window, served)
+	if src != budgetWindowServed && src != budgetWindowCatalog {
+		return window, reserved, src
+	}
+	derivedReserve := EffectiveOutputReservation(provider, model, maxTokens, 0, derived)
+	if reserved > derivedReserve && reserved < derived {
+		derivedReserve = reserved
+	}
+	return derived, derivedReserve, src
 }
 
 // endpointCatalogProvider is implemented by an LLM client that reads the model

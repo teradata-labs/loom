@@ -14,8 +14,9 @@ import (
 
 // TestLocateParkedBatch_MatchesRowsToCallsByPosition pins how
 // locateParkedBatch decides which calls of the tail batch already have a tool
-// row. Providers really do emit duplicate IDs (Gemini reuses the function name
-// for parallel calls to one tool) and empty IDs (Ollama), so a row cannot be
+// row. Sessions really do hold duplicate IDs (a Gemini batch stored before
+// its calls had their own ids holds the function name for parallel calls to
+// one tool) and empty IDs (Ollama), so a row cannot be
 // matched to its call by ID alone: the first N calls carrying an ID own that
 // ID's N rows, because rows are appended in dispatch order.
 func TestLocateParkedBatch_MatchesRowsToCallsByPosition(t *testing.T) {

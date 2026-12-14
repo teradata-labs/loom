@@ -170,6 +170,8 @@ func TestCgroupMemoryLimit(t *testing.T) {
 		{"garbage", []string{write("bad", "lots")}, 0, false},
 		{"zero", []string{write("zero", "0")}, 0, false},
 		{"nothing readable", []string{missing}, 0, false},
+		{"unlimited level does not hide a limited one", []string{write("lvl-max", "max"), write("lvl-2g", "2147483648")}, 2 << 30, true},
+		{"smallest limit wins", []string{write("svc", "4294967296"), write("slice", "1073741824")}, 1 << 30, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -178,4 +180,50 @@ func TestCgroupMemoryLimit(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestCgroupLimitFiles(t *testing.T) {
+	const root = "/sys/fs/cgroup"
+	j := func(parts ...string) string { return filepath.Join(parts...) }
+	tests := []struct {
+		name string
+		self string
+		want []string
+	}{
+		{"systemd service on cgroup v2", "0::/system.slice/looms.service\n", []string{
+			j(root, "system.slice", "looms.service", "memory.max"),
+			j(root, "system.slice", "memory.max"),
+			j(root, "memory.max"),
+		}},
+		{"container with a cgroup namespace", "0::/\n", []string{j(root, "memory.max")}},
+		{"cgroup v1 memory controller", "12:cpu,cpuacct:/x\n7:memory:/docker/abc\n", []string{
+			j(root, "memory", "docker", "abc", "memory.limit_in_bytes"),
+			j(root, "memory", "docker", "memory.limit_in_bytes"),
+			j(root, "memory", "memory.limit_in_bytes"),
+		}},
+		{"unreadable or empty: the root files", "", []string{j(root, "memory.max"), j(root, "memory", "memory.limit_in_bytes")}},
+		{"a path with .. is ignored", "0::/../../etc\n", []string{j(root, "memory.max"), j(root, "memory", "memory.limit_in_bytes")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, cgroupLimitFiles(tt.self, root))
+		})
+	}
+}
+
+// The case that was missed: a systemd service with MemoryMax under a root
+// cgroup that has no limit file, and a slice above it with a larger limit.
+func TestServiceMemoryMaxIsFound(t *testing.T) {
+	root := t.TempDir()
+	svc := filepath.Join(root, "system.slice", "looms.service")
+	require.NoError(t, os.MkdirAll(svc, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(svc, "memory.max"), []byte("805306368\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "system.slice", "memory.max"), []byte("4294967296\n"), 0o600))
+	got, ok := cgroupMemoryLimit(cgroupLimitFiles("0::/system.slice/looms.service\n", root))
+	require.True(t, ok, "the service's MemoryMax must be found")
+	assert.Equal(t, uint64(805306368), got)
+
+	slots, perRun := DeriveCapacity(got, DefaultLimits().MemoryBytes)
+	assert.LessOrEqual(t, float64(slots)*PeakMemoryOverhead*float64(perRun), ScriptMemoryShare*float64(got)+1,
+		"the gate plans against the service's 768 MiB, not the 1 GiB fallback")
 }

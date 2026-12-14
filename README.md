@@ -2,11 +2,11 @@
 
 An LLM agent framework for Go. Create agents from natural language, orchestrate them with workflow patterns, and give them domain knowledge as skills and patterns the model loads on demand.
 
-[![CI](https://github.com/teradata-labs/loom/actions/workflows/ci.yml/badge.svg)](https://github.com/teradata-labs/loom/actions/workflows/ci.yml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/teradata-labs/loom.svg)](https://pkg.go.dev/github.com/teradata-labs/loom)
+[![CI](https://github.com/Ejaramillo1/loom/actions/workflows/ci.yml/badge.svg)](https://github.com/Ejaramillo1/loom/actions/workflows/ci.yml)
+[![Upstream Go Reference](https://pkg.go.dev/badge/github.com/teradata-labs/loom.svg)](https://pkg.go.dev/github.com/teradata-labs/loom)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/11888/badge)](https://www.bestpractices.dev/projects/11888)
-[![Release](https://img.shields.io/github/v/release/teradata-labs/loom)](https://github.com/teradata-labs/loom/releases/latest)
+[![Upstream release](https://img.shields.io/github/v/release/teradata-labs/loom)](https://github.com/teradata-labs/loom/releases/latest)
 
 **Version**: v1.4.0
 
@@ -18,7 +18,7 @@ An LLM agent framework for Go. Create agents from natural language, orchestrate 
 
 ```bash
 # 1. Install
-git clone https://github.com/teradata-labs/loom && cd loom
+git clone https://github.com/Ejaramillo1/loom && cd loom
 ./quickstart.sh          # macOS/Linux (handles Go, Buf, patterns)
 # .\quickstart.ps1       # Windows (PowerShell)
 
@@ -40,11 +40,17 @@ You: Create a Teradata query optimizer that analyzes EXPLAIN plans
 Weaver: Analyzing requirements... selecting patterns... activating agent.
 ```
 
-**API endpoints** after `looms serve`:
-- **gRPC**: `localhost:60051` (151 RPCs)
-- **HTTP/REST**: `localhost:5006` (with SSE streaming)
-- **Swagger UI**: `localhost:5006/swagger-ui`
-- **MCP Apps**: `localhost:5006/apps/`
+### Local access
+
+`looms serve` listens on `127.0.0.1` by default. Local clients can call gRPC on
+port 60051 and [HTTP/REST](docs/reference/http-server.md) on port 5006. The HTTP
+listener also serves `/swagger-ui` and, when configured, `/apps/`.
+
+Local mode trusts processes on this machine. Authentication, TLS, gRPC
+reflection and CORS are off by default. SQLite shares data across callers.
+To listen beyond loopback, configure [TLS](docs/reference/tls.md) and set
+`server.auth.enabled: true` with `server.auth.mode: required` and a JWT
+verification source. See [identity and tenant isolation](docs/reference/security-model.md).
 
 ---
 
@@ -286,7 +292,7 @@ The terminal UI (`loom`) is built on [Bubbletea](https://github.com/charmbracele
 └──────────────────┘  └──────────────────┘  └──────────────────┘
 ```
 
-**Proto is law**: All APIs defined in `proto/loom/v1/` first. 151 RPCs covering agents, workflows, patterns, sessions, artifacts, MCP, judges, skills, and scheduling. HTTP/REST via gRPC-gateway.
+The [v1 schemas](proto/loom/v1/) define 205 RPCs across 16 services. The set available at runtime depends on registration and configuration. The [HTTP gateway](docs/reference/http-server.md) exposes a subset.
 
 ---
 
@@ -295,7 +301,7 @@ The terminal UI (`loom`) is built on [Bubbletea](https://github.com/charmbracele
 ### Quickstart (Recommended)
 
 ```bash
-git clone https://github.com/teradata-labs/loom && cd loom
+git clone https://github.com/Ejaramillo1/loom && cd loom
 ./quickstart.sh     # macOS/Linux
 # .\quickstart.ps1  # Windows
 ```
@@ -305,11 +311,11 @@ Installs Go, Buf, builds binaries, installs 158 patterns, and configures your LL
 ### Manual
 
 ```bash
-git clone https://github.com/teradata-labs/loom && cd loom
+git clone https://github.com/Ejaramillo1/loom && cd loom
 just install        # Builds binaries to ~/.local/bin/, installs patterns
 ```
 
-### From Source
+### Install the upstream Go module
 
 ```bash
 go install github.com/teradata-labs/loom/cmd/loom@latest
@@ -385,7 +391,7 @@ Releases are GPG-signed with SLSA provenance starting v1.1.0. See [docs/installa
 
 ## Support
 
-- **Issues**: [github.com/teradata-labs/loom/issues](https://github.com/teradata-labs/loom/issues)
+- **Issues**: [github.com/Ejaramillo1/loom/issues](https://github.com/Ejaramillo1/loom/issues)
 - **Security**: security@teradata.com (do not post security issues in GitHub Issues)
 
 ---
@@ -403,3 +409,9 @@ Releases are GPG-signed with SLSA provenance starting v1.1.0. See [docs/installa
 Apache 2.0 - see [LICENSE](LICENSE)
 
 Built by Teradata Labs
+
+### Local ChatGPT subscription access (preview)
+
+Use `loom chatgpt login` to connect a local ChatGPT account, then
+`loom chatgpt models` to choose an available model for `provider: chatgpt`.
+See [setup, credential boundaries, and preview limitations](docs/reference/llm-chatgpt.md).

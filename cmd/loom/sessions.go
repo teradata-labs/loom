@@ -189,8 +189,8 @@ func runSessionsShowCommand(cmd *cobra.Command, args []string) {
 	}
 	fmt.Printf("Messages: %d\n", session.ConversationCount)
 
-	if session.TotalCostUsd > 0 {
-		fmt.Printf("Total Cost: $%.6f\n", session.TotalCostUsd)
+	if session.GetTotalCostUsd() > 0 {
+		fmt.Printf("Total Cost: $%.6f\n", session.GetTotalCostUsd())
 	}
 
 	if session.CreatedAt > 0 {

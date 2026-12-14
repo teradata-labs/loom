@@ -15,7 +15,9 @@ package main
 
 import (
 	"context"
+	cryptotls "crypto/tls"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -23,6 +25,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,11 +45,13 @@ import (
 	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/fabric"
 	fabricfactory "github.com/teradata-labs/loom/pkg/fabric/factory"
+	"github.com/teradata-labs/loom/pkg/feed"
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/anthropic"
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
 	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
+	"github.com/teradata-labs/loom/pkg/llm/chatgpt"
 	"github.com/teradata-labs/loom/pkg/llm/factory"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
 	"github.com/teradata-labs/loom/pkg/llm/huggingface"
@@ -72,6 +78,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/storage"
 	"github.com/teradata-labs/loom/pkg/storage/backend"
 	"github.com/teradata-labs/loom/pkg/storage/postgres"
+	sqlitestore "github.com/teradata-labs/loom/pkg/storage/sqlite"
 	"github.com/teradata-labs/loom/pkg/task"
 	"github.com/teradata-labs/loom/pkg/tls"
 	toolregistry "github.com/teradata-labs/loom/pkg/tools/registry"
@@ -284,6 +291,9 @@ func serveAgentConfig(cfg *loomv1.AgentConfig, tracing bool) *agent.Config {
 // Returns nil if tool permissions are not configured.
 func createPermissionChecker(config *Config, logger *zap.Logger) *shuttle.PermissionChecker {
 	if config.Tools.Permissions.YOLO || config.Tools.Permissions.RequireApproval || len(config.Tools.Permissions.AllowedTools) > 0 || len(config.Tools.Permissions.DisabledTools) > 0 {
+		if config.Tools.Permissions.RequireApproval && !config.Tools.Permissions.YOLO {
+			logger.Warn("Interactive tool approval is unavailable. Only allowlisted tools can run, regardless of default_action")
+		}
 		logger.Info("Tool permissions configuration",
 			zap.Bool("yolo", config.Tools.Permissions.YOLO),
 			zap.Bool("require_approval", config.Tools.Permissions.RequireApproval),
@@ -781,6 +791,8 @@ func createProviderWithRateLimit(cfg LLMConfig, logger *zap.Logger) (agent.LLMPr
 			RateLimiterConfig: rlCfg,
 		}), nil
 
+	case chatgpt.ProviderName:
+		return chatgpt.NewClient(chatgpt.Config{Profile: cfg.ChatGPTProfile, Model: cfg.ChatGPTModel, Timeout: time.Duration(cfg.Timeout) * time.Second})
 	case "openai":
 		key := apiKey(cfg.OpenAIAPIKey, "OPENAI_API_KEY")
 		if key == "" {
@@ -939,6 +951,8 @@ func getDefaultModelForProvider(cfg *Config) string {
 			return cfg.LLM.OllamaModel
 		}
 		return "llama3.2"
+	case chatgpt.ProviderName:
+		return cfg.LLM.ChatGPTModel
 	case "openai":
 		if cfg.LLM.OpenAIModel != "" {
 			return cfg.LLM.OpenAIModel
@@ -1092,6 +1106,12 @@ func createLLMProviderFromProtoConfig(protoConfig *loomv1.LLMConfig, serverConfi
 			RateLimiterConfig: rlCfg,
 		}), nil
 
+	case chatgpt.ProviderName:
+		model := protoConfig.Model
+		if model == "" {
+			model = serverConfig.LLM.ChatGPTModel
+		}
+		return chatgpt.NewClient(chatgpt.Config{Profile: serverConfig.LLM.ChatGPTProfile, Model: model, Timeout: timeout})
 	case "openai":
 		model := protoConfig.Model
 		if model == "" {
@@ -1430,6 +1450,54 @@ func (s agentLLMSet) instrumented(tracer observability.Tracer) (primary, classif
 	return primary, classifier, opts
 }
 
+// compressionThenBackend resolves an agent's memory_compression block and
+// then opens its execution backend: the file that metadata backend_path
+// names (relative to configDir), or the mock backend when none is named or
+// the file fails to load. The `looms serve` start-up agent loop and the
+// hot-reload callback call it; open is fabricfactory.LoadFromYAML there.
+//
+// The order is the contract. A block that does not resolve returns an error
+// before anything is opened, so the caller that skips the agent or refuses
+// the reload has no backend to close. Before, both callers opened the
+// backend first and left it open. The profile is nil when the config has no
+// block.
+func compressionThenBackend(
+	cfg *loomv1.AgentConfig,
+	configDir string,
+	open func(path string) (fabric.ExecutionBackend, error),
+	logger *zap.Logger,
+) (*agent.CompressionProfile, fabric.ExecutionBackend, error) {
+	var profile *agent.CompressionProfile
+	if mc := cfg.GetMemory().GetMemoryCompression(); mc != nil {
+		resolved, err := agent.ResolveCompressionProfile(mc)
+		if err != nil {
+			return nil, nil, fmt.Errorf("memory_compression: %w", err)
+		}
+		profile = &resolved
+	}
+
+	backendPath := cfg.GetMetadata()["backend_path"]
+	if backendPath == "" {
+		return profile, &mockBackend{}, nil
+	}
+	// Resolve relative paths against $LOOM_DATA_DIR
+	if !filepath.IsAbs(backendPath) {
+		backendPath = filepath.Join(configDir, backendPath)
+	}
+	logger.Info("Loading agent backend",
+		zap.String("agent", cfg.GetName()),
+		zap.String("path", backendPath))
+	backend, err := open(backendPath)
+	if err != nil {
+		logger.Warn("Failed to load agent backend; using the mock backend",
+			zap.String("agent", cfg.GetName()),
+			zap.String("path", backendPath),
+			zap.Error(err))
+		return profile, &mockBackend{}, nil
+	}
+	return profile, backend, nil
+}
+
 // skipAgentForUnbuildableLLM is called by the `looms serve` startup agent loop
 // when customLLMFallbackAllowed refuses a fallback. It logs the refusal at error
 // level, so the operator sees that the agent did not start, and closes the
@@ -1544,6 +1612,13 @@ func runServe(cmd *cobra.Command, args []string) {
 	// gap during initial diagnosis.
 	zap.ReplaceGlobals(logger)
 
+	host := config.Server.bindHost()
+	if !config.Server.Auth.Enabled {
+		logger.Warn("Authentication disabled. Local single-user mode trusts callers on this machine", zap.String("host", host))
+	} else if !isLoopbackHost(host) {
+		logger.Warn("Listening beyond loopback with TLS and required JWT authentication", zap.String("host", host))
+	}
+
 	// The scheduler registry's logger must be installed BEFORE any agent or
 	// LLM client is constructed: scopes are created lazily at client build
 	// time, and Registry.SetLogger only affects schedulers created after the
@@ -1562,6 +1637,22 @@ func runServe(cmd *cobra.Command, args []string) {
 	} else {
 		logger.Info("No config file found", zap.String("searched", "$LOOM_DATA_DIR/looms.yaml, ./looms.yaml, /etc/loom/looms.yaml"))
 		logger.Info("Using defaults + environment variables")
+	}
+
+	// One database: fold the files older versions kept beside loom.db
+	// (hitl.db, scheduler.db, loom.db.tools, observability.db) into it before
+	// any store opens. A failed fold keeps the legacy files and is retried on
+	// the next start; their rows are never deleted unverified.
+	if config.Storage.Migration.AutoMigrate {
+		var report strings.Builder
+		folded, foldErr := config.consolidateLegacyStores(context.Background(), &report, sqlitestore.ConsolidateOptions{})
+		if foldErr != nil {
+			logger.Error("Failed to fold legacy database files into the main database; they are kept and the next start retries",
+				zap.Error(foldErr), zap.String("report", report.String()))
+		} else if len(folded) > 0 {
+			logger.Info("Folded legacy database files into the main database",
+				zap.String("database", config.resolveStoragePath()), zap.String("report", report.String()))
+		}
 	}
 
 	// Create tracer based on mode
@@ -1587,10 +1678,6 @@ func runServe(cmd *cobra.Command, args []string) {
 
 		switch mode {
 		case "embedded":
-			logger.Info("Observability enabled with embedded storage",
-				zap.String("storage_type", config.Observability.StorageType),
-				zap.String("sqlite_path", config.Observability.SQLitePath))
-
 			storageType := config.Observability.StorageType
 			if storageType == "" {
 				storageType = "memory"
@@ -1603,9 +1690,18 @@ func runServe(cmd *cobra.Command, args []string) {
 				}
 			}
 
+			// Eval runs live in the main database (observability.sqlite_path is
+			// folded into it); only an encrypted install keeps the separate file.
+			obsSQLitePath := config.Observability.SQLitePath
+			if storageType == "sqlite" {
+				obsSQLitePath = config.storePath(obsSQLitePath)
+			}
+			logger.Info("Observability enabled with embedded storage",
+				zap.String("storage_type", storageType),
+				zap.String("sqlite_path", obsSQLitePath))
 			embeddedTracer, err := observability.NewEmbeddedTracer(&observability.EmbeddedConfig{
 				StorageType:   storageType,
-				SQLitePath:    config.Observability.SQLitePath,
+				SQLitePath:    obsSQLitePath,
 				FlushInterval: flushInterval,
 				Logger:        logger,
 			})
@@ -1668,6 +1764,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Observability disabled (use --observability=true to enable)")
 		tracer = observability.NewNoOpTracer()
 	}
+	// Every component below gets this one tracer. Wrapping it lets the
+	// server's local trace store see every ended span, so GetTrace returns a
+	// request's whole span tree; the configured backend still receives each
+	// span once, unchanged. baseTracer keeps the unwrapped tracer for the
+	// OTLP flush at shutdown.
+	baseTracer := tracer
+	tracer = observability.NewSinkTracer(tracer)
 
 	// Create storage backend (unified store factory)
 	storageCfg := config.BuildProtoStorageConfig()
@@ -1705,6 +1808,18 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Execution log enabled: agents record write-ahead events for crash resume")
 	}
 
+	// Native trajectory capture is independent of the crash recovery WAL.
+	var trajectoryRecorder *eventlog.NativeRecorder
+	if project := os.Getenv("LOOM_TRAJECTORY_CAPTURE_PROJECT"); project != "" {
+		provider, ok := storageBackend.(backend.TrajectoryProvider)
+		if !ok || !config.Server.Auth.Enabled || config.Server.Auth.Mode == "optional" {
+			logger.Fatal("native trajectory capture requires supported storage and required JWT authentication")
+		}
+		trajectoryRecorder, err = eventlog.NewNativeRecorder(provider.TrajectoryStore(), project, os.Getenv("LOOM_TRAJECTORY_PROJECT_BINDINGS"))
+		if err != nil {
+			logger.Fatal("invalid native trajectory capture configuration", zap.Error(err))
+		}
+	}
 	// Extract graph memory store if available (optional interface)
 	var graphMemoryStore memory.GraphMemoryStore
 	if gmp, ok := storageBackend.(backend.GraphMemoryProvider); ok {
@@ -1717,6 +1832,14 @@ func runServe(cmd *cobra.Command, args []string) {
 	var decisionShadowStore decision.ShadowStore
 	if dsp, ok := storageBackend.(backend.DecisionShadowProvider); ok {
 		decisionShadowStore = dsp.DecisionShadowStore()
+	}
+
+	// Extract feed store if available (optional interface).
+	var feedLedger *feed.Ledger
+	if fp, ok := storageBackend.(backend.FeedProvider); ok {
+		if fs := fp.FeedStore(); fs != nil {
+			feedLedger = feed.NewLedger(fs)
+		}
 	}
 
 	// Extract task store if available (optional interface)
@@ -1801,8 +1924,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	// AUTHORIZATION state — it decides whether a held tool call executes — so it
 	// must live in the configured storage backend: under Postgres that store is
 	// tenant-scoped (user_id RLS), replicated with the rest of the data, and
-	// inside the transactional/backup boundary. Only the SQLite backend keeps
-	// the standalone node-local hitl.db (shared with the CLI's hitl list/respond).
+	// inside the transactional/backup boundary. On SQLite it is the same
+	// human_requests table in loom.db (shared with the CLI's hitl list/respond);
+	// only an encrypted install keeps the standalone node-local hitl.db.
 	// hitlStoreDesc travels to every log line that names where holds live, so
 	// the operator's evidence always points at the store the server writes.
 	var hitlStore shuttle.HumanRequestStore
@@ -1812,8 +1936,12 @@ func runServe(cmd *cobra.Command, args []string) {
 		hitlStoreDesc = "postgres (storage backend)"
 		logger.Info("HITL request store initialized on the storage backend",
 			zap.String("backend", config.Storage.Backend))
+	} else if config.singleDatabase() {
+		hitlStore = storageBackend.HumanRequestStore()
+		hitlStoreDesc = config.resolveStoragePath()
+		logger.Info("HITL request store initialized on the storage backend", zap.String("path", hitlStoreDesc))
 	} else {
-		hitlDBPath := filepath.Join(loomDataDir, "hitl.db")
+		hitlDBPath := config.hitlSQLitePath()
 		sqliteHITL, err := shuttle.NewSQLiteHumanRequestStore(shuttle.SQLiteConfig{
 			Path:   hitlDBPath,
 			Tracer: tracer,
@@ -2053,6 +2181,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		if config.Database.Path == "" {
 			toolDBPath = filepath.Join(loomconfig.GetLoomDataDir(), "tools.db")
 		}
+		toolDBPath = config.storePath(toolDBPath)
 
 		// Create builtin indexer
 		builtinIndexer := toolregistry.NewBuiltinIndexer(tracer)
@@ -2129,8 +2258,10 @@ func runServe(cmd *cobra.Command, args []string) {
 		OllamaModel:    config.LLM.OllamaModel,
 
 		// OpenAI
-		OpenAIAPIKey: config.LLM.OpenAIAPIKey,
-		OpenAIModel:  config.LLM.OpenAIModel,
+		ChatGPTProfile: config.LLM.ChatGPTProfile,
+		ChatGPTModel:   config.LLM.ChatGPTModel,
+		OpenAIAPIKey:   config.LLM.OpenAIAPIKey,
+		OpenAIModel:    config.LLM.OpenAIModel,
 
 		// Azure OpenAI
 		AzureOpenAIEndpoint:     config.LLM.AzureOpenAIEndpoint,
@@ -2279,12 +2410,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		// Governance travels to EVERY agent build path: the registry builds
 		// agents at runtime-create and hot-reload, and an agent rebuilt without
 		// the chain would silently become ungoverned (C-007).
-		PermissionChecker: permissionChecker,
-		AdmissionChain:    admissionChain,
-		RunLuaTool:        luaRT.registryOptions(),
-		LuaScripts:        luaRT.scriptsRegistryOptions(),
-		IdentityResolver:  postgres.UserIDFromContext,
-		EventLogStore:     executionLog,
+		PermissionChecker:  permissionChecker,
+		AdmissionChain:     admissionChain,
+		RunLuaTool:         luaRT.registryOptions(),
+		LuaScripts:         luaRT.scriptsRegistryOptions(),
+		IdentityResolver:   postgres.UserIDFromContext,
+		EventLogStore:      executionLog,
+		TrajectoryRecorder: trajectoryRecorder,
 	})
 	if err != nil {
 		logger.Warn("Failed to create agent registry", zap.Error(err))
@@ -2309,21 +2441,17 @@ func runServe(cmd *cobra.Command, args []string) {
 					zap.String("name", cfg.Name),
 					zap.Int("system_prompt_len", len(cfg.SystemPrompt)))
 
-				// Load backend from backend_path if specified
-				var backend fabric.ExecutionBackend
-				if backendPath, ok := cfg.Metadata["backend_path"]; ok && backendPath != "" {
-					// Resolve relative paths against $LOOM_DATA_DIR
-					if !filepath.IsAbs(backendPath) {
-						backendPath = filepath.Join(configDir, backendPath)
-					}
-					logger.Info("    Backend path", zap.String("path", backendPath))
-					backend, err = fabricfactory.LoadFromYAML(backendPath)
-					if err != nil {
-						logger.Warn("    Failed to load backend", zap.Error(err))
-						backend = &mockBackend{} // Fallback to mock
-					}
-				} else {
-					backend = &mockBackend{}
+				// Resolve the memory_compression block, then load the backend
+				// from backend_path if specified. A block that does not
+				// resolve skips the agent; it must not run on defaults the
+				// operator did not set. It is checked before the backend is
+				// opened, so a skipped agent leaves no backend open.
+				profile, backend, compressionErr := compressionThenBackend(cfg, configDir, fabricfactory.LoadFromYAML, logger)
+				if compressionErr != nil {
+					logger.Error("    Invalid memory_compression block; skipping agent",
+						zap.String("agent", cfg.Name),
+						zap.Error(compressionErr))
+					continue
 				}
 
 				// Create memory instance for this agent
@@ -2331,18 +2459,12 @@ func runServe(cmd *cobra.Command, args []string) {
 				memory := agent.NewMemoryWithStore(store)
 
 				// Configure memory compression if specified
-				if cfg.Memory != nil && cfg.Memory.MemoryCompression != nil {
-					profile, err := agent.ResolveCompressionProfile(cfg.Memory.MemoryCompression)
-					if err != nil {
-						logger.Warn("    Failed to resolve compression profile, using defaults",
-							zap.Error(err))
-					} else {
-						memory.SetCompressionProfile(&profile)
-						logger.Info("    Compression profile configured",
-							zap.String("profile", profile.Name),
-							zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-							zap.Int("warning_threshold", profile.WarningThresholdPercent))
-					}
+				if profile != nil {
+					memory.SetCompressionProfile(profile)
+					logger.Info("    Compression profile configured",
+						zap.String("profile", profile.Name),
+						zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+						zap.Int("warning_threshold", profile.WarningThresholdPercent))
 				}
 
 				// Set context limits on memory if specified. The reservation
@@ -2463,7 +2585,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// deployment. A nil chain leaves tool execution a pass-through.
 				agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 				agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-				agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+				agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithTrajectoryRecorder(trajectoryRecorder))
 
 				// Determine LLM provider for this agent
 				// If agent has specific LLM config, use it; otherwise use server default
@@ -2558,42 +2680,7 @@ func runServe(cmd *cobra.Command, args []string) {
 
 				// Register MCP tools if specified and MCP manager available
 				if cfg.Tools != nil && len(cfg.Tools.Mcp) > 0 && mcpManager != nil {
-					logger.Info("    Registering MCP tools", zap.Int("count", len(cfg.Tools.Mcp)))
-					ctx := context.Background()
-					for _, mcpConfig := range cfg.Tools.Mcp {
-						// Check if specific tools requested or all ("*")
-						if len(mcpConfig.Tools) == 1 && mcpConfig.Tools[0] == "*" {
-							// Register all tools from this MCP server
-							beforeCount := ag.ToolCount()
-							if err := ag.RegisterMCPServer(ctx, mcpManager.GetManager(), mcpConfig.Server); err != nil {
-								logger.Warn("      Failed to register MCP server",
-									zap.String("server", mcpConfig.Server),
-									zap.Error(err))
-							} else {
-								afterCount := ag.ToolCount()
-								toolsAdded := afterCount - beforeCount
-								logger.Info("      MCP server registered",
-									zap.String("server", mcpConfig.Server),
-									zap.String("tools", "all"),
-									zap.Int("tools_added", toolsAdded),
-									zap.Int("total_tools", afterCount))
-							}
-						} else {
-							// Register specific tools
-							for _, toolName := range mcpConfig.Tools {
-								if err := ag.RegisterMCPTool(ctx, mcpManager.GetManager(), mcpConfig.Server, toolName); err != nil {
-									logger.Warn("      Failed to register MCP tool",
-										zap.String("server", mcpConfig.Server),
-										zap.String("tool", toolName),
-										zap.Error(err))
-								} else {
-									logger.Info("      MCP tool registered",
-										zap.String("server", mcpConfig.Server),
-										zap.String("tool", toolName))
-								}
-							}
-						}
-					}
+					registerYAMLMCPTools(context.Background(), ag, cfg.Tools.Mcp, mcpManager.GetManager(), logger, "    ")
 				}
 
 				// Register tool_search and enable dynamic tool registration if tool registry available.
@@ -2665,9 +2752,10 @@ func runServe(cmd *cobra.Command, args []string) {
 		switch config.Server.TLS.Mode {
 		case "manual":
 			tlsConfig.Manual = &loomv1.ManualTLSConfig{
-				CertFile: config.Server.TLS.Manual.CertFile,
-				KeyFile:  config.Server.TLS.Manual.KeyFile,
-				CaFile:   config.Server.TLS.Manual.CAFile,
+				CertFile:          config.Server.TLS.Manual.CertFile,
+				KeyFile:           config.Server.TLS.Manual.KeyFile,
+				CaFile:            config.Server.TLS.Manual.CAFile,
+				RequireClientCert: config.Server.TLS.Manual.RequireClientCert,
 			}
 			logger.Info("  Manual TLS configuration",
 				zap.String("cert", config.Server.TLS.Manual.CertFile),
@@ -2769,13 +2857,20 @@ func runServe(cmd *cobra.Command, args []string) {
 	// first and establishes the user identity from the token's subject; the
 	// legacy user-id interceptor then defers to that identity (see extractUserID).
 	// When auth is disabled, only the legacy interceptor runs (unchanged behavior).
+	var hitlHTTPAuthenticator *server.Authenticator
 	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 2)
 	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
+	var trajectoryAuth *server.Authenticator
+	if feedLedger != nil {
+		unaryInterceptors = append(unaryInterceptors, server.FeedAuditInterceptor(feedLedger))
+	}
 	if config.Server.Auth.Enabled {
 		authr, err := server.NewAuthenticator(context.Background(), buildServerAuthConfig(config, logger))
 		if err != nil {
 			logger.Fatal("failed to initialize Supabase-JWT authenticator", zap.Error(err))
 		}
+		hitlHTTPAuthenticator = authr
+		trajectoryAuth = authr
 		unaryInterceptors = append(unaryInterceptors, authr.UnaryServerInterceptor())
 		streamInterceptors = append(streamInterceptors, authr.StreamServerInterceptor())
 		logger.Info("Supabase-JWT authentication enabled",
@@ -2787,11 +2882,27 @@ func runServe(cmd *cobra.Command, args []string) {
 	unaryInterceptors = append(unaryInterceptors, server.UserIDUnaryInterceptor(userIDCfg))
 	streamInterceptors = append(streamInterceptors, server.UserIDStreamInterceptor(userIDCfg))
 
+	var trajectoryService *server.TrajectoryService
+	if bindings := os.Getenv("LOOM_TRAJECTORY_PROJECT_BINDINGS"); bindings != "" {
+		provider, ok := storageBackend.(backend.TrajectoryProvider)
+		if !ok || trajectoryAuth == nil {
+			logger.Fatal("trajectory archive requires supported storage and JWT authentication")
+		}
+		var err error
+		trajectoryService, err = server.NewTrajectoryService(provider.TrajectoryStore(), trajectoryAuth, bindings)
+		if err != nil {
+			logger.Fatal("invalid trajectory project bindings", zap.Error(err))
+		}
+	}
+
 	// Create gRPC server with optional TLS and the interceptor chain.
 	var grpcServer *grpc.Server
 	serverOpts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
 		grpc.ChainStreamInterceptor(streamInterceptors...),
+	}
+	if trajectoryService != nil {
+		serverOpts = append(serverOpts, grpc.MaxRecvMsgSize(16<<20), grpc.MaxSendMsgSize(16<<20))
 	}
 	if tlsManager != nil {
 		creds := credentials.NewTLS(tlsManager.TLSConfig())
@@ -2802,6 +2913,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		grpcServer = grpc.NewServer(serverOpts...)
 	}
 	loomService := server.NewMultiAgentServer(agents, store)
+	loomService.SetTrajectoryRecorder(trajectoryRecorder)
 	for guid, cfg := range staticAgentConfigs {
 		loomService.SetAgentConfig(guid, cfg)
 	}
@@ -2810,6 +2922,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	// the explicit single-tenant compatibility mode.
 	loomService.SetEnforceSessionOwnership(config.Server.Auth.Enabled)
 	loomv1.RegisterLoomServiceServer(grpcServer, loomService)
+	if trajectoryService != nil {
+		loomv1.RegisterTrajectoryServiceServer(grpcServer, trajectoryService)
+	}
 
 	// LLM slot scheduler observability/admin surface (enablement and the
 	// registry logger were both installed at startup, before any LLM client
@@ -2826,6 +2941,37 @@ func runServe(cmd *cobra.Command, args []string) {
 		taskService = server.NewTaskServiceImpl(taskManager, nil, logger)
 		loomv1.RegisterTaskServiceServer(grpcServer, taskService)
 		logger.Info("Task service registered")
+	}
+
+	// Durable traces: spans the GetTrace store admits are also written to the
+	// Loom database (one pipeline), GetTrace reads it for traces no longer in
+	// memory, and TraceStoreService lists them under the same owner rule.
+	if tdp, ok := storageBackend.(backend.TraceDBProvider); ok {
+		if tdb := tdp.TraceDB(); tdb != nil {
+			loomService.SetTraceDB(tdb)
+			defer loomService.CloseTraceDB()
+			loomv1.RegisterTraceStoreServiceServer(grpcServer, server.NewTraceStoreService(loomService, tdb))
+			logger.Info("Trace store service registered; traces are persisted in the Loom database")
+		}
+	}
+
+	// Register WorkspaceService and NotesService: Loom Desktop's projects,
+	// intents, work items, experiments, UI state and notes, kept in the Loom
+	// database (SQLite backend). Clients reach that data only through these.
+	if wsp, ok := storageBackend.(backend.WorkspaceStoreProvider); ok {
+		if ws := wsp.WorkspaceStore(); ws != nil {
+			workspaceService, notesService := server.NewWorkspaceServices(ws, logger.Named("workspace"))
+			loomv1.RegisterWorkspaceServiceServer(grpcServer, workspaceService)
+			loomv1.RegisterNotesServiceServer(grpcServer, notesService)
+			logger.Info("Workspace and notes services registered")
+		}
+	}
+
+	// Register FeedService for the durable project event log.
+	if feedLedger != nil {
+		feedService := server.NewFeedServiceImpl(feedLedger, logger)
+		loomv1.RegisterFeedServiceServer(grpcServer, feedService)
+		logger.Info("Feed service registered")
 	}
 
 	// Register GraphMemoryService for graph-backed episodic memory management.
@@ -3388,6 +3534,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		if schedulerDBPath == "" {
 			schedulerDBPath = filepath.Join(loomconfig.GetLoomDataDir(), "scheduler.db")
 		}
+		schedulerDBPath = config.storePath(schedulerDBPath)
 
 		// Create orchestrator for workflow execution
 		workflowOrchestrator := orchestration.NewOrchestrator(orchestration.Config{
@@ -3440,11 +3587,11 @@ func runServe(cmd *cobra.Command, args []string) {
 	// Always set server config so GetServerConfig RPC returns network info.
 	// The TUI "Browse Apps" command uses Network.HttpAddress to build app URLs.
 	{
-		grpcAddr := fmt.Sprintf("%s:%d", config.Server.Host, config.Server.Port)
+		grpcAddr := net.JoinHostPort(host, strconv.Itoa(config.Server.Port))
 		httpAddr := ""
 		httpEnabled := config.Server.HTTPPort > 0
 		if httpEnabled {
-			httpAddr = fmt.Sprintf("%s:%d", config.Server.Host, config.Server.HTTPPort)
+			httpAddr = net.JoinHostPort(host, strconv.Itoa(config.Server.HTTPPort))
 		}
 		loomService.SetServerConfig(&loomv1.ServerConfig{
 			Name: "looms",
@@ -3468,9 +3615,10 @@ func runServe(cmd *cobra.Command, args []string) {
 		switch config.Server.TLS.Mode {
 		case "manual":
 			tlsProtoConfig.Manual = &loomv1.ManualTLSConfig{
-				CertFile: config.Server.TLS.Manual.CertFile,
-				KeyFile:  config.Server.TLS.Manual.KeyFile,
-				CaFile:   config.Server.TLS.Manual.CAFile,
+				CertFile:          config.Server.TLS.Manual.CertFile,
+				KeyFile:           config.Server.TLS.Manual.KeyFile,
+				CaFile:            config.Server.TLS.Manual.CAFile,
+				RequireClientCert: config.Server.TLS.Manual.RequireClientCert,
 			}
 		case "letsencrypt":
 			tlsProtoConfig.Letsencrypt = &loomv1.LetsEncryptConfig{
@@ -3591,23 +3739,18 @@ func runServe(cmd *cobra.Command, args []string) {
 				zap.String("agent", name),
 				zap.String("guid", guid))
 
-			// Load backend from backend_path if specified
-			var backend fabric.ExecutionBackend
-			if backendPath, ok := agentConfig.Metadata["backend_path"]; ok && backendPath != "" {
-				// Resolve relative paths against $LOOM_DATA_DIR
-				if !filepath.IsAbs(backendPath) {
-					backendPath = filepath.Join(configDir, backendPath)
-				}
-				logger.Info("  Loading backend", zap.String("path", backendPath))
-				loadedBackend, err := fabricfactory.LoadFromYAML(backendPath)
-				if err != nil {
-					logger.Warn("  Failed to load backend, using mock", zap.Error(err))
-					backend = &mockBackend{}
-				} else {
-					backend = loadedBackend
-				}
-			} else {
-				backend = &mockBackend{}
+			// Resolve the memory_compression block, then load the backend
+			// from backend_path if specified. A block that does not resolve
+			// fails the reload: the running agent keeps its old config
+			// rather than switching to the defaults. It is checked before
+			// the backend is opened, so a refused reload leaves no backend
+			// open.
+			profile, backend, err := compressionThenBackend(agentConfig, configDir, fabricfactory.LoadFromYAML, logger)
+			if err != nil {
+				logger.Error("  Invalid memory_compression block; reload refused",
+					zap.String("agent", name),
+					zap.Error(err))
+				return fmt.Errorf("agent %s: %w", name, err)
 			}
 
 			cfg := serveAgentConfig(agentConfig, config.Observability.Enabled)
@@ -3625,18 +3768,12 @@ func runServe(cmd *cobra.Command, args []string) {
 			memory := agent.NewMemoryWithStore(store)
 
 			// Configure memory compression if specified
-			if agentConfig.Memory != nil && agentConfig.Memory.MemoryCompression != nil {
-				profile, err := agent.ResolveCompressionProfile(agentConfig.Memory.MemoryCompression)
-				if err != nil {
-					logger.Warn("  Failed to resolve compression profile, using defaults",
-						zap.Error(err))
-				} else {
-					memory.SetCompressionProfile(&profile)
-					logger.Info("  Compression profile configured",
-						zap.String("profile", profile.Name),
-						zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-						zap.Int("warning_threshold", profile.WarningThresholdPercent))
-				}
+			if profile != nil {
+				memory.SetCompressionProfile(profile)
+				logger.Info("  Compression profile configured",
+					zap.String("profile", profile.Name),
+					zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+					zap.Int("warning_threshold", profile.WarningThresholdPercent))
 			}
 
 			// Set context limits on memory if specified. The reservation
@@ -3722,7 +3859,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			// deployment. A nil chain leaves tool execution a pass-through.
 			agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 			agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-			agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+			agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithTrajectoryRecorder(trajectoryRecorder))
 
 			// The agent's own llm and role LLMs, resolved exactly as on the
 			// cold-start path. This used to rebuild every reloaded agent on the
@@ -3828,42 +3965,7 @@ func runServe(cmd *cobra.Command, args []string) {
 
 			// Register MCP tools if specified and MCP manager available
 			if agentConfig.Tools != nil && len(agentConfig.Tools.Mcp) > 0 && mcpManager != nil {
-				logger.Info("  Registering MCP tools", zap.Int("count", len(agentConfig.Tools.Mcp)))
-				ctx := context.Background()
-				for _, mcpConfig := range agentConfig.Tools.Mcp {
-					// Check if specific tools requested or all ("*")
-					if len(mcpConfig.Tools) == 1 && mcpConfig.Tools[0] == "*" {
-						// Register all tools from this MCP server
-						beforeCount := newAgent.ToolCount()
-						if err := newAgent.RegisterMCPServer(ctx, mcpManager.GetManager(), mcpConfig.Server); err != nil {
-							logger.Warn("    Failed to register MCP server",
-								zap.String("server", mcpConfig.Server),
-								zap.Error(err))
-						} else {
-							afterCount := newAgent.ToolCount()
-							toolsAdded := afterCount - beforeCount
-							logger.Info("    MCP server registered",
-								zap.String("server", mcpConfig.Server),
-								zap.String("tools", "all"),
-								zap.Int("tools_added", toolsAdded),
-								zap.Int("total_tools", afterCount))
-						}
-					} else {
-						// Register specific tools
-						for _, toolName := range mcpConfig.Tools {
-							if err := newAgent.RegisterMCPTool(ctx, mcpManager.GetManager(), mcpConfig.Server, toolName); err != nil {
-								logger.Warn("    Failed to register MCP tool",
-									zap.String("server", mcpConfig.Server),
-									zap.String("tool", toolName),
-									zap.Error(err))
-							} else {
-								logger.Info("    MCP tool registered",
-									zap.String("server", mcpConfig.Server),
-									zap.String("tool", toolName))
-							}
-						}
-					}
-				}
+				registerYAMLMCPTools(context.Background(), newAgent, agentConfig.Tools.Mcp, mcpManager.GetManager(), logger, "  ")
 			}
 
 			// Register tool_search and enable dynamic tool registration if tool registry available.
@@ -3975,7 +4077,7 @@ func runServe(cmd *cobra.Command, args []string) {
 	}
 
 	// Start server
-	addr := fmt.Sprintf("%s:%d", config.Server.Host, config.Server.Port)
+	addr := net.JoinHostPort(host, strconv.Itoa(config.Server.Port))
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		logger.Fatal("Failed to listen", zap.String("address", addr), zap.Error(err))
@@ -3990,7 +4092,7 @@ func runServe(cmd *cobra.Command, args []string) {
 	// Start HTTP server with SSE support (if enabled)
 	var httpSrv *server.HTTPServer
 	if config.Server.HTTPPort > 0 {
-		httpAddr := fmt.Sprintf("%s:%d", config.Server.Host, config.Server.HTTPPort)
+		httpAddr := net.JoinHostPort(host, strconv.Itoa(config.Server.HTTPPort))
 
 		// Convert config CORS settings to server CORS config
 		corsConfig := server.CORSConfig{
@@ -4031,12 +4133,70 @@ func runServe(cmd *cobra.Command, args []string) {
 		}
 
 		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
+		if trajectoryService != nil {
+			httpSrv.EnableTrajectories()
+		}
+		// The SSE weave stream reaches the service directly and bypasses the
+		// gRPC interceptor chain, so give it the same authenticator (nil when
+		// auth is disabled keeps the legacy behavior).
+		httpSrv.SetAuthenticator(trajectoryAuth)
+
+		// Wire the shared HITL stored-request store so held approvals can be
+		// answered over HTTP (POST /v1/human-requests/{id}:respond) — the
+		// same store `looms hitl` and contact_human share.
+		if hitlStore != nil {
+			httpSrv.SetHumanRequestStore(hitlStore)
+		}
+		// This handler bypasses gRPC interceptors. PostgreSQL holds require
+		// the verified JWT identity to enforce RLS; a shared operator token
+		// MUST NOT bypass tenant isolation. SQLite is explicitly single-tenant
+		// and uses a separate opt-in operator secret instead.
+		if config.Storage.Backend == "postgres" {
+			if hitlHTTPAuthenticator != nil {
+				httpSrv.SetHumanRequestAuthenticator(hitlHTTPAuthenticator)
+				logger.Info("HITL HTTP responses enabled with JWT and PostgreSQL tenant RLS")
+			} else {
+				logger.Warn("HITL HTTP responses disabled: PostgreSQL requires JWT authentication")
+			}
+		} else if raw := os.Getenv("LOOM_HITL_HTTP_OPERATORS"); raw != "" {
+			var operators map[string]string
+			if err := json.Unmarshal([]byte(raw), &operators); err != nil {
+				logger.Warn("HITL HTTP responses disabled: invalid operator configuration")
+			} else if err := httpSrv.SetHumanRequestOperators(operators); err != nil {
+				logger.Warn("HITL HTTP responses disabled: invalid operator credentials")
+			} else {
+				logger.Info("HITL HTTP responses enabled for named single-tenant operators")
+				if os.Getenv("LOOM_HTTP_SKILLS_IMPORT_ENABLED") == "1" && hitlHTTPAuthenticator == nil {
+					httpSrv.EnableSkillsImportHTTP()
+					logger.Info("HTTP skills import enabled for named single-tenant operators")
+				}
+			}
+		} else {
+			logger.Info("HITL HTTP responses disabled; configure LOOM_HITL_HTTP_OPERATORS to opt in")
+		}
+		scheme := "http"
+		if tlsManager != nil {
+			scheme = "https"
+			httpSrv.SetTLSConfig(tlsManager.TLSConfig())
+			clientTLS, err := tlsManager.GatewayClientTLSConfig(host)
+			if err != nil {
+				logger.Fatal("failed to configure gateway TLS", zap.Error(err))
+			}
+			if manual := config.Server.TLS.Manual; manual.RequireClientCert {
+				pair, err := cryptotls.LoadX509KeyPair(manual.GatewayClientCertFile, manual.GatewayClientKeyFile)
+				if err != nil {
+					logger.Fatal("failed to load gateway client credentials", zap.Error(err))
+				}
+				clientTLS.Certificates = []cryptotls.Certificate{pair}
+			}
+			httpSrv.SetGatewayTransportCredentials(credentials.NewTLS(clientTLS))
+		}
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
 			httpSrv.SetAppHTMLProvider(uiRegistry)
 			logger.Info("UI apps available via HTTP",
-				zap.String("url", fmt.Sprintf("http://%s/apps/", httpAddr)))
+				zap.String("url", fmt.Sprintf("%s://%s/apps/", scheme, httpAddr)))
 		}
 
 		go func() {
@@ -4049,8 +4209,8 @@ func runServe(cmd *cobra.Command, args []string) {
 		// Wait a moment for HTTP server to start
 		time.Sleep(100 * time.Millisecond)
 		logger.Info("HTTP/REST+SSE endpoints available",
-			zap.String("sse_endpoint", fmt.Sprintf("http://%s/v1/weave:stream", httpAddr)),
-			zap.String("health_endpoint", fmt.Sprintf("http://%s/health", httpAddr)))
+			zap.String("sse_endpoint", fmt.Sprintf("%s://%s/v1/weave:stream", scheme, httpAddr)),
+			zap.String("health_endpoint", fmt.Sprintf("%s://%s/health", scheme, httpAddr)))
 	}
 
 	// Start soft-delete cleanup goroutine if storage supports it (PostgreSQL)
@@ -4240,7 +4400,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			Flush(context.Context) error
 			Shutdown(context.Context) error
 		}
-		if otel, ok := tracer.(otelShutdownable); ok {
+		if otel, ok := baseTracer.(otelShutdownable); ok {
 			flushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			if err := otel.Flush(flushCtx); err != nil {

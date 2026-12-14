@@ -15,7 +15,9 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
@@ -39,6 +41,7 @@ import (
 // from the Supabase project (session-mode pooler, port 5432) in
 // internal/pgxdriver.buildDSN.
 type Backend struct {
+	trajectoryDB      *sql.DB
 	pool              *pgxpool.Pool
 	sessionStore      *SessionStore
 	artifactStore     *ArtifactStore
@@ -86,6 +89,7 @@ func NewBackend(ctx context.Context, cfg *loomv1.PostgresStorageConfig, tracer o
 
 	return &Backend{
 		pool:                pool,
+		trajectoryDB:        stdlib.OpenDBFromPool(pool),
 		sessionStore:        NewSessionStore(pool, tracer, logger.Named("session")),
 		artifactStore:       NewArtifactStore(pool, tracer),
 		humanRequestStore:   NewHumanRequestStore(pool, tracer),
@@ -153,8 +157,9 @@ func (b *Backend) Ping(ctx context.Context) error {
 
 // Close closes the PostgreSQL connection pool.
 func (b *Backend) Close() error {
+	err := b.trajectoryDB.Close()
 	b.pool.Close()
-	return nil
+	return err
 }
 
 // Pool returns the underlying pgxpool.Pool for advanced operations.
@@ -182,3 +187,7 @@ func (b *Backend) Migrator() *Migrator {
 
 // NOTE: Compile-time interface check is in pkg/storage/backend/factory.go
 // to avoid import cycle between backend and postgres packages.
+
+func (b *Backend) TrajectoryStore() eventlog.TrajectoryStore {
+	return eventlog.NewSQLTrajectoryStore(b.trajectoryDB, true)
+}

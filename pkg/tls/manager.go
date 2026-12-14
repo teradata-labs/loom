@@ -8,7 +8,9 @@ package tls
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"net"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 )
@@ -101,7 +103,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 
 // TLSConfig returns a *tls.Config for use with gRPC/HTTP servers.
 func (m *Manager) TLSConfig() *tls.Config {
-	return &tls.Config{
+	cfg := &tls.Config{
 		GetCertificate: m.provider.GetCertificate,
 		MinVersion:     tls.VersionTLS12,
 		CipherSuites: []uint16{
@@ -111,6 +113,58 @@ func (m *Manager) TLSConfig() *tls.Config {
 			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
 		},
 	}
+	if manual, ok := m.provider.(*ManualProvider); ok && manual.clientCAs != nil {
+		cfg.ClientCAs = manual.clientCAs
+		cfg.ClientAuth = tls.VerifyClientCertIfGiven
+		if manual.config.RequireClientCert {
+			cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		}
+	}
+	return cfg
+}
+
+// GatewayClientTLSConfig creates a verified client config for the same
+// process's gRPC listener, including trust for locally generated certificates.
+func (m *Manager) GatewayClientTLSConfig(host string) (*tls.Config, error) {
+	roots, err := x509.SystemCertPool()
+	if err != nil || roots == nil {
+		roots = x509.NewCertPool()
+	}
+	name := host
+	ip := net.ParseIP(host)
+	wildcard := host == "" || (ip != nil && ip.IsUnspecified())
+	if m.config.Mode == "letsencrypt" {
+		if wildcard && len(m.config.Letsencrypt.Domains) > 0 {
+			name = m.config.Letsencrypt.Domains[0]
+		}
+	} else {
+		cert, err := m.provider.GetCertificate(nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(cert.Certificate) == 0 {
+			return nil, fmt.Errorf("gateway TLS certificate missing")
+		}
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return nil, err
+		}
+		if wildcard {
+			if len(leaf.DNSNames) > 0 {
+				name = leaf.DNSNames[0]
+			} else if len(leaf.IPAddresses) > 0 {
+				name = leaf.IPAddresses[0].String()
+			}
+		}
+		// The manual CA authenticates incoming clients, which may use a
+		// different issuer from the server. Trust our own configured leaf
+		// for this internal connection and still check its hostname.
+		roots.AddCert(leaf)
+	}
+	if name == "" {
+		return nil, fmt.Errorf("gateway TLS requires a server name")
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: name}, nil
 }
 
 // Status returns the current TLS status.

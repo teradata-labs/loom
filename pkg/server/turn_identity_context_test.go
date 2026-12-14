@@ -55,6 +55,19 @@ func TestTurnIdentityContext(t *testing.T) {
 		require.Empty(t, postgres.UserIDFromContext(got),
 			"a SQLite deployment's identity-less context behaves like context.Background()")
 	})
+
+	t.Run("carries verified project context", func(t *testing.T) {
+		record := agent.ProjectSessionRecord{StoreID: "store", ProjectID: "project", SessionID: "child", ParentSessionID: "parent", AgentID: "helper"}
+		parent := agent.WithProjectExecution(postgres.ContextWithUserID(context.Background(), "tenant-42"), record)
+		ctx, cancel := context.WithCancel(parent)
+		cancel()
+		got := turnIdentityContext(ctx)
+		actual, ok := agent.ProjectExecution(got)
+		require.True(t, ok)
+		require.Equal(t, record, actual)
+		require.Equal(t, "tenant-42", postgres.UserIDFromContext(got))
+		require.NoError(t, got.Err())
+	})
 }
 
 // The call-site half: a spawn's background context genuinely carries the

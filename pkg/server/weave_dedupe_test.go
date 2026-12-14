@@ -119,19 +119,19 @@ func TestWeaveNoKeyMeansNoDedupe(t *testing.T) {
 func TestWeaveDeduperExpiry(t *testing.T) {
 	d := newWeaveDeduper()
 
-	entry, owner, _ := d.begin("scope")
+	entry, owner, _ := d.begin(weaveDedupeKey{scope: "scope"})
 	require.True(t, owner)
 	entry.finish(&loomv1.WeaveResponse{Text: "done"}, nil)
 
 	// Within TTL: joined.
-	_, owner, _ = d.begin("scope")
+	_, owner, _ = d.begin(weaveDedupeKey{scope: "scope"})
 	assert.False(t, owner)
 
 	// Force expiry: a fresh begin becomes owner again.
 	d.mu.Lock()
-	d.entries["scope"].expiresAtNano.Store(time.Now().Add(-time.Second).UnixNano())
+	d.entries[weaveDedupeKey{scope: "scope"}].expiresAtNano.Store(time.Now().Add(-time.Second).UnixNano())
 	d.mu.Unlock()
-	_, owner, _ = d.begin("scope")
+	_, owner, _ = d.begin(weaveDedupeKey{scope: "scope"})
 	assert.True(t, owner, "expired entries are swept lazily")
 }
 
@@ -141,35 +141,35 @@ func TestWeaveDeduperExpiry(t *testing.T) {
 func TestDedupeBoundedAdmission(t *testing.T) {
 	d := newWeaveDeduper()
 
-	_, _, admitted := d.begin(strings.Repeat("k", weaveDedupeMaxKeyLen+1))
+	_, _, admitted := d.begin(weaveDedupeKey{scope: strings.Repeat("k", weaveDedupeMaxKeyLen+1)})
 	assert.False(t, admitted, "oversized keys are not deduplicable")
 
 	// Fill the registry with in-flight entries (never evictable).
 	for i := 0; i < weaveDedupeMaxEntries; i++ {
-		_, isOwner, ok := d.begin(fmt.Sprintf("user\x00key-%d", i))
+		_, isOwner, ok := d.begin(weaveDedupeKey{scope: fmt.Sprintf("user\x00key-%d", i)})
 		require.True(t, ok)
 		require.True(t, isOwner)
 	}
-	_, _, admitted = d.begin("user\x00one-more")
+	_, _, admitted = d.begin(weaveDedupeKey{scope: "user\x00one-more"})
 	assert.False(t, admitted, "a registry full of in-flight runs must refuse admission, not evict joinable entries")
 
 	// Completing one entry frees a slot via completed-eviction.
-	entry, isOwner, ok := d.begin("user\x00key-0")
+	entry, isOwner, ok := d.begin(weaveDedupeKey{scope: "user\x00key-0"})
 	require.True(t, ok)
 	require.False(t, isOwner)
 	_ = entry
 	d.mu.Lock()
-	d.entries["user\x00key-0"].finish(nil, nil)
+	d.entries[weaveDedupeKey{scope: "user\x00key-0"}].finish(nil, nil)
 	d.mu.Unlock()
 
-	_, isOwner, admitted = d.begin("user\x00after-completion")
+	_, isOwner, admitted = d.begin(weaveDedupeKey{scope: "user\x00after-completion"})
 	assert.True(t, admitted, "eviction of a completed entry must free a slot")
 	assert.True(t, isOwner)
 }
 
 func TestDedupeReleasesCancellationOutcomes(t *testing.T) {
 	d := newWeaveDeduper()
-	scope := dedupeScope("user-a", "key-1")
+	scope := weaveDedupeKey{scope: dedupeScope("user-a", "key-1")}
 
 	// Owner's stream dies mid-run: the cancellation must not be cached.
 	entry, isOwner, admitted := d.begin(scope)
@@ -188,7 +188,7 @@ func TestDedupeReleasesCancellationOutcomes(t *testing.T) {
 	d.finishAndRelease(context.Background(), scope, entry2, &loomv1.WeaveResponse{Text: "ok"}, nil)
 
 	// gRPC-shaped cancellations release too.
-	scope2 := dedupeScope("user-a", "key-2")
+	scope2 := weaveDedupeKey{scope: dedupeScope("user-a", "key-2")}
 	e3, _, _ := d.begin(scope2)
 	d.finishAndRelease(context.Background(), scope2, e3, nil, status.Error(codes.DeadlineExceeded, "deadline"))
 	_, own4, _ := d.begin(scope2)
@@ -197,7 +197,7 @@ func TestDedupeReleasesCancellationOutcomes(t *testing.T) {
 
 func TestDedupeKeepsDeterministicErrorsJoinable(t *testing.T) {
 	d := newWeaveDeduper()
-	scope := dedupeScope("user-a", "key-1")
+	scope := weaveDedupeKey{scope: dedupeScope("user-a", "key-1")}
 
 	entry, _, _ := d.begin(scope)
 	d.finishAndRelease(context.Background(), scope, entry, nil, status.Error(codes.InvalidArgument, "bad query"))
@@ -217,7 +217,7 @@ func TestDedupeKeepsDeterministicErrorsJoinable(t *testing.T) {
 // durable outcome.
 func TestDedupeReleasesLaunderedCancellation(t *testing.T) {
 	d := newWeaveDeduper()
-	scope := dedupeScope("user-a", "key-1")
+	scope := weaveDedupeKey{scope: dedupeScope("user-a", "key-1")}
 
 	deadCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -242,6 +242,10 @@ func TestWrapAgentErrorMapsSessionLeaseErrorsToAborted(t *testing.T) {
 	assert.Equal(t, codes.Aborted, status.Code(wrapAgentError(busy)))
 	assert.Equal(t, codes.Aborted, status.Code(wrapAgentError(lost)))
 	assert.Equal(t, codes.Aborted, status.Code(resumeStatus(lost)), "resume reports a lost lease as ABORTED too")
+
+	notLoaded := fmt.Errorf("session s: %w", agent.ErrSessionNotLoaded)
+	assert.Equal(t, codes.Unavailable, status.Code(wrapAgentError(notLoaded)), "a session the store cannot load yet is retryable")
+	assert.True(t, isTransientOutcome(wrapAgentError(notLoaded)), "the refusal was cached by the dedupe")
 
 	assert.True(t, isTransientOutcome(status.Error(codes.Aborted, "busy")))
 	assert.False(t, isTransientOutcome(status.Error(codes.FailedPrecondition, "not resumable")))

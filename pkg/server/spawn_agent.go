@@ -38,6 +38,13 @@ func (s *MultiAgentServer) SpawnSubAgent(ctx context.Context, req *builtin.Spawn
 	if req.AgentID == "" {
 		return nil, fmt.Errorf("agent ID is required")
 	}
+	parent, scoped := agent.ProjectExecution(ctx)
+	if scoped && parent.SessionID != req.ParentSessionID {
+		return nil, fmt.Errorf("spawn parent does not match initiating session")
+	}
+	if err := agent.AuthorizeProjectExecution(ctx, s.sessionStore, req.ParentSessionID); err != nil {
+		return nil, fmt.Errorf("authorize spawn parent: %w", err)
+	}
 
 	// Check registry is available
 	s.mu.RLock()
@@ -107,8 +114,30 @@ func (s *MultiAgentServer) SpawnSubAgent(ctx context.Context, req *builtin.Spawn
 		Incarnation:     time.Now().UnixNano(),
 	}
 
-	// Store session
-	if err := s.sessionStore.SaveSession(ctx, session); err != nil {
+	// Scoped helpers are created under the verified initiating session.
+	if scoped {
+		if err := ag.CheckProjectSessionStore(ctx, parent.StoreID); err != nil {
+			return nil, fmt.Errorf("helper session store: %w", err)
+		}
+		ps, ok := s.sessionStore.(agent.ProjectSessionStorage)
+		if !ok {
+			return nil, fmt.Errorf("project session store unavailable")
+		}
+		child, err := ps.CreateProjectSession(ctx, agent.ProjectSessionRecord{
+			StoreID: parent.StoreID, ProjectID: parent.ProjectID, ParentSessionID: parent.SessionID,
+			SessionID: sessionID, AgentID: req.AgentID,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create project helper session: %w", err)
+		}
+		if child == nil {
+			return nil, fmt.Errorf("project session store returned no helper session")
+		}
+		if err := ag.PrepareProjectSession(ctx, *child); err != nil {
+			return nil, fmt.Errorf("failed to prepare project helper session: %w", err)
+		}
+		ctx = agent.WithProjectExecution(ctx, *child)
+	} else if err := s.sessionStore.SaveSession(ctx, session); err != nil {
 		return nil, fmt.Errorf("failed to create session: %w", err)
 	}
 

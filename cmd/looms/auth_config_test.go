@@ -140,3 +140,24 @@ func TestBuildServerAuthConfig(t *testing.T) {
 	sc = buildServerAuthConfig(c, nil)
 	assert.True(t, sc.Required)
 }
+
+func TestListenerAuthenticationBoundary(t *testing.T) {
+	c := &Config{}
+	require.Equal(t, "127.0.0.1", c.Server.bindHost())
+	for _, host := range []string{"0.0.0.0", "::", "192.0.2.1", "loom.example"} {
+		c := authCfg()
+		c.Server.Host = host
+		c.Server.TLS.Enabled = true
+		require.NoError(t, c.validateAuth())
+		c.Server.Auth.Mode = "optional"
+		require.Error(t, c.validateAuth())
+		c.Server.Auth.Enabled = false
+		require.Error(t, c.validateAuth())
+	}
+	for _, example := range []string{GenerateExampleConfig(), generateCustomConfig("ollama", nil)} {
+		require.Contains(t, example, "host: 127.0.0.1")
+		require.Contains(t, example, "enable_reflection: false")
+	}
+	require.Equal(t, "127.0.0.1", rootCmd.PersistentFlags().Lookup("host").DefValue)
+	require.Equal(t, "false", rootCmd.PersistentFlags().Lookup("reflection").DefValue)
+}

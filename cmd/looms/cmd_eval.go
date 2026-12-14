@@ -121,15 +121,15 @@ func init() {
 
 	// Flags for run command
 	evalRunCmd.Flags().StringVar(&evalAgentID, "thread", "", "Thread ID to use (default: suite's agent_id)")
-	evalRunCmd.Flags().StringVar(&evalStoreDB, "store", "./evals.db", "SQLite database path")
+	evalRunCmd.Flags().StringVar(&evalStoreDB, "store", "", "SQLite database path (default: the main Loom database)")
 
 	// Flags for list command
-	evalListCmd.Flags().StringVar(&evalStoreDB, "store", "./evals.db", "SQLite database path")
+	evalListCmd.Flags().StringVar(&evalStoreDB, "store", "", "SQLite database path (default: the main Loom database)")
 	evalListCmd.Flags().String("suite", "", "Filter by suite name")
 	evalListCmd.Flags().Int("limit", 10, "Maximum number of results")
 
 	// Flags for show command
-	evalShowCmd.Flags().StringVar(&evalStoreDB, "store", "./evals.db", "SQLite database path")
+	evalShowCmd.Flags().StringVar(&evalStoreDB, "store", "", "SQLite database path (default: the main Loom database)")
 }
 
 func runEval(cmd *cobra.Command, args []string) {
@@ -168,7 +168,7 @@ func runEval(cmd *cobra.Command, args []string) {
 	fmt.Println()
 
 	// Create eval store
-	store, err := evals.NewStore(evalStoreDB)
+	store, err := evals.NewStore(evalStorePath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Failed to create eval store: %v\n", err)
 		os.Exit(1)
@@ -226,7 +226,7 @@ func runEval(cmd *cobra.Command, args []string) {
 		// Open database connection for pattern tracking. busy_timeout rides in
 		// the DSN so every pooled connection waits on lock contention instead
 		// of failing instantly with SQLITE_BUSY.
-		db, err := sql.Open("sqlite3", sqlitedriver.DSN(evalStoreDB, sqlitedriver.Options{BusyTimeoutMS: 5000}))
+		db, err := sql.Open("sqlite3", sqlitedriver.DSN(evalStorePath(), sqlitedriver.Options{BusyTimeoutMS: 5000}))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "⚠️  Warning: Failed to open database for pattern tracking: %v\n", err)
 			fmt.Fprintf(os.Stderr, "    Judge metrics will not be recorded for learning loop\n")
@@ -351,7 +351,7 @@ func runEval(cmd *cobra.Command, args []string) {
 	}
 	fmt.Println()
 
-	fmt.Printf("Results saved to: %s\n", evalStoreDB)
+	fmt.Printf("Results saved to: %s\n", evalStorePath())
 }
 
 func runEvalList(cmd *cobra.Command, args []string) {
@@ -359,7 +359,7 @@ func runEvalList(cmd *cobra.Command, args []string) {
 	limit, _ := cmd.Flags().GetInt("limit")
 
 	// Create eval store
-	store, err := evals.NewStore(evalStoreDB)
+	store, err := evals.NewStore(evalStorePath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Failed to open eval store: %v\n", err)
 		os.Exit(1)
@@ -419,7 +419,7 @@ func runEvalShow(cmd *cobra.Command, args []string) {
 	}
 
 	// Create eval store
-	store, err := evals.NewStore(evalStoreDB)
+	store, err := evals.NewStore(evalStorePath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Failed to open eval store: %v\n", err)
 		os.Exit(1)
@@ -528,4 +528,16 @@ func (w *agentWrapper) Execute(ctx context.Context, input string) (*evals.AgentR
 		TraceID:    traceID,
 		Successful: true,
 	}, nil
+}
+
+// evalStorePath is the database eval results are written to: --store if
+// given, otherwise the main Loom database, so CLI and server results share it.
+func evalStorePath() string {
+	if evalStoreDB != "" {
+		return evalStoreDB
+	}
+	if p := config.resolveStoragePath(); p != "" {
+		return p
+	}
+	return "./evals.db"
 }

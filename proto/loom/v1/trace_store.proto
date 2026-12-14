@@ -1,0 +1,157 @@
+// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+syntax = "proto3";
+
+package loom.v1;
+
+import "google/api/annotations.proto";
+
+option go_package = "github.com/teradata-labs/loom/gen/go/loom/v1;loomv1";
+
+// TraceStoreService lists and summarizes the traces kept in the Loom
+// database: live traces the server records, and archives imported with
+// `looms traces import`. A single trace's spans are read with
+// LoomService.GetTrace (GET /v1/traces/{trace_id}). Every call sees only the
+// traces its caller may read, by the same owner rule GetTrace applies.
+service TraceStoreService {
+  // ListTraces returns one page of trace summaries with facet counts.
+  rpc ListTraces(ListTracesRequest) returns (ListTracesResponse) {
+    option (google.api.http) = {
+      get: "/v1/traces"
+      additional_bindings: {
+        post: "/v1/traces:query"
+        body: "*"
+      }
+    };
+  }
+
+  // GetTraceOverview groups traces by project, agent and session.
+  rpc GetTraceOverview(GetTraceOverviewRequest) returns (GetTraceOverviewResponse) {
+    option (google.api.http) = {
+      get: "/v1/traces:overview"
+      additional_bindings: {
+        post: "/v1/traces:overview"
+        body: "*"
+      }
+    };
+  }
+
+  // GetTraceStoreStats counts traces and spans by source.
+  rpc GetTraceStoreStats(GetTraceStoreStatsRequest) returns (GetTraceStoreStatsResponse) {
+    option (google.api.http) = {get: "/v1/traces:stats"};
+  }
+}
+
+// TraceSummary is one trace's index row.
+message TraceSummary {
+  string trace_id = 1;
+  // Name of the earliest parentless span (else the first span recorded).
+  string root_name = 2;
+  int64 start_us = 3;
+  int64 end_us = 4;
+  int64 duration_us = 5;
+  int32 span_count = 6;
+  // phoenix.project of the first span that has one.
+  string project = 7;
+  // gen_ai.agent.id of the first span that has one.
+  string agent = 8;
+  // session.id of the first span that has one, else the archive line's
+  // session_id, else the trace's single loom.session_id.
+  string session = 9;
+  bool has_error = 10;
+  // True when the trace is in the request's referenced_trace_ids.
+  bool referenced = 11;
+  // live, archive:<sha256> or phoenix:<sha256>.
+  string source = 12;
+  int64 input_tokens = 13;
+  int64 output_tokens = 14;
+  int64 total_tokens = 15;
+  double cost_usd = 16;
+}
+
+message TraceFacet {
+  string value = 1;
+  int32 count = 2;
+}
+
+message ListTracesRequest {
+  // Case-insensitive substring of trace ID, root name, agent, project or session.
+  string search = 1;
+  string trace_id = 2;
+  string project = 3;
+  string agent = 4;
+  string session = 5;
+  // Traces the client knows are referenced (for example by experiment
+  // evidence). They sort first and are marked referenced.
+  repeated string referenced_trace_ids = 6;
+  bool referenced_only = 7;
+  int32 offset = 8;
+  // Default 100, at most 1000.
+  int32 limit = 9;
+  // Facets are computed over every trace the caller may read.
+  bool include_facets = 10;
+  // Only traces from this source (live, archive:<sha256>, ...).
+  string source = 11;
+}
+
+message ListTracesResponse {
+  int32 total_traces = 1;
+  int64 total_spans = 2;
+  int32 matched = 3;
+  int32 offset = 4;
+  int32 limit = 5;
+  repeated TraceSummary items = 6;
+  repeated TraceFacet projects = 7;
+  // At most 25.
+  repeated TraceFacet agents = 8;
+  // At most 500.
+  repeated TraceFacet sessions = 9;
+  int32 referenced_count = 10;
+}
+
+message TraceGroup {
+  string project = 1;
+  string agent = 2;
+  string session = 3;
+  int32 count = 4;
+  int32 referenced = 5;
+  int64 latest_start_us = 6;
+}
+
+message GetTraceOverviewRequest {
+  // Scope; empty means any.
+  string project = 1;
+  string agent = 2;
+  string session = 3;
+  repeated string referenced_trace_ids = 4;
+  int32 offset = 5;
+  // Default 200, at most 1000.
+  int32 limit = 6;
+}
+
+message GetTraceOverviewResponse {
+  int32 total_traces = 1;
+  int64 total_spans = 2;
+  int32 referenced_count = 3;
+  int32 group_total = 4;
+  repeated TraceGroup groups = 5;
+}
+
+message TraceSourceStats {
+  string source = 1;
+  int32 traces = 2;
+  int64 spans = 3;
+  int64 first_start_us = 4;
+  int64 last_start_us = 5;
+}
+
+message GetTraceStoreStatsRequest {}
+
+message GetTraceStoreStatsResponse {
+  int32 total_traces = 1;
+  int64 total_spans = 2;
+  repeated TraceSourceStats sources = 3;
+}

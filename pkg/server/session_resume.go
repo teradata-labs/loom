@@ -79,7 +79,7 @@ func (s *MultiAgentServer) ResumeSession(ctx context.Context, req *loomv1.Resume
 			span.SetAttribute("resume.outcome", resp.GetOutcome().String())
 		}
 		tracer.EndSpan(span)
-		s.RecordTraceSpan(span)
+		s.RecordTraceSpanContext(ctx, span)
 	}
 	return resp, err
 }
@@ -127,23 +127,35 @@ func (s *MultiAgentServer) ResolveExecutionGap(ctx context.Context, req *loomv1.
 	if req.GetSessionId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "session_id is required")
 	}
-	var outcome agent.GapOutcome
-	switch req.GetOutcome() {
-	case loomv1.ExecutionGapOutcome_EXECUTION_GAP_OUTCOME_SUCCEEDED:
-		if req.GetResultJson() == "" {
-			return nil, status.Error(codes.InvalidArgument, "result_json is required when outcome is SUCCEEDED")
-		}
-		outcome = agent.GapSucceeded
-	case loomv1.ExecutionGapOutcome_EXECUTION_GAP_OUTCOME_FAILED:
-		outcome = agent.GapFailed
-	default:
-		return nil, status.Error(codes.InvalidArgument, "outcome must be SUCCEEDED or FAILED")
+	outcome, err := executionGapOutcome(req)
+	if err != nil {
+		return nil, err
 	}
 
 	ag, _, err := s.sessionAgent(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
+	return resolveAgentExecutionGap(ctx, ag, req, outcome)
+}
+
+func executionGapOutcome(req *loomv1.ResolveExecutionGapRequest) (agent.GapOutcome, error) {
+	var outcome agent.GapOutcome
+	switch req.GetOutcome() {
+	case loomv1.ExecutionGapOutcome_EXECUTION_GAP_OUTCOME_SUCCEEDED:
+		if req.GetResultJson() == "" {
+			return 0, status.Error(codes.InvalidArgument, "result_json is required when outcome is SUCCEEDED")
+		}
+		outcome = agent.GapSucceeded
+	case loomv1.ExecutionGapOutcome_EXECUTION_GAP_OUTCOME_FAILED:
+		outcome = agent.GapFailed
+	default:
+		return 0, status.Error(codes.InvalidArgument, "outcome must be SUCCEEDED or FAILED")
+	}
+	return outcome, nil
+}
+
+func resolveAgentExecutionGap(ctx context.Context, ag *agent.Agent, req *loomv1.ResolveExecutionGapRequest, outcome agent.GapOutcome) (*loomv1.ResolveExecutionGapResponse, error) {
 	gap, err := ag.ResolveExecutionGap(ctx, req.GetSessionId(), outcome, []byte(req.GetResultJson()))
 	if err != nil {
 		return nil, resumeStatus(err)
@@ -153,8 +165,18 @@ func (s *MultiAgentServer) ResolveExecutionGap(ctx context.Context, req *loomv1.
 
 // sessionAgent returns the agent that owns sessionID for the calling user,
 // and that agent's id, with the same routing and isolation rules as Weave.
+// CompactSession, ResumeSession and ResolveExecutionGap call it. A session
+// that is missing or another user's is NOT_FOUND, with no difference between
+// the two; a session store that cannot answer is UNAVAILABLE (see
+// findSessionOwner).
 func (s *MultiAgentServer) sessionAgent(ctx context.Context, sessionID string) (*agent.Agent, string, error) {
-	ag, agentID, exists, accessible := s.findSessionOwner(ctx, sessionID, postgres.UserIDFromContext(ctx))
+	if err := agent.AuthorizeProjectExecution(ctx, s.sessionStore, sessionID); err != nil {
+		return nil, "", wrapAgentError(err)
+	}
+	ag, agentID, exists, accessible, err := s.findSessionOwner(ctx, sessionID, postgres.UserIDFromContext(ctx))
+	if err != nil {
+		return nil, "", err
+	}
 	if !exists || !accessible {
 		return nil, "", status.Error(codes.NotFound, "session not found")
 	}
@@ -163,6 +185,9 @@ func (s *MultiAgentServer) sessionAgent(ctx context.Context, sessionID string) (
 			return nil, "", status.Errorf(codes.FailedPrecondition, "session belongs to agent %q, which is not registered", agentID)
 		}
 		return nil, "", status.Error(codes.FailedPrecondition, "session is not bound to an agent")
+	}
+	if err := ag.AuthorizeProjectExecution(ctx, sessionID); err != nil {
+		return nil, "", wrapAgentError(err)
 	}
 	return ag, agentID, nil
 }
@@ -175,12 +200,17 @@ func resumeStatus(err error) error {
 	switch {
 	case isSessionLeaseError(err):
 		return status.Error(codes.Aborted, err.Error())
+	case errors.Is(err, agent.ErrSessionNotFound):
+		return status.Error(codes.NotFound, "session not found")
 	case errors.Is(err, agent.ErrEventLogDisabled),
 		errors.Is(err, agent.ErrNoExecutionGap),
 		errors.Is(err, agent.ErrTurnNotRecorded),
 		errors.Is(err, agent.ErrBatchNotSaved),
 		errors.As(err, &parked):
 		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, agent.ErrSessionNotLoaded):
+		// The store could not load the session; retry once it answers.
+		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):

@@ -209,6 +209,45 @@ func FuzzResolveCompressionProfile(f *testing.F) {
 	})
 }
 
+// FuzzValidateAgentConfigMemoryCompression checks ValidateAgentConfig on a
+// proto memory_compression block, the form an RPC or a stored config has. It
+// must not panic, a negative value in any integer key must fail, and a block
+// it accepts must resolve to a valid profile. The seeds run in the unit-test
+// lane, and the CI fuzz job runs the target (.github/workflows/ci.yml).
+func FuzzValidateAgentConfigMemoryCompression(f *testing.F) {
+	f.Add(int32(8), int32(4), int32(60), int32(90), int32(16), int32(1), int32(3), int32(5), int32(7))
+	f.Add(int32(0), int32(0), int32(0), int32(0), int32(0), int32(0), int32(0), int32(0), int32(0))
+	f.Add(int32(-1), int32(4), int32(60), int32(90), int32(16), int32(1), int32(3), int32(5), int32(7))
+	f.Add(int32(8), int32(4), int32(60), int32(90), int32(16), int32(-1), int32(3), int32(5), int32(7))
+	f.Add(int32(8), int32(4), int32(60), int32(90), int32(16), int32(1), int32(3), int32(5), int32(-7))
+	f.Add(int32(8), int32(4), int32(90), int32(60), int32(16), int32(1), int32(3), int32(5), int32(7))
+
+	f.Fuzz(func(t *testing.T, maxL1, minL1, warning, critical, protected, rounds, normal, warn, crit int32) {
+		cfg := &loomv1.AgentConfig{Name: "fuzz-agent", Memory: &loomv1.MemoryConfig{
+			MemoryCompression: &loomv1.MemoryCompressionConfig{
+				MaxL1Messages: maxL1, MinL1Messages: minL1,
+				WarningThresholdPercent: warning, CriticalThresholdPercent: critical,
+				ProtectedRecentTurns: protected, MaxFailedFoldRounds: &rounds,
+				BatchSizes: &loomv1.MemoryCompressionBatchSizes{Normal: normal, Warning: warn, Critical: crit},
+			},
+		}}
+		err := ValidateAgentConfig(cfg)
+
+		negative := false
+		for _, v := range []int32{maxL1, minL1, warning, critical, protected, rounds, normal, warn, crit} {
+			negative = negative || v < 0
+		}
+		if negative && err == nil {
+			t.Errorf("a negative memory_compression value passed validation: %v", cfg.GetMemory().GetMemoryCompression())
+		}
+		if err == nil {
+			if _, resolveErr := ResolveCompressionProfile(cfg.GetMemory().GetMemoryCompression()); resolveErr != nil {
+				t.Errorf("an accepted block does not resolve: %v", resolveErr)
+			}
+		}
+	})
+}
+
 // FuzzCompressionProfileDefaults tests that all predefined profiles are valid.
 func FuzzCompressionProfileDefaults(f *testing.F) {
 	// Test all default profiles

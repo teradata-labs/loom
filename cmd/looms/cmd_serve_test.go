@@ -16,6 +16,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/fabric"
 	"github.com/teradata-labs/loom/pkg/llm/litellm"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -352,4 +354,106 @@ func TestServeDefaultAdmissionChain_OrderIndependent(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, chain, "serve attaches a chain by default")
 	assert.True(t, chain.OrderIndependent())
+}
+
+// openedBackend stands for a backend that the opener returned, so a test
+// can tell it from the mock backend the server falls back to.
+type openedBackend struct{ mockBackend }
+
+// TestCompressionThenBackend_ResolvesTheBlockBeforeItOpensTheBackend pins the
+// order that keeps a skipped agent (start) and a refused reload from leaking
+// an execution backend: the memory_compression block is resolved first, and
+// a block that does not resolve returns before the backend is opened.
+// (Pre-PR review R6: both callers opened the backend and then skipped or
+// returned without closing it.)
+func TestCompressionThenBackend_ResolvesTheBlockBeforeItOpensTheBackend(t *testing.T) {
+	const configDir = "/data/loom"
+	// A path that is absolute on every OS: "/etc/loom/pg.yaml" has no drive
+	// on Windows, is not absolute there, and is joined to the config dir.
+	absBackend := filepath.Join(t.TempDir(), "pg.yaml")
+	require.True(t, filepath.IsAbs(absBackend), "precondition: the path is absolute on this OS")
+	badBlock := &loomv1.MemoryCompressionConfig{WarningThresholdPercent: 90, CriticalThresholdPercent: 50}
+	goodBlock := &loomv1.MemoryCompressionConfig{WorkloadProfile: loomv1.WorkloadProfile_WORKLOAD_PROFILE_DATA_INTENSIVE}
+
+	tests := []struct {
+		name        string
+		block       *loomv1.MemoryCompressionConfig
+		backendPath string
+		openErr     error
+		wantErr     string // empty: no error
+		wantOpens   []string
+		wantProfile string // empty: no profile
+		wantMock    bool   // the returned backend is the mock backend
+	}{
+		{
+			name:        "a block that does not resolve opens nothing",
+			block:       badBlock,
+			backendPath: "backends/pg.yaml",
+			wantErr:     "memory_compression",
+		},
+		{
+			name:        "a valid block, then the backend (relative path)",
+			block:       goodBlock,
+			backendPath: "backends/pg.yaml",
+			wantOpens:   []string{filepath.Join(configDir, "backends/pg.yaml")},
+			wantProfile: "data_intensive",
+		},
+		{
+			name:        "no block, an absolute backend path",
+			backendPath: absBackend,
+			wantOpens:   []string{absBackend},
+		},
+		{
+			name:     "no backend_path uses the mock backend",
+			block:    goodBlock,
+			wantMock: true, wantProfile: "data_intensive",
+		},
+		{
+			name:        "a backend that fails to load falls back to the mock backend",
+			backendPath: "backends/missing.yaml",
+			openErr:     errors.New("no such file"),
+			wantOpens:   []string{filepath.Join(configDir, "backends/missing.yaml")},
+			wantMock:    true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &loomv1.AgentConfig{Name: "ordered", Memory: &loomv1.MemoryConfig{MemoryCompression: tt.block}}
+			if tt.backendPath != "" {
+				cfg.Metadata = map[string]string{"backend_path": tt.backendPath}
+			}
+			opened := &openedBackend{}
+			var opens []string
+			open := func(path string) (fabric.ExecutionBackend, error) {
+				opens = append(opens, path)
+				if tt.openErr != nil {
+					return nil, tt.openErr
+				}
+				return opened, nil
+			}
+
+			profile, backend, err := compressionThenBackend(cfg, configDir, open, zap.NewNop())
+
+			assert.Equal(t, tt.wantOpens, opens, "the backend files that were opened")
+			if tt.wantErr != "" {
+				require.Error(t, err, "a block that does not resolve must fail")
+				assert.Contains(t, err.Error(), tt.wantErr, "the error must name the block")
+				assert.Nil(t, backend, "no backend is returned, so the caller has nothing to close")
+				assert.Nil(t, profile, "no profile is returned")
+				return
+			}
+			require.NoError(t, err, "a config with a valid block must not fail")
+			if tt.wantProfile == "" {
+				assert.Nil(t, profile, "a config with no block has no profile")
+			} else {
+				require.NotNil(t, profile, "the resolved profile is returned")
+				assert.Equal(t, tt.wantProfile, profile.Name, "the resolved profile")
+			}
+			if tt.wantMock {
+				assert.IsType(t, &mockBackend{}, backend, "the mock backend is used")
+			} else {
+				assert.Same(t, opened, backend, "the opened backend is returned")
+			}
+		})
+	}
 }
