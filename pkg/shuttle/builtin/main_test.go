@@ -8,6 +8,7 @@ package builtin
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/teradata-labs/loom/pkg/shelljail"
@@ -49,6 +50,11 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "create a temporary loom data directory: %v\n", err)
 		os.Exit(1)
+	}
+	// The resolved path: on macOS the temporary folder is under /var, a link
+	// to /private/var, and shell_execute compares resolved paths.
+	if resolved, err := filepath.EvalSymlinks(dataDir); err == nil {
+		dataDir = resolved
 	}
 	_ = os.Setenv("LOOM_DATA_DIR", dataDir)
 	_ = os.Unsetenv("LOOM_SANDBOX_DIR")
