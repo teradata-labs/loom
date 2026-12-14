@@ -398,4 +398,7 @@ func TestWebSearchOnlyProvider_Unknown(t *testing.T) {
 	require.False(t, res.Success)
 	require.NotNil(t, res.Error)
 	assert.Equal(t, "INVALID_PROVIDER", res.Error.Code)
+	// The model can't pick another provider, so the error doesn't offer it any.
+	assert.Contains(t, res.Error.Suggestion, "only_provider")
+	assert.NotContains(t, res.Error.Suggestion, "brave")
 }

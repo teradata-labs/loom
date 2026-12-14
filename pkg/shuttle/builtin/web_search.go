@@ -238,12 +238,17 @@ func (t *WebSearchTool) Execute(ctx context.Context, params map[string]interface
 	case "duckduckgo":
 		results, err = t.searchDuckDuckGo(ctx, query, maxResults)
 	default:
+		suggestion := "Use one of: brave, tavily, serpapi, duckduckgo"
+		if only != "" {
+			// The host chose the provider, so the model can't fix this by picking another one.
+			suggestion = fmt.Sprintf("The server's web search setting (tools.web_search.only_provider) names %q, which is not a search provider; the server's operator needs to correct it", only)
+		}
 		return &shuttle.Result{
 			Success: false,
 			Error: &shuttle.Error{
 				Code:       "INVALID_PROVIDER",
 				Message:    fmt.Sprintf("Unknown search provider: %s", provider),
-				Suggestion: "Use one of: brave, tavily, serpapi, duckduckgo",
+				Suggestion: suggestion,
 			},
 			ExecutionTimeMs: time.Since(start).Milliseconds(),
 		}, nil
