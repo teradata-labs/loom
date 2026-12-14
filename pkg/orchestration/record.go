@@ -556,7 +556,7 @@ const MaxOutputVarBytes = 64 << 10
 // the walk is counted, finished or not (a finished child's record without
 // its last message, MaxRecordsBytes). The refusal is logged at Error level
 // with the run id, the size and the bound (buildCheckpoint), and marks the
-// top run's span (recordRefusal).
+// run's spans, as every error a walk ends on does (recordPatternError).
 var ErrRecordsTooLarge = errors.New("the run records are larger than a checkpoint may carry")
 
 // resumeWalk counts a resume's run of walk in progress and, when no other

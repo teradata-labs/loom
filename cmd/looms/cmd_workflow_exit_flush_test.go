@@ -180,9 +180,9 @@ func (s *spanSink) count() int {
 // deferred: the failed run exported nothing.
 //
 // Which span carries the failure is the engine's: the span of the tool call
-// that was stopped, and for a run also workflow.execution. A resume has no
-// workflow.execution span, and the engine marks workflow.state_machine and
-// workflow.state_machine.resume only for a refusal.
+// that was stopped, the span of the run itself (workflow.state_machine, or
+// workflow.state_machine.resume), and for a run also workflow.execution. A
+// resume has no workflow.execution span.
 func TestAFailedWorkflowCommandExportsItsTrace(t *testing.T) {
 	tests := []struct {
 		command string
@@ -191,8 +191,8 @@ func TestAFailedWorkflowCommandExportsItsTrace(t *testing.T) {
 		// failed is the spans that carry the failure.
 		failed []string
 	}{
-		{command: "run", runSpan: "workflow.state_machine", failed: []string{"state_machine.tool", "workflow.execution"}},
-		{command: "resume", runSpan: "workflow.state_machine.resume", failed: []string{"state_machine.tool"}},
+		{command: "run", runSpan: "workflow.state_machine", failed: []string{"state_machine.tool", "workflow.state_machine", "workflow.execution"}},
+		{command: "resume", runSpan: "workflow.state_machine.resume", failed: []string{"state_machine.tool", "workflow.state_machine.resume"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.command, func(t *testing.T) {

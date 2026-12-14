@@ -328,25 +328,10 @@ func (e *StateMachineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowRes
 
 	defer e.countWalk(ctx)()
 	result, err := e.walk(ctx, startTime, state)
-	recordRefusal(workflowSpan, err)
+	// The machine's own span follows the rule of the workflow.execution span
+	// above it: a park leaves it unset, every other error marks it.
+	recordPatternError(workflowSpan, err)
 	return result, err
-}
-
-// recordRefusal marks the run's span with a refusal that ended the walk
-// after it started: a child the host's policy refused when its state started
-// it, a stopped child whose record is missing (ErrChildRecordMissing), or a
-// checkpoint that was not written because the run records are too large
-// (ErrRecordsTooLarge): the run failed where it would have parked, and a
-// span left unset would show it as a success. A refusal before the walk
-// starts is marked where validate fails. Execute and Resume call it with the
-// walk's error; any other error leaves the span as it is.
-func recordRefusal(span *observability.Span, err error) {
-	if span == nil || err == nil {
-		return
-	}
-	if isPolicyRefusal(err) || errors.Is(err, ErrChildRecordMissing) || errors.Is(err, ErrRecordsTooLarge) || errors.Is(err, ErrHeldChildTakenUp) {
-		span.RecordError(err)
-	}
 }
 
 // countWalk counts a top run's walk in progress (beginWalk) and returns the
@@ -690,7 +675,9 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 	}
 	state.carry = unfinished(state.allResults)
 	result, err := e.walk(ctx, startTime, state)
-	recordRefusal(workflowSpan, err)
+	// The machine's own span follows the rule of the workflow.execution span
+	// above it: a park leaves it unset, every other error marks it.
+	recordPatternError(workflowSpan, err)
 	return result, err
 }
 

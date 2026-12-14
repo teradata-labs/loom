@@ -656,7 +656,11 @@ func (o *Orchestrator) ExecutePattern(ctx context.Context, pattern *loomv1.Workf
 }
 
 // recordPatternError marks the workflow.execution span of a pattern that
-// ended on err. ExecutePattern calls it before it returns an error.
+// ended on err. ExecutePattern calls it before it returns an error. A state
+// machine calls it for its own span too (workflow.state_machine and
+// workflow.state_machine.resume), with the error its walk ended on: a context that ended, a state that failed with no
+// error route, and the engine's refusals after the walk started mark that
+// span as they mark the one above it.
 //
 // A park (*WorkflowSuspended) is returned as an error, but it is not a
 // failure: the run stopped at a gate or a ceiling and is taken up later from
