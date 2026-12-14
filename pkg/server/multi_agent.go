@@ -830,6 +830,20 @@ type sessionOwnershipProbe interface {
 	CallerOwnsSession(ctx context.Context, sessionID string) (bool, error)
 }
 
+// sessionSummaryLister is an OPTIONAL session-store capability, for the
+// same reason as sessionOwnershipProbe: ListSessions reads the sessions no
+// agent has loaded in one query, with their message counts, and without
+// loading any session's messages. A store without it is listed by loading
+// each of those sessions.
+type sessionSummaryLister interface {
+	ListSessionSummaries(ctx context.Context) ([]agent.SessionSummary, error)
+}
+
+var (
+	_ sessionSummaryLister = (*postgres.SessionStore)(nil)
+	_ sessionSummaryLister = (*agent.SessionStore)(nil)
+)
+
 // The postgres store is the reason this capability exists — it is the backend
 // that soft-deletes sessions. Asserting the match here means a signature drift
 // fails the build instead of silently reverting the type assertion to false and
@@ -3498,8 +3512,32 @@ func (s *MultiAgentServer) ListSessions(ctx context.Context, req *loomv1.ListSes
 	// Persisted sessions no agent has loaded yet (after a restart). The
 	// store lists only the caller's own. A store that cannot answer leaves
 	// the list to the loaded sessions, as before this fallback, and a session
-	// that cannot be read is left out; both are logged.
-	if s.sessionStore != nil {
+	// that cannot be read is left out; both are logged. A store that lists
+	// summaries is read in one query, without any session's messages; any
+	// other store loads each session it adds.
+	storedCounts := make(map[string]int)
+	if lister, ok := s.sessionStore.(sessionSummaryLister); ok {
+		summaries, err := lister.ListSessionSummaries(ctx)
+		if err != nil && s.logger != nil {
+			s.logger.Warn("list persisted sessions failed; listing loaded sessions only", zap.Error(err))
+		}
+		for _, summary := range summaries {
+			if loaded[summary.ID] {
+				continue
+			}
+			if summary.Err != nil {
+				if s.logger != nil {
+					s.logger.Warn("persisted session left out of the list", zap.String("session_id", summary.ID), zap.Error(summary.Err))
+				}
+				continue
+			}
+			if summary.Session == nil || !s.sessionAccessibleBy(callerUserID, summary.Session) {
+				continue
+			}
+			storedCounts[summary.ID] = summary.MessageCount
+			memSessions = append(memSessions, summary.Session)
+		}
+	} else if s.sessionStore != nil {
 		storedIDs, err := s.sessionStore.ListSessions(ctx)
 		if err != nil && s.logger != nil {
 			s.logger.Warn("list persisted sessions failed; listing loaded sessions only", zap.Error(err))
@@ -3523,7 +3561,11 @@ func (s *MultiAgentServer) ListSessions(ctx context.Context, req *loomv1.ListSes
 
 	allSessions := make([]*loomv1.Session, 0, len(memSessions))
 	for _, sess := range memSessions {
-		allSessions = append(allSessions, convertSession(sess, enrichDisk))
+		p := convertSession(sess, enrichDisk)
+		if count, ok := storedCounts[sess.ID]; ok {
+			p.ConversationCount = types.SafeInt32(count)
+		}
+		allSessions = append(allSessions, p)
 	}
 
 	filtered := filterListSessions(allSessions, req)
@@ -3640,7 +3682,9 @@ func (s *MultiAgentServer) GetConversationHistory(ctx context.Context, req *loom
 		return nil, err
 	}
 	if stored != nil {
-		return s.storedHistory(ctx, req.SessionId)
+		// storedSession read the messages already (LoadSession and
+		// LoadMessages select the same rows), so they are not read again.
+		return historyFromMessages(req.SessionId, stored.Messages), nil
 	}
 	return nil, status.Error(codes.NotFound, "session not found")
 }
@@ -3653,15 +3697,20 @@ func (s *MultiAgentServer) storedHistory(ctx context.Context, sessionID string) 
 		return nil, status.Errorf(codes.Internal, "failed to load messages: %v", err)
 	}
 
-	protoMessages := make([]*loomv1.Message, len(messages))
-	for i, msg := range messages {
-		protoMessages[i] = ConvertMessage(&msg)
-	}
+	return historyFromMessages(sessionID, messages), nil
+}
 
+// historyFromMessages is a session's stored messages as the history RPC
+// answers them.
+func historyFromMessages(sessionID string, messages []agent.Message) *loomv1.ConversationHistory {
+	protoMessages := make([]*loomv1.Message, len(messages))
+	for i := range messages {
+		protoMessages[i] = ConvertMessage(&messages[i])
+	}
 	return &loomv1.ConversationHistory{
 		SessionId: sessionID,
 		Messages:  protoMessages,
-	}, nil
+	}
 }
 
 // ListTools lists all registered tools from the default agent.
