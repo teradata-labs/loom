@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -98,21 +99,31 @@ func TestHoldSessionLease_BusyWhenHeldElsewhere(t *testing.T) {
 	require.ErrorIs(t, err, ErrSessionBusy)
 }
 
+// The test runs on a fake clock (testing/synctest). On a real clock it held a
+// 60 ms lease through a 150 ms sleep and required the turn to be still
+// running: on a runner whose timers are coarse or late (Windows, about
+// 15.6 ms) a renewal can miss its turn, and the turn is then cancelled, as it
+// should be. It failed that way on the Windows CI job on 2026-12-08. Whether
+// renewals keep a turn alive does not depend on how punctual the machine is.
 func TestHoldSessionLease_RenewsWhileHeldAndReleases(t *testing.T) {
-	store := newLeaseScriptLog()
-	a := leaseTestAgent(store, 60*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		store := newLeaseScriptLog()
+		a := leaseTestAgent(store, 60*time.Millisecond)
 
-	ctx, release, err := a.holdSessionLease(context.Background(), "s")
-	require.NoError(t, err)
-	time.Sleep(150 * time.Millisecond)
-	require.NoError(t, ctx.Err(), "a renewed lease must keep the turn running")
-	require.GreaterOrEqual(t, store.renewals.Load(), int32(2))
+		ctx, release, err := a.holdSessionLease(context.Background(), "s")
+		require.NoError(t, err)
+		time.Sleep(150 * time.Millisecond)
+		synctest.Wait()
+		require.NoError(t, ctx.Err(), "a renewed lease must keep the turn running")
+		require.GreaterOrEqual(t, store.renewals.Load(), int32(2))
 
-	release()
-	require.EqualValues(t, 1, store.released.Load())
-	won, err := store.AcquireSessionLease(context.Background(), "s", "next", time.Minute)
-	require.NoError(t, err)
-	require.True(t, won, "release must free the lease for the next holder")
+		release()
+		synctest.Wait()
+		require.EqualValues(t, 1, store.released.Load())
+		won, err := store.AcquireSessionLease(context.Background(), "s", "next", time.Minute)
+		require.NoError(t, err)
+		require.True(t, won, "release must free the lease for the next holder")
+	})
 }
 
 func TestHoldSessionLease_LostLeaseCancelsTurn(t *testing.T) {

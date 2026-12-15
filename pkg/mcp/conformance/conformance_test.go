@@ -34,6 +34,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/teradata-labs/loom/internal/testutil/npxtest"
 	"github.com/teradata-labs/loom/pkg/mcp/client"
 	"github.com/teradata-labs/loom/pkg/mcp/protocol"
 	"github.com/teradata-labs/loom/pkg/mcp/transport"
@@ -56,7 +57,7 @@ func serverContext(t *testing.T, server string, timeout time.Duration) context.C
 	return preparedContext(t, timeout, func(ctx context.Context) error {
 		// Run a command that exits instead of starting the stdio server. Server
 		// flags such as --version can be interpreted as filesystem paths.
-		cmd := exec.CommandContext(ctx, "npx", "--yes", "--package="+server, "--", "node", "-e", "")
+		cmd := exec.CommandContext(ctx, npxtest.Command, npxtest.PrepareArgs(server)...)
 		cmd.WaitDelay = 5 * time.Second
 		output, err := cmd.CombinedOutput()
 		if err != nil {
@@ -70,7 +71,7 @@ func serverContext(t *testing.T, server string, timeout time.Duration) context.C
 // bounding preparation separately. Both phases still follow the test lifetime.
 func preparedContext(t *testing.T, timeout time.Duration, prepare func(context.Context) error) context.Context {
 	t.Helper()
-	setupCtx, cancelSetup := context.WithTimeout(t.Context(), 2*time.Minute)
+	setupCtx, cancelSetup := context.WithTimeout(t.Context(), npxtest.PrepareTimeout)
 	defer cancelSetup()
 	require.NoError(t, prepare(setupCtx), "prepare MCP server")
 
@@ -127,10 +128,10 @@ func setupFilesystemClient(t *testing.T, ctx context.Context, logger *zap.Logger
 	tempDir := getTempDir()
 
 	tr, err := transport.NewStdioTransport(transport.StdioConfig{
-		Command: "npx",
+		Command: npxtest.Command,
 		// Preparation populated the npm cache; keep registry access out of
 		// the timed handshake, including package metadata requests.
-		Args:   []string{"--offline", "-y", "@modelcontextprotocol/server-filesystem", tempDir},
+		Args:   npxtest.StartArgs(npxtest.FilesystemServer, tempDir),
 		Logger: logger,
 	})
 	require.NoError(t, err)
@@ -155,8 +156,8 @@ func setupFilesystemClient(t *testing.T, ctx context.Context, logger *zap.Logger
 // setupMemoryClient creates and initializes a client connected to memory server
 func setupMemoryClient(t *testing.T, ctx context.Context, logger *zap.Logger) *client.Client {
 	tr, err := transport.NewStdioTransport(transport.StdioConfig{
-		Command: "npx",
-		Args:    []string{"--offline", "-y", "@modelcontextprotocol/server-memory"},
+		Command: npxtest.Command,
+		Args:    npxtest.StartArgs(npxtest.MemoryServer),
 		Logger:  logger,
 	})
 	require.NoError(t, err)
@@ -181,7 +182,7 @@ func setupMemoryClient(t *testing.T, ctx context.Context, logger *zap.Logger) *c
 // TestConformance_Initialize verifies the initialize handshake complies with MCP spec.
 // Spec: Initialize must be the first request, server must respond with capabilities.
 func TestConformance_Initialize(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 45*time.Second)
+	ctx := serverContext(t, npxtest.FilesystemServer, npxtest.StartTimeout)
 
 	logger := zap.NewNop()
 	c := setupFilesystemClient(t, ctx, logger)
@@ -197,7 +198,7 @@ func TestConformance_Initialize(t *testing.T) {
 // TestConformance_ProtocolVersion verifies protocol version negotiation.
 // Spec: Client and server must agree on protocol version (2024-11-05).
 func TestConformance_ProtocolVersion(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 45*time.Second)
+	ctx := serverContext(t, npxtest.FilesystemServer, npxtest.StartTimeout)
 
 	logger := zap.NewNop()
 	c := setupFilesystemClient(t, ctx, logger)
@@ -213,7 +214,7 @@ func TestConformance_ProtocolVersion(t *testing.T) {
 // TestConformance_Capabilities verifies capability negotiation.
 // Spec: Client declares capabilities, server responds with its capabilities.
 func TestConformance_Capabilities(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 45*time.Second)
+	ctx := serverContext(t, npxtest.FilesystemServer, npxtest.StartTimeout)
 
 	logger := zap.NewNop()
 	c := setupFilesystemClient(t, ctx, logger)
@@ -232,7 +233,7 @@ func TestConformance_Capabilities(t *testing.T) {
 // TestConformance_ToolsLifecycle verifies complete tools lifecycle.
 // Spec: tools/list returns available tools, tools/call executes them.
 func TestConformance_ToolsLifecycle(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 45*time.Second)
+	ctx := serverContext(t, npxtest.FilesystemServer, npxtest.StartTimeout)
 
 	logger := zap.NewNop()
 	c := setupFilesystemClient(t, ctx, logger)
@@ -294,7 +295,7 @@ func TestConformance_ToolsLifecycle(t *testing.T) {
 // TestConformance_ErrorHandling verifies error handling compliance.
 // Spec: Servers must return proper JSON-RPC errors for invalid requests.
 func TestConformance_ErrorHandling(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 45*time.Second)
+	ctx := serverContext(t, npxtest.FilesystemServer, npxtest.StartTimeout)
 
 	logger := zap.NewNop()
 	c := setupFilesystemClient(t, ctx, logger)
@@ -313,7 +314,7 @@ func TestConformance_ErrorHandling(t *testing.T) {
 // TestConformance_JSONRPCFormat verifies JSON-RPC 2.0 compliance.
 // Spec: All messages must follow JSON-RPC 2.0 format.
 func TestConformance_JSONRPCFormat(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 45*time.Second)
+	ctx := serverContext(t, npxtest.FilesystemServer, npxtest.StartTimeout)
 
 	logger := zap.NewNop()
 	c := setupFilesystemClient(t, ctx, logger)
@@ -328,7 +329,7 @@ func TestConformance_JSONRPCFormat(t *testing.T) {
 // TestConformance_ResourcesOptional verifies resources are optional.
 // Spec: Resources capability is optional, servers may not implement it.
 func TestConformance_ResourcesOptional(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 45*time.Second)
+	ctx := serverContext(t, npxtest.FilesystemServer, npxtest.StartTimeout)
 
 	logger := zap.NewNop()
 	c := setupFilesystemClient(t, ctx, logger)
@@ -350,7 +351,7 @@ func TestConformance_ResourcesOptional(t *testing.T) {
 // TestConformance_PromptsOptional verifies prompts are optional.
 // Spec: Prompts capability is optional, servers may not implement it.
 func TestConformance_PromptsOptional(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 45*time.Second)
+	ctx := serverContext(t, npxtest.FilesystemServer, npxtest.StartTimeout)
 
 	logger := zap.NewNop()
 	c := setupFilesystemClient(t, ctx, logger)
@@ -371,7 +372,7 @@ func TestConformance_PromptsOptional(t *testing.T) {
 // TestConformance_ConcurrentRequests verifies concurrent request handling.
 // Spec: Servers should handle multiple concurrent requests.
 func TestConformance_ConcurrentRequests(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-filesystem", 60*time.Second)
+	ctx := serverContext(t, npxtest.FilesystemServer, npxtest.TestTimeout)
 
 	logger := zap.NewNop()
 	c := setupFilesystemClient(t, ctx, logger)
@@ -421,7 +422,7 @@ func TestConformance_ConcurrentRequests(t *testing.T) {
 // TestConformance_MemoryServer verifies conformance with memory server.
 // This tests a different server implementation for broader coverage.
 func TestConformance_MemoryServer(t *testing.T) {
-	ctx := serverContext(t, "@modelcontextprotocol/server-memory", 45*time.Second)
+	ctx := serverContext(t, npxtest.MemoryServer, npxtest.StartTimeout)
 
 	logger := zap.NewNop()
 	c := setupMemoryClient(t, ctx, logger)

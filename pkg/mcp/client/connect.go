@@ -311,13 +311,21 @@ func (c *Client) discover(ctx context.Context) (*protocol.DiscoverResult, error)
 	return &result, nil
 }
 
+// DefaultRequestTimeout is Config.RequestTimeout when it is not set.
+// Despite the field's name it bounds one thing: the wait for the
+// server/discover probe (probeTimeout). Ordinary requests are bounded by the
+// caller's context. A caller that bounds a server start must allow more than
+// this, or a server that does not answer the probe never reaches the
+// initialize fallback.
+const DefaultRequestTimeout = 30 * time.Second
+
 // probeTimeout is the bounded wait for the server/discover probe,
 // configured via Config.RequestTimeout.
 func (c *Client) probeTimeout() time.Duration {
 	if c.requestTimeout > 0 {
 		return c.requestTimeout
 	}
-	return 30 * time.Second
+	return DefaultRequestTimeout
 }
 
 // IsStateless reports whether the client negotiated a 2026-07-28+ revision.

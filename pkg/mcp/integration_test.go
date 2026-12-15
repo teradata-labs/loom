@@ -12,27 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Package mcp_test provides integration tests for the MCP implementation.
-// These tests require a real MCP server to be available.
+// These tests start the MCP reference filesystem server through npx and skip
+// when npx is not in PATH.
 //
-// Prerequisites:
-//
-//	npm install -g @modelcontextprotocol/server-filesystem
+// Each test first installs the server (npxtest.StartContext), outside its
+// time bound, and then starts it with `npx --offline -y`, which makes no call
+// to the npm registry. The first run on a machine downloads the server; no
+// global install is needed.
 //
 // Run tests:
 //
-//	go test -v -tags=integration ./pkg/mcp/
+//	go test -tags fts5 -race -v -run Integration ./pkg/mcp/
 package mcp_test
 
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/teradata-labs/loom/internal/testutil/npxtest"
 	"github.com/teradata-labs/loom/pkg/mcp/adapter"
 	"github.com/teradata-labs/loom/pkg/mcp/client"
 	"github.com/teradata-labs/loom/pkg/mcp/protocol"
@@ -40,31 +41,25 @@ import (
 	"go.uber.org/zap"
 )
 
-// npxTestTimeout bounds a test that starts an MCP server through npx. On the
-// Windows CI runner the first start through npx can take longer than 30
-// seconds while other test packages run. A start that works returns at once.
-const npxTestTimeout = 150 * time.Second
-
-// skipIfNoNPX skips the test if npx is not available
-func skipIfNoNPX(t *testing.T) {
+// filesystemContext installs the MCP filesystem server when it is not there
+// yet and returns the context that bounds the rest of the test: the start of
+// the server and the calls to it. The install has its own bound
+// (npxtest.PrepareTimeout). The test skips when npx is not in PATH, and after
+// an earlier npx start failure in this package.
+func filesystemContext(t *testing.T) context.Context {
 	t.Helper()
-	if _, err := exec.LookPath("npx"); err != nil {
-		t.Skip("npx not found - skipping integration test (install Node.js and npm)")
-	}
+	return npxtest.StartContext(t, npxtest.FilesystemServer, npxtest.StartTimeout)
 }
 
 func TestMCPClient_Initialize_Integration(t *testing.T) {
-	skipIfNoNPX(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
+	ctx := filesystemContext(t)
 
 	logger := zap.NewNop()
 
 	// Create transport
 	trans, err := transport.NewStdioTransport(transport.StdioConfig{
-		Command: "npx",
-		Args:    []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
+		Command: npxtest.Command,
+		Args:    npxtest.StartArgs(npxtest.FilesystemServer, os.TempDir()),
 		Logger:  logger,
 	})
 	require.NoError(t, err)
@@ -83,18 +78,14 @@ func TestMCPClient_Initialize_Integration(t *testing.T) {
 		Version: "0.1.0",
 	}
 
-	err = mcpClient.Initialize(ctx, clientInfo)
-	require.NoError(t, err)
+	npxtest.RequireStarted(t, mcpClient.Initialize(ctx, clientInfo))
 
 	// Verify initialized
 	assert.True(t, mcpClient.IsInitialized())
 }
 
 func TestMCPClient_ListTools_Integration(t *testing.T) {
-	skipIfNoNPX(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
+	ctx := filesystemContext(t)
 
 	logger := zap.NewNop()
 	mcpClient := setupFilesystemClient(t, ctx, logger)
@@ -118,10 +109,7 @@ func TestMCPClient_ListTools_Integration(t *testing.T) {
 }
 
 func TestMCPClient_CallTool_Integration(t *testing.T) {
-	skipIfNoNPX(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
+	ctx := filesystemContext(t)
 
 	logger := zap.NewNop()
 	mcpClient := setupFilesystemClient(t, ctx, logger)
@@ -172,10 +160,7 @@ func TestMCPClient_CallTool_Integration(t *testing.T) {
 }
 
 func TestAdapter_Execute_Integration(t *testing.T) {
-	skipIfNoNPX(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
+	ctx := filesystemContext(t)
 
 	logger := zap.NewNop()
 	mcpClient := setupFilesystemClient(t, ctx, logger)
@@ -235,10 +220,7 @@ func TestAdapter_Execute_Integration(t *testing.T) {
 }
 
 func TestAdaptMCPTools_Integration(t *testing.T) {
-	skipIfNoNPX(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
+	ctx := filesystemContext(t)
 
 	logger := zap.NewNop()
 	mcpClient := setupFilesystemClient(t, ctx, logger)
@@ -280,10 +262,7 @@ func TestAdaptMCPTools_Integration(t *testing.T) {
 }
 
 func TestMCPClient_Ping_Integration(t *testing.T) {
-	skipIfNoNPX(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
+	ctx := filesystemContext(t)
 
 	logger := zap.NewNop()
 	mcpClient := setupFilesystemClient(t, ctx, logger)
@@ -296,10 +275,7 @@ func TestMCPClient_Ping_Integration(t *testing.T) {
 }
 
 func TestMCPClient_ErrorHandling_Integration(t *testing.T) {
-	skipIfNoNPX(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
+	ctx := filesystemContext(t)
 
 	logger := zap.NewNop()
 	mcpClient := setupFilesystemClient(t, ctx, logger)
@@ -318,11 +294,16 @@ func TestMCPClient_ErrorHandling_Integration(t *testing.T) {
 	}
 }
 
-// setupFilesystemClient is a helper to create and initialize a filesystem MCP client
+// setupFilesystemClient is a helper to create and initialize a filesystem MCP
+// client. ctx comes from filesystemContext, which installed the server. The
+// client, and the server process with it, is closed when the test ends, also
+// when the start fails.
 func setupFilesystemClient(t *testing.T, ctx context.Context, logger *zap.Logger) *client.Client {
+	t.Helper()
+
 	trans, err := transport.NewStdioTransport(transport.StdioConfig{
-		Command: "npx",
-		Args:    []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
+		Command: npxtest.Command,
+		Args:    npxtest.StartArgs(npxtest.FilesystemServer, os.TempDir()),
 		Logger:  logger,
 	})
 	require.NoError(t, err)
@@ -331,14 +312,14 @@ func setupFilesystemClient(t *testing.T, ctx context.Context, logger *zap.Logger
 		Transport: trans,
 		Logger:    logger,
 	})
+	t.Cleanup(func() { _ = mcpClient.Close() })
 
 	clientInfo := protocol.Implementation{
 		Name:    "loom-integration-test",
 		Version: "0.1.0",
 	}
 
-	err = mcpClient.Initialize(ctx, clientInfo)
-	require.NoError(t, err)
+	npxtest.RequireStarted(t, mcpClient.Initialize(ctx, clientInfo))
 
 	return mcpClient
 }

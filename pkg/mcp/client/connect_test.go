@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/teradata-labs/loom/pkg/mcp/protocol"
 )
@@ -179,5 +180,28 @@ func TestConnectFallsBackToInitialize(t *testing.T) {
 	}
 	if c.Instructions() != "fake-legacy usage guidance" {
 		t.Fatalf("instructions not recorded from initialize: %q (issue #336)", c.Instructions())
+	}
+}
+
+// The wait for the server/discover probe is the client's request timeout,
+// and a client built with no RequestTimeout gets DefaultRequestTimeout from
+// the constructor. The npx test helper (internal/testutil/npxtest) keeps its
+// start bound above this constant, so the constructor and the probe must
+// both read it: a second literal in either place would let the two drift.
+func TestNewClient_TheProbeWaitIsTheRequestTimeout(t *testing.T) {
+	byDefault := NewClient(Config{Transport: newFakeRevisionTransport(true)})
+	defer func() { _ = byDefault.Close() }()
+	if got := byDefault.probeTimeout(); got != DefaultRequestTimeout {
+		t.Errorf("a client built with no RequestTimeout waits %s for the probe, want DefaultRequestTimeout (%s)", got, DefaultRequestTimeout)
+	}
+
+	configured := NewClient(Config{Transport: newFakeRevisionTransport(true), RequestTimeout: 5 * time.Second})
+	defer func() { _ = configured.Close() }()
+	if got := configured.probeTimeout(); got != 5*time.Second {
+		t.Errorf("a configured RequestTimeout of 5s gives a probe wait of %s", got)
+	}
+
+	if got := (&Client{}).probeTimeout(); got != DefaultRequestTimeout {
+		t.Errorf("a client with no request timeout at all waits %s for the probe, want DefaultRequestTimeout (%s)", got, DefaultRequestTimeout)
 	}
 }

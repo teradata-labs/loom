@@ -14,14 +14,12 @@
 package agent
 
 import (
-	"context"
 	"os"
-	"os/exec"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/teradata-labs/loom/internal/testutil/npxtest"
 	"github.com/teradata-labs/loom/pkg/mcp/manager"
 	"github.com/teradata-labs/loom/pkg/mcp/protocol"
 	"go.uber.org/zap"
@@ -169,36 +167,20 @@ func TestDynamicToolDiscovery_ClearCache(t *testing.T) {
 	assert.Equal(t, 0, discovery.CacheSize())
 }
 
-// npxServerStartTimeout bounds the start of an MCP server through npx, and
-// npxTestTimeout the whole test around it. On the Windows CI runner npx
-// needs more than 30 seconds to start the server while the other tests of
-// this package run (the start failed there with "server/discover failed:
-// context deadline exceeded"), so both are generous. A start that works
-// returns at once; the bounds only matter when it does not.
-const (
-	npxServerStartTimeout = "120s"
-	npxTestTimeout        = 150 * time.Second
-)
-
-// Integration test - requires npx
-func skipIfNoNPX(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("npx"); err != nil {
-		t.Skip("npx not found - skipping integration test")
-	}
-}
-
-func TestDynamicToolDiscovery_Integration_Search(t *testing.T) {
-	skipIfNoNPX(t)
-
-	config := manager.Config{
+// npxFilesystemManagerConfig is the manager configuration of the integration
+// tests below: one MCP filesystem server, started through npx. The tests
+// install the server first (npxtest.StartContext), outside every bound, and
+// start it with --offline, so the start makes no call to the npm registry and
+// npxtest.StartTimeout bounds only the start itself.
+func npxFilesystemManagerConfig() manager.Config {
+	return manager.Config{
 		Servers: map[string]manager.ServerConfig{
 			"filesystem": {
 				Enabled:   true,
 				Transport: "stdio",
-				Command:   "npx",
-				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   npxServerStartTimeout,
+				Command:   npxtest.Command,
+				Args:      npxtest.StartArgs(npxtest.FilesystemServer, os.TempDir()),
+				Timeout:   npxtest.StartTimeout.String(),
 			},
 		},
 		ClientInfo: manager.ClientInfo{
@@ -206,17 +188,19 @@ func TestDynamicToolDiscovery_Integration_Search(t *testing.T) {
 			Version: "0.1.0",
 		},
 	}
+}
+
+func TestDynamicToolDiscovery_Integration_Search(t *testing.T) {
+	// Integration test: needs npx. Skips without it, and after an earlier
+	// npx start failure in this package.
+	ctx := npxtest.StartContext(t, npxtest.FilesystemServer, npxtest.TestTimeout)
 
 	logger := zap.NewNop()
-	mgr, err := manager.NewManager(config, logger)
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
-
-	err = mgr.Start(ctx)
+	mgr, err := manager.NewManager(npxFilesystemManagerConfig(), logger)
 	require.NoError(t, err)
 	defer func() { _ = mgr.Stop() }()
+
+	npxtest.RequireStarted(t, mgr.Start(ctx))
 
 	discovery := NewDynamicToolDiscovery(mgr, logger)
 
@@ -239,34 +223,16 @@ func TestDynamicToolDiscovery_Integration_Search(t *testing.T) {
 }
 
 func TestDynamicToolDiscovery_Integration_SearchMultiple(t *testing.T) {
-	skipIfNoNPX(t)
-
-	config := manager.Config{
-		Servers: map[string]manager.ServerConfig{
-			"filesystem": {
-				Enabled:   true,
-				Transport: "stdio",
-				Command:   "npx",
-				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   npxServerStartTimeout,
-			},
-		},
-		ClientInfo: manager.ClientInfo{
-			Name:    "loom-test",
-			Version: "0.1.0",
-		},
-	}
+	// Integration test: needs npx. Skips without it, and after an earlier
+	// npx start failure in this package.
+	ctx := npxtest.StartContext(t, npxtest.FilesystemServer, npxtest.TestTimeout)
 
 	logger := zap.NewNop()
-	mgr, err := manager.NewManager(config, logger)
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
-
-	err = mgr.Start(ctx)
+	mgr, err := manager.NewManager(npxFilesystemManagerConfig(), logger)
 	require.NoError(t, err)
 	defer func() { _ = mgr.Stop() }()
+
+	npxtest.RequireStarted(t, mgr.Start(ctx))
 
 	discovery := NewDynamicToolDiscovery(mgr, logger)
 
@@ -286,34 +252,16 @@ func TestDynamicToolDiscovery_Integration_SearchMultiple(t *testing.T) {
 }
 
 func TestDynamicToolDiscovery_Integration_SearchNotFound(t *testing.T) {
-	skipIfNoNPX(t)
-
-	config := manager.Config{
-		Servers: map[string]manager.ServerConfig{
-			"filesystem": {
-				Enabled:   true,
-				Transport: "stdio",
-				Command:   "npx",
-				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   npxServerStartTimeout,
-			},
-		},
-		ClientInfo: manager.ClientInfo{
-			Name:    "loom-test",
-			Version: "0.1.0",
-		},
-	}
+	// Integration test: needs npx. Skips without it, and after an earlier
+	// npx start failure in this package.
+	ctx := npxtest.StartContext(t, npxtest.FilesystemServer, npxtest.TestTimeout)
 
 	logger := zap.NewNop()
-	mgr, err := manager.NewManager(config, logger)
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
-
-	err = mgr.Start(ctx)
+	mgr, err := manager.NewManager(npxFilesystemManagerConfig(), logger)
 	require.NoError(t, err)
 	defer func() { _ = mgr.Stop() }()
+
+	npxtest.RequireStarted(t, mgr.Start(ctx))
 
 	discovery := NewDynamicToolDiscovery(mgr, logger)
 
