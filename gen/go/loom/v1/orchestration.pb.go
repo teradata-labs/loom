@@ -1423,8 +1423,23 @@ type WorkflowCheckpoint struct {
 	// checkpoint of that run: a resume of it would run the steps after it a
 	// second time. `looms workflow resume` does so for a state machine.
 	RunFinishedAtMs int64 `protobuf:"varint,37,opt,name=run_finished_at_ms,json=runFinishedAtMs,proto3" json:"run_finished_at_ms,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The claim of the command that has taken the run up from this checkpoint
+	// and has not yet parked it again or finished it. Unset on a checkpoint
+	// that nothing has taken up.
+	//
+	// It is a note of the host on the copy of the checkpoint that it keeps: a
+	// host that keeps checkpoints sets it on the stored record, in one
+	// transaction with the check that the record is the one it is about to
+	// resume (checkpoint.CheckpointClaimer), so that of two resumes of one
+	// checkpoint that overlap exactly one goes on. `looms workflow resume`
+	// does so for a state machine. The engine neither reads nor sets it:
+	// Orchestrator.ResumeWorkflow runs a checkpoint whatever this field says,
+	// and no checkpoint that the engine writes has it. The record that takes
+	// the place of a claimed record (the next checkpoint of the run, or the
+	// note that the run finished) has no claim.
+	ResumeClaim   *ResumeClaim `protobuf:"bytes,39,opt,name=resume_claim,json=resumeClaim,proto3" json:"resume_claim,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkflowCheckpoint) Reset() {
@@ -1618,6 +1633,89 @@ func (x *WorkflowCheckpoint) GetRunFinishedAtMs() int64 {
 	return 0
 }
 
+func (x *WorkflowCheckpoint) GetResumeClaim() *ResumeClaim {
+	if x != nil {
+		return x.ResumeClaim
+	}
+	return nil
+}
+
+// ResumeClaim says that one command has taken a run up from the stored
+// checkpoint that carries it (WorkflowCheckpoint.resume_claim).
+//
+// A claim holds from claimed_at_ms until expires_at_ms; a claim with
+// expires_at_ms 0 holds until it is released or taken over. While a claim
+// holds, a second claim on the same record is refused. Times are read from
+// the clock of the machine that wrote them.
+type ResumeClaim struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// When the run was claimed (Unix milliseconds).
+	ClaimedAtMs int64 `protobuf:"varint,1,opt,name=claimed_at_ms,json=claimedAtMs,proto3" json:"claimed_at_ms,omitempty"`
+	// Until when the claim holds (Unix milliseconds): the deadline of the
+	// command that made it. From this time on the claim forbids nothing. 0 is
+	// a claim with no end.
+	ExpiresAtMs int64 `protobuf:"varint,2,opt,name=expires_at_ms,json=expiresAtMs,proto3" json:"expires_at_ms,omitempty"`
+	// Who made the claim, as a short text for a person: the host name and the
+	// process id of the command. It holds no user name. A release removes a
+	// claim only when all three fields are equal to the claim it was given, so
+	// a claimant writes a text that no other claimant writes: `looms workflow
+	// resume` adds a random token to the host name and the process id.
+	Claimant      string `protobuf:"bytes,3,opt,name=claimant,proto3" json:"claimant,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeClaim) Reset() {
+	*x = ResumeClaim{}
+	mi := &file_loom_v1_orchestration_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeClaim) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeClaim) ProtoMessage() {}
+
+func (x *ResumeClaim) ProtoReflect() protoreflect.Message {
+	mi := &file_loom_v1_orchestration_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeClaim.ProtoReflect.Descriptor instead.
+func (*ResumeClaim) Descriptor() ([]byte, []int) {
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ResumeClaim) GetClaimedAtMs() int64 {
+	if x != nil {
+		return x.ClaimedAtMs
+	}
+	return 0
+}
+
+func (x *ResumeClaim) GetExpiresAtMs() int64 {
+	if x != nil {
+		return x.ExpiresAtMs
+	}
+	return 0
+}
+
+func (x *ResumeClaim) GetClaimant() string {
+	if x != nil {
+		return x.Claimant
+	}
+	return ""
+}
+
 // CheckpointStageSnapshot is the latest full output of one completed stage.
 type CheckpointStageSnapshot struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1631,7 +1729,7 @@ type CheckpointStageSnapshot struct {
 
 func (x *CheckpointStageSnapshot) Reset() {
 	*x = CheckpointStageSnapshot{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[9]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1643,7 +1741,7 @@ func (x *CheckpointStageSnapshot) String() string {
 func (*CheckpointStageSnapshot) ProtoMessage() {}
 
 func (x *CheckpointStageSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[9]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1656,7 +1754,7 @@ func (x *CheckpointStageSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckpointStageSnapshot.ProtoReflect.Descriptor instead.
 func (*CheckpointStageSnapshot) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{9}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *CheckpointStageSnapshot) GetAgentId() string {
@@ -1690,7 +1788,7 @@ type CheckpointMemoryEntry struct {
 
 func (x *CheckpointMemoryEntry) Reset() {
 	*x = CheckpointMemoryEntry{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[10]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1702,7 +1800,7 @@ func (x *CheckpointMemoryEntry) String() string {
 func (*CheckpointMemoryEntry) ProtoMessage() {}
 
 func (x *CheckpointMemoryEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[10]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1715,7 +1813,7 @@ func (x *CheckpointMemoryEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckpointMemoryEntry.ProtoReflect.Descriptor instead.
 func (*CheckpointMemoryEntry) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{10}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *CheckpointMemoryEntry) GetKey() string {
@@ -1772,7 +1870,7 @@ type IterativeWorkflowPattern struct {
 
 func (x *IterativeWorkflowPattern) Reset() {
 	*x = IterativeWorkflowPattern{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[11]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1784,7 +1882,7 @@ func (x *IterativeWorkflowPattern) String() string {
 func (*IterativeWorkflowPattern) ProtoMessage() {}
 
 func (x *IterativeWorkflowPattern) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[11]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1797,7 +1895,7 @@ func (x *IterativeWorkflowPattern) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IterativeWorkflowPattern.ProtoReflect.Descriptor instead.
 func (*IterativeWorkflowPattern) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{11}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *IterativeWorkflowPattern) GetPipeline() *PipelinePattern {
@@ -1857,7 +1955,7 @@ type RestartPolicy struct {
 
 func (x *RestartPolicy) Reset() {
 	*x = RestartPolicy{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[12]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1869,7 +1967,7 @@ func (x *RestartPolicy) String() string {
 func (*RestartPolicy) ProtoMessage() {}
 
 func (x *RestartPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[12]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1882,7 +1980,7 @@ func (x *RestartPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestartPolicy.ProtoReflect.Descriptor instead.
 func (*RestartPolicy) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{12}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RestartPolicy) GetEnabled() bool {
@@ -1949,7 +2047,7 @@ type RestartRequest struct {
 
 func (x *RestartRequest) Reset() {
 	*x = RestartRequest{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[13]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1961,7 +2059,7 @@ func (x *RestartRequest) String() string {
 func (*RestartRequest) ProtoMessage() {}
 
 func (x *RestartRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[13]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1974,7 +2072,7 @@ func (x *RestartRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestartRequest.ProtoReflect.Descriptor instead.
 func (*RestartRequest) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{13}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *RestartRequest) GetRequesterStageId() string {
@@ -2038,7 +2136,7 @@ type RestartResponse struct {
 
 func (x *RestartResponse) Reset() {
 	*x = RestartResponse{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[14]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2050,7 +2148,7 @@ func (x *RestartResponse) String() string {
 func (*RestartResponse) ProtoMessage() {}
 
 func (x *RestartResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[14]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2063,7 +2161,7 @@ func (x *RestartResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestartResponse.ProtoReflect.Descriptor instead.
 func (*RestartResponse) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{14}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *RestartResponse) GetTargetStageId() string {
@@ -2117,7 +2215,7 @@ type ParallelPattern struct {
 
 func (x *ParallelPattern) Reset() {
 	*x = ParallelPattern{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[15]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2129,7 +2227,7 @@ func (x *ParallelPattern) String() string {
 func (*ParallelPattern) ProtoMessage() {}
 
 func (x *ParallelPattern) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[15]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2142,7 +2240,7 @@ func (x *ParallelPattern) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ParallelPattern.ProtoReflect.Descriptor instead.
 func (*ParallelPattern) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{15}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ParallelPattern) GetTasks() []*AgentTask {
@@ -2195,7 +2293,7 @@ type AgentTask struct {
 
 func (x *AgentTask) Reset() {
 	*x = AgentTask{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[16]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2207,7 +2305,7 @@ func (x *AgentTask) String() string {
 func (*AgentTask) ProtoMessage() {}
 
 func (x *AgentTask) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[16]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2220,7 +2318,7 @@ func (x *AgentTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentTask.ProtoReflect.Descriptor instead.
 func (*AgentTask) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{16}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *AgentTask) GetAgentId() string {
@@ -2291,7 +2389,7 @@ type LevelingRung struct {
 
 func (x *LevelingRung) Reset() {
 	*x = LevelingRung{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[17]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2303,7 +2401,7 @@ func (x *LevelingRung) String() string {
 func (*LevelingRung) ProtoMessage() {}
 
 func (x *LevelingRung) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[17]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2316,7 +2414,7 @@ func (x *LevelingRung) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LevelingRung.ProtoReflect.Descriptor instead.
 func (*LevelingRung) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{17}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *LevelingRung) GetProvider() string {
@@ -2353,7 +2451,7 @@ type LevelingTierPolicy struct {
 
 func (x *LevelingTierPolicy) Reset() {
 	*x = LevelingTierPolicy{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[18]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2365,7 +2463,7 @@ func (x *LevelingTierPolicy) String() string {
 func (*LevelingTierPolicy) ProtoMessage() {}
 
 func (x *LevelingTierPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[18]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2378,7 +2476,7 @@ func (x *LevelingTierPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LevelingTierPolicy.ProtoReflect.Descriptor instead.
 func (*LevelingTierPolicy) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{18}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *LevelingTierPolicy) GetRetryBudget() int32 {
@@ -2452,7 +2550,7 @@ type LevelingPolicy struct {
 
 func (x *LevelingPolicy) Reset() {
 	*x = LevelingPolicy{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[19]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2464,7 +2562,7 @@ func (x *LevelingPolicy) String() string {
 func (*LevelingPolicy) ProtoMessage() {}
 
 func (x *LevelingPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[19]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2477,7 +2575,7 @@ func (x *LevelingPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LevelingPolicy.ProtoReflect.Descriptor instead.
 func (*LevelingPolicy) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{19}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *LevelingPolicy) GetEnabled() bool {
@@ -2558,7 +2656,7 @@ type ConditionalPattern struct {
 
 func (x *ConditionalPattern) Reset() {
 	*x = ConditionalPattern{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[20]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2570,7 +2668,7 @@ func (x *ConditionalPattern) String() string {
 func (*ConditionalPattern) ProtoMessage() {}
 
 func (x *ConditionalPattern) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[20]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2583,7 +2681,7 @@ func (x *ConditionalPattern) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConditionalPattern.ProtoReflect.Descriptor instead.
 func (*ConditionalPattern) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{20}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ConditionalPattern) GetConditionAgentId() string {
@@ -2657,7 +2755,7 @@ type WorkflowResult struct {
 
 func (x *WorkflowResult) Reset() {
 	*x = WorkflowResult{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[21]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2669,7 +2767,7 @@ func (x *WorkflowResult) String() string {
 func (*WorkflowResult) ProtoMessage() {}
 
 func (x *WorkflowResult) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[21]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2682,7 +2780,7 @@ func (x *WorkflowResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkflowResult.ProtoReflect.Descriptor instead.
 func (*WorkflowResult) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{21}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *WorkflowResult) GetPatternType() string {
@@ -2838,7 +2936,7 @@ type DebateResult struct {
 
 func (x *DebateResult) Reset() {
 	*x = DebateResult{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[22]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2850,7 +2948,7 @@ func (x *DebateResult) String() string {
 func (*DebateResult) ProtoMessage() {}
 
 func (x *DebateResult) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[22]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2863,7 +2961,7 @@ func (x *DebateResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DebateResult.ProtoReflect.Descriptor instead.
 func (*DebateResult) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{22}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *DebateResult) GetRounds() []*DebateRound {
@@ -2922,7 +3020,7 @@ type AgentResult struct {
 
 func (x *AgentResult) Reset() {
 	*x = AgentResult{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[23]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2934,7 +3032,7 @@ func (x *AgentResult) String() string {
 func (*AgentResult) ProtoMessage() {}
 
 func (x *AgentResult) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[23]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2947,7 +3045,7 @@ func (x *AgentResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentResult.ProtoReflect.Descriptor instead.
 func (*AgentResult) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{23}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *AgentResult) GetAgentId() string {
@@ -3023,7 +3121,7 @@ type AgentExecutionCost struct {
 
 func (x *AgentExecutionCost) Reset() {
 	*x = AgentExecutionCost{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[24]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3035,7 +3133,7 @@ func (x *AgentExecutionCost) String() string {
 func (*AgentExecutionCost) ProtoMessage() {}
 
 func (x *AgentExecutionCost) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[24]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3048,7 +3146,7 @@ func (x *AgentExecutionCost) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentExecutionCost.ProtoReflect.Descriptor instead.
 func (*AgentExecutionCost) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{24}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *AgentExecutionCost) GetTotalTokens() int32 {
@@ -3133,7 +3231,7 @@ type WorkflowCost struct {
 
 func (x *WorkflowCost) Reset() {
 	*x = WorkflowCost{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[25]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3145,7 +3243,7 @@ func (x *WorkflowCost) String() string {
 func (*WorkflowCost) ProtoMessage() {}
 
 func (x *WorkflowCost) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[25]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3158,7 +3256,7 @@ func (x *WorkflowCost) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkflowCost.ProtoReflect.Descriptor instead.
 func (*WorkflowCost) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{25}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *WorkflowCost) GetTotalCostUsd() float64 {
@@ -3212,7 +3310,7 @@ type WorkflowExecution struct {
 
 func (x *WorkflowExecution) Reset() {
 	*x = WorkflowExecution{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[26]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3224,7 +3322,7 @@ func (x *WorkflowExecution) String() string {
 func (*WorkflowExecution) ProtoMessage() {}
 
 func (x *WorkflowExecution) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[26]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3237,7 +3335,7 @@ func (x *WorkflowExecution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkflowExecution.ProtoReflect.Descriptor instead.
 func (*WorkflowExecution) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{26}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *WorkflowExecution) GetId() string {
@@ -3313,7 +3411,7 @@ type ExecuteWorkflowRequest struct {
 
 func (x *ExecuteWorkflowRequest) Reset() {
 	*x = ExecuteWorkflowRequest{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[27]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3325,7 +3423,7 @@ func (x *ExecuteWorkflowRequest) String() string {
 func (*ExecuteWorkflowRequest) ProtoMessage() {}
 
 func (x *ExecuteWorkflowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[27]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3338,7 +3436,7 @@ func (x *ExecuteWorkflowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteWorkflowRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteWorkflowRequest) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{27}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ExecuteWorkflowRequest) GetPattern() *WorkflowPattern {
@@ -3398,7 +3496,7 @@ type WorkflowSummary struct {
 
 func (x *WorkflowSummary) Reset() {
 	*x = WorkflowSummary{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[28]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3410,7 +3508,7 @@ func (x *WorkflowSummary) String() string {
 func (*WorkflowSummary) ProtoMessage() {}
 
 func (x *WorkflowSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[28]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3423,7 +3521,7 @@ func (x *WorkflowSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkflowSummary.ProtoReflect.Descriptor instead.
 func (*WorkflowSummary) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{28}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *WorkflowSummary) GetName() string {
@@ -3456,7 +3554,7 @@ type ListWorkflowsRequest struct {
 
 func (x *ListWorkflowsRequest) Reset() {
 	*x = ListWorkflowsRequest{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[29]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3468,7 +3566,7 @@ func (x *ListWorkflowsRequest) String() string {
 func (*ListWorkflowsRequest) ProtoMessage() {}
 
 func (x *ListWorkflowsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[29]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3481,7 +3579,7 @@ func (x *ListWorkflowsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkflowsRequest.ProtoReflect.Descriptor instead.
 func (*ListWorkflowsRequest) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{29}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{30}
 }
 
 // ListWorkflowsResponse returns the saved workflows.
@@ -3494,7 +3592,7 @@ type ListWorkflowsResponse struct {
 
 func (x *ListWorkflowsResponse) Reset() {
 	*x = ListWorkflowsResponse{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[30]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3506,7 +3604,7 @@ func (x *ListWorkflowsResponse) String() string {
 func (*ListWorkflowsResponse) ProtoMessage() {}
 
 func (x *ListWorkflowsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[30]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3519,7 +3617,7 @@ func (x *ListWorkflowsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkflowsResponse.ProtoReflect.Descriptor instead.
 func (*ListWorkflowsResponse) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{30}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ListWorkflowsResponse) GetWorkflows() []*WorkflowSummary {
@@ -3542,7 +3640,7 @@ type ExecuteWorkflowResponse struct {
 
 func (x *ExecuteWorkflowResponse) Reset() {
 	*x = ExecuteWorkflowResponse{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[31]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3554,7 +3652,7 @@ func (x *ExecuteWorkflowResponse) String() string {
 func (*ExecuteWorkflowResponse) ProtoMessage() {}
 
 func (x *ExecuteWorkflowResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[31]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3567,7 +3665,7 @@ func (x *ExecuteWorkflowResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteWorkflowResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteWorkflowResponse) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{31}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ExecuteWorkflowResponse) GetExecutionId() string {
@@ -3612,7 +3710,7 @@ type ScheduleConfig struct {
 
 func (x *ScheduleConfig) Reset() {
 	*x = ScheduleConfig{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[32]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3624,7 +3722,7 @@ func (x *ScheduleConfig) String() string {
 func (*ScheduleConfig) ProtoMessage() {}
 
 func (x *ScheduleConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[32]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3637,7 +3735,7 @@ func (x *ScheduleConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduleConfig.ProtoReflect.Descriptor instead.
 func (*ScheduleConfig) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{32}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ScheduleConfig) GetCron() string {
@@ -3723,7 +3821,7 @@ type ScheduledWorkflow struct {
 
 func (x *ScheduledWorkflow) Reset() {
 	*x = ScheduledWorkflow{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[33]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3735,7 +3833,7 @@ func (x *ScheduledWorkflow) String() string {
 func (*ScheduledWorkflow) ProtoMessage() {}
 
 func (x *ScheduledWorkflow) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[33]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3748,7 +3846,7 @@ func (x *ScheduledWorkflow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduledWorkflow.ProtoReflect.Descriptor instead.
 func (*ScheduledWorkflow) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{33}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ScheduledWorkflow) GetId() string {
@@ -3856,7 +3954,7 @@ type ScheduleStats struct {
 
 func (x *ScheduleStats) Reset() {
 	*x = ScheduleStats{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[34]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3868,7 +3966,7 @@ func (x *ScheduleStats) String() string {
 func (*ScheduleStats) ProtoMessage() {}
 
 func (x *ScheduleStats) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[34]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3881,7 +3979,7 @@ func (x *ScheduleStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduleStats.ProtoReflect.Descriptor instead.
 func (*ScheduleStats) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{34}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ScheduleStats) GetTotalExecutions() int32 {
@@ -3993,7 +4091,7 @@ type StateMachinePattern struct {
 
 func (x *StateMachinePattern) Reset() {
 	*x = StateMachinePattern{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[35]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4005,7 +4103,7 @@ func (x *StateMachinePattern) String() string {
 func (*StateMachinePattern) ProtoMessage() {}
 
 func (x *StateMachinePattern) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[35]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4018,7 +4116,7 @@ func (x *StateMachinePattern) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateMachinePattern.ProtoReflect.Descriptor instead.
 func (*StateMachinePattern) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{35}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *StateMachinePattern) GetEntryState() string {
@@ -4100,7 +4198,7 @@ type SignalFields struct {
 
 func (x *SignalFields) Reset() {
 	*x = SignalFields{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[36]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4112,7 +4210,7 @@ func (x *SignalFields) String() string {
 func (*SignalFields) ProtoMessage() {}
 
 func (x *SignalFields) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[36]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4125,7 +4223,7 @@ func (x *SignalFields) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SignalFields.ProtoReflect.Descriptor instead.
 func (*SignalFields) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{36}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *SignalFields) GetFields() []string {
@@ -4191,7 +4289,7 @@ type WorkflowState struct {
 
 func (x *WorkflowState) Reset() {
 	*x = WorkflowState{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[37]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4203,7 +4301,7 @@ func (x *WorkflowState) String() string {
 func (*WorkflowState) ProtoMessage() {}
 
 func (x *WorkflowState) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[37]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4216,7 +4314,7 @@ func (x *WorkflowState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkflowState.ProtoReflect.Descriptor instead.
 func (*WorkflowState) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{37}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *WorkflowState) GetBody() isWorkflowState_Body {
@@ -4332,7 +4430,7 @@ type AgentState struct {
 
 func (x *AgentState) Reset() {
 	*x = AgentState{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[38]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4344,7 +4442,7 @@ func (x *AgentState) String() string {
 func (*AgentState) ProtoMessage() {}
 
 func (x *AgentState) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[38]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4357,7 +4455,7 @@ func (x *AgentState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentState.ProtoReflect.Descriptor instead.
 func (*AgentState) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{38}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *AgentState) GetAgentId() string {
@@ -4463,7 +4561,7 @@ type ToolState struct {
 
 func (x *ToolState) Reset() {
 	*x = ToolState{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[39]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4475,7 +4573,7 @@ func (x *ToolState) String() string {
 func (*ToolState) ProtoMessage() {}
 
 func (x *ToolState) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[39]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4488,7 +4586,7 @@ func (x *ToolState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolState.ProtoReflect.Descriptor instead.
 func (*ToolState) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{39}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ToolState) GetTool() string {
@@ -4592,7 +4690,7 @@ type DelegateState struct {
 
 func (x *DelegateState) Reset() {
 	*x = DelegateState{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[40]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4604,7 +4702,7 @@ func (x *DelegateState) String() string {
 func (*DelegateState) ProtoMessage() {}
 
 func (x *DelegateState) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[40]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4617,7 +4715,7 @@ func (x *DelegateState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DelegateState.ProtoReflect.Descriptor instead.
 func (*DelegateState) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{40}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *DelegateState) GetWorkflow() *WorkflowPattern {
@@ -4726,7 +4824,7 @@ type Transition struct {
 
 func (x *Transition) Reset() {
 	*x = Transition{}
-	mi := &file_loom_v1_orchestration_proto_msgTypes[41]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4738,7 +4836,7 @@ func (x *Transition) String() string {
 func (*Transition) ProtoMessage() {}
 
 func (x *Transition) ProtoReflect() protoreflect.Message {
-	mi := &file_loom_v1_orchestration_proto_msgTypes[41]
+	mi := &file_loom_v1_orchestration_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4751,7 +4849,7 @@ func (x *Transition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Transition.ProtoReflect.Descriptor instead.
 func (*Transition) Descriptor() ([]byte, []int) {
-	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{41}
+	return file_loom_v1_orchestration_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *Transition) GetTarget() isTransition_Target {
@@ -4896,8 +4994,7 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x06action\x18\x01 \x01(\x0e2\x13.loom.v1.GateActionR\x06action\x12\x1a\n" +
 	"\bfeedback\x18\x02 \x01(\tR\bfeedback\x12\x1d\n" +
 	"\n" +
-	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\xf2\n" +
-	"\n" +
+	"decided_by\x18\x03 \x01(\tR\tdecidedBy\"\xab\v\n" +
 	"\x12WorkflowCheckpoint\x12-\n" +
 	"\x12checkpoint_version\x18\x01 \x01(\x05R\x11checkpointVersion\x12-\n" +
 	"\x12config_fingerprint\x18\x02 \x01(\tR\x11configFingerprint\x12\x1f\n" +
@@ -4926,7 +5023,8 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x13granted_transitions\x18\" \x01(\x05R\x12grantedTransitions\x129\n" +
 	"\x04vars\x18# \x03(\v2%.loom.v1.WorkflowCheckpoint.VarsEntryR\x04vars\x12\x14\n" +
 	"\x05error\x18$ \x01(\tR\x05error\x12+\n" +
-	"\x12run_finished_at_ms\x18% \x01(\x03R\x0frunFinishedAtMs\x1a=\n" +
+	"\x12run_finished_at_ms\x18% \x01(\x03R\x0frunFinishedAtMs\x127\n" +
+	"\fresume_claim\x18' \x01(\v2\x14.loom.v1.ResumeClaimR\vresumeClaim\x1a=\n" +
 	"\x0fModelsUsedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aE\n" +
@@ -4935,7 +5033,11 @@ const file_loom_v1_orchestration_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\x1a7\n" +
 	"\tVarsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"U\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"q\n" +
+	"\vResumeClaim\x12\"\n" +
+	"\rclaimed_at_ms\x18\x01 \x01(\x03R\vclaimedAtMs\x12\"\n" +
+	"\rexpires_at_ms\x18\x02 \x01(\x03R\vexpiresAtMs\x12\x1a\n" +
+	"\bclaimant\x18\x03 \x01(\tR\bclaimant\"U\n" +
 	"\x17CheckpointStageSnapshot\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x1f\n" +
 	"\vfull_output\x18\x02 \x01(\tR\n" +
@@ -5274,7 +5376,7 @@ func file_loom_v1_orchestration_proto_rawDescGZIP() []byte {
 }
 
 var file_loom_v1_orchestration_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_loom_v1_orchestration_proto_msgTypes = make([]protoimpl.MessageInfo, 61)
+var file_loom_v1_orchestration_proto_msgTypes = make([]protoimpl.MessageInfo, 62)
 var file_loom_v1_orchestration_proto_goTypes = []any{
 	(GateTimeoutAction)(0),           // 0: loom.v1.GateTimeoutAction
 	(GateAction)(0),                  // 1: loom.v1.GateAction
@@ -5291,164 +5393,166 @@ var file_loom_v1_orchestration_proto_goTypes = []any{
 	(*HITLGateRequest)(nil),          // 12: loom.v1.HITLGateRequest
 	(*GateDecision)(nil),             // 13: loom.v1.GateDecision
 	(*WorkflowCheckpoint)(nil),       // 14: loom.v1.WorkflowCheckpoint
-	(*CheckpointStageSnapshot)(nil),  // 15: loom.v1.CheckpointStageSnapshot
-	(*CheckpointMemoryEntry)(nil),    // 16: loom.v1.CheckpointMemoryEntry
-	(*IterativeWorkflowPattern)(nil), // 17: loom.v1.IterativeWorkflowPattern
-	(*RestartPolicy)(nil),            // 18: loom.v1.RestartPolicy
-	(*RestartRequest)(nil),           // 19: loom.v1.RestartRequest
-	(*RestartResponse)(nil),          // 20: loom.v1.RestartResponse
-	(*ParallelPattern)(nil),          // 21: loom.v1.ParallelPattern
-	(*AgentTask)(nil),                // 22: loom.v1.AgentTask
-	(*LevelingRung)(nil),             // 23: loom.v1.LevelingRung
-	(*LevelingTierPolicy)(nil),       // 24: loom.v1.LevelingTierPolicy
-	(*LevelingPolicy)(nil),           // 25: loom.v1.LevelingPolicy
-	(*ConditionalPattern)(nil),       // 26: loom.v1.ConditionalPattern
-	(*WorkflowResult)(nil),           // 27: loom.v1.WorkflowResult
-	(*DebateResult)(nil),             // 28: loom.v1.DebateResult
-	(*AgentResult)(nil),              // 29: loom.v1.AgentResult
-	(*AgentExecutionCost)(nil),       // 30: loom.v1.AgentExecutionCost
-	(*WorkflowCost)(nil),             // 31: loom.v1.WorkflowCost
-	(*WorkflowExecution)(nil),        // 32: loom.v1.WorkflowExecution
-	(*ExecuteWorkflowRequest)(nil),   // 33: loom.v1.ExecuteWorkflowRequest
-	(*WorkflowSummary)(nil),          // 34: loom.v1.WorkflowSummary
-	(*ListWorkflowsRequest)(nil),     // 35: loom.v1.ListWorkflowsRequest
-	(*ListWorkflowsResponse)(nil),    // 36: loom.v1.ListWorkflowsResponse
-	(*ExecuteWorkflowResponse)(nil),  // 37: loom.v1.ExecuteWorkflowResponse
-	(*ScheduleConfig)(nil),           // 38: loom.v1.ScheduleConfig
-	(*ScheduledWorkflow)(nil),        // 39: loom.v1.ScheduledWorkflow
-	(*ScheduleStats)(nil),            // 40: loom.v1.ScheduleStats
-	(*StateMachinePattern)(nil),      // 41: loom.v1.StateMachinePattern
-	(*SignalFields)(nil),             // 42: loom.v1.SignalFields
-	(*WorkflowState)(nil),            // 43: loom.v1.WorkflowState
-	(*AgentState)(nil),               // 44: loom.v1.AgentState
-	(*ToolState)(nil),                // 45: loom.v1.ToolState
-	(*DelegateState)(nil),            // 46: loom.v1.DelegateState
-	(*Transition)(nil),               // 47: loom.v1.Transition
-	nil,                              // 48: loom.v1.WorkflowCheckpoint.ModelsUsedEntry
-	nil,                              // 49: loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
-	nil,                              // 50: loom.v1.WorkflowCheckpoint.VarsEntry
-	nil,                              // 51: loom.v1.CheckpointMemoryEntry.MetadataEntry
-	nil,                              // 52: loom.v1.RestartRequest.ParametersEntry
-	nil,                              // 53: loom.v1.AgentTask.MetadataEntry
-	nil,                              // 54: loom.v1.LevelingPolicy.TierPoliciesEntry
-	nil,                              // 55: loom.v1.ConditionalPattern.BranchesEntry
-	nil,                              // 56: loom.v1.WorkflowResult.MetadataEntry
-	nil,                              // 57: loom.v1.WorkflowResult.ModelsUsedEntry
-	nil,                              // 58: loom.v1.AgentResult.MetadataEntry
-	nil,                              // 59: loom.v1.WorkflowCost.AgentCostsUsdEntry
-	nil,                              // 60: loom.v1.ExecuteWorkflowRequest.VariablesEntry
-	nil,                              // 61: loom.v1.ScheduleConfig.VariablesEntry
-	nil,                              // 62: loom.v1.StateMachinePattern.StatesEntry
-	nil,                              // 63: loom.v1.StateMachinePattern.SignalFieldsEntry
-	nil,                              // 64: loom.v1.WorkflowState.RouteEntry
-	nil,                              // 65: loom.v1.ToolState.ParamsEntry
-	nil,                              // 66: loom.v1.DelegateState.VarsEntry
-	(*SwarmPattern)(nil),             // 67: loom.v1.SwarmPattern
-	(*PairProgrammingPattern)(nil),   // 68: loom.v1.PairProgrammingPattern
-	(*TeacherStudentPattern)(nil),    // 69: loom.v1.TeacherStudentPattern
-	(*OutputPolicy)(nil),             // 70: loom.v1.OutputPolicy
-	(*OutputRetryPolicy)(nil),        // 71: loom.v1.OutputRetryPolicy
-	(LLMRole)(0),                     // 72: loom.v1.LLMRole
-	(*SwarmResult)(nil),              // 73: loom.v1.SwarmResult
-	(*PairProgrammingResult)(nil),    // 74: loom.v1.PairProgrammingResult
-	(*TeacherStudentResult)(nil),     // 75: loom.v1.TeacherStudentResult
-	(*CollaborationMetrics)(nil),     // 76: loom.v1.CollaborationMetrics
-	(*DebateRound)(nil),              // 77: loom.v1.DebateRound
-	(*structpb.Struct)(nil),          // 78: google.protobuf.Struct
+	(*ResumeClaim)(nil),              // 15: loom.v1.ResumeClaim
+	(*CheckpointStageSnapshot)(nil),  // 16: loom.v1.CheckpointStageSnapshot
+	(*CheckpointMemoryEntry)(nil),    // 17: loom.v1.CheckpointMemoryEntry
+	(*IterativeWorkflowPattern)(nil), // 18: loom.v1.IterativeWorkflowPattern
+	(*RestartPolicy)(nil),            // 19: loom.v1.RestartPolicy
+	(*RestartRequest)(nil),           // 20: loom.v1.RestartRequest
+	(*RestartResponse)(nil),          // 21: loom.v1.RestartResponse
+	(*ParallelPattern)(nil),          // 22: loom.v1.ParallelPattern
+	(*AgentTask)(nil),                // 23: loom.v1.AgentTask
+	(*LevelingRung)(nil),             // 24: loom.v1.LevelingRung
+	(*LevelingTierPolicy)(nil),       // 25: loom.v1.LevelingTierPolicy
+	(*LevelingPolicy)(nil),           // 26: loom.v1.LevelingPolicy
+	(*ConditionalPattern)(nil),       // 27: loom.v1.ConditionalPattern
+	(*WorkflowResult)(nil),           // 28: loom.v1.WorkflowResult
+	(*DebateResult)(nil),             // 29: loom.v1.DebateResult
+	(*AgentResult)(nil),              // 30: loom.v1.AgentResult
+	(*AgentExecutionCost)(nil),       // 31: loom.v1.AgentExecutionCost
+	(*WorkflowCost)(nil),             // 32: loom.v1.WorkflowCost
+	(*WorkflowExecution)(nil),        // 33: loom.v1.WorkflowExecution
+	(*ExecuteWorkflowRequest)(nil),   // 34: loom.v1.ExecuteWorkflowRequest
+	(*WorkflowSummary)(nil),          // 35: loom.v1.WorkflowSummary
+	(*ListWorkflowsRequest)(nil),     // 36: loom.v1.ListWorkflowsRequest
+	(*ListWorkflowsResponse)(nil),    // 37: loom.v1.ListWorkflowsResponse
+	(*ExecuteWorkflowResponse)(nil),  // 38: loom.v1.ExecuteWorkflowResponse
+	(*ScheduleConfig)(nil),           // 39: loom.v1.ScheduleConfig
+	(*ScheduledWorkflow)(nil),        // 40: loom.v1.ScheduledWorkflow
+	(*ScheduleStats)(nil),            // 41: loom.v1.ScheduleStats
+	(*StateMachinePattern)(nil),      // 42: loom.v1.StateMachinePattern
+	(*SignalFields)(nil),             // 43: loom.v1.SignalFields
+	(*WorkflowState)(nil),            // 44: loom.v1.WorkflowState
+	(*AgentState)(nil),               // 45: loom.v1.AgentState
+	(*ToolState)(nil),                // 46: loom.v1.ToolState
+	(*DelegateState)(nil),            // 47: loom.v1.DelegateState
+	(*Transition)(nil),               // 48: loom.v1.Transition
+	nil,                              // 49: loom.v1.WorkflowCheckpoint.ModelsUsedEntry
+	nil,                              // 50: loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
+	nil,                              // 51: loom.v1.WorkflowCheckpoint.VarsEntry
+	nil,                              // 52: loom.v1.CheckpointMemoryEntry.MetadataEntry
+	nil,                              // 53: loom.v1.RestartRequest.ParametersEntry
+	nil,                              // 54: loom.v1.AgentTask.MetadataEntry
+	nil,                              // 55: loom.v1.LevelingPolicy.TierPoliciesEntry
+	nil,                              // 56: loom.v1.ConditionalPattern.BranchesEntry
+	nil,                              // 57: loom.v1.WorkflowResult.MetadataEntry
+	nil,                              // 58: loom.v1.WorkflowResult.ModelsUsedEntry
+	nil,                              // 59: loom.v1.AgentResult.MetadataEntry
+	nil,                              // 60: loom.v1.WorkflowCost.AgentCostsUsdEntry
+	nil,                              // 61: loom.v1.ExecuteWorkflowRequest.VariablesEntry
+	nil,                              // 62: loom.v1.ScheduleConfig.VariablesEntry
+	nil,                              // 63: loom.v1.StateMachinePattern.StatesEntry
+	nil,                              // 64: loom.v1.StateMachinePattern.SignalFieldsEntry
+	nil,                              // 65: loom.v1.WorkflowState.RouteEntry
+	nil,                              // 66: loom.v1.ToolState.ParamsEntry
+	nil,                              // 67: loom.v1.DelegateState.VarsEntry
+	(*SwarmPattern)(nil),             // 68: loom.v1.SwarmPattern
+	(*PairProgrammingPattern)(nil),   // 69: loom.v1.PairProgrammingPattern
+	(*TeacherStudentPattern)(nil),    // 70: loom.v1.TeacherStudentPattern
+	(*OutputPolicy)(nil),             // 71: loom.v1.OutputPolicy
+	(*OutputRetryPolicy)(nil),        // 72: loom.v1.OutputRetryPolicy
+	(LLMRole)(0),                     // 73: loom.v1.LLMRole
+	(*SwarmResult)(nil),              // 74: loom.v1.SwarmResult
+	(*PairProgrammingResult)(nil),    // 75: loom.v1.PairProgrammingResult
+	(*TeacherStudentResult)(nil),     // 76: loom.v1.TeacherStudentResult
+	(*CollaborationMetrics)(nil),     // 77: loom.v1.CollaborationMetrics
+	(*DebateRound)(nil),              // 78: loom.v1.DebateRound
+	(*structpb.Struct)(nil),          // 79: google.protobuf.Struct
 }
 var file_loom_v1_orchestration_proto_depIdxs = []int32{
 	7,  // 0: loom.v1.WorkflowPattern.debate:type_name -> loom.v1.DebatePattern
 	8,  // 1: loom.v1.WorkflowPattern.fork_join:type_name -> loom.v1.ForkJoinPattern
 	9,  // 2: loom.v1.WorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
-	21, // 3: loom.v1.WorkflowPattern.parallel:type_name -> loom.v1.ParallelPattern
-	26, // 4: loom.v1.WorkflowPattern.conditional:type_name -> loom.v1.ConditionalPattern
-	67, // 5: loom.v1.WorkflowPattern.swarm:type_name -> loom.v1.SwarmPattern
-	68, // 6: loom.v1.WorkflowPattern.pair_programming:type_name -> loom.v1.PairProgrammingPattern
-	69, // 7: loom.v1.WorkflowPattern.teacher_student:type_name -> loom.v1.TeacherStudentPattern
-	17, // 8: loom.v1.WorkflowPattern.iterative:type_name -> loom.v1.IterativeWorkflowPattern
-	41, // 9: loom.v1.WorkflowPattern.state_machine:type_name -> loom.v1.StateMachinePattern
+	22, // 3: loom.v1.WorkflowPattern.parallel:type_name -> loom.v1.ParallelPattern
+	27, // 4: loom.v1.WorkflowPattern.conditional:type_name -> loom.v1.ConditionalPattern
+	68, // 5: loom.v1.WorkflowPattern.swarm:type_name -> loom.v1.SwarmPattern
+	69, // 6: loom.v1.WorkflowPattern.pair_programming:type_name -> loom.v1.PairProgrammingPattern
+	70, // 7: loom.v1.WorkflowPattern.teacher_student:type_name -> loom.v1.TeacherStudentPattern
+	18, // 8: loom.v1.WorkflowPattern.iterative:type_name -> loom.v1.IterativeWorkflowPattern
+	42, // 9: loom.v1.WorkflowPattern.state_machine:type_name -> loom.v1.StateMachinePattern
 	2,  // 10: loom.v1.DebatePattern.merge_strategy:type_name -> loom.v1.MergeStrategy
 	2,  // 11: loom.v1.ForkJoinPattern.merge_strategy:type_name -> loom.v1.MergeStrategy
-	70, // 12: loom.v1.ForkJoinPattern.agent_output_policy:type_name -> loom.v1.OutputPolicy
+	71, // 12: loom.v1.ForkJoinPattern.agent_output_policy:type_name -> loom.v1.OutputPolicy
 	10, // 13: loom.v1.PipelinePattern.stages:type_name -> loom.v1.PipelineStage
-	71, // 14: loom.v1.PipelineStage.retry_policy:type_name -> loom.v1.OutputRetryPolicy
-	70, // 15: loom.v1.PipelineStage.output_policy:type_name -> loom.v1.OutputPolicy
+	72, // 14: loom.v1.PipelineStage.retry_policy:type_name -> loom.v1.OutputRetryPolicy
+	71, // 15: loom.v1.PipelineStage.output_policy:type_name -> loom.v1.OutputPolicy
 	11, // 16: loom.v1.PipelineStage.hitl_gate:type_name -> loom.v1.HITLGate
-	25, // 17: loom.v1.PipelineStage.leveling_policy:type_name -> loom.v1.LevelingPolicy
+	26, // 17: loom.v1.PipelineStage.leveling_policy:type_name -> loom.v1.LevelingPolicy
 	0,  // 18: loom.v1.HITLGate.on_timeout:type_name -> loom.v1.GateTimeoutAction
 	1,  // 19: loom.v1.GateDecision.action:type_name -> loom.v1.GateAction
-	15, // 20: loom.v1.WorkflowCheckpoint.stage_snapshots:type_name -> loom.v1.CheckpointStageSnapshot
-	29, // 21: loom.v1.WorkflowCheckpoint.all_results:type_name -> loom.v1.AgentResult
-	48, // 22: loom.v1.WorkflowCheckpoint.models_used:type_name -> loom.v1.WorkflowCheckpoint.ModelsUsedEntry
-	49, // 23: loom.v1.WorkflowCheckpoint.gate_revision_counts:type_name -> loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
+	16, // 20: loom.v1.WorkflowCheckpoint.stage_snapshots:type_name -> loom.v1.CheckpointStageSnapshot
+	30, // 21: loom.v1.WorkflowCheckpoint.all_results:type_name -> loom.v1.AgentResult
+	49, // 22: loom.v1.WorkflowCheckpoint.models_used:type_name -> loom.v1.WorkflowCheckpoint.ModelsUsedEntry
+	50, // 23: loom.v1.WorkflowCheckpoint.gate_revision_counts:type_name -> loom.v1.WorkflowCheckpoint.GateRevisionCountsEntry
 	12, // 24: loom.v1.WorkflowCheckpoint.pending_gate:type_name -> loom.v1.HITLGateRequest
-	16, // 25: loom.v1.WorkflowCheckpoint.shared_memory:type_name -> loom.v1.CheckpointMemoryEntry
+	17, // 25: loom.v1.WorkflowCheckpoint.shared_memory:type_name -> loom.v1.CheckpointMemoryEntry
 	5,  // 26: loom.v1.WorkflowCheckpoint.suspend_reason:type_name -> loom.v1.SuspendReason
 	14, // 27: loom.v1.WorkflowCheckpoint.nested_checkpoint:type_name -> loom.v1.WorkflowCheckpoint
-	50, // 28: loom.v1.WorkflowCheckpoint.vars:type_name -> loom.v1.WorkflowCheckpoint.VarsEntry
-	51, // 29: loom.v1.CheckpointMemoryEntry.metadata:type_name -> loom.v1.CheckpointMemoryEntry.MetadataEntry
-	9,  // 30: loom.v1.IterativeWorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
-	18, // 31: loom.v1.IterativeWorkflowPattern.restart_policy:type_name -> loom.v1.RestartPolicy
-	52, // 32: loom.v1.RestartRequest.parameters:type_name -> loom.v1.RestartRequest.ParametersEntry
-	22, // 33: loom.v1.ParallelPattern.tasks:type_name -> loom.v1.AgentTask
-	2,  // 34: loom.v1.ParallelPattern.merge_strategy:type_name -> loom.v1.MergeStrategy
-	53, // 35: loom.v1.AgentTask.metadata:type_name -> loom.v1.AgentTask.MetadataEntry
-	70, // 36: loom.v1.AgentTask.output_policy:type_name -> loom.v1.OutputPolicy
-	25, // 37: loom.v1.AgentTask.leveling_policy:type_name -> loom.v1.LevelingPolicy
-	72, // 38: loom.v1.LevelingRung.role:type_name -> loom.v1.LLMRole
-	23, // 39: loom.v1.LevelingPolicy.ladder:type_name -> loom.v1.LevelingRung
-	54, // 40: loom.v1.LevelingPolicy.tier_policies:type_name -> loom.v1.LevelingPolicy.TierPoliciesEntry
-	55, // 41: loom.v1.ConditionalPattern.branches:type_name -> loom.v1.ConditionalPattern.BranchesEntry
-	6,  // 42: loom.v1.ConditionalPattern.default_branch:type_name -> loom.v1.WorkflowPattern
-	71, // 43: loom.v1.ConditionalPattern.retry_policy:type_name -> loom.v1.OutputRetryPolicy
-	29, // 44: loom.v1.WorkflowResult.agent_results:type_name -> loom.v1.AgentResult
-	56, // 45: loom.v1.WorkflowResult.metadata:type_name -> loom.v1.WorkflowResult.MetadataEntry
-	31, // 46: loom.v1.WorkflowResult.cost:type_name -> loom.v1.WorkflowCost
-	28, // 47: loom.v1.WorkflowResult.debate_result:type_name -> loom.v1.DebateResult
-	73, // 48: loom.v1.WorkflowResult.swarm_result:type_name -> loom.v1.SwarmResult
-	74, // 49: loom.v1.WorkflowResult.pair_programming_result:type_name -> loom.v1.PairProgrammingResult
-	75, // 50: loom.v1.WorkflowResult.teacher_student_result:type_name -> loom.v1.TeacherStudentResult
-	76, // 51: loom.v1.WorkflowResult.metrics:type_name -> loom.v1.CollaborationMetrics
-	57, // 52: loom.v1.WorkflowResult.models_used:type_name -> loom.v1.WorkflowResult.ModelsUsedEntry
-	77, // 53: loom.v1.DebateResult.rounds:type_name -> loom.v1.DebateRound
-	58, // 54: loom.v1.AgentResult.metadata:type_name -> loom.v1.AgentResult.MetadataEntry
-	30, // 55: loom.v1.AgentResult.cost:type_name -> loom.v1.AgentExecutionCost
-	59, // 56: loom.v1.WorkflowCost.agent_costs_usd:type_name -> loom.v1.WorkflowCost.AgentCostsUsdEntry
-	6,  // 57: loom.v1.WorkflowExecution.pattern:type_name -> loom.v1.WorkflowPattern
-	27, // 58: loom.v1.WorkflowExecution.result:type_name -> loom.v1.WorkflowResult
-	6,  // 59: loom.v1.ExecuteWorkflowRequest.pattern:type_name -> loom.v1.WorkflowPattern
-	60, // 60: loom.v1.ExecuteWorkflowRequest.variables:type_name -> loom.v1.ExecuteWorkflowRequest.VariablesEntry
-	34, // 61: loom.v1.ListWorkflowsResponse.workflows:type_name -> loom.v1.WorkflowSummary
-	27, // 62: loom.v1.ExecuteWorkflowResponse.result:type_name -> loom.v1.WorkflowResult
-	61, // 63: loom.v1.ScheduleConfig.variables:type_name -> loom.v1.ScheduleConfig.VariablesEntry
-	3,  // 64: loom.v1.ScheduleConfig.session_mode:type_name -> loom.v1.ScheduledSessionMode
-	6,  // 65: loom.v1.ScheduledWorkflow.pattern:type_name -> loom.v1.WorkflowPattern
-	38, // 66: loom.v1.ScheduledWorkflow.schedule:type_name -> loom.v1.ScheduleConfig
-	40, // 67: loom.v1.ScheduledWorkflow.stats:type_name -> loom.v1.ScheduleStats
-	62, // 68: loom.v1.StateMachinePattern.states:type_name -> loom.v1.StateMachinePattern.StatesEntry
-	63, // 69: loom.v1.StateMachinePattern.signal_fields:type_name -> loom.v1.StateMachinePattern.SignalFieldsEntry
-	44, // 70: loom.v1.WorkflowState.agent:type_name -> loom.v1.AgentState
-	45, // 71: loom.v1.WorkflowState.tool:type_name -> loom.v1.ToolState
-	46, // 72: loom.v1.WorkflowState.delegate:type_name -> loom.v1.DelegateState
-	64, // 73: loom.v1.WorkflowState.route:type_name -> loom.v1.WorkflowState.RouteEntry
-	11, // 74: loom.v1.WorkflowState.hitl_gate:type_name -> loom.v1.HITLGate
-	65, // 75: loom.v1.ToolState.params:type_name -> loom.v1.ToolState.ParamsEntry
-	78, // 76: loom.v1.ToolState.args:type_name -> google.protobuf.Struct
-	4,  // 77: loom.v1.ToolState.route_on:type_name -> loom.v1.ToolRouteOn
-	6,  // 78: loom.v1.DelegateState.workflow:type_name -> loom.v1.WorkflowPattern
-	66, // 79: loom.v1.DelegateState.vars:type_name -> loom.v1.DelegateState.VarsEntry
-	45, // 80: loom.v1.Transition.next_tool:type_name -> loom.v1.ToolState
-	45, // 81: loom.v1.Transition.hook:type_name -> loom.v1.ToolState
-	24, // 82: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
-	6,  // 83: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
-	43, // 84: loom.v1.StateMachinePattern.StatesEntry.value:type_name -> loom.v1.WorkflowState
-	42, // 85: loom.v1.StateMachinePattern.SignalFieldsEntry.value:type_name -> loom.v1.SignalFields
-	47, // 86: loom.v1.WorkflowState.RouteEntry.value:type_name -> loom.v1.Transition
-	87, // [87:87] is the sub-list for method output_type
-	87, // [87:87] is the sub-list for method input_type
-	87, // [87:87] is the sub-list for extension type_name
-	87, // [87:87] is the sub-list for extension extendee
-	0,  // [0:87] is the sub-list for field type_name
+	51, // 28: loom.v1.WorkflowCheckpoint.vars:type_name -> loom.v1.WorkflowCheckpoint.VarsEntry
+	15, // 29: loom.v1.WorkflowCheckpoint.resume_claim:type_name -> loom.v1.ResumeClaim
+	52, // 30: loom.v1.CheckpointMemoryEntry.metadata:type_name -> loom.v1.CheckpointMemoryEntry.MetadataEntry
+	9,  // 31: loom.v1.IterativeWorkflowPattern.pipeline:type_name -> loom.v1.PipelinePattern
+	19, // 32: loom.v1.IterativeWorkflowPattern.restart_policy:type_name -> loom.v1.RestartPolicy
+	53, // 33: loom.v1.RestartRequest.parameters:type_name -> loom.v1.RestartRequest.ParametersEntry
+	23, // 34: loom.v1.ParallelPattern.tasks:type_name -> loom.v1.AgentTask
+	2,  // 35: loom.v1.ParallelPattern.merge_strategy:type_name -> loom.v1.MergeStrategy
+	54, // 36: loom.v1.AgentTask.metadata:type_name -> loom.v1.AgentTask.MetadataEntry
+	71, // 37: loom.v1.AgentTask.output_policy:type_name -> loom.v1.OutputPolicy
+	26, // 38: loom.v1.AgentTask.leveling_policy:type_name -> loom.v1.LevelingPolicy
+	73, // 39: loom.v1.LevelingRung.role:type_name -> loom.v1.LLMRole
+	24, // 40: loom.v1.LevelingPolicy.ladder:type_name -> loom.v1.LevelingRung
+	55, // 41: loom.v1.LevelingPolicy.tier_policies:type_name -> loom.v1.LevelingPolicy.TierPoliciesEntry
+	56, // 42: loom.v1.ConditionalPattern.branches:type_name -> loom.v1.ConditionalPattern.BranchesEntry
+	6,  // 43: loom.v1.ConditionalPattern.default_branch:type_name -> loom.v1.WorkflowPattern
+	72, // 44: loom.v1.ConditionalPattern.retry_policy:type_name -> loom.v1.OutputRetryPolicy
+	30, // 45: loom.v1.WorkflowResult.agent_results:type_name -> loom.v1.AgentResult
+	57, // 46: loom.v1.WorkflowResult.metadata:type_name -> loom.v1.WorkflowResult.MetadataEntry
+	32, // 47: loom.v1.WorkflowResult.cost:type_name -> loom.v1.WorkflowCost
+	29, // 48: loom.v1.WorkflowResult.debate_result:type_name -> loom.v1.DebateResult
+	74, // 49: loom.v1.WorkflowResult.swarm_result:type_name -> loom.v1.SwarmResult
+	75, // 50: loom.v1.WorkflowResult.pair_programming_result:type_name -> loom.v1.PairProgrammingResult
+	76, // 51: loom.v1.WorkflowResult.teacher_student_result:type_name -> loom.v1.TeacherStudentResult
+	77, // 52: loom.v1.WorkflowResult.metrics:type_name -> loom.v1.CollaborationMetrics
+	58, // 53: loom.v1.WorkflowResult.models_used:type_name -> loom.v1.WorkflowResult.ModelsUsedEntry
+	78, // 54: loom.v1.DebateResult.rounds:type_name -> loom.v1.DebateRound
+	59, // 55: loom.v1.AgentResult.metadata:type_name -> loom.v1.AgentResult.MetadataEntry
+	31, // 56: loom.v1.AgentResult.cost:type_name -> loom.v1.AgentExecutionCost
+	60, // 57: loom.v1.WorkflowCost.agent_costs_usd:type_name -> loom.v1.WorkflowCost.AgentCostsUsdEntry
+	6,  // 58: loom.v1.WorkflowExecution.pattern:type_name -> loom.v1.WorkflowPattern
+	28, // 59: loom.v1.WorkflowExecution.result:type_name -> loom.v1.WorkflowResult
+	6,  // 60: loom.v1.ExecuteWorkflowRequest.pattern:type_name -> loom.v1.WorkflowPattern
+	61, // 61: loom.v1.ExecuteWorkflowRequest.variables:type_name -> loom.v1.ExecuteWorkflowRequest.VariablesEntry
+	35, // 62: loom.v1.ListWorkflowsResponse.workflows:type_name -> loom.v1.WorkflowSummary
+	28, // 63: loom.v1.ExecuteWorkflowResponse.result:type_name -> loom.v1.WorkflowResult
+	62, // 64: loom.v1.ScheduleConfig.variables:type_name -> loom.v1.ScheduleConfig.VariablesEntry
+	3,  // 65: loom.v1.ScheduleConfig.session_mode:type_name -> loom.v1.ScheduledSessionMode
+	6,  // 66: loom.v1.ScheduledWorkflow.pattern:type_name -> loom.v1.WorkflowPattern
+	39, // 67: loom.v1.ScheduledWorkflow.schedule:type_name -> loom.v1.ScheduleConfig
+	41, // 68: loom.v1.ScheduledWorkflow.stats:type_name -> loom.v1.ScheduleStats
+	63, // 69: loom.v1.StateMachinePattern.states:type_name -> loom.v1.StateMachinePattern.StatesEntry
+	64, // 70: loom.v1.StateMachinePattern.signal_fields:type_name -> loom.v1.StateMachinePattern.SignalFieldsEntry
+	45, // 71: loom.v1.WorkflowState.agent:type_name -> loom.v1.AgentState
+	46, // 72: loom.v1.WorkflowState.tool:type_name -> loom.v1.ToolState
+	47, // 73: loom.v1.WorkflowState.delegate:type_name -> loom.v1.DelegateState
+	65, // 74: loom.v1.WorkflowState.route:type_name -> loom.v1.WorkflowState.RouteEntry
+	11, // 75: loom.v1.WorkflowState.hitl_gate:type_name -> loom.v1.HITLGate
+	66, // 76: loom.v1.ToolState.params:type_name -> loom.v1.ToolState.ParamsEntry
+	79, // 77: loom.v1.ToolState.args:type_name -> google.protobuf.Struct
+	4,  // 78: loom.v1.ToolState.route_on:type_name -> loom.v1.ToolRouteOn
+	6,  // 79: loom.v1.DelegateState.workflow:type_name -> loom.v1.WorkflowPattern
+	67, // 80: loom.v1.DelegateState.vars:type_name -> loom.v1.DelegateState.VarsEntry
+	46, // 81: loom.v1.Transition.next_tool:type_name -> loom.v1.ToolState
+	46, // 82: loom.v1.Transition.hook:type_name -> loom.v1.ToolState
+	25, // 83: loom.v1.LevelingPolicy.TierPoliciesEntry.value:type_name -> loom.v1.LevelingTierPolicy
+	6,  // 84: loom.v1.ConditionalPattern.BranchesEntry.value:type_name -> loom.v1.WorkflowPattern
+	44, // 85: loom.v1.StateMachinePattern.StatesEntry.value:type_name -> loom.v1.WorkflowState
+	43, // 86: loom.v1.StateMachinePattern.SignalFieldsEntry.value:type_name -> loom.v1.SignalFields
+	48, // 87: loom.v1.WorkflowState.RouteEntry.value:type_name -> loom.v1.Transition
+	88, // [88:88] is the sub-list for method output_type
+	88, // [88:88] is the sub-list for method input_type
+	88, // [88:88] is the sub-list for extension type_name
+	88, // [88:88] is the sub-list for extension extendee
+	0,  // [0:88] is the sub-list for field type_name
 }
 
 func init() { file_loom_v1_orchestration_proto_init() }
@@ -5470,19 +5574,19 @@ func file_loom_v1_orchestration_proto_init() {
 		(*WorkflowPattern_Iterative)(nil),
 		(*WorkflowPattern_StateMachine)(nil),
 	}
-	file_loom_v1_orchestration_proto_msgTypes[19].OneofWrappers = []any{}
-	file_loom_v1_orchestration_proto_msgTypes[21].OneofWrappers = []any{
+	file_loom_v1_orchestration_proto_msgTypes[20].OneofWrappers = []any{}
+	file_loom_v1_orchestration_proto_msgTypes[22].OneofWrappers = []any{
 		(*WorkflowResult_DebateResult)(nil),
 		(*WorkflowResult_SwarmResult)(nil),
 		(*WorkflowResult_PairProgrammingResult)(nil),
 		(*WorkflowResult_TeacherStudentResult)(nil),
 	}
-	file_loom_v1_orchestration_proto_msgTypes[37].OneofWrappers = []any{
+	file_loom_v1_orchestration_proto_msgTypes[38].OneofWrappers = []any{
 		(*WorkflowState_Agent)(nil),
 		(*WorkflowState_Tool)(nil),
 		(*WorkflowState_Delegate)(nil),
 	}
-	file_loom_v1_orchestration_proto_msgTypes[41].OneofWrappers = []any{
+	file_loom_v1_orchestration_proto_msgTypes[42].OneofWrappers = []any{
 		(*Transition_NextState)(nil),
 		(*Transition_NextTool)(nil),
 	}
@@ -5492,7 +5596,7 @@ func file_loom_v1_orchestration_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_loom_v1_orchestration_proto_rawDesc), len(file_loom_v1_orchestration_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   61,
+			NumMessages:   62,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

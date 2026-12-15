@@ -409,6 +409,46 @@ message WorkflowCheckpoint {
   // checkpoint of that run: a resume of it would run the steps after it a
   // second time. `looms workflow resume` does so for a state machine.
   int64 run_finished_at_ms = 37;
+
+  // The claim of the command that has taken the run up from this checkpoint
+  // and has not yet parked it again or finished it. Unset on a checkpoint
+  // that nothing has taken up.
+  //
+  // It is a note of the host on the copy of the checkpoint that it keeps: a
+  // host that keeps checkpoints sets it on the stored record, in one
+  // transaction with the check that the record is the one it is about to
+  // resume (checkpoint.CheckpointClaimer), so that of two resumes of one
+  // checkpoint that overlap exactly one goes on. `looms workflow resume`
+  // does so for a state machine. The engine neither reads nor sets it:
+  // Orchestrator.ResumeWorkflow runs a checkpoint whatever this field says,
+  // and no checkpoint that the engine writes has it. The record that takes
+  // the place of a claimed record (the next checkpoint of the run, or the
+  // note that the run finished) has no claim.
+  ResumeClaim resume_claim = 39;
+}
+
+// ResumeClaim says that one command has taken a run up from the stored
+// checkpoint that carries it (WorkflowCheckpoint.resume_claim).
+//
+// A claim holds from claimed_at_ms until expires_at_ms; a claim with
+// expires_at_ms 0 holds until it is released or taken over. While a claim
+// holds, a second claim on the same record is refused. Times are read from
+// the clock of the machine that wrote them.
+message ResumeClaim {
+  // When the run was claimed (Unix milliseconds).
+  int64 claimed_at_ms = 1;
+
+  // Until when the claim holds (Unix milliseconds): the deadline of the
+  // command that made it. From this time on the claim forbids nothing. 0 is
+  // a claim with no end.
+  int64 expires_at_ms = 2;
+
+  // Who made the claim, as a short text for a person: the host name and the
+  // process id of the command. It holds no user name. A release removes a
+  // claim only when all three fields are equal to the claim it was given, so
+  // a claimant writes a text that no other claimant writes: `looms workflow
+  // resume` adds a random token to the host name and the process id.
+  string claimant = 3;
 }
 
 // CheckpointStageSnapshot is the latest full output of one completed stage.
