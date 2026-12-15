@@ -1058,7 +1058,7 @@ looms learning analyze --domain sql
 looms learning proposals --status=pending
 looms learning apply <proposal-id>
 looms learning rollback <proposal-id>
-looms learning tune --domain=sql --strategy=moderate
+looms learning tune --domain=sql --strategy=moderate   # not served by looms serve: fails with Unimplemented
 
 # Judge evaluation (multi-judge assessment)
 looms judge evaluate --agent sql-agent --judges quality,safety,cost

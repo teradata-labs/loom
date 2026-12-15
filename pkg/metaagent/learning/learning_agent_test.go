@@ -508,3 +508,77 @@ func TestLearningAgent_AutonomyLevels(t *testing.T) {
 		})
 	}
 }
+
+// TunePatterns on a request that no pattern qualifies for (an empty table, or
+// usage of another domain or agent only) must answer with an empty result: no
+// tuning and a summary of zeros. It divided by the number of tunings and
+// panicked with "integer divide by zero".
+func TestLearningAgent_TunePatterns_NoPatternQualifies(t *testing.T) {
+	tests := []struct {
+		name string
+		// record stores usage that the request below does not ask for.
+		record func(tracker *PatternEffectivenessTracker)
+	}{
+		{
+			name:   "empty table",
+			record: func(*PatternEffectivenessTracker) {},
+		},
+		{
+			name: "usage of another domain only",
+			record: func(tracker *PatternEffectivenessTracker) {
+				tracker.RecordUsage(context.Background(), "rest.paging", "default", "rest", "agent-1",
+					true, 0.01, 100*time.Millisecond, "", "anthropic", "claude-3", nil)
+			},
+		},
+		{
+			name: "usage of another agent only",
+			record: func(tracker *PatternEffectivenessTracker) {
+				tracker.RecordUsage(context.Background(), "sql.joins.optimize", "default", "sql", "agent-2",
+					true, 0.01, 100*time.Millisecond, "", "anthropic", "claude-3", nil)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		for _, dryRun := range []bool{true, false} {
+			name := tt.name + ", applied"
+			if dryRun {
+				name = tt.name + ", dry run"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				db, _ := openGatedTrackerDB(t)
+				tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), nil, time.Hour, time.Hour)
+				agent := setupLearningAgent(t, db, tracker)
+				tt.record(tracker)
+				require.NoError(t, tracker.flush(ctx), "store the usage")
+
+				var (
+					resp *loomv1.TunePatternsResponse
+					err  error
+				)
+				require.NotPanics(t, func() {
+					resp, err = agent.TunePatterns(ctx, &loomv1.TunePatternsRequest{
+						Domain:             "sql",
+						AgentId:            "agent-1",
+						DryRun:             dryRun,
+						PatternLibraryPath: t.TempDir(),
+					})
+				}, "TunePatterns must not panic when no pattern qualifies")
+				require.NoError(t, err, "no pattern to tune is not an error")
+				require.NotNil(t, resp, "the response")
+
+				assert.Empty(t, resp.Tunings, "no pattern qualified, so there is no tuning")
+				require.NotNil(t, resp.Summary, "the summary must say that no pattern qualified")
+				assert.Equal(t, int32(0), resp.Summary.PatternsAnalyzed, "patterns analyzed")
+				assert.Equal(t, int32(0), resp.Summary.PatternsTuned, "patterns tuned")
+				assert.Equal(t, int32(0), resp.Summary.PatternsPromoted, "patterns promoted")
+				assert.Equal(t, int32(0), resp.Summary.PatternsDemoted, "patterns demoted")
+				assert.Equal(t, int32(0), resp.Summary.PatternsUnchanged, "patterns unchanged")
+				assert.Equal(t, 0.0, resp.Summary.EstimatedSuccessRateImprovement, "the estimate must be 0, not NaN")
+				assert.Equal(t, 0.0, resp.Summary.EstimatedCostReductionUsd, "estimated cost reduction")
+				assert.Equal(t, int64(0), resp.Summary.EstimatedLatencyReductionMs, "estimated latency reduction")
+			})
+		}
+	}
+}

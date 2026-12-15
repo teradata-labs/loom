@@ -29,7 +29,6 @@ func TestMultiDimensionalPatternTuning(t *testing.T) {
 		}()
 
 		learningAgent := setupLearningAgent(t, db, tracker)
-		time.Sleep(50 * time.Millisecond) // Tracker initialization
 
 		ctx := context.Background()
 
@@ -66,7 +65,6 @@ func TestMultiDimensionalPatternTuning(t *testing.T) {
 		}
 
 		require.NoError(t, tracker.flush(ctx))
-		time.Sleep(50 * time.Millisecond)
 
 		// Tune with QUALITY focus (quality weight >> cost weight)
 		tuneResp, err := learningAgent.TunePatterns(ctx, &loomv1.TunePatternsRequest{
@@ -118,7 +116,6 @@ func TestMultiDimensionalPatternTuning(t *testing.T) {
 		}()
 
 		learningAgent := setupLearningAgent(t, db, tracker)
-		time.Sleep(50 * time.Millisecond)
 
 		ctx := context.Background()
 
@@ -155,7 +152,6 @@ func TestMultiDimensionalPatternTuning(t *testing.T) {
 		}
 
 		require.NoError(t, tracker.flush(ctx))
-		time.Sleep(50 * time.Millisecond)
 
 		// Tune with COST focus (cost weight >> quality weight)
 		tuneResp, err := learningAgent.TunePatterns(ctx, &loomv1.TunePatternsRequest{
@@ -206,7 +202,6 @@ func TestMultiDimensionalPatternTuning(t *testing.T) {
 		}()
 
 		learningAgent := setupLearningAgent(t, db, tracker)
-		time.Sleep(50 * time.Millisecond)
 
 		ctx := context.Background()
 
@@ -227,7 +222,6 @@ func TestMultiDimensionalPatternTuning(t *testing.T) {
 		}
 
 		require.NoError(t, tracker.flush(ctx))
-		time.Sleep(50 * time.Millisecond)
 
 		// Tune with balanced weights
 		tuneResp, err := learningAgent.TunePatterns(ctx, &loomv1.TunePatternsRequest{
