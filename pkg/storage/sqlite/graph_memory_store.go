@@ -33,17 +33,6 @@ import (
 	"github.com/teradata-labs/loom/pkg/types"
 )
 
-// graphUserID returns the user that owns graph memory rows written or read on
-// behalf of ctx. A context without an identity maps to types.DefaultUserID,
-// which is also the column default, so single-user installs (and rows written
-// before per-user scoping) keep working unchanged.
-func graphUserID(ctx context.Context) string {
-	if u := types.UserIDFromContext(ctx); u != "" {
-		return u
-	}
-	return types.DefaultUserID
-}
-
 // sqlPlaceholders returns n comma-separated "?" placeholders.
 func sqlPlaceholders(n int) string {
 	if n <= 0 {
@@ -104,7 +93,7 @@ func (s *GraphMemoryStore) CreateEntity(ctx context.Context, entity *memory.Enti
 		`INSERT INTO graph_entities (id, agent_id, name, entity_type, properties_json, owner, user_id, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, datetime(?), datetime(?))`,
 		entity.ID, entity.AgentID, entity.Name, entity.EntityType,
-		entity.PropertiesJSON, entity.Owner, graphUserID(ctx),
+		entity.PropertiesJSON, entity.Owner, types.UserIDOrDefault(ctx),
 		now.Format(time.RFC3339), now.Format(time.RFC3339),
 	)
 	if err != nil {
@@ -120,7 +109,7 @@ func (s *GraphMemoryStore) GetEntity(ctx context.Context, agentID, name string) 
 	row := s.db.QueryRowContext(ctx,
 		`SELECT id, agent_id, name, entity_type, properties_json, COALESCE(owner,''), created_at, updated_at
 		 FROM graph_entities WHERE agent_id = ? AND user_id = ? AND name = ?`,
-		agentID, graphUserID(ctx), name,
+		agentID, types.UserIDOrDefault(ctx), name,
 	)
 	return scanEntity(row)
 }
@@ -136,7 +125,7 @@ func (s *GraphMemoryStore) UpdateEntity(ctx context.Context, entity *memory.Enti
 		`UPDATE graph_entities SET entity_type = ?, properties_json = ?, updated_at = datetime(?)
 		 WHERE agent_id = ? AND user_id = ? AND name = ?`,
 		entity.EntityType, entity.PropertiesJSON, now.Format(time.RFC3339),
-		entity.AgentID, graphUserID(ctx), entity.Name,
+		entity.AgentID, types.UserIDOrDefault(ctx), entity.Name,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update entity: %w", err)
@@ -165,13 +154,13 @@ func (s *GraphMemoryStore) ListEntities(ctx context.Context, agentID, entityType
 		query = `SELECT id, agent_id, name, entity_type, properties_json, COALESCE(owner,''), created_at, updated_at
 				 FROM graph_entities WHERE agent_id = ? AND user_id = ? AND entity_type = ?
 				 ORDER BY name LIMIT ? OFFSET ?`
-		args = []interface{}{agentID, graphUserID(ctx), entityType}
+		args = []interface{}{agentID, types.UserIDOrDefault(ctx), entityType}
 	} else {
 		countQuery = `SELECT COUNT(*) FROM graph_entities WHERE agent_id = ? AND user_id = ?`
 		query = `SELECT id, agent_id, name, entity_type, properties_json, COALESCE(owner,''), created_at, updated_at
 				 FROM graph_entities WHERE agent_id = ? AND user_id = ?
 				 ORDER BY name LIMIT ? OFFSET ?`
-		args = []interface{}{agentID, graphUserID(ctx)}
+		args = []interface{}{agentID, types.UserIDOrDefault(ctx)}
 	}
 
 	var total int
@@ -220,7 +209,7 @@ func (s *GraphMemoryStore) SearchEntities(ctx context.Context, agentID, query st
 		 JOIN graph_entities_fts f ON f.entity_id = e.id
 		 WHERE f.graph_entities_fts MATCH ? AND e.agent_id = ? AND e.user_id = ?
 		 ORDER BY rank LIMIT ?`,
-		ftsQuery, agentID, graphUserID(ctx), limit,
+		ftsQuery, agentID, types.UserIDOrDefault(ctx), limit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("search entities: %w", err)
@@ -244,7 +233,7 @@ func (s *GraphMemoryStore) DeleteEntity(ctx context.Context, agentID, name strin
 
 	result, err := s.db.ExecContext(ctx,
 		`DELETE FROM graph_entities WHERE agent_id = ? AND user_id = ? AND name = ?`,
-		agentID, graphUserID(ctx), name,
+		agentID, types.UserIDOrDefault(ctx), name,
 	)
 	if err != nil {
 		return fmt.Errorf("delete entity: %w", err)
@@ -271,7 +260,7 @@ func (s *GraphMemoryStore) Relate(ctx context.Context, edge *memory.Edge) (*memo
 	edge.CreatedAt = now
 	edge.UpdatedAt = now
 
-	userID := graphUserID(ctx)
+	userID := types.UserIDOrDefault(ctx)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -311,7 +300,7 @@ func (s *GraphMemoryStore) Unrelate(ctx context.Context, sourceID, targetID, rel
 
 	_, err := s.db.ExecContext(ctx,
 		`DELETE FROM graph_edges WHERE source_id = ? AND target_id = ? AND relation = ? AND user_id = ?`,
-		sourceID, targetID, relation, graphUserID(ctx),
+		sourceID, targetID, relation, types.UserIDOrDefault(ctx),
 	)
 	return err
 }
@@ -375,7 +364,7 @@ func (s *GraphMemoryStore) Neighbors(ctx context.Context, entityID string, relat
 		FROM traverse t
 		JOIN graph_edges e ON e.id = t.eid`
 	}
-	args := []interface{}{entityID, relation, depth, graphUserID(ctx)}
+	args := []interface{}{entityID, relation, depth, types.UserIDOrDefault(ctx)}
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -401,7 +390,7 @@ func (s *GraphMemoryStore) Neighbors(ctx context.Context, entityID string, relat
 func (s *GraphMemoryStore) ListEdgesFrom(ctx context.Context, entityID string) ([]*memory.Edge, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, agent_id, source_id, target_id, relation, properties_json, created_at, updated_at
-		 FROM graph_edges WHERE source_id = ? AND user_id = ? ORDER BY relation`, entityID, graphUserID(ctx))
+		 FROM graph_edges WHERE source_id = ? AND user_id = ? ORDER BY relation`, entityID, types.UserIDOrDefault(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("list edges from: %w", err)
 	}
@@ -412,7 +401,7 @@ func (s *GraphMemoryStore) ListEdgesFrom(ctx context.Context, entityID string) (
 func (s *GraphMemoryStore) ListEdgesTo(ctx context.Context, entityID string) ([]*memory.Edge, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, agent_id, source_id, target_id, relation, properties_json, created_at, updated_at
-		 FROM graph_edges WHERE target_id = ? AND user_id = ? ORDER BY relation`, entityID, graphUserID(ctx))
+		 FROM graph_edges WHERE target_id = ? AND user_id = ? ORDER BY relation`, entityID, types.UserIDOrDefault(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("list edges to: %w", err)
 	}
@@ -448,7 +437,7 @@ func (s *GraphMemoryStore) Remember(ctx context.Context, mem *memory.Memory) (*m
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	userID := graphUserID(ctx)
+	userID := types.UserIDOrDefault(ctx)
 	if err := insertMemoryTx(ctx, tx, userID, mem); err != nil {
 		return nil, err
 	}
@@ -473,7 +462,7 @@ func (s *GraphMemoryStore) GetMemory(ctx context.Context, agentID, memoryID stri
 		        created_at, accessed_at, expires_at,
 		        COALESCE(event_date,''), COALESCE(event_date_confidence,'')
 		 FROM graph_memories WHERE agent_id = ? AND user_id = ? AND id = ?`,
-		agentID, graphUserID(ctx), memoryID,
+		agentID, types.UserIDOrDefault(ctx), memoryID,
 	)
 	mem, err := scanMemory(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -518,7 +507,7 @@ func (s *GraphMemoryStore) Recall(ctx context.Context, opts memory.RecallOpts) (
 	var args []interface{}
 
 	conditions = append(conditions, "m.agent_id = ?", "m.user_id = ?")
-	args = append(args, opts.AgentID, graphUserID(ctx))
+	args = append(args, opts.AgentID, types.UserIDOrDefault(ctx))
 
 	// Exclude expired.
 	conditions = append(conditions, "(m.expires_at IS NULL OR m.expires_at > datetime('now'))")
@@ -680,7 +669,7 @@ func (s *GraphMemoryStore) VectorRecall(ctx context.Context, opts memory.VectorR
 		   AND m.embedding IS NOT NULL
 		   AND m.id NOT IN (SELECT old_memory_id FROM graph_memory_lineage WHERE relation_type = 'SUPERSEDES')
 		 ORDER BY m.created_at DESC`,
-		opts.AgentID, graphUserID(ctx), opts.Model,
+		opts.AgentID, types.UserIDOrDefault(ctx), opts.Model,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("vector recall query: %w", err)
@@ -811,7 +800,7 @@ func (s *GraphMemoryStore) Forget(ctx context.Context, memoryID string) error {
 		       WHEN expires_at IS NOT NULL AND expires_at <= datetime('now') THEN expires_at
 		       ELSE datetime('now') END
 		 WHERE id = ? AND user_id = ?`,
-		memoryID, graphUserID(ctx),
+		memoryID, types.UserIDOrDefault(ctx),
 	)
 	if err != nil {
 		return fmt.Errorf("forget: %w", err)
@@ -836,7 +825,7 @@ func (s *GraphMemoryStore) Supersede(ctx context.Context, oldMemoryID string, ne
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	userID := graphUserID(ctx)
+	userID := types.UserIDOrDefault(ctx)
 
 	// Get old memory's salience (caller's memories only).
 	var oldSalience float64
@@ -895,7 +884,7 @@ func (s *GraphMemoryStore) Consolidate(ctx context.Context, memoryIDs []string, 
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	userID := graphUserID(ctx)
+	userID := types.UserIDOrDefault(ctx)
 
 	// Every source must be one of the caller's memories; otherwise nothing
 	// is written (consolidating another user's memory would leak it).
@@ -967,7 +956,7 @@ func (s *GraphMemoryStore) GetLineage(ctx context.Context, memoryID string) ([]*
 	ctx, span := s.tracer.StartSpan(ctx, "sqlite.graph_memory.get_lineage")
 	defer s.tracer.EndSpan(span)
 
-	userID := graphUserID(ctx)
+	userID := types.UserIDOrDefault(ctx)
 
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT new_memory_id, old_memory_id, relation_type, created_at
@@ -1008,7 +997,7 @@ func (s *GraphMemoryStore) TouchMemories(ctx context.Context, memoryIDs []string
 	for _, id := range memoryIDs {
 		args = append(args, id)
 	}
-	args = append(args, graphUserID(ctx))
+	args = append(args, types.UserIDOrDefault(ctx))
 
 	_, err := s.db.ExecContext(ctx,
 		fmt.Sprintf( // #nosec G201 -- placeholders are "?" only
@@ -1028,7 +1017,7 @@ func (s *GraphMemoryStore) TouchMemories(ctx context.Context, memoryIDs []string
 func (s *GraphMemoryStore) AdjustSalience(ctx context.Context, memoryID string, delta float64) error {
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE graph_memories SET salience = MIN(1.0, MAX(0.05, salience + ?)) WHERE id = ? AND user_id = ?`,
-		delta, memoryID, graphUserID(ctx),
+		delta, memoryID, types.UserIDOrDefault(ctx),
 	)
 	return err
 }
@@ -1040,7 +1029,7 @@ func (s *GraphMemoryStore) DecayAll(ctx context.Context, agentID string, decayFa
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE graph_memories SET salience = MAX(0.0, salience * ?)
 		 WHERE agent_id = ? AND user_id = ? AND salience > 0.01`,
-		decayFactor, agentID, graphUserID(ctx),
+		decayFactor, agentID, types.UserIDOrDefault(ctx),
 	)
 	return err
 }
@@ -1143,7 +1132,7 @@ func (s *GraphMemoryStore) resolveEntityNames(ctx context.Context, edgesOut, edg
 	for id := range ids {
 		args = append(args, id)
 	}
-	args = append(args, graphUserID(ctx))
+	args = append(args, types.UserIDOrDefault(ctx))
 
 	query := fmt.Sprintf(`SELECT id, name FROM graph_entities WHERE id IN (%s) AND user_id = ?`, // #nosec G201 -- placeholders are "?" only; values passed via args
 		sqlPlaceholders(len(ids)))
@@ -1169,7 +1158,7 @@ func (s *GraphMemoryStore) GetStats(ctx context.Context, agentID string) (*memor
 	defer s.tracer.EndSpan(span)
 
 	stats := &memory.GraphStats{MemoriesByType: make(map[string]int)}
-	userID := graphUserID(ctx)
+	userID := types.UserIDOrDefault(ctx)
 
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM graph_entities WHERE agent_id = ? AND user_id = ?`, agentID, userID,

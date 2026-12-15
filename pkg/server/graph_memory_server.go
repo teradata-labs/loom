@@ -18,9 +18,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -692,12 +692,12 @@ func neighborDirectionToString(d loomv1.NeighborDirection) string {
 	}
 }
 
-// isNotFound returns true if the error indicates a not-found condition.
+// isNotFound reports whether err means the row is not there (for the
+// caller). Both graph memory stores wrap memory.ErrNotFound; a bare no-rows
+// error from either database counts too. Any other error, whatever its
+// text, is not a not-found.
 func isNotFound(err error) bool {
-	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, memory.ErrNotFound) {
-		return true
-	}
-	return strings.Contains(err.Error(), "not found")
+	return errors.Is(err, memory.ErrNotFound) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, pgx.ErrNoRows)
 }
 
 // unixMilliToTimePtr converts a Unix millisecond timestamp to a *time.Time.

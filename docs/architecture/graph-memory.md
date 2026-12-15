@@ -198,8 +198,9 @@ Edge(source_id, target_id, relation) is UNIQUE (upsert on conflict)
 ### Per-user scope
 
 Several people can share one agent, so every store operation is scoped to the
-caller: the user ID in the request context (`types.UserIDFromContext`; an
-empty ID means `types.DefaultUserID`, `default-user`). On a `looms` server
+caller: the user ID in the request context (`types.UserIDFromContext`). In
+the SQLite store an empty ID means `types.DefaultUserID` (`default-user`); the
+PostgreSQL store requires an ID and returns an error without one. On a `looms` server
 that ID comes from the Supabase JWT subject when auth is on, otherwise from
 the `x-user-id` header, otherwise the configured default.
 

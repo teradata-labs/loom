@@ -2786,17 +2786,17 @@ func runServe(cmd *cobra.Command, args []string) {
 		userIDCfg.RequireUserID = pgCfg.GetRequireUserId()
 		userIDCfg.DefaultUserID = pgCfg.GetDefaultUserId()
 	} else {
-		// SQLite mode: single-tenant only.
+		// SQLite mode. SQLite has no Row Level Security (RLS), so a user ID
+		// can't be required:
+		//   - RequireUserID is forced to false; a request with no user ID
+		//     runs as "default-user"
+		//   - A user ID a request does carry (auth, x-user-id) is honoured:
+		//     sessions and graph memory are scoped to it in the queries
+		//   - That scoping is the store's own WHERE clauses, not RLS, so it
+		//     is not a database-enforced boundary
 		//
-		// SQLite does not support Row Level Security (RLS), so multi-tenant
-		// user isolation is not available. All sessions share a single
-		// "default-user" identity. This means:
-		//   - RequireUserID is forced to false (user ID headers are ignored)
-		//   - All data is accessible to all callers
-		//   - There is no per-user data isolation
-		//
-		// For multi-tenant deployments with per-user data isolation,
-		// use the PostgreSQL storage backend which supports RLS.
+		// For multi-tenant deployments that need the database to enforce
+		// isolation, use the PostgreSQL storage backend, which supports RLS.
 		// See: docs/reference/sqlite-guidance.md (Multi-Tenancy Limitations)
 		userIDCfg.RequireUserID = false
 		userIDCfg.DefaultUserID = "default-user"

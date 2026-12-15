@@ -35,7 +35,9 @@ type TokenCounter interface {
 // Implementations exist for SQLite and PostgreSQL.
 //
 // Every operation is scoped to the caller: the user ID carried by ctx
-// (types.UserIDFromContext; an empty ID means types.DefaultUserID). Rows are
+// (types.UserIDFromContext). In the SQLite store an empty ID means
+// types.DefaultUserID; the PostgreSQL store requires an ID and returns an
+// error without one, as its other stores do. Rows are
 // written with that user ID, reads only return that user's rows, and ID-based
 // mutations only affect that user's rows. Several people can therefore share
 // one agent without their entities, edges, or memories being visible to each
