@@ -32,6 +32,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/vercelgateway"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/shuttle/builtin"
 	"github.com/zalando/go-keyring"
 	"gopkg.in/yaml.v3"
 )
@@ -1968,6 +1969,11 @@ func (c *Config) Validate() error {
 
 	if err := c.validateShellExecute(); err != nil {
 		return err
+	}
+
+	if p := c.Tools.WebSearch.OnlyProvider; strings.TrimSpace(p) != "" && !builtin.IsWebSearchProvider(p) {
+		return fmt.Errorf("tools.web_search.only_provider %q is not a web search provider (use one of: %s)",
+			p, strings.Join(builtin.WebSearchProviders, ", "))
 	}
 
 	if err := c.Decision.endpoint().Validate(); err != nil {

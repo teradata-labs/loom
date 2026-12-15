@@ -118,6 +118,21 @@ func (t *WebSearchTool) InputSchema() *shuttle.JSONSchema {
 // set (looms exports tools.web_search.only_provider into it).
 const WebSearchOnlyProviderEnv = "LOOM_WEB_SEARCH_ONLY_PROVIDER"
 
+// WebSearchProviders are the providers web_search can search with.
+var WebSearchProviders = []string{"brave", "tavily", "serpapi", "duckduckgo"}
+
+// IsWebSearchProvider reports whether name (trimmed, any case) is one of
+// WebSearchProviders.
+func IsWebSearchProvider(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, p := range WebSearchProviders {
+		if p == name {
+			return true
+		}
+	}
+	return false
+}
+
 // missingKeySuggestion is what to do about a missing key; with one provider
 // only, no other provider is suggested.
 func missingKeySuggestion(envVarName string, onlyOne bool) string {
@@ -238,7 +253,7 @@ func (t *WebSearchTool) Execute(ctx context.Context, params map[string]interface
 	case "duckduckgo":
 		results, err = t.searchDuckDuckGo(ctx, query, maxResults)
 	default:
-		suggestion := "Use one of: brave, tavily, serpapi, duckduckgo"
+		suggestion := "Use one of: " + strings.Join(WebSearchProviders, ", ")
 		if only != "" {
 			// The host chose the provider, so the model can't fix this by picking another one.
 			suggestion = fmt.Sprintf("The server's web search setting (tools.web_search.only_provider) names %q, which is not a search provider; the server's operator needs to correct it", only)
