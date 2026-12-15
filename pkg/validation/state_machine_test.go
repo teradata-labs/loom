@@ -54,7 +54,7 @@ func TestAStateMachineIsValidatedByItsLoader(t *testing.T) {
     DO: {agent: {agent_id: worker}, rout: {done: FIN}}
     FIN: {terminal: true}
 `,
-			want: "invalid workflow structure: spec.states.DO.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab",
+			want: "invalid workflow structure: spec.states.DO.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait",
 		},
 		{
 			name: "a value of the wrong type",
@@ -119,7 +119,7 @@ func TestAStateMachineIsValidatedByItsLoader(t *testing.T) {
       route: {done: FIN}
     FIN: {terminal: true}
 `,
-			want: `state "RUN" delegated workflow: invalid workflow structure: spec.states.RUN.delegate.workflow.states.A.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab`,
+			want: `state "RUN" delegated workflow: invalid workflow structure: spec.states.RUN.delegate.workflow.states.A.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait`,
 		},
 		// What the validator checked before the loader was called, with the
 		// loader's text.

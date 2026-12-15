@@ -959,7 +959,10 @@ func TestAStatusRoutedOutputStartsNoList(t *testing.T) {
 // the delegate state was entered by that tool state's own route. A delegate
 // state that a manager sent the walk to, after that tool state escalated, and
 // one that a gate's REVISE sent the walk to, while the tool state is still
-// the state the walk last left, get the Info line and no reason.
+// the state the walk last left, get the Info line and no reason. So does a
+// delegate state entered from a wait state: the engine gives a wait state
+// its word as it gives a status-routed tool state its word, and a wait hands
+// on what it was given.
 func TestAnEmptyListWarningNamesTheRightCause(t *testing.T) {
 	t.Parallel()
 	const emptyList = "A delegate state has no list to walk"
@@ -1028,6 +1031,14 @@ func TestAnEmptyListWarningNamesTheRightCause(t *testing.T) {
 				{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: "walk the list first"},
 			}},
 			wantLevel: zapcore.InfoLevel, wantLast: "CALL"},
+		{name: "entered by the done route of a wait state, which the engine gives too: no warning",
+			machine: func() *loomv1.StateMachinePattern {
+				return &loomv1.StateMachinePattern{EntryState: "PAUSE", States: map[string]*loomv1.WorkflowState{
+					"PAUSE": {Body: &loomv1.WorkflowState_Wait{Wait: &loomv1.WaitState{Until: "2001-02-03T04:05:06Z"}},
+						Route: map[string]*loomv1.Transition{waitDoneRoute: to("FAN")}},
+					"FAN": fan(), "END": {Terminal: true}}}
+			},
+			wantLevel: zapcore.InfoLevel, wantLast: "PAUSE"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,8 +44,9 @@ func parkedAt(state string, reason loomv1.SuspendReason, stepError string) error
 }
 
 // looms serve keeps no checkpoint and has no resume path. A run that parks
-// (a gate, a cost ceiling, a transition bound, a step that could not run) is
-// not an internal error of the server: workflowFailure answers
+// (a gate, a cost ceiling, a transition bound, a step that could not run, a
+// wait state whose time has not come) is not an internal error of the
+// server: workflowFailure answers
 // FailedPrecondition, and the status says that the run parked, where, that
 // it cannot be resumed on this host, and how to run it so that it can. The
 // park is logged at Warn with the execution id and the run id, and not as an
@@ -91,6 +93,19 @@ func TestWorkflowFailure_AParkAndTheRefusalsBesideItAreNotInternal(t *testing.T)
 			err:    parkedAt("PLAN", loomv1.SuspendReason_SUSPEND_REASON_ERROR, "the model could not be reached"),
 			want:   codes.FailedPrecondition,
 			text:   []string{"workflow parked", "PLAN", "the model could not be reached", "cannot be resumed here"},
+			parked: true,
+		},
+		{
+			name: "a park at a wait state",
+			err: fmt.Errorf("orchestrator execution failed: %w", &orchestration.WorkflowSuspended{Checkpoint: &loomv1.WorkflowCheckpoint{
+				WorkflowId:    "run-7",
+				PatternType:   "state_machine",
+				StatePath:     []string{"COOL_DOWN"},
+				SuspendReason: loomv1.SuspendReason_SUSPEND_REASON_TIMER,
+				ResumeAtMs:    time.Date(2027, 1, 31, 9, 0, 0, 0, time.UTC).UnixMilli(),
+			}}),
+			want:   codes.FailedPrecondition,
+			text:   []string{"workflow parked", "COOL_DOWN", "until 2027-01-31T09:00:00Z", "a timer wait", "cannot be resumed here", "looms workflow run"},
 			parked: true,
 		},
 		{
@@ -195,4 +210,55 @@ func TestStreamWorkflow_AMachineThatParksIsNotAnInternalError(t *testing.T) {
 	stored := s.workflowStore.List(WorkflowStatusFailed)
 	require.Len(t, stored, 1, "the run is stored once")
 	assert.Contains(t, stored[0].Error, "workflow parked", "the stored error says the run parked")
+}
+
+// waitingMachine is an inline state machine whose agent step "looker" is
+// followed by the wait state PAUSE.
+func waitingMachine(wait *loomv1.WaitState) *loomv1.ExecuteWorkflowRequest {
+	req := inlineMachine("", "")
+	states := req.Pattern.GetStateMachine().GetStates()
+	states["LOOK"].Route["done"] = &loomv1.Transition{Target: &loomv1.Transition_NextState{NextState: "PAUSE"}}
+	states["PAUSE"] = &loomv1.WorkflowState{
+		Body:  &loomv1.WorkflowState_Wait{Wait: wait},
+		Route: map[string]*loomv1.Transition{"done": {Target: &loomv1.Transition_NextState{NextState: "END"}}},
+	}
+	return req
+}
+
+// looms serve keeps no checkpoint and does not wait in the process. A state
+// machine that reaches a wait state whose time has not come ends there as it
+// ends at a gate: the caller gets FailedPrecondition at once, with the time
+// in the message, and the stored execution has the same text. A wait whose
+// time has passed is not a park, so the run goes on to its end.
+func TestExecuteWorkflow_AMachineThatWaits(t *testing.T) {
+	t.Run("a wait whose time has not come ends the run", func(t *testing.T) {
+		s, llm := policyServer(t, orchestration.PatternPolicy{})
+		start := time.Now()
+
+		_, err := s.ExecuteWorkflow(context.Background(), waitingMachine(&loomv1.WaitState{Seconds: 3600}))
+
+		require.Error(t, err, "a run that parked has no result")
+		assert.Less(t, time.Since(start), time.Minute, "the server did not sleep for the wait")
+		asked, _ := llm.state()
+		require.NotZero(t, asked, "the step before the wait ran")
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err), "the status code")
+		msg := status.Convert(err).Message()
+		assert.Contains(t, msg, "workflow parked: workflow waiting at [PAUSE] until ", "the status says where the run waits")
+		assert.Contains(t, msg, "(a timer wait)", "the status says why the run parked")
+		assert.Contains(t, msg, "cannot be resumed here", "the status says the run cannot be resumed on this host")
+
+		stored := s.workflowStore.List(WorkflowStatusFailed)
+		require.Len(t, stored, 1, "the run is stored once")
+		assert.Equal(t, msg, stored[0].Error, "the stored error is the text of the status")
+	})
+
+	t.Run("a wait whose time has passed goes on", func(t *testing.T) {
+		s, _ := policyServer(t, orchestration.PatternPolicy{})
+
+		resp, err := s.ExecuteWorkflow(context.Background(), waitingMachine(&loomv1.WaitState{Until: "2001-02-03T04:05:06Z"}))
+
+		require.NoError(t, err, "the run does not park")
+		assert.Equal(t, "END", resp.GetResult().GetMetadata()["terminal_state"], "the run ends at its terminal")
+		assert.Empty(t, s.workflowStore.List(WorkflowStatusFailed), "no run is stored as failed")
+	})
 }

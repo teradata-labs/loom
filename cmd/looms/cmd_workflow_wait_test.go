@@ -1,0 +1,630 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/orchestration"
+)
+
+// `looms workflow run` and `looms workflow resume` for a state machine with
+// a wait state: what a park prints, the resume with no decision flag before
+// and after the time, the decision flags, and --wait-timers. The commands
+// run in a child process, as TestAFailedWorkflowCommandExportsItsTrace runs
+// them, because a refused resume ends its process with status 1.
+
+// The environment of the child process of the tests in this file.
+const (
+	// waitChildCommand is the command the child runs: "run" or "resume".
+	waitChildCommand = "LOOMS_TEST_WORKFLOW_WAIT_COMMAND"
+	// waitChildDir holds the child's workflow file and checkpoint file.
+	waitChildDir = "LOOMS_TEST_WORKFLOW_WAIT_DIR"
+	// waitChildFlags is the flags of the command, separated by commas:
+	// approve, reject, revise and wait-timers.
+	waitChildFlags = "LOOMS_TEST_WORKFLOW_WAIT_FLAGS"
+	// waitChildTimeout is --timeout of the command, in seconds.
+	waitChildTimeout = "LOOMS_TEST_WORKFLOW_WAIT_TIMEOUT"
+)
+
+// The files of a child, in its directory.
+const (
+	waitWorkflowFile   = "cool-down.yaml"
+	waitCheckpointFile = "cool-down.checkpoint.pb"
+)
+
+// waitMachine is a state machine whose one step is a wait of seconds. It
+// names no agent and no tool, so the command calls no model.
+func waitMachine(seconds int) string {
+	return fmt.Sprintf(`apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: cool-down
+  description: A wait, and then the end.
+spec:
+  type: state-machine
+  entry_state: COOL_DOWN
+  states:
+    COOL_DOWN:
+      wait:
+        seconds: %d
+      route:
+        done: DONE
+    DONE:
+      terminal: true
+`, seconds)
+}
+
+// TestWorkflowWaitCommandChildProcess is the body of a child process, and
+// not a test of its own. The tests of this file start this test binary again
+// with waitChildCommand set, and this function then runs the handler of
+// `looms workflow run` or `looms workflow resume` with the flags of
+// waitChildFlags, as the binary does: the handler ends the process itself
+// when the command fails. Without waitChildCommand it is skipped.
+func TestWorkflowWaitCommandChildProcess(t *testing.T) {
+	command := os.Getenv(waitChildCommand)
+	if command == "" {
+		t.Skip("runs only as the child process of the tests of a state machine's wait")
+	}
+	dir := os.Getenv(waitChildDir)
+
+	// What looms.yaml would hold. The model is never called: the machine has
+	// no agent state.
+	config = &Config{}
+	config.LLM.Provider = "ollama"
+	config.LLM.OllamaEndpoint = "http://127.0.0.1:9"
+	workflowUser = ""
+	workflowSuspendTo = filepath.Join(dir, waitCheckpointFile)
+	timeout, err := strconv.Atoi(os.Getenv(waitChildTimeout))
+	if err != nil {
+		t.Fatalf("%s: %v", waitChildTimeout, err)
+	}
+	workflowTimeout = timeout
+	resumeApprove, resumeReject, resumeRevise, resumeWorkflowID, workflowWaitTimers = false, false, "", "", false
+	for _, flag := range strings.Split(os.Getenv(waitChildFlags), ",") {
+		switch flag {
+		case "":
+		case "approve":
+			resumeApprove = true
+		case "reject":
+			resumeReject = true
+		case "revise":
+			resumeRevise = "wait a day more"
+		case "wait-timers":
+			workflowWaitTimers = true
+		default:
+			t.Fatalf("unknown flag %q", flag)
+		}
+	}
+
+	workflow := filepath.Join(dir, waitWorkflowFile)
+	switch command {
+	case "run":
+		runWorkflow(runCmd, []string{workflow})
+	case "resume":
+		runResume(resumeCmd, []string{workflow, filepath.Join(dir, waitCheckpointFile)})
+	default:
+		t.Fatalf("unknown command %q", command)
+	}
+	// The handler returned, so the command did not fail: the process ends
+	// with status 0, and the parent test says so.
+}
+
+// waitCommand is one test's directory, with the workflow file of a wait of
+// seconds, in a data directory of its own.
+type waitCommand struct {
+	t   *testing.T
+	dir string
+}
+
+// newWaitCommand isolates the storage of the test, gives the store its
+// tables (`looms workflow resume` reads the stored record of a run before it
+// takes the checkpoint up) and writes the workflow file.
+func newWaitCommand(t *testing.T, seconds int) *waitCommand {
+	t.Helper()
+	isolateWorkflowStorage(t)
+	migrateWorkflowStorage(t)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, waitWorkflowFile), []byte(waitMachine(seconds)), 0o600), "write the workflow file")
+	return &waitCommand{t: t, dir: dir}
+}
+
+// workflow and checkpoint are the two files of the command.
+func (c *waitCommand) workflow() string   { return filepath.Join(c.dir, waitWorkflowFile) }
+func (c *waitCommand) checkpoint() string { return filepath.Join(c.dir, waitCheckpointFile) }
+
+// run starts the command in a child process, with a --timeout of timeout
+// seconds and the flags, and returns what it printed and its exit status.
+func (c *waitCommand) run(command string, timeout int, flags ...string) (string, int) {
+	c.t.Helper()
+	child := exec.Command(os.Args[0], "-test.run=^TestWorkflowWaitCommandChildProcess$", "-test.count=1") // #nosec G204 -- this test binary, with fixed arguments
+	child.Env = append(os.Environ(),
+		waitChildCommand+"="+command,
+		waitChildDir+"="+c.dir,
+		waitChildFlags+"="+strings.Join(flags, ","),
+		waitChildTimeout+"="+strconv.Itoa(timeout),
+		// The child exports no trace.
+		"LOOM_OTLP_ENDPOINT=", "OTEL_EXPORTER_OTLP_ENDPOINT=", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=",
+	)
+	out, err := child.CombinedOutput()
+	if err == nil {
+		return string(out), 0
+	}
+	var exit *exec.ExitError
+	require.ErrorAs(c.t, err, &exit, "the child process ran; its output:\n%s", out)
+	return string(out), exit.ExitCode()
+}
+
+// parked runs `looms workflow run` until it parks at the wait, and returns
+// what it printed and the checkpoint it wrote.
+func (c *waitCommand) parked() (string, *loomv1.WorkflowCheckpoint) {
+	c.t.Helper()
+	out, status := c.run("run", 60)
+	require.Equal(c.t, 0, status, "a run that parks ends with status 0; its output:\n%s", out)
+	ckpt, err := readCheckpointFile(c.checkpoint())
+	require.NoError(c.t, err, "the park wrote its checkpoint file; the output:\n%s", out)
+	require.Equal(c.t, loomv1.SuspendReason_SUSPEND_REASON_TIMER, ckpt.GetSuspendReason(), "precondition: the run parked at its wait")
+	return out, ckpt
+}
+
+// checkpointBytes is the checkpoint file as it is on disk.
+func (c *waitCommand) checkpointBytes() []byte {
+	c.t.Helper()
+	raw, err := os.ReadFile(c.checkpoint())
+	require.NoError(c.t, err, "read the checkpoint file")
+	return raw
+}
+
+// stored is the record the storage backend holds under workflowID.
+func (c *waitCommand) stored(workflowID string) *loomv1.WorkflowCheckpoint {
+	c.t.Helper()
+	var opens atomic.Int32
+	ckpt, err := loadStoredCheckpoint(context.Background(), realOpener(&opens), workflowID)
+	require.NoError(c.t, err, "read the stored record")
+	return ckpt
+}
+
+// A run that reaches a wait state parks. The command prints until when the
+// run waits and the commands that take it up, the one with no decision flag
+// first, and writes the checkpoint. It offers no --revise.
+func TestWorkflowRun_AWaitParksAndSaysUntilWhen(t *testing.T) {
+	c := newWaitCommand(t, 3600)
+	start := time.Now()
+	out, ckpt := c.parked()
+	end := time.Now()
+
+	resumeAt := time.UnixMilli(ckpt.GetResumeAtMs())
+	assert.False(t, resumeAt.Before(start.Add(time.Hour).Truncate(time.Millisecond)), "the wait ends an hour after the run entered it, not before")
+	assert.False(t, resumeAt.After(end.Add(time.Hour)), "the wait ends an hour after the run entered it, not after")
+	assert.Equal(t, []string{"COOL_DOWN"}, ckpt.GetStatePath(), "the run stands at the wait state")
+
+	resume := "looms workflow resume " + c.workflow() + " " + c.checkpoint()
+	for _, want := range []string{
+		"⏸  WORKFLOW PARKED — WAITING FOR A TIME",
+		"State:  COOL_DOWN",
+		"Reason: A wait state (wait) waits until " + timeText(resumeAt) + ". The run may go on then. No command of looms takes it up by itself.",
+		"💾 Checkpoint written: " + c.checkpoint(),
+		"  " + resume + "\n      Go on when the time has passed. Before that the command refuses, says when the run may go on, and changes nothing.",
+		"  " + resume + " --approve\n      Go on now, also before the time. The wait state does not run again.",
+		"  " + resume + " --reject\n      End the run. Nothing more runs.",
+		"  looms workflow resume " + c.workflow() + " --workflow-id " + ckpt.GetWorkflowId() + "\n",
+	} {
+		assert.Contains(t, out, want, "the park's text")
+	}
+	assert.NotContains(t, out, "--revise", "a wait takes no revision, so the command offers none")
+	assert.NotContains(t, out, "WORKFLOW COMPLETED", "the run did not go on")
+
+	stored := c.stored(ckpt.GetWorkflowId())
+	require.NotNil(t, stored, "the checkpoint is in the storage backend too")
+	assert.Equal(t, ckpt.GetResumeAtMs(), stored.GetResumeAtMs(), "the stored record has the time")
+}
+
+// A resume with no decision flag before the time is refused. The command
+// says when the run may go on, ends with the status of a refused resume, and
+// leaves the checkpoint file and the stored record as they were. The same
+// checkpoint is then taken up with --approve, before the time.
+func TestWorkflowResume_BeforeTheTimeIsRefusedAndChangesNothing(t *testing.T) {
+	c := newWaitCommand(t, 3600)
+	_, ckpt := c.parked()
+	fileBefore, storedBefore := c.checkpointBytes(), c.stored(ckpt.GetWorkflowId())
+
+	out, status := c.run("resume", 60)
+	assert.Equal(t, 1, status, "a refused resume ends with status 1; its output:\n%s", out)
+	assert.Contains(t, out, "❌ the run waits for a time that has not come: the run waits at COOL_DOWN until "+timeText(time.UnixMilli(ckpt.GetResumeAtMs()))+", which is in ",
+		"the refusal says where the run waits and until when")
+	assert.Contains(t, out, "It may go on then: run this command again. To go on now, add --approve; to end the run, add --reject. Nothing was changed",
+		"the refusal says what to do")
+	assert.NotContains(t, out, "Resuming workflow", "nothing was started")
+	assert.NotContains(t, out, "WORKFLOW COMPLETED", "the run did not go on")
+	assert.Equal(t, fileBefore, c.checkpointBytes(), "the checkpoint file is not changed")
+	assert.True(t, proto.Equal(storedBefore, c.stored(ckpt.GetWorkflowId())), "the stored record is not changed")
+
+	t.Run("--revise is refused and changes nothing", func(t *testing.T) {
+		out, status := c.run("resume", 60, "revise")
+		assert.Equal(t, 1, status, "a refused resume ends with status 1; its output:\n%s", out)
+		assert.Contains(t, out, "❌ --revise does not apply: the run waits for a time at COOL_DOWN, and a timer wait takes approve or reject. Nothing was changed",
+			"the refusal says why")
+		assert.NotContains(t, out, "Resuming workflow", "nothing was started")
+		assert.Equal(t, fileBefore, c.checkpointBytes(), "the checkpoint file is not changed")
+		assert.True(t, proto.Equal(storedBefore, c.stored(ckpt.GetWorkflowId())), "the stored record is not changed")
+	})
+
+	t.Run("--approve goes on before the time", func(t *testing.T) {
+		require.True(t, time.Now().Before(time.UnixMilli(ckpt.GetResumeAtMs())), "precondition: the time has not come")
+		out, status := c.run("resume", 60, "approve")
+		require.Equal(t, 0, status, "the resume takes the run up; its output:\n%s", out)
+		assert.Contains(t, out, "   Parked at: COOL_DOWN (a timer wait), decision: GATE_ACTION_APPROVE", "the line before the decision is applied")
+		assert.Contains(t, out, "--approve ends the wait now.", "the command says that the wait is ended early")
+		assert.Contains(t, out, "WORKFLOW COMPLETED", "the run went on to its end")
+		finished := c.stored(ckpt.GetWorkflowId())
+		require.NotNil(t, finished, "the stored record of the run")
+		assert.NotZero(t, finished.GetRunFinishedAtMs(), "the stored record says that the run finished")
+	})
+}
+
+// A resume with no decision flag after the time goes on. The wait is one
+// second, and the test waits for its time before it resumes.
+func TestWorkflowResume_AfterTheTimeGoesOn(t *testing.T) {
+	c := newWaitCommand(t, 1)
+	_, ckpt := c.parked()
+	resumeAt := time.UnixMilli(ckpt.GetResumeAtMs())
+	time.Sleep(time.Until(resumeAt) + 50*time.Millisecond)
+	require.False(t, time.Now().Before(resumeAt), "precondition: the time has passed")
+
+	out, status := c.run("resume", 60)
+	require.Equal(t, 0, status, "the resume takes the run up; its output:\n%s", out)
+	assert.Contains(t, out, "   Parked at: COOL_DOWN (a timer wait), decision: GATE_ACTION_APPROVE", "the command approves for the clock")
+	assert.Contains(t, out, "   The time of the wait has passed ("+timeText(resumeAt)+"): the run goes on.", "the command says why it goes on")
+	assert.Contains(t, out, "WORKFLOW COMPLETED", "the run went on to its end")
+	assert.NotContains(t, out, "WORKFLOW PARKED", "the run did not park again")
+}
+
+// --reject ends a run that waits.
+func TestWorkflowResume_RejectEndsARunThatWaits(t *testing.T) {
+	c := newWaitCommand(t, 3600)
+	_, ckpt := c.parked()
+
+	out, status := c.run("resume", 60, "reject")
+	require.Equal(t, 0, status, "a rejection is not a failure of the command; its output:\n%s", out)
+	assert.Contains(t, out, "🛑 Workflow rejected at state COOL_DOWN, where it parked on a timer wait. No further states run.", "what was rejected")
+	assert.Contains(t, out, "   The run waited until "+timeText(time.UnixMilli(ckpt.GetResumeAtMs()))+".", "the command says until when the run waited")
+	assert.NotContains(t, out, "WORKFLOW COMPLETED", "nothing ran")
+	finished := c.stored(ckpt.GetWorkflowId())
+	require.NotNil(t, finished, "the stored record of the run")
+	assert.NotZero(t, finished.GetRunFinishedAtMs(), "the stored record says that the run finished")
+}
+
+// With --wait-timers the command sleeps in the wait state and goes on: the
+// run does not park and writes no checkpoint. A --timeout that is shorter
+// than the wait ends the run as it ends every run, with status 1 and no
+// checkpoint.
+func TestWorkflowRun_WaitTimersSleepsThroughAWait(t *testing.T) {
+	t.Run("a wait of one second goes on without a park", func(t *testing.T) {
+		c := newWaitCommand(t, 1)
+		start := time.Now()
+		out, status := c.run("run", 60, "wait-timers")
+		took := time.Since(start)
+		require.Equal(t, 0, status, "the run ends; its output:\n%s", out)
+		assert.Contains(t, out, "WORKFLOW COMPLETED", "the run went on to its end")
+		assert.NotContains(t, out, "WORKFLOW PARKED", "the run did not park")
+		assert.GreaterOrEqual(t, took, time.Second, "the command slept for the length of the wait")
+		assert.NoFileExists(t, c.checkpoint(), "no checkpoint is written")
+	})
+
+	t.Run("without the flag the same run parks", func(t *testing.T) {
+		c := newWaitCommand(t, 1)
+		out, status := c.run("run", 60)
+		require.Equal(t, 0, status, "a run that parks ends with status 0; its output:\n%s", out)
+		assert.Contains(t, out, "WORKFLOW PARKED — WAITING FOR A TIME", "the run parked")
+		assert.FileExists(t, c.checkpoint(), "the checkpoint is written")
+	})
+
+	t.Run("a timeout that is shorter than the wait ends the run", func(t *testing.T) {
+		c := newWaitCommand(t, 3600)
+		start := time.Now()
+		out, status := c.run("run", 1, "wait-timers")
+		took := time.Since(start)
+		assert.Equal(t, 1, status, "a run that its timeout ends fails; its output:\n%s", out)
+		assert.Contains(t, out, "Execution failed", "the command says that the run failed")
+		assert.Contains(t, out, `state "COOL_DOWN" wait: the run was stopped before `, "the failure names the wait that was cut")
+		assert.Contains(t, out, "context deadline exceeded", "the failure is the timeout's")
+		assert.Less(t, took, time.Minute, "the command did not sleep for the wait")
+		assert.NoFileExists(t, c.checkpoint(), "no checkpoint is written")
+	})
+}
+
+// A resume with --wait-timers follows the same rules for the wait the run
+// is parked at: before the time it is refused, and the flag does not make it
+// sleep.
+func TestWorkflowResume_WaitTimersDoesNotChangeTheParkedWait(t *testing.T) {
+	c := newWaitCommand(t, 3600)
+	c.parked()
+	fileBefore := c.checkpointBytes()
+
+	start := time.Now()
+	out, status := c.run("resume", 60, "wait-timers")
+	assert.Equal(t, 1, status, "the resume is refused; its output:\n%s", out)
+	assert.Contains(t, out, "the run waits for a time that has not come", "the refusal")
+	assert.Less(t, time.Since(start), 30*time.Second, "the command did not sleep")
+	assert.Equal(t, fileBefore, c.checkpointBytes(), "the checkpoint file is not changed")
+}
+
+// A resume with no decision flag of a park that is not a wait is refused as
+// it was before a wait state existed, with the same text and status.
+func TestWorkflowResume_NoDecisionFlagIsStillRefusedForAnyOtherPark(t *testing.T) {
+	c := newWaitCommand(t, 3600)
+	parked, err := proto.Marshal(&loomv1.WorkflowCheckpoint{
+		CheckpointVersion: orchestration.CheckpointVersion,
+		WorkflowId:        "cool-down-error",
+		PatternType:       "state_machine",
+		StatePath:         []string{"COOL_DOWN"},
+		SuspendReason:     loomv1.SuspendReason_SUSPEND_REASON_ERROR,
+		Error:             "the step could not run",
+		CreatedAtMs:       time.Now().UnixMilli(),
+	})
+	require.NoError(t, err, "build the checkpoint")
+	require.NoError(t, os.WriteFile(c.checkpoint(), parked, 0o600), "write the checkpoint file")
+
+	out, status := c.run("resume", 60)
+	assert.Equal(t, 1, status, "the resume is refused; its output:\n%s", out)
+	assert.Contains(t, out, `❌ exactly one of --approve, --revise "feedback", or --reject is required`, "the refusal, as before")
+	assert.NotContains(t, out, "Resuming workflow", "nothing was started")
+	assert.Equal(t, parked, c.checkpointBytes(), "the checkpoint file is not changed")
+}
+
+// timerCheckpoint is a state machine's checkpoint that waits at state until
+// at.
+func timerCheckpoint(state string, at time.Time) *loomv1.WorkflowCheckpoint {
+	ckpt := machineCheckpoint(state, loomv1.SuspendReason_SUSPEND_REASON_TIMER)
+	ckpt.ResumeAtMs = at.UnixMilli()
+	return ckpt
+}
+
+// resumeDecisionFor settles the decision of a resume from the flags and the
+// checkpoint: one row for each case of a run that waits, at the top and in
+// a child, and for a park of another reason.
+func TestResumeDecisionFor(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2027, 1, 31, 9, 0, 0, 0, time.UTC)
+	before, after := at.Add(-90*time.Minute), at.Add(time.Second)
+	wait := timerCheckpoint("COOL_DOWN", at)
+	inChild := machineCheckpoint("DEV", loomv1.SuspendReason_SUSPEND_REASON_NESTED)
+	inChild.NestedCheckpoint = timerCheckpoint("C_WAIT", at)
+	gate := machineCheckpoint("WRITE", loomv1.SuspendReason_SUSPEND_REASON_GATE)
+	decision := func(action loomv1.GateAction) *loomv1.GateDecision {
+		return &loomv1.GateDecision{Action: action, Feedback: "words"}
+	}
+
+	tests := []struct {
+		name     string
+		ckpt     *loomv1.WorkflowCheckpoint
+		decision *loomv1.GateDecision
+		now      time.Time
+		// want is the action of the decision that is applied; wantBy its
+		// decided_by.
+		want   loomv1.GateAction
+		wantBy string
+		// wantErr is the refusal, and wantIs an error it wraps.
+		wantErr string
+		wantIs  error
+	}{
+		{name: "a wait, no flag, after the time", ckpt: wait, now: after,
+			want: loomv1.GateAction_GATE_ACTION_APPROVE, wantBy: waitDecidedBy},
+		{name: "a wait, no flag, at the time", ckpt: wait, now: at,
+			want: loomv1.GateAction_GATE_ACTION_APPROVE, wantBy: waitDecidedBy},
+		{name: "a wait, no flag, before the time", ckpt: wait, now: before, wantIs: errWaitNotDue,
+			wantErr: "the run waits for a time that has not come: the run waits at COOL_DOWN until 2027-01-31T09:00:00Z, which is in 1h30m0s. " +
+				"It may go on then: run this command again. To go on now, add --approve; to end the run, add --reject. Nothing was changed"},
+		{name: "a wait, no flag, a millisecond before the time", ckpt: wait, now: at.Add(-time.Millisecond), wantIs: errWaitNotDue,
+			wantErr: "the run waits for a time that has not come: the run waits at COOL_DOWN until 2027-01-31T09:00:00Z, which is in less than 1s. " +
+				"It may go on then: run this command again. To go on now, add --approve; to end the run, add --reject. Nothing was changed"},
+		{name: "a wait, --approve, before the time", ckpt: wait, decision: decision(loomv1.GateAction_GATE_ACTION_APPROVE), now: before,
+			want: loomv1.GateAction_GATE_ACTION_APPROVE},
+		{name: "a wait, --approve, after the time", ckpt: wait, decision: decision(loomv1.GateAction_GATE_ACTION_APPROVE), now: after,
+			want: loomv1.GateAction_GATE_ACTION_APPROVE},
+		{name: "a wait, --reject, before the time", ckpt: wait, decision: decision(loomv1.GateAction_GATE_ACTION_REJECT), now: before,
+			want: loomv1.GateAction_GATE_ACTION_REJECT},
+		{name: "a wait, --revise, before the time", ckpt: wait, decision: decision(loomv1.GateAction_GATE_ACTION_REVISE), now: before,
+			wantIs:  orchestration.ErrWaitDecision,
+			wantErr: "--revise does not apply: the run waits for a time at COOL_DOWN, and a timer wait takes approve or reject. Nothing was changed"},
+		{name: "a wait, --revise, after the time", ckpt: wait, decision: decision(loomv1.GateAction_GATE_ACTION_REVISE), now: after,
+			wantIs:  orchestration.ErrWaitDecision,
+			wantErr: "--revise does not apply: the run waits for a time at COOL_DOWN, and a timer wait takes approve or reject. Nothing was changed"},
+		{name: "a wait in a child, no flag, after the time", ckpt: inChild, now: after,
+			want: loomv1.GateAction_GATE_ACTION_APPROVE, wantBy: waitDecidedBy},
+		{name: "a wait in a child, no flag, before the time", ckpt: inChild, now: before, wantIs: errWaitNotDue,
+			wantErr: "the run waits for a time that has not come: the run waits at DEV › C_WAIT until 2027-01-31T09:00:00Z, which is in 1h30m0s. " +
+				"It may go on then: run this command again. To go on now, add --approve; to end the run, add --reject. Nothing was changed"},
+		{name: "a wait in a child, --revise", ckpt: inChild, decision: decision(loomv1.GateAction_GATE_ACTION_REVISE), now: after,
+			wantIs:  orchestration.ErrWaitDecision,
+			wantErr: "--revise does not apply: the run waits for a time at DEV › C_WAIT, and a timer wait takes approve or reject. Nothing was changed"},
+		{name: "a gate, no flag", ckpt: gate, now: after, wantIs: errOneResumeDecision,
+			wantErr: `exactly one of --approve, --revise "feedback", or --reject is required`},
+		{name: "a gate, --revise", ckpt: gate, decision: decision(loomv1.GateAction_GATE_ACTION_REVISE), now: after,
+			want: loomv1.GateAction_GATE_ACTION_REVISE},
+		{name: "a pipeline's gate, no flag", ckpt: gatedCheckpoint("pipeline-1"), now: after, wantIs: errOneResumeDecision,
+			wantErr: `exactly one of --approve, --revise "feedback", or --reject is required`},
+		{name: "a pipeline's gate, --approve", ckpt: gatedCheckpoint("pipeline-1"), decision: decision(loomv1.GateAction_GATE_ACTION_APPROVE), now: after,
+			want: loomv1.GateAction_GATE_ACTION_APPROVE},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := resumeDecisionFor(tt.ckpt, tt.decision, tt.now)
+			if tt.wantErr != "" {
+				require.Error(t, err, "the resume is refused")
+				assert.Equal(t, tt.wantErr, err.Error(), "the refusal")
+				assert.True(t, errors.Is(err, tt.wantIs), "the refusal wraps %v", tt.wantIs)
+				assert.Nil(t, got, "a refused resume has no decision")
+				return
+			}
+			require.NoError(t, err, "the resume is taken")
+			assert.Equal(t, tt.want, got.GetAction(), "the decision that is applied")
+			assert.Equal(t, tt.wantBy, got.GetDecidedBy(), "who decided")
+			if tt.decision != nil {
+				assert.Same(t, tt.decision, got, "a decision the flags gave is applied as it is")
+			}
+		})
+	}
+}
+
+// buildResumeDecision gives no decision and no error for a command with no
+// decision flag, and refuses more than one.
+func TestBuildResumeDecision(t *testing.T) {
+	origApprove, origReject, origRevise := resumeApprove, resumeReject, resumeRevise
+	t.Cleanup(func() { resumeApprove, resumeReject, resumeRevise = origApprove, origReject, origRevise })
+	for _, tc := range []struct {
+		name            string
+		approve, reject bool
+		revise          string
+		want            loomv1.GateAction
+		wantNone        bool
+		wantErr         bool
+	}{
+		{name: "no flag", wantNone: true},
+		{name: "--approve", approve: true, want: loomv1.GateAction_GATE_ACTION_APPROVE},
+		{name: "--reject", reject: true, want: loomv1.GateAction_GATE_ACTION_REJECT},
+		{name: "--revise", revise: "again", want: loomv1.GateAction_GATE_ACTION_REVISE},
+		{name: "--approve and --reject", approve: true, reject: true, wantErr: true},
+		{name: "all three", approve: true, reject: true, revise: "again", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resumeApprove, resumeReject, resumeRevise = tc.approve, tc.reject, tc.revise
+			got, err := buildResumeDecision()
+			switch {
+			case tc.wantErr:
+				require.ErrorIs(t, err, errOneResumeDecision, "more than one decision flag is refused")
+				assert.Nil(t, got, "a refusal has no decision")
+			case tc.wantNone:
+				require.NoError(t, err, "no decision flag is not refused here")
+				assert.Nil(t, got, "no decision flag gives no decision")
+			default:
+				require.NoError(t, err, "one decision flag")
+				assert.Equal(t, tc.want, got.GetAction(), "the decision of the flag")
+				assert.Equal(t, tc.revise, got.GetFeedback(), "the feedback of --revise")
+			}
+		})
+	}
+}
+
+// The text of a park at a wait, at the top and in a child: the banner, the
+// state path, until when, and the commands in their order, the one with no
+// decision flag first and no --revise.
+func TestRenderPark_AWaitSaysUntilWhenAndHowToTakeTheRunUp(t *testing.T) {
+	t.Parallel()
+	const file = "looms workflow resume wf.yaml wf.checkpoint.pb --user alice"
+	at := time.Date(2027, 1, 31, 9, 0, 0, 250_000_000, time.UTC)
+	inChild := machineCheckpoint("DEV", loomv1.SuspendReason_SUSPEND_REASON_NESTED)
+	inChild.NestedCheckpoint = timerCheckpoint("C_WAIT", at)
+	target := resumeTarget{workflowPath: "wf.yaml", checkpointPath: "wf.checkpoint.pb", user: "alice", stored: true}
+
+	for _, tc := range []struct {
+		name string
+		ckpt *loomv1.WorkflowCheckpoint
+		want []string
+	}{
+		{name: "a wait", ckpt: timerCheckpoint("COOL_DOWN", at), want: []string{
+			"⏸  WORKFLOW PARKED — WAITING FOR A TIME",
+			"State:  COOL_DOWN",
+			"Reason: A wait state (wait) waits until 2027-01-31T09:00:00.25Z. The run may go on then. No command of looms takes it up by itself.",
+			"💾 Checkpoint written: wf.checkpoint.pb",
+			"Take the run up with one of:",
+			"  " + file,
+			"      Go on when the time has passed. Before that the command refuses, says when the run may go on, and changes nothing.",
+			"  " + file + " --approve",
+			"      Go on now, also before the time. The wait state does not run again.",
+			"  " + file + " --reject",
+			"      End the run. Nothing more runs.",
+			"If wf.checkpoint.pb is lost, the checkpoint is also stored under workflow ID machine-1:",
+			"  looms workflow resume wf.yaml --workflow-id machine-1 --user alice",
+		}},
+		{name: "a wait in a child", ckpt: inChild, want: []string{
+			"⏸  WORKFLOW PARKED — WAITING FOR A TIME",
+			"State:  DEV › C_WAIT",
+			"        The last state is in a child run. Your decision goes to that child.",
+			"Reason: A wait state (wait) waits until 2027-01-31T09:00:00.25Z. The run may go on then. No command of looms takes it up by itself.",
+			"  " + file,
+			"  " + file + " --approve",
+			"  " + file + " --reject",
+			"  looms workflow resume wf.yaml --workflow-id machine-1 --user alice",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := renderSuspension(tc.ckpt, target)
+			lines := strings.Split(out, "\n")
+			from := 0
+			for _, want := range tc.want {
+				found := -1
+				for i := from; i < len(lines); i++ {
+					if lines[i] == want {
+						found = i
+						break
+					}
+				}
+				require.NotEqual(t, -1, found, "the output must have the line %q after line %d:\n%s", want, from, out)
+				from = found + 1
+			}
+			assert.NotContains(t, out, "--revise", "a wait takes no revision")
+			assert.NotContains(t, out, "asks:", "a wait asks no question")
+			assert.NotContains(t, out, "Error:", "a wait is not an error")
+		})
+	}
+}
+
+// The lines `looms workflow resume` prints for a run that waits, before it
+// applies a decision.
+func TestWaitResumeNotice(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2027, 1, 31, 9, 0, 0, 0, time.UTC)
+	wait := orchestration.TimerPark{Path: []string{"COOL_DOWN"}, ResumeAt: at}
+	for _, tc := range []struct {
+		name   string
+		action loomv1.GateAction
+		now    time.Time
+		want   string
+	}{
+		{name: "approve after the time", action: loomv1.GateAction_GATE_ACTION_APPROVE, now: at.Add(time.Minute),
+			want: "   The time of the wait has passed (2027-01-31T09:00:00Z): the run goes on."},
+		{name: "approve before the time", action: loomv1.GateAction_GATE_ACTION_APPROVE, now: at.Add(-48 * time.Hour),
+			want: "   The run waits until 2027-01-31T09:00:00Z, which is in 48h0m0s: --approve ends the wait now."},
+		{name: "reject", action: loomv1.GateAction_GATE_ACTION_REJECT, now: at.Add(-48 * time.Hour),
+			want: "   The run waited until 2027-01-31T09:00:00Z."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, waitResumeNotice(wait, tc.action, tc.now), "the line")
+		})
+	}
+	assert.Equal(t, "   Parked at: COOL_DOWN (a timer wait), decision: GATE_ACTION_APPROVE",
+		resumeNotice(timerCheckpoint("COOL_DOWN", at), loomv1.GateAction_GATE_ACTION_APPROVE), "the line that names the park")
+	assert.Equal(t, "\n🛑 Workflow rejected at state COOL_DOWN, where it parked on a timer wait. No further states run.",
+		rejectedNotice(timerCheckpoint("COOL_DOWN", at)), "the line for --reject")
+}

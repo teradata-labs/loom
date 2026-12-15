@@ -57,13 +57,18 @@ type WorkflowSuspended struct {
 // Error implements the error interface. It says where the run stands and why
 // it stopped. Only a park at a gate has a gate to name: a state machine also
 // parks on a cost ceiling, a transition bound, a word nothing routes and a
-// child that parked, and those name the state and the reason. A park around a
-// child's park says the child's as well.
+// child that parked, and those name the state and the reason. A park at a
+// wait state says until when the run waits. A park around a child's park
+// says the child's as well.
 func (s *WorkflowSuspended) Error() string {
 	ckpt := s.Checkpoint
 	if ckpt.GetSuspendReason() == loomv1.SuspendReason_SUSPEND_REASON_ERROR {
 		return fmt.Sprintf("workflow waiting at %v, which could not run: %s",
 			ckpt.GetStatePath(), ckpt.GetError())
+	}
+	if ckpt.GetSuspendReason() == loomv1.SuspendReason_SUSPEND_REASON_TIMER {
+		return fmt.Sprintf("workflow waiting at %v until %s (%s)",
+			ckpt.GetStatePath(), waitTimeText(time.UnixMilli(ckpt.GetResumeAtMs())), ParkReasonName(ckpt.GetSuspendReason()))
 	}
 	if gate := ckpt.GetPendingGate(); gate != nil {
 		// A state machine's gate stands at a state, not a stage: its

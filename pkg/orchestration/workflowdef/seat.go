@@ -47,12 +47,12 @@ const (
 )
 
 // SeatRoutes is a machine with the routes and the words its manager
-// (logic_seat) gives it: every agent step's escalation, and every end but
-// done of a step that runs one child machine, goes to the manager, and the
-// manager has one route to each step, keyed by the step's name in lower
-// case. A step that routes a word itself keeps its own route. A machine that
-// names no manager is returned as it is. The spec itself is not touched: the
-// result is a copy.
+// (logic_seat) gives it: the escalation of every agent, tool and wait step,
+// and every end but done of a step that runs one child machine, goes to the
+// manager, and the manager has one route to each step, keyed by the step's
+// name in lower case. A step that routes a word itself keeps its own route.
+// A machine that names no manager is returned as it is. The spec itself is
+// not touched: the result is a copy.
 //
 // find is how a child the machine delegates to by name is found, to learn how
 // that child can end. It may be nil, and a child it cannot find is passed
@@ -101,7 +101,7 @@ func SeatRoutes(spec *loomv1.StateMachinePattern, find func(name string) (*loomv
 			continue
 		}
 		d := st.GetDelegate()
-		if d == nil && st.GetAgent() == nil && st.GetTool() == nil {
+		if d == nil && st.GetAgent() == nil && st.GetTool() == nil && st.GetWait() == nil {
 			continue
 		}
 		if st.Route == nil {
@@ -121,9 +121,9 @@ func SeatRoutes(spec *loomv1.StateMachinePattern, find func(name string) (*loomv
 				}
 			}
 		}
-		// An agent step's escalation is its own, and a command step's is that
-		// it could not run; a delegating step's is a stop of the work below it
-		// that nothing below routed.
+		// An agent step's escalation is its own, and a command step's and a
+		// wait step's is that it could not run; a delegating step's is a stop
+		// of the work below it that nothing below routed.
 		word := EscalateSignal
 		if d != nil {
 			word = EscalatedSignal

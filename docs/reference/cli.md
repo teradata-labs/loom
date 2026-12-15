@@ -63,8 +63,8 @@ Command reference for `loom` (client) and `looms` (server).
 | `looms pattern create` | Create a new pattern | `<name>`, `--thread`, `--file` |
 | `looms pattern watch` | Watch pattern updates | `--thread`, `--category` |
 | `looms workflow validate` | Validate workflow YAML | `<file>` |
-| `looms workflow run` | Execute a workflow | `<file>`, `--threads`, `--dry-run`, `--timeout`, `--suspend-to`, `--user`, `--trust` |
-| `looms workflow resume` | Resume a workflow that suspended | `<file>`, `[checkpoint-file]`, `--approve`, `--revise`, `--reject`, `--workflow-id`, `--trust` |
+| `looms workflow run` | Execute a workflow | `<file>`, `--threads`, `--dry-run`, `--timeout`, `--suspend-to`, `--user`, `--trust`, `--wait-timers` |
+| `looms workflow resume` | Resume a workflow that suspended | `<file>`, `[checkpoint-file]`, `--approve`, `--revise`, `--reject`, `--workflow-id`, `--trust`, `--wait-timers` |
 | `looms workflow list` | List workflow files | `[directory]`, `--dir` |
 | `looms learning analyze` | Analyze pattern effectiveness | `--domain`, `--agent`, `--window` |
 | `looms learning proposals` | List improvement proposals | `--status`, `--domain`, `--limit` |
@@ -454,21 +454,26 @@ looms workflow <subcommand> [flags]
 | `--suspend-to` | string | `""` | Write the checkpoint to this file when the run suspends (default: `<workflow>.checkpoint.pb`); also turns off interactive gate prompts |
 | `--user` | string | `""` | Tenant user ID that owns the workflow checkpoint in the storage backend (required on Postgres) |
 | `--trust` | bool | `false` | Run the file as your own although it is in the saved-workflows folder (`$LOOM_DATA_DIR/workflows`). See "Trust" below |
+| `--wait-timers` | bool | `false` | Sleep in the command through a state machine's wait states until their time, bounded by `--timeout`, instead of parking the run at each. A run that ends during such a sleep keeps no checkpoint |
 
 **Flags (resume):**
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--approve` | bool | `false` | Approve the pending gate and continue; for a state machine that parked, take the run up |
-| `--revise` | string | `""` | Request a revision with this feedback; for a state machine that parked, run the state again with it |
+| `--approve` | bool | `false` | Approve the pending gate and continue; for a state machine that parked, take the run up (at a wait state: go on now, also before the time) |
+| `--revise` | string | `""` | Request a revision with this feedback; for a state machine that parked, run the state again with it (refused at a wait state) |
 | `--reject` | bool | `false` | Reject the pending gate, or the parked run, and end the workflow |
 | `--workflow-id` | string | `""` | Read the checkpoint stored under this ID in the storage backend, instead of a checkpoint file |
 | `--timeout` | int | `3600` | Execution timeout in seconds |
 | `--suspend-to` | string | `""` | Write the next checkpoint to this file if the run suspends again |
 | `--user` | string | `""` | Tenant user ID that owns the checkpoint (Postgres) |
 | `--trust` | bool | `false` | As for `run`: resume the file as your own although it is in the saved-workflows folder |
+| `--wait-timers` | bool | `false` | As for `run`, for the wait states the resumed run enters. It does not change what a resume does with the wait the run is parked at |
 
-Give exactly one of `--approve`, `--revise` and `--reject`.
+Give exactly one of `--approve`, `--revise` and `--reject`. A state machine
+that parked at a wait state is the one exception: it is resumed with no
+decision flag, and goes on when its time has passed (see "A state machine
+that waits for a time" below).
 
 When a state machine parks, `looms workflow run` (and `looms workflow resume`,
 when the resumed run parks again) prints why, and what each decision does for
@@ -502,6 +507,27 @@ cost-cap park, `--approve` and `--revise` both raise the ceiling by one
 in [State Machine Workflow Reference, "Bounds and Parks"](workflow-state-machine.md#bounds-and-parks).
 A pipeline's or an iterative workflow's stage gate prints as before
 (`WORKFLOW SUSPENDED — HUMAN REVIEW REQUIRED`, the stage and its question).
+
+**A state machine that waits for a time.** A wait state (`wait`) parks the
+run until its time (`WORKFLOW PARKED — WAITING FOR A TIME`). The reason says
+until when the run waits, in UTC. No command of looms takes such a run up by
+itself: run the resume when the time has come.
+
+| `looms workflow resume` on a run that waits | What it does |
+|---|---|
+| No decision flag, and the time has passed | The run goes on |
+| No decision flag, and the time has not come | Refused, with the time and how long it is until then. Exit status 1. The checkpoint file and the stored record are not changed |
+| `--approve` | The run goes on now, also before the time |
+| `--reject` | The run ends |
+| `--revise` | Refused before anything is started: a wait has no answer to revise |
+
+The first command that the park prints is the one with no decision flag. For
+a park of any other reason, a resume with no decision flag is refused, as
+before. With `--wait-timers`, `looms workflow run` does not park at a wait
+state: it sleeps there until the time. `--timeout` still bounds the run, so a
+wait that is longer than the timeout fails the run, and no checkpoint is
+written. The rules of the wait state are in
+[State Machine Workflow Reference, "Wait States"](workflow-state-machine.md#wait-states).
 
 **A state machine's checkpoint is resumed once.** `looms workflow resume`
 refuses a state machine's checkpoint that is not the newest of its run, for

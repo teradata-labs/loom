@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 )
@@ -131,6 +132,21 @@ func (s specMap) integer(key string) (int32, error) {
 	}
 	if n, ok := wholeNumber(v); ok {
 		return int32Of(n), nil
+	}
+	return 0, specError(s.at(key), "must be an integer, got %s", describeYAML(v))
+}
+
+// integer64 reads a YAML integer as an int64; 0 when the key is not there.
+// It is integer for a key that the proto holds as an int64 (a wait state's
+// seconds): the value is not capped at the int32 range, so a number above
+// the key's own bound reaches the check that names that bound.
+func (s specMap) integer64(key string) (int64, error) {
+	v, ok := s.value(key)
+	if !ok {
+		return 0, nil
+	}
+	if n, ok := wholeNumber(v); ok {
+		return n, nil
 	}
 	return 0, specError(s.at(key), "must be an integer, got %s", describeYAML(v))
 }
@@ -249,9 +265,10 @@ func describeYAML(v interface{}) string {
 var (
 	machineKeys = []string{"type", "entry_state", "states", "max_transitions", "max_cost_usd", "dir", "agent_dir",
 		"logic_seat", "loopback_states", "bubble_signals", "signal_fields"}
-	stateKeys = []string{"agent", "tool", "delegate", "terminal", "route", "vocab", "hitl_gate"}
+	stateKeys = []string{"agent", "tool", "delegate", "wait", "terminal", "route", "vocab", "hitl_gate"}
 	agentKeys = []string{"agent_id", "instructions", "session_key_suffix", "fork_of"}
 	toolKeys  = []string{"name", "params", "args", "output_var", "route_on"}
+	waitKeys  = []string{waitSecondsKey, waitUntilKey, waitFromVarKey}
 	// edgeToolKeys are the keys of a hook and of a next_tool. bodyOnlyToolKeys
 	// are the keys of a state's tool that an edge's tool does not have: the
 	// loader reads them on an edge so that ValidateStateMachine refuses them
@@ -283,8 +300,9 @@ type ChildLoader func(spec map[string]interface{}) (*loomv1.WorkflowPattern, err
 // an authoring mistake and should cost nothing to find. The loader refuses
 // what only the YAML can show: a key it does not read, a value of the wrong
 // type, a state with two bodies, an edge with both a destination and a tool,
-// a delegate that names no workflow, and a signal_fields entry for a signal
-// that no agent state can end with. Everything else the definition shows is
+// a delegate that names no workflow, a wait whose key is written with an
+// empty value, and a signal_fields entry for a signal that no agent state
+// can end with. Everything else the definition shows is
 // ValidateStateMachine's, which the engine also calls.
 //
 // other reads a child of another type written into a delegate state. A child
@@ -498,6 +516,18 @@ func (l loader) convertMachineState(name string, raw specMap) (*loomv1.WorkflowS
 		}
 		st.Body = &loomv1.WorkflowState_Delegate{Delegate: body}
 	}
+	wait, ok, err := raw.object("wait")
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		bodies++
+		body, err := parseWaitState(wait)
+		if err != nil {
+			return nil, err
+		}
+		st.Body = &loomv1.WorkflowState_Wait{Wait: body}
+	}
 	// The message cannot hold two bodies, so the loader refuses them. A
 	// state with no body that is not terminal is refused by
 	// ValidateStateMachine.
@@ -602,6 +632,54 @@ func (l loader) convertDelegateState(name string, raw specMap) (*loomv1.Delegate
 		}
 	}
 	return body, nil
+}
+
+// parseWaitState reads a wait body: `seconds`, `until` or `from_var`. Which
+// of them a wait state may set, and what each may hold, is
+// ValidateStateMachine's (checkWait). The loader refuses here what the
+// message has no way to hold: a key that is written with the value the
+// message reads as "not set" (`seconds: 0`, `until: ""`, `from_var: ""`).
+// Left to the check, such a wait would be refused for having none of the
+// three, or would pass with the key ignored beside another one.
+func parseWaitState(raw specMap) (*loomv1.WaitState, error) {
+	if err := raw.only(waitKeys...); err != nil {
+		return nil, err
+	}
+	body := &loomv1.WaitState{}
+	var err error
+	if body.Seconds, err = raw.integer64(waitSecondsKey); err != nil {
+		return nil, err
+	}
+	if _, given := raw.value(waitSecondsKey); given && body.Seconds == 0 {
+		return nil, specError(raw.at(waitSecondsKey), "must be from 1 to %d (MaxWaitSeconds, ten years of 365 days), got 0", MaxWaitSeconds)
+	}
+	// A time that is not in quotes is a YAML timestamp, and not a string.
+	// YAML takes more forms than RFC 3339 has (a date alone, a space for
+	// the T), so it is not turned back into text: the refusal says to quote
+	// it.
+	if v, _ := raw.value(waitUntilKey); isYAMLTime(v) {
+		return nil, specError(raw.at(waitUntilKey), "must be a time in RFC 3339 written in quotes, for example \"2027-01-31T09:00:00Z\"; without quotes YAML reads it as a date and not as text")
+	}
+	if body.Until, err = raw.str(waitUntilKey); err != nil {
+		return nil, err
+	}
+	if _, given := raw.value(waitUntilKey); given && body.Until == "" {
+		return nil, specError(raw.at(waitUntilKey), "must be a time in RFC 3339, for example 2027-01-31T09:00:00Z; it is empty")
+	}
+	if body.FromVar, err = raw.str(waitFromVarKey); err != nil {
+		return nil, err
+	}
+	if _, given := raw.value(waitFromVarKey); given && body.FromVar == "" {
+		return nil, specError(raw.at(waitFromVarKey), "must name a run variable; it is empty")
+	}
+	return body, nil
+}
+
+// isYAMLTime reports whether v is a value that YAML read as a timestamp: a
+// date or a time written with no quotes.
+func isYAMLTime(v interface{}) bool {
+	_, ok := v.(time.Time)
+	return ok
 }
 
 // convertMachineGate reads a state's hitl_gate. It checks the keys and their

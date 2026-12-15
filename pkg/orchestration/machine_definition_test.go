@@ -220,6 +220,94 @@ var definitionDefects = []struct {
 			"FIN": {Terminal: true}}},
 		want: `state "DEV" delegated workflow: `,
 	},
+	{
+		name: "a wait state with none of its three fields",
+		yaml: `  entry_state: DO
+  states:
+    DO: {wait: {}, route: {done: FIN}}
+    FIN: {terminal: true}
+`,
+		machine: &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO": {Body: &loomv1.WorkflowState_Wait{Wait: &loomv1.WaitState{}}, Route: map[string]*loomv1.Transition{"done": to("FIN")}}, "FIN": {Terminal: true}}},
+		want: `state "DO" wait: needs one of seconds, until and from_var; it has none`,
+	},
+	{
+		name: "a wait state with two of its three fields",
+		yaml: `  entry_state: DO
+  states:
+    DO: {wait: {seconds: 60, from_var: delay}, route: {done: FIN}}
+    FIN: {terminal: true}
+`,
+		machine: &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO": {Body: &loomv1.WorkflowState_Wait{Wait: &loomv1.WaitState{Seconds: 60, FromVar: "delay"}}, Route: map[string]*loomv1.Transition{"done": to("FIN")}}, "FIN": {Terminal: true}}},
+		want: `state "DO" wait: takes one of seconds, until and from_var; it has seconds and from_var`,
+	},
+	{
+		name: "a wait state whose seconds are above the bound",
+		yaml: `  entry_state: DO
+  states:
+    DO: {wait: {seconds: 315360001}, route: {done: FIN}}
+    FIN: {terminal: true}
+`,
+		machine: &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO": {Body: &loomv1.WorkflowState_Wait{Wait: &loomv1.WaitState{Seconds: 315360001}}, Route: map[string]*loomv1.Transition{"done": to("FIN")}}, "FIN": {Terminal: true}}},
+		want: `state "DO" wait.seconds: must be from 1 to 315360000 (MaxWaitSeconds, ten years of 365 days), got 315360001`,
+	},
+	{
+		name: "a wait state whose until is not a time",
+		yaml: `  entry_state: DO
+  states:
+    DO: {wait: {until: "next week"}, route: {done: FIN}}
+    FIN: {terminal: true}
+`,
+		machine: &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO": {Body: &loomv1.WorkflowState_Wait{Wait: &loomv1.WaitState{Until: "next week"}}, Route: map[string]*loomv1.Transition{"done": to("FIN")}}, "FIN": {Terminal: true}}},
+		want: `state "DO" wait.until: must be a time in RFC 3339, for example 2027-01-31T09:00:00Z; got "next week"`,
+	},
+	{
+		name: "a wait state whose from_var is blank",
+		yaml: `  entry_state: DO
+  states:
+    DO: {wait: {from_var: "  "}, route: {done: FIN}}
+    FIN: {terminal: true}
+`,
+		machine: &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO": {Body: &loomv1.WorkflowState_Wait{Wait: &loomv1.WaitState{FromVar: "  "}}, Route: map[string]*loomv1.Transition{"done": to("FIN")}}, "FIN": {Terminal: true}}},
+		want: `state "DO" wait.from_var: must name a run variable; it is blank`,
+	},
+	{
+		name: "a wait state with a gate",
+		yaml: `  entry_state: DO
+  states:
+    DO: {wait: {seconds: 60}, route: {done: FIN}, hitl_gate: {prompt_template: go on}}
+    FIN: {terminal: true}
+`,
+		machine: &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO": {Body: &loomv1.WorkflowState_Wait{Wait: &loomv1.WaitState{Seconds: 60}}, Route: map[string]*loomv1.Transition{"done": to("FIN")}, HitlGate: &loomv1.HITLGate{PromptTemplate: "go on"}}, "FIN": {Terminal: true}}},
+		want: `state "DO" is a wait state and has a hitl_gate; a wait state takes no gate`,
+	},
+	{
+		name: "a wait state with a route other than done",
+		yaml: `  entry_state: DO
+  states:
+    DO: {wait: {seconds: 60}, route: {done: FIN, late: FIN}}
+    FIN: {terminal: true}
+`,
+		machine: &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO": {Body: &loomv1.WorkflowState_Wait{Wait: &loomv1.WaitState{Seconds: 60}}, Route: map[string]*loomv1.Transition{"done": to("FIN"), "late": to("FIN")}}, "FIN": {Terminal: true}}},
+		want: `state "DO" route.late: a wait state routes "done" and no other word`,
+	},
+	{
+		name: "a wait state with no done route",
+		yaml: `  entry_state: DO
+  states:
+    DO: {wait: {seconds: 60}, route: {}}
+    FIN: {terminal: true}
+`,
+		machine: &loomv1.StateMachinePattern{EntryState: "DO", States: map[string]*loomv1.WorkflowState{
+			"DO": {Body: &loomv1.WorkflowState_Wait{Wait: &loomv1.WaitState{Seconds: 60}}, Route: map[string]*loomv1.Transition{}}, "FIN": {Terminal: true}}},
+		want: `state "DO" route: a wait state needs the route "done"`,
+	},
 }
 
 // TestADefinitionDefectIsRefusedAtLoadAndByTheEngine: a machine whose

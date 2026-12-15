@@ -749,6 +749,8 @@ func (t *TaskTrackedOrchestrator) createStateMachineTasks(ctx context.Context, b
 			if meta["delegates_to"] == "" {
 				meta["delegates_to"] = GetPatternType(st.GetDelegate().GetWorkflow())
 			}
+		case st.GetWait() != nil:
+			kind = "wait"
 		}
 		if name == sm.GetEntryState() {
 			meta["entry"] = "true"

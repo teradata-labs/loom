@@ -28,8 +28,9 @@ import (
 
 // goodMachine is a state-machine spec with no defect, with every key the
 // loader reads: an agent state, a tool state, a delegate state that names its
-// child and one that holds it, a gate, a manager, a signal_fields entry that
-// an agent state can end with, and each form of an edge.
+// child and one that holds it, a wait state, a gate, a manager, a
+// signal_fields entry that an agent state can end with, and each form of an
+// edge.
 const goodMachine = `type: state-machine
 entry_state: DO
 logic_seat: LEAD
@@ -74,6 +75,9 @@ states:
           A: {agent: {agent_id: worker}, route: {done: DONE}}
           DONE: {terminal: true}
           FAILED: {terminal: true}
+    route: {done: REST}
+  REST:
+    wait: {seconds: 172800}
     route: {done: FIN}
   LEAD:
     agent: {agent_id: lead}
@@ -113,7 +117,7 @@ func TestCheckAndLoadRefuseTheSameSpec(t *testing.T) {
 		{
 			name: "an unknown key in a state",
 			spec: "type: state-machine\nentry_state: DO\nstates:\n  DO: {agent: {agent_id: worker}, rout: {done: FIN}}\n  FIN: {terminal: true}\n",
-			want: "invalid workflow structure: spec.states.DO.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab",
+			want: "invalid workflow structure: spec.states.DO.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait",
 		},
 		{
 			name: "pattern in place of type",
@@ -167,7 +171,7 @@ func TestCheckAndLoadRefuseTheSameSpec(t *testing.T) {
 		{
 			name: "an unknown key in a child machine written into a state",
 			spec: "type: state-machine\nentry_state: RUN\nstates:\n  RUN:\n    delegate:\n      workflow:\n        type: state-machine\n        entry_state: A\n        states:\n          A: {terminal: true, rout: {x: A}}\n    route: {done: FIN}\n  FIN: {terminal: true}\n",
-			want: `state "RUN" delegated workflow: invalid workflow structure: spec.states.RUN.delegate.workflow.states.A.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab`,
+			want: `state "RUN" delegated workflow: invalid workflow structure: spec.states.RUN.delegate.workflow.states.A.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait`,
 		},
 		{
 			name:        "a defect of a child machine written into a state",
@@ -407,6 +411,10 @@ func TestCheckAndLoadAcceptAGoodMachine(t *testing.T) {
 	child := sm.GetStates()["ONE"].GetDelegate().GetWorkflow().GetStateMachine()
 	require.NotNil(t, child, "a child machine written into a state is read by this loader")
 	assert.Equal(t, "A", child.GetEntryState(), "the child's entry_state")
+
+	rest := sm.GetStates()["REST"]
+	assert.Equal(t, int64(172800), rest.GetWait().GetSeconds(), "a wait state's seconds")
+	assert.Equal(t, "FIN", rest.GetRoute()[WaitDoneRoute].GetNextState(), "a wait state's route")
 	assert.Empty(t, sm.GetStates()["DO"].GetRoute()[EscalateSignal].GetNextState(),
 		"the loader must not write the manager's routes into the spec: the engine seats a machine when it takes it up")
 }
@@ -535,7 +543,7 @@ func TestASpecWithTwoDefectsIsRefusedForTheSameOne(t *testing.T) {
 		{
 			name: "a defect in each of four states",
 			spec: "type: state-machine\nentry_state: A\nstates:\n  D: {terminal: true, rout: {}}\n  C: {terminal: true, rout: {}}\n  B: {terminal: true, rout: {}}\n  A: {terminal: true, rout: {}}\n",
-			want: "invalid workflow structure: spec.states.A.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab",
+			want: "invalid workflow structure: spec.states.A.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait",
 		},
 		{
 			name: "a defect in each of four edges",
@@ -611,6 +619,9 @@ func FuzzCheckStateMachineSpec(f *testing.F) {
 	f.Add("entry_state: A\nstates:\n  A: {tool: {name: q, params: {a: b}, args: {$var: x, when: 2026-01-31, r: .nan}}, route: {error: B}}\n  B: {terminal: true}\n")
 	f.Add("entry_state: A\nstates:\n  A: {tool: {name: q, output_var: __x}, route: {ok: {next_state: B, hook: {name: h, output_var: \"\"}}}}\n  B: {terminal: true}\n")
 	f.Add("entry_state: A\nstates:\n  A: {tool: {name: q, route_on: status}, route: {ok: B, hitl: {next_state: B, hook: {name: h, route_on: signal}}}}\n  B: {terminal: true}\n")
+	f.Add("entry_state: A\nstates:\n  A: {wait: {seconds: 172800}, route: {done: B}}\n  B: {wait: {from_var: delay}, route: {done: C}}\n  C: {wait: {until: \"2027-01-31T09:00:00Z\"}, route: {done: D}}\n  D: {terminal: true}\n")
+	f.Add("entry_state: A\nstates:\n  A: {wait: {until: \"2027-01-31T09:00:00Z\", from_var: delay, seconds: 0}, hitl_gate: {}, vocab: [done], route: {done: B, late: B}}\n  B: {wait: {until: 2027-01-31, seconds: 1e+30}, terminal: true}\n")
+	f.Add("entry_state: A\nstates:\n  A: {wait: {from_var: \" \"}, tool: {name: q}, route: {done: B}}\n  B: {wait: 7}\n  C: {wait: {seconds: -1, second: 2}}\n")
 	f.Fuzz(func(t *testing.T, text string) {
 		var spec map[string]interface{}
 		if err := yaml.Unmarshal([]byte(text), &spec); err != nil {

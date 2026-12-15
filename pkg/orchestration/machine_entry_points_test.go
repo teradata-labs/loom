@@ -100,7 +100,7 @@ func TestEveryEntryPointRefusesTheSameStateMachine(t *testing.T) {
     DO: {agent: {agent_id: worker}, rout: {done: FIN}}
     FIN: {terminal: true}
 `,
-			core: "spec.states.DO.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab",
+			core: "spec.states.DO.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait",
 		},
 		{
 			name: "a value of the wrong type",

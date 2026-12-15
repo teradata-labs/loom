@@ -66,6 +66,9 @@ var (
 	resumeWorkflowID  string
 	workflowUser      string
 	workflowTrustFlag bool
+	// workflowWaitTimers is --wait-timers of run and of resume: the command
+	// sleeps through a state machine's wait states.
+	workflowWaitTimers bool
 )
 
 // workflowCmd represents the workflow command
@@ -141,6 +144,14 @@ Flags:
   --dry-run   Validate workflow without executing
   --timeout   Execution timeout in seconds (default: 3600)
   --trust     Run a file in the saved-workflows folder as your own
+  --wait-timers  Sleep through a state machine's wait states
+
+A state machine's wait state (wait) waits for a time. Without --wait-timers
+the run parks there: the command prints until when the run waits and the
+command that resumes it, and ends. No command of looms takes such a run up by
+itself. With --wait-timers the command sleeps in the wait state until its
+time and goes on; --timeout bounds the run as it does every run, and a run
+that the timeout ends during a wait fails and keeps no checkpoint.
 
 Only the file named here is trusted: its tool states use the tools of its
 agents as configured. A file in the saved-workflows folder
@@ -179,10 +190,24 @@ gated output, then resume with exactly one decision flag:
   --reject             end the workflow without executing later stages
 
 A state machine also parks on a cost ceiling, a transition bound, a signal
-that nothing routes, a step that could not run, and a child run that parked.
-'looms workflow run' prints the state, the reason and the commands that take
-the run up, each with what it does for that reason. The decisions for each
-reason are in docs/reference/workflow-state-machine.md ("Resume").
+that nothing routes, a step that could not run, a wait for a time, and a
+child run that parked. 'looms workflow run' prints the state, the reason and
+the commands that take the run up, each with what it does for that reason.
+The decisions for each reason are in docs/reference/workflow-state-machine.md
+("Resume").
+
+A state machine that parked at a wait state (wait) is the one run that is
+resumed with no decision flag:
+
+  (no flag)   go on when the time has passed; before that the command
+              refuses, says when the run may go on, and changes nothing
+  --approve   go on now, also before the time
+  --reject    end the run
+  --revise    refused: a wait has no answer to revise
+
+With --wait-timers a resumed run sleeps through the wait states it enters
+after that, as 'looms workflow run --wait-timers' does. The flag does not
+change the rules above for the wait the run is parked at.
 
 For a pipeline or an iterative workflow, the workflow file must be IDENTICAL
 to the one the run started with: the checkpoint records a fingerprint of the
@@ -265,16 +290,18 @@ func init() {
 	runCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the HITL gate checkpoint to this file on suspension (default: <workflow>.checkpoint.pb; also disables interactive gate prompts)")
 	runCmd.Flags().StringVar(&workflowUser, "user", "", workflowUserFlagHelp)
 	runCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
+	runCmd.Flags().BoolVar(&workflowWaitTimers, "wait-timers", false, workflowWaitTimersFlagHelp)
 
 	// Flags for resume command
-	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue; for a state machine that parked, take the run up")
+	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue; for a state machine that parked, take the run up (at a wait state: go on now, also before the time)")
 	resumeCmd.Flags().BoolVar(&resumeReject, "reject", false, "Reject the pending gate, or the parked run, and end the workflow")
-	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback; for a state machine that parked, run the state again with it")
+	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback; for a state machine that parked, run the state again with it (refused at a wait state)")
 	resumeCmd.Flags().StringVar(&resumeWorkflowID, "workflow-id", "", "Resume the checkpoint stored under this workflow ID in the storage backend, instead of a checkpoint file")
 	resumeCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds")
 	resumeCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the next HITL gate checkpoint to this file if the run suspends again")
 	resumeCmd.Flags().StringVar(&workflowUser, "user", "", workflowUserFlagHelp)
 	resumeCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
+	resumeCmd.Flags().BoolVar(&workflowWaitTimers, "wait-timers", false, workflowWaitTimersFlagHelp)
 
 	// Flags for list command
 	listCmd.Flags().StringVarP(&workflowDir, "dir", "d", "", "Directory to search (default: auto-detect)")
@@ -553,9 +580,11 @@ func resumeWorkflow(workflowPath, checkpointFile string) error {
 
 // resume is `looms workflow resume` once its flags and its workflow file are
 // read: it loads the checkpoint, applies decision to it and prints the
-// outcome. resumeWorkflow calls it, and runResume ends the process with
-// status 1 on an error. A test calls it on a runtime that has a scripted
-// model (newLLM).
+// outcome. A nil decision is a command with no decision flag: a run that
+// waits for a time goes on when its time has passed, and every other resume
+// is refused (resumeDecisionFor). resumeWorkflow calls it, and runResume
+// ends the process with status 1 on an error. A test calls it on a runtime
+// that has a scripted model (newLLM).
 //
 // The checkpoint comes from checkpointFile or, when workflowID is set, from
 // the storage backend (validateResumeSource has checked that one of the two
@@ -592,9 +621,21 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 		return err
 	}
 
+	// A run that waits for a time goes on with no decision flag when its
+	// time has passed, and is refused before that. The refusal comes before
+	// anything is printed or started, and changes nothing.
+	now := time.Now()
+	decision, err = resumeDecisionFor(ckpt, decision, now)
+	if err != nil {
+		return err
+	}
+
 	fmt.Printf("📄 Resuming workflow: %s\n", workflowPath)
 	printPatternSummary(pattern)
 	fmt.Println(resumeNotice(ckpt, decision.Action))
+	if wait, waits := orchestration.TimerParkOf(ckpt); waits {
+		fmt.Println(waitResumeNotice(wait, decision.Action, now))
+	}
 
 	if decision.Action == loomv1.GateAction_GATE_ACTION_REJECT {
 		finishStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
@@ -627,8 +668,16 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	return handleWorkflowOutcome(rt, workflowPath, result, err, time.Since(startTime))
 }
 
-// buildResumeDecision maps the resume flags to a GateDecision, requiring
-// exactly one of --approve / --revise / --reject.
+// errOneResumeDecision is the refusal of a resume that was given no decision
+// flag, or more than one.
+var errOneResumeDecision = errors.New("exactly one of --approve, --revise \"feedback\", or --reject is required")
+
+// buildResumeDecision maps the resume flags to a GateDecision. More than one
+// of --approve / --revise / --reject is refused here. None of them gives a
+// nil decision and no error: which park takes a resume with no decision is
+// known only when the checkpoint is read, and resumeDecisionFor settles it
+// then (a run that waits for a time; every other park is refused with
+// errOneResumeDecision).
 func buildResumeDecision() (*loomv1.GateDecision, error) {
 	set := 0
 	if resumeApprove {
@@ -640,8 +689,11 @@ func buildResumeDecision() (*loomv1.GateDecision, error) {
 	if resumeRevise != "" {
 		set++
 	}
-	if set != 1 {
-		return nil, fmt.Errorf("exactly one of --approve, --revise \"feedback\", or --reject is required")
+	if set > 1 {
+		return nil, errOneResumeDecision
+	}
+	if set == 0 {
+		return nil, nil
 	}
 	switch {
 	case resumeApprove:
@@ -685,6 +737,10 @@ func handleWorkflowOutcome(rt *workflowRuntime, workflowPath string, result *loo
 
 // workflowTrustFlagHelp is the --trust help text shared by run and resume.
 const workflowTrustFlagHelp = "Run the workflow file as your own even though it is in the saved-workflows folder ($LOOM_DATA_DIR/workflows), which a remote caller can write. A saved workflow that a delegate state names is never trusted"
+
+// workflowWaitTimersFlagHelp is the --wait-timers help text shared by run and
+// resume.
+const workflowWaitTimersFlagHelp = "Sleep in the command through a state machine's wait states until their time, bounded by --timeout, instead of parking the run at each. A run that ends during such a sleep keeps no checkpoint"
 
 // workflowUserFlagHelp is the --user help text shared by run and resume.
 const workflowUserFlagHelp = "Tenant user ID that owns the workflow checkpoint in the storage backend (postgres: required for run and for resume --workflow-id; a resume from a checkpoint file uses the tenant the file records)"
@@ -1531,6 +1587,9 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		SharedMemory: sharedMemory,
 		LLMSemaphore: llmSemaphore,
 		HITLHandler:  hitlHandler,
+		// --wait-timers: the walk sleeps in a wait state until its time. The
+		// run's context, which --timeout bounds, ends the sleep.
+		WaitInProcess: workflowWaitTimers,
 		// A delegate state that names a workflow finds it among the saved
 		// workflows, as ExecuteWorkflow's workflow_ref does in looms serve.
 		WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),
