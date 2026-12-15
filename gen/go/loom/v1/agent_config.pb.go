@@ -1475,8 +1475,23 @@ type GraphMemoryConfig struct {
 	// tools that return text an untrusted party wrote.
 	// See docs/reference/security-model.md.
 	FleetLessonSharing bool `protobuf:"varint,15,opt,name=fleet_lesson_sharing,json=fleetLessonSharing,proto3" json:"fleet_lesson_sharing,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Share verified lessons among everyone using the agent. Opt-in.
+	// Graph memory is scoped per user. When false (default), lessons follow the
+	// same rule: a lesson mined in one user's session is stored under that
+	// user and recalled only in that user's sessions. When true, the agent
+	// stores and recalls lessons as "default-user", so a lesson mined in one
+	// user's session is recalled, and credited, in every user's sessions of the
+	// agent (of every agent, with fleet_lesson_sharing). Personal entities and
+	// memories stay per user either way. A deployment that sends no user ID is
+	// already "default-user", so this changes nothing for it.
+	//
+	// SECURITY: a lesson can quote one user's SQL, table names or values, and
+	// it is shown to the other users' model as trusted guidance. Do not enable
+	// this where users must not see each other's data (several customers on
+	// one server). See docs/reference/security-model.md.
+	ShareLessonsAcrossUsers bool `protobuf:"varint,16,opt,name=share_lessons_across_users,json=shareLessonsAcrossUsers,proto3" json:"share_lessons_across_users,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *GraphMemoryConfig) Reset() {
@@ -1610,6 +1625,13 @@ func (x *GraphMemoryConfig) GetExtractionWindowMessages() int32 {
 func (x *GraphMemoryConfig) GetFleetLessonSharing() bool {
 	if x != nil {
 		return x.FleetLessonSharing
+	}
+	return false
+}
+
+func (x *GraphMemoryConfig) GetShareLessonsAcrossUsers() bool {
+	if x != nil {
+		return x.ShareLessonsAcrossUsers
 	}
 	return false
 }
@@ -2694,7 +2716,7 @@ const file_loom_v1_agent_config_proto_rawDesc = "" +
 	"\x10max_tool_results\x18\a \x01(\x05R\x0emaxToolResults\x12=\n" +
 	"\fgraph_memory\x18\b \x01(\v2\x1a.loom.v1.GraphMemoryConfigR\vgraphMemory\x127\n" +
 	"\n" +
-	"task_board\x18\t \x01(\v2\x18.loom.v1.TaskBoardConfigR\ttaskBoard\"\xf9\x05\n" +
+	"task_board\x18\t \x01(\v2\x18.loom.v1.TaskBoardConfigR\ttaskBoard\"\xb6\x06\n" +
 	"\x11GraphMemoryConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x124\n" +
 	"\x16context_budget_percent\x18\x02 \x01(\x05R\x14contextBudgetPercent\x12,\n" +
@@ -2712,7 +2734,8 @@ const file_loom_v1_agent_config_proto_rawDesc = "" +
 	"\x1fconversation_extraction_cadence\x18\f \x01(\x05R\x1dconversationExtractionCadence\x12<\n" +
 	"\x1aextraction_timeout_seconds\x18\r \x01(\x05R\x18extractionTimeoutSeconds\x12<\n" +
 	"\x1aextraction_window_messages\x18\x0e \x01(\x05R\x18extractionWindowMessages\x120\n" +
-	"\x14fleet_lesson_sharing\x18\x0f \x01(\bR\x12fleetLessonSharing\"\xd8\x02\n" +
+	"\x14fleet_lesson_sharing\x18\x0f \x01(\bR\x12fleetLessonSharing\x12;\n" +
+	"\x1ashare_lessons_across_users\x18\x10 \x01(\bR\x17shareLessonsAcrossUsers\"\xd8\x02\n" +
 	"\x0fTaskBoardConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12%\n" +
 	"\x0eauto_decompose\x18\x02 \x01(\bR\rautoDecompose\x12\x1b\n" +
