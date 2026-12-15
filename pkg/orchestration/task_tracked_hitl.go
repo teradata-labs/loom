@@ -54,6 +54,24 @@ import (
 // run waits at a review.
 const awaitingReviewNote = "Waiting for your review"
 
+// awaitingAnswerNote is the same for a run whose stage's agent asked a person
+// a question (AgentQuestionRequestType) instead of reaching a review gate.
+const awaitingAnswerNote = "Waiting for your answer"
+
+// isWaitNote reports whether notes is one of the notes left while a run waits
+// on a person.
+func isWaitNote(notes string) bool {
+	return notes == awaitingReviewNote || notes == awaitingAnswerNote
+}
+
+// waitNoteFor picks the note a suspended run carries.
+func waitNoteFor(ckpt *loomv1.WorkflowCheckpoint) string {
+	if IsAgentQuestionCheckpoint(ckpt) {
+		return awaitingAnswerNote
+	}
+	return awaitingReviewNote
+}
+
 // stageParentKey carries the root task id to createStage while a board is built.
 type stageParentKey struct{}
 
@@ -150,7 +168,10 @@ func (t *TaskTrackedOrchestrator) settleRun(
 
 // setRootWaiting moves the run's root between waiting on a person (BLOCKED,
 // noted) and working (IN_PROGRESS).
-func (t *TaskTrackedOrchestrator) setRootWaiting(ctx context.Context, boardID string, waiting bool) {
+//
+// waitNote is the note left while waiting (awaitingReviewNote or
+// awaitingAnswerNote); either one is cleared when the run works again.
+func (t *TaskTrackedOrchestrator) setRootWaiting(ctx context.Context, boardID string, waiting bool, waitNote string) {
 	root := t.findRootTask(ctx, boardID)
 	if root == nil || task.IsTerminal(root.Status) {
 		return
@@ -159,8 +180,8 @@ func (t *TaskTrackedOrchestrator) setRootWaiting(ctx context.Context, boardID st
 	notes := root.Notes
 	if waiting {
 		want = loomv1.TaskStatus_TASK_STATUS_BLOCKED
-		notes = awaitingReviewNote
-	} else if notes == awaitingReviewNote {
+		notes = waitNote
+	} else if isWaitNote(notes) {
 		// The person answered: the note would outlive the wait otherwise, and
 		// a finished run read "Waiting for your review".
 		notes = ""
@@ -272,7 +293,8 @@ func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID 
 	if ckpt == nil {
 		return
 	}
-	t.setRootWaiting(ctx, boardID, true)
+	waitNote := waitNoteFor(ckpt)
+	t.setRootWaiting(ctx, boardID, true, waitNote)
 	if len(stageTasks) == 0 {
 		return
 	}
@@ -285,14 +307,17 @@ func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID 
 	// asked for the revision included. Recording those closed a stage that has
 	// not re-run as DONE with stale output, and when it was the last open stage
 	// the root auto-closed DONE while the run still waited for review. A gate's
-	// stage has finished, and its result is held back until the review.
+	// stage has finished, and its result is held back until the review; an
+	// asking stage has no result of its own (matching it by agent id alone
+	// would also drop an earlier stage run by the same agent).
+	question := IsAgentQuestionCheckpoint(ckpt)
 	completed := len(ckpt.GetStageSnapshots())
 	finished := make([]*loomv1.AgentResult, 0, len(ckpt.GetAllResults()))
 	for _, res := range ckpt.GetAllResults() {
 		if idx, ok := resultStageIndex(res); ok && idx >= completed {
 			continue
 		}
-		if gatedResult(res, gate) {
+		if !question && gatedResult(res, gate) {
 			continue
 		}
 		finished = append(finished, res)
@@ -307,7 +332,18 @@ func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID 
 	// The gated stage reads IN_PROGRESS: it ran, its output is waiting on the
 	// reviewer, and the root already says so. Only the root reads BLOCKED.
 	// Claimed here because only the stages ready at the start of a run are
-	// claimed then, so a later gated stage is still OPEN.
+	// claimed then, so a later gated stage is still OPEN. Read again first:
+	// the row in stageTasks predates recordResults, and writing its note back
+	// from that copy would restore whatever status it had then.
+	if row != nil {
+		fresh, err := t.manager.GetTask(ctx, row.ID)
+		if err != nil || fresh == nil {
+			t.logger.Warn("task tracking: could not re-read the stage waiting on a person",
+				zap.String("task_id", row.ID), zap.Error(err))
+			return
+		}
+		row = fresh
+	}
 	if row != nil && !task.IsTerminal(row.Status) {
 		if row.Status == loomv1.TaskStatus_TASK_STATUS_OPEN {
 			if claimed, err := t.manager.ClaimTask(ctx, row.ID, "workflow:"+ckpt.GetPatternType(), "workflow-executor"); err == nil && claimed != nil {
@@ -317,7 +353,7 @@ func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID 
 					zap.String("task_id", row.ID), zap.Error(err))
 			}
 		}
-		row.Notes = awaitingReviewNote
+		row.Notes = waitNote
 		if _, err := t.manager.UpdateTask(ctx, row, nil); err != nil {
 			t.logger.Warn("task tracking: could not note the review on the gated stage",
 				zap.String("task_id", row.ID), zap.Error(err))
@@ -325,24 +361,25 @@ func (t *TaskTrackedOrchestrator) recordSuspension(ctx context.Context, boardID 
 	}
 }
 
-// clearStaleWaitNotes removes the review note from every stage row other than
-// keep (the stage now under review, or nil). Each row is read again before the
+// clearStaleWaitNotes removes a wait note ("Waiting for your review" or
+// "Waiting for your answer") from every stage row other than keep (the stage
+// now waiting on a person, or nil). Each row is read again before the
 // write: the copies in stageTasks predate recordResults, and saving one back
 // would restore the status it had then. The row keeps its status: a stage the
 // rewind will run again stays claimed by the run, so it is not offered as
 // ready work while the run waits.
 func (t *TaskTrackedOrchestrator) clearStaleWaitNotes(ctx context.Context, stageTasks []*task.Task, keep *task.Task) {
 	for _, tk := range stageTasks {
-		if !isStageTask(tk) || tk.Notes != awaitingReviewNote || (keep != nil && tk.ID == keep.ID) {
+		if !isStageTask(tk) || !isWaitNote(tk.Notes) || (keep != nil && tk.ID == keep.ID) {
 			continue
 		}
 		fresh, err := t.manager.GetTask(ctx, tk.ID)
-		if err != nil || fresh == nil || fresh.Notes != awaitingReviewNote {
+		if err != nil || fresh == nil || !isWaitNote(fresh.Notes) {
 			continue
 		}
 		fresh.Notes = ""
 		if _, err := t.manager.UpdateTask(ctx, fresh, nil); err != nil {
-			t.logger.Warn("task tracking: could not clear the review note on a stage no longer under review",
+			t.logger.Warn("task tracking: could not clear the wait note on a stage no longer waiting",
 				zap.String("task_id", fresh.ID), zap.Error(err))
 		}
 	}
@@ -395,9 +432,11 @@ func (t *TaskTrackedOrchestrator) resume(
 	gate := ckpt.GetPendingGate()
 	if decision.GetAction() != loomv1.GateAction_GATE_ACTION_REJECT {
 		// The person answered; the run is working again.
-		t.setRootWaiting(ctx, boardID, false)
+		t.setRootWaiting(ctx, boardID, false, "")
 	}
-	if decision.GetAction() == loomv1.GateAction_GATE_ACTION_APPROVE {
+	// An answered question has no output to approve: the asking stage is about
+	// to run again, so it must not be recorded as done.
+	if decision.GetAction() == loomv1.GateAction_GATE_ACTION_APPROVE && !IsAgentQuestionCheckpoint(ckpt) {
 		// The reviewer accepted the gated stage's output: it is done, and the
 		// stage after it is the one about to run. After a revision the
 		// checkpoint holds every attempt; the last one is what was approved.

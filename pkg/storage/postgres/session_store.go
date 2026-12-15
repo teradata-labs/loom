@@ -314,6 +314,84 @@ func (s *SessionStore) ListSessions(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
+// ListSessionSummaries returns the caller's sessions, newest first, with
+// their details and message counts but not their messages: one query, so a
+// list costs the same however long the conversations are. A row LoadSession
+// could not read (a NULL where it scans a number or a time) is returned
+// with Err set, and the rest of the list still answers.
+func (s *SessionStore) ListSessionSummaries(ctx context.Context) ([]agent.SessionSummary, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "pg_session_store.list_session_summaries")
+	defer s.tracer.EndSpan(span)
+
+	var out []agent.SessionSummary
+	err := execInTx(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
+		userID := UserIDFromContext(ctx)
+		rows, err := tx.Query(ctx, `
+		SELECT s.id, s.name, s.agent_id, s.parent_session_id, s.context_json, s.created_at, s.updated_at,
+		       s.total_cost_usd, s.total_tokens,
+		       (SELECT COUNT(*) FROM messages m
+		        WHERE m.session_id = s.id AND m.user_id = $1 AND m.deleted_at IS NULL AND m.folded = FALSE)
+		FROM sessions s
+		WHERE s.user_id = $1 AND s.deleted_at IS NULL
+		ORDER BY s.updated_at DESC`, userID)
+		if err != nil {
+			span.RecordError(err)
+			return fmt.Errorf("failed to list sessions: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var (
+				id                             string
+				sessionName, agentID, parentID *string
+				contextJSON                    []byte
+				createdAt, updatedAt           *time.Time
+				totalCost                      *float64
+				totalTokens                    *int
+				messageCount                   int64
+			)
+			if err := rows.Scan(&id, &sessionName, &agentID, &parentID, &contextJSON, &createdAt, &updatedAt,
+				&totalCost, &totalTokens, &messageCount); err != nil {
+				span.RecordError(err)
+				return fmt.Errorf("failed to scan session: %w", err)
+			}
+			if createdAt == nil || updatedAt == nil || totalCost == nil || totalTokens == nil {
+				out = append(out, agent.SessionSummary{ID: id, Err: fmt.Errorf("failed to load session: a required column is NULL")})
+				continue
+			}
+			sess := &agent.Session{
+				ID:           id,
+				UserID:       userID,
+				CreatedAt:    *createdAt,
+				UpdatedAt:    *updatedAt,
+				TotalCostUSD: *totalCost,
+				TotalTokens:  *totalTokens,
+			}
+			if sessionName != nil {
+				sess.Name = *sessionName
+			}
+			if agentID != nil {
+				sess.AgentID = *agentID
+			}
+			if parentID != nil {
+				sess.ParentSessionID = *parentID
+			}
+			if len(contextJSON) > 0 {
+				var contextMap map[string]interface{}
+				if err := json.Unmarshal(contextJSON, &contextMap); err == nil {
+					sess.Context = contextMap
+				}
+			}
+			out = append(out, agent.SessionSummary{ID: id, Session: sess, MessageCount: int(messageCount)})
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DeleteSession soft-deletes a session by setting deleted_at.
 // Hard deletion happens via the purge_soft_deleted function after the grace period.
 // Cleanup hooks run after the transaction commits successfully.

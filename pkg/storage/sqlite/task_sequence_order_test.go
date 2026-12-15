@@ -146,17 +146,20 @@ func TestSequenceOrder_UnreadablePredecessorFailsClosed(t *testing.T) {
 	requireStorageRefusal(t, plain, err, second.ID)
 }
 
-// A failed dependency read holds only a task that can carry a sequence edge.
-// An ordinary task (the task_board tool, TaskService, the decomposer) claims
-// exactly as it did before sequence edges existed, even while the store cannot
-// read dependencies.
-func TestSequenceOrder_UnreadableDependenciesDoNotBlockOrdinaryClaims(t *testing.T) {
+// A failed dependency read refuses any claim: every BLOCKS edge orders its
+// dependent, which waits OPEN, so the order cannot be checked. It is reported as
+// the storage error, never ErrTaskNotReady. Once the store answers, the claim
+// goes through.
+func TestSequenceOrder_UnreadableDependenciesRefuseAnyClaim(t *testing.T) {
 	ctx := context.Background()
 	plain, store := seqRig(t)
 	lone := seqTask(t, plain, "", "no dependencies")
 
 	mgr := task.NewManager(&unreadableDepsStore{TaskStore: store}, nil, observability.NewNoOpTracer(), zaptest.NewLogger(t))
-	claimed, err := mgr.ClaimTask(ctx, lone.ID, "agent", "sess")
+	_, err := mgr.ClaimTask(ctx, lone.ID, "agent", "sess")
+	requireStorageRefusal(t, plain, err, lone.ID)
+
+	claimed, err := plain.ClaimTask(ctx, lone.ID, "agent", "sess")
 	require.NoError(t, err)
 	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, claimed.Status)
 }
@@ -220,26 +223,24 @@ func TestSequenceOrder_ClaimRefusedUntilThePredecessorFinishes(t *testing.T) {
 	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, claimed.Status)
 }
 
-// An ordinary BLOCKS edge (AddDependency) claims exactly as before: its
-// dependent is held by the BLOCKED status, and once someone moves it back to
-// OPEN on purpose the claim goes through even though the blocker is still
-// open, because the sequence guard does not apply to it.
-func TestSequenceOrder_OrdinaryBlocksEdgeClaimsAsBefore(t *testing.T) {
+// A sequence edge and an ordinary BLOCKS edge order a claim the same way: the
+// dependent stays OPEN and is refused (ErrTaskNotReady) until its blocker
+// finishes. The sequence mark only labels the edge.
+func TestSequenceOrder_OrdinaryEdgeOrdersLikeASequenceEdge(t *testing.T) {
 	ctx := context.Background()
 	mgr, _ := seqRig(t)
 	blocker, dependent := seqTask(t, mgr, "", "blocker"), seqTask(t, mgr, "", "dependent")
 	require.NoError(t, mgr.AddDependency(ctx, &task.TaskDependency{
 		FromTaskID: dependent.ID, ToTaskID: blocker.ID, Type: loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
 	}))
-	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_BLOCKED, seqStatus(t, mgr, dependent.ID))
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, seqStatus(t, mgr, dependent.ID), "an edge changes no status")
 
 	_, err := mgr.ClaimTask(ctx, dependent.ID, "agent", "sess")
-	require.Error(t, err, "a BLOCKED task is not claimable")
-	require.NotErrorIs(t, err, task.ErrTaskNotReady, "the refusal is the store's status check, as before")
+	require.ErrorIs(t, err, task.ErrTaskNotReady)
 
-	_, err = mgr.TransitionTask(ctx, dependent.ID, loomv1.TaskStatus_TASK_STATUS_OPEN)
+	_, err = mgr.CloseTask(ctx, blocker.ID, "done")
 	require.NoError(t, err)
 	claimed, err := mgr.ClaimTask(ctx, dependent.ID, "agent", "sess")
-	require.NoError(t, err, "an ordinary edge does not add a readiness check to the claim")
+	require.NoError(t, err)
 	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, claimed.Status)
 }

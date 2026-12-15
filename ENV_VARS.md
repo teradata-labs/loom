@@ -944,6 +944,17 @@ export OTEL_SERVICE_NAME=my-agent
 
 `looms serve` also reads the web-search keys from `LOOM_TOOLS_WEB_SEARCH_BRAVE_API_KEY`, `LOOM_TOOLS_WEB_SEARCH_TAVILY_API_KEY` and `LOOM_TOOLS_WEB_SEARCH_SERPAPI_KEY` (config keys `tools.web_search.brave_api_key`, `tools.web_search.tavily_api_key`, `tools.web_search.serpapi_key`; keyring keys `brave_search_api_key`, `tavily_api_key`, `serpapi_key`). The same precedence applies: an exported variable wins over the keyring. When one of them is set, `looms serve` exports it to the tool as `BRAVE_API_KEY`, `TAVILY_API_KEY` or `SERPAPI_KEY`, replacing any value already in that variable.
 
+### LOOM_WEB_SEARCH_ONLY_PROVIDER
+**Used in:** `pkg/shuttle/builtin/web_search.go`
+
+The one provider `web_search` may use: `brave`, `tavily`, `serpapi` or `duckduckgo`. When set, the `provider` and `api_key` the model passes are ignored, a Tavily key does not switch the search to Tavily, and a missing key suggests no other provider, so search words go only to the company named. An unknown name is refused (`INVALID_PROVIDER`). `looms serve` sets it from the config key `tools.web_search.only_provider`; a library embedding sets the variable itself. Unset (the default): the provider choice works as before.
+
+```yaml
+tools:
+  web_search:
+    only_provider: brave
+```
+
 ### TAVILY_API_KEY
 **Used in:** `pkg/shuttle/builtin/web_search.go`
 

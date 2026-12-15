@@ -250,8 +250,13 @@ jobs:
           # that own the lines, which a per-package profile cannot do. It is
           # named rather than ./test/..., which would also pull in the
           # loadtest scalability routes.
+          #
+          # -timeout is per test binary: pkg/agent alone takes ~9 minutes here
+          # under -race with cross-package coverage (548s on main at c2e66bce),
+          # so 10m failed it on timing alone. 20m keeps a real hang bounded,
+          # well inside the job's 40-minute limit.
           set -euo pipefail
-          go test -tags fts5 -race -v -timeout=10m \
+          go test -tags fts5 -race -v -timeout=20m \
             -coverprofile=coverage.out \
             -covermode=atomic \
             -coverpkg=./pkg/...,./internal/...,./cmd/... \
@@ -596,7 +601,7 @@ jobs:
           mv results-fixed.sarif results.sarif
 
       - name: Upload SARIF file
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         continue-on-error: true  # Don't fail the build if code scanning is not enabled
         with:
           sarif_file: results.sarif

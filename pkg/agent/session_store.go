@@ -1747,6 +1747,67 @@ func (s *SessionStore) ListSessions(ctx context.Context) ([]string, error) {
 	return sessionIDs, nil
 }
 
+// ListSessionSummaries returns the caller's sessions, newest first, with
+// their details and message counts but not their messages: one query, so a
+// list costs the same however long the conversations are. A row whose
+// context cannot be read is returned with Err set, as LoadSession fails for
+// it.
+func (s *SessionStore) ListSessionSummaries(ctx context.Context) ([]SessionSummary, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "session_store.list_session_summaries")
+	defer s.tracer.EndSpan(span)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	userID := storeUserID(ctx)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT s.id, s.name, s.agent_id, s.parent_session_id, s.context_json, s.created_at, s.updated_at,
+		       s.total_cost_usd, s.total_tokens, COALESCE(s.incarnation, 0),
+		       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.folded = 0)
+		FROM sessions s
+		WHERE s.user_id = ?
+		ORDER BY s.updated_at DESC`, userID)
+	if err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("failed to query sessions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []SessionSummary
+	for rows.Next() {
+		var (
+			session                        Session
+			sessionName, agentID, parentID sql.NullString
+			contextJSON                    string
+			createdAt, updatedAt           int64
+			messageCount                   int
+		)
+		if err := rows.Scan(&session.ID, &sessionName, &agentID, &parentID, &contextJSON, &createdAt, &updatedAt,
+			&session.TotalCostUSD, &session.TotalTokens, &session.Incarnation, &messageCount); err != nil {
+			span.RecordError(err)
+			return nil, fmt.Errorf("failed to scan session: %w", err)
+		}
+		if err := json.Unmarshal([]byte(contextJSON), &session.Context); err != nil {
+			out = append(out, SessionSummary{ID: session.ID, Err: fmt.Errorf("failed to unmarshal context: %w", err)})
+			continue
+		}
+		session.Name = sessionName.String
+		session.AgentID = agentID.String
+		session.ParentSessionID = parentID.String
+		session.UserID = userID
+		session.CreatedAt = time.Unix(createdAt, 0)
+		session.UpdatedAt = time.Unix(updatedAt, 0)
+		out = append(out, SessionSummary{ID: session.ID, Session: &session, MessageCount: messageCount})
+	}
+	if err := rows.Err(); err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("error iterating sessions: %w", err)
+	}
+
+	span.SetAttribute("session_count", fmt.Sprintf("%d", len(out)))
+	return out, nil
+}
+
 // FoldMessages writes summary version n (snapshot_type='fold', content = JSON
 // {"n","text"}) and sets the region's folded flags in ONE transaction (HLD
 // §5.4.6) — never a fold that evaporates on reload.

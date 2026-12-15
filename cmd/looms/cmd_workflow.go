@@ -61,6 +61,7 @@ var (
 	resumeApprove     bool
 	resumeReject      bool
 	resumeRevise      string
+	resumeAnswer      string
 	resumeWorkflowID  string
 	workflowUser      string
 )
@@ -144,8 +145,9 @@ Examples:
 // resumeCmd resumes a workflow suspended at a HITL gate
 var resumeCmd = &cobra.Command{
 	Use:   "resume <workflow-file> [checkpoint-file]",
-	Short: "Resume a workflow suspended at a HITL gate",
-	Long: `Resume a workflow that suspended at a human-in-the-loop gate.
+	Short: "Resume a workflow suspended at a HITL gate or a stage's question",
+	Long: `Resume a workflow that suspended at a human-in-the-loop gate, or at a
+stage whose agent asked a person a question.
 
 When a stage declares a hitl_gate and no interactive prompt is available,
 'looms workflow run' writes a durable checkpoint file and exits. Review the
@@ -154,6 +156,15 @@ gated output, then resume with exactly one decision flag:
   --approve            continue to the next stage
   --revise "feedback"  restart the gate's revise target stage with feedback
   --reject             end the workflow without executing later stages
+
+When the run stopped because a stage's agent asked a question, there is no
+output to review: answer it, and the stage runs again with your answer.
+
+  --answer "text"      answer the question and re-run the asking stage
+  --reject             end the workflow without executing later stages
+
+--approve and --revise are refused on a question, and --answer on a review
+gate.
 
 The workflow file must be IDENTICAL to the one the run started with — the
 checkpoint records a fingerprint of the definition and refuses to resume a
@@ -173,6 +184,7 @@ Examples:
   looms workflow resume create-table.yaml create-table.checkpoint.pb --approve
   looms workflow resume create-table.yaml create-table.checkpoint.pb --revise "Use MULTISET and add COMPRESS"
   looms workflow resume create-table.yaml create-table.checkpoint.pb --reject
+  looms workflow resume create-table.yaml create-table.checkpoint.pb --answer "Use the sales schema"
   looms workflow resume create-table.yaml --workflow-id pipeline-3f2b9c1e --approve`,
 	Args: cobra.RangeArgs(1, 2),
 	Run:  runResume,
@@ -226,6 +238,7 @@ func init() {
 	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue")
 	resumeCmd.Flags().BoolVar(&resumeReject, "reject", false, "Reject the pending gate and end the workflow")
 	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback")
+	resumeCmd.Flags().StringVar(&resumeAnswer, "answer", "", "Answer the question a stage's agent asked (question checkpoints only)")
 	resumeCmd.Flags().StringVar(&resumeWorkflowID, "workflow-id", "", "Resume the checkpoint stored under this workflow ID in the storage backend, instead of a checkpoint file")
 	resumeCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds")
 	resumeCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the next HITL gate checkpoint to this file if the run suspends again")
@@ -349,6 +362,10 @@ func runResume(cmd *cobra.Command, args []string) {
 		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 		os.Exit(1)
 	}
+	if err := checkResumeDecisionFits(ckpt); err != nil {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+		os.Exit(1)
+	}
 
 	fmt.Printf("📄 Resuming workflow: %s\n", workflowPath)
 	printPatternSummary(pattern)
@@ -385,7 +402,9 @@ func runResume(cmd *cobra.Command, args []string) {
 }
 
 // buildResumeDecision maps the resume flags to a GateDecision, requiring
-// exactly one of --approve / --revise / --reject.
+// exactly one of --approve / --revise / --reject / --answer. An answer is an
+// APPROVE carrying the answer as its feedback, which is how the orchestrator
+// takes the answer to a stage's question.
 func buildResumeDecision() (*loomv1.GateDecision, error) {
 	set := 0
 	if resumeApprove {
@@ -397,17 +416,45 @@ func buildResumeDecision() (*loomv1.GateDecision, error) {
 	if resumeRevise != "" {
 		set++
 	}
+	if resumeAnswer != "" {
+		set++
+	}
 	if set != 1 {
-		return nil, fmt.Errorf("exactly one of --approve, --revise \"feedback\", or --reject is required")
+		return nil, fmt.Errorf("exactly one of --approve, --revise \"feedback\", --answer \"text\", or --reject is required")
 	}
 	switch {
 	case resumeApprove:
 		return &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE}, nil
 	case resumeReject:
 		return &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REJECT}, nil
+	case resumeAnswer != "":
+		if strings.TrimSpace(resumeAnswer) == "" {
+			return nil, fmt.Errorf("--answer needs the text of your answer")
+		}
+		return &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE, Feedback: resumeAnswer}, nil
 	default:
 		return &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: resumeRevise}, nil
 	}
+}
+
+// checkResumeDecisionFits refuses a decision flag that does not fit what the
+// checkpoint is waiting on: a stage's question is answered with --answer (or
+// rejected), a review gate takes --approve / --revise / --reject. Checked
+// before anything runs, so a wrong flag leaves the checkpoint as it was.
+func checkResumeDecisionFits(ckpt *loomv1.WorkflowCheckpoint) error {
+	gate := ckpt.GetPendingGate()
+	if orchestration.IsAgentQuestionCheckpoint(ckpt) {
+		if resumeApprove || resumeRevise != "" {
+			return fmt.Errorf("stage %d (%s) is waiting for an answer to its question, not a review: answer it with --answer \"<your answer>\", or end the run with --reject",
+				gate.GetStageNumber(), gate.GetStageAgentId())
+		}
+		return nil
+	}
+	if resumeAnswer != "" {
+		return fmt.Errorf("--answer answers a stage's question, and this checkpoint is waiting at the review gate on stage %d (%s): use --approve, --revise \"<feedback>\", or --reject",
+			gate.GetStageNumber(), gate.GetStageAgentId())
+	}
+	return nil
 }
 
 // handleWorkflowOutcome prints the result of a run/resume, handling HITL
@@ -737,13 +784,21 @@ func writeCheckpointAndPrintGate(rt *workflowRuntime, workflowPath string, ckpt 
 	if workflowUser != "" {
 		userArg = " --user " + workflowUser
 	}
-	fmt.Printf("  looms workflow resume %s %s%s --approve\n", workflowPath, path, userArg)
-	fmt.Printf("  looms workflow resume %s %s%s --revise \"<feedback>\"\n", workflowPath, path, userArg)
+	// A question is answered, not approved: --approve would be refused.
+	question := orchestration.IsAgentQuestionCheckpoint(ckpt)
+	proceed := "--approve"
+	if question {
+		proceed = "--answer \"<your answer>\""
+	}
+	fmt.Printf("  looms workflow resume %s %s%s %s\n", workflowPath, path, userArg, proceed)
+	if !question {
+		fmt.Printf("  looms workflow resume %s %s%s --revise \"<feedback>\"\n", workflowPath, path, userArg)
+	}
 	fmt.Printf("  looms workflow resume %s %s%s --reject\n", workflowPath, path, userArg)
 	if storedInBackend {
 		byID := "--workflow-id " + ckpt.GetWorkflowId() + userArg
 		fmt.Printf("\nIf %s is lost, the checkpoint is also stored under workflow ID %s:\n", path, ckpt.GetWorkflowId())
-		fmt.Printf("  looms workflow resume %s %s --approve\n", workflowPath, byID)
+		fmt.Printf("  looms workflow resume %s %s %s\n", workflowPath, byID, proceed)
 	}
 }
 
