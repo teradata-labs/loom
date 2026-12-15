@@ -237,8 +237,11 @@ agent stores and recalls its lesson partition (`lessonPartition`, private or
 lesson minted in one person's conversation is recalled in another's, and
 outcome credit from either moves it. Only the miner writes there; what the
 agent learns about a person stays with that person either way. Turn it on
-only where the agent's users may see each other's work. Lessons stored under
-one user before it is turned on stay with that user.
+only where the agent's users may see each other's work. Switching it moves no
+lessons: those stored under a user before it is turned on stay with that user
+(and are no longer recalled, since the agent then reads the shared ones), and
+those stored as `default-user` while it was on are not recalled for named
+users after it is turned off.
 
 **Upgrading a one-person SQLite deployment.** Before per-user scoping the
 SQLite store wrote every row as `default-user`. A deployment that starts
@@ -246,7 +249,9 @@ sending a user ID (sign-in, or the `x-user-id` header) would no longer see
 that memory. `looms graph-memory adopt --to <user>` moves the entities,
 relationships, memories and lessons stored under `default-user` to that user,
 in one transaction. `--dry-run` prints the counts, `--agent <graph-memory
-agent ID>` limits it to one agent, and `--keep-lessons` leaves lessons under
+agent ID>` limits it to one agent and its `<agent>__lessons` partition (lessons
+in the fleet partition every agent shares move only without it, and the
+summary counts those left), and `--keep-lessons` leaves lessons under
 `default-user` for an agent with `share_lessons_across_users`. If the user
 already has an entity with the same name in the same agent, nothing moves and
 the names are listed (`memory.ErrAdoptConflict`). Everything goes to the one

@@ -151,3 +151,36 @@ func TestAdoptDefaultUser_RefusesNoOrDefaultUser(t *testing.T) {
 		assert.Error(t, err, "to=%q", to)
 	}
 }
+
+// --agent moves the agent's lessons too: they live in its own partition
+// "<agent>__lessons". Lessons in the fleet partition every agent shares stay
+// and are reported, and move when no agent is named.
+func TestAdoptDefaultUser_OneAgentTakesItsLessons(t *testing.T) {
+	store := newTestGraphMemoryStore(t)
+	legacy := types.ContextWithUserID(context.Background(), types.DefaultUserID)
+	_, err := store.Remember(legacy, &memory.Memory{AgentID: "helper", Content: "Alice keeps the budget in budget.xlsx", MemoryType: memory.MemoryTypeFact, Salience: 0.8})
+	require.NoError(t, err)
+	own, err := store.Remember(legacy, &memory.Memory{AgentID: "helper" + memory.LessonPartitionSuffix, Content: "declare 16-digit ids BIGINT", MemoryType: memory.MemoryTypeLesson, Salience: 0.9})
+	require.NoError(t, err)
+	fleet, err := store.Remember(legacy, &memory.Memory{AgentID: memory.FleetLessonPartition, Content: "quote reserved words in Teradata", MemoryType: memory.MemoryTypeLesson, Salience: 0.9})
+	require.NoError(t, err)
+	_, err = store.Remember(legacy, &memory.Memory{AgentID: "other" + memory.LessonPartitionSuffix, Content: "another agent's lesson", MemoryType: memory.MemoryTypeLesson, Salience: 0.9})
+	require.NoError(t, err)
+
+	res, err := store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice", AgentID: "helper"})
+	require.NoError(t, err)
+	assert.Equal(t, &memory.AdoptResult{Memories: 1, Lessons: 1, FleetLessonsLeft: 1}, res)
+
+	alice := types.ContextWithUserID(context.Background(), "alice")
+	_, err = store.GetMemory(alice, "helper"+memory.LessonPartitionSuffix, own.ID)
+	require.NoError(t, err, "the agent's own lesson moved with it")
+	_, err = store.GetMemory(legacy, memory.FleetLessonPartition, fleet.ID)
+	require.NoError(t, err, "the fleet lesson stays while one agent is named")
+	got, err := store.Recall(legacy, memory.RecallOpts{AgentID: "other" + memory.LessonPartitionSuffix, MemoryType: memory.MemoryTypeLesson, Limit: 5})
+	require.NoError(t, err)
+	assert.Len(t, got, 1, "another agent's lessons stay")
+
+	res, err = store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice"})
+	require.NoError(t, err)
+	assert.Equal(t, &memory.AdoptResult{Lessons: 2}, res, "without --agent the fleet lesson and the other agent's move")
+}

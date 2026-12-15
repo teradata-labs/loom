@@ -27,8 +27,9 @@ var ErrAdoptConflict = errors.New("graph memory: the receiving user already has 
 type AdoptOpts struct {
 	// ToUserID receives the rows. Required, and not types.DefaultUserID.
 	ToUserID string
-	// AgentID limits the move to one graph-memory agent ID. Empty moves
-	// every agent's rows.
+	// AgentID limits the move to one graph-memory agent ID and its private
+	// lesson partition (AgentID + LessonPartitionSuffix). Empty moves every
+	// agent's rows, the shared FleetLessonPartition included.
 	AgentID string
 	// DryRun counts what would move and checks for conflicts without
 	// changing anything.
@@ -50,6 +51,10 @@ type AdoptResult struct {
 	Lessons int64
 	// LessonsKept counts lessons left under types.DefaultUserID (KeepLessons).
 	LessonsKept int64
+	// FleetLessonsLeft counts lessons in FleetLessonPartition left under
+	// types.DefaultUserID because AgentID was set: that partition is shared
+	// by every agent, so it moves only when no agent is named.
+	FleetLessonsLeft int64
 }
 
 // DefaultUserAdopter is an optional GraphMemoryStore capability for the

@@ -122,6 +122,27 @@ func TestLessonsSharedAcrossUsersWhenEnabledFactsAreNot(t *testing.T) {
 	assert.Greater(t, after[0].Salience, before, "credit from Bob's conversation reaches the lesson Alice sees")
 }
 
+// Turning share_lessons_across_users on or off does not move lessons: those
+// stored under one user before stay with that user, and those stored as
+// default-user while it was on are not recalled for named users after it is
+// turned off.
+func TestSwitchingLessonSharingLeavesEarlierLessonsWhereTheyAre(t *testing.T) {
+	aliceCtx := types.ContextWithUserID(context.Background(), "alice")
+	bobCtx := types.ContextWithUserID(context.Background(), "bob")
+	const q = "INTEGER overflow BIGINT column"
+
+	a, _ := lessonUserTestAgent(t, false)
+	mineLessonAs(t, a, aliceCtx, "s-alice")
+	a.graphMemoryConfig.ShareLessonsAcrossUsers = true
+	assert.Empty(t, a.fleetLessons(bobCtx, q, 4000, false), "Alice's earlier lesson is not shared by turning sharing on")
+	assert.Empty(t, a.fleetLessons(aliceCtx, q, 4000, false), "nor read back for Alice: the agent now reads the shared lessons")
+
+	b, _ := lessonUserTestAgent(t, true)
+	mineLessonAs(t, b, aliceCtx, "s-alice")
+	b.graphMemoryConfig.ShareLessonsAcrossUsers = false
+	assert.Empty(t, b.fleetLessons(aliceCtx, q, 4000, false), "shared lessons are not recalled once sharing is off")
+}
+
 func TestLessonStoreContext(t *testing.T) {
 	alice := types.ContextWithUserID(context.Background(), "alice")
 	assert.Equal(t, "alice", types.UserIDFromContext(LessonStoreContext(alice, nil)))

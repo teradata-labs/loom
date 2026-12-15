@@ -384,7 +384,9 @@ named, so memory several people shared under `default-user` cannot be split
 between them.
 
 Run it after `looms upgrade`, with the server stopped. It refuses while
-migrations are pending. If the user already has an entity with the same name
+migrations are pending. It takes the database's write lock before it reads, so
+a server writing at the same time waits or makes it fail; no row is lost or
+moved twice. If the user already has an entity with the same name
 in the same agent, nothing is moved and the names are listed. PostgreSQL graph
 memory was already stored per user, so there it prints that there is nothing
 to adopt.
@@ -399,7 +401,7 @@ looms graph-memory adopt --to <user> [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--to` | string | (required) | User ID to receive the memory: the ID the server sees on that person's requests |
-| `--agent` | string | every agent | Only this graph-memory agent ID |
+| `--agent` | string | every agent | Only this graph-memory agent ID and its lessons (`<agent>__lessons`). Lessons in the partition every agent shares (`fleet_lesson_sharing`) move only without `--agent`; the summary counts the ones left |
 | `--dry-run` | bool | `false` | Show what would move without changing anything |
 | `--keep-lessons` | bool | `false` | Leave lessons under `default-user` (for agents with `share_lessons_across_users`) |
 

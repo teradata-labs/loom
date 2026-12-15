@@ -70,7 +70,7 @@ var (
 
 func init() {
 	graphMemoryAdoptCmd.Flags().StringVar(&graphMemoryAdoptTo, "to", "", "user ID to receive the memory (the ID the server sees on that person's requests)")
-	graphMemoryAdoptCmd.Flags().StringVar(&graphMemoryAdoptAgent, "agent", "", "only this graph-memory agent ID (default: every agent)")
+	graphMemoryAdoptCmd.Flags().StringVar(&graphMemoryAdoptAgent, "agent", "", "only this graph-memory agent ID and its lessons (default: every agent)")
 	graphMemoryAdoptCmd.Flags().BoolVar(&graphMemoryAdoptDryRun, "dry-run", false, "show what would move without changing anything")
 	graphMemoryAdoptCmd.Flags().BoolVar(&graphMemoryAdoptKeep, "keep-lessons", false, "leave lessons shared (for agents with share_lessons_across_users)")
 	_ = graphMemoryAdoptCmd.MarkFlagRequired("to")
@@ -134,6 +134,9 @@ func runGraphMemoryAdopt(cmd *cobra.Command, _ []string) error {
 		verb, graphMemoryAdoptTo, scope, res.Entities, res.Edges, res.Memories, res.Lessons)
 	if res.LessonsKept > 0 {
 		_, _ = fmt.Fprintf(w, "Left %d lessons shared by everyone using the agent.\n", res.LessonsKept)
+	}
+	if res.FleetLessonsLeft > 0 {
+		_, _ = fmt.Fprintf(w, "Left %d lessons shared by every agent (fleet_lesson_sharing); run without --agent to move them too.\n", res.FleetLessonsLeft)
 	}
 	return nil
 }

@@ -154,7 +154,7 @@ const maxLedgerEvents = 300
 // agents. Sharing is opt-in (GraphMemoryConfig.fleet_lesson_sharing): a
 // shared partition means one agent's mining shapes every agent's context,
 // which is a policy decision the operator has to make, not a default.
-const fleetLessonAgentID = "__fleet_lessons__"
+const fleetLessonAgentID = memory.FleetLessonPartition
 
 // lessonPartitionSuffix derives the PRIVATE lesson partition from the agent's
 // graph-memory key. Private mode used to store lessons under that key — the same
@@ -163,7 +163,7 @@ const fleetLessonAgentID = "__fleet_lessons__"
 // about who could write the row. A derived partition makes the claim
 // structural: a caller that does not go through the miner cannot reach it,
 // and a future caller cannot forget a filter that does not exist.
-const lessonPartitionSuffix = "__lessons"
+const lessonPartitionSuffix = memory.LessonPartitionSuffix
 
 // lessonPartition returns the graph-memory agent ID lessons are stored under
 // and recalled from: the shared fleet partition when sharing is opted in,
