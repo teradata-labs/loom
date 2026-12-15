@@ -547,6 +547,9 @@ A refused resume exits with status 1 and changes nothing.
   claim. A run that fails (an error, the timeout, an orchestrator that could
   not start) removes its own claim from the stored record, and the same
   checkpoint can be resumed again.
+- A command that is interrupted (Ctrl-C, or `SIGTERM`) stops its run and
+  takes its claim off before it exits. A second interrupt ends the process at
+  once and leaves the claim.
 - A command that was killed removes nothing. Its claim holds until its end;
   a claim with no end holds until `--take-over` replaces it.
 - `--take-over` overrides a claim that still holds, and nothing else: an

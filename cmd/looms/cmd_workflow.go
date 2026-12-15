@@ -19,8 +19,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -220,7 +222,9 @@ refused for every decision ("another command is resuming this run", with the
 host, the process and the times of the claim). The claim holds until this
 command's deadline (--timeout; with --timeout 0 it has no end). It ends
 sooner when the run parks again or finishes, and the command releases it when
-the run fails. A command that was killed releases nothing: the run can be
+the run fails, and when the command is interrupted (Ctrl-C, or a request to
+end): the run stops and the claim is taken off. A second interrupt ends the
+process at once. A command that was killed releases nothing: the run can be
 resumed when the claim has ended, or at once with --take-over. The claim
 needs the checkpoint to be in the storage backend; a run whose checkpoint was
 never stored there is not claimed, and neither is a pipeline or an iterative
@@ -665,6 +669,24 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(workflowTimeout)*time.Second)
 		defer cancel()
+	}
+
+	if claimed {
+		// An interrupt (Ctrl-C) or a request to end (SIGTERM) ends the run's
+		// context, so that the run stops and the command returns: the
+		// deferred release then takes the claim off. Without this the
+		// process would end at once and leave a claim that holds until its
+		// end, and the next resume would need --take-over. After the first
+		// signal the handler is removed: a second one ends the process at
+		// once, as it does for every other command, and that leaves the
+		// claim.
+		var stopSignals context.CancelFunc
+		ctx, stopSignals = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stopSignals()
+		go func(ctx context.Context) {
+			<-ctx.Done()
+			stopSignals()
+		}(ctx)
 	}
 
 	result, err := rt.orchestrator.ResumeWorkflow(rt.runContext(ctx), pattern, ckpt, decision)
