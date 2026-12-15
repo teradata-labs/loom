@@ -129,6 +129,7 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 	// Note: HuggingFace pricing varies significantly by provider (Together, Cohere, Groq, etc.)
 	// We use generic estimates here. For accurate pricing, consult specific provider docs.
 	resp.Usage.CostUSD = c.calculateCost(fullPromptTokens(resp.Usage), resp.Usage.OutputTokens)
+	resp.Metadata = c.markCost(resp.Metadata)
 
 	// Update metadata to reflect HuggingFace provider
 	if resp.Metadata == nil {
@@ -137,6 +138,39 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 	resp.Metadata["provider"] = "huggingface"
 
 	return resp, nil
+}
+
+// markCost replaces the cost provenance flags the wrapped OpenAI client set
+// for its own rates with flags for the HuggingFace rate calculateCost used. The
+// cost prices the full prompt (input plus cache buckets) and the output, so
+// only those two counters decide whether it was computed from unreported
+// usage: with no cache fields, InputTokens is already the full prompt. A
+// counter whose types.Usage figure is not the value the provider reported
+// (llm.CostProvenanceFrom) makes the cost one computed from an estimate.
+func (c *Client) markCost(md map[string]interface{}) map[string]interface{} {
+	prov := llm.CostProvenanceFrom(md)
+	if !prov.Declared() {
+		return md
+	}
+	// The provider API defines no cache counters: one the response does not
+	// carry is not declared, rather than flagged unreported.
+	md = undeclareCache(llm.UsageProvenanceFrom(md)).Apply(md)
+	delete(md, llm.MetadataCostUnpriced)
+	delete(md, llm.MetadataCostEstimated)
+	_, _, rate := c.rates()
+	return llm.MarkCostProvenance(md, rate, prov.Missing(llm.UsageInput, llm.UsageOutput))
+}
+
+// undeclareCache leaves the cache counters undeclared when they are
+// unreported: the provider API defines none.
+func undeclareCache(p llm.UsageProvenance) llm.UsageProvenance {
+	if p.CacheRead == llm.UsageUnreported {
+		p.CacheRead = llm.UsageUndeclared
+	}
+	if p.CacheWrite == llm.UsageUnreported {
+		p.CacheWrite = llm.UsageUndeclared
+	}
+	return p
 }
 
 // fullPromptTokens is the whole prompt the call sent. The wrapped OpenAI
@@ -166,9 +200,12 @@ func fullPromptTokens(u llmtypes.Usage) int {
 // - Mixtral 8x7B: $0.60 / $0.60 (Together AI)
 // - Qwen 2.5 72B: $0.80 / $0.80 (estimated)
 // - Default: $1.00 / $1.00 (conservative estimate)
-func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
-	var inputCostPerM, outputCostPerM float64
-
+// rates returns the per-million input/output rates calculateCost uses, and
+// what kind of rate they are: a tabled rate (published), the Qwen 2.5 72B
+// figure documented above as an estimate (estimated), or the default for an
+// untabled model (substitute).
+func (c *Client) rates() (inputCostPerM, outputCostPerM float64, rate llm.CostRate) {
+	rate = llm.CostRatePublished
 	switch c.model {
 	// Llama models (via Together AI)
 	case "meta-llama/Meta-Llama-3.1-70B-Instruct",
@@ -188,8 +225,13 @@ func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
 		outputCostPerM = 0.60
 
 	// Qwen models
-	case "Qwen/Qwen2.5-72B-Instruct",
-		"Qwen/Qwen2.5-Coder-32B-Instruct":
+	case "Qwen/Qwen2.5-72B-Instruct":
+		// Documented as an estimate, not a provider's published price.
+		inputCostPerM = 0.80
+		outputCostPerM = 0.80
+		rate = llm.CostRateEstimated
+
+	case "Qwen/Qwen2.5-Coder-32B-Instruct":
 		inputCostPerM = 0.80
 		outputCostPerM = 0.80
 
@@ -204,8 +246,13 @@ func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
 		// This is a middle-ground estimate given the wide range of HF providers
 		inputCostPerM = 1.00
 		outputCostPerM = 1.00
+		rate = llm.CostRateSubstitute
 	}
+	return inputCostPerM, outputCostPerM, rate
+}
 
+func (c *Client) calculateCost(inputTokens, outputTokens int) float64 {
+	inputCostPerM, outputCostPerM, _ := c.rates()
 	inputCost := float64(inputTokens) * inputCostPerM / 1_000_000
 	outputCost := float64(outputTokens) * outputCostPerM / 1_000_000
 	return inputCost + outputCost

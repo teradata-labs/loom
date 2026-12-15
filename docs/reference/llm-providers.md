@@ -27,6 +27,7 @@ Reference for all supported LLM providers and their configuration.
 ### Reference
 - [Tool Schema Compatibility](#tool-schema-compatibility) - Omitted tools and library-only strict validation
 - [Provider Comparison](#provider-comparison) - Feature matrix and benchmarks
+- [Usage and Cost Provenance](#usage-and-cost-provenance) - Reported, unreported and estimated usage; cost flags
 - [Configuration Reference](#configuration-reference) - Common and provider-specific parameters
 - [Security Best Practices](#security-best-practices) - Credential management
 - [Troubleshooting](#troubleshooting) - Common issues and solutions
@@ -830,6 +831,45 @@ Based on similar quality tiers (as of 2026):
 
 **Note**: Prices vary by region and are subject to change. Ollama is free but requires local hardware.
 
+
+## Usage and Cost Provenance
+
+**Status**: ✅ Implemented for every provider listed above, on the unary path and, where the client streams, the streaming path (HuggingFace has no streaming path). Architecture and rationale: [OTLP Integration, Usage and Cost Provenance](../architecture/otlp-integration.md#usage-and-cost-provenance).
+
+Each client states, per usage counter, whether the provider reported it, and marks a cost it computed from usage. `types.Usage` values do not change; the information is in `LLMResponse.Metadata` and on the `llm.completion` span.
+
+**Span attributes** (set by `InstrumentedProvider`):
+
+| Attribute | Value | When |
+|---|---|---|
+| `llm.tokens.input` / `.output` / `.total` / `.cache_read` / `.cache_write` | count, `0` included | the provider reported the counter |
+| `llm.usage_unreported.<counter>` | `true` | the provider defines the counter and the response did not contain it (also set for an estimated counter) |
+| `llm.usage_estimated.<counter>` | `true` | the client computed the value: the stream chunk count, or a total summed over parts some of which were not reported |
+| `llm.usage_estimate.<counter>` | count | the client's estimate; not a token count, and exporters map it to none |
+| `llm.usage_stored_total` | count | the total in `types.Usage`, which the embedded store records (the figure the span carried as `llm.tokens.total` before usage provenance); exporters map it to no token count |
+| `llm.cost_unpriced` | `true` | no rate, a substitute or estimated rate, or a cost computed from an unreported or estimated counter, or from a `types.Usage` figure other than the reported value |
+| `llm.cost_estimated` | `true` | a substitute or estimated rate, with every counter the cost uses reported |
+
+`<counter>` is `input`, `output`, `total`, `cache_read` or `cache_write`. A response metadata key `llm.usage_reported.<counter>` marks a reported counter; it is not copied to the span. When `types.Usage` holds a figure other than the reported one for a reported counter (a stream fallback or a count the client takes from one event only), the metadata key `llm.usage_value.<counter>` (int) holds the reported value; `InstrumentedProvider` records it as `llm.tokens.<counter>`, and it is not copied to the span. A provider that declares nothing (a test double, a third-party `LLMProvider`) is recorded as before: input, output and total always, cache buckets when non-zero.
+
+**Per provider**:
+
+| Provider | Counters declared | Chunk-count estimate | Substitute rate (unpriced + estimated) | No rate (unpriced, cost 0) | Counters the cost uses |
+|---|---|---|---|---|---|
+| Anthropic (and Vercel AI Gateway Messages surface, Bedrock Mantle Anthropic route) | input, output, total (sum), cache read, cache write | stream whose output count is missing or 0 while text arrived | Sonnet 4 card for an unrecognised model | – | all five but total |
+| AWS Bedrock (InvokeModel, SDK) | input, output, total (sum), cache read, cache write | – | – | uncatalogued model | all five but total |
+| AWS Bedrock (Converse) | input, output, total, cache read, cache write | – | – | uncatalogued model | all five but total |
+| OpenAI-compatible (OpenAI, LiteLLM, Vercel AI Gateway Chat surface, Bedrock Mantle OpenAI route) | input, output, total, cache read; cache write when the response has `cache_creation_input_tokens` | stream whose `total_tokens` is missing or 0 | gpt-4o guess; ReportUnpriced creator median | ReportUnpriced with no priced catalog model | input, output, cache read, cache write |
+| Azure OpenAI | input, output, total | stream whose total is missing or 0 | gpt-4o rate for an unlisted deployment | – | input, output |
+| Gemini | input, output, total, cache read | stream whose `totalTokenCount` is missing or 0 | 2.5 Flash rate for an unlisted model | – | input, output |
+| Mistral, HuggingFace | input, output, total (their APIs define no cache counter) | as OpenAI-compatible (Mistral; HuggingFace has no streaming path) | Mistral large rate; HuggingFace 1/1, and the `Qwen/Qwen2.5-72B-Instruct` rate, documented as an estimate | – | input, output |
+| Ollama | input, output, total (sum) | – | – (free) | – | none: `CostUSD` 0 is a known zero |
+
+**Limitations**:
+- Presence is decided from the response structure. An optional field the response leaves out is unreported, even when the provider omits it only because it is zero (Gemini omits `cachedContentTokenCount`; Ollama omits `prompt_eval_count` for a fully cached prompt). When the cost formula uses that counter, the cost is flagged unpriced.
+- The flags do not change `types.Usage`, so budgets, quotas and session totals count the same `CostUSD` as before, including `0` for an unpriced Bedrock call. What a budget does with a flagged cost is tracked in #235.
+- The embedded store records `llm.usage_stored_total` (the `types.Usage` total) when it is present, so its token counts and aggregates are unchanged from before usage provenance, including where the reported total differs from `types.Usage` (an Anthropic stream whose later delta has no output count, a Bedrock SDK stream whose `message_delta` has input or cache counts). Spans without that key fall back to `llm.tokens.total`, then `llm.usage_estimate.total`.
+- A stream whose usage chunk has input and output but no total (OpenAI-compatible and Azure OpenAI) now carries `llm.tokens.total` as the sum of the two reported counts. Gemini does not: its total also counts thinking and tool-use prompt tokens, so its total stays estimated when `totalTokenCount` is absent. Before, the total was absent from the span and `types.Usage` held the chunk count. `types.Usage` and `CostUSD` are unchanged.
 
 ## Configuration Reference
 

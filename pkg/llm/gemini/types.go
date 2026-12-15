@@ -13,6 +13,13 @@
 // limitations under the License.
 package gemini
 
+import (
+	"encoding/json"
+
+	"github.com/teradata-labs/loom/pkg/llm"
+	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
+)
+
 // GenerateContentRequest represents a request to generate content.
 type GenerateContentRequest struct {
 	Contents         []Content        `json:"contents"`
@@ -25,6 +32,32 @@ type GenerateContentResponse struct {
 	Candidates    []Candidate   `json:"candidates,omitempty"`
 	UsageMetadata UsageMetadata `json:"usageMetadata,omitempty"`
 	Error         *APIError     `json:"error,omitempty"`
+
+	// decoded is set when the response was decoded from JSON, so that a
+	// missing usageMetadata member reads as unreported usage rather than as a
+	// response built in code.
+	decoded bool
+}
+
+// UnmarshalJSON decodes a response and records that it came from JSON.
+func (r *GenerateContentResponse) UnmarshalJSON(data []byte) error {
+	type plain GenerateContentResponse
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*r = GenerateContentResponse(p)
+	r.decoded = true
+	return nil
+}
+
+// UsageProvenance says which usage counters the response reported. A
+// response built in code (not decoded) declares nothing.
+func (r *GenerateContentResponse) UsageProvenance() llm.UsageProvenance {
+	if !r.decoded {
+		return llm.UsageProvenance{}
+	}
+	return r.UsageMetadata.Provenance()
 }
 
 // Content represents a conversational turn (message).
@@ -116,6 +149,55 @@ type UsageMetadata struct {
 	// CachedContentTokenCount: tokens served from Gemini's implicit cache (automatic since May 2025).
 	// Note: for Gemini, cached tokens still count against rate limits (cost savings only).
 	CachedContentTokenCount int `json:"cachedContentTokenCount"`
+
+	// fields are the non-null members of the decoded usageMetadata object;
+	// nil when the object was absent or built in code.
+	fields map[string]bool
+}
+
+// UnmarshalJSON decodes usageMetadata and records which of its fields the
+// provider sent, so a field that is absent is not mistaken for a reported 0.
+func (u *UsageMetadata) UnmarshalJSON(data []byte) error {
+	type plain UsageMetadata
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*u = UsageMetadata(p)
+	u.fields = llm.JSONFields(data)
+	return nil
+}
+
+// hasFields reports whether the decoded object carried any usage field.
+func (u UsageMetadata) hasFields() bool {
+	return len(u.fields) > 0
+}
+
+// report is the usage report of the object: its provenance and, for each
+// field it carried, the value in types.Usage terms (input and total less the
+// cached tokens, as the client fills types.Usage).
+func (u UsageMetadata) report() llm.UsageReport {
+	return llm.NewUsageReport(u.Provenance(), llmtypes.Usage{
+		InputTokens:          u.UncachedPromptTokens(),
+		OutputTokens:         u.CandidatesTokenCount,
+		TotalTokens:          u.UncachedTotalTokens(),
+		CacheReadInputTokens: u.CachedContentTokenCount,
+	})
+}
+
+// Provenance says which usage counters the provider reported. Each counter
+// follows its own field: InputTokens and TotalTokens are promptTokenCount and
+// totalTokenCount less the cached tokens. The Gemini API omits a count of 0
+// from its JSON (an implicit-cache count is often absent); an absent field is
+// still unreported, because loom does not infer a value from its absence.
+// Gemini has no cache-write count.
+func (u UsageMetadata) Provenance() llm.UsageProvenance {
+	return llm.UsageProvenance{
+		Input:     llm.PresenceSource(u.fields["promptTokenCount"]),
+		Output:    llm.PresenceSource(u.fields["candidatesTokenCount"]),
+		Total:     llm.PresenceSource(u.fields["totalTokenCount"]),
+		CacheRead: llm.PresenceSource(u.fields["cachedContentTokenCount"]),
+	}
 }
 
 // UncachedPromptTokens is promptTokenCount minus the implicit-cache hits it

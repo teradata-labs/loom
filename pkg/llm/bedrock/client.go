@@ -350,6 +350,14 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 
 	// Convert to agent format
 	llmResp := c.convertResponse(&response, nameMap)
+	// The cost is computed from the response's cache counts, and types.Usage
+	// carries them (convertResponse), so the cost flags and the span both
+	// follow the presence of each counter in the response.
+	prov := response.usageProvenance()
+	llmResp.Metadata = markBedrockCost(c.modelID,
+		response.Usage.InputTokens+response.Usage.CacheReadInputTokens+response.Usage.CacheCreationInputTokens,
+		prov, llmResp.Metadata)
+	llmResp.Metadata = prov.Apply(llmResp.Metadata)
 
 	// Record token usage for rate limiter metrics
 	if c.rateLimiter != nil {
@@ -818,6 +826,41 @@ func bedrockClaudeCost(modelID string, inputTokens, outputTokens, cacheReadToken
 	return (inputCost + outputCost + cacheWriteCost + cacheReadCost) * catalog.BedrockEndpointMultiplier(modelID)
 }
 
+// markBedrockCost sets the cost provenance flags for a CostUSD computed by
+// bedrockClaudeCost (see llm.MarkCostProvenance); it never changes CostUSD.
+// An uncatalogued model has no rate (its cost is 0 and means "unknown"); a
+// cost computed from an unreported input, output or cache counter is not a
+// known cost either.
+//
+// promptTokens is the whole prompt (input plus cache buckets) the cost was
+// priced at, which selects the rate tier.
+func markBedrockCost(modelID string, promptTokens int, prov llm.UsageProvenance, md map[string]interface{}) map[string]interface{} {
+	if !prov.Declared() {
+		return md
+	}
+	rate := llm.CostRatePublished
+	if _, _, ok := catalog.RequestPricing("bedrock", modelID, promptTokens); !ok {
+		rate = llm.CostRateNone
+	}
+	return llm.MarkCostProvenance(md, rate,
+		prov.Missing(llm.UsageInput, llm.UsageOutput, llm.UsageCacheRead, llm.UsageCacheWrite))
+}
+
+// anthropicShapedProvenance is the usage provenance of an Anthropic Messages
+// usage object, given which of its fields were present. The buckets are
+// disjoint and loom computes the total as input plus output, so the total is
+// reported only when both are.
+func anthropicShapedProvenance(input, output, cacheRead, cacheWrite bool) llm.UsageProvenance {
+	p := llm.UsageProvenance{
+		Input:      llm.PresenceSource(input),
+		Output:     llm.PresenceSource(output),
+		CacheRead:  llm.PresenceSource(cacheRead),
+		CacheWrite: llm.PresenceSource(cacheWrite),
+	}
+	p.Total = llm.SumSource(p.Input, p.Output)
+	return p
+}
+
 // bedrockResponse represents Bedrock's response format (Anthropic-compatible).
 type bedrockResponse struct {
 	ID         string                   `json:"id"`
@@ -827,6 +870,34 @@ type bedrockResponse struct {
 	Model      string                   `json:"model"`
 	StopReason string                   `json:"stop_reason"`
 	Usage      bedrockUsage             `json:"usage"`
+
+	// decoded is set when the response was decoded from JSON, so that a
+	// missing "usage" member reads as unreported usage rather than as a
+	// response built in code.
+	decoded bool
+}
+
+// UnmarshalJSON decodes a response and records that it came from JSON.
+func (r *bedrockResponse) UnmarshalJSON(data []byte) error {
+	type plain bedrockResponse
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*r = bedrockResponse(p)
+	r.decoded = true
+	return nil
+}
+
+// usageProvenance says which usage counters the response reported. A
+// response built in code (not decoded) declares nothing.
+func (r *bedrockResponse) usageProvenance() llm.UsageProvenance {
+	if !r.decoded {
+		return llm.UsageProvenance{}
+	}
+	f := r.Usage.fields
+	return anthropicShapedProvenance(f["input_tokens"], f["output_tokens"],
+		f["cache_read_input_tokens"], f["cache_creation_input_tokens"])
 }
 
 type bedrockUsage struct {
@@ -842,6 +913,23 @@ type bedrockUsage struct {
 		Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens"`
 		Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens"`
 	} `json:"cache_creation,omitempty"`
+
+	// fields are the non-null members of the decoded usage object; nil when
+	// the object was absent or built in code.
+	fields map[string]bool
+}
+
+// UnmarshalJSON decodes the usage object and records which of its fields the
+// provider sent, so a field that is absent is not mistaken for a reported 0.
+func (u *bedrockUsage) UnmarshalJSON(data []byte) error {
+	type plain bedrockUsage
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*u = bedrockUsage(p)
+	u.fields = llm.JSONFields(data)
+	return nil
 }
 
 // bedrockStreamChunk represents a chunk from Bedrock's streaming response.
