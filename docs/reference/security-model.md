@@ -175,6 +175,9 @@ The lesson channel is the durable one, so it is called out explicitly:
 - With `fleet_lesson_sharing` enabled, such a lesson lands in the shared
   `__fleet_lessons__` partition and is visible to every agent on the server
   indefinitely.
+- Lessons are shared by every user of an agent, even when the rest of graph
+  memory is per user, so a lesson planted through one user's session is
+  shown in every other user's sessions of that agent.
 
 A trusted tool server is not enough. **Untrusted content can pass through a
 trusted tool.** A database error can quote a value a user stored, a web or
@@ -417,13 +420,20 @@ SQLite does **not** support Row-Level Security. When Loom runs with a SQLite bac
 
 SQLite mode is single-tenant only. For multi-tenant deployments, use the PostgreSQL backend.
 
-Graph memory and its lessons are the exception: the SQLite graph-memory store
-scopes every row and query to the request's user ID (see
-`docs/architecture/graph-memory.md`, "Per-user scope"). `require_user_id` is
-still forced off, but an `x-user-id` header that is sent is read, so callers
-that send one keep their entities, memories and lessons apart. Requests
-without it share `default-user`. The header is not authenticated in this
-mode: whoever can reach the server can send any user ID.
+Graph memory is the exception: the SQLite graph-memory store scopes every row
+and query to the request's user ID (see `docs/architecture/graph-memory.md`,
+"Per-user scope"). `require_user_id` is still forced off, but an `x-user-id`
+header that is sent is read, so callers that send one keep their entities and
+memories apart. Requests without it share `default-user`. The header is not
+authenticated in this mode: whoever can reach the server can send any user ID.
+
+Mined lessons are not scoped per user, on either backend: everyone using an
+agent shares its lessons. A lesson mined in one user's session is recalled and
+injected in every other user's session of the same agent. A lesson can quote
+one user's SQL, table names or values, and it is shown to the other users'
+model as verified guidance. Where that is not acceptable, turn graph-memory
+extraction off for the agent (`enable_extraction: false`), which also stops
+lesson mining.
 
 See `docs/reference/sqlite-guidance.md` for details on SQLite limitations.
 

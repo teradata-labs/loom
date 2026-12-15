@@ -177,6 +177,24 @@ func (a *Agent) lessonPartition() string {
 	return a.graphMemoryKey() + lessonPartitionSuffix
 }
 
+// lessonOwnerID is the user every lesson is stored under and recalled as.
+// Graph memory is scoped per user: what the agent learns about one person
+// stays with that person. A lesson is different. It is method knowledge
+// mined from an observed tool error and its fix, not a fact about the person
+// whose session produced it, so everyone using the agent shares the lesson
+// partition, as they did before per-user scoping. types.DefaultUserID is the
+// owner SQLite lessons already have after migration 000015, so lessons
+// written before the upgrade stay visible without moving any rows.
+const lessonOwnerID = types.DefaultUserID
+
+// lessonContext returns ctx with the user set to lessonOwnerID. Every store
+// call on the lesson partition (recall, mining writes, outcome credit) goes
+// through it, so a lesson minted in one person's session is recalled in
+// another's while their personal memories stay apart.
+func lessonContext(ctx context.Context) context.Context {
+	return types.ContextWithUserID(ctx, lessonOwnerID)
+}
+
 // maxFleetLessons caps the dedicated lesson lane in the injected context.
 const maxFleetLessons = 5
 
@@ -791,6 +809,7 @@ func (a *Agent) fleetLessons(ctx context.Context, searchQuery string, budget int
 	if a.graphMemoryStore == nil {
 		return nil
 	}
+	ctx = lessonContext(ctx)
 	lessons, err := a.graphMemoryStore.Recall(ctx, memory.RecallOpts{
 		AgentID:     a.lessonPartition(),
 		Query:       searchQuery,
@@ -967,7 +986,7 @@ func (a *Agent) extractLessonsAtEnd(ctx context.Context, sessionID string) {
 			Tags:          append(m.Tags, "lesson"),
 			Salience:      salience,
 		}
-		if _, err := a.graphMemoryStore.Remember(extractCtx, mem); err != nil {
+		if _, err := a.graphMemoryStore.Remember(lessonContext(extractCtx), mem); err != nil {
 			storeErrors++
 			continue
 		}
@@ -1151,6 +1170,7 @@ func (a *Agent) applyLessonCredit(ctx context.Context, events []minedEvent, inje
 		outcome = "store_unsupported"
 		return
 	}
+	lessonCtx := lessonContext(ctx)
 	for lessonID, idx := range injections {
 		if idx < 0 {
 			idx = 0
@@ -1197,9 +1217,9 @@ func (a *Agent) applyLessonCredit(ctx context.Context, events []minedEvent, inje
 		}
 		delta := lessonCreditLoss
 		if recovered {
-			delta = a.lessonWinDelta(ctx, lessonID)
+			delta = a.lessonWinDelta(lessonCtx, lessonID)
 		}
-		if err := adjuster.AdjustSalience(ctx, lessonID, delta); err != nil {
+		if err := adjuster.AdjustSalience(lessonCtx, lessonID, delta); err != nil {
 			adjustErrors++
 			continue
 		}
@@ -1228,7 +1248,7 @@ func (a *Agent) lessonWinDelta(ctx context.Context, lessonID string) float64 {
 	if a.graphMemoryStore == nil {
 		return lessonCreditWin
 	}
-	cur, err := a.graphMemoryStore.GetMemory(ctx, a.lessonPartition(), lessonID)
+	cur, err := a.graphMemoryStore.GetMemory(lessonContext(ctx), a.lessonPartition(), lessonID)
 	if err != nil || cur == nil || cur.Salience >= lessonMinSalience {
 		return lessonCreditWin
 	}
