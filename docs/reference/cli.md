@@ -13,6 +13,7 @@ Command reference for `loom` (client) and `looms` (server).
 - [looms config](#looms-config) - Manage server configuration and secrets
 - [looms hitl](#looms-hitl) - Human-in-the-loop request management
 - [looms upgrade](#looms-upgrade) - Upgrade database schema
+- [looms graph-memory](#looms-graph-memory) - Give graph memory written before per-user scoping to one person
 - [looms pattern](#looms-pattern) - Create and watch patterns
 - [looms workflow](#looms-workflow) - Manage and execute workflow orchestrations
 - [looms learning](#looms-learning) - Manage learning agent operations
@@ -60,6 +61,7 @@ Command reference for `loom` (client) and `looms` (server).
 | `looms hitl show` | Show HITL request details; for an approval, also the call digest and the held call's parameters as JSON (for `shell_execute`, the whole command), noting any left out for size. Control, format (bidi, zero-width) and line-separator characters are escaped in every field shown (IDs, type, priority, status, question, digest, context, response), and inside the JSON | `<request-id>`, `--db` |
 | `looms hitl respond` | Respond to HITL request | `<request-id>`, `--status`, `--message` |
 | `looms upgrade` | Upgrade database schema | `--dry-run`, `--no-backup`, `--yes` |
+| `looms graph-memory adopt` | Move graph memory stored under `default-user` to one person (SQLite) | `--to`, `--agent`, `--dry-run` |
 | `looms pattern create` | Create a new pattern | `<name>`, `--thread`, `--file` |
 | `looms pattern watch` | Watch pattern updates | `--thread`, `--category` |
 | `looms workflow validate` | Validate workflow YAML | `<file>` |
@@ -362,6 +364,58 @@ looms upgrade
 Upgrade without prompting:
 ```bash
 looms upgrade --yes
+```
+
+
+### looms graph-memory
+
+Maintain graph memory.
+
+#### looms graph-memory adopt
+
+Move graph memory stored under `default-user` to a named user. Graph memory is
+scoped per user; on SQLite, everything written before that change is stored
+under `default-user`, which only requests with no user ID reach. For a
+deployment one person used before the upgrade, this moves their entities,
+relationships and memories to them, in one transaction. Lessons are not moved.
+It suits one-person deployments: all `default-user` rows go to the one user
+named, so memory several people shared under `default-user` cannot be split
+between them.
+
+Run it after `looms upgrade`, with the server stopped. It refuses while
+migrations are pending. If the user already has an entity with the same name
+in the same agent, nothing is moved and the names are listed. PostgreSQL graph
+memory was already stored per user, so there it prints that there is nothing
+to adopt.
+
+**Usage:**
+```bash
+looms graph-memory adopt --to <user> [flags]
+```
+
+**Flags:**
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--to` | string | (required) | User ID to receive the memory: the ID the server sees on that person's requests |
+| `--agent` | string | every agent | Only this graph-memory agent ID |
+| `--dry-run` | bool | `false` | Show what would move without changing anything |
+
+**Examples:**
+
+See what would move:
+```bash
+looms graph-memory adopt --to alice --dry-run
+```
+
+Move it:
+```bash
+looms graph-memory adopt --to alice
+```
+
+Only one agent's memory:
+```bash
+looms graph-memory adopt --to alice --agent sql-helper
 ```
 
 
