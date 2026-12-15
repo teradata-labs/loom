@@ -524,9 +524,10 @@ itself: run the resume when the time has come.
 The first command that the park prints is the one with no decision flag. For
 a park of any other reason, a resume with no decision flag is refused, as
 before. With `--wait-timers`, `looms workflow run` does not park at a wait
-state: it sleeps there until the time. `--timeout` still bounds the run, so a
-wait that is longer than the timeout fails the run, and no checkpoint is
-written. The rules of the wait state are in
+state that ends before `--timeout`: it sleeps there until the time. A wait
+that ends at or after `--timeout` is not slept into: the run parks at it and
+its checkpoint is written, as without the flag. The rules of the wait state
+are in
 [State Machine Workflow Reference, "Wait States"](workflow-state-machine.md#wait-states).
 
 **A state machine's checkpoint is resumed once.** `looms workflow resume`
