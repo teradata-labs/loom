@@ -312,7 +312,7 @@ func TestAWaitParksTheRunUntilItsTime(t *testing.T) {
 				assert.Equal(t, tc.until.UnixMilli(), ckpt.GetResumeAtMs(), "resume_at_ms is the time the definition or the variable names")
 			}
 
-			want := fmt.Sprintf("workflow waiting at [COOL_DOWN] until %s (a timer wait)", waitTimeText(resumeAt))
+			want := fmt.Sprintf("workflow waiting at [COOL_DOWN] until %s (a timer wait)", WaitTimeText(resumeAt))
 			assert.Equal(t, want, (&WorkflowSuspended{Checkpoint: ckpt}).Error(), "the park's text says until when it waits")
 
 			park, ok := TimerParkOf(ckpt)
@@ -326,7 +326,7 @@ func TestAWaitParksTheRunUntilItsTime(t *testing.T) {
 
 			wait := resultOf(t, ckpt.GetAllResults(), "COOL_DOWN")
 			assert.Equal(t, waitParked, wait.GetMetadata()[waitModeKey], "the way through the state")
-			assert.Equal(t, waitTimeText(resumeAt), wait.GetMetadata()[waitUntilKey], "the time on the result is the time of the park")
+			assert.Equal(t, WaitTimeText(resumeAt), wait.GetMetadata()[waitUntilKey], "the time on the result is the time of the park")
 		})
 	}
 }
@@ -652,7 +652,7 @@ func TestAWaitIsOnTheStatesSpan(t *testing.T) {
 		assert.Equal(t, stateBodyWait, span.Attributes["state.body"], "the kind of the state")
 		assert.Equal(t, waitParked, span.Attributes["state.wait_mode"], "the way through the state")
 		assert.Equal(t, aFutureTime, span.Attributes["state.wait_until"], "the time the wait ends")
-		assert.Equal(t, waitTimeText(time.UnixMilli(ckpt.GetResumeAtMs())), span.Attributes["state.wait_until"], "the span and the checkpoint give the same time")
+		assert.Equal(t, WaitTimeText(time.UnixMilli(ckpt.GetResumeAtMs())), span.Attributes["state.wait_until"], "the span and the checkpoint give the same time")
 		assert.Equal(t, observability.StatusUnset, span.Status.Code, "a park is not a failure of the state")
 		assert.Equal(t, waitKeys, keysOf(span), "the span has these attributes and no other")
 	})
@@ -669,7 +669,7 @@ func TestAWaitIsOnTheStatesSpan(t *testing.T) {
 			span := spanOf(t, tracer)
 			assert.Equal(t, stateBodyWait, span.Attributes["state.body"], "the kind of the state")
 			assert.Equal(t, waitInProcess, span.Attributes["state.wait_mode"], "the way through the state")
-			assert.Equal(t, waitTimeText(entered.Add(time.Hour)), span.Attributes["state.wait_until"], "the time the wait ends, on the test's clock")
+			assert.Equal(t, WaitTimeText(entered.Add(time.Hour)), span.Attributes["state.wait_until"], "the time the wait ends, on the test's clock")
 			assert.Equal(t, waitKeys, keysOf(span), "the span has these attributes and no other: none is measured during the sleep")
 		})
 	})
@@ -760,7 +760,7 @@ func TestAContextThatEndsDuringAWaitEndsTheRun(t *testing.T) {
 				assert.NotErrorAs(t, err, &parked, "the run does not park")
 				assert.Equal(t, tc.after, time.Since(start), "the run ended when the context did, and not at the end of the wait")
 				assert.Empty(t, tools.calls["after"], "the step after the wait does not run")
-				assert.ErrorContains(t, err, `state "COOL_DOWN" wait: the run was stopped before `+waitTimeText(start.Add(time.Hour)), "the error says which wait was cut")
+				assert.ErrorContains(t, err, `state "COOL_DOWN" wait: the run was stopped before `+WaitTimeText(start.Add(time.Hour)), "the error says which wait was cut")
 
 				spans := tracer.GetSpansByName("state_machine.state.COOL_DOWN")
 				require.Len(t, spans, 1, "one span of the state")
@@ -1021,7 +1021,7 @@ func TestAWaitInAChildParksTheParent(t *testing.T) {
 		require.True(t, ok, "a host finds the wait through the parent's checkpoint")
 		assert.Equal(t, []string{"DEV", "C_WAIT"}, park.Path, "the path goes down to the child's wait state")
 		assert.True(t, resumeAt.Equal(park.ResumeAt), "the time is the child's")
-		assert.Equal(t, "workflow suspended at [DEV] (SUSPEND_REASON_NESTED): workflow waiting at [C_WAIT] until "+waitTimeText(resumeAt)+" (a timer wait)",
+		assert.Equal(t, "workflow suspended at [DEV] (SUSPEND_REASON_NESTED): workflow waiting at [C_WAIT] until "+WaitTimeText(resumeAt)+" (a timer wait)",
 			(&WorkflowSuspended{Checkpoint: ckpt}).Error(), "the parent's text says until when the child waits")
 	})
 

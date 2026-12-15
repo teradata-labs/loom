@@ -68,7 +68,7 @@ func (s *WorkflowSuspended) Error() string {
 	}
 	if ckpt.GetSuspendReason() == loomv1.SuspendReason_SUSPEND_REASON_TIMER {
 		return fmt.Sprintf("workflow waiting at %v until %s (%s)",
-			ckpt.GetStatePath(), waitTimeText(time.UnixMilli(ckpt.GetResumeAtMs())), ParkReasonName(ckpt.GetSuspendReason()))
+			ckpt.GetStatePath(), WaitTimeText(time.UnixMilli(ckpt.GetResumeAtMs())), ParkReasonName(ckpt.GetSuspendReason()))
 	}
 	if gate := ckpt.GetPendingGate(); gate != nil {
 		// A state machine's gate stands at a state, not a stage: its

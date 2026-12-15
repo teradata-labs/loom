@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -229,7 +230,7 @@ func TestWorkflowRun_AWaitParksAndSaysUntilWhen(t *testing.T) {
 	for _, want := range []string{
 		"⏸  WORKFLOW PARKED — WAITING FOR A TIME",
 		"State:  COOL_DOWN",
-		"Reason: A wait state (wait) waits until " + timeText(resumeAt) + ". The run may go on then. No command of looms takes it up by itself.",
+		"Reason: A wait state (wait) waits until " + orchestration.WaitTimeText(resumeAt) + ". The run may go on then. No command of looms takes it up by itself.",
 		"💾 Checkpoint written: " + c.checkpoint(),
 		"  " + resume + "\n      Go on when the time has passed. Before that the command refuses, says when the run may go on, and changes nothing.",
 		"  " + resume + " --approve\n      Go on now, also before the time. The wait state does not run again.",
@@ -257,7 +258,7 @@ func TestWorkflowResume_BeforeTheTimeIsRefusedAndChangesNothing(t *testing.T) {
 
 	out, status := c.run("resume", 60)
 	assert.Equal(t, 1, status, "a refused resume ends with status 1; its output:\n%s", out)
-	assert.Contains(t, out, "❌ the run waits for a time that has not come: the run waits at COOL_DOWN until "+timeText(time.UnixMilli(ckpt.GetResumeAtMs()))+", which is in ",
+	assert.Contains(t, out, "❌ the run waits for a time that has not come: the run waits at COOL_DOWN until "+orchestration.WaitTimeText(time.UnixMilli(ckpt.GetResumeAtMs()))+", which is in ",
 		"the refusal says where the run waits and until when")
 	assert.Contains(t, out, "It may go on then: run this command again. To go on now, add --approve; to end the run, add --reject. Nothing was changed",
 		"the refusal says what to do")
@@ -301,7 +302,7 @@ func TestWorkflowResume_AfterTheTimeGoesOn(t *testing.T) {
 	out, status := c.run("resume", 60)
 	require.Equal(t, 0, status, "the resume takes the run up; its output:\n%s", out)
 	assert.Contains(t, out, "   Parked at: COOL_DOWN (a timer wait), decision: GATE_ACTION_APPROVE", "the command approves for the clock")
-	assert.Contains(t, out, "   The time of the wait has passed ("+timeText(resumeAt)+"): the run goes on.", "the command says why it goes on")
+	assert.Contains(t, out, "   The time of the wait has passed ("+orchestration.WaitTimeText(resumeAt)+"): the run goes on.", "the command says why it goes on")
 	assert.Contains(t, out, "WORKFLOW COMPLETED", "the run went on to its end")
 	assert.NotContains(t, out, "WORKFLOW PARKED", "the run did not park again")
 }
@@ -314,7 +315,7 @@ func TestWorkflowResume_RejectEndsARunThatWaits(t *testing.T) {
 	out, status := c.run("resume", 60, "reject")
 	require.Equal(t, 0, status, "a rejection is not a failure of the command; its output:\n%s", out)
 	assert.Contains(t, out, "🛑 Workflow rejected at state COOL_DOWN, where it parked on a timer wait. No further states run.", "what was rejected")
-	assert.Contains(t, out, "   The run waited until "+timeText(time.UnixMilli(ckpt.GetResumeAtMs()))+".", "the command says until when the run waited")
+	assert.Contains(t, out, "   The run waited until "+orchestration.WaitTimeText(time.UnixMilli(ckpt.GetResumeAtMs()))+".", "the command says until when the run waited")
 	assert.NotContains(t, out, "WORKFLOW COMPLETED", "nothing ran")
 	finished := c.stored(ckpt.GetWorkflowId())
 	require.NotNil(t, finished, "the stored record of the run")
@@ -498,35 +499,88 @@ func TestSleepThroughParkedWait_AClockThatIsSetBackSleepsAgain(t *testing.T) {
 	assert.False(t, clock.Before(at), "the command returns only when the clock has reached the time")
 }
 
-// While `looms workflow resume --wait-timers` sleeps, another command can
-// reject the run or take it up. The sleeping command checks the run again
-// when it wakes and then refuses: it must not go on with a checkpoint that
-// is no longer the newest of its run. Before, it checked only before the
-// sleep, so a run rejected during the sleep went on, and a run approved
-// during it ran the steps after the wait twice.
-func TestResume_WaitTimersChecksTheRunAgainAfterItSlept(t *testing.T) {
+// waitThenMarkMachine writes a state machine that waits, then runs a step
+// with a side effect (MARK appends one line to a file), then an agent step,
+// and returns the workflow file and the file MARK appends to. A test counts
+// the lines to see how often the steps after the wait ran, and holds a run
+// at the agent step's model call (holdResume).
+func waitThenMarkMachine(t *testing.T, seconds int) (workflowPath, marksPath string) {
+	t.Helper()
+	marksPath = filepath.Join(os.Getenv("LOOM_DATA_DIR"), "wait-marks.txt")
+	spec := fmt.Sprintf(`apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: wait-then-mark
+  description: A wait, then a step with a side effect, then an agent step.
+spec:
+  type: state-machine
+  entry_state: COOL_DOWN
+  states:
+    COOL_DOWN:
+      wait:
+        seconds: %d
+      route:
+        done: MARK
+
+    MARK:
+      tool:
+        name: shell_execute
+        params:
+          command: "echo mark >> %s && echo marked"
+      route:
+        marked: WRITE
+
+    WRITE:
+      agent:
+        agent_id: note-writer
+        instructions: Write one sentence.
+      vocab:
+        - written
+      route:
+        written: DONE
+
+    DONE:
+      terminal: true
+`, seconds, marksPath)
+	workflowPath = filepath.Join(t.TempDir(), "wait-then-mark.yaml")
+	require.NoError(t, os.WriteFile(workflowPath, []byte(spec), 0o600), "write the workflow file")
+	return workflowPath, marksPath
+}
+
+// While `looms workflow resume --wait-timers` sleeps it holds no claim, so
+// another command can reject the run, take it up and finish it, or be
+// running its steps when the sleeping command wakes. The sleeping command
+// claims the run when it wakes, and is then refused: it must not go on with
+// its checkpoint. Before, it looked at the run only before the sleep, so a
+// run rejected during the sleep went on, and a run approved during it ran
+// the steps after the wait twice.
+func TestResume_WaitTimersClaimsTheRunWhenItWakes(t *testing.T) {
 	approve := &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE}
 	reject := &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REJECT}
 	for _, tc := range []struct {
 		name string
-		// during is the decision another command gives while this one
-		// sleeps; nil is no other command.
+		// during is what another command does while this one sleeps: nil is
+		// nothing; a decision is a resume that ends before this one wakes;
+		// held is a resume with --approve that is still running the steps
+		// when this one wakes.
 		during *loomv1.GateDecision
-		// completed is how often the output says that a run completed.
-		completed int
+		held   bool
+		// wantIs is the refusal of the command that slept; nil is none.
+		wantIs error
+		// marks is how often the step after the wait ran in all.
+		marks int
 	}{
-		{name: "no other command: the run goes on", completed: 1},
-		{name: "the run is rejected during the sleep: refused", during: reject, completed: 0},
-		{name: "the run is approved during the sleep: refused, and the steps after the wait run once", during: approve, completed: 1},
+		{name: "no other command: the run goes on", marks: 1},
+		{name: "the run is rejected during the sleep", during: reject, wantIs: errCheckpointSuperseded, marks: 0},
+		{name: "the run is approved and finishes during the sleep", during: approve, wantIs: errCheckpointSuperseded, marks: 1},
+		{name: "another command is still running the steps when this one wakes", held: true, wantIs: errRunClaimed, marks: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resumeGuardSetup(t)
+			resumeClaimSetup(t)
 			origWaitTimers := workflowWaitTimers
 			t.Cleanup(func() { workflowWaitTimers = origWaitTimers })
-			dir := t.TempDir()
-			workflowPath := filepath.Join(dir, waitWorkflowFile)
-			require.NoError(t, os.WriteFile(workflowPath, []byte(waitMachine(3600)), 0o600), "write the workflow file")
-			checkpointPath := filepath.Join(dir, waitCheckpointFile)
+			workflowPath, marksPath := waitThenMarkMachine(t, 3600)
+			checkpointPath := filepath.Join(t.TempDir(), waitCheckpointFile)
 			pattern := runUntilPark(t, workflowPath, checkpointPath)
 
 			// The command's clock is the test's: the sleep takes no time,
@@ -538,27 +592,132 @@ func TestResume_WaitTimersChecksTheRunAgainAfterItSlept(t *testing.T) {
 			clock := time.Now()
 			rt.now = func() time.Time { return clock }
 			var otherErr error
+			var other *heldResume
 			rt.sleep = func(d time.Duration) {
 				clock = clock.Add(d)
-				if tc.during == nil {
-					return
+				switch {
+				case tc.held:
+					// The other command is not a sleeper: it approves, which
+					// goes on before the time.
+					workflowWaitTimers = false
+					other = holdResume(t, workflowPath, pattern, checkpointPath)
+					workflowWaitTimers = true
+				case tc.during != nil:
+					cmd := workflowProcess(t)
+					defer cmd.Close()
+					otherErr = cmd.resume(workflowPath, pattern, checkpointPath, "", tc.during)
 				}
-				other := workflowProcess(t)
-				defer other.Close()
-				otherErr = other.resume(workflowPath, pattern, checkpointPath, "", tc.during)
 			}
 
+			// A command that is refused ends at once. One that is not would
+			// run the steps and wait for the session the held run uses: the
+			// bound makes a lost refusal a failure and not a hang.
 			var err error
-			out := captureStdout(t, func() { err = rt.resume(workflowPath, pattern, checkpointPath, "", nil) })
-			require.NoError(t, otherErr, "precondition: the other command's decision was taken")
-			assert.Contains(t, out, "--wait-timers: the command sleeps until then.", "precondition: the command slept")
-			assert.Equal(t, tc.completed, strings.Count(out, "WORKFLOW COMPLETED"), "how often a run completed; the output:\n%s", out)
-			if tc.during == nil {
-				require.NoError(t, err, "the run goes on when its time has come")
-				return
+			var out string
+			if _, soon := endsWithinAMinute(func() {
+				out = captureStdout(t, func() { err = rt.resume(workflowPath, pattern, checkpointPath, "", nil) })
+			}); !soon {
+				if other != nil {
+					other.llm.open()
+				}
+				t.Fatal("the command that slept did not end within a minute: it was not refused, and waits for the run that the other command holds")
 			}
-			require.ErrorIs(t, err, errCheckpointSuperseded, "the command refuses a run that another command ended or took up")
+			require.NoError(t, otherErr, "precondition: the other command's decision was taken")
+			if tc.held {
+				require.True(t, other.inside, "precondition: the other command is inside its run; it ended with: %v", other.err)
+			}
+			assert.Contains(t, out, "--wait-timers: the command sleeps until then.", "precondition: the command slept")
+			if tc.wantIs == nil {
+				require.NoError(t, err, "the run goes on when its time has come")
+			} else {
+				require.ErrorIs(t, err, tc.wantIs, "the command that slept is refused")
+			}
+			if tc.held {
+				require.NoError(t, other.finish(), "the other command's run goes on to its end")
+			}
+			assert.Equal(t, tc.marks, marksIn(t, marksPath), "how often the step after the wait ran")
 		})
+	}
+}
+
+// Two `looms workflow resume --wait-timers` commands for one parked run wake
+// at the same instant: both wait for the same time. Exactly one takes the
+// run up, and the step after the wait runs once. Without a claim this was
+// not a rare race but the usual outcome: both passed the look at the stored
+// record, and both ran.
+func TestResume_TwoCommandsThatWaitForOneRunWakeTogether(t *testing.T) {
+	resumeClaimSetup(t)
+	origWaitTimers := workflowWaitTimers
+	t.Cleanup(func() { workflowWaitTimers = origWaitTimers })
+	workflowPath, marksPath := waitThenMarkMachine(t, 3600)
+	checkpointPath := filepath.Join(t.TempDir(), waitCheckpointFile)
+	pattern := runUntilPark(t, workflowPath, checkpointPath)
+	workflowWaitTimers = true
+	workflowTimeout = 7200
+
+	// Each command is a goroutine here, and a process of its own in use. A
+	// command sets process-wide flag variables when it starts (the tenant
+	// of the checkpoint), so the commands are started one after the other,
+	// each up to its sleep; from the wake on they run at the same time, as
+	// two processes would.
+	const commands = 2
+	var ended sync.WaitGroup
+	wake := make(chan struct{})
+	errs := make([]error, commands)
+	ended.Add(commands)
+	_, soon := endsWithinAMinute(func() {
+		captureStdout(t, func() {
+			startAndWake(t, commands, errs, &ended, wake, workflowPath, pattern, checkpointPath)
+		})
+	})
+	require.True(t, soon, "the two commands did not end within a minute: neither was refused, and one waits for the session the other uses")
+
+	went := 0
+	for i, err := range errs {
+		if err == nil {
+			went++
+			continue
+		}
+		assert.True(t, errors.Is(err, errRunClaimed) || errors.Is(err, errCheckpointSuperseded),
+			"command %d is refused because the other one holds or finished the run; it ended with: %v", i, err)
+	}
+	assert.Equal(t, 1, went, "exactly one command takes the run up")
+	assert.Equal(t, 1, marksIn(t, marksPath), "the step after the wait ran once")
+}
+
+// startAndWake starts the commands of
+// TestResume_TwoCommandsThatWaitForOneRunWakeTogether, each up to its sleep,
+// wakes them together and waits until all have ended.
+func startAndWake(t *testing.T, commands int, errs []error, ended *sync.WaitGroup, wake chan struct{},
+	workflowPath string, pattern *loomv1.WorkflowPattern, checkpointPath string) {
+	t.Helper()
+	{
+		for i := range commands {
+			rt := workflowProcess(t)
+			clock := time.Now()
+			rt.now = func() time.Time { return clock }
+			asleep := make(chan struct{})
+			var once sync.Once
+			rt.sleep = func(d time.Duration) {
+				clock = clock.Add(d)
+				once.Do(func() { close(asleep) })
+				<-wake
+			}
+			done := make(chan struct{})
+			go func() {
+				defer ended.Done()
+				defer close(done)
+				defer rt.Close()
+				errs[i] = rt.resume(workflowPath, pattern, checkpointPath, "", nil)
+			}()
+			select {
+			case <-asleep:
+			case <-done:
+				// The command ended before it slept; the checks below say why.
+			}
+		}
+		close(wake)
+		ended.Wait()
 	}
 }
 

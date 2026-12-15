@@ -79,7 +79,7 @@ const (
 	// waitModeKey holds the way through the state: waitAlreadyDue,
 	// waitInProcess or waitParked.
 	waitModeKey = "wait_mode"
-	// waitUntilKey holds the time the wait ends (waitTimeText).
+	// waitUntilKey holds the time the wait ends (WaitTimeText).
 	waitUntilKey = "wait_until"
 )
 
@@ -103,10 +103,11 @@ const refusalWait = "wait_unresolved"
 // same error.
 var ErrWaitDecision = errors.New("a timer wait takes approve or reject")
 
-// waitTimeText is a time a wait ends at, as the engine writes it for a
+// WaitTimeText is a time a wait ends at, as the engine writes it for a
 // person and on a span: UTC, in RFC 3339, with a fraction of a second only
-// when the time has one.
-func waitTimeText(t time.Time) string {
+// when the time has one. A host that prints the time of a wait (TimerParkOf)
+// uses it, so that its text and the engine's are one form.
+func WaitTimeText(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
@@ -286,18 +287,18 @@ func (e *StateMachineExecutor) runWaitState(ctx context.Context, state *machineS
 		mode = waitInProcess
 	}
 	if span != nil {
-		span.SetAttribute("state.wait_until", waitTimeText(until))
+		span.SetAttribute("state.wait_until", WaitTimeText(until))
 		span.SetAttribute("state.wait_mode", mode)
 	}
 	e.orchestrator.logger.Info("Wait state entered",
 		zap.String("workflow_id", e.workflowID),
 		zap.String("state", name),
-		zap.String("wait_until", waitTimeText(until)),
+		zap.String("wait_until", WaitTimeText(until)),
 		zap.String("wait_mode", mode))
 
 	if mode == waitInProcess {
 		if err := sleepUntil(ctx, until); err != nil {
-			err = fmt.Errorf("state %q wait: the run was stopped before %s: %w", name, waitTimeText(until), err)
+			err = fmt.Errorf("state %q wait: the run was stopped before %s: %w", name, WaitTimeText(until), err)
 			if span != nil {
 				span.RecordError(err)
 			}
@@ -325,7 +326,7 @@ func waitResult(name, message, mode string, until time.Time, took time.Duration)
 		Metadata: map[string]string{
 			"state":          name,
 			waitModeKey:      mode,
-			waitUntilKey:     waitTimeText(until),
+			waitUntilKey:     WaitTimeText(until),
 			reservedRouteKey: waitDoneRoute,
 		},
 		ConfidenceScore: 1.0,
@@ -348,7 +349,7 @@ func (e *StateMachineExecutor) suspendTimer(ctx context.Context, state *machineS
 	e.orchestrator.logger.Info("State machine parked at a wait state",
 		zap.String("workflow_id", e.workflowID),
 		zap.String("state", state.current),
-		zap.String("resume_at", waitTimeText(time.UnixMilli(ckpt.ResumeAtMs))),
+		zap.String("resume_at", WaitTimeText(time.UnixMilli(ckpt.ResumeAtMs))),
 		zap.Int64("resume_at_ms", ckpt.ResumeAtMs))
 	return &WorkflowSuspended{Checkpoint: ckpt}
 }

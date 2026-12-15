@@ -620,7 +620,7 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 			e.orchestrator.logger.Info("Resuming past a wait state",
 				zap.String("workflow_id", ckpt.WorkflowId),
 				zap.String("state", current),
-				zap.String("resume_at", waitTimeText(time.UnixMilli(ckpt.GetResumeAtMs()))),
+				zap.String("resume_at", WaitTimeText(time.UnixMilli(ckpt.GetResumeAtMs()))),
 				zap.Bool("before_its_time", time.Now().Before(time.UnixMilli(ckpt.GetResumeAtMs()))))
 
 		case loomv1.SuspendReason_SUSPEND_REASON_NESTED:

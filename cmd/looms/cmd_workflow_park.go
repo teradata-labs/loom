@@ -272,14 +272,7 @@ func parkWords(p orchestration.Park) parkText {
 // (WorkflowCheckpoint.resume_at_ms), as the command prints it: UTC, in
 // RFC 3339.
 func waitTime(ckpt *loomv1.WorkflowCheckpoint) string {
-	return timeText(time.UnixMilli(ckpt.GetResumeAtMs()))
-}
-
-// timeText is a point in time as the command prints it for a wait: UTC, in
-// RFC 3339, with a fraction of a second only when the time has one. It is
-// the form the engine's own text of the park has.
-func timeText(t time.Time) string {
-	return t.UTC().Format(time.RFC3339Nano)
+	return orchestration.WaitTimeText(time.UnixMilli(ckpt.GetResumeAtMs()))
 }
 
 // spentIn is what the run of ckpt spent: the sum the engine compares with the
@@ -407,7 +400,7 @@ func resumeDecisionFor(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDec
 	case decision == nil:
 		return nil, fmt.Errorf("%w: the run waits at %s until %s, which is in %s. It may go on then: run this command again. "+
 			"To go on now, add --approve; to end the run, add --reject. Nothing was changed",
-			errWaitNotDue, at, timeText(wait.ResumeAt), timeLeft(wait.ResumeAt, now))
+			errWaitNotDue, at, orchestration.WaitTimeText(wait.ResumeAt), timeLeft(wait.ResumeAt, now))
 	case decision.GetAction() == loomv1.GateAction_GATE_ACTION_REVISE:
 		return nil, fmt.Errorf("--revise does not apply: the run waits for a time at %s, and %w. Nothing was changed",
 			at, orchestration.ErrWaitDecision)
@@ -453,11 +446,11 @@ func sleepThroughParkedWait(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.Ga
 		if timeout > 0 && !wait.ResumeAt.Before(start.Add(timeout)) {
 			return at2.Sub(start), fmt.Errorf("%w: the run waits at %s until %s, which is in %s, and --timeout is %s. "+
 				"Give a longer --timeout, or run the command again then. To go on now, add --approve; to end the run, add --reject. Nothing was changed",
-				errWaitPastTimeout, at, timeText(wait.ResumeAt), timeLeft(wait.ResumeAt, at2), timeout)
+				errWaitPastTimeout, at, orchestration.WaitTimeText(wait.ResumeAt), timeLeft(wait.ResumeAt, at2), timeout)
 		}
 		if !said {
 			fmt.Printf("⏳ The run waits at %s until %s (in %s). --wait-timers: the command sleeps until then.\n",
-				at, timeText(wait.ResumeAt), timeLeft(wait.ResumeAt, at2))
+				at, orchestration.WaitTimeText(wait.ResumeAt), timeLeft(wait.ResumeAt, at2))
 			said = true
 		}
 		sleep(left)
@@ -485,7 +478,7 @@ func timeLeft(at, now time.Time) string {
 // (resumeNotice): whether the time has passed, so that a person who ends a
 // wait early with --approve is told so.
 func waitResumeNotice(wait orchestration.TimerPark, action loomv1.GateAction, now time.Time) string {
-	until := timeText(wait.ResumeAt)
+	until := orchestration.WaitTimeText(wait.ResumeAt)
 	switch {
 	case action == loomv1.GateAction_GATE_ACTION_REJECT:
 		return fmt.Sprintf("   The run waited until %s.", until)

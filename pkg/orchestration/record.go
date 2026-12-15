@@ -25,6 +25,7 @@ import (
 	"sync"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/checkpoint"
 	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 )
 
@@ -196,8 +197,13 @@ func newMemRecords() *memRecords {
 type walkKey struct{}
 
 // walkVar is the variable a top run keeps its walk under, so a resume from
-// its checkpoint is the same walk and finds the records it left.
-const walkVar = ownPrefix + "walk"
+// its checkpoint is the same walk and finds the records it left. The name is
+// defined in pkg/checkpoint, the leaf package, because a checkpoint store
+// reads the walk id too, to tell whether a stored record is of the run that
+// is about to be resumed (checkpoint.ApplyClaim), and a store cannot import
+// this package. It is one of the engine's own names: it begins with
+// ownPrefix (TestWalkVarIsAnEngineName).
+const walkVar = checkpoint.WalkVar
 
 // withWalk is ctx inside walk.
 func withWalk(ctx context.Context, walk string) context.Context {
