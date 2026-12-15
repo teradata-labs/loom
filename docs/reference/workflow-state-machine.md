@@ -511,6 +511,8 @@ A placeholder the run cannot fill stays as written, except in `agent_dir`. A bin
 
 **`max_cost_usd`.** After each body runs, when the run's spending (children included) is above the ceiling, the run parks with `SUSPEND_REASON_COST_CAP`.
 
+**Wait states.** A wait state whose time has not come parks the run with `SUSPEND_REASON_TIMER` and the time in the checkpoint's `resume_at_ms`, unless the host waits in the process. It is the one park that waits for the clock and not for a person. A resume with APPROVE goes on, at any time, and a resume with REVISE is refused. See [Wait States](#wait-states).
+
 **`hitl_gate`.** Evaluated after the body and the send-back check, before routing, and not for a failed step. A wait state has no gate: the definition check refuses one. A failed call of a tool state with `route_on: status` that takes its `error` route is not a failed step: the gate is asked, with the error text as the output.
 
 | Key | Type | Default | What the engine does |
