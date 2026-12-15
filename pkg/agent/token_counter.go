@@ -191,12 +191,21 @@ func (tc *TokenCounter) CountTokensMultiple(texts ...string) int {
 // EstimateMessagesTokens estimates token count for a slice of messages.
 // Includes formatting overhead for message structure.
 func (tc *TokenCounter) EstimateMessagesTokens(messages []Message) int {
+	return tc.estimateMessagesTokens(messages, tc.CountTokens)
+}
+
+// estimateMessagesTokens is EstimateMessagesTokens with the count of a
+// message's content supplied by the caller. SegmentedMemory passes its
+// memoised count (contentTokensLocked), so that a recount of L1 does not
+// tokenize a row it has counted before. contentTokens must return what
+// CountTokens returns for the same string.
+func (tc *TokenCounter) estimateMessagesTokens(messages []Message, contentTokens func(string) int) int {
 	total := 0
 	for _, msg := range messages {
 		// Message overhead: role + formatting (~10 tokens per message)
 		total += 10
 		// Content tokens
-		total += tc.CountTokens(msg.Content)
+		total += contentTokens(msg.Content)
 		// Tool call tokens (if present)
 		if len(msg.ToolCalls) > 0 {
 			total += tc.CountTokens(fmt.Sprintf("%v", msg.ToolCalls))
