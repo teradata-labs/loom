@@ -55,7 +55,7 @@ The Multi-Agent Orchestration System coordinates **multiple agents using workflo
 7. **Pair Programming**: Driver/navigator role-based code generation and review
 8. **Teacher-Student**: Knowledge transfer from expert to learner
 9. **Iterative Pipeline**: Self-correcting pipeline with restart coordination
-10. **State Machine**: A graph of agent, tool and delegate states walked by routing on each state's signal (see [State Machine Workflow Reference](../reference/workflow-state-machine.md))
+10. **State Machine**: A graph of agent, tool, delegate and wait states walked by routing on each state's signal (see [State Machine Workflow Reference](../reference/workflow-state-machine.md))
 
 The system provides **both programmatic (fluent API) and declarative (Kubernetes-style YAML)** workflow definition, with full observability (Hawk tracing), tri-modal communication (broadcast, queue, shared memory), and cost tracking per agent.
 

@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -297,6 +298,23 @@ func TestRenderPark_SaysWhyAStateMachineParked(t *testing.T) {
 				reject,
 			},
 			absent: []string{"--approve", "--revise", "asks:"},
+		},
+		{
+			// The whole text of a wait, at the top and in a child, is pinned
+			// by TestRenderPark_AWaitSaysUntilWhenAndHowToTakeTheRunUp.
+			name: "TIMER says until when the run waits, and offers no revision",
+			ckpt: timerCheckpoint("COOL_DOWN", time.Date(2027, 1, 31, 9, 0, 0, 0, time.UTC)),
+			want: []string{
+				"⏸  WORKFLOW PARKED — WAITING FOR A TIME",
+				"State:  COOL_DOWN",
+				"Reason: A wait state (wait) waits until 2027-01-31T09:00:00Z. The run may go on then. No command of looms takes it up by itself.",
+				"  " + file,
+				approve,
+				"      Go on now, also before the time. The wait state does not run again.",
+				reject,
+				"  looms workflow resume wf.yaml --workflow-id machine-1 --user alice",
+			},
+			absent: []string{"--revise", "asks:"},
 		},
 		{
 			name: "UNSPECIFIED is a checkpoint a host kept on an edge",

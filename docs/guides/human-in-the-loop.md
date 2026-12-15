@@ -418,7 +418,8 @@ Only the CLI keeps a checkpoint and resumes from it. `looms serve`
 (`ExecuteWorkflow`, `StreamWorkflow`) and its scheduler set no inline
 handler, keep no checkpoint and have no resume call. A workflow that reaches
 a gate there, or a state machine that parks for another reason (a cost
-ceiling, a transition bound, a step that could not run and has no manager),
+ceiling, a transition bound, a step that could not run and has no manager, a
+wait state whose time has not come),
 ends: the caller gets `FailedPrecondition` with a message that begins
 `workflow parked:` and names the place, the stored execution and the
 schedule's history have status `failed` with the same text, and the server

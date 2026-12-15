@@ -130,7 +130,8 @@ func withLoopMap(prompt string, sm *loomv1.StateMachinePattern, seat string, tex
 			line(TextStepMapPhase, routed, name, "")
 		case st.GetDelegate() != nil:
 			line(TextStepMapChild, "", name, "")
-		case st.GetTool() != nil && routed != "":
+		case (st.GetTool() != nil || st.GetWait() != nil) && routed != "":
+			// A wait step is a fixed step too: sent back, it waits again.
 			line(TextStepMapToolNamed, routed, name, "")
 		default:
 			line(TextStepMapTool, "", name, "")

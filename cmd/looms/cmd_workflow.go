@@ -69,6 +69,9 @@ var (
 	resumeTakeOver    bool
 	workflowUser      string
 	workflowTrustFlag bool
+	// workflowWaitTimers is --wait-timers of run and of resume: the command
+	// sleeps through a state machine's wait states.
+	workflowWaitTimers bool
 )
 
 // workflowCmd represents the workflow command
@@ -144,6 +147,14 @@ Flags:
   --dry-run   Validate workflow without executing
   --timeout   Execution timeout in seconds (default: 3600)
   --trust     Run a file in the saved-workflows folder as your own
+  --wait-timers  Sleep through a state machine's wait states
+
+A state machine's wait state (wait) waits for a time. Without --wait-timers
+the run parks there: the command prints until when the run waits and the
+command that resumes it, and ends. No command of looms takes such a run up by
+itself. With --wait-timers the command sleeps in the wait state until its
+time and goes on. A wait that ends at or after --timeout is not slept into:
+the run parks at it, as it does without the flag.
 
 Only the file named here is trusted: its tool states use the tools of its
 agents as configured. A file in the saved-workflows folder
@@ -182,10 +193,30 @@ gated output, then resume with exactly one decision flag:
   --reject             end the workflow without executing later stages
 
 A state machine also parks on a cost ceiling, a transition bound, a signal
-that nothing routes, a step that could not run, and a child run that parked.
-'looms workflow run' prints the state, the reason and the commands that take
-the run up, each with what it does for that reason. The decisions for each
-reason are in docs/reference/workflow-state-machine.md ("Resume").
+that nothing routes, a step that could not run, a wait for a time, and a
+child run that parked. 'looms workflow run' prints the state, the reason and
+the commands that take the run up, each with what it does for that reason.
+The decisions for each reason are in docs/reference/workflow-state-machine.md
+("Resume").
+
+A state machine that parked at a wait state (wait) is the one run that is
+resumed with no decision flag:
+
+  (no flag)   go on when the time has passed; before that the command
+              refuses, says when the run may go on, and changes nothing
+  --approve   go on now, also before the time
+  --reject    end the run
+  --revise    refused: a wait has no answer to revise
+
+With --wait-timers and no decision flag, the command sleeps until the time
+of the wait the run is parked at and then goes on, when that time is inside
+--timeout; when it is not, the command refuses at once and changes nothing.
+It holds no claim on the run while it sleeps, so another command can still
+approve or reject the run; it claims the run when it wakes, and is refused
+when the run was ended or taken up meanwhile. --take-over does not go with
+such a sleep: the command is refused before it sleeps.
+The resumed run also sleeps through the wait states it enters after that, as
+'looms workflow run --wait-timers' does. The sleep counts toward --timeout.
 
 For a pipeline or an iterative workflow, the workflow file must be IDENTICAL
 to the one the run started with: the checkpoint records a fingerprint of the
@@ -283,17 +314,19 @@ func init() {
 	runCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the HITL gate checkpoint to this file on suspension (default: <workflow>.checkpoint.pb; also disables interactive gate prompts)")
 	runCmd.Flags().StringVar(&workflowUser, "user", "", workflowUserFlagHelp)
 	runCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
+	runCmd.Flags().BoolVar(&workflowWaitTimers, "wait-timers", false, workflowWaitTimersFlagHelp)
 
 	// Flags for resume command
-	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue; for a state machine that parked, take the run up")
+	resumeCmd.Flags().BoolVar(&resumeApprove, "approve", false, "Approve the pending gate and continue; for a state machine that parked, take the run up (at a wait state: go on now, also before the time)")
 	resumeCmd.Flags().BoolVar(&resumeReject, "reject", false, "Reject the pending gate, or the parked run, and end the workflow")
-	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback; for a state machine that parked, run the state again with it")
+	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback; for a state machine that parked, run the state again with it (refused at a wait state)")
 	resumeCmd.Flags().StringVar(&resumeWorkflowID, "workflow-id", "", "Resume the checkpoint stored under this workflow ID in the storage backend, instead of a checkpoint file")
 	resumeCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds; for a state machine also how long this command's claim on the run holds (0: no timeout, and a claim with no end)")
 	resumeCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the next HITL gate checkpoint to this file if the run suspends again")
 	resumeCmd.Flags().BoolVar(&resumeTakeOver, "take-over", false, resumeTakeOverFlagHelp)
 	resumeCmd.Flags().StringVar(&workflowUser, "user", "", workflowUserFlagHelp)
 	resumeCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
+	resumeCmd.Flags().BoolVar(&workflowWaitTimers, "wait-timers", false, workflowWaitTimersFlagHelp)
 
 	// Flags for list command
 	listCmd.Flags().StringVarP(&workflowDir, "dir", "d", "", "Directory to search (default: auto-detect)")
@@ -572,9 +605,11 @@ func resumeWorkflow(workflowPath, checkpointFile string) error {
 
 // resume is `looms workflow resume` once its flags and its workflow file are
 // read: it loads the checkpoint, applies decision to it and prints the
-// outcome. resumeWorkflow calls it, and runResume ends the process with
-// status 1 on an error. A test calls it on a runtime that has a scripted
-// model (newLLM).
+// outcome. A nil decision is a command with no decision flag: a run that
+// waits for a time goes on when its time has passed, and every other resume
+// is refused (resumeDecisionFor). resumeWorkflow calls it, and runResume
+// ends the process with status 1 on an error. A test calls it on a runtime
+// that has a scripted model (newLLM).
 //
 // The checkpoint comes from checkpointFile or, when workflowID is set, from
 // the storage backend (validateResumeSource has checked that one of the two
@@ -611,19 +646,79 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 		return err
 	}
 
-	// A state machine's run is claimed before any decision is applied, a
-	// rejection included. A checkpoint that is not the newest of its run is
-	// refused: a resume of it would run the steps after it again, and a
-	// rejection of it would end the record of a run that went on. So is a
-	// run that another command holds: its steps are running.
-	nowMs := time.Now().UnixMilli()
-	var deadlineMs int64 // 0: no timeout, and a claim with no end
-	if workflowTimeout > 0 {
-		deadlineMs = nowMs + int64(workflowTimeout)*1000
+	// The command's clock: the claim's times and the wait's time are read
+	// from it.
+	clock, sleep := rt.now, rt.sleep
+	if clock == nil {
+		clock = time.Now
 	}
-	claim := newResumeClaim(nowMs, deadlineMs)
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	timeout := time.Duration(workflowTimeout) * time.Second // 0: no timeout
+	// endFor is the end of a claim made at atMs with left of --timeout
+	// still to go: 0, a claim with no end, when the command has no timeout.
+	endFor := func(atMs int64, left time.Duration) int64 {
+		if timeout <= 0 {
+			return 0
+		}
+		return atMs + left.Milliseconds()
+	}
+	startMs := clock().UnixMilli()
+
+	// First a look at the stored record of the run, which writes nothing: a
+	// checkpoint that is not the newest of its run is refused before any
+	// decision is applied, a rejection included (a resume of it would run
+	// the steps after it again, and a rejection of it would end the record
+	// of a run that went on), and so is a run that another command holds.
+	// The refusal comes before the command decides or sleeps.
+	if err := lookAtRun(context.Background(), rt.openCheckpoints, workflowPath, ckpt, newResumeClaim(startMs, endFor(startMs, timeout)), resumeTakeOver); err != nil {
+		return err
+	}
+
+	// A run that waits for a time goes on with no decision flag when its
+	// time has passed, and is refused before that. The refusal comes before
+	// anything is printed, started or claimed, and changes nothing.
+	//
+	// With --wait-timers and no decision flag, the command first sleeps
+	// until the time of the wait the run is parked at, when that time is
+	// inside --timeout. It holds no claim while it sleeps: a person can
+	// still approve or reject the run from another terminal.
+	slept, err := sleepThroughParkedWait(ckpt, decision, workflowWaitTimers, resumeTakeOver, timeout, clock, sleep)
+	if err != nil {
+		rt.logger.Warn("Resume with --wait-timers refused before the run was taken up",
+			zap.String("workflow_id", ckpt.GetWorkflowId()), zap.Duration("slept", slept), zap.Error(err))
+		return err
+	}
+	if slept > 0 {
+		rt.logger.Info("Slept in the command through the wait the run is parked at",
+			zap.String("workflow_id", ckpt.GetWorkflowId()), zap.Duration("slept", slept))
+	}
+	now := clock()
+	decision, err = resumeDecisionFor(ckpt, decision, now)
+	if err != nil {
+		return err
+	}
+
+	// The run is claimed when the command takes it up: after the decision is
+	// settled and after any sleep, before anything of the run starts. The
+	// claim is the check that counts. While the command slept, or since its
+	// look, another command may have rejected the run, taken it up, or be
+	// running its steps; and of two commands that woke at the same instant
+	// exactly one gets the claim.
+	//
+	// The claim ends at the command's deadline: now plus --timeout, less
+	// what the command slept for a wait (the sleep counts toward
+	// --timeout). sleepThroughParkedWait has refused a wait that leaves
+	// nothing of it.
+	deadlineMs := endFor(now.UnixMilli(), timeout-slept)
+	claim := newResumeClaim(now.UnixMilli(), deadlineMs)
 	claimed, err := takeUpRun(context.Background(), rt.openCheckpoints, workflowPath, ckpt, claim, resumeTakeOver)
 	if err != nil {
+		if slept > 0 {
+			rt.logger.Warn("Resume refused after the command slept: the run was ended or taken up meanwhile",
+				zap.String("workflow_id", ckpt.GetWorkflowId()), zap.Duration("slept", slept), zap.Error(err))
+		}
 		return err
 	}
 	if claimed {
@@ -639,6 +734,9 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	fmt.Printf("📄 Resuming workflow: %s\n", workflowPath)
 	printPatternSummary(pattern)
 	fmt.Println(resumeNotice(ckpt, decision.Action))
+	if wait, waits := orchestration.TimerParkOf(ckpt); waits {
+		fmt.Println(waitResumeNotice(wait, decision.Action, now))
+	}
 
 	if decision.Action == loomv1.GateAction_GATE_ACTION_REJECT {
 		finishStoredCheckpoint(context.Background(), rt.openCheckpoints, rt.logger, ckpt)
@@ -661,13 +759,16 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	switch {
 	case claimed && deadlineMs != 0:
 		// The claim ends at deadlineMs, so the run ends there too: the
-		// timeout of a claimed run counts from the claim, not from here.
+		// timeout of a claimed run counts from the claim, less a sleep
+		// for a wait, and not from here.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, time.UnixMilli(deadlineMs))
 		defer cancel()
 	case workflowTimeout > 0:
+		// A run that is not claimed keeps its timer from here; a sleep for
+		// a wait is taken off it.
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(workflowTimeout)*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, timeout-slept)
 		defer cancel()
 	}
 
@@ -696,8 +797,16 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	return handleWorkflowOutcome(rt, workflowPath, result, err, time.Since(startTime))
 }
 
-// buildResumeDecision maps the resume flags to a GateDecision, requiring
-// exactly one of --approve / --revise / --reject.
+// errOneResumeDecision is the refusal of a resume that was given no decision
+// flag, or more than one.
+var errOneResumeDecision = errors.New("exactly one of --approve, --revise \"feedback\", or --reject is required")
+
+// buildResumeDecision maps the resume flags to a GateDecision. More than one
+// of --approve / --revise / --reject is refused here. None of them gives a
+// nil decision and no error: which park takes a resume with no decision is
+// known only when the checkpoint is read, and resumeDecisionFor settles it
+// then (a run that waits for a time; every other park is refused with
+// errOneResumeDecision).
 func buildResumeDecision() (*loomv1.GateDecision, error) {
 	set := 0
 	if resumeApprove {
@@ -709,8 +818,11 @@ func buildResumeDecision() (*loomv1.GateDecision, error) {
 	if resumeRevise != "" {
 		set++
 	}
-	if set != 1 {
-		return nil, fmt.Errorf("exactly one of --approve, --revise \"feedback\", or --reject is required")
+	if set > 1 {
+		return nil, errOneResumeDecision
+	}
+	if set == 0 {
+		return nil, nil
 	}
 	switch {
 	case resumeApprove:
@@ -758,6 +870,10 @@ const resumeTakeOverFlagHelp = "Resume a state machine although another command'
 
 // workflowTrustFlagHelp is the --trust help text shared by run and resume.
 const workflowTrustFlagHelp = "Run the workflow file as your own even though it is in the saved-workflows folder ($LOOM_DATA_DIR/workflows), which a remote caller can write. A saved workflow that a delegate state names is never trusted"
+
+// workflowWaitTimersFlagHelp is the --wait-timers help text shared by run and
+// resume.
+const workflowWaitTimersFlagHelp = "Sleep in the command through a state machine's wait states until their time, instead of parking the run at each. A wait that ends at or after --timeout is not slept into: the run parks at it. A process that ends during a sleep keeps no checkpoint of it"
 
 // workflowUserFlagHelp is the --user help text shared by run and resume.
 const workflowUserFlagHelp = "Tenant user ID that owns the workflow checkpoint in the storage backend (postgres: required for run and for resume --workflow-id; a resume from a checkpoint file uses the tenant the file records)"
@@ -1195,6 +1311,11 @@ type workflowRuntime struct {
 	// newLLM creates the run's LLM provider and names it. nil means
 	// createLLMProvider (the looms config); a test sets a scripted one.
 	newLLM func() (agent.LLMProvider, string)
+	// now and sleep are the clock of `looms workflow resume --wait-timers`
+	// for the wait a run is parked at (sleepThroughParkedWait). nil means
+	// time.Now and time.Sleep; a test gives its own.
+	now   func() time.Time
+	sleep func(time.Duration)
 	// tenant is the user the run's agents work as, set when their sessions
 	// are in postgres (see startOrchestrator); "" adds none (runContext).
 	tenant string
@@ -1609,6 +1730,9 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		SharedMemory: sharedMemory,
 		LLMSemaphore: llmSemaphore,
 		HITLHandler:  hitlHandler,
+		// --wait-timers: the walk sleeps in a wait state until its time. The
+		// run's context, which --timeout bounds, ends the sleep.
+		WaitInProcess: workflowWaitTimers,
 		// A delegate state that names a workflow finds it among the saved
 		// workflows, as ExecuteWorkflow's workflow_ref does in looms serve.
 		WorkflowResolver: orchestration.WorkflowsIn(registry.WorkflowsDir()),

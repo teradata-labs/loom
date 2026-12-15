@@ -78,7 +78,7 @@ func TestAgentManagementTool_StateMachineIsCheckedByItsLoader(t *testing.T) {
 		{
 			name: "an unknown key",
 			spec: "type: state-machine\nentry_state: DO\nstates:\n  DO: {agent: {agent_id: worker}, rout: {done: FIN}}\n  FIN: {terminal: true}\n",
-			want: "invalid workflow structure: spec.states.DO.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab",
+			want: "invalid workflow structure: spec.states.DO.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait",
 		},
 		{
 			name: "a value of the wrong type",

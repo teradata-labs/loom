@@ -11165,6 +11165,25 @@
       "default": "VOTING_STRATEGY_UNSPECIFIED",
       "description": "VotingStrategy defines how swarm votes are aggregated.\n\n - MAJORITY: Simple majority (\u003e50%)\n - SUPERMAJORITY: Supermajority (\u003e=2/3)\n - UNANIMOUS: Unanimous agreement (100%)\n - WEIGHTED: Weighted by agent confidence scores\n - RANKED_CHOICE: Ranked choice voting"
     },
+    "v1WaitState": {
+      "type": "object",
+      "properties": {
+        "seconds": {
+          "type": "string",
+          "format": "int64",
+          "description": "A length of time in whole seconds, counted from the moment the walk\nenters the state. At least 1 and at most 315360000 (ten years of 365\ndays, orchestration.MaxWaitSeconds)."
+        },
+        "until": {
+          "type": "string",
+          "description": "A point in time, in RFC 3339 (\"2027-01-31T09:00:00Z\"). A time that has\npassed when the state is entered ends the wait at once."
+        },
+        "fromVar": {
+          "type": "string",
+          "description": "The name of a run variable. When the state is entered, the variable\nholds a whole number of seconds (the bounds of seconds apply) or an\nRFC 3339 time. A variable that the run does not have, or that holds\nneither, stops the state: it is a step that could not run. Surrounding\nspaces of the name are removed."
+        }
+      },
+      "description": "A wait for a time: a state that does nothing until a point in time, and\nthen goes on.\n\nExactly one of seconds, until and from_var is set; the definition check\nrefuses none of them and more than one. A wait state has the route \"done\"\nand no other, and it has no hitl_gate, no vocab and is not terminal.\n\nWhen the walk enters the state, the engine works out the time the wait\nends. A time that has passed ends the state at once with \"done\". Otherwise\na host that waits in the process (orchestration.Config.WaitInProcess)\nsleeps in the state until that time, and every other host gets the run\nparked: suspend_reason TIMER, with the time in the checkpoint's\nresume_at_ms. A resume with APPROVE goes on along \"done\" whatever the clock\nsays: the host is the one that knows whether it is time. REJECT ends the\nrun. REVISE is refused.\n\nA wait adds nothing to the data: the state after it is given the message\nthat the wait state was entered with, unchanged. The engine does not read\nthat message for a signal, for \"vars\" or for a list."
+    },
     "v1WatchSharedMemoryRequest": {
       "type": "object",
       "properties": {
@@ -11629,6 +11648,10 @@
           "$ref": "#/definitions/v1DelegateState",
           "description": "Hand the work to another workflow — once, or once per item."
         },
+        "wait": {
+          "$ref": "#/definitions/v1WaitState",
+          "description": "Wait for a time, and then go on along the route \"done\". It runs no\nmodel and no tool, and costs nothing."
+        },
         "route": {
           "type": "object",
           "additionalProperties": {
@@ -11638,7 +11661,7 @@
         },
         "hitlGate": {
           "$ref": "#/definitions/v1HITLGate",
-          "description": "Optional human gate evaluated after the body, before routing."
+          "description": "Optional human gate evaluated after the body, before routing. A wait\nstate has none: the definition check refuses it."
         },
         "terminal": {
           "type": "boolean",

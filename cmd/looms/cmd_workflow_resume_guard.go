@@ -111,12 +111,32 @@ func newResumeClaim(nowMs, endMs int64) *loomv1.ResumeClaim {
 // read or written is an error: the command cannot tell, and a state machine
 // needs the same storage backend to run.
 func takeUpRun(ctx context.Context, open openCheckpointStoreFunc, workflowPath string, ckpt *loomv1.WorkflowCheckpoint, claim *loomv1.ResumeClaim, takeOver bool) (claimed bool, err error) {
+	return applyRunRule(ctx, open, workflowPath, ckpt, claim, takeOver, true)
+}
+
+// lookAtRun applies the rule of takeUpRun to the stored record and writes
+// nothing: it refuses what takeUpRun would refuse now, and claims nothing.
+// resume calls it before it decides and before it sleeps (--wait-timers), so
+// that a checkpoint that is not the newest of its run, and a run that
+// another command holds, are refused first and at once. It is not the
+// check that counts: the run can change after it. takeUpRun, which claims,
+// is called when the command takes the run up.
+func lookAtRun(ctx context.Context, open openCheckpointStoreFunc, workflowPath string, ckpt *loomv1.WorkflowCheckpoint, claim *loomv1.ResumeClaim, takeOver bool) error {
+	_, err := applyRunRule(ctx, open, workflowPath, ckpt, claim, takeOver, false)
+	return err
+}
+
+// applyRunRule is takeUpRun (write) and lookAtRun (no write): one place
+// reads the stored record, applies checkpoint.ApplyClaim and words the
+// refusal. With write and a store that can claim, the read, the decision and
+// the write of the claim are one transaction.
+func applyRunRule(ctx context.Context, open openCheckpointStoreFunc, workflowPath string, ckpt *loomv1.WorkflowCheckpoint, claim *loomv1.ResumeClaim, takeOver, write bool) (claimed bool, err error) {
 	if !isStateMachineCheckpoint(ckpt) || open == nil || ckpt.GetWorkflowId() == "" {
 		return false, nil
 	}
 	req := checkpoint.ClaimRequest{Expected: ckpt, Claim: claim, TakeOver: takeOver}
 	err = withCheckpointStore(ctx, open, ckpt.GetTenantUserId(), func(ctx context.Context, store checkpoint.CheckpointStore) error {
-		if claimer, ok := store.(checkpoint.CheckpointClaimer); ok {
+		if claimer, ok := store.(checkpoint.CheckpointClaimer); ok && write {
 			var err error
 			claimed, err = claimer.ClaimCheckpoint(ctx, req)
 			return err

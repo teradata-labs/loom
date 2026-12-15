@@ -156,7 +156,8 @@ func (p Park) Reason() loomv1.SuspendReason {
 }
 
 // ParkReasonName is a short name of a reason a run parked, for a one-line
-// message: "the cost ceiling", "a step that could not run". GateRejected and
+// message: "the cost ceiling", "a step that could not run", "a timer wait".
+// GateRejected and
 // the `looms workflow` commands say a park's reason with it.
 func ParkReasonName(reason loomv1.SuspendReason) string {
 	switch reason {
@@ -172,6 +173,8 @@ func ParkReasonName(reason loomv1.SuspendReason) string {
 		return "a bubbled signal"
 	case loomv1.SuspendReason_SUSPEND_REASON_ERROR:
 		return "a step that could not run"
+	case loomv1.SuspendReason_SUSPEND_REASON_TIMER:
+		return "a timer wait"
 	case loomv1.SuspendReason_SUSPEND_REASON_NESTED:
 		// ParkOf stops at a NESTED checkpoint only when it holds no child
 		// checkpoint.

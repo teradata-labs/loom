@@ -204,15 +204,23 @@ type visit struct {
 	// the walk was resumed: it is not sent back, and the gate is not asked
 	// again.
 	approved bool
-	// reserved is the route key the engine gave the visit of a tool state
-	// that routes on its status (route_on: status): okRoute for a call that
-	// succeeded, errorRoute for a call that failed. It is "" when the word
-	// was read from the state's output: for a tool state that routes on its
-	// signal, and for every agent and delegate state. With it set, signal is
-	// that key and the output is data, not a reply: no line of it is a
-	// signal line, its `vars` set no variable, and the whole of it is what
-	// the next state reads (leave).
+	// reserved is the route key the engine gave the visit: for a tool state
+	// that routes on its status (route_on: status), okRoute for a call that
+	// succeeded and errorRoute for a call that failed; for a wait state,
+	// waitDoneRoute. It is "" when the word was read from the state's
+	// output: for a tool state that routes on its signal, and for every
+	// agent and delegate state. With it set, signal is that key and the
+	// output is data, not a reply: no line of it is a signal line, its
+	// `vars` set no variable, and the whole of it is what the next state
+	// reads (leave). For a wait state the output is the message the state
+	// was entered with.
 	reserved string
+	// parkUntil is the time a wait state's wait ends, when the run parks
+	// for it: the walk parks with it once the visit is on the record
+	// (suspendTimer). It is the zero time for every other visit, and for a
+	// wait that is over. It is not read from a checkpoint: a resumed walk
+	// goes on from the visit and does not park for it again.
+	parkUntil time.Time
 }
 
 // failureKey marks, on a result, the engine's escalation of a step that
@@ -412,6 +420,11 @@ func (e *StateMachineExecutor) joinWalk(ctx context.Context, state *machineState
 // park REVISE first grants the same further ceiling as APPROVE (grantCost),
 // so the state it runs again is not stopped by the ceiling it already passed.
 //
+// A run that parked at a wait state (SUSPEND_REASON_TIMER) goes on along the
+// state's route `done` with APPROVE, whatever the clock says: the host
+// decides whether it is time (TimerParkOf). REVISE is refused with
+// ErrWaitDecision.
+//
 // A run that stopped inside a child is resumed by entering the state that
 // delegated: it keeps the child as it stopped and takes it up with the
 // decision. A machine resumed as someone's child opens with what its parent
@@ -597,6 +610,19 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 			// crashed, the machine asleep — after crossing an edge marked to be
 			// kept. It records the state being entered; enter it.
 
+		case loomv1.SuspendReason_SUSPEND_REASON_TIMER:
+			// The wait is over, or a person ends it early. The engine does
+			// not read the clock here: the host that keeps the checkpoint
+			// is the one that knows whether it is time (TimerParkOf). The
+			// walk goes on from the visit of the wait, along its route
+			// `done`, with the message the state was entered with.
+			state.ran = e.waitedAt(state, ckpt, current)
+			e.orchestrator.logger.Info("Resuming past a wait state",
+				zap.String("workflow_id", ckpt.WorkflowId),
+				zap.String("state", current),
+				zap.String("resume_at", WaitTimeText(time.UnixMilli(ckpt.GetResumeAtMs()))),
+				zap.Bool("before_its_time", time.Now().Before(time.UnixMilli(ckpt.GetResumeAtMs()))))
+
 		case loomv1.SuspendReason_SUSPEND_REASON_NESTED:
 			if err := e.answerNested(state, st, current, decision, ckpt.NestedCheckpoint); err != nil {
 				return nil, err
@@ -607,6 +633,12 @@ func (e *StateMachineExecutor) Resume(ctx context.Context, ckpt *loomv1.Workflow
 		}
 
 	case loomv1.GateAction_GATE_ACTION_REVISE:
+		if ckpt.SuspendReason == loomv1.SuspendReason_SUSPEND_REASON_TIMER {
+			// A wait has no answer to revise, and feedback has no step to
+			// reach. The refusal comes before anything of the walk is
+			// changed, so the checkpoint can be resumed again.
+			return nil, fmt.Errorf("resume: state %q waits for a time: %w; REVISE does not apply to it", current, ErrWaitDecision)
+		}
 		if strings.TrimSpace(decision.Feedback) == "" {
 			return nil, fmt.Errorf("resume: REVISE decision requires feedback")
 		}
@@ -758,6 +790,13 @@ func (e *StateMachineExecutor) walk(ctx context.Context, startTime time.Time, st
 				}
 				signal, output = e.escalateFailure(ctx, state, word, err)
 				failed = true
+			}
+
+			// A wait state whose time has not come parks the run here, with
+			// its visit on the record: a resume goes on from that visit
+			// (Resume, waitedAt), and the body does not run again.
+			if !body.parkUntil.IsZero() {
+				return nil, e.suspendTimer(ctx, state, body.parkUntil)
 			}
 
 			// The ceiling is checked once the body has run and its answer is
@@ -920,11 +959,12 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 		// whole record is what the next state opens with.
 		state.message = output
 	case reserved != "":
-		// A tool state that routes on its status: the engine gave the word
-		// (okRoute, errorRoute), so no line of the output is a signal line.
-		// The whole output is what the next state opens with: the rows a
-		// tool returned, or the error text of a call that failed. Cut as a
-		// reply is cut, it would lose its last line.
+		// A tool state that routes on its status, or a wait state: the
+		// engine gave the word (okRoute, errorRoute, waitDoneRoute), so no
+		// line of the output is a signal line. The whole output is what the
+		// next state opens with: the rows a tool returned, the error text
+		// of a call that failed, or the message a wait state was entered
+		// with. Cut as a reply is cut, it would lose its last line.
 		state.message = output
 	case st.GetAgent() != nil && normalizeSignal(signal) == EscalateSignal && e.managersWordFor(state.current) != "":
 		// A step's escalation to its machine's manager says where it came
@@ -959,7 +999,9 @@ func (e *StateMachineExecutor) leave(ctx context.Context, state *machineState, s
 	// its own: it goes to the manager, which is an agent state and has no
 	// list to walk.
 	state.statusRouteInto = ""
-	if reserved != "" {
+	if reserved != "" && st.GetTool() != nil {
+		// A wait state has a reserved route too, and is not a tool state
+		// that failed to hand a list on: it hands on what it was given.
 		state.statusRouteInto = next
 	}
 	state.current = next
@@ -1363,6 +1405,9 @@ func (e *StateMachineExecutor) runState(ctx context.Context, state *machineState
 	case *loomv1.WorkflowState_Delegate:
 		signal, output, err := e.runDelegateState(ctx, state, body.Delegate, name)
 		return visit{signal: signal, output: output}, err
+
+	case *loomv1.WorkflowState_Wait:
+		return e.runWaitState(ctx, state, body.Wait, name, span)
 
 	default:
 		if st.GetTerminal() {

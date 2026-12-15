@@ -4,11 +4,11 @@
 
 **Status**: ⚠️ Partial. The engine walks, parks and resumes a machine, with tests, in `pkg/orchestration`. A parked run can be resumed only by `looms workflow resume`; `looms serve` and its scheduler keep no checkpoint. See [Limitations](#limitations).
 
-**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 86.5% for `pkg/orchestration` and 93.8% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-02). The test machines are in `pkg/orchestration/testdata/machines/`; `lookup.yaml` there has a tool state with `route_on: status`, `args` and `output_var`.
+**Tests**: `go test -tags fts5 -race -short ./pkg/orchestration ./pkg/orchestration/workflowdef` passes with no race reported; the statement coverage is 87.2% for `pkg/orchestration` and 94.4% for `pkg/orchestration/workflowdef` (the loader and the checks of the definition), each from its own tests (`-coverprofile`, 2026-12-14). The test machines are in `pkg/orchestration/testdata/machines/`; `lookup.yaml` there has a tool state with `route_on: status`, `args` and `output_var`.
 
 A `state-machine` workflow is a graph of named states. A run walks it: it runs a state, reads the signal the state ends with, looks the signal up in the state's `route` table, and goes to the state the route names. The same state may be visited any number of times. A move is a map lookup: it makes no LLM call. Models run only inside agent states.
 
-The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`WorkflowPattern.state_machine`, field 11). The YAML loader is `LoadStateMachine` in the leaf package `pkg/orchestration/workflowdef` (`machine_yaml.go`); `pkg/orchestration` and `pkg/validation` both call it; the engine is `StateMachineExecutor` in `pkg/orchestration/state_machine_executor.go`, `delegate.go`, `manager.go` and `tool_state.go`.
+The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`WorkflowPattern.state_machine`, field 11). The YAML loader is `LoadStateMachine` in the leaf package `pkg/orchestration/workflowdef` (`machine_yaml.go`); `pkg/orchestration` and `pkg/validation` both call it; the engine is `StateMachineExecutor` in `pkg/orchestration/state_machine_executor.go`, `delegate.go`, `manager.go`, `tool_state.go` and `wait_state.go`.
 
 ## Table of Contents
 
@@ -21,6 +21,9 @@ The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`Work
   - [Typed Arguments (`args`)](#typed-arguments-args)
   - [Keeping the Output (`output_var`)](#keeping-the-output-output_var)
   - [Routing on Status (`route_on: status`)](#routing-on-status-route_on-status)
+- [Wait States](#wait-states)
+  - [The Three Ways Through a Wait](#the-three-ways-through-a-wait)
+  - [A Wait in a Child](#a-wait-in-a-child)
 - [Delegate States](#delegate-states)
 - [The Manager Seat](#the-manager-seat)
 - [Edges](#edges)
@@ -40,14 +43,14 @@ The proto is `StateMachinePattern` in `proto/loom/v1/orchestration.proto` (`Work
 |--------|----------|
 | Pattern type | `spec.type: state-machine` |
 | Required | `entry_state`, a non-empty `states` map, at least one `terminal: true` state |
-| State kinds | agent, tool, delegate (exactly one body), or terminal (a body is optional) |
+| State kinds | agent, tool, delegate, wait (exactly one body), or terminal (a body is optional; a wait state is not terminal) |
 | Signal | The last line of a state's output that is not blank and not a code fence, or the `signal` field of a JSON object that ends the output. Compared in lower case, with surrounding spaces and trailing `.` or `!` removed |
 | Unrouted signal | The run parks (`SUSPEND_REASON_UNROUTABLE`), or bubbles in a nested run (`bubble_signals`) |
 | Tool state `route_on` | `signal` (the default): the tool state routes on the word its output ends with, as an agent state does. `status`: it routes `ok` when the call succeeded and `error` when it failed, and its output is data ([Routing on Status](#routing-on-status-route_on-status)) |
 | Done convention | A child machine that ends in the terminal state `DONE` (any case) is done (`DoneTerminal`); its parent hears the signal `done` (`DoneSignal`) |
 | Manager | `logic_seat` names an agent state that hears every escalation a step does not route itself, and can send the walk back to any step by name |
 | Bounds | `max_transitions` (default 100), `max_cost_usd` (0 = no cap), a gate per state |
-| Parks | gate, unroutable, cost cap, transition bound, nested, bubbled, error |
+| Parks | gate, unroutable, cost cap, transition bound, nested, bubbled, error, timer (a wait state whose time has not come) |
 | Resume | On the machine as defined at resume time; the checkpoint holds no copy or fingerprint of it |
 
 ## Machine Keys
@@ -71,11 +74,11 @@ Keys of a state:
 
 | Key | Type | What the engine does |
 |-----|------|----------------------|
-| `agent` / `tool` / `delegate` | object | The body. A non-terminal state needs exactly one. |
-| `terminal` | bool | Ends the run in this state. `route` is ignored. A terminal state with a body runs the body first. |
-| `route` | map of signal → edge | The legal routes. Keys are lower-cased at load. An edge is a state name, or an object ([Edges](#edges)). A tool state with `route_on: status` has the keys `ok` and `error` and no other ([Routing on Status](#routing-on-status-route_on-status)). |
-| `vocab` | list of signals | For an agent state: the signals it may end with. Empty means the route keys. Read only for agent states. |
-| `hitl_gate` | object | A person's gate after the body, before routing; see [Bounds and Parks](#bounds-and-parks). |
+| `agent` / `tool` / `delegate` / `wait` | object | The body. A non-terminal state needs exactly one. |
+| `terminal` | bool | Ends the run in this state. `route` is ignored. A terminal state with a body runs the body first. A wait state cannot be terminal. |
+| `route` | map of signal → edge | The legal routes. Keys are lower-cased at load. An edge is a state name, or an object ([Edges](#edges)). A tool state with `route_on: status` has the keys `ok` and `error` and no other ([Routing on Status](#routing-on-status-route_on-status)). A wait state has the key `done` and no other ([Wait States](#wait-states)). |
+| `vocab` | list of signals | For an agent state: the signals it may end with. Empty means the route keys. Read only for agent states. Refused on a wait state. |
+| `hitl_gate` | object | A person's gate after the body, before routing; see [Bounds and Parks](#bounds-and-parks). Refused on a wait state. |
 
 ### What the Loader Refuses
 
@@ -83,14 +86,16 @@ The YAML loader of a state machine refuses what it does not read. Each refusal n
 
 | Refused | Example of the refusal |
 |---------|------------------------|
-| A key it does not know, at every level: the spec, a state, an agent, tool or delegate body, an edge, a hook, a `next_tool`, a gate | `spec.states.CHECK.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab` |
+| A key it does not know, at every level: the spec, a state, an agent, tool, delegate or wait body, an edge, a hook, a `next_tool`, a gate | `spec.states.CHECK.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait` |
 | A value of another type than the key has | `spec.max_cost_usd: must be a number, got the string "5"`; `spec.loopback_states: must be a list, got the string "DO"` |
 | A `signal_fields` entry for a signal that no agent state can end with | `spec.signal_fields.checked: no agent state can end with the signal "checked", ...` |
 | A state with two bodies, a tool without `name`, a delegate that names no workflow, an edge with both `next_state` and `next_tool` | `spec.states.CHECK.route.again: names both a destination (next_state) and a tool to compute one (next_tool)` |
 | A tool's `output_var` written as an empty string | `spec.states.LOOKUP.tool.output_var: must name a run variable; it is empty` |
+| A wait's key written with the value that means "not set": `seconds: 0`, `until: ""`, `from_var: ""` | `spec.states.COOL_DOWN.wait.seconds: must be from 1 to 315360000 (MaxWaitSeconds, ten years of 365 days), got 0` |
+| A wait's `until` that is not in quotes, which YAML reads as a date and not as text | `spec.states.COOL_DOWN.wait.until: must be a time in RFC 3339 written in quotes, for example "2027-01-31T09:00:00Z"; without quotes YAML reads it as a date and not as text` |
 | In a tool's `args`: a value that is not a string, a number, a boolean, null, a list or a mapping with string keys (a date that is not in quotes is one); a number that is not finite; a number beyond ±(2^53 − 1), written as an integer or as a float | `spec.states.LOOKUP.tool.args.id: the integer 9007199254740993 is beyond what a number holds exactly (2^53 - 1 = 9007199254740991); write it as a string` |
 
-The types are those of the tables on this page. An integer key (`max_transitions`, `max_parallel`, a gate's `timeout_seconds` and `max_revisions`) takes a whole number, not a fraction. A whole number written as a float (`40.0`, `1e+06`) is taken: a definition that came through JSON, such as the weaver's, holds its numbers that way. A list of words (`loopback_states`, `bubble_signals`, `vocab`, `dismiss`, `inherit`, a signal's fields) takes strings; a number or a boolean in it is taken as its text. A tool's `params` and a delegate's `vars` take a string, a number or a boolean for each value, which becomes a string; a list or a mapping is refused. A tool's `args` is data: the loader does not refuse a key inside it, and each value keeps its type ([Typed Arguments (`args`)](#typed-arguments-args)). A key of these tables that is written with no value is a key that is not there. A state, or an entry of `signal_fields`, that is written with no value is refused. An agent state can end with a signal that its `route` names or that is in its `vocab`, and with `escalate`; an agent state with no `route` and no `vocab` can end with any signal; the manager can also end with the name of each step in lower case.
+The types are those of the tables on this page. An integer key (`max_transitions`, `max_parallel`, a gate's `timeout_seconds` and `max_revisions`, a wait's `seconds`) takes a whole number, not a fraction. A whole number written as a float (`40.0`, `1e+06`) is taken: a definition that came through JSON, such as the weaver's, holds its numbers that way. A list of words (`loopback_states`, `bubble_signals`, `vocab`, `dismiss`, `inherit`, a signal's fields) takes strings; a number or a boolean in it is taken as its text. A tool's `params` and a delegate's `vars` take a string, a number or a boolean for each value, which becomes a string; a list or a mapping is refused. A tool's `args` is data: the loader does not refuse a key inside it, and each value keeps its type ([Typed Arguments (`args`)](#typed-arguments-args)). A key of these tables that is written with no value is a key that is not there. A state, or an entry of `signal_fields`, that is written with no value is refused. An agent state can end with a signal that its `route` names or that is in its `vocab`, and with `escalate`; an agent state with no `route` and no `vocab` can end with any signal; the manager can also end with the name of each step in lower case.
 
 A child machine written into a delegate state is read by the same loader, with its path (`spec.states.DEV.delegate.workflow.states.A.rout`). A child of another pattern type is read by that pattern's loader, which is in `pkg/orchestration`; `looms validate` and the weaver do not read such a child (see [Limitations](#limitations)). The loaders of the other patterns are not strict in this way: they ignore a key they do not know, and most of their numbers keep the default when the value is quoted.
 
@@ -103,6 +108,7 @@ Every other defect that the definition alone shows is refused by one function, `
 | agent | The model's reply | The turn's tokens and calls |
 | tool | The tool's output text (the `stdout`, `output`, `content`, `text` or `result` field of a map result; else the whole result). With `route_on: status`: whether the call succeeded, and the output is not read ([Routing on Status](#routing-on-status-route_on-status)) | None |
 | delegate | How its children ended ([Delegate States](#delegate-states)) | What the children spent |
+| wait | The engine gives `done` when the wait is over. The state has no output of its own, and nothing is read for a signal ([Wait States](#wait-states)) | None |
 | terminal | No signal: the run ends | None |
 
 A signal is a bare word on the last line, or a JSON object that ends the output (it may span up to 200 lines):
@@ -120,7 +126,7 @@ The engine reads `signal` to route and `vars` to set [run variables](#run-variab
 
 **The way out.** Every agent state may end with `escalate`. The engine adds it to the state's legal signals, ends every agent turn that has legal signals with their list (and the `signal_fields` each needs), and appends an instruction on how to escalate to the instructions of every agent state that has a route or a vocabulary, except the manager.
 
-**A step that could not run.** For example a failed model call, a failed tool (an error, or a result with `Success: false`) unless the state routes on its status and has an `error` route, a tool call that was refused, a list or budget a delegate cannot use, or an `agent_dir` it cannot place: in a machine with a manager here or above, the engine records the failure as the step's `escalate` (`escalated` for a delegate state) and routes it. Otherwise, and for the manager's own step, the run parks with `SUSPEND_REASON_ERROR` and the checkpoint's `error`.
+**A step that could not run.** For example a failed model call, a failed tool (an error, or a result with `Success: false`) unless the state routes on its status and has an `error` route, a tool call that was refused, a list or budget a delegate cannot use, an `agent_dir` it cannot place, or a wait state whose `from_var` gives no time: in a machine with a manager here or above, the engine records the failure as the step's `escalate` (`escalated` for a delegate state) and routes it. Otherwise, and for the manager's own step, the run parks with `SUSPEND_REASON_ERROR` and the checkpoint's `error`.
 
 ## Agent States
 
@@ -265,6 +271,123 @@ The move counts as a transition, and the state costs nothing, as for any tool st
 
 The engine reads the two codes from the result, because `agent.Agent.ExecuteTool` and `shuttle.Executor` return these refusals as results. A tool whose own result has one of the two codes is taken as refused too. An embedder's `ToolExecutor` is read by the same marks ([What a `ToolExecutor` Must Return](#what-a-toolexecutor-must-return)): every other error and every other failed result is a failed call. A deadline or a cancellation of the tool's own, while the run's context is live, is a failed call.
 
+## Wait States
+
+A wait state waits for a time and then goes on. It runs no model and no tool, and it costs nothing.
+
+| Key | Type | What the engine does |
+|-----|------|----------------------|
+| `seconds` | int | A length of time in whole seconds, counted from the moment the walk enters the state. From 1 to 315360000 (`MaxWaitSeconds`). |
+| `until` | string | A point in time, in RFC 3339 and in quotes: `"2027-01-31T09:00:00Z"`. A time that has passed is not refused: the wait then ends at once. |
+| `from_var` | string | The name of a run variable. When the state is entered, the variable holds a whole number of seconds (the bounds of `seconds` apply) or a time in RFC 3339. Spaces around the name are removed. |
+
+A wait gives exactly one of the three keys. The state has the route `done` and no other route, no `hitl_gate` and no `vocab`, and it is not terminal:
+
+```yaml
+COOL_DOWN:
+  wait:
+    seconds: 172800        # or  until: "2027-01-31T09:00:00Z"  or  from_var: delay
+  route:
+    done: NEXT
+```
+
+The engine gives the word `done` when the wait is over. `done` is an edge like any other ([Edges](#edges)): it can have a `hook`, a `dismiss` and a `checkpoint`.
+
+**The bound of `seconds`.** `MaxWaitSeconds` is 315360000 seconds: ten years of 365 days. It is there so that a length of time can never overflow a time: Go holds a length of time of about 292 years. An `until` has no bound, because it names the time itself.
+
+**What the definition check refuses** ([Checks Before Any State Runs](#checks-before-any-state-runs)): none of the three keys, or more than one; `seconds` below 1 or above `MaxWaitSeconds`; an `until` that is not a time in RFC 3339 (a date alone, a time with no zone); a `from_var` that is only spaces; a `hitl_gate`, a `vocab` or `terminal: true` on the state; a route key other than `done`; and no `done` route.
+
+**What the variable of `from_var` may hold.** The engine reads the variable when the walk enters the state:
+
+| The variable holds | The wait |
+|--------------------|----------|
+| A whole number from 1 to 315360000: `3600`. Also written as a float: `2.592e+06`, `90.0` | That many seconds, from the moment the state is entered. |
+| A time in RFC 3339: `2027-01-31T09:00:00Z` | Until that time. A time that has passed ends the wait at once. |
+| Anything else: the run has no such variable; words; an empty text; a date alone; a time with no zone; a number with a fraction; a number outside the bounds | The state is a step that could not run. |
+
+A variable that a state's `vars` sets from a JSON number is the text Go prints for that number, which has an exponent from a million up: `{"vars": {"delay": 2592000}}` gives `2.592e+06`. The engine reads such a text as the whole number it is.
+
+A wait whose time the engine cannot work out fails as a tool state does when its `args` cannot be resolved ([Typed Arguments (`args`)](#typed-arguments-args)). It escalates to a manager, or the run parks with `SUSPEND_REASON_ERROR`. The error names the state and the variable, and not the variable's value: `state "COOL_DOWN" wait: from_var: the variable "delay" holds neither a whole number of seconds nor a time in RFC 3339`. A resume of that park with APPROVE enters the state again, and the variable is read again.
+
+### The Three Ways Through a Wait
+
+When the walk enters the state, the engine works out the time the wait ends and rounds it up to a whole millisecond. It then takes one of three ways:
+
+| Way (`wait_mode`) | When | What the walk does |
+|-------------------|------|--------------------|
+| `already_due` | The time has passed: an `until` in the past, or a variable that holds one | The state ends at once with `done`. The run does not park. |
+| `in_process` | The time has not come, the host waits in the process (`Config.WaitInProcess`, which `looms workflow run --wait-timers` sets), and the wait ends before the deadline of the run's context when the context has one | The walk sleeps in the state until the time, and the state then ends with `done`. A wait that ends at or after the deadline is not slept into: it parks (the row below), so that what the run did before the wait is kept. A context that is cancelled during the sleep ends the run with the context's error, as it ends any state: nothing parks, and no checkpoint is written. |
+| `parked` | The time has not come, on every other host | The run parks: `SUSPEND_REASON_TIMER`, the state path at the wait state, and the time in the checkpoint's `resume_at_ms` (Unix milliseconds). The engine's text of the park says until when: `workflow waiting at [COOL_DOWN] until 2027-01-31T09:00:00Z (a timer wait)`. |
+
+**The data.** In all three ways the state after the wait is given the message that the wait state was entered with, unchanged. A wait adds nothing to the data: it sets no run variable and starts no list, and the engine does not read the message for a signal. A `hook` on the `done` edge gets `done` as `loom_signal` and that message as `loom_message`.
+
+How a park keeps the message: the message is the output of the wait state's result, which the engine writes, with the word `done`, before it parks the run. A resume goes on from that result in the checkpoint (`all_results`). It does not read the message from what the host hands the resumed run (`WithInitialMessage`). A checkpoint that holds no result of the wait, which only a host that builds checkpoints itself can make, goes on from the words the park kept in `vars["__message"]`. A checkpoint written at a wait therefore holds the message three times: in `vars["__message"]`, in the result and in the result's stage snapshot.
+
+A terminal state with no body that follows a wait state ends the run with that message as the run's output.
+
+**What a wait counts as.** A wait is one move, as a tool state in its place is: it counts toward `max_transitions` in the same way. It costs nothing, makes no model call, and counts no revision of a gate.
+
+**A wait that is entered again starts again.** `seconds` is counted from each entry. A loop through the state, a manager that sends the walk back to it, and a resume that enters it again (an APPROVE of an `ERROR` park at the state) each start a new wait.
+
+**Resume of a `TIMER` park.** The engine does not read the clock when it resumes a run: the host decides whether it is time.
+
+| Decision | What `ResumeWorkflow` does |
+|----------|----------------------------|
+| APPROVE | The walk goes on along `done`, before the time or after it. The wait state does not run again. |
+| REJECT | The run ends with a `*GateRejected`: `workflow rejected by human at state COOL_DOWN, where it parked on a timer wait`. |
+| REVISE | Refused with `ErrWaitDecision`: `resume: state "COOL_DOWN" waits for a time: a timer wait takes approve or reject; REVISE does not apply to it`. Nothing runs, and the checkpoint can be resumed again. |
+
+A host that keeps checkpoints calls `orchestration.TimerParkOf(checkpoint)`. It reports whether the run waits for a time, and returns the state path and the time (`TimerPark.Path`, `TimerPark.ResumeAt`); `TimerPark.Due(now)` reports whether the wait is over. The host resumes with APPROVE the runs that are due.
+
+**`looms workflow`.** `looms workflow run` parks at a wait, prints until when the run waits and the commands that take it up, and ends:
+
+```text
+================================================================================
+⏸  WORKFLOW PARKED — WAITING FOR A TIME
+================================================================================
+
+State:  COOL_DOWN
+Reason: A wait state (wait) waits until 2027-01-31T09:00:00Z. The run may go on then. No command of looms takes it up by itself.
+
+💾 Checkpoint written: order.checkpoint.pb
+
+Take the run up with one of:
+  looms workflow resume order.yaml order.checkpoint.pb
+      Go on when the time has passed. Before that the command refuses, says when the run may go on, and changes nothing.
+  looms workflow resume order.yaml order.checkpoint.pb --approve
+      Go on now, also before the time. The wait state does not run again.
+  looms workflow resume order.yaml order.checkpoint.pb --reject
+      End the run. Nothing more runs.
+```
+
+| `looms workflow resume` on a `TIMER` park | What the command does |
+|-------------------------------------------|-----------------------|
+| No decision flag, and the time has passed | The run goes on. |
+| No decision flag, and the time has not come | Refused: `the run waits for a time that has not come: the run waits at COOL_DOWN until <time>, which is in <length>. It may go on then: run this command again. To go on now, add --approve; to end the run, add --reject. Nothing was changed`. The command ends with exit status 1, as every refused resume does. The checkpoint file and the stored record are not changed. |
+| `--approve` | The run goes on now, also before the time: a person overrides the wait. |
+| `--reject` | The run ends. |
+| `--revise` | Refused before anything is started: `--revise does not apply: the run waits for a time at COOL_DOWN, and a timer wait takes approve or reject. Nothing was changed`. |
+
+The command compares the time with the clock of the machine it runs on. On a park of any other reason, a resume with no decision flag is refused as before: `exactly one of --approve, --revise "feedback", or --reject is required`.
+
+`--wait-timers`, on `looms workflow run` and on `looms workflow resume`, makes the command sleep through the wait states the walk enters (`in_process`), at every depth. `--timeout` bounds the run as it bounds every run (3600 seconds by default). A wait that ends at or after that bound is not slept into: the run parks at it, as it does without the flag, and the command prints the time and the resume command. On `looms workflow resume` the flag does two things. For the wait states that the resumed run enters, it is as on `run`. For the wait the run is parked at, with no decision flag and before the time: the command sleeps until that time and then takes the run up as a resume after the time does, when the time is inside `--timeout`. It holds no claim on the run while it sleeps, so another command can still approve or reject the run. It claims the run when it wakes ([the claim](#bounds-and-parks) is the check that counts): a run that was rejected, that went on, or that another command is running by then is refused, and of two commands that waited for the same run and woke together exactly one goes on. `--take-over` does not go with such a sleep: the command is refused before it sleeps (`--take-over does not go with a sleep for a wait`), because a claim that it would find after the sleep may be a live command's. A sleep that ends at or after `--timeout` is refused in the same way as a wait that ends after it; when it is not, the command refuses at once (`the wait ends after the command's --timeout`), with exit status 1, and changes nothing. The sleep counts toward `--timeout`. With a decision flag the table above holds unchanged.
+
+**`looms serve`.** `looms serve` and its scheduler keep no checkpoint and do not wait in the process. A wait whose time has not come ends the run there as a gate does: `ExecuteWorkflow` returns `FailedPrecondition` with `workflow parked: workflow waiting at [COOL_DOWN] until 2027-01-31T09:00:00Z (a timer wait); this host does not keep the checkpoint, ...`, and the scheduler stores the run as failed with the same text. A wait whose time has passed does not park, so it goes on there too.
+
+### A Wait in a Child
+
+A wait state inside a child machine parks the parent as a gate inside a child does. The parent parks with `SUSPEND_REASON_NESTED` around the child's `SUSPEND_REASON_TIMER` checkpoint (`nested_checkpoint`). `resume_at_ms` is on the child's checkpoint; on the parent's it is 0. `TimerParkOf` goes down to the run that waits: its path is `DEV › C_WAIT`, and its time is the child's. A decision goes to the child: APPROVE takes the child up after its wait, REVISE is refused with `ErrWaitDecision` and leaves the checkpoint as it was, and REJECT ends the run.
+
+**Children that wait at the same time.** With `max_parallel` above 1, more than one child of a delegate state can reach a wait in one entry of the state. The run then does what it does for children that stop together at a gate ([Delegate States](#delegate-states)): it parks once for each of them, in the order of the list.
+
+| Step | What the run does |
+|------|-------------------|
+| The first park | The parent parks around the wait of the first child of the list that waits. Each other child is held as it stopped, with its checkpoint and its own `resume_at_ms`, in `vars["__unheard:<STATE>"]`. |
+| The time a host reads (`TimerParkOf`) | The time of the child the park reports. It is not the earliest of the children's times: a held child can have an earlier one. |
+| A resume with APPROVE | The reported child goes on. No held child runs. The run then parks again around the wait of the next held child, with the `resume_at_ms` that child had when it stopped. When that time has passed, the park is due at once. |
+
+So no wait ends before its time, and a child that is later in the list can go on later than its time: by as much as the children before it in the list still had to wait. With `--wait-timers` (`Config.WaitInProcess`) nothing parks: the children sleep at the same time, and the delegate state takes as long as the longest wait.
+
 ## Delegate States
 
 A delegate state runs another workflow as a child, once or once per item. Each child has its own run id, `<parent-run>-<STATE>[-<item>]`, its own conversations, folder and budget.
@@ -294,7 +417,7 @@ A delegate state runs another workflow as a child, once or once per item. Each c
 | A child stopped on an unrouted signal | `escalated` | Where it stopped, what that step can end with, and what it said |
 | A child parked for any other reason | The run parks with `SUSPEND_REASON_NESTED` | — |
 
-**Children that stop together.** With `max_parallel` above 1, more than one child can stop in one entry of the state: at a gate, a ceiling, a transition bound, a step that could not run, an unrouted signal, or a park of its own child. The state reports one stopped child at a time, in the order of the list. The first is reported as the table says. Each other one is held as it stopped, with its checkpoint, in the run variable `__unheard:<STATE>`.
+**Children that stop together.** With `max_parallel` above 1, more than one child can stop in one entry of the state: at a gate, a ceiling, a transition bound, a step that could not run, a wait state, an unrouted signal, or a park of its own child. The state reports one stopped child at a time, in the order of the list. The first is reported as the table says. Each other one is held as it stopped, with its checkpoint, in the run variable `__unheard:<STATE>`.
 
 | When the state is entered again | What it does |
 |---------------------------------|--------------|
@@ -324,9 +447,9 @@ A child that fails outright, or panics, has the outcome `FAILED`, with the reaso
 
 `logic_seat` names an agent state. When the machine is taken up (started or resumed, at any depth), the engine adds to a copy of the spec:
 
-- For every agent and tool state: a route `escalate` → the manager, unless the state routes `escalate` itself. For every delegate state: `escalated` → the manager.
+- For every agent, tool and wait state: a route `escalate` → the manager, unless the state routes `escalate` itself. For every delegate state: `escalated` → the manager. A wait state's definition routes `done` only; this route is the engine's, added after the check of the definition.
 - For a delegate state with one child: a route to the manager for each terminal of the child other than `DONE`.
-- For the manager: one route per agent, tool and delegate state, keyed by the state's name in lower case. The manager ends with `{"signal": "build"}` to send the walk to `BUILD`.
+- For the manager: one route per agent, tool, delegate and wait state, keyed by the state's name in lower case. A wait state that the manager sends the walk to waits again. The manager ends with `{"signal": "build"}` to send the walk to `BUILD`.
 - In the manager's instructions: a map of the steps in walk order, with the word for each and the first line of each agent step's instructions.
 
 What reaches the manager is a message that names the step that escalated (the path, for a step deep in children), the words that step can end with, the word that sends the walk back to it, and what it said. A child that stopped is kept where it stopped; sent back to its delegate state, it is taken up at the step that stopped.
@@ -351,11 +474,11 @@ An edge is a state name, or an object:
 The order in which the engine settles a state that has run:
 
 1. A terminal state ends the run.
-2. `vars` from the signal object are applied. A tool state with `route_on: status` sets none: its output is data, or the error text of a failed call.
+2. `vars` from the signal object are applied. A tool state with `route_on: status` sets none: its output is data, or the error text of a failed call. A wait state sets none: it has no output of its own.
 3. An unrouted signal in a nested run that is in `bubble_signals` parks the run (bubbled).
 4. The route is looked up; an unrouted signal parks the run (unroutable).
 5. `dismiss`, then `hook` (with `loom_signal` and `loom_message` set to the signal and the state's whole output), then `next_tool`. A failed hook or `next_tool` is the step's escalation, or parks the run with an error.
-6. A list in the output is stored; the message for the next state is set. A tool state with `route_on: status` stores no list and hands on its whole output.
+6. A list in the output is stored; the message for the next state is set. A tool state with `route_on: status` stores no list and hands on its whole output. A wait state stores no list and hands on the message it was entered with.
 7. `checkpoint`, when a host keeps it.
 8. The host's observers hear the move; the bounds are counted.
 
@@ -388,7 +511,9 @@ A placeholder the run cannot fill stays as written, except in `agent_dir`. A bin
 
 **`max_cost_usd`.** After each body runs, when the run's spending (children included) is above the ceiling, the run parks with `SUSPEND_REASON_COST_CAP`.
 
-**`hitl_gate`.** Evaluated after the body and the send-back check, before routing, and not for a failed step. A failed call of a tool state with `route_on: status` that takes its `error` route is not a failed step: the gate is asked, with the error text as the output.
+**Wait states.** A wait state whose time has not come parks the run with `SUSPEND_REASON_TIMER` and the time in the checkpoint's `resume_at_ms`, unless the host waits in the process. It is the one park that waits for the clock and not for a person. A resume with APPROVE goes on, at any time, and a resume with REVISE is refused. See [Wait States](#wait-states).
+
+**`hitl_gate`.** Evaluated after the body and the send-back check, before routing, and not for a failed step. A wait state has no gate: the definition check refuses one. A failed call of a tool state with `route_on: status` that takes its `error` route is not a failed step: the gate is asked, with the error text as the output.
 
 | Key | Type | Default | What the engine does |
 |-----|------|---------|----------------------|
@@ -411,6 +536,7 @@ With no inline handler (`HITLHandler`), the gate parks the run (`SUSPEND_REASON_
 | `COST_CAP` | Raises the ceiling to what was spent plus one `max_cost_usd`; goes on from the state's answer | Raises the ceiling in the same way, then runs the state again with the feedback. The run parks on the ceiling again only when that turn itself spends more than one `max_cost_usd` |
 | `MAX_TRANSITIONS` | Enters the state; the counts start again from zero, so one more bound | Enters the state with the feedback |
 | `UNROUTABLE`, `BUBBLED`, `ERROR` | Runs the state again | Runs the state again with the feedback |
+| `TIMER` | Goes on along the wait state's route `done`, with the message the state was entered with, whatever the clock says; the wait does not run again ([Wait States](#wait-states)) | Refused with `ErrWaitDecision` (`a timer wait takes approve or reject`); nothing runs and the checkpoint is not changed |
 | `NESTED` | Runs the delegate state again; the parked child is resumed with the decision. A child that stopped in the same entry and was not yet reported is not run ([Delegate States](#delegate-states)) | The decision goes to the parked child |
 | `UNSPECIFIED` (an edge checkpoint) | Enters the state | Enters it with the feedback |
 
@@ -418,7 +544,7 @@ For a delegate state, a REVISE for any reason but `GATE` makes the feedback the 
 
 A decision on a `COST_CAP` park that is not REJECT means that the run goes on, so APPROVE and REVISE grant the same. `granted_cost_usd` in every later checkpoint is the raised ceiling, whichever of the two raised it. For a run that parked around a child's cost-cap park (`NESTED`), the decision goes to the child, and the grant is one further `max_cost_usd` of the child (its own ceiling, or its share of the parent's when that is less).
 
-**The checkpoint.** `WorkflowCheckpoint` with `pattern_type: state_machine`, `state_path` (the state the run stands at), `suspend_reason`, `error`, `nested_checkpoint`, `pending_gate`, `all_results`, `stage_snapshots`, `models_used`, `gate_revision_counts`, `granted_cost_usd`, `granted_transitions` (a record, not a grant), `vars` and `shared_memory`. Run variables are checkpointed whole, with no bound of their own: `vars` holds every variable of the run, and nothing limits their number or their total size. Each `output_var` holds at most 64 KiB (`MaxOutputVarBytes`). `vars["__unheard:<STATE>"]` holds the checkpoint of each child of `<STATE>` that stopped and has not been reported yet (JSON: item to the checkpoint in base64); a held checkpoint has that child's results and variables, and no bound of its own ([Limitations](#limitations) has measured sizes). The variables of a child run are in that child's record, which counts toward the bound of the records below; the checkpoints that a run holds for its stopped children are not counted, and the records carry them only for a run that is taken up from its record. `config_fingerprint` is empty: no copy and no fingerprint of the machine is kept, so a changed route, prompt, tool, gate or ceiling takes effect on the resumed run. A host that must not resume on an edited machine has to compare its own fingerprint. When the host keeps no run records (true of every host in this repository), a top run's checkpoint carries the records of its children in `vars["__records"]`, as JSON, so a resume in another process takes a stopped child up where it stopped. Above 1 MiB (`MaxRecordsBytes`), without the checkpoints that a run holds for its stopped children, the checkpoint is not written and the run fails with `ErrRecordsTooLarge`. A stopped child whose record is missing refuses the run with `ErrChildRecordMissing`; it is not run again from its entry.
+**The checkpoint.** `WorkflowCheckpoint` with `pattern_type: state_machine`, `state_path` (the state the run stands at), `suspend_reason`, `error`, `resume_at_ms` (the time a wait ends, for a `TIMER` park and for no other), `nested_checkpoint`, `pending_gate`, `all_results`, `stage_snapshots`, `models_used`, `gate_revision_counts`, `granted_cost_usd`, `granted_transitions` (a record, not a grant), `vars` and `shared_memory`. Run variables are checkpointed whole, with no bound of their own: `vars` holds every variable of the run, and nothing limits their number or their total size. Each `output_var` holds at most 64 KiB (`MaxOutputVarBytes`). `vars["__unheard:<STATE>"]` holds the checkpoint of each child of `<STATE>` that stopped and has not been reported yet (JSON: item to the checkpoint in base64); a held checkpoint has that child's results and variables, and no bound of its own ([Limitations](#limitations) has measured sizes). The variables of a child run are in that child's record, which counts toward the bound of the records below; the checkpoints that a run holds for its stopped children are not counted, and the records carry them only for a run that is taken up from its record. `config_fingerprint` is empty: no copy and no fingerprint of the machine is kept, so a changed route, prompt, tool, gate or ceiling takes effect on the resumed run. A host that must not resume on an edited machine has to compare its own fingerprint. When the host keeps no run records (true of every host in this repository), a top run's checkpoint carries the records of its children in `vars["__records"]`, as JSON, so a resume in another process takes a stopped child up where it stopped. Above 1 MiB (`MaxRecordsBytes`), without the checkpoints that a run holds for its stopped children, the checkpoint is not written and the run fails with `ErrRecordsTooLarge`. A stopped child whose record is missing refuses the run with `ErrChildRecordMissing`; it is not run again from its entry.
 
 **A checkpoint is not used up by the engine.** `ResumeWorkflow` does not claim a checkpoint: a second call with the same checkpoint is a second run of the steps after it. A host that keeps checkpoints must refuse a checkpoint that is not the newest of its run, and must keep two resumes of one checkpoint apart. `looms workflow resume` does both for a state machine, in one step, when the checkpoint is in the storage backend: it claims the run.
 
@@ -455,6 +581,7 @@ The note that a run finished is a record with `run_finished_at_ms` set and no po
 | A `WorkflowResolver` | Delegate states that name a workflow | The delegate step cannot run ("this engine was given no way to find a workflow by name"): it escalates or parks with an error |
 | A `HITLHandler` (optional) | Inline gate decisions | Gates park |
 | A `CheckpointObserver` (optional) | Edge checkpoints | `checkpoint: true` does nothing |
+| `Config.WaitInProcess` (optional) | A wait state sleeps in the walk until its time | A wait whose time has not come parks the run (`SUSPEND_REASON_TIMER`) |
 
 ### What a `ToolExecutor` Must Return
 
@@ -491,6 +618,7 @@ Which command checks what: `looms validate file`, `looms validate dir` and the w
 | Only a state's body has an `output_var`, and its name is one a state may write | `state "X" signal "s" hook gives output_var; only the tool of a state's body keeps its output in a run variable`, `state "X" tool output_var "__rows": a name that begins with "__" is the engine's own`, `... output_var "loom_message": is a name the engine supplies (loom_dir, loom_state, loom_signal, loom_message, loom_run)`, `... output_var "fork:coder": a name that begins with "fork:" or "session:" seats an agent in a conversation`, `... output_var: must name a run variable; it is blank` |
 | In `args`, a mapping with a key that begins with `$` is a binding, and the top level is not one | `state "X" tool args.where.id: a mapping with a key that begins with "$" binds a run variable and needs "$var"; it has "$gt"`, `... args.id.$var: must be the name of a run variable, a string that is not empty`, `... args.id.$as: must be one of string, number, bool, json; got the string "int"`, `... args.id: a variable binding takes "$var" and "$as" and nothing else; it also has "default"`, `... args: the top level of args is the tool's parameters and cannot be a variable binding; bind each argument` |
 | In `args`, a number is finite and not beyond ±(2^53 − 1) | `state "X" tool args.id: this number is beyond what a number holds exactly (2^53 - 1 = 9007199254740991), and what args hold may not be the number that was written; write it as a string`, `... args.ratio: must be a finite number, got NaN` |
+| A wait state gives exactly one of `seconds`, `until` and `from_var`, with a value the engine can read; it has no gate and no vocab, is not terminal, and routes `done` and no other word | `state "X" wait: needs one of seconds, until and from_var; it has none`, `state "X" wait: takes one of seconds, until and from_var; it has seconds and until`, `state "X" wait.seconds: must be from 1 to 315360000 (MaxWaitSeconds, ten years of 365 days), got -5`, `state "X" wait.until: must be a time in RFC 3339, for example 2027-01-31T09:00:00Z; got "tomorrow at nine"`, `state "X" wait.from_var: must name a run variable; it is blank`, `state "X" is a wait state and has a hitl_gate; a wait state takes no gate`, `state "X" is a wait state and has a vocab; a wait state ends with "done" and no other word`, `state "X" is a wait state and is terminal; a wait state goes on along its route "done"`, `state "X" route.late: a wait state routes "done" and no other word`, `state "X" route: a wait state needs the route "done"` |
 | An edge has a destination that is a state, or a `next_tool` | `... routes to unknown state "Y"`, `... has neither a destination nor a tool to compute one` |
 | An edge with `enter` goes to a delegate state | `... says where a child takes up, and "Y" runs no child` |
 | A gate's `revise_target_stage_id` is a state | `state "X" gate names unknown revise target "Y"` |
@@ -516,24 +644,25 @@ The repository's hosts give the executor `AgentTools`: a tool of the first agent
 | Runs a machine | Yes | Yes | Yes |
 | Event log | Turned on for a state machine, whatever `execution_log.enabled` and `session_lease.enabled` say | Needs `execution_log.enabled: true`; `session_lease.enabled` alone is refused | Needs `execution_log.enabled: true`; `session_lease.enabled` alone is refused |
 | Gates | Asked on the terminal when stdin is a TTY and `--suspend-to` is not set; otherwise they park | Park | Park |
+| Wait states | Park; with `--wait-timers` the command sleeps in the state until its time | Park | Park |
 | Keeps a checkpoint | Yes: a file, and the storage backend | No: a park is `FailedPrecondition` | No: the run is stored as failed |
 | Can resume | `looms workflow resume` | No | No |
 | Trust | The operator's own, unless the file is in the saved-workflows folder and `--trust` is not given | Remote | Remote |
 
-**What `looms workflow run` prints for a park.** That the run parked; the state path (`DEV › BUILD` when the run stopped at `BUILD` in the child that `DEV` runs); the reason in words; the checkpoint's `error` when there is one; for a gate only, the question and the output under review; the checkpoint file; and the `looms workflow resume` commands, each with what it does for that reason (the [Resume](#bounds-and-parks) table). For a run that parked in a child, the reason, the error and the question are the child's, because the decision goes to the child. `looms workflow resume` prints the same text when the resumed run parks again, and names the state path and the reason before it applies a decision.
+**What `looms workflow run` prints for a park.** That the run parked; the state path (`DEV › BUILD` when the run stopped at `BUILD` in the child that `DEV` runs); the reason in words, which for a wait says until when the run waits; the checkpoint's `error` when there is one; for a gate only, the question and the output under review; the checkpoint file; and the `looms workflow resume` commands, each with what it does for that reason (the [Resume](#bounds-and-parks) table). For a wait the first command has no decision flag ([Wait States](#wait-states)). For a run that parked in a child, the reason, the error and the question are the child's, because the decision goes to the child. `looms workflow resume` prints the same text when the resumed run parks again, and names the state path and the reason before it applies a decision.
 
 The detail is in [cli.md, "Running a state machine"](cli.md) and [Trust Model: State-Machine Workflows](security-model.md#trust-model-state-machine-workflows).
 
 ## Cost and Trace
 
-`WorkflowResult.cost` sums the run's results. `total_cost_usd` and `total_tokens` add every result; `agent_costs_usd` is keyed by agent id (by state name for tool and delegate states and for the engine's escalation records, `<STATE>:<item>` for a child, `<STATE>:` for a single child). `llm_calls` counts: for an agent state, every call of its turn (`Response.TurnLLMCalls`); for a failed turn, the calls it made before it failed; for a child, its whole run; for a tool state, none. A result with tokens and no call count counts as one call. `WorkflowResult.metadata` has `terminal_state`, `last_state`, `transitions` and `vars` (JSON). The result of a tool state with `route_on: status` has the metadata `reserved_route` (`ok` or `error`, the word the engine gave) and `call_failed: "true"` when the call failed and took `error`. The result of any tool state has `output_var` (the variable's name) when its output was kept.
+`WorkflowResult.cost` sums the run's results. `total_cost_usd` and `total_tokens` add every result; `agent_costs_usd` is keyed by agent id (by state name for tool and delegate states and for the engine's escalation records, `<STATE>:<item>` for a child, `<STATE>:` for a single child). `llm_calls` counts: for an agent state, every call of its turn (`Response.TurnLLMCalls`); for a failed turn, the calls it made before it failed; for a child, its whole run; for a tool state and a wait state, none. A result with tokens and no call count counts as one call. `WorkflowResult.metadata` has `terminal_state`, `last_state`, `transitions` and `vars` (JSON). The result of a tool state with `route_on: status` has the metadata `reserved_route` (`ok` or `error`, the word the engine gave) and `call_failed: "true"` when the call failed and took `error`. The result of any tool state has `output_var` (the variable's name) when its output was kept. The result of a wait state has `wait_mode` (`already_due`, `in_process` or `parked`), `wait_until` (the time the wait ends, UTC, RFC 3339) and `reserved_route` (`done`); its output is the message the state was entered with, and its `duration_ms` is the length of a sleep in the process.
 
 | Span | When | Attributes |
 |------|------|------------|
 | `workflow.execution` | `ExecutePattern` (not on resume) | `pattern_type`; `workflow.suspended` on a park |
 | `workflow.state_machine` | A run starts | `workflow.type`, `workflow.id`, `machine.entry_state`, `machine.state_count`; `workflow.suspended` on a park; the event `state_machine.unheard_child_dropped` (the fields of `state_machine.unheard_child_off_list`) for each child that a top run still held when it ended |
 | `workflow.state_machine.resume` | A run is resumed | `workflow.id`, `resume.state`, `resume.reason`, `resume.decision`; `workflow.suspended` when the resumed run parks again |
-| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind` (`instructions` when the turn's prompt carries the state's instructions, which is every turn the walk enters the state for; `send_back` when it carries only the send-back text), `agent.session_existed` (`true` when the seat's conversation was in memory or in storage before the turn; `false` on the turn that opens it); for a tool state with `route_on: status`: `state.route_on` (`status`) and `state.reserved_route` (`ok` or `error`); for a tool state whose output was kept: `state.output_var`, `state.output_var_bytes`; `state.refusal` and the error, when the engine stopped a tool state itself: `args_unresolved`, or `output_too_large` with `state.output_var`, `state.output_var_bytes` (the size of the output that was not kept) and `state.output_var_max_bytes`; for a delegate state: the event `state_machine.unheard_child_off_list` (`workflow.id`, `state.name`, `child.item`, `child.run_id`, `child.stopped_at`, `child.suspend_reason`), at each entry, for each child that the state holds and that its list does not name ([Delegate States](#delegate-states)) |
+| `state_machine.state.<STATE>` | Each body | `state.name`, `state.transition`; for an agent: `state.body`, `agent.id`, `agent.session_id`, `agent.prompt_kind` (`instructions` when the turn's prompt carries the state's instructions, which is every turn the walk enters the state for; `send_back` when it carries only the send-back text), `agent.session_existed` (`true` when the seat's conversation was in memory or in storage before the turn; `false` on the turn that opens it); for a tool state with `route_on: status`: `state.route_on` (`status`) and `state.reserved_route` (`ok` or `error`); for a tool state whose output was kept: `state.output_var`, `state.output_var_bytes`; `state.refusal` and the error, when the engine stopped a tool state itself: `args_unresolved`, or `output_too_large` with `state.output_var`, `state.output_var_bytes` (the size of the output that was not kept) and `state.output_var_max_bytes`; for a wait state: `state.body` (`wait`), `state.wait_until` (the time the wait ends: UTC, RFC 3339, whole milliseconds) and `state.wait_mode` (`already_due`, `in_process` or `parked`), and nothing that is measured during a sleep; `state.refusal` (`wait_unresolved`) and the error, in place of the last two, for a wait whose time the engine could not work out, and the error for a sleep that the run's context ended; for a delegate state: the event `state_machine.unheard_child_off_list` (`workflow.id`, `state.name`, `child.item`, `child.run_id`, `child.stopped_at`, `child.suspend_reason`), at each entry, for each child that the state holds and that its list does not name ([Delegate States](#delegate-states)) |
 | `state_machine.tool`, `state_machine.hook`, `state_machine.next_tool` | Each tool call | `workflow.id`, `state.name`, `tool.name`, `edge.signal` on an edge; `tool.call_failed` for a tool that ran and failed; `tool.refusal` for a call that was refused or stopped (`stopped`, `no_tool_executor`, `tool_not_allowed`, `unknown_tool`, `approval_required`, `permission_denied`, `args_unresolved`). A tool whose output was too large for `output_var` succeeded: its span has no error, and the state's span says why the state stopped |
 
 A refusal before any state runs, a refused child, `ErrChildRecordMissing`, `ErrRecordsTooLarge` and `ErrHeldChildTakenUp` mark the run's span with the error.
@@ -591,6 +720,12 @@ spec:
 ## Limitations
 
 - ⚠️ **No resume on `looms serve` or its scheduler.** They keep no checkpoint; a park ends the run (`FailedPrecondition` on `ExecuteWorkflow`). Use `looms workflow run`.
+- ⚠️ **No host in this repository takes a run that waits up by itself.** A run that parked at a wait state stays parked until `looms workflow resume` is run, by a person or by a job the operator sets up. `orchestration.TimerParkOf` is for a host that looks through the checkpoints it keeps; this repository has no such host.
+- ⚠️ **`looms serve` and its scheduler end the run at a wait state whose time has not come.** They keep no checkpoint and do not wait in the process, so the wait is a park, and a park ends the run there.
+- ⚠️ **A wait in the process keeps no checkpoint.** With `looms workflow run --wait-timers` (`Config.WaitInProcess`) the walk sleeps in the wait state. A process that ends during the sleep loses the run from its last checkpoint on, as it does in any state that is running. A wait that ends at or after `--timeout` (3600 seconds by default) is not slept into: the run parks at it.
+- ⚠️ **Children that wait at the same time are taken up one at a time, in list order.** The time a host reads from the park (`TimerParkOf`, the `resume_at_ms` of the nested checkpoint) is the time of the child the park reports, and not the earliest of the children's times. A child later in the list goes on only after the children before it are answered, so it can go on later than its time. No wait ends before its time. See [A Wait in a Child](#a-wait-in-a-child).
+- ⚠️ **No timer on the edge of a state.** A wait is a state of its own. Nothing ends a state that runs too long (a deadline), and no route is taken because a time passed while another state ran.
+- ⚠️ **A wait that is entered again starts again.** `seconds` is counted from each entry of the state. Nothing carries the time of an earlier entry over.
 - ⚠️ **Only `looms workflow resume` claims a run, and only when the checkpoint's own record is in the storage backend.** The engine itself runs any checkpoint it is given, as often as it is given it. A host other than `looms workflow` must claim for itself (`checkpoint.CheckpointClaimer`, or its own means) before it calls `ResumeWorkflow`. See "The claim of `looms workflow resume`" in [Bounds and Parks](#bounds-and-parks).
 - ⚠️ **Two resumes that overlap can both run in four cases.** (1) The storage backend's checkpoint store cannot claim: it implements `checkpoint.CheckpointStore` and not `checkpoint.CheckpointClaimer`. The command then only reads the stored record: it still refuses an older checkpoint and a finished run, and it does not keep two commands apart. Both stores of this repository can claim. (2) The checkpoint's own record is not stored: no record at all, or an older checkpoint of the run, because the store write at the park failed (the run logged it). (3) `--take-over` is used while the other command is still alive. (4) A step does not stop when the command's deadline passes: the claim ends at the deadline, and a second command can then take the run up while that step is still ending.
 - ⚠️ **A pipeline's and an iterative workflow's run is not claimed, and their checkpoints are not checked.** Their checkpoint file can be resumed again after the run went on or finished, and by two commands at once; the stages after the gate then run again.
@@ -609,11 +744,11 @@ spec:
 - ⚠️ **The step an edge's `enter` names is checked only when the state runs.** An `enter` that names a step the child's machine does not have, or one that runs no children, stops the delegate state then (an escalation, or a park with an error).
 - ⚠️ **Only a tool state routes on its status.** `route_on` is a key of a tool state's body. On an agent state, a delegate state and a tool state with `route_on: signal`, `ok` and `error` are plain words, and a failed model call, a failed child and a failed tool escalate or park. An edge `hook` or `next_tool` that fails is the step's failure.
 - ⚠️ **A tool state with `route_on: status` starts no list.** A delegate state's list rides on the signal object of a state's reply, and the output of such a tool state is not read as a reply. A tool that must hand a list to a delegate state routes on its signal. The definition check does not refuse a delegate state after such a tool state, because an earlier state can set the list; the engine logs a warning when the delegate state is entered from one with no list to walk.
-- ⚠️ **`vocab` applies to agent states only.** On a tool or delegate state it is loaded and not read; the loader does not refuse it. The test machines in `pkg/orchestration/testdata/machines/` write it on tool states.
+- ⚠️ **`vocab` applies to agent states only.** On a tool or delegate state it is loaded and not read; the loader does not refuse it. On a wait state it is refused. The test machines in `pkg/orchestration/testdata/machines/` write it on tool states.
 - ⚠️ **Only the state-machine loader is strict.** The loaders of the other workflow patterns ignore a key they do not know.
 - ⚠️ **No host in this repository sets starting variables, an opening message, `fork:` or `session:`.** These are for embedders (`WithRunVars`, `WithInitialMessage`); on the repository's hosts a run's variables come from its states' `vars` and from `ExecuteWorkflow` `variables`.
 - ⚠️ **The engine does not create the top run's `dir`.** It creates children's folders only.
-- ⚠️ **Gate `timeout_seconds` and `on_timeout` are not enforced by any host in this repository**: not on a parked gate, and not at the terminal prompt of `looms workflow run`. `looms workflow` warns when a run parks at such a gate, and the prompt prints a note. The engine applies them only for an embedder's `HITLHandler` that returns when its context is done.
+- ⚠️ **Gate `timeout_seconds` and `on_timeout` are not enforced by any host in this repository**: not on a parked gate, and not at the terminal prompt of `looms workflow run`. `looms workflow` warns when a run parks at such a gate, and the prompt prints a note. The engine applies them only for an embedder's `HITLHandler` that returns when its context is done. The wait state does not change this: a gate has no `resume_at_ms`, and `TimerParkOf` does not report a parked gate.
 - ⚠️ **Windows.** The unit tests run on the Windows CI job without `-race`. The live shell test (`TestLiveRun_PublishDeliverValidate`) is skipped there, because `shell_execute` on Windows runs PowerShell.
 - ⚠️ **The weaver's ROM (`pkg/agent/roms/WEAVER.rom`) does not describe this pattern.** It describes the other seven workflow types.
 

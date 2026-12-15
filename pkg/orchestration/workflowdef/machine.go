@@ -74,6 +74,9 @@ func Defectf(format string, args ...any) error {
 //     state's body has a route_on (checkToolCall);
 //   - a tool state that routes on its status has the route `ok`, may have
 //     `error`, and has no other route (checkStatusRoutes);
+//   - a wait state sets exactly one of seconds, until and from_var, with a
+//     value the engine can read; it has no gate and no vocab, is not
+//     terminal, and has the route `done` and no other (checkWait);
 //   - every edge has a destination state that exists, or a tool that computes
 //     one; an edge with `enter` goes to a delegate state;
 //   - a gate's revise_target_stage_id names a state;
@@ -130,6 +133,9 @@ func ValidateStateMachine(sm *loomv1.StateMachinePattern) error {
 			return err
 		}
 		if err := checkStatusRoutes(name, st); err != nil {
+			return err
+		}
+		if err := checkWait(name, st); err != nil {
 			return err
 		}
 		signals := make([]string, 0, len(st.GetRoute()))

@@ -184,6 +184,11 @@ type Orchestrator struct {
 	// policy is what the host allows the state machines this orchestrator
 	// runs; see Config.PatternPolicy.
 	policy PatternPolicy
+
+	// waitInProcess makes a state machine's wait state sleep in the walk
+	// until its time; see Config.WaitInProcess. It is fixed at construction
+	// and never written afterwards, so the walk reads it without mu.
+	waitInProcess bool
 }
 
 // taskTrackingKey is a context key to prevent recursive task tracking.
@@ -264,6 +269,18 @@ type Config struct {
 	// a local file; looms serve never does, and fills both lists from the
 	// workflows section of looms.yaml.
 	PatternPolicy PatternPolicy
+
+	// WaitInProcess makes a state machine's wait state (WaitState) sleep in
+	// the walk until its time, at every depth (optional). Leave it false to
+	// have a wait whose time has not come park the run with
+	// SUSPEND_REASON_TIMER and a durable WorkflowCheckpoint, which a host
+	// resumes when the time has come (TimerParkOf, ResumeWorkflow). It is
+	// for a host that stays up for the length of the wait and bounds the
+	// run with its context: a sleep keeps no checkpoint, and a process that
+	// ends during it loses the wait. A context that ends during a sleep ends
+	// the run with the context's error. looms workflow run and looms
+	// workflow resume set it for --wait-timers; looms serve never does.
+	WaitInProcess bool
 }
 
 // WorkflowResolver finds a workflow by the name a state delegates to. The
@@ -303,6 +320,7 @@ func NewOrchestrator(config Config) *Orchestrator {
 		eventLogRemedy:   config.EventLogRemedy,
 		prompts:          config.Prompts,
 		policy:           config.PatternPolicy,
+		waitInProcess:    config.WaitInProcess,
 	}
 
 	// Initialize collaboration engine with orchestrator as provider

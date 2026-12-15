@@ -107,7 +107,7 @@ func TestTheMachineLoaderRefusesWhatItDoesNotRead(t *testing.T) {
 		{"unknown key in the spec", "  max_transitions: 40\n", "  max_transitons: 40\n",
 			"spec.max_transitons: unknown key; the keys here are agent_dir, bubble_signals, dir, entry_state, logic_seat, loopback_states, max_cost_usd, max_transitions, signal_fields, states, type"},
 		{"unknown key in a state", "      route:\n        checked: RUN\n", "      rout:\n        checked: RUN\n",
-			"spec.states.CHECK.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab"},
+			"spec.states.CHECK.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait"},
 		{"unknown key in an agent body", "        instructions: do it\n", "        instruction: do it\n",
 			"spec.states.DO.agent.instruction: unknown key; the keys here are agent_id, fork_of, instructions, session_key_suffix"},
 		{"unknown key in a tool body", "        params:\n          command: echo checked\n", "        parms:\n          command: echo checked\n",
@@ -124,7 +124,7 @@ func TestTheMachineLoaderRefusesWhatItDoesNotRead(t *testing.T) {
 			"spec.states.DO.hitl_gate.prompt: unknown key; the keys here are max_revisions, on_timeout, prompt_template, request_type, revise_target_stage_id, timeout_seconds"},
 		{"unknown key in a child machine written into a state", "        workflow: task\n",
 			"        workflow:\n          type: state-machine\n          entry_state: A\n          states:\n            A: {terminal: true, rout: {x: A}}\n",
-			`state "RUN" delegated workflow: invalid workflow structure: spec.states.RUN.delegate.workflow.states.A.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab`},
+			`state "RUN" delegated workflow: invalid workflow structure: spec.states.RUN.delegate.workflow.states.A.rout: unknown key; the keys here are agent, delegate, hitl_gate, route, terminal, tool, vocab, wait`},
 
 		// A value of the wrong type for a key the loader knows.
 		{"a quoted number for max_cost_usd", "  max_cost_usd: 5\n", "  max_cost_usd: \"5\"\n",
@@ -321,6 +321,8 @@ func FuzzLoadStateMachineYAML(f *testing.F) {
 	f.Add(string(machineYAML("  entry_state: A\n  states:\n    A: {terminal: true, route: {1: A}}\n")))
 	f.Add(string(machineYAML("  entry_state: A\n  states:\n    A:\n      delegate:\n        workflow: {type: state-machine, entry_state: B, states: {B: [1]}}\n")))
 	f.Add(string(machineYAML("  states: [a, {b: c}]\n  signal_fields: {x: }\n")))
+	f.Add(string(machineYAML("  entry_state: A\n  states:\n    A: {wait: {seconds: 172800}, route: {done: B}}\n    B: {wait: {from_var: delay}, route: {done: C}}\n    C: {wait: {until: \"2027-01-31T09:00:00Z\"}, route: {done: D}}\n    D: {terminal: true}\n")))
+	f.Add(string(machineYAML("  entry_state: A\n  states:\n    A: {wait: {until: 2027-01-31T09:00:00Z, seconds: -1, from_var: \"\"}, hitl_gate: {}, route: {done: A, late: A}}\n")))
 	f.Fuzz(func(t *testing.T, doc string) {
 		p, err := LoadWorkflowFromYAMLBytes([]byte(doc))
 		if err != nil {
