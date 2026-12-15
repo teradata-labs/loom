@@ -366,6 +366,21 @@ func NewManageEphemeralAgentsTool(handler EphemeralAgentHandler, parentSessionID
 
 **Error codes**: `MISSING_COMMAND`, `INVALID_COMMAND`, `MISSING_AGENT_ID`, `SPAWN_FAILED`, `MISSING_SUB_AGENT_ID`, `DESPAWN_FAILED`
 
+### Replies from a spawned agent
+
+A spawned agent subscribed to a topic (`auto_subscribe`) runs each message published there as a prompt and publishes its answer to the same topic. Subscribers, including gRPC `Subscribe` clients, can rely on:
+
+- **Replies carry `in_reply_to`.** The metadata key `in_reply_to` holds the ID of the message answered.
+- **A message that could not be processed gets an error reply.** Bus messages are not persisted, so instead of dropping the message the agent publishes `[ERROR] <agent> could not process message <id> (<outcome>)` with metadata `in_reply_to`, `error` set to the outcome, and `loom.error_reply: "true"`:
+  - `failed`: the turn ran and failed, for example an LLM error that outlasted the agent's retries or the 2-minute turn timeout.
+  - `not_delivered`: the prompt never reached the conversation, because the session stayed busy, the session is waiting for a human decision, or no LLM slot came free within 30 seconds. Spawned-agent turns share `llm.concurrency_limit` with coordinator and sub-agent turns.
+- **The error text is not in the reply.** It can carry provider details and every subscriber of the topic gets the reply, so it is logged on the server under the message ID instead.
+- **A turn parked for a human decision gets no reply,** and nothing publishes its result to the bus if it is resumed later. A stopping agent sends no reply for the messages it leaves.
+- **Error replies are not run as prompts.** A spawned agent skips messages that carry both `loom.error_reply` and `in_reply_to`. An ordinary `error` key in a message's own metadata does not make it an error reply.
+- **`loom.error_reply` is reserved.** The `Publish` RPC rejects a message that sets it (`InvalidArgument`) and the `publish` tool returns `RESERVED_METADATA_KEY`, so a caller cannot make spawned agents skip a prompt or forge an error reply.
+- **Replies go to the topic, not to the sender.** The bus delivers only to subscribers of the topic, so a publisher that is not subscribed to it never sees the reply or the error reply.
+- **Messages for one spawned agent are handled one at a time.** A message that waits for a busy session can hold the ones behind it for up to the session lease TTL (2 minutes) plus 30 seconds. The bus drops messages for a subscriber whose buffer is full, and a dropped message gets no reply.
+
 
 ## Data Types
 
