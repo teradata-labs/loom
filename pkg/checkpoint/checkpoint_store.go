@@ -51,6 +51,12 @@ var ErrWorkflowIDRequired = errors.New("checkpoint: workflow ID is required")
 // LoadCheckpoint returns (nil, nil) for a workflow ID with no saved
 // checkpoint, matching the no-error-on-absence convention used elsewhere in
 // this codebase (e.g. shuttle.HumanRequestStore.Get).
+//
+// None of these three methods keeps two resumes of one checkpoint apart: a
+// read and a later write are two transactions. A store that can do so also
+// implements CheckpointClaimer (claim.go), which is optional and is not part
+// of this interface, so that a store written against this interface keeps
+// compiling.
 type CheckpointStore interface {
 	// SaveCheckpoint persists ckpt, replacing any checkpoint the caller already
 	// holds for the same WorkflowId (a workflow has at most one live

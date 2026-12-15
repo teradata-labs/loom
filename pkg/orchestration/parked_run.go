@@ -21,6 +21,7 @@ import (
 	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/checkpoint"
 )
 
 // ParkedRun says where and why a run parked. A host that does not keep the
@@ -190,7 +191,7 @@ func ParkReasonName(reason loomv1.SuspendReason) string {
 // runs. `looms workflow resume` reads it to tell whether a checkpoint and the
 // record stored for its workflow ID are of one run.
 func WalkID(ckpt *loomv1.WorkflowCheckpoint) string {
-	return ckpt.GetVars()[walkVar]
+	return checkpoint.WalkID(ckpt)
 }
 
 // ErrRunFinished is the reason Orchestrator.ResumeWorkflow refuses a record
