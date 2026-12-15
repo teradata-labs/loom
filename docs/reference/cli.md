@@ -61,7 +61,7 @@ Command reference for `loom` (client) and `looms` (server).
 | `looms hitl show` | Show HITL request details; for an approval, also the call digest and the held call's parameters as JSON (for `shell_execute`, the whole command), noting any left out for size. Control, format (bidi, zero-width) and line-separator characters are escaped in every field shown (IDs, type, priority, status, question, digest, context, response), and inside the JSON | `<request-id>`, `--db` |
 | `looms hitl respond` | Respond to HITL request | `<request-id>`, `--status`, `--message` |
 | `looms upgrade` | Upgrade database schema | `--dry-run`, `--no-backup`, `--yes` |
-| `looms graph-memory adopt` | Move graph memory stored under `default-user` to one person (SQLite) | `--to`, `--agent`, `--dry-run` |
+| `looms graph-memory adopt` | Move graph memory stored under `default-user` to one person (SQLite) | `--to`, `--agent`, `--dry-run`, `--keep-lessons` |
 | `looms pattern create` | Create a new pattern | `<name>`, `--thread`, `--file` |
 | `looms pattern watch` | Watch pattern updates | `--thread`, `--category` |
 | `looms workflow validate` | Validate workflow YAML | `<file>` |
@@ -377,8 +377,9 @@ Move graph memory stored under `default-user` to a named user. Graph memory is
 scoped per user; on SQLite, everything written before that change is stored
 under `default-user`, which only requests with no user ID reach. For a
 deployment one person used before the upgrade, this moves their entities,
-relationships and memories to them, in one transaction. Lessons are not moved.
-It suits one-person deployments: all `default-user` rows go to the one user
+relationships, memories and lessons to them, in one transaction. For an agent
+with `share_lessons_across_users`, pass `--keep-lessons`: it reads its lessons
+under `default-user`, so they stay there. It suits one-person deployments: all `default-user` rows go to the one user
 named, so memory several people shared under `default-user` cannot be split
 between them.
 
@@ -400,6 +401,7 @@ looms graph-memory adopt --to <user> [flags]
 | `--to` | string | (required) | User ID to receive the memory: the ID the server sees on that person's requests |
 | `--agent` | string | every agent | Only this graph-memory agent ID |
 | `--dry-run` | bool | `false` | Show what would move without changing anything |
+| `--keep-lessons` | bool | `false` | Leave lessons under `default-user` (for agents with `share_lessons_across_users`) |
 
 **Examples:**
 

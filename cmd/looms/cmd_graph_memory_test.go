@@ -46,9 +46,9 @@ func setupGraphMemoryAdoptTest(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		config = orig
-		graphMemoryAdoptTo, graphMemoryAdoptAgent, graphMemoryAdoptDryRun = "", "", false
+		graphMemoryAdoptTo, graphMemoryAdoptAgent, graphMemoryAdoptDryRun, graphMemoryAdoptKeep = "", "", false, false
 	})
-	graphMemoryAdoptTo, graphMemoryAdoptAgent, graphMemoryAdoptDryRun = "", "", false
+	graphMemoryAdoptTo, graphMemoryAdoptAgent, graphMemoryAdoptDryRun, graphMemoryAdoptKeep = "", "", false, false
 }
 
 // withGraphStore opens the configured backend, optionally migrates it, and
@@ -80,7 +80,7 @@ func runAdopt(t *testing.T) (string, error) {
 
 // The upgrade path for a one-person SQLite deployment: memory written before
 // per-user scoping is under the default user; after adopt, the named person
-// reaches it and lessons stay shared.
+// reaches it, lessons included.
 func TestGraphMemoryAdopt_GivesLegacyMemoryToOnePerson(t *testing.T) {
 	setupGraphMemoryAdoptTest(t)
 	legacy := types.ContextWithUserID(context.Background(), types.DefaultUserID)
@@ -97,13 +97,13 @@ func TestGraphMemoryAdopt_GivesLegacyMemoryToOnePerson(t *testing.T) {
 	graphMemoryAdoptDryRun = true
 	out, err := runAdopt(t)
 	require.NoError(t, err)
-	assert.Contains(t, out, "Would move to alice (every agent): 1 entities, 0 relationships, 1 memories.")
+	assert.Contains(t, out, "Would move to alice (every agent): 1 entities, 0 relationships, 1 memories, 1 lessons.")
 
 	graphMemoryAdoptDryRun = false
 	out, err = runAdopt(t)
 	require.NoError(t, err)
-	assert.Contains(t, out, "Moved to alice (every agent): 1 entities, 0 relationships, 1 memories.")
-	assert.Contains(t, out, "Left 1 lessons shared by everyone using the agent.")
+	assert.Contains(t, out, "Moved to alice (every agent): 1 entities, 0 relationships, 1 memories, 1 lessons.")
+	assert.NotContains(t, out, "Left")
 
 	alice := types.ContextWithUserID(context.Background(), "alice")
 	withGraphStore(t, false, func(s memory.GraphMemoryStore) {
@@ -112,10 +112,26 @@ func TestGraphMemoryAdopt_GivesLegacyMemoryToOnePerson(t *testing.T) {
 		got, err := s.Recall(alice, memory.RecallOpts{AgentID: "helper", Query: "garden Sundays", Limit: 5})
 		require.NoError(t, err)
 		assert.Len(t, got, 1)
-		lessons, err := s.Recall(legacy, memory.RecallOpts{AgentID: "helper__lessons", MemoryType: memory.MemoryTypeLesson, Limit: 5})
+		lessons, err := s.Recall(alice, memory.RecallOpts{AgentID: "helper__lessons", MemoryType: memory.MemoryTypeLesson, Limit: 5})
 		require.NoError(t, err)
 		assert.Len(t, lessons, 1)
 	})
+}
+
+func TestGraphMemoryAdopt_KeepLessons(t *testing.T) {
+	setupGraphMemoryAdoptTest(t)
+	legacy := types.ContextWithUserID(context.Background(), types.DefaultUserID)
+	withGraphStore(t, true, func(s memory.GraphMemoryStore) {
+		_, err := s.Remember(legacy, &memory.Memory{AgentID: "helper__lessons", Content: "declare 16-digit ids BIGINT", MemoryType: memory.MemoryTypeLesson, Salience: 0.9})
+		require.NoError(t, err)
+	})
+
+	graphMemoryAdoptTo = "alice"
+	graphMemoryAdoptKeep = true
+	out, err := runAdopt(t)
+	require.NoError(t, err)
+	assert.Contains(t, out, "0 lessons.")
+	assert.Contains(t, out, "Left 1 lessons shared by everyone using the agent.")
 }
 
 func TestGraphMemoryAdopt_RefusesBeforeUpgrade(t *testing.T) {

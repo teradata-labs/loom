@@ -28,30 +28,11 @@ import (
 	"github.com/teradata-labs/loom/pkg/types"
 )
 
-// Graph memory is per user, but lessons are agent-wide: a lesson mined in
-// one person's conversation is recalled, and credited, in another person's,
-// while what the agent remembers about each person stays with that person.
-func TestLessonsAreSharedAcrossUsersFactsAreNot(t *testing.T) {
-	aliceCtx := types.ContextWithUserID(context.Background(), "alice")
-	bobCtx := types.ContextWithUserID(context.Background(), "bob")
-
-	mockLLM := &extractionMockLLM{response: `{"entities":[],"relationships":[],"memories":[
-	  {"content":"16-digit identifiers overflow an INTEGER column — declare such columns BIGINT","summary":"declare BIGINT","memory_type":"lesson","tags":["schema"],"salience":0.5}
-	]}`}
-	store := newTestGraphMemoryStore(t)
-	a := &Agent{
-		llm:                         mockLLM,
-		graphMemoryStore:            store,
-		enableGraphMemoryExtraction: true,
-		graphMemoryConfig:           &loomv1.GraphMemoryConfig{Enabled: true},
-		memory:                      NewMemory(),
-		config:                      &Config{Name: "runner-shared-lessons"},
-	}
-
-	// Alice's conversation: an error and its fix, mined into a lesson (the
-	// restored-session path, which reads the history).
-	const sid = "s-alice"
-	session := a.memory.GetOrCreateSession(aliceCtx, sid)
+// mineLessonAs runs the lesson miner on one error-and-fix conversation in
+// userCtx's session (the restored-session path, which reads the history).
+func mineLessonAs(t *testing.T, a *Agent, userCtx context.Context, sid string) {
+	t.Helper()
+	session := a.memory.GetOrCreateSession(userCtx, sid)
 	for _, m := range []types.Message{
 		{Role: "user", Content: "load the card table"},
 		callMsg("1", "execute_query", "INSERT INTO t VALUES (CAST(x AS INTEGER))"),
@@ -59,9 +40,52 @@ func TestLessonsAreSharedAcrossUsersFactsAreNot(t *testing.T) {
 		callMsg("2", "execute_query", "INSERT INTO t VALUES (CAST(x AS BIGINT))"),
 		resultMsg("2", true, ""),
 	} {
-		session.AddMessage(aliceCtx, m)
+		session.AddMessage(userCtx, m)
 	}
-	a.extractLessonsAtEnd(aliceCtx, sid)
+	a.extractLessonsAtEnd(userCtx, sid)
+}
+
+func lessonUserTestAgent(t *testing.T, share bool) (*Agent, *extractionMockLLM) {
+	t.Helper()
+	mockLLM := &extractionMockLLM{response: `{"entities":[],"relationships":[],"memories":[
+	  {"content":"16-digit identifiers overflow an INTEGER column — declare such columns BIGINT","summary":"declare BIGINT","memory_type":"lesson","tags":["schema"],"salience":0.5}
+	]}`}
+	return &Agent{
+		llm:                         mockLLM,
+		graphMemoryStore:            newTestGraphMemoryStore(t),
+		enableGraphMemoryExtraction: true,
+		graphMemoryConfig:           &loomv1.GraphMemoryConfig{Enabled: true, ShareLessonsAcrossUsers: share},
+		memory:                      NewMemory(),
+		config:                      &Config{Name: "runner-lesson-users"},
+	}, mockLLM
+}
+
+// By default lessons are per user like the rest of graph memory: a lesson
+// mined in Alice's session can quote her SQL, so Bob never gets it.
+func TestLessonsArePerUserByDefault(t *testing.T) {
+	aliceCtx := types.ContextWithUserID(context.Background(), "alice")
+	bobCtx := types.ContextWithUserID(context.Background(), "bob")
+	a, mockLLM := lessonUserTestAgent(t, false)
+
+	mineLessonAs(t, a, aliceCtx, "s-alice")
+	require.Equal(t, 1, mockLLM.getCalls())
+
+	assert.Len(t, a.fleetLessons(aliceCtx, "INTEGER overflow BIGINT column", 4000, false), 1,
+		"Alice gets the lesson from her own session")
+	assert.Empty(t, a.fleetLessons(bobCtx, "INTEGER overflow BIGINT column", 4000, false),
+		"Bob does not get a lesson mined in Alice's session")
+}
+
+// With share_lessons_across_users, a lesson mined in one person's
+// conversation is recalled, and credited, in another person's, while what
+// the agent remembers about each person stays with that person.
+func TestLessonsSharedAcrossUsersWhenEnabledFactsAreNot(t *testing.T) {
+	aliceCtx := types.ContextWithUserID(context.Background(), "alice")
+	bobCtx := types.ContextWithUserID(context.Background(), "bob")
+	a, mockLLM := lessonUserTestAgent(t, true)
+	store := a.graphMemoryStore
+
+	mineLessonAs(t, a, aliceCtx, "s-alice")
 	require.Equal(t, 1, mockLLM.getCalls())
 
 	// And something the agent learned about Alice herself.
@@ -96,4 +120,12 @@ func TestLessonsAreSharedAcrossUsersFactsAreNot(t *testing.T) {
 	after := a.fleetLessons(aliceCtx, "INTEGER overflow BIGINT column", 4000, false)
 	require.Len(t, after, 1)
 	assert.Greater(t, after[0].Salience, before, "credit from Bob's conversation reaches the lesson Alice sees")
+}
+
+func TestLessonStoreContext(t *testing.T) {
+	alice := types.ContextWithUserID(context.Background(), "alice")
+	assert.Equal(t, "alice", types.UserIDFromContext(LessonStoreContext(alice, nil)))
+	assert.Equal(t, "alice", types.UserIDFromContext(LessonStoreContext(alice, &loomv1.GraphMemoryConfig{})))
+	assert.Equal(t, types.DefaultUserID, types.UserIDFromContext(
+		LessonStoreContext(alice, &loomv1.GraphMemoryConfig{ShareLessonsAcrossUsers: true})))
 }

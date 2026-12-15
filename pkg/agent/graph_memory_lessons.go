@@ -23,6 +23,7 @@ import (
 
 	"go.uber.org/zap"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/memory"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -177,22 +178,33 @@ func (a *Agent) lessonPartition() string {
 	return a.graphMemoryKey() + lessonPartitionSuffix
 }
 
-// lessonOwnerID is the user every lesson is stored under and recalled as.
-// Graph memory is scoped per user: what the agent learns about one person
-// stays with that person. A lesson is different. It is method knowledge
-// mined from an observed tool error and its fix, not a fact about the person
-// whose session produced it, so everyone using the agent shares the lesson
-// partition, as they did before per-user scoping. types.DefaultUserID is the
-// owner SQLite lessons already have after migration 000015, so lessons
-// written before the upgrade stay visible without moving any rows.
+// lessonOwnerID is the user lessons are stored under and recalled as when
+// GraphMemoryConfig.share_lessons_across_users is on. Graph memory is scoped
+// per user, and by default lessons are too: a lesson can quote the SQL, table
+// names or values of the user whose session produced it. An operator whose
+// users may see each other's work can opt in to sharing, since a lesson is
+// method knowledge rather than a fact about one person. types.DefaultUserID
+// is the owner lessons already have in a deployment that sends no user ID
+// (and SQLite lessons written before per-user scoping), so turning sharing on
+// keeps those visible without moving any rows.
 const lessonOwnerID = types.DefaultUserID
 
-// lessonContext returns ctx with the user set to lessonOwnerID. Every store
-// call on the lesson partition (recall, mining writes, outcome credit) goes
-// through it, so a lesson minted in one person's session is recalled in
-// another's while their personal memories stay apart.
-func lessonContext(ctx context.Context) context.Context {
-	return types.ContextWithUserID(ctx, lessonOwnerID)
+// LessonStoreContext returns the context for a store call on an agent's
+// lesson partition (recall, mining writes, outcome credit) under cfg: ctx
+// unchanged, so the caller's user, unless share_lessons_across_users is on,
+// in which case the user is "default-user" and a lesson minted in one
+// person's conversation is recalled in another's while their personal
+// memories stay apart. Exported so code that reads or manages lessons
+// outside the agent applies the same rule.
+func LessonStoreContext(ctx context.Context, cfg *loomv1.GraphMemoryConfig) context.Context {
+	if cfg.GetShareLessonsAcrossUsers() {
+		return types.ContextWithUserID(ctx, lessonOwnerID)
+	}
+	return ctx
+}
+
+func (a *Agent) lessonContext(ctx context.Context) context.Context {
+	return LessonStoreContext(ctx, a.graphMemoryConfig)
 }
 
 // maxFleetLessons caps the dedicated lesson lane in the injected context.
@@ -809,7 +821,7 @@ func (a *Agent) fleetLessons(ctx context.Context, searchQuery string, budget int
 	if a.graphMemoryStore == nil {
 		return nil
 	}
-	ctx = lessonContext(ctx)
+	ctx = a.lessonContext(ctx)
 	lessons, err := a.graphMemoryStore.Recall(ctx, memory.RecallOpts{
 		AgentID:     a.lessonPartition(),
 		Query:       searchQuery,
@@ -986,7 +998,7 @@ func (a *Agent) extractLessonsAtEnd(ctx context.Context, sessionID string) {
 			Tags:          append(m.Tags, "lesson"),
 			Salience:      salience,
 		}
-		if _, err := a.graphMemoryStore.Remember(lessonContext(extractCtx), mem); err != nil {
+		if _, err := a.graphMemoryStore.Remember(a.lessonContext(extractCtx), mem); err != nil {
 			storeErrors++
 			continue
 		}
@@ -1170,7 +1182,7 @@ func (a *Agent) applyLessonCredit(ctx context.Context, events []minedEvent, inje
 		outcome = "store_unsupported"
 		return
 	}
-	lessonCtx := lessonContext(ctx)
+	lessonCtx := a.lessonContext(ctx)
 	for lessonID, idx := range injections {
 		if idx < 0 {
 			idx = 0
@@ -1248,7 +1260,7 @@ func (a *Agent) lessonWinDelta(ctx context.Context, lessonID string) float64 {
 	if a.graphMemoryStore == nil {
 		return lessonCreditWin
 	}
-	cur, err := a.graphMemoryStore.GetMemory(lessonContext(ctx), a.lessonPartition(), lessonID)
+	cur, err := a.graphMemoryStore.GetMemory(a.lessonContext(ctx), a.lessonPartition(), lessonID)
 	if err != nil || cur == nil || cur.Salience >= lessonMinSalience {
 		return lessonCreditWin
 	}

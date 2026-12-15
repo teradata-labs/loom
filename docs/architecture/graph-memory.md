@@ -227,31 +227,36 @@ in addition to row-level security, which does not apply to a superuser or
 table owner role. A deployment that sends no user ID (one person, local
 SQLite) keeps every row under `default-user`, as before.
 
-**Lessons are shared by everyone using the agent.** A mined lesson is method
-knowledge from an observed tool error and its fix, not a fact about the person
-whose session produced it. The agent reads and writes the lesson partition
-(`lessonPartition`, private or `fleet_lesson_sharing`) as `default-user`
-(`lessonOwnerID` in `pkg/agent/graph_memory_lessons.go`), so a lesson minted
-in one person's conversation is recalled in another's, and outcome credit
-from either moves it. Only the miner writes there; what the agent learns
-about a person stays with that person. On PostgreSQL, lessons written before
-this were stored under the user whose session produced them; they stay with
-that user and are no longer recalled.
+**Lessons are per user unless the agent opts in.** By default lessons follow
+the same scope as everything else: a lesson mined in one user's session is
+stored under that user and recalled only in that user's sessions, because a
+lesson can quote the user's SQL, table names or values. With
+`share_lessons_across_users: true` in the agent's `graph_memory` config, the
+agent stores and recalls its lesson partition (`lessonPartition`, private or
+`fleet_lesson_sharing`) as `default-user` (`agent.LessonStoreContext`), so a
+lesson minted in one person's conversation is recalled in another's, and
+outcome credit from either moves it. Only the miner writes there; what the
+agent learns about a person stays with that person either way. Turn it on
+only where the agent's users may see each other's work. Lessons stored under
+one user before it is turned on stay with that user.
 
 **Upgrading a one-person SQLite deployment.** Before per-user scoping the
 SQLite store wrote every row as `default-user`. A deployment that starts
 sending a user ID (sign-in, or the `x-user-id` header) would no longer see
 that memory. `looms graph-memory adopt --to <user>` moves the entities,
-relationships and memories stored under `default-user` to that user, in one
-transaction; lessons stay where they are. `--dry-run` prints the counts,
-`--agent <graph-memory agent ID>` limits it to one agent. If the user already
-has an entity with the same name in the same agent, nothing moves and the
-names are listed (`memory.ErrAdoptConflict`). Run it after `looms upgrade`,
-with the server stopped. It is the optional `memory.DefaultUserAdopter` store
-capability, which the SQLite store implements; PostgreSQL graph memory was
-already per user, so there is nothing to adopt there.
+relationships, memories and lessons stored under `default-user` to that user,
+in one transaction. `--dry-run` prints the counts, `--agent <graph-memory
+agent ID>` limits it to one agent, and `--keep-lessons` leaves lessons under
+`default-user` for an agent with `share_lessons_across_users`. If the user
+already has an entity with the same name in the same agent, nothing moves and
+the names are listed (`memory.ErrAdoptConflict`). Everything goes to the one
+user named, so memory several people shared under `default-user` cannot be
+split between them. Run it after `looms upgrade`, with the server stopped. It
+is the optional `memory.DefaultUserAdopter` store capability, which the SQLite
+store implements; PostgreSQL graph memory was already per user, so there is
+nothing to adopt there.
 
-Apart from lessons, graph memory has no shared scope yet: every row belongs
+Apart from lessons with `share_lessons_across_users`, graph memory has no shared scope yet: every row belongs
 to one user. Until there is one, memory meant for every user of an agent
 (team facts, shared conventions) belongs in the agent's configuration,
 patterns or skills.

@@ -33,6 +33,10 @@ type AdoptOpts struct {
 	// DryRun counts what would move and checks for conflicts without
 	// changing anything.
 	DryRun bool
+	// KeepLessons leaves lessons under types.DefaultUserID, for an agent
+	// whose lessons are shared among its users (share_lessons_across_users),
+	// which reads them there. By default lessons move with the rest.
+	KeepLessons bool
 }
 
 // AdoptResult counts the rows moved (or, for a dry run, the rows that would
@@ -40,9 +44,11 @@ type AdoptOpts struct {
 type AdoptResult struct {
 	Entities int64
 	Edges    int64
+	// Memories counts memories other than lessons.
 	Memories int64
-	// LessonsKept counts lessons left where they are: lessons are shared by
-	// everyone using the agent, so they are never moved to one person.
+	// Lessons counts lessons moved.
+	Lessons int64
+	// LessonsKept counts lessons left under types.DefaultUserID (KeepLessons).
 	LessonsKept int64
 }
 
@@ -50,7 +56,8 @@ type AdoptResult struct {
 // upgrade to per-user graph memory. Rows written before graph memory was
 // scoped per user are stored under types.DefaultUserID, where no signed-in
 // person can reach them. AdoptDefaultUser moves those rows (entities, edges
-// and memories, but not lessons) to one named user, in one transaction.
+// and memories, lessons unless KeepLessons) to one named user, in one
+// transaction.
 // It returns ErrAdoptConflict (wrapped, naming the entities) and changes
 // nothing when the receiving user already has an entity of the same name in
 // the same agent.

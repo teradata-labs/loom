@@ -42,7 +42,7 @@ func seedLegacy(t *testing.T, store *GraphMemoryStore) (isoFixture, *memory.Memo
 	return fx, lesson
 }
 
-func TestAdoptDefaultUser_MovesTheGraphButNotLessons(t *testing.T) {
+func TestAdoptDefaultUser_MovesTheGraphAndLessons(t *testing.T) {
 	store := newTestGraphMemoryStore(t)
 	legacy, lesson := seedLegacy(t, store)
 	alice := types.ContextWithUserID(context.Background(), "alice")
@@ -53,7 +53,7 @@ func TestAdoptDefaultUser_MovesTheGraphButNotLessons(t *testing.T) {
 
 	res, err := store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice"})
 	require.NoError(t, err)
-	assert.Equal(t, &memory.AdoptResult{Entities: 2, Edges: 1, Memories: 1, LessonsKept: 1}, res)
+	assert.Equal(t, &memory.AdoptResult{Entities: 2, Edges: 1, Memories: 1, Lessons: 1}, res)
 
 	// After: the entity, its edge and the linked memory are Alice's.
 	mom, err := store.GetEntity(alice, isoAgent, "mom")
@@ -70,17 +70,32 @@ func TestAdoptDefaultUser_MovesTheGraphButNotLessons(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEmpty(t, recall.Memories, "the memory stays linked to its entity")
 
-	// The default user keeps nothing but the lesson, which stays shared.
+	// The lesson is Alice's now too, and the default user keeps nothing.
+	moved, err := store.GetMemory(alice, isoAgent+"__lessons", lesson.ID)
+	require.NoError(t, err)
+	assert.Equal(t, lesson.ID, moved.ID)
 	_, err = store.GetEntity(legacy.ctx, isoAgent, "mom")
 	require.Error(t, err)
-	kept, err := store.GetMemory(legacy.ctx, isoAgent+"__lessons", lesson.ID)
-	require.NoError(t, err)
-	assert.Equal(t, lesson.ID, kept.ID)
 
 	// Running it again finds nothing left to move.
 	res, err = store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice"})
 	require.NoError(t, err)
-	assert.Equal(t, &memory.AdoptResult{LessonsKept: 1}, res)
+	assert.Equal(t, &memory.AdoptResult{}, res)
+}
+
+// With share_lessons_across_users the agent reads lessons as the default
+// user, so --keep-lessons leaves them there.
+func TestAdoptDefaultUser_KeepLessons(t *testing.T) {
+	store := newTestGraphMemoryStore(t)
+	legacy, lesson := seedLegacy(t, store)
+
+	res, err := store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice", KeepLessons: true})
+	require.NoError(t, err)
+	assert.Equal(t, &memory.AdoptResult{Entities: 2, Edges: 1, Memories: 1, LessonsKept: 1}, res)
+
+	kept, err := store.GetMemory(legacy.ctx, isoAgent+"__lessons", lesson.ID)
+	require.NoError(t, err)
+	assert.Equal(t, lesson.ID, kept.ID)
 }
 
 func TestAdoptDefaultUser_DryRunChangesNothing(t *testing.T) {
@@ -89,7 +104,7 @@ func TestAdoptDefaultUser_DryRunChangesNothing(t *testing.T) {
 
 	res, err := store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice", DryRun: true})
 	require.NoError(t, err)
-	assert.Equal(t, &memory.AdoptResult{Entities: 2, Edges: 1, Memories: 1, LessonsKept: 1}, res)
+	assert.Equal(t, &memory.AdoptResult{Entities: 2, Edges: 1, Memories: 1, Lessons: 1}, res)
 
 	_, err = store.GetEntity(legacy.ctx, isoAgent, "mom")
 	require.NoError(t, err, "a dry run leaves the rows where they were")

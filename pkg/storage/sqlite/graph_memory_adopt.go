@@ -44,6 +44,7 @@ func (s *GraphMemoryStore) AdoptDefaultUser(ctx context.Context, opts memory.Ado
 	}
 	span.SetAttribute("adopt.agent_id", opts.AgentID)
 	span.SetAttribute("adopt.dry_run", opts.DryRun)
+	span.SetAttribute("adopt.keep_lessons", opts.KeepLessons)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -58,6 +59,10 @@ func (s *GraphMemoryStore) AdoptDefaultUser(ctx context.Context, opts memory.Ado
 	}
 
 	res := &memory.AdoptResult{}
+	lessons := &res.Lessons
+	if opts.KeepLessons {
+		lessons = &res.LessonsKept
+	}
 	counts := []struct {
 		dst   *int64
 		query string
@@ -65,7 +70,7 @@ func (s *GraphMemoryStore) AdoptDefaultUser(ctx context.Context, opts memory.Ado
 		{&res.Entities, `SELECT COUNT(*) FROM graph_entities WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2)`},
 		{&res.Edges, `SELECT COUNT(*) FROM graph_edges WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2)`},
 		{&res.Memories, `SELECT COUNT(*) FROM graph_memories WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2) AND memory_type <> 'lesson'`},
-		{&res.LessonsKept, `SELECT COUNT(*) FROM graph_memories WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2) AND memory_type = 'lesson'`},
+		{lessons, `SELECT COUNT(*) FROM graph_memories WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2) AND memory_type = 'lesson'`},
 	}
 	for _, c := range counts {
 		if err := tx.QueryRowContext(ctx, c.query, from, opts.AgentID).Scan(c.dst); err != nil {
@@ -76,10 +81,14 @@ func (s *GraphMemoryStore) AdoptDefaultUser(ctx context.Context, opts memory.Ado
 		return res, nil
 	}
 
+	memoryFilter := ""
+	if opts.KeepLessons {
+		memoryFilter = " AND memory_type <> 'lesson'"
+	}
 	for _, q := range []string{
 		`UPDATE graph_entities SET user_id = ?3 WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2)`,
 		`UPDATE graph_edges SET user_id = ?3 WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2)`,
-		`UPDATE graph_memories SET user_id = ?3 WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2) AND memory_type <> 'lesson'`,
+		`UPDATE graph_memories SET user_id = ?3 WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2)` + memoryFilter,
 	} {
 		if _, err := tx.ExecContext(ctx, q, from, opts.AgentID, to); err != nil {
 			return nil, fmt.Errorf("adopt: move rows: %w", err)
@@ -91,6 +100,7 @@ func (s *GraphMemoryStore) AdoptDefaultUser(ctx context.Context, opts memory.Ado
 	span.SetAttribute("adopt.entities", res.Entities)
 	span.SetAttribute("adopt.edges", res.Edges)
 	span.SetAttribute("adopt.memories", res.Memories)
+	span.SetAttribute("adopt.lessons", res.Lessons)
 	return res, nil
 }
 

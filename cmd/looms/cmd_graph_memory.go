@@ -39,9 +39,12 @@ var graphMemoryAdoptCmd = &cobra.Command{
 Graph memory is scoped per user. On SQLite, everything written before that
 change is stored under "` + types.DefaultUserID + `", which only requests with
 no user ID reach. If one person used the agent before the upgrade, this moves
-those entities, relationships and memories to them, in one transaction.
+those entities, relationships, memories and lessons to them, in one
+transaction. All of it goes to the one user named, so memory several people
+shared under "` + types.DefaultUserID + `" cannot be split between them.
 
-Lessons are not moved: they are shared by everyone using the agent.
+For an agent with share_lessons_across_users on, pass --keep-lessons: its
+lessons are read under "` + types.DefaultUserID + `" and must stay there.
 
 If the person already has an entity with the same name in the same agent,
 nothing is moved and the names are listed.
@@ -52,7 +55,8 @@ graph memory was already stored per user, so there is nothing to adopt there.
 Examples:
   looms graph-memory adopt --to alice --dry-run
   looms graph-memory adopt --to alice
-  looms graph-memory adopt --to alice --agent sql-helper`,
+  looms graph-memory adopt --to alice --agent sql-helper
+  looms graph-memory adopt --to alice --keep-lessons`,
 	Args: cobra.NoArgs,
 	RunE: runGraphMemoryAdopt,
 }
@@ -61,12 +65,14 @@ var (
 	graphMemoryAdoptTo     string
 	graphMemoryAdoptAgent  string
 	graphMemoryAdoptDryRun bool
+	graphMemoryAdoptKeep   bool
 )
 
 func init() {
 	graphMemoryAdoptCmd.Flags().StringVar(&graphMemoryAdoptTo, "to", "", "user ID to receive the memory (the ID the server sees on that person's requests)")
 	graphMemoryAdoptCmd.Flags().StringVar(&graphMemoryAdoptAgent, "agent", "", "only this graph-memory agent ID (default: every agent)")
 	graphMemoryAdoptCmd.Flags().BoolVar(&graphMemoryAdoptDryRun, "dry-run", false, "show what would move without changing anything")
+	graphMemoryAdoptCmd.Flags().BoolVar(&graphMemoryAdoptKeep, "keep-lessons", false, "leave lessons shared (for agents with share_lessons_across_users)")
 	_ = graphMemoryAdoptCmd.MarkFlagRequired("to")
 	graphMemoryCmd.AddCommand(graphMemoryAdoptCmd)
 	rootCmd.AddCommand(graphMemoryCmd)
@@ -107,9 +113,10 @@ func runGraphMemoryAdopt(cmd *cobra.Command, _ []string) error {
 	}
 
 	res, err := adopter.AdoptDefaultUser(ctx, memory.AdoptOpts{
-		ToUserID: graphMemoryAdoptTo,
-		AgentID:  graphMemoryAdoptAgent,
-		DryRun:   graphMemoryAdoptDryRun,
+		ToUserID:    graphMemoryAdoptTo,
+		AgentID:     graphMemoryAdoptAgent,
+		DryRun:      graphMemoryAdoptDryRun,
+		KeepLessons: graphMemoryAdoptKeep,
 	})
 	if err != nil {
 		return err
@@ -123,8 +130,8 @@ func runGraphMemoryAdopt(cmd *cobra.Command, _ []string) error {
 	if graphMemoryAdoptAgent != "" {
 		scope = "agent " + graphMemoryAdoptAgent
 	}
-	_, _ = fmt.Fprintf(w, "%s to %s (%s): %d entities, %d relationships, %d memories.\n",
-		verb, graphMemoryAdoptTo, scope, res.Entities, res.Edges, res.Memories)
+	_, _ = fmt.Fprintf(w, "%s to %s (%s): %d entities, %d relationships, %d memories, %d lessons.\n",
+		verb, graphMemoryAdoptTo, scope, res.Entities, res.Edges, res.Memories, res.Lessons)
 	if res.LessonsKept > 0 {
 		_, _ = fmt.Fprintf(w, "Left %d lessons shared by everyone using the agent.\n", res.LessonsKept)
 	}
