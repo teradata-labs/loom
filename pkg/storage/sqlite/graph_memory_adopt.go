@@ -62,10 +62,12 @@ func (s *GraphMemoryStore) AdoptDefaultUser(ctx context.Context, opts memory.Ado
 		}
 	}
 
-	// ?1 is the default user, ?2 the optional agent filter: the agent's own
-	// rows and its private lesson partition. ?3 is the receiving user.
+	// Every statement is a constant: ?1 is the default user, ?2 the
+	// optional agent filter, ?3 the lesson partition suffix (an agent's own
+	// lessons live under ?2 || ?3), then ?4 the receiving user and ?5
+	// whether lessons stay.
 	from := types.DefaultUserID
-	agentFilter := `(?2 = '' OR agent_id = ?2 OR agent_id = ?2 || '` + memory.LessonPartitionSuffix + `')`
+	suffix := memory.LessonPartitionSuffix
 	if err := adoptConflicts(ctx, tx, from, to, opts.AgentID); err != nil {
 		return nil, err
 	}
@@ -78,16 +80,17 @@ func (s *GraphMemoryStore) AdoptDefaultUser(ctx context.Context, opts memory.Ado
 	counts := []struct {
 		dst   *int64
 		query string
+		arg3  string
 	}{
-		{&res.Entities, `SELECT COUNT(*) FROM graph_entities WHERE user_id = ?1 AND ` + agentFilter},
-		{&res.Edges, `SELECT COUNT(*) FROM graph_edges WHERE user_id = ?1 AND ` + agentFilter},
-		{&res.Memories, `SELECT COUNT(*) FROM graph_memories WHERE user_id = ?1 AND ` + agentFilter + ` AND memory_type <> 'lesson'`},
-		{lessons, `SELECT COUNT(*) FROM graph_memories WHERE user_id = ?1 AND ` + agentFilter + ` AND memory_type = 'lesson'`},
-		// Named agent only: lessons in the partition every agent shares stay.
-		{&res.FleetLessonsLeft, `SELECT COUNT(*) FROM graph_memories WHERE user_id = ?1 AND ?2 <> '' AND agent_id = '` + memory.FleetLessonPartition + `' AND memory_type = 'lesson'`},
+		{&res.Entities, `SELECT COUNT(*) FROM graph_entities WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2 OR agent_id = ?2 || ?3)`, suffix},
+		{&res.Edges, `SELECT COUNT(*) FROM graph_edges WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2 OR agent_id = ?2 || ?3)`, suffix},
+		{&res.Memories, `SELECT COUNT(*) FROM graph_memories WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2 OR agent_id = ?2 || ?3) AND memory_type <> 'lesson'`, suffix},
+		{lessons, `SELECT COUNT(*) FROM graph_memories WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2 OR agent_id = ?2 || ?3) AND memory_type = 'lesson'`, suffix},
+		// Named agent only: lessons in the partition every agent shares (?3) stay.
+		{&res.FleetLessonsLeft, `SELECT COUNT(*) FROM graph_memories WHERE user_id = ?1 AND ?2 <> '' AND agent_id = ?3 AND memory_type = 'lesson'`, memory.FleetLessonPartition},
 	}
 	for _, c := range counts {
-		if err := tx.QueryRowContext(ctx, c.query, from, opts.AgentID).Scan(c.dst); err != nil {
+		if err := tx.QueryRowContext(ctx, c.query, from, opts.AgentID, c.arg3).Scan(c.dst); err != nil {
 			return nil, fmt.Errorf("adopt: count: %w", err)
 		}
 	}
@@ -95,16 +98,19 @@ func (s *GraphMemoryStore) AdoptDefaultUser(ctx context.Context, opts memory.Ado
 		return res, nil
 	}
 
-	memoryFilter := ""
-	if opts.KeepLessons {
-		memoryFilter = " AND memory_type <> 'lesson'"
+	moves := []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE graph_entities SET user_id = ?4 WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2 OR agent_id = ?2 || ?3)`,
+			[]any{from, opts.AgentID, suffix, to}},
+		{`UPDATE graph_edges SET user_id = ?4 WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2 OR agent_id = ?2 || ?3)`,
+			[]any{from, opts.AgentID, suffix, to}},
+		{`UPDATE graph_memories SET user_id = ?4 WHERE user_id = ?1 AND (?2 = '' OR agent_id = ?2 OR agent_id = ?2 || ?3) AND (?5 = 0 OR memory_type <> 'lesson')`,
+			[]any{from, opts.AgentID, suffix, to, opts.KeepLessons}},
 	}
-	for _, q := range []string{
-		`UPDATE graph_entities SET user_id = ?3 WHERE user_id = ?1 AND ` + agentFilter,
-		`UPDATE graph_edges SET user_id = ?3 WHERE user_id = ?1 AND ` + agentFilter,
-		`UPDATE graph_memories SET user_id = ?3 WHERE user_id = ?1 AND ` + agentFilter + memoryFilter,
-	} {
-		if _, err := tx.ExecContext(ctx, q, from, opts.AgentID, to); err != nil {
+	for _, m := range moves {
+		if _, err := tx.ExecContext(ctx, m.query, m.args...); err != nil {
 			return nil, fmt.Errorf("adopt: move rows: %w", err)
 		}
 	}
@@ -124,10 +130,10 @@ func (s *GraphMemoryStore) AdoptDefaultUser(ctx context.Context, opts memory.Ado
 func adoptConflicts(ctx context.Context, tx *sql.Tx, from, to, agentID string) error {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT d.agent_id, d.name FROM graph_entities d
-		 JOIN graph_entities u ON u.agent_id = d.agent_id AND u.name = d.name AND u.user_id = ?3
-		 WHERE d.user_id = ?1 AND (?2 = '' OR d.agent_id = ?2 OR d.agent_id = ?2 || '`+memory.LessonPartitionSuffix+`')
+		 JOIN graph_entities u ON u.agent_id = d.agent_id AND u.name = d.name AND u.user_id = ?4
+		 WHERE d.user_id = ?1 AND (?2 = '' OR d.agent_id = ?2 OR d.agent_id = ?2 || ?3)
 		 ORDER BY d.agent_id, d.name`,
-		from, agentID, to)
+		from, agentID, memory.LessonPartitionSuffix, to)
 	if err != nil {
 		return fmt.Errorf("adopt: check names: %w", err)
 	}
