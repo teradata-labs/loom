@@ -245,6 +245,11 @@ These entries change the behavior that the "Agent turn" and "Compaction on reque
 - **An agent's `seed` was ignored under `looms serve`**: the serve builder now passes it to ollama, as the registry did.
 - **`x-api-key` followed cross-host redirects**: Go strips `Authorization` on a redirect to another host but copies other headers. The anthropic client (direct Anthropic, Bedrock Mantle, the gateway's Messages surface) now drops `x-api-key` when a redirect leaves the original host.
 
+#### `tools.minimal` / `tools.none`: an agent keeps the builtins it declares
+- `tools.none` promises an agent sees exactly the tools its YAML declares, but `task_board`, `query_tool_result`, `recall` and `graph_memory` were hidden even when the agent listed them in `tools.builtin`. A builtin the agent declares by name is now kept (`agent.SuppressedFor`, used by `looms serve` at start, on hot reload, and by `Registry.buildAgent`). Undeclared ones stay hidden as before.
+- When `task_board` is hidden, the task board's prompt section and the in-context task summary are left out, so the model is no longer told to use a tool it isn't offered.
+- Declaring an agent-registered tool (`task_board`, `query_tool_result`, `recall`, `graph_memory`, `manage_skills`, `load_pattern`) in `tools.builtin` no longer logs it as an unknown builtin.
+
 #### LLM transport
 - **The Bedrock Anthropic-SDK client sends a tool schema with no `type` as `object`**, as the raw-HTTP path already did; the top level of a tool's input is an object.
 
