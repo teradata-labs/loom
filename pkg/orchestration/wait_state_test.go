@@ -722,7 +722,9 @@ func TestAHostThatWaitsInTheProcessSleepsThroughAWait(t *testing.T) {
 
 // A context that ends during a sleep in the process ends the run with the
 // context's error, as it ends any state: the run does not park, and the
-// step after the wait does not run.
+// step after the wait does not run. The context here has no deadline: a
+// wait that ends after a deadline is not slept into at all
+// (TestAWaitThatEndsAfterTheDeadlineParksAlsoWhenTheHostWaits).
 func TestAContextThatEndsDuringAWaitEndsTheRun(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -733,10 +735,6 @@ func TestAContextThatEndsDuringAWaitEndsTheRun(t *testing.T) {
 		// after is how long the run lasts on the test's clock.
 		after time.Duration
 	}{
-		{name: "a deadline", after: 10 * time.Minute, stop: func(ctx context.Context) (context.Context, context.CancelFunc, error) {
-			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-			return ctx, cancel, context.DeadlineExceeded
-		}},
 		{name: "a cancel", after: 25 * time.Minute, stop: func(ctx context.Context) (context.Context, context.CancelFunc, error) {
 			ctx, cancel := context.WithCancel(ctx)
 			go func() {
@@ -768,6 +766,63 @@ func TestAContextThatEndsDuringAWaitEndsTheRun(t *testing.T) {
 				require.Len(t, spans, 1, "one span of the state")
 				assert.Equal(t, observability.StatusError, spans[0].Status.Code, "the state's span has the error")
 				assert.Equal(t, waitInProcess, spans[0].Attributes["state.wait_mode"], "the way through the state")
+			})
+		})
+	}
+}
+
+// A host that waits in the process sleeps only through a wait that ends
+// before the deadline of the run's context. A wait that ends at or after
+// the deadline parks the run at once, as it does for a host that does not
+// wait: a sleep into the deadline would end the run with the context's
+// error and no checkpoint, and what the run did before the wait would be
+// lost. With a later deadline, or none, the walk sleeps.
+func TestAWaitThatEndsAfterTheDeadlineParksAlsoWhenTheHostWaits(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// deadline is how long the run's context lasts; 0 is no deadline.
+		deadline time.Duration
+		parks    bool
+	}{
+		{name: "the deadline is before the end of the wait", deadline: 10 * time.Minute, parks: true},
+		{name: "the deadline is at the end of the wait", deadline: time.Hour, parks: true},
+		{name: "the deadline is after the end of the wait", deadline: 2 * time.Hour},
+		{name: "no deadline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				tracer := observability.NewMockTracer()
+				tools := waitTools(beforeSays)
+				orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: zaptest.NewLogger(t),
+					Tracer: tracer, ToolExecutor: tools, WaitInProcess: true})
+				ctx := t.Context()
+				if tc.deadline > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+					defer cancel()
+				}
+				start := time.Now()
+				_, err := orch.ExecutePattern(ctx, waitWalk("deadline", &loomv1.WaitState{Seconds: 3600}))
+
+				spans := tracer.GetSpansByName("state_machine.state.COOL_DOWN")
+				require.Len(t, spans, 1, "one span of the state")
+				if !tc.parks {
+					require.NoError(t, err, "the walk sleeps through the wait and the run ends")
+					assert.Equal(t, time.Hour, time.Since(start), "the walk slept for the length of the wait")
+					assert.Equal(t, waitInProcess, spans[0].Attributes["state.wait_mode"], "the way through the state")
+					assert.Len(t, tools.calls["after"], 1, "the step after the wait ran")
+					return
+				}
+				var parked *WorkflowSuspended
+				require.ErrorAs(t, err, &parked, "the run parks at the wait")
+				assert.Zero(t, time.Since(start), "the walk did not sleep")
+				assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_TIMER, parked.Checkpoint.GetSuspendReason(), "the park is a wait")
+				assert.Equal(t, start.Add(time.Hour).UnixMilli(), parked.Checkpoint.GetResumeAtMs(), "the checkpoint has the time the wait ends")
+				assert.Equal(t, waitParked, spans[0].Attributes["state.wait_mode"], "the way through the state")
+				assert.NotEqual(t, observability.StatusError, spans[0].Status.Code, "a park is not a failure of the state")
+				assert.Empty(t, tools.calls["after"], "the step after the wait does not run")
 			})
 		})
 	}

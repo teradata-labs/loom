@@ -346,17 +346,21 @@ func TestWorkflowRun_WaitTimersSleepsThroughAWait(t *testing.T) {
 		assert.FileExists(t, c.checkpoint(), "the checkpoint is written")
 	})
 
-	t.Run("a timeout that is shorter than the wait ends the run", func(t *testing.T) {
+	t.Run("a wait that ends after the timeout parks the run, with the flag too", func(t *testing.T) {
+		// The engine can see that the wait ends after the run's deadline.
+		// It parks, as it does without the flag: a sleep into the deadline
+		// would end the run with no checkpoint.
 		c := newWaitCommand(t, 3600)
 		start := time.Now()
-		out, status := c.run("run", 1, "wait-timers")
+		out, status := c.run("run", 30, "wait-timers")
 		took := time.Since(start)
-		assert.Equal(t, 1, status, "a run that its timeout ends fails; its output:\n%s", out)
-		assert.Contains(t, out, "Execution failed", "the command says that the run failed")
-		assert.Contains(t, out, `state "COOL_DOWN" wait: the run was stopped before `, "the failure names the wait that was cut")
-		assert.Contains(t, out, "context deadline exceeded", "the failure is the timeout's")
-		assert.Less(t, took, time.Minute, "the command did not sleep for the wait")
-		assert.NoFileExists(t, c.checkpoint(), "no checkpoint is written")
+		assert.Equal(t, 0, status, "a run that parks ends with status 0; its output:\n%s", out)
+		assert.Contains(t, out, "WORKFLOW PARKED", "the run parked at its wait")
+		assert.NotContains(t, out, "Execution failed", "the run did not fail")
+		assert.Less(t, took, 25*time.Second, "the command did not sleep into its timeout")
+		ckpt, err := readCheckpointFile(c.checkpoint())
+		require.NoError(t, err, "the park wrote its checkpoint file")
+		assert.Equal(t, loomv1.SuspendReason_SUSPEND_REASON_TIMER, ckpt.GetSuspendReason(), "the park is a wait")
 	})
 }
 
@@ -446,8 +450,10 @@ func TestSleepThroughParkedWait(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			var slept []time.Duration
-			got, err := sleepThroughParkedWait(tt.ckpt, tt.decision, tt.flag, tt.timeout, tt.now,
-				func(d time.Duration) { slept = append(slept, d) })
+			clock := tt.now
+			got, err := sleepThroughParkedWait(tt.ckpt, tt.decision, tt.flag, tt.timeout,
+				func() time.Time { return clock },
+				func(d time.Duration) { slept = append(slept, d); clock = clock.Add(d) })
 			if tt.wantIs != nil {
 				require.ErrorIs(t, err, tt.wantIs)
 				assert.Contains(t, err.Error(), "Nothing was changed")
@@ -462,6 +468,96 @@ func TestSleepThroughParkedWait(t *testing.T) {
 			} else {
 				assert.Equal(t, []time.Duration{tt.wantSleep}, slept, "the command sleeps once, until the time")
 			}
+		})
+	}
+}
+
+// The wait's time is a wall-clock time. A sleep that ends early by the wall
+// clock (the clock was set back during it) is followed by another: the
+// command sleeps until the clock says that the wait is over, and does not
+// refuse a wait it was asked to sleep out.
+func TestSleepThroughParkedWait_AClockThatIsSetBackSleepsAgain(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2027, 1, 31, 9, 0, 0, 0, time.UTC)
+	clock := at.Add(-90 * time.Second)
+	var slept []time.Duration
+	got, err := sleepThroughParkedWait(timerCheckpoint("COOL_DOWN", at), nil, true, time.Hour,
+		func() time.Time { return clock },
+		func(d time.Duration) {
+			slept = append(slept, d)
+			if len(slept) == 1 {
+				// The first sleep ends 30 s short by the wall clock.
+				clock = clock.Add(d - 30*time.Second)
+				return
+			}
+			clock = clock.Add(d)
+		})
+	require.NoError(t, err)
+	assert.Equal(t, []time.Duration{90 * time.Second, 30 * time.Second}, slept, "the command sleeps again for what is left")
+	assert.Equal(t, 90*time.Second, got, "what the command reports as slept, by its clock")
+	assert.False(t, clock.Before(at), "the command returns only when the clock has reached the time")
+}
+
+// While `looms workflow resume --wait-timers` sleeps, another command can
+// reject the run or take it up. The sleeping command checks the run again
+// when it wakes and then refuses: it must not go on with a checkpoint that
+// is no longer the newest of its run. Before, it checked only before the
+// sleep, so a run rejected during the sleep went on, and a run approved
+// during it ran the steps after the wait twice.
+func TestResume_WaitTimersChecksTheRunAgainAfterItSlept(t *testing.T) {
+	approve := &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE}
+	reject := &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REJECT}
+	for _, tc := range []struct {
+		name string
+		// during is the decision another command gives while this one
+		// sleeps; nil is no other command.
+		during *loomv1.GateDecision
+		// completed is how often the output says that a run completed.
+		completed int
+	}{
+		{name: "no other command: the run goes on", completed: 1},
+		{name: "the run is rejected during the sleep: refused", during: reject, completed: 0},
+		{name: "the run is approved during the sleep: refused, and the steps after the wait run once", during: approve, completed: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resumeGuardSetup(t)
+			origWaitTimers := workflowWaitTimers
+			t.Cleanup(func() { workflowWaitTimers = origWaitTimers })
+			dir := t.TempDir()
+			workflowPath := filepath.Join(dir, waitWorkflowFile)
+			require.NoError(t, os.WriteFile(workflowPath, []byte(waitMachine(3600)), 0o600), "write the workflow file")
+			checkpointPath := filepath.Join(dir, waitCheckpointFile)
+			pattern := runUntilPark(t, workflowPath, checkpointPath)
+
+			// The command's clock is the test's: the sleep takes no time,
+			// and the other command acts during it.
+			workflowWaitTimers = true
+			workflowTimeout = 7200
+			rt := workflowProcess(t)
+			defer rt.Close()
+			clock := time.Now()
+			rt.now = func() time.Time { return clock }
+			var otherErr error
+			rt.sleep = func(d time.Duration) {
+				clock = clock.Add(d)
+				if tc.during == nil {
+					return
+				}
+				other := workflowProcess(t)
+				defer other.Close()
+				otherErr = other.resume(workflowPath, pattern, checkpointPath, "", tc.during)
+			}
+
+			var err error
+			out := captureStdout(t, func() { err = rt.resume(workflowPath, pattern, checkpointPath, "", nil) })
+			require.NoError(t, otherErr, "precondition: the other command's decision was taken")
+			assert.Contains(t, out, "--wait-timers: the command sleeps until then.", "precondition: the command slept")
+			assert.Equal(t, tc.completed, strings.Count(out, "WORKFLOW COMPLETED"), "how often a run completed; the output:\n%s", out)
+			if tc.during == nil {
+				require.NoError(t, err, "the run goes on when its time has come")
+				return
+			}
+			require.ErrorIs(t, err, errCheckpointSuperseded, "the command refuses a run that another command ended or took up")
 		})
 	}
 }

@@ -38,8 +38,9 @@ import (
 // enters it (runWaitState):
 //
 //   - the time has passed: the state ends at once (waitAlreadyDue);
-//   - the host waits in the process (Config.WaitInProcess): the walk sleeps
-//     in the state until the time (waitInProcess);
+//   - the host waits in the process (Config.WaitInProcess), and the time is
+//     before the deadline of the run's context when it has one: the walk
+//     sleeps in the state until the time (waitInProcess);
 //   - otherwise the run parks with SUSPEND_REASON_TIMER and the time in the
 //     checkpoint's resume_at_ms (waitParked, suspendTimer), and a host
 //     resumes it (Resume).
@@ -196,6 +197,17 @@ func waitEnd(w *loomv1.WaitState, vars map[string]string, entered time.Time) (ti
 	return t, nil
 }
 
+// endsAfterDeadline reports whether a wait that ends at until cannot be
+// slept out under ctx: ctx has a deadline, and the wait ends at or after it.
+// A host that waits in the process (Config.WaitInProcess) parks such a wait
+// as a host that does not wait would: a sleep into the deadline would end
+// the run with the context's error and no checkpoint, and what the run did
+// before the wait would be lost. With no deadline every wait is slept out.
+func endsAfterDeadline(ctx context.Context, until time.Time) bool {
+	deadline, bounded := ctx.Deadline()
+	return bounded && !until.Before(deadline)
+}
+
 // sleepUntil returns nil when the clock reaches until, and ctx's error when
 // ctx ends first. until is a wall-clock time, and the clock is read again
 // after each timer: a timer that fires early by the wall clock (the clock
@@ -270,7 +282,7 @@ func (e *StateMachineExecutor) runWaitState(ctx context.Context, state *machineS
 	switch {
 	case !until.After(entered):
 		mode = waitAlreadyDue
-	case e.orchestrator.waitInProcess:
+	case e.orchestrator.waitInProcess && !endsAfterDeadline(ctx, until):
 		mode = waitInProcess
 	}
 	if span != nil {

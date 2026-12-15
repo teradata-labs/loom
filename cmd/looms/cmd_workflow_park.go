@@ -425,31 +425,44 @@ var errWaitPastTimeout = errors.New("the wait ends after the command's --timeout
 // nil), before the time: the command sleeps until the time and returns how
 // long it slept, and resumeDecisionFor then finds the wait over.
 //
-// timeout is --timeout, 0 for none. A wait that ends at or after it is
-// refused at once with errWaitPastTimeout: the command would sleep the whole
-// time and then have none left for the run. Nothing is changed.
+// The time is a wall-clock time, and the clock is read again after each
+// sleep, as the engine's own sleep in a wait state does (sleepUntil): a
+// sleep that ends early by the wall clock (the clock was set back) sleeps
+// again, so the command does not refuse a wait it was asked to sleep out.
+//
+// timeout is --timeout, 0 for none, counted from the first reading of the
+// clock. A wait that ends at or after it is refused with errWaitPastTimeout,
+// at once when that is known at the start: the command would sleep the
+// whole time and then have none left for the run. Nothing is changed.
 //
 // In every other case it sleeps for nothing and returns 0: the flag is not
 // set, a decision flag is given (--approve goes on now, --reject ends the
-// run), the park is not a wait, or the time has passed. sleep is time.Sleep;
-// a test gives its own.
+// run), the park is not a wait, or the time has passed. now and sleep are
+// time.Now and time.Sleep; a test gives its own.
 func sleepThroughParkedWait(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision, waitTimers bool,
-	timeout time.Duration, now time.Time, sleep func(time.Duration)) (time.Duration, error) {
+	timeout time.Duration, now func() time.Time, sleep func(time.Duration)) (time.Duration, error) {
 	wait, waits := orchestration.TimerParkOf(ckpt)
-	if !waits || decision != nil || !waitTimers || wait.Due(now) {
+	start := now()
+	if !waits || decision != nil || !waitTimers || wait.Due(start) {
 		return 0, nil
 	}
 	at := strings.Join(wait.Path, orchestration.ParkPathSeparator)
-	left := wait.ResumeAt.Sub(now)
-	if timeout > 0 && left >= timeout {
-		return 0, fmt.Errorf("%w: the run waits at %s until %s, which is in %s, and --timeout is %s. "+
-			"Give a longer --timeout, or run the command again then. To go on now, add --approve; to end the run, add --reject. Nothing was changed",
-			errWaitPastTimeout, at, timeText(wait.ResumeAt), timeLeft(wait.ResumeAt, now), timeout)
+	said := false
+	for at2 := start; !wait.Due(at2); at2 = now() {
+		left := wait.ResumeAt.Sub(at2)
+		if timeout > 0 && !wait.ResumeAt.Before(start.Add(timeout)) {
+			return at2.Sub(start), fmt.Errorf("%w: the run waits at %s until %s, which is in %s, and --timeout is %s. "+
+				"Give a longer --timeout, or run the command again then. To go on now, add --approve; to end the run, add --reject. Nothing was changed",
+				errWaitPastTimeout, at, timeText(wait.ResumeAt), timeLeft(wait.ResumeAt, at2), timeout)
+		}
+		if !said {
+			fmt.Printf("⏳ The run waits at %s until %s (in %s). --wait-timers: the command sleeps until then.\n",
+				at, timeText(wait.ResumeAt), timeLeft(wait.ResumeAt, at2))
+			said = true
+		}
+		sleep(left)
 	}
-	fmt.Printf("⏳ The run waits at %s until %s (in %s). --wait-timers: the command sleeps until then.\n",
-		at, timeText(wait.ResumeAt), timeLeft(wait.ResumeAt, now))
-	sleep(left)
-	return left, nil
+	return now().Sub(start), nil
 }
 
 // waitDecidedBy is GateDecision.decided_by of the APPROVE that a resume with

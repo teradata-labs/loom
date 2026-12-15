@@ -454,7 +454,7 @@ looms workflow <subcommand> [flags]
 | `--suspend-to` | string | `""` | Write the checkpoint to this file when the run suspends (default: `<workflow>.checkpoint.pb`); also turns off interactive gate prompts |
 | `--user` | string | `""` | Tenant user ID that owns the workflow checkpoint in the storage backend (required on Postgres) |
 | `--trust` | bool | `false` | Run the file as your own although it is in the saved-workflows folder (`$LOOM_DATA_DIR/workflows`). See "Trust" below |
-| `--wait-timers` | bool | `false` | Sleep in the command through a state machine's wait states until their time, bounded by `--timeout`, instead of parking the run at each. A run that ends during such a sleep keeps no checkpoint |
+| `--wait-timers` | bool | `false` | Sleep in the command through a state machine's wait states until their time, instead of parking the run at each. A wait that ends at or after `--timeout` is not slept into: the run parks at it. A process that ends during a sleep keeps no checkpoint of it |
 
 **Flags (resume):**
 

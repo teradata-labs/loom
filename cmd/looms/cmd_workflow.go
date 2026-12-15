@@ -150,8 +150,8 @@ A state machine's wait state (wait) waits for a time. Without --wait-timers
 the run parks there: the command prints until when the run waits and the
 command that resumes it, and ends. No command of looms takes such a run up by
 itself. With --wait-timers the command sleeps in the wait state until its
-time and goes on; --timeout bounds the run as it does every run, and a run
-that the timeout ends during a wait fails and keeps no checkpoint.
+time and goes on. A wait that ends at or after --timeout is not slept into:
+the run parks at it, as it does without the flag.
 
 Only the file named here is trusted: its tool states use the tools of its
 agents as configured. A file in the saved-workflows folder
@@ -631,12 +631,28 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	// until the time of the wait the run is parked at, when that time is
 	// inside --timeout. It then goes on as a resume after the time does. The
 	// sleep is taken off the time the run itself is given below.
+	//
+	// The run is checked again after a sleep: while the command slept,
+	// another command may have rejected the run or taken it up, and this
+	// one must then not go on with the checkpoint it holds.
+	clock, sleep := rt.now, rt.sleep
+	if clock == nil {
+		clock = time.Now
+	}
+	if sleep == nil {
+		sleep = time.Sleep
+	}
 	slept, err := sleepThroughParkedWait(ckpt, decision, workflowWaitTimers,
-		time.Duration(workflowTimeout)*time.Second, time.Now(), time.Sleep)
+		time.Duration(workflowTimeout)*time.Second, clock, sleep)
 	if err != nil {
 		return err
 	}
-	now := time.Now()
+	if slept > 0 {
+		if err := checkResumable(context.Background(), rt.openCheckpoints, workflowPath, ckpt); err != nil {
+			return err
+		}
+	}
+	now := clock()
 	decision, err = resumeDecisionFor(ckpt, decision, now)
 	if err != nil {
 		return err
@@ -752,7 +768,7 @@ const workflowTrustFlagHelp = "Run the workflow file as your own even though it 
 
 // workflowWaitTimersFlagHelp is the --wait-timers help text shared by run and
 // resume.
-const workflowWaitTimersFlagHelp = "Sleep in the command through a state machine's wait states until their time, bounded by --timeout, instead of parking the run at each. A run that ends during such a sleep keeps no checkpoint"
+const workflowWaitTimersFlagHelp = "Sleep in the command through a state machine's wait states until their time, instead of parking the run at each. A wait that ends at or after --timeout is not slept into: the run parks at it. A process that ends during a sleep keeps no checkpoint of it"
 
 // workflowUserFlagHelp is the --user help text shared by run and resume.
 const workflowUserFlagHelp = "Tenant user ID that owns the workflow checkpoint in the storage backend (postgres: required for run and for resume --workflow-id; a resume from a checkpoint file uses the tenant the file records)"
@@ -1185,6 +1201,11 @@ type workflowRuntime struct {
 	// newLLM creates the run's LLM provider and names it. nil means
 	// createLLMProvider (the looms config); a test sets a scripted one.
 	newLLM func() (agent.LLMProvider, string)
+	// now and sleep are the clock of `looms workflow resume --wait-timers`
+	// for the wait a run is parked at (sleepThroughParkedWait). nil means
+	// time.Now and time.Sleep; a test gives its own.
+	now   func() time.Time
+	sleep func(time.Duration)
 	// tenant is the user the run's agents work as, set when their sessions
 	// are in postgres (see startOrchestrator); "" adds none (runContext).
 	tenant string
