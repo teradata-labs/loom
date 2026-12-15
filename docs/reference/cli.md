@@ -468,7 +468,7 @@ looms workflow <subcommand> [flags]
 | `--suspend-to` | string | `""` | Write the next checkpoint to this file if the run suspends again |
 | `--user` | string | `""` | Tenant user ID that owns the checkpoint (Postgres) |
 | `--trust` | bool | `false` | As for `run`: resume the file as your own although it is in the saved-workflows folder |
-| `--wait-timers` | bool | `false` | As for `run`, for the wait states the resumed run enters. It does not change what a resume does with the wait the run is parked at |
+| `--wait-timers` | bool | `false` | As for `run`, for the wait states the resumed run enters. With no decision flag, on a run parked at a wait whose time has not come, the command also sleeps until that time and then goes on, when the time is inside `--timeout`; otherwise it refuses at once and changes nothing. The sleep counts toward `--timeout` |
 
 Give exactly one of `--approve`, `--revise` and `--reject`. A state machine
 that parked at a wait state is the one exception: it is resumed with no

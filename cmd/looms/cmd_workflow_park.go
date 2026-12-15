@@ -415,6 +415,43 @@ func resumeDecisionFor(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDec
 	return decision, nil
 }
 
+// errWaitPastTimeout is the refusal of `looms workflow resume --wait-timers`
+// for a run whose wait ends after the command's --timeout.
+var errWaitPastTimeout = errors.New("the wait ends after the command's --timeout")
+
+// sleepThroughParkedWait is --wait-timers of `looms workflow resume` for the
+// wait the run is parked at. It applies to a run that waits for a time
+// (orchestration.TimerParkOf), resumed with no decision flag (decision is
+// nil), before the time: the command sleeps until the time and returns how
+// long it slept, and resumeDecisionFor then finds the wait over.
+//
+// timeout is --timeout, 0 for none. A wait that ends at or after it is
+// refused at once with errWaitPastTimeout: the command would sleep the whole
+// time and then have none left for the run. Nothing is changed.
+//
+// In every other case it sleeps for nothing and returns 0: the flag is not
+// set, a decision flag is given (--approve goes on now, --reject ends the
+// run), the park is not a wait, or the time has passed. sleep is time.Sleep;
+// a test gives its own.
+func sleepThroughParkedWait(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision, waitTimers bool,
+	timeout time.Duration, now time.Time, sleep func(time.Duration)) (time.Duration, error) {
+	wait, waits := orchestration.TimerParkOf(ckpt)
+	if !waits || decision != nil || !waitTimers || wait.Due(now) {
+		return 0, nil
+	}
+	at := strings.Join(wait.Path, orchestration.ParkPathSeparator)
+	left := wait.ResumeAt.Sub(now)
+	if timeout > 0 && left >= timeout {
+		return 0, fmt.Errorf("%w: the run waits at %s until %s, which is in %s, and --timeout is %s. "+
+			"Give a longer --timeout, or run the command again then. To go on now, add --approve; to end the run, add --reject. Nothing was changed",
+			errWaitPastTimeout, at, timeText(wait.ResumeAt), timeLeft(wait.ResumeAt, now), timeout)
+	}
+	fmt.Printf("⏳ The run waits at %s until %s (in %s). --wait-timers: the command sleeps until then.\n",
+		at, timeText(wait.ResumeAt), timeLeft(wait.ResumeAt, now))
+	sleep(left)
+	return left, nil
+}
+
 // waitDecidedBy is GateDecision.decided_by of the APPROVE that a resume with
 // no decision flag gives a run whose wait is over: the clock decided, and
 // not a person.

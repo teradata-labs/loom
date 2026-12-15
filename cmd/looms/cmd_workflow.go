@@ -205,9 +205,11 @@ resumed with no decision flag:
   --reject    end the run
   --revise    refused: a wait has no answer to revise
 
-With --wait-timers a resumed run sleeps through the wait states it enters
-after that, as 'looms workflow run --wait-timers' does. The flag does not
-change the rules above for the wait the run is parked at.
+With --wait-timers and no decision flag, the command sleeps until the time
+of the wait the run is parked at and then goes on, when that time is inside
+--timeout; when it is not, the command refuses at once and changes nothing.
+The resumed run also sleeps through the wait states it enters after that, as
+'looms workflow run --wait-timers' does. The sleep counts toward --timeout.
 
 For a pipeline or an iterative workflow, the workflow file must be IDENTICAL
 to the one the run started with: the checkpoint records a fingerprint of the
@@ -624,6 +626,16 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	// A run that waits for a time goes on with no decision flag when its
 	// time has passed, and is refused before that. The refusal comes before
 	// anything is printed or started, and changes nothing.
+	//
+	// With --wait-timers and no decision flag, the command first sleeps
+	// until the time of the wait the run is parked at, when that time is
+	// inside --timeout. It then goes on as a resume after the time does. The
+	// sleep is taken off the time the run itself is given below.
+	slept, err := sleepThroughParkedWait(ckpt, decision, workflowWaitTimers,
+		time.Duration(workflowTimeout)*time.Second, time.Now(), time.Sleep)
+	if err != nil {
+		return err
+	}
 	now := time.Now()
 	decision, err = resumeDecisionFor(ckpt, decision, now)
 	if err != nil {
@@ -657,7 +669,7 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	ctx := context.Background()
 	if workflowTimeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(workflowTimeout)*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(workflowTimeout)*time.Second-slept)
 		defer cancel()
 	}
 

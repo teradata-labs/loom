@@ -360,20 +360,110 @@ func TestWorkflowRun_WaitTimersSleepsThroughAWait(t *testing.T) {
 	})
 }
 
-// A resume with --wait-timers follows the same rules for the wait the run
-// is parked at: before the time it is refused, and the flag does not make it
-// sleep.
-func TestWorkflowResume_WaitTimersDoesNotChangeTheParkedWait(t *testing.T) {
-	c := newWaitCommand(t, 3600)
-	c.parked()
-	fileBefore := c.checkpointBytes()
+// waitLongerThanAStart is a wait, in seconds, that outlasts the start of the
+// command's child process on a developer machine and on the CI runners.
+const waitLongerThanAStart = 8
 
-	start := time.Now()
-	out, status := c.run("resume", 60, "wait-timers")
-	assert.Equal(t, 1, status, "the resume is refused; its output:\n%s", out)
-	assert.Contains(t, out, "the run waits for a time that has not come", "the refusal")
-	assert.Less(t, time.Since(start), 30*time.Second, "the command did not sleep")
-	assert.Equal(t, fileBefore, c.checkpointBytes(), "the checkpoint file is not changed")
+// `looms workflow resume --wait-timers` with no decision flag sleeps until
+// the time of the wait the run is parked at and then goes on, when that time
+// is inside --timeout. When it is not, the command refuses at once and
+// changes nothing.
+func TestWorkflowResume_WaitTimersSleepsUntilTheParkedWaitIsOver(t *testing.T) {
+	t.Run("a wait inside the timeout: the command sleeps and the run goes on", func(t *testing.T) {
+		// The wait is longer than a child process takes to start, so that
+		// the command meets a wait that is not over. Without the sleep the
+		// command would refuse (status 1).
+		c := newWaitCommand(t, waitLongerThanAStart)
+		_, ckpt := c.parked()
+		resumeAt := time.UnixMilli(ckpt.GetResumeAtMs())
+		require.True(t, time.Now().Before(resumeAt), "precondition: the time has not come")
+
+		out, status := c.run("resume", 60, "wait-timers")
+		require.Equal(t, 0, status, "the resume takes the run up; its output:\n%s", out)
+		assert.False(t, time.Now().Before(resumeAt), "the command returned only after the time")
+		if strings.Contains(out, "The time of the wait has passed") && !strings.Contains(out, "the command sleeps until then") {
+			// On a machine so slow that the child started after the wait
+			// ended, the command had nothing to sleep through.
+			t.Logf("the child process started after the wait ended; the sleep was not exercised here")
+		} else {
+			assert.Contains(t, out, "--wait-timers: the command sleeps until then.", "the command says that it sleeps")
+		}
+		assert.Contains(t, out, "   Parked at: COOL_DOWN (a timer wait), decision: GATE_ACTION_APPROVE", "the command approves for the clock")
+		assert.Contains(t, out, "WORKFLOW COMPLETED", "the run went on to its end")
+	})
+
+	t.Run("a wait past the timeout: refused at once, nothing changed", func(t *testing.T) {
+		c := newWaitCommand(t, 3600)
+		c.parked()
+		fileBefore := c.checkpointBytes()
+
+		start := time.Now()
+		out, status := c.run("resume", 60, "wait-timers")
+		assert.Equal(t, 1, status, "the resume is refused; its output:\n%s", out)
+		assert.Contains(t, out, "the wait ends after the command's --timeout", "the refusal")
+		assert.Contains(t, out, "--timeout is 1m0s", "the refusal names the timeout")
+		assert.Less(t, time.Since(start), 30*time.Second, "the command did not sleep")
+		assert.Equal(t, fileBefore, c.checkpointBytes(), "the checkpoint file is not changed")
+	})
+}
+
+// sleepThroughParkedWait sleeps only for a run that waits for a time, resumed
+// with --wait-timers and no decision flag, before the time, and only when
+// the time is inside --timeout.
+func TestSleepThroughParkedWait(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2027, 1, 31, 9, 0, 0, 0, time.UTC)
+	wait := timerCheckpoint("COOL_DOWN", at)
+	inChild := machineCheckpoint("DEV", loomv1.SuspendReason_SUSPEND_REASON_NESTED)
+	inChild.NestedCheckpoint = timerCheckpoint("C_WAIT", at)
+	gate := machineCheckpoint("WRITE", loomv1.SuspendReason_SUSPEND_REASON_GATE)
+	approve := &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE}
+
+	tests := []struct {
+		name     string
+		ckpt     *loomv1.WorkflowCheckpoint
+		decision *loomv1.GateDecision
+		flag     bool
+		timeout  time.Duration
+		now      time.Time
+		// wantSleep is how long the command sleeps; wantIs the refusal.
+		wantSleep time.Duration
+		wantIs    error
+	}{
+		{name: "a wait, the flag, no decision, 90 s before the time, a timeout of an hour",
+			ckpt: wait, flag: true, timeout: time.Hour, now: at.Add(-90 * time.Second), wantSleep: 90 * time.Second},
+		{name: "the same with no timeout", ckpt: wait, flag: true, now: at.Add(-90 * time.Second), wantSleep: 90 * time.Second},
+		{name: "a wait in a child", ckpt: inChild, flag: true, timeout: time.Hour, now: at.Add(-time.Minute), wantSleep: time.Minute},
+		{name: "a wait that ends after the timeout", ckpt: wait, flag: true, timeout: time.Minute, now: at.Add(-90 * time.Second), wantIs: errWaitPastTimeout},
+		{name: "a wait that ends at the timeout", ckpt: wait, flag: true, timeout: 90 * time.Second, now: at.Add(-90 * time.Second), wantIs: errWaitPastTimeout},
+		{name: "without the flag", ckpt: wait, timeout: time.Hour, now: at.Add(-90 * time.Second)},
+		{name: "with a decision flag", ckpt: wait, decision: approve, flag: true, timeout: time.Hour, now: at.Add(-90 * time.Second)},
+		{name: "at the time", ckpt: wait, flag: true, timeout: time.Hour, now: at},
+		{name: "after the time", ckpt: wait, flag: true, timeout: time.Hour, now: at.Add(time.Second)},
+		{name: "a park that is not a wait", ckpt: gate, flag: true, timeout: time.Hour, now: at.Add(-90 * time.Second)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var slept []time.Duration
+			got, err := sleepThroughParkedWait(tt.ckpt, tt.decision, tt.flag, tt.timeout, tt.now,
+				func(d time.Duration) { slept = append(slept, d) })
+			if tt.wantIs != nil {
+				require.ErrorIs(t, err, tt.wantIs)
+				assert.Contains(t, err.Error(), "Nothing was changed")
+				assert.Empty(t, slept, "a refused resume does not sleep")
+				assert.Zero(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantSleep, got, "what the command reports as slept")
+			if tt.wantSleep == 0 {
+				assert.Empty(t, slept, "the command does not sleep")
+			} else {
+				assert.Equal(t, []time.Duration{tt.wantSleep}, slept, "the command sleeps once, until the time")
+			}
+		})
+	}
 }
 
 // A resume with no decision flag of a park that is not a wait is refused as
