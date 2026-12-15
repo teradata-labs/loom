@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/teradata-labs/loom/pkg/orchestration/workflowdef"
 	"gopkg.in/yaml.v3"
 )
 
@@ -316,7 +317,7 @@ func validateWorkflowStructure(content string) []ValidationError {
 // validator, pkg/orchestration's converter guard, and the agent registry
 // loader (pinned by its contract test) all accept exactly this set.
 func CanonicalWorkflowPatternTypes() []string {
-	return []string{"debate", "fork-join", "pipeline", "parallel", "conditional", "iterative", "swarm"}
+	return []string{"debate", "fork-join", "pipeline", "parallel", "conditional", "iterative", "swarm", "state-machine"}
 }
 
 // validateOrchestrationWorkflowStructure validates structure for orchestration workflows.
@@ -549,6 +550,24 @@ func validatePatternSpecificFields(spec map[string]interface{}, patternType stri
 				Message:  "agent_ids cannot be empty",
 				Expected: "At least one agent ID",
 				Fix:      "Add agent IDs to the list",
+			})
+		}
+
+	case "state-machine":
+		// A state machine is checked by its loader, and not by a list of
+		// required fields here: workflowdef.CheckStateMachineSpec is the
+		// strict loader and the definition checks that pkg/orchestration
+		// runs for `looms workflow validate`, `looms workflow run`, `looms
+		// serve` and the engine. So this validator (`looms validate`, and
+		// the weaver's create_workflow and update_workflow) refuses the same
+		// spec with the same message. The loader stops at the first defect,
+		// so a state machine gives one error here.
+		if err := workflowdef.CheckStateMachineSpec(spec); err != nil {
+			errors = append(errors, ValidationError{
+				Level:   LevelStructure,
+				Field:   "spec",
+				Message: err.Error(),
+				Fix:     "Correct the key, the value or the state that the message names. The keys of a state-machine spec are in docs/reference/workflow-state-machine.md",
 			})
 		}
 

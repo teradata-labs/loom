@@ -15,6 +15,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -40,6 +41,36 @@ func UserIDFromContext(ctx context.Context) string {
 	return types.UserIDFromContext(ctx)
 }
 
+// carriedTxKey is the context key under which SessionStore.WriteAtomically
+// carries its transaction to the calls of that store made inside it.
+type carriedTxKey struct{}
+
+// carriedTx is a transaction that is open for the duration of a
+// WriteAtomically call, with the session store that opened it and the user
+// whose row-security context it has. Only that store joins it
+// (SessionStore.inTx): the owner is the store, not the pool, so another
+// store on the same pool that is handed the context runs a transaction of
+// its own.
+type carriedTx struct {
+	owner  *SessionStore
+	tx     pgx.Tx
+	userID string
+}
+
+// errCarriedTxUser is the refusal of a store call that is made inside a
+// WriteAtomically transaction with the context of another user. The
+// transaction has the row-security context of the user who opened it.
+var errCarriedTxUser = errors.New("the transaction in the context belongs to another user")
+
+// errNoUserID is the refusal of a store call whose context has no user ID.
+var errNoUserID = errors.New("user ID is required in context for database operations")
+
+// withCarriedTx returns ctx carrying tx, so that each call of owner with
+// that context runs in tx. SessionStore.WriteAtomically calls it.
+func withCarriedTx(ctx context.Context, owner *SessionStore, tx pgx.Tx) context.Context {
+	return context.WithValue(ctx, carriedTxKey{}, &carriedTx{owner: owner, tx: tx, userID: UserIDFromContext(ctx)})
+}
+
 // execInTx executes fn within a database transaction. If a user ID is
 // present in the context, it sets the PostgreSQL session variable
 // app.current_user_id via SET LOCAL (scoped to the transaction) to
@@ -49,11 +80,19 @@ func UserIDFromContext(ctx context.Context) string {
 // all tenant-scoped operations).
 //
 // The transaction is committed if fn returns nil, rolled back otherwise.
-// The context passed to fn carries the transaction for use by callers.
+//
+// It always begins a transaction of its own. It does not join a transaction
+// that the context carries (withCarriedTx): that one belongs to the session
+// store that opened it, and only that store's calls join it
+// (SessionStore.inTx). Every other store of this package calls execInTx, so
+// a HITL, event-log or task write made with the context of a
+// SessionStore.WriteAtomically call commits or fails on its own. It does not
+// see the rows that the carried transaction has not committed, and a
+// rollback of the carried transaction does not undo it.
 func execInTx(ctx context.Context, pool *pgxpool.Pool, fn func(ctx context.Context, tx pgx.Tx) error) error {
 	userID := UserIDFromContext(ctx)
 	if userID == "" {
-		return fmt.Errorf("user ID is required in context for database operations")
+		return errNoUserID
 	}
 
 	tx, err := pool.Begin(ctx)

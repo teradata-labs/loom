@@ -152,6 +152,7 @@ API specifications and command documentation.
 - **[SQLite Guidance](reference/sqlite-guidance.md)** - Database best practices
 - **[Workflow Iterative](reference/workflow-iterative.md)** - Iterative workflow patterns
 - **[Capability Leveling](reference/workflow-leveling.md)** - Escalate failed stage output up a ladder of stronger models
+- **[State Machine Workflows](reference/workflow-state-machine.md)** - The `state-machine` pattern: states, signals, routes, parks and resume
 
 [View all reference docs →](reference/)
 

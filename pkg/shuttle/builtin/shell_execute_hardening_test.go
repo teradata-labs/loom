@@ -149,18 +149,7 @@ func waitGone(pid int, within time.Duration) bool {
 	return !processAlive(pid)
 }
 
-func readPID(t *testing.T, path string) int {
-	t.Helper()
-	var raw []byte
-	require.Eventually(t, func() bool {
-		b, err := os.ReadFile(path)
-		raw = b
-		return err == nil && len(strings.TrimSpace(string(b))) > 0
-	}, 5*time.Second, 20*time.Millisecond, "the command never wrote its child's pid")
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	require.NoError(t, err)
-	return pid
-}
+// readPID is defined in shell_behavior_unix_test.go.
 
 // A timeout must kill the shell's process group, not just the shell.
 func TestShellExecute_TimeoutKillsBackgroundChildren(t *testing.T) {

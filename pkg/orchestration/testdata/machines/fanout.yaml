@@ -1,0 +1,65 @@
+# Loader coverage only: the keys of the state machine format that the other
+# fixtures do not use. No test walks this machine. Written by hand; see
+# ../README.md.
+apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: fanout
+  description: A coordinator hands a list of parts to a named child, one child per part.
+spec:
+  type: state-machine
+  entry_state: SPLIT
+  max_transitions: 40
+  logic_seat: COORDINATE
+  states:
+    SPLIT:
+      tool:
+        name: split
+        params:
+          size: "3"
+          into: "{loom_dir}/parts"
+      route:
+        split: PARTS
+
+    PARTS:
+      delegate:
+        workflow: part
+        items_key: parts
+        step: true
+        max_parallel: 2
+        min_budget_usd: 0.5
+        dir_template: "parts/{item}"
+        vars:
+          mode: strict
+      route:
+        done: MERGE
+        stopped:
+          next_state: PARTS
+          enter: CHECK
+
+    MERGE:
+      agent:
+        agent_id: merger
+        instructions: merge-parts
+        fork_of: coordinator
+      hitl_gate:
+        prompt_template: "Merge these parts?"
+        request_type: approval
+        timeout_seconds: 60
+        max_revisions: 2
+        on_timeout: reject
+        revise_target_stage_id: SPLIT
+      route:
+        merged: DONE
+
+    COORDINATE:
+      agent:
+        agent_id: coordinator
+        instructions: coordinate
+      route:
+        abandon: DROPPED
+
+    DONE:
+      terminal: true
+    DROPPED:
+      terminal: true

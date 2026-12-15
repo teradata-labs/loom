@@ -1,0 +1,4 @@
+{"from":"DRAFT","signal":"drafted","to":"REVIEW"}
+{"from":"REVIEW","signal":"approved","hook":"record-approval","to":"PUBLISH"}
+{"from":"PUBLISH","signal":"failed","to":"REVISE"}
+{"from":"REVISE","signal":"withdrawn","to":"STOPPED","ends":true}

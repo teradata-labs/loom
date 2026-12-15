@@ -1,0 +1,5 @@
+{"from":"LIST","signal":"listed","hook":"item=first","to":"WORK"}
+{"from":"WORK","signal":"unclear","parks":true}
+{"from":"WORK","signal":"finished","to":"CHECK"}
+{"from":"CHECK","signal":"out-of-scope","parks":true}
+{"from":"SUMMARIZE","signal":"summarized","checkpoint":true,"to":"DONE","ends":true}

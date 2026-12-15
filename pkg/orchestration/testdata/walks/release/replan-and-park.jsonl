@@ -1,0 +1,14 @@
+{"from":"PLAN","signal":"planned","to":"PLAN_REVIEW"}
+{"from":"PLAN_REVIEW","signal":"agreed","to":"ANNOUNCE"}
+{"from":"ANNOUNCE","signal":"announced","hook":"unit=first","to":"BUILD"}
+{"from":"BUILD","signal":"built","checkpoint":true,"to":"ACCEPT"}
+{"from":"ACCEPT","signal":"replan","to":"PLAN"}
+{"from":"PLAN","signal":"planned","to":"PLAN_REVIEW"}
+{"from":"PLAN_REVIEW","signal":"agreed","to":"ANNOUNCE"}
+{"from":"ANNOUNCE","signal":"announced","hook":"unit=first","to":"BUILD"}
+{"from":"BUILD","signal":"failed","to":"RECOVER"}
+{"from":"RECOVER","signal":"replan","to":"PLAN"}
+{"from":"PLAN","signal":"planned","to":"PLAN_REVIEW"}
+{"from":"PLAN_REVIEW","signal":"agreed","to":"ANNOUNCE"}
+{"from":"ANNOUNCE","signal":"announced","hook":"unit=first","to":"BUILD"}
+{"from":"BUILD","signal":"needs-person","parks":true}

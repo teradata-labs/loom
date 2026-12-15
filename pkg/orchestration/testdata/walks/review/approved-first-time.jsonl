@@ -1,0 +1,3 @@
+{"from":"DRAFT","signal":"drafted","to":"REVIEW"}
+{"from":"REVIEW","signal":"approved","hook":"record-approval","to":"PUBLISH"}
+{"from":"PUBLISH","signal":"published","checkpoint":true,"to":"DONE","ends":true}

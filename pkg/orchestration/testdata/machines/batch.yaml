@@ -1,0 +1,80 @@
+# A list of items is worked one at a time. A tool moves the cursor, so the
+# destination after an accepted item is computed. Written by hand; see
+# ../README.md.
+apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: batch
+  description: Work each item of a list, check it, then summarize.
+spec:
+  type: state-machine
+  entry_state: LIST
+  loopback_states:
+    - WORK
+    - CHECK
+    - REWORK
+  bubble_signals:
+    - unclear
+    - out-of-scope
+  states:
+    LIST:
+      tool:
+        name: list-items
+      vocab:
+        - listed
+        - empty
+      route:
+        listed:
+          next_state: WORK
+          hook: {name: item=first}
+        empty: DONE
+
+    WORK:
+      agent:
+        agent_id: worker
+        instructions: do-item
+        session_key_suffix: "{item}"
+      vocab:
+        - finished
+        - unclear
+      route:
+        finished: CHECK
+
+    CHECK:
+      agent:
+        agent_id: checker
+        instructions: check-item
+      vocab:
+        - accepted
+        - rejected
+        - out-of-scope
+      route:
+        accepted:
+          next_tool: {name: next-item}
+          dismiss: ["worker"]
+          hook: {name: item=commit}
+        rejected: REWORK
+
+    REWORK:
+      agent:
+        agent_id: worker
+        instructions: fix-item
+        session_key_suffix: "{item}"
+      vocab:
+        - finished
+      route:
+        finished: CHECK
+
+    SUMMARIZE:
+      tool:
+        name: summarize
+      vocab:
+        - summarized
+      route:
+        summarized:
+          next_state: DONE
+          dismiss: ["*"]
+          checkpoint: true
+
+    DONE:
+      terminal: true

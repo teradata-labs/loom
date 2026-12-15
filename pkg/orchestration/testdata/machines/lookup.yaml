@@ -1,0 +1,59 @@
+# A tool state bound to a plain tool: it returns rows and no signal word. It
+# routes on its status (`route_on: status`): `ok` when the call succeeded,
+# `error` when it failed. It takes typed arguments and keeps its output in a
+# run variable. Written by hand; see ../README.md.
+apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: lookup
+  description: Find a customer, look up the orders, then review them or report the failure.
+spec:
+  type: state-machine
+  entry_state: FIND
+  states:
+    FIND:
+      tool:
+        name: find-customer
+      route:
+        found: LOOKUP
+
+    LOOKUP:
+      tool:
+        name: query-orders
+        args:
+          sql: "select id, total from orders where customer_id = ? and region = ?"
+          # Both bind parameters are bindings. A `{region}` in a string would
+          # stay as that text when the run has no such variable, and reach
+          # the query; a binding stops the state.
+          params:
+            - {$var: customer_id, $as: number}
+            - {$var: region}
+          limit: 50
+        output_var: orders
+        route_on: status
+      route:
+        ok: REVIEW
+        error: REPORT
+
+    REVIEW:
+      tool:
+        name: review-orders
+        args:
+          orders: {$var: orders}
+          customer: {$var: customer_id, $as: number}
+      route:
+        reviewed: DONE
+
+    REPORT:
+      tool:
+        name: report-failure
+        params:
+          reason: "{loom_message}"
+      route:
+        reported: FAILED
+
+    DONE:
+      terminal: true
+
+    FAILED:
+      terminal: true

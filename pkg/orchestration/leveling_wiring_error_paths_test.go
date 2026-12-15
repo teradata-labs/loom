@@ -123,9 +123,10 @@ func TestPipelineValidationPromptLLMErrorIsWarnedNotFatal(t *testing.T) {
 	// The orchestrator's explicit merge LLM wins over any agent role LLM, so
 	// this is what validateStageOutput will call — and it always errors.
 	orch := NewOrchestrator(Config{
-		Logger:      zaptest.NewLogger(t),
-		Tracer:      observability.NewNoOpTracer(),
-		LLMProvider: newLvlErrLLM(lvlFrontierProvider, lvlFrontierModel, errors.New("validator offline")),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
+		LLMProvider:   newLvlErrLLM(lvlFrontierProvider, lvlFrontierModel, errors.New("validator offline")),
 	})
 	llm := newLvlMockLLM(lvlLowProvider, lvlLowModel, 0, "a prose answer")
 	registerLevelingAgent(t, orch, "worker", llm, nil)

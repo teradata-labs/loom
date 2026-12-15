@@ -54,26 +54,100 @@ type WorkflowSuspended struct {
 	Checkpoint *loomv1.WorkflowCheckpoint
 }
 
-// Error implements the error interface.
+// Error implements the error interface. It says where the run stands and why
+// it stopped. Only a park at a gate has a gate to name: a state machine also
+// parks on a cost ceiling, a transition bound, a word nothing routes and a
+// child that parked, and those name the state and the reason. A park around a
+// child's park says the child's as well.
 func (s *WorkflowSuspended) Error() string {
-	gate := s.Checkpoint.GetPendingGate()
-	return fmt.Sprintf("workflow suspended awaiting human decision at stage %d (%s)",
-		gate.GetStageNumber(), gate.GetStageAgentId())
-}
-
-// GateRejected is returned (as an error) when a human rejects a gate. The
-// workflow ends without executing later stages. Detect it with errors.As.
-type GateRejected struct {
-	StageAgentID string
-	Feedback     string
-}
-
-// Error implements the error interface.
-func (r *GateRejected) Error() string {
-	if r.Feedback == "" {
-		return fmt.Sprintf("workflow rejected by human at gate on stage %s", r.StageAgentID)
+	ckpt := s.Checkpoint
+	if ckpt.GetSuspendReason() == loomv1.SuspendReason_SUSPEND_REASON_ERROR {
+		return fmt.Sprintf("workflow waiting at %v, which could not run: %s",
+			ckpt.GetStatePath(), ckpt.GetError())
 	}
-	return fmt.Sprintf("workflow rejected by human at gate on stage %s: %s", r.StageAgentID, r.Feedback)
+	if gate := ckpt.GetPendingGate(); gate != nil {
+		// A state machine's gate stands at a state, not a stage: its
+		// stage_number is the count of transitions taken, which names no
+		// place in the machine.
+		if path := ckpt.GetStatePath(); len(path) > 0 {
+			return fmt.Sprintf("workflow suspended awaiting human decision at %v (%s)",
+				path, gate.GetStageAgentId())
+		}
+		return fmt.Sprintf("workflow suspended awaiting human decision at stage %d (%s)",
+			gate.GetStageNumber(), gate.GetStageAgentId())
+	}
+	msg := fmt.Sprintf("workflow suspended at %v (%s)", ckpt.GetStatePath(), ckpt.GetSuspendReason())
+	if inner := ckpt.GetNestedCheckpoint(); inner != nil {
+		msg += ": " + (&WorkflowSuspended{Checkpoint: inner}).Error()
+	}
+	return msg
+}
+
+// GateRejected is returned (as an error) when a human rejects a gate, or a
+// state machine's run that parked for another reason (a cost ceiling, a
+// transition bound, a signal nothing routes, a step that could not run, a
+// child that parked). The workflow ends without executing later stages.
+// Detect it with errors.As.
+type GateRejected struct {
+	// StageAgentID is the agent of the gate that was rejected: the gated
+	// stage's agent, for a pipeline or an iterative workflow. For a state
+	// machine it is the agent of the checkpoint's own pending gate on a
+	// resume, and the gated state's name when the gate was answered inline;
+	// it is empty for a park that is not a gate.
+	StageAgentID string
+	// Feedback is the reviewer's words (GateDecision.feedback).
+	Feedback string
+	// StatePath is where a state machine's run was when it was rejected:
+	// the place of each run from the top run down to the run that stopped
+	// (Park.Path). It is empty for a pipeline or an iterative workflow.
+	StatePath []string
+	// Reason is why that run had stopped (Park.Reason):
+	// SUSPEND_REASON_GATE for a person's gate. It is
+	// SUSPEND_REASON_UNSPECIFIED for a pipeline or an iterative workflow,
+	// which stops only at a gate.
+	Reason loomv1.SuspendReason
+}
+
+// rejectionOf is the GateRejected for a REJECT of the run that ckpt holds.
+// ResumeWorkflow calls it. For a state machine it reads the path and the
+// reason from the run that stopped, which for a nested park is the child's.
+func rejectionOf(ckpt *loomv1.WorkflowCheckpoint, feedback string) *GateRejected {
+	rejected := &GateRejected{
+		StageAgentID: ckpt.GetPendingGate().GetStageAgentId(),
+		Feedback:     feedback,
+	}
+	if ckpt.GetPatternType() == patternTypeStateMachine {
+		park := ParkOf(ckpt)
+		rejected.StatePath = park.Path
+		rejected.Reason = park.Reason()
+	}
+	return rejected
+}
+
+// Where says what was rejected, with no feedback: "gate on stage <agent>"
+// for a pipeline or an iterative workflow; "gate on state <path>" for a
+// state machine's gate; and "state <path>, where it parked on <reason>" for
+// a state machine's park that is not a gate. Error and the `looms workflow`
+// commands call it.
+func (r *GateRejected) Where() string {
+	if len(r.StatePath) == 0 {
+		return "gate on stage " + r.StageAgentID
+	}
+	at := strings.Join(r.StatePath, ParkPathSeparator)
+	if r.Reason == loomv1.SuspendReason_SUSPEND_REASON_GATE {
+		return "gate on state " + at
+	}
+	return fmt.Sprintf("state %s, where it parked on %s", at, ParkReasonName(r.Reason))
+}
+
+// Error implements the error interface. The text is "workflow rejected by
+// human at " and Where, then the feedback when there is one.
+func (r *GateRejected) Error() string {
+	msg := "workflow rejected by human at " + r.Where()
+	if r.Feedback != "" {
+		msg += ": " + r.Feedback
+	}
+	return msg
 }
 
 // WorkflowFingerprint returns the SHA-256 hex digest of the deterministically
@@ -116,28 +190,53 @@ func iterativePatternFingerprint(p *loomv1.IterativeWorkflowPattern) (string, er
 // buildGateRequest renders the HITLGateRequest handed to the host when a gate
 // fires on the given stage.
 func buildGateRequest(workflowID string, stage *loomv1.PipelineStage, stageNum int, output string) *loomv1.HITLGateRequest {
-	gate := stage.HitlGate
+	return buildGateRequestFor(gateRequestSubject{
+		WorkflowID: workflowID,
+		Gate:       stage.HitlGate,
+		AgentID:    stage.AgentId,
+		Ordinal:    stageNum,
+		Descriptor: fmt.Sprintf("stage %d (%s)", stageNum, stage.AgentId),
+		Output:     output,
+	})
+}
 
-	question := gate.PromptTemplate
+// gateRequestSubject is the unit a gate fired on. A pipeline names a numbered
+// stage; a state machine names a state, which has no number and no position in
+// a list. Descriptor is what the default question calls it.
+type gateRequestSubject struct {
+	WorkflowID string
+	Gate       *loomv1.HITLGate
+	AgentID    string
+	StatePath  string
+	Ordinal    int
+	Descriptor string
+	Output     string
+}
+
+// buildGateRequestFor renders the HITLGateRequest handed to the host, for
+// either kind of subject.
+func buildGateRequestFor(s gateRequestSubject) *loomv1.HITLGateRequest {
+	question := s.Gate.PromptTemplate
 	if question == "" {
-		question = fmt.Sprintf("Review the output of stage %d (%s). Approve to continue, revise with feedback, or reject to stop.", stageNum, stage.AgentId)
+		question = fmt.Sprintf("Review the output of %s. Approve to continue, revise with feedback, or reject to stop.", s.Descriptor)
 	}
-	question = strings.ReplaceAll(question, "{{output}}", output)
+	question = strings.ReplaceAll(question, "{{output}}", s.Output)
 
-	requestType := gate.RequestType
+	requestType := s.Gate.RequestType
 	if requestType == "" {
 		requestType = "approval"
 	}
 
 	return &loomv1.HITLGateRequest{
-		WorkflowId:     workflowID,
-		StageAgentId:   stage.AgentId,
-		StageNumber:    int32(stageNum), // #nosec G115 -- stage counts are tiny
+		WorkflowId:     s.WorkflowID,
+		StageAgentId:   s.AgentID,
+		StageNumber:    int32(s.Ordinal), // #nosec G115 -- stage and transition counts are tiny
 		Question:       question,
-		StageOutput:    output,
+		StageOutput:    s.Output,
 		RequestType:    requestType,
-		TimeoutSeconds: gate.TimeoutSeconds,
+		TimeoutSeconds: s.Gate.TimeoutSeconds,
 		Options:        []string{"approve", "revise", "reject"},
+		StatePath:      s.StatePath,
 	}
 }
 
@@ -351,6 +450,21 @@ func validateGatePlacement(pattern *loomv1.WorkflowPattern) error {
 			return check(p.Iterative.Pipeline.Stages)
 		}
 		return nil
+	case *loomv1.WorkflowPattern_StateMachine:
+		// A machine's gate names a state to revise to, not a stage at or
+		// before a position: a cyclic graph has no "before".
+		for name, st := range p.StateMachine.GetStates() {
+			gate := st.GetHitlGate()
+			if gate == nil {
+				continue
+			}
+			if target := gate.GetReviseTargetStageId(); target != "" {
+				if _, ok := p.StateMachine.GetStates()[target]; !ok {
+					return fmt.Errorf("state %q gate names unknown revise target %q", name, target)
+				}
+			}
+		}
+		return nil
 	case *loomv1.WorkflowPattern_Conditional:
 		for name, branch := range p.Conditional.Branches {
 			if hasHITLGate(branch) {
@@ -371,6 +485,17 @@ func validateGatePlacement(pattern *loomv1.WorkflowPattern) error {
 
 // hasHITLGate reports whether any pipeline stage in the pattern declares a gate.
 func hasHITLGate(pattern *loomv1.WorkflowPattern) bool {
+	if sm, ok := pattern.Pattern.(*loomv1.WorkflowPattern_StateMachine); ok {
+		// A machine's gates hang off states, which this function's stage scan
+		// cannot see. Missing this would let validateGatePlacement's default
+		// arm admit them without ever checking their revise targets.
+		for _, st := range sm.StateMachine.GetStates() {
+			if st.GetHitlGate() != nil {
+				return true
+			}
+		}
+		return false
+	}
 	var stages []*loomv1.PipelineStage
 	switch p := pattern.Pattern.(type) {
 	case *loomv1.WorkflowPattern_Pipeline:
