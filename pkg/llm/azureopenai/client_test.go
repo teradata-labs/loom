@@ -281,6 +281,58 @@ func TestClient_Chat_WithAPIKey(t *testing.T) {
 	assert.Greater(t, resp.Usage.CostUSD, 0.0)
 }
 
+func TestClient_Chat_EmptyChoicesReturnsError(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{
+			name:      "empty choices",
+			body:      `{"id":"chatcmpl-empty","model":"gpt-4o","choices":[]}`,
+			wantError: "response had no choices",
+		},
+		{
+			name:      "null choices",
+			body:      `{"id":"chatcmpl-empty","model":"gpt-4o","choices":null}`,
+			wantError: "response had no choices",
+		},
+		{
+			name:      "missing choices",
+			body:      `{"id":"chatcmpl-empty","model":"gpt-4o"}`,
+			wantError: "response had no choices",
+		},
+		{
+			name:      "filtered prompt",
+			body:      `{"id":"chatcmpl-empty","model":"gpt-4o","choices":[],"prompt_filter_results":[{"prompt_index":0,"content_filter_results":{"hate":{"filtered":true}}}]}`,
+			wantError: "prompt_filter_results indicate the prompt may have been filtered",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			client, err := NewClient(Config{
+				Endpoint:     server.URL,
+				DeploymentID: "gpt-4o-deployment",
+				APIKey:       "test-api-key",
+				ModelName:    "gpt-4o",
+			})
+			require.NoError(t, err)
+
+			resp, err := client.Chat(context.Background(), []types.Message{{Role: "user", Content: "Hello"}}, nil)
+			require.Error(t, err)
+			assert.Nil(t, resp)
+			assert.Contains(t, err.Error(), tt.wantError)
+		})
+	}
+}
+
 func TestClient_Chat_WithEntraToken(t *testing.T) {
 	// Mock HTTP server
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
