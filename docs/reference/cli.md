@@ -469,7 +469,7 @@ looms workflow <subcommand> [flags]
 | `--take-over` | bool | `false` | Resume a state machine although another command's claim on its run still holds, and replace that claim with this command's. Use it only when the other command was killed: if it is still alive, the steps after the park run twice |
 | `--user` | string | `""` | Tenant user ID that owns the checkpoint (Postgres) |
 | `--trust` | bool | `false` | As for `run`: resume the file as your own although it is in the saved-workflows folder |
-| `--wait-timers` | bool | `false` | As for `run`, for the wait states the resumed run enters. With no decision flag, on a run parked at a wait whose time has not come, the command also sleeps until that time and then goes on, when the time is inside `--timeout`; otherwise it refuses at once and changes nothing. It claims the run only when it wakes, so another command can approve or reject the run meanwhile, and of two commands that waited one goes on. The sleep counts toward `--timeout` |
+| `--wait-timers` | bool | `false` | As for `run`, for the wait states the resumed run enters. With no decision flag, on a run parked at a wait whose time has not come, the command also sleeps until that time and then goes on, when the time is inside `--timeout`; otherwise it refuses at once and changes nothing. It claims the run only when it wakes, so another command can approve or reject the run meanwhile, and of two commands that waited one goes on. `--take-over` does not go with such a sleep and is refused before it. The sleep counts toward `--timeout` |
 
 Give exactly one of `--approve`, `--revise` and `--reject`. A state machine
 that parked at a wait state is the one exception: it is resumed with no

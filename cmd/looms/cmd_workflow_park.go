@@ -412,6 +412,11 @@ func resumeDecisionFor(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDec
 // for a run whose wait ends after the command's --timeout.
 var errWaitPastTimeout = errors.New("the wait ends after the command's --timeout")
 
+// errTakeOverWithSleep is the refusal of `looms workflow resume --wait-timers
+// --take-over` for a run whose wait is not over: the command would sleep
+// first, and --take-over does not go with a sleep.
+var errTakeOverWithSleep = errors.New("--take-over does not go with a sleep for a wait")
+
 // sleepThroughParkedWait is --wait-timers of `looms workflow resume` for the
 // wait the run is parked at. It applies to a run that waits for a time
 // (orchestration.TimerParkOf), resumed with no decision flag (decision is
@@ -432,7 +437,13 @@ var errWaitPastTimeout = errors.New("the wait ends after the command's --timeout
 // set, a decision flag is given (--approve goes on now, --reject ends the
 // run), the park is not a wait, or the time has passed. now and sleep are
 // time.Now and time.Sleep; a test gives its own.
-func sleepThroughParkedWait(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision, waitTimers bool,
+//
+// takeOver is --take-over. It does not go with a sleep: the flag is for the
+// claim of a command that was killed, which the person saw when they ran
+// the command; after a sleep the claim on the run may be one that a live
+// command made meanwhile, and taking that over would run the steps twice.
+// The command is refused with errTakeOverWithSleep before it sleeps.
+func sleepThroughParkedWait(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision, waitTimers, takeOver bool,
 	timeout time.Duration, now func() time.Time, sleep func(time.Duration)) (time.Duration, error) {
 	wait, waits := orchestration.TimerParkOf(ckpt)
 	start := now()
@@ -440,6 +451,12 @@ func sleepThroughParkedWait(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.Ga
 		return 0, nil
 	}
 	at := strings.Join(wait.Path, orchestration.ParkPathSeparator)
+	if takeOver {
+		return 0, fmt.Errorf("%w: the run waits at %s until %s, and the command would sleep until then. "+
+			"A claim that it finds on the run after the sleep may be one that a live command made meanwhile. "+
+			"To take the run over now, add --approve; or run the command again with --take-over when the time has come. Nothing was changed",
+			errTakeOverWithSleep, at, orchestration.WaitTimeText(wait.ResumeAt))
+	}
 	said := false
 	for at2 := start; !wait.Due(at2); at2 = now() {
 		left := wait.ResumeAt.Sub(at2)
@@ -455,7 +472,15 @@ func sleepThroughParkedWait(ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.Ga
 		}
 		sleep(left)
 	}
-	return now().Sub(start), nil
+	// A sleep that ended at or after --timeout (the timer was late, or the
+	// clock was set forward) has left nothing of it for the run.
+	slept := now().Sub(start)
+	if timeout > 0 && slept >= timeout {
+		return slept, fmt.Errorf("%w: the command slept %s for the wait at %s, and --timeout is %s, so no time is left for the run. "+
+			"The time of the wait has passed: run the command again. Nothing was changed",
+			errWaitPastTimeout, slept.Round(time.Second), at, timeout)
+	}
+	return slept, nil
 }
 
 // waitDecidedBy is GateDecision.decided_by of the APPROVE that a resume with

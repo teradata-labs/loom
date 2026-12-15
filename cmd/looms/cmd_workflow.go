@@ -213,7 +213,8 @@ of the wait the run is parked at and then goes on, when that time is inside
 --timeout; when it is not, the command refuses at once and changes nothing.
 It holds no claim on the run while it sleeps, so another command can still
 approve or reject the run; it claims the run when it wakes, and is refused
-when the run was ended or taken up meanwhile.
+when the run was ended or taken up meanwhile. --take-over does not go with
+such a sleep: the command is refused before it sleeps.
 The resumed run also sleeps through the wait states it enters after that, as
 'looms workflow run --wait-timers' does. The sleep counts toward --timeout.
 
@@ -683,7 +684,7 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	// until the time of the wait the run is parked at, when that time is
 	// inside --timeout. It holds no claim while it sleeps: a person can
 	// still approve or reject the run from another terminal.
-	slept, err := sleepThroughParkedWait(ckpt, decision, workflowWaitTimers, timeout, clock, sleep)
+	slept, err := sleepThroughParkedWait(ckpt, decision, workflowWaitTimers, resumeTakeOver, timeout, clock, sleep)
 	if err != nil {
 		rt.logger.Warn("Resume with --wait-timers refused before the run was taken up",
 			zap.String("workflow_id", ckpt.GetWorkflowId()), zap.Duration("slept", slept), zap.Error(err))
