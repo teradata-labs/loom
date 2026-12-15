@@ -18,12 +18,17 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/teradata-labs/loom/pkg/memory"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 )
 
@@ -183,4 +188,114 @@ func TestAdoptDefaultUser_OneAgentTakesItsLessons(t *testing.T) {
 	res, err = store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice"})
 	require.NoError(t, err)
 	assert.Equal(t, &memory.AdoptResult{Lessons: 2}, res, "without --agent the fleet lesson and the other agent's move")
+}
+
+// A name that clashes only in the agent's lesson partition still refuses
+// the whole move: --agent X moves X__lessons too.
+func TestAdoptDefaultUser_ConflictInLessonPartitionMovesNothing(t *testing.T) {
+	store := newTestGraphMemoryStore(t)
+	lessons := isoAgent + memory.LessonPartitionSuffix
+	legacy := types.ContextWithUserID(context.Background(), types.DefaultUserID)
+	alice := types.ContextWithUserID(context.Background(), "alice")
+	_, err := store.CreateEntity(legacy, &memory.Entity{AgentID: isoAgent, Name: "mom", EntityType: "person"})
+	require.NoError(t, err)
+	_, err = store.CreateEntity(legacy, &memory.Entity{AgentID: lessons, Name: "bigint", EntityType: "concept"})
+	require.NoError(t, err)
+	_, err = store.CreateEntity(alice, &memory.Entity{AgentID: lessons, Name: "bigint", EntityType: "concept"})
+	require.NoError(t, err)
+
+	for _, agent := range []string{isoAgent, ""} {
+		_, err = store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice", AgentID: agent})
+		require.ErrorIs(t, err, memory.ErrAdoptConflict, "agent %q", agent)
+		assert.Contains(t, err.Error(), lessons+"/bigint")
+	}
+	_, err = store.GetEntity(legacy, isoAgent, "mom")
+	require.NoError(t, err, "nothing outside the lesson partition moved either")
+	_, err = store.GetEntity(legacy, lessons, "bigint")
+	require.NoError(t, err)
+}
+
+// openAdoptStore opens its own pool on path with one connection and the
+// given busy timeout, so the test knows what a locked database does to it.
+func openAdoptStore(t *testing.T, path string, busyMS int) *GraphMemoryStore {
+	t.Helper()
+	db, err := sql.Open("sqlite3", fmt.Sprintf("%s?_fk=1&_journal_mode=WAL&_busy_timeout=%d", path, busyMS))
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	return NewGraphMemoryStore(db, &mockTokenCounter{}, observability.NewNoOpTracer())
+}
+
+// Adopt takes the write lock before it reads: while another connection is
+// writing, it waits and then moves everything, including what that writer
+// added, or (with no busy timeout) fails having moved nothing.
+func TestAdoptDefaultUser_ConcurrentWriter(t *testing.T) {
+	setup := func(t *testing.T) (string, *sql.Conn) {
+		path := filepath.Join(t.TempDir(), "adopt.db")
+		seeded := openAdoptStore(t, path, 5000)
+		migrator, err := NewMigrator(seeded.db, observability.NewNoOpTracer())
+		require.NoError(t, err)
+		require.NoError(t, migrator.MigrateUp(context.Background()))
+		seedLegacy(t, seeded)
+
+		// A second connection holds the write lock with an uncommitted
+		// entity for the default user.
+		other, err := sql.Open("sqlite3", path+"?_fk=1&_journal_mode=WAL")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = other.Close() })
+		conn, err := other.Conn(context.Background())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		_, err = conn.ExecContext(context.Background(), "BEGIN IMMEDIATE")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(context.Background(),
+			`INSERT INTO graph_entities (id, agent_id, name, entity_type, properties_json, owner, user_id, created_at, updated_at)
+			 VALUES ('late', ?, 'neighbor', 'person', '{}', '', ?, datetime('now'), datetime('now'))`,
+			isoAgent, types.DefaultUserID)
+		require.NoError(t, err)
+		return path, conn
+	}
+	defaultEntities := func(t *testing.T, store *GraphMemoryStore) int {
+		var n int
+		require.NoError(t, store.db.QueryRow(`SELECT COUNT(*) FROM graph_entities WHERE user_id = ?`, types.DefaultUserID).Scan(&n))
+		return n
+	}
+
+	t.Run("waits for the writer, then moves what it wrote too", func(t *testing.T) {
+		path, conn := setup(t)
+		store := openAdoptStore(t, path, 5000)
+		type result struct {
+			res *memory.AdoptResult
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			res, err := store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice"})
+			done <- result{res, err}
+		}()
+		select {
+		case r := <-done:
+			t.Fatalf("adopt finished while another connection held the write lock: %+v, %v", r.res, r.err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		_, err := conn.ExecContext(context.Background(), "COMMIT")
+		require.NoError(t, err)
+
+		r := <-done
+		require.NoError(t, r.err)
+		assert.Equal(t, &memory.AdoptResult{Entities: 3, Edges: 1, Memories: 1, Lessons: 1}, r.res, "the counts include the writer's entity")
+		assert.Equal(t, 0, defaultEntities(t, store), "nothing left behind")
+	})
+
+	t.Run("with no busy timeout it fails and moves nothing", func(t *testing.T) {
+		path, conn := setup(t)
+		store := openAdoptStore(t, path, 0)
+		_, err := store.AdoptDefaultUser(context.Background(), memory.AdoptOpts{ToUserID: "alice"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "adopt: lock")
+
+		_, err = conn.ExecContext(context.Background(), "COMMIT")
+		require.NoError(t, err)
+		assert.Equal(t, 3, defaultEntities(t, store), "every row stays with the default user")
+	})
 }
