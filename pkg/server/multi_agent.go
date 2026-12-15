@@ -153,10 +153,11 @@ type MultiAgentServer struct {
 	spawnedAgentsMu sync.RWMutex
 
 	// LLM concurrency control to prevent rate limiting
-	llmSemaphore        chan struct{}    // Semaphore to limit concurrent LLM calls
-	injectBusy          injectBusyPolicy // How long injected messages wait for a busy session (zero fields: defaults)
-	weaveDedupe         *weaveDeduper    // Idempotency-key dedupe for Weave/StreamWeave (MCP 2026-07-28, D1)
-	llmConcurrencyLimit int              // Max concurrent LLM calls (configurable)
+	llmSemaphore        chan struct{}         // Semaphore to limit concurrent LLM calls
+	injectBusy          injectBusyPolicy      // How long injected messages wait for a busy session (zero fields: defaults)
+	subAgentBackoff     subAgentBackoffPolicy // How long a workflow sub-agent waits after a failed batch (zero fields: defaults)
+	weaveDedupe         *weaveDeduper         // Idempotency-key dedupe for Weave/StreamWeave (MCP 2026-07-28, D1)
+	llmConcurrencyLimit int                   // Max concurrent LLM calls (configurable)
 
 	// Agent lifecycle state tracking (created_at, status, config, etc.)
 	agentStates map[string]*agentState
@@ -2805,6 +2806,118 @@ func (s *MultiAgentServer) autoSpawnWorkflowSubAgent(ctx context.Context, agentI
 	return nil
 }
 
+// subAgentRedeliveryKey identifies one dequeued batch across redeliveries.
+// The key is built from the queue's message IDs, which are unique and never
+// reused for other content, so a matching key always means the same batch
+// text. agent.WithRedeliveryKey does not compare content and must not be
+// given a key that a different prompt could reuse.
+func subAgentRedeliveryKey(messageIDs []string) string {
+	return "queue:" + strings.Join(messageIDs, ",")
+}
+
+// settleSubAgentBatch decides, in one place, what happens to a workflow
+// sub-agent's dequeued messages once its Chat returns. In-flight messages have
+// no timeout, so every outcome must either acknowledge or return them.
+//
+//   - Success, or a turn parked for a human decision: the turn consumed the
+//     messages, so they are acknowledged. A parked turn finishes through
+//     ResumeChat; redelivering would inject the batch a second time.
+//   - Not delivered because the session stayed busy: requeued, as before.
+//   - Refused because a parked turn owns the session, or the worker stopped
+//     (shutdown or reconfiguration) during the wait or the turn: released
+//     without spending an attempt, since the messages were not at fault.
+//   - Any other Chat error: requeued. Requeue enforces MaxRetries; a message
+//     that hits the cap is dropped for good and logged at ERROR.
+//
+// The settle calls run on a context detached from cancellation so they still
+// reach the store when the worker is stopping.
+//
+// It returns the error the worker should count as a failed batch: nil when
+// the turn succeeded or parked for a human decision, since a parked turn is
+// not a failure and must not trigger the failure backoff; chatErr otherwise.
+func (s *MultiAgentServer) settleSubAgentBatch(ctx context.Context, agentID string, messageIDs []string, chatErr error) error {
+	settleCtx := turnIdentityContext(ctx)
+	var turnParked *agent.TurnParkedError
+	var sessionParked *agent.SessionParkedError
+	failure := chatErr
+
+	switch {
+	case chatErr == nil || errors.As(chatErr, &turnParked):
+		failure = nil
+		for _, msgID := range messageIDs {
+			if ackErr := s.messageQueue.Acknowledge(settleCtx, msgID); ackErr != nil {
+				s.logger.Warn("Failed to acknowledge message",
+					zap.String("agent", agentID),
+					zap.String("message_id", msgID),
+					zap.Error(ackErr))
+			}
+		}
+		s.logger.Info("Acknowledged all processed messages",
+			zap.String("agent", agentID),
+			zap.Int("count", len(messageIDs)),
+			zap.Bool("turn_parked", turnParked != nil))
+
+	// Checked before the not-delivered case: a worker that stops during the
+	// slot or busy-session wait returns its messages without spending a retry.
+	case errors.As(chatErr, &sessionParked) || ctx.Err() != nil:
+		for _, msgID := range messageIDs {
+			if relErr := s.messageQueue.Release(settleCtx, msgID); relErr != nil {
+				s.logger.Error("Message could not be returned to the queue and is lost",
+					zap.String("agent", agentID),
+					zap.String("message_id", msgID),
+					zap.Error(relErr))
+			}
+		}
+		s.logger.Info("Sub-agent turn did not run to completion; returned messages without spending a retry",
+			zap.String("agent", agentID),
+			zap.Int("count", len(messageIDs)),
+			zap.Error(chatErr))
+
+	case injectNotDelivered(chatErr):
+		// The prompt never reached the session. Put the messages back for the
+		// queue monitor to offer again.
+		requeued := s.requeueSubAgentBatch(settleCtx, agentID, messageIDs)
+		s.logger.Warn("Sub-agent session unavailable; left messages for redelivery",
+			zap.String("agent", agentID),
+			zap.Int("count", requeued),
+			zap.Int("lost", len(messageIDs)-requeued),
+			zap.Error(chatErr))
+
+	default:
+		requeued := s.requeueSubAgentBatch(settleCtx, agentID, messageIDs)
+		s.logger.Warn("Sub-agent turn failed; requeued messages for retry",
+			zap.String("agent", agentID),
+			zap.Int("count", requeued),
+			zap.Int("lost", len(messageIDs)-requeued),
+			zap.Error(chatErr))
+	}
+	return failure
+}
+
+// requeueSubAgentBatch requeues each message, logging any message that is
+// lost: dropped after MaxRetries, or not requeued for another reason. It
+// returns how many messages were requeued.
+func (s *MultiAgentServer) requeueSubAgentBatch(ctx context.Context, agentID string, messageIDs []string) int {
+	requeued := 0
+	for _, msgID := range messageIDs {
+		reqErr := s.messageQueue.Requeue(ctx, msgID)
+		switch {
+		case reqErr == nil:
+			requeued++
+		case errors.Is(reqErr, communication.ErrMaxRetriesExceeded):
+			s.logger.Error("Message dropped after reaching max retries",
+				zap.String("agent", agentID),
+				zap.String("message_id", msgID))
+		default:
+			s.logger.Error("Message could not be requeued and is lost",
+				zap.String("agent", agentID),
+				zap.String("message_id", msgID),
+				zap.Error(reqErr))
+		}
+	}
+	return requeued
+}
+
 // runWorkflowSubAgent runs a workflow sub-agent that processes messages from the coordinator.
 // Uses event-driven notifications via notifyChan instead of polling.
 // subAgentKey is the composite key "coordinatorSessionID:agentID" used for registration/deregistration.
@@ -2831,6 +2944,9 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 			zap.String("key", subAgentKey),
 			zap.String("workflow", workflowName))
 	}()
+
+	// Failed batches in a row, for the backoff between attempts.
+	consecutiveFailures := 0
 
 	// Wait for message notifications (event-driven, no polling!)
 	// No initialization prompt needed - sub-agent has instructions in its system prompt
@@ -2890,42 +3006,12 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 
 					// Use the parent context directly (no timeout) to allow sub-agent full time to process
 					// The agent's own config has max_turns and timeout_seconds configured
-					err = s.chatInjected(ctx, ctx, ag, sessionID, allMessages, 0)
-
-					if injectNotDelivered(err) {
-						// The prompt never reached the session (busy, or the
-						// worker is stopping). The messages are in flight and
-						// nothing else returns them, so put them back for the
-						// queue monitor to offer again.
-						requeueCtx := turnIdentityContext(ctx)
-						for _, msgID := range messageIDs {
-							if reqErr := s.messageQueue.Requeue(requeueCtx, msgID); reqErr != nil {
-								s.logger.Error("Message could not be requeued and is lost",
-									zap.String("agent", agentID),
-									zap.String("message_id", msgID),
-									zap.Error(reqErr))
-							}
-						}
-						s.logger.Warn("Sub-agent session unavailable; left messages for redelivery",
-							zap.String("agent", agentID),
-							zap.Int("count", len(messageIDs)),
-							zap.Error(err))
-					}
-
-					// Acknowledge all messages after successful processing
-					if err == nil {
-						for _, msgID := range messageIDs {
-							if ackErr := s.messageQueue.Acknowledge(ctx, msgID); ackErr != nil {
-								s.logger.Warn("Failed to acknowledge message",
-									zap.String("agent", agentID),
-									zap.String("message_id", msgID),
-									zap.Error(ackErr))
-							}
-						}
-						s.logger.Info("Acknowledged all processed messages",
-							zap.String("agent", agentID),
-							zap.Int("count", len(messageIDs)))
-					}
+					// Every attempt at this batch carries the same redelivery key, so a
+					// retry after a failed turn reuses the user row that turn stored
+					// instead of appending the batch again (see agent.WithRedeliveryKey).
+					chatCtx := agent.WithRedeliveryKey(ctx, subAgentRedeliveryKey(messageIDs))
+					chatErr := s.chatInjected(ctx, chatCtx, ag, sessionID, allMessages, 0)
+					err = s.settleSubAgentBatch(ctx, agentID, messageIDs, chatErr)
 				} else {
 					s.logger.Debug("No queue messages to process",
 						zap.String("agent", agentID))
@@ -2944,37 +3030,39 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 					zap.String("agent", agentID),
 					zap.Error(err))
 
-				// Increment failure counter and apply exponential backoff
+				// Back off before the next batch. Requeued messages are offered
+				// again as soon as the worker looks, and each attempt spends one
+				// of the message's MaxRetries, so without this wait a short
+				// outage would use up the whole budget. The counter is local so
+				// the backoff does not depend on the registry entry.
+				consecutiveFailures++
+				backoffDuration := s.subAgentBackoff.after(consecutiveFailures, err)
+
 				s.workflowSubAgentsMu.Lock()
 				if subAgentCtx, exists := s.workflowSubAgents[subAgentKey]; exists {
-					subAgentCtx.consecutiveFailures++
-					failures := subAgentCtx.consecutiveFailures
-
-					// Exponential backoff: 1s, 2s, 4s, 8s, 16s, 32s (capped at 32s)
-					backoffSeconds := min(1<<(failures-1), 32)
-					backoffDuration := time.Duration(backoffSeconds) * time.Second
-
-					s.logger.Info("Applying exponential backoff after failure",
-						zap.String("agent", agentID),
-						zap.Int("consecutive_failures", failures),
-						zap.Duration("backoff", backoffDuration))
-
+					subAgentCtx.consecutiveFailures = consecutiveFailures
 					subAgentCtx.lastChecked = time.Now()
-					s.workflowSubAgentsMu.Unlock()
+				}
+				s.workflowSubAgentsMu.Unlock()
 
-					// Sleep with context cancellation support
-					select {
-					case <-time.After(backoffDuration):
-						// Backoff completed
-					case <-ctx.Done():
-						// Context cancelled during backoff
-						return
-					}
-				} else {
-					s.workflowSubAgentsMu.Unlock()
+				s.logger.Info("Applying exponential backoff after failure",
+					zap.String("agent", agentID),
+					zap.Int("consecutive_failures", consecutiveFailures),
+					zap.Duration("backoff", backoffDuration))
+
+				// Sleep with context cancellation support
+				timer := time.NewTimer(backoffDuration)
+				select {
+				case <-timer.C:
+					// Backoff completed
+				case <-ctx.Done():
+					// Context cancelled during backoff
+					timer.Stop()
+					return
 				}
 			} else {
 				// Success - reset failure counter
+				consecutiveFailures = 0
 				s.workflowSubAgentsMu.Lock()
 				if subAgentCtx, exists := s.workflowSubAgents[subAgentKey]; exists {
 					if subAgentCtx.consecutiveFailures > 0 {
