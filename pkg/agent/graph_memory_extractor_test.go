@@ -60,12 +60,19 @@ type extractionMockLLM struct {
 	response string
 	err      error // when set, Chat fails with it
 	calls    int
+	prompts  []string // message text of each call, in arrival order
 }
 
-func (m *extractionMockLLM) Chat(_ context.Context, _ []types.Message, _ []shuttle.Tool) (*types.LLMResponse, error) {
+func (m *extractionMockLLM) Chat(_ context.Context, msgs []types.Message, _ []shuttle.Tool) (*types.LLMResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
+	var text strings.Builder
+	for _, msg := range msgs {
+		text.WriteString(msg.Content)
+		text.WriteString("\n")
+	}
+	m.prompts = append(m.prompts, text.String())
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -83,6 +90,13 @@ func (m *extractionMockLLM) getCalls() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.calls
+}
+
+// promptsSeen returns the message text of every call made so far.
+func (m *extractionMockLLM) promptsSeen() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.prompts...)
 }
 
 // --- Tests ---
@@ -181,7 +195,7 @@ func TestExtractGraphMemoryAsync_Disabled(t *testing.T) {
 		config:                      &Config{Name: "test-agent"},
 	}
 
-	a.extractGraphMemoryAsync(context.Background(), "test-session")
+	a.extractGraphMemoryAsync(context.Background(), extractionSession(a, "test-session"))
 
 	// LLM should not have been called
 	assert.Equal(t, 0, mockLLM.getCalls())
@@ -197,7 +211,7 @@ func TestExtractGraphMemoryAsync_NoStore(t *testing.T) {
 		config:                      &Config{Name: "test-agent"},
 	}
 
-	a.extractGraphMemoryAsync(context.Background(), "test-session")
+	a.extractGraphMemoryAsync(context.Background(), extractionSession(a, "test-session"))
 
 	assert.Equal(t, 0, mockLLM.getCalls())
 }
@@ -255,7 +269,7 @@ func TestExtractGraphMemoryAsync_ParseJSON(t *testing.T) {
 		config: &Config{Name: "test-agent"},
 	}
 
-	a.extractGraphMemoryAsync(ctx, "test-session")
+	a.extractGraphMemoryAsync(ctx, extractionSession(a, "test-session"))
 
 	// Verify LLM was called (single-pass extraction).
 	assert.Equal(t, 1, mockLLM.getCalls())
@@ -316,7 +330,7 @@ func TestExtractGraphMemoryAsync_MalformedJSON(t *testing.T) {
 	}
 
 	// Should not panic, just silently fail.
-	a.extractGraphMemoryAsync(ctx, "test-session")
+	a.extractGraphMemoryAsync(ctx, extractionSession(a, "test-session"))
 
 	assert.Equal(t, 1, mockLLM.getCalls())
 
@@ -371,7 +385,7 @@ func TestExtractGraphMemoryAsync_Deduplication(t *testing.T) {
 		config: &Config{Name: "test-agent"},
 	}
 
-	a.extractGraphMemoryAsync(ctx, "test-session")
+	a.extractGraphMemoryAsync(ctx, extractionSession(a, "test-session"))
 
 	// Existing entity should still have original type (get-or-create does not update).
 	entity, err := store.GetEntity(ctx, "test-agent", "existing_entity")
@@ -500,7 +514,7 @@ func TestExtractGraphMemoryAsync_EntityRolesAndUserMarker(t *testing.T) {
 		config: &Config{Name: "test-agent"},
 	}
 
-	a.extractGraphMemoryAsync(ctx, "test-session")
+	a.extractGraphMemoryAsync(ctx, extractionSession(a, "test-session"))
 
 	// Verify user marker: ilsun should have is_user property.
 	ilsun, err := store.GetEntity(ctx, "test-agent", "ilsun")
@@ -680,4 +694,230 @@ func TestBuildConversationBlock_RendersPerTurnDates(t *testing.T) {
 		"a stamped turn renders its own arrival date")
 	assert.Contains(t, block, "2. [user]: legacy line",
 		"a timestamp-less row renders role only, no invented date")
+}
+
+// ctxAwareExtractionLLM fails a call whose context is already done, as
+// network-backed providers do.
+type ctxAwareExtractionLLM struct {
+	extractionMockLLM
+	observeContext func(context.Context)
+}
+
+func (m *ctxAwareExtractionLLM) Chat(ctx context.Context, msgs []types.Message, tools []shuttle.Tool) (*types.LLMResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m.observeContext != nil {
+		m.observeContext(ctx)
+	}
+	return m.extractionMockLLM.Chat(ctx, msgs, tools)
+}
+
+func newCadenceTestAgent(t *testing.T, cadence int) (*Agent, *ctxAwareExtractionLLM, memory.GraphMemoryStore) {
+	t.Helper()
+	store := newTestGraphMemoryStore(t)
+	responseJSON, err := json.Marshal(ExtractedGraphData{
+		Entities: []ExtractedEntity{{Name: "volatile_table", EntityType: "dataset"}},
+	})
+	require.NoError(t, err)
+	llm := &ctxAwareExtractionLLM{extractionMockLLM: extractionMockLLM{response: string(responseJSON)}}
+
+	mem := NewMemory()
+
+	a := &Agent{
+		llm:                         llm,
+		graphMemoryStore:            store,
+		enableGraphMemoryExtraction: true,
+		graphExtractionCadence:      cadence,
+		graphMemoryConfig:           &loomv1.GraphMemoryConfig{Enabled: true, EnableExtraction: true},
+		memory:                      mem,
+		config:                      &Config{Name: "test-agent"},
+	}
+	return a, llm, store
+}
+
+// extractionSession returns the session registered under id, or a bare session
+// with only the ID when none exists. A bare session has no segmented memory,
+// so the extraction returns early, as it does for a missing session.
+func extractionSession(a *Agent, id string) *Session {
+	if a.memory != nil {
+		if session, ok := a.memory.GetSession(id); ok {
+			return session
+		}
+	}
+	return &Session{ID: id}
+}
+
+// newCadenceTestSession creates a session whose user message names the session,
+// so a captured extraction prompt shows which conversation it carries.
+func newCadenceTestSession(a *Agent, id string) *Session {
+	return newCadenceTestSessionWithContent(a, id, "["+id+"] Why did the volatile table overflow?")
+}
+
+// newCadenceTestSessionWithContent creates the session with the given user message.
+func newCadenceTestSessionWithContent(a *Agent, id, userMessage string) *Session {
+	ctx := context.Background()
+	session := a.memory.GetOrCreateSession(ctx, id)
+	segMem := NewSegmentedMemory("", 200000, 20000)
+	segMem.AddMessage(ctx, types.Message{Role: "user", Content: userMessage})
+	segMem.AddMessage(ctx, types.Message{Role: "tool", Content: `{"rows": 1000000}`})
+	session.SegmentedMem = segMem
+	return session
+}
+
+// TestMaybeExtractAfterTool_SurvivesCancelledTurnContext covers the tool-cadence
+// extraction started late in a turn: the Weave RPC's context is cancelled when
+// the RPC returns, and the extraction must still run to completion.
+func TestMaybeExtractAfterTool_SurvivesCancelledTurnContext(t *testing.T) {
+	a, llm, store := newCadenceTestAgent(t, 1)
+	session := newCadenceTestSession(a, "cadence-session")
+	const userID = "extraction-user"
+	const timeout = 5 * time.Second
+	a.graphMemoryConfig.ExtractionTimeoutSeconds = int32(timeout / time.Second)
+	llm.observeContext = func(ctx context.Context) {
+		assert.Equal(t, userID, types.UserIDFromContext(ctx))
+		deadline, ok := ctx.Deadline()
+		if assert.True(t, ok, "extraction must have its own deadline") {
+			assert.Positive(t, time.Until(deadline))
+			assert.LessOrEqual(t, time.Until(deadline), timeout)
+		}
+	}
+
+	turnCtx, cancel := context.WithCancel(types.ContextWithUserID(context.Background(), userID))
+	cancel() // the RPC has returned
+	a.maybeExtractAfterTool(turnCtx, session, "file_read")
+	a.FlushGraphMemoryExtraction()
+
+	assert.Equal(t, 1, llm.getCalls(), "the extraction LLM call must run after the turn context is cancelled")
+	_, err := store.GetEntity(types.ContextWithUserID(context.Background(), userID), "test-agent", "volatile_table")
+	require.NoError(t, err, "the extracted entity must be stored")
+}
+
+func TestMaybeExtractAfterTool_Cadence(t *testing.T) {
+	a, llm, _ := newCadenceTestAgent(t, 2)
+	session := newCadenceTestSession(a, "cadence-session")
+	ctx := context.Background()
+
+	a.maybeExtractAfterTool(ctx, session, "file_read")
+	a.FlushGraphMemoryExtraction()
+	assert.Equal(t, 0, llm.getCalls(), "below the cadence nothing is extracted")
+
+	a.maybeExtractAfterTool(ctx, session, "graph_memory")
+	a.FlushGraphMemoryExtraction()
+	assert.Equal(t, 0, llm.getCalls(), "the graph_memory tool does not count")
+
+	a.maybeExtractAfterTool(ctx, session, "file_read")
+	a.FlushGraphMemoryExtraction()
+	assert.Equal(t, 1, llm.getCalls(), "the second counted tool reaches the cadence")
+
+	a.maybeExtractAfterTool(ctx, session, "file_read")
+	a.FlushGraphMemoryExtraction()
+	assert.Equal(t, 1, llm.getCalls(), "the counter resets after an extraction starts")
+}
+
+// TestMaybeExtractAfterTool_PartialProgressIsPerSession runs the sessions one
+// call at a time, with a flush after each, so each step's outcome is fixed. A
+// counter shared between sessions would extract at the second call of either
+// session, which this test rejects.
+func TestMaybeExtractAfterTool_PartialProgressIsPerSession(t *testing.T) {
+	a, llm, _ := newCadenceTestAgent(t, 2)
+	first := newCadenceTestSession(a, "first-session")
+	second := newCadenceTestSession(a, "second-session")
+	ctx := context.Background()
+
+	step := func(session *Session, wantCalls int, wantMarker string, note string) {
+		t.Helper()
+		a.maybeExtractAfterTool(ctx, session, "file_read")
+		a.FlushGraphMemoryExtraction()
+		prompts := llm.promptsSeen()
+		require.Len(t, prompts, wantCalls, note)
+		if wantMarker != "" {
+			assert.Contains(t, prompts[len(prompts)-1], wantMarker, note)
+		}
+	}
+
+	step(first, 0, "", "first session executes one tool: below the cadence")
+	step(second, 0, "", "second session executes one tool: below the cadence")
+	step(first, 1, "[first-session]", "first session reaches its cadence: only first is extracted")
+	step(second, 2, "[second-session]", "second session reaches its cadence: only second is extracted")
+}
+
+func TestMaybeExtractAfterTool_ConcurrentSessionCadence(t *testing.T) {
+	a, llm, _ := newCadenceTestAgent(t, 2)
+	first := newCadenceTestSession(a, "first-session")
+	second := newCadenceTestSession(a, "second-session")
+	ctx := context.Background()
+
+	// runConcurrent starts all calls at once and waits only for the calls, not
+	// for the extractions they start, so batches can overlap threshold crossings.
+	runConcurrent := func(sessions ...*Session) {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, session := range sessions {
+			wg.Go(func() {
+				<-start
+				a.maybeExtractAfterTool(ctx, session, "file_read")
+			})
+		}
+		close(start)
+		wg.Wait()
+	}
+
+	// Both sessions cross the cadence of 2 in the same batch.
+	runConcurrent(first, second, first, second)
+	// Each session crosses twice more; no flush between the batches.
+	runConcurrent(first, second, first, second, first, second, first, second)
+	a.FlushGraphMemoryExtraction()
+
+	prompts := llm.promptsSeen()
+	require.Len(t, prompts, 6, "each session crosses the cadence of 2 three times")
+	counts := map[string]int{}
+	for _, prompt := range prompts {
+		firstHit := strings.Contains(prompt, "[first-session]")
+		secondHit := strings.Contains(prompt, "[second-session]")
+		require.NotEqual(t, firstHit, secondHit, "each extraction carries exactly one session's conversation: %q", prompt)
+		if firstHit {
+			counts["first-session"]++
+		} else {
+			counts["second-session"]++
+		}
+	}
+	assert.Equal(t, map[string]int{"first-session": 3, "second-session": 3}, counts,
+		"each session's threshold crossings extract that session's conversation")
+}
+
+// TestMaybeExtractAfterTool_DetachedTriggeringSessionIsNotExtracted covers a
+// turn that holds a session instance after the session was deleted, or deleted
+// and recreated under the same ID. The extraction must not read the replacement's
+// conversation, and must not extract the detached instance either.
+func TestMaybeExtractAfterTool_DetachedTriggeringSessionIsNotExtracted(t *testing.T) {
+	const id = "detached-session"
+	cases := []struct {
+		name    string
+		replace bool // recreate the ID after the delete
+	}{
+		{name: "deleted", replace: false},
+		{name: "deleted and recreated", replace: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, llm, _ := newCadenceTestAgent(t, 1)
+			triggering := newCadenceTestSessionWithContent(a, id, "[original-conversation] Why did the volatile table overflow?")
+
+			a.memory.DeleteSession(id)
+			if tc.replace {
+				newCadenceTestSessionWithContent(a, id, "[replacement-conversation] An unrelated question.")
+			}
+
+			a.maybeExtractAfterTool(context.Background(), triggering, "file_read")
+			a.FlushGraphMemoryExtraction()
+
+			prompts := llm.promptsSeen()
+			assert.Empty(t, prompts, "a detached session instance starts no extraction")
+			for _, prompt := range prompts {
+				assert.NotContains(t, prompt, "[replacement-conversation]")
+				assert.NotContains(t, prompt, "[original-conversation]")
+			}
+		})
+	}
 }

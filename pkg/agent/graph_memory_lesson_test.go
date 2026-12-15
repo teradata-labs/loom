@@ -496,7 +496,7 @@ func TestPerTurnExtractorCannotMintLessons(t *testing.T) {
 		memory:                      mem,
 		config:                      &Config{Name: "runner-4o-09"},
 	}
-	a.extractGraphMemoryAsync(ctx, "s-lesson-gate")
+	a.extractGraphMemoryAsync(ctx, extractionSession(a, "s-lesson-gate"))
 
 	// Everything this lane wrote, whatever type it ended up with.
 	written, err := store.Recall(ctx, memory.RecallOpts{
