@@ -295,10 +295,22 @@ func (s *absentRowStore) Get(ctx context.Context, id string) (*HumanRequest, err
 
 // a resolution landing in the final poll interval is honored: the
 // give-up path re-reads before denying.
+//
+// Timeline (ms from the hold being raised): the last regular poll is at 150 and
+// still reads pending; the approval lands at 200; the stored expiry is at 250;
+// the next tick, at 300, is past the expiry, so only the give-up path's read
+// can see the approval. The approval sits 50 ms from each boundary, several
+// ticks of a coarse timer (about 15.6 ms on Windows), so timer jitter cannot
+// move it out of the final interval.
 func TestAskResolver_LastIntervalApproval_Honored(t *testing.T) {
+	const (
+		poll     = 150 * time.Millisecond
+		approval = 200 * time.Millisecond
+		timeout  = 250 * time.Millisecond
+	)
 	store := NewInMemoryHumanRequestStore()
-	notifier := &approveOnNotify{store: store, after: 40 * time.Millisecond}
-	r := NewHITLAskResolver(store, 50*time.Millisecond, 30*time.Millisecond, notifier)
+	notifier := &approveOnNotify{store: store, after: approval}
+	r := NewHITLAskResolver(store, timeout, poll, notifier)
 	d := r.Resolve(AdmissionRequest{Ctx: context.Background(), ToolName: "x", SessionID: "s"},
 		Decision{Kind: Ask})
 	require.Equal(t, Allow, d.Kind, "an approval that lands before the stored expiry must admit")
