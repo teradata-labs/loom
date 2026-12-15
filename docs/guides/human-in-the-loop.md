@@ -383,10 +383,13 @@ spec:
    runs. Neither is refused, and a child that stopped is taken up where it
    stopped. If one call has ended that child, the other takes that end as the
    child's outcome and does not run the child again. `looms workflow resume`
-   refuses a state machine's checkpoint that is not the newest of its run
-   (see "A state machine's checkpoint is resumed once" in the
-   [CLI Reference](../reference/cli.md#looms-workflow)); it does not check a
-   pipeline's or an iterative workflow's checkpoint.
+   refuses a state machine's checkpoint that is not the newest of its run,
+   and claims the run in the storage backend, so that of two resume commands
+   for one checkpoint exactly one goes on (see "A state machine's checkpoint
+   is resumed once" and "A resume claims its run" in the
+   [CLI Reference](../reference/cli.md#looms-workflow), with their limits);
+   it does not check or claim a pipeline's or an iterative workflow's
+   checkpoint. A host of its own claims through `checkpoint.CheckpointClaimer`.
 
 ### CLI
 

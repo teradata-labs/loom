@@ -271,10 +271,11 @@ func machineRecord(workflowID, walk string, createdAtMs int64) *loomv1.WorkflowC
 	return ckpt
 }
 
-// TestCheckResumable has one row per case of the rule: a state machine's
-// checkpoint is refused when the record stored under its workflow ID is of
-// the same run and is newer, or says that the run finished.
-func TestCheckResumable(t *testing.T) {
+// TestTakeUpRun has one row per case of the rule that is older than the
+// claim: a state machine's checkpoint is refused when the record stored under
+// its workflow ID is of the same run and is newer, or says that the run
+// finished. TestTakeUpRun_Claims has the rows of the claim.
+func TestTakeUpRun(t *testing.T) {
 	const id = "machine-1"
 	finished := func(of *loomv1.WorkflowCheckpoint) *loomv1.WorkflowCheckpoint {
 		return orchestration.FinishedRecord(of, time.UnixMilli(of.GetCreatedAtMs()+5000))
@@ -310,7 +311,7 @@ func TestCheckResumable(t *testing.T) {
 				saveStored(t, tt.stored)
 			}
 			var opens atomic.Int32
-			err := checkResumable(context.Background(), realOpener(&opens), "machine.yaml", tt.ckpt)
+			_, err := takeUpRun(context.Background(), realOpener(&opens), "machine.yaml", tt.ckpt, claimForTest(), false)
 			if tt.wantRefused == "" {
 				require.NoError(t, err, "the resume must go on")
 				return
@@ -326,14 +327,16 @@ func TestCheckResumable(t *testing.T) {
 // With no checkpoint store the guard has nothing to read, and the resume goes
 // on. A store that cannot be read is an error, and not the refusal of a stale
 // checkpoint: the command cannot tell.
-func TestCheckResumable_WithoutAReadableStore(t *testing.T) {
+func TestTakeUpRun_WithoutAReadableStore(t *testing.T) {
 	isolateWorkflowStorage(t)
 	ckpt := machineRecord("machine-1", "w1", 1000)
 
-	require.NoError(t, checkResumable(context.Background(), nil, "machine.yaml", ckpt), "no store: nothing to compare")
+	claimed, err := takeUpRun(context.Background(), nil, "machine.yaml", ckpt, claimForTest(), false)
+	require.NoError(t, err, "no store: nothing to compare")
+	assert.False(t, claimed, "no store: nothing to claim")
 
 	down := func(context.Context, string) (*checkpointHandle, error) { return nil, assert.AnError }
-	err := checkResumable(context.Background(), down, "machine.yaml", ckpt)
+	_, err = takeUpRun(context.Background(), down, "machine.yaml", ckpt, claimForTest(), false)
 	require.ErrorIs(t, err, assert.AnError, "the cause is kept")
 	assert.NotErrorIs(t, err, errCheckpointSuperseded, "a store that cannot be read is not a stale checkpoint")
 	assert.ErrorContains(t, err, "cannot tell whether this checkpoint is the newest", "the error says what could not be checked")
@@ -343,7 +346,7 @@ func TestCheckResumable_WithoutAReadableStore(t *testing.T) {
 	// (a checkpoint file moved to another machine). The resume is still
 	// refused, and the error says what sets the store up.
 	var opens atomic.Int32
-	err = checkResumable(context.Background(), realOpener(&opens), "machine.yaml", ckpt)
+	_, err = takeUpRun(context.Background(), realOpener(&opens), "machine.yaml", ckpt, claimForTest(), false)
 	require.Error(t, err, "a store with no checkpoint table cannot be compared with")
 	assert.NotErrorIs(t, err, errCheckpointSuperseded, "a store that was never set up is not a stale checkpoint")
 	assert.ErrorContains(t, err, "no checkpoint table yet", "the error names the cause in plain words")
@@ -351,8 +354,10 @@ func TestCheckResumable_WithoutAReadableStore(t *testing.T) {
 	opens.Store(0)
 
 	// A pipeline's checkpoint does not open the store at all.
-	require.NoError(t, checkResumable(context.Background(), realOpener(&opens), "pipeline.yaml",
-		&loomv1.WorkflowCheckpoint{WorkflowId: "p", PatternType: "pipeline"}), "a pipeline's checkpoint is not checked")
+	claimed, err = takeUpRun(context.Background(), realOpener(&opens), "pipeline.yaml",
+		&loomv1.WorkflowCheckpoint{WorkflowId: "p", PatternType: "pipeline"}, claimForTest(), false)
+	require.NoError(t, err, "a pipeline's checkpoint is not checked")
+	assert.False(t, claimed, "a pipeline's run is not claimed")
 	assert.Zero(t, opens.Load(), "a pipeline's resume from a file must not open the storage backend for this check")
 }
 

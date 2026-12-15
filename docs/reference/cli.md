@@ -64,7 +64,7 @@ Command reference for `loom` (client) and `looms` (server).
 | `looms pattern watch` | Watch pattern updates | `--thread`, `--category` |
 | `looms workflow validate` | Validate workflow YAML | `<file>` |
 | `looms workflow run` | Execute a workflow | `<file>`, `--threads`, `--dry-run`, `--timeout`, `--suspend-to`, `--user`, `--trust` |
-| `looms workflow resume` | Resume a workflow that suspended | `<file>`, `[checkpoint-file]`, `--approve`, `--revise`, `--reject`, `--workflow-id`, `--trust` |
+| `looms workflow resume` | Resume a workflow that suspended | `<file>`, `[checkpoint-file]`, `--approve`, `--revise`, `--reject`, `--workflow-id`, `--take-over`, `--trust` |
 | `looms workflow list` | List workflow files | `[directory]`, `--dir` |
 | `looms learning analyze` | Analyze pattern effectiveness | `--domain`, `--agent`, `--window` |
 | `looms learning proposals` | List improvement proposals | `--status`, `--domain`, `--limit` |
@@ -463,8 +463,9 @@ looms workflow <subcommand> [flags]
 | `--revise` | string | `""` | Request a revision with this feedback; for a state machine that parked, run the state again with it |
 | `--reject` | bool | `false` | Reject the pending gate, or the parked run, and end the workflow |
 | `--workflow-id` | string | `""` | Read the checkpoint stored under this ID in the storage backend, instead of a checkpoint file |
-| `--timeout` | int | `3600` | Execution timeout in seconds |
+| `--timeout` | int | `3600` | Execution timeout in seconds. For a state machine it is also how long the command's claim on the run holds; `0` is no timeout and a claim with no end. See "A resume claims its run" below |
 | `--suspend-to` | string | `""` | Write the next checkpoint to this file if the run suspends again |
+| `--take-over` | bool | `false` | Resume a state machine although another command's claim on its run still holds, and replace that claim with this command's. Use it only when the other command was killed: if it is still alive, the steps after the park run twice |
 | `--user` | string | `""` | Tenant user ID that owns the checkpoint (Postgres) |
 | `--trust` | bool | `false` | As for `run`: resume the file as your own although it is in the saved-workflows folder |
 
@@ -524,27 +525,72 @@ stores a small note in the place of the stored checkpoint
 no position), where it deleted the stored checkpoint before. There is no flag
 that forces a resume of an older checkpoint.
 
+**A resume claims its run.** The check above and a claim are one step. Once
+the checkpoint is read and the decision is settled, and before anything of
+the run starts, the command writes its claim to the stored record, in one
+transaction of the store with the read of that record. Of two resume commands
+for one checkpoint that start at the same time, exactly one goes on. The
+other is refused, and so is any later one while the first runs the steps:
+
+| The stored record | The command says | What to do |
+|---|---|---|
+| The checkpoint's own record, with the claim of another command that still holds | `another command is resuming this run: host <name>, process <pid>, claim <token> took the run of workflow ID <id> up at <time>, and its claim holds until <time>` (or `and its claim has no end (that command runs with --timeout 0)`) | Wait until that command has ended. If it was killed: resume after the claim's end, or pass `--take-over` |
+
+A refused resume exits with status 1 and changes nothing.
+
+- The claim ends at the command's own deadline: the moment of the claim plus
+  `--timeout`. The run's context ends at the same instant, so the timeout of
+  a claimed run counts from the claim. With `--timeout 0` the claim has no
+  end.
+- A run that parks again stores its new checkpoint, and a run that finishes
+  or is rejected stores the note that it finished; neither record has a
+  claim. A run that fails (an error, the timeout, an orchestrator that could
+  not start) removes its own claim from the stored record, and the same
+  checkpoint can be resumed again.
+- A command that was killed removes nothing. Its claim holds until its end;
+  a claim with no end holds until `--take-over` replaces it.
+- `--take-over` overrides a claim that still holds, and nothing else: an
+  older checkpoint and a finished run are refused with it too. If the other
+  command is still alive, the steps after the park run twice.
+- `--reject` claims the run too. While another command holds the run, a
+  rejection is refused with the text above and does not end the run.
+  `--reject --take-over` ends the run of a command that was killed.
+- The claimant text names the host and the process, and no user. The claim
+  is in the stored record only (`resume_claim`); a checkpoint file has none.
+
 Limits:
 
-- The check reads the storage backend. A run whose checkpoints were never
-  stored there (the store write failed, which the run logged) is not checked.
-  If the stored record cannot be read, the resume is refused with the cause.
+- The check and the claim read the storage backend. A run whose newest
+  checkpoint was never stored there (the store write failed, which the run
+  logged) is not checked and not claimed: two resume commands for such a
+  checkpoint both go on. If the stored record cannot be read or claimed, the
+  resume is refused with the cause.
+- The claim needs a checkpoint store that can claim
+  (`checkpoint.CheckpointClaimer`). The SQLite and the PostgreSQL store of
+  this repository can. With a store that cannot, the command only reads the
+  stored record, as it did before: an older checkpoint and a finished run are
+  refused, and two resume commands that start at the same time both pass.
+- The claim ends at the command's deadline. A step that does not stop when
+  the deadline passes can still be ending when a second command takes the
+  run up.
 - The store keeps one record for each workflow ID and tenant. Two runs that
   share a fixed `workflow_id` have different walk ids, and a checkpoint of one
   is not compared with the record of the other. When a later run with the same
   `workflow_id` parks, its checkpoint replaces the note of a finished run, and
-  an old checkpoint of that finished run is then no longer refused.
-- The order is by the clock of the machine that wrote each checkpoint. A
-  resume on a machine whose clock is behind can write a checkpoint that looks
-  older than the one before it.
-- Two resume commands for the same checkpoint that start at the same time are
-  not kept apart: both pass the check.
+  an old checkpoint of that finished run is then no longer refused. It also
+  replaces a claimed record of the earlier run, and so ends that claim.
+- The order, and the times of a claim, are by the clock of the machine that
+  wrote each. A resume on a machine whose clock is behind can write a
+  checkpoint that looks older than the one before it, and can read a claim as
+  holding after its end. A resume on a machine whose clock is ahead can read
+  a claim as ended while the command that made it still runs.
 - The notes of finished runs stay in the storage backend. Nothing removes
   them.
-- A pipeline's or an iterative workflow's checkpoint is not checked. Its
-  checkpoint file can be resumed again after the run went on or finished, and
-  the stages after the gate then run again. Its stored checkpoint is deleted
-  when the run ends, as before.
+- A pipeline's or an iterative workflow's checkpoint is not checked and its
+  run is not claimed. Its checkpoint file can be resumed again after the run
+  went on or finished, and by two commands at once, and the stages after the
+  gate then run again. Its stored checkpoint is deleted when the run ends, as
+  before.
 
 The checkpoint of a state machine also carries the engine's record of each
 child run (variable `__records`), so a child that stopped is taken up where

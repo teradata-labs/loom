@@ -64,6 +64,7 @@ var (
 	resumeReject      bool
 	resumeRevise      string
 	resumeWorkflowID  string
+	resumeTakeOver    bool
 	workflowUser      string
 	workflowTrustFlag bool
 )
@@ -212,6 +213,19 @@ for every decision: a resume of it would run the steps after it again. The
 error names the command to use. A pipeline's or an iterative workflow's
 checkpoint file is not checked in this way.
 
+A resume of a state machine claims its run: before anything runs, the command
+writes its claim to the checkpoint stored for the run, in one transaction with
+that check. While the claim holds, a second resume of the checkpoint is
+refused for every decision ("another command is resuming this run", with the
+host, the process and the times of the claim). The claim holds until this
+command's deadline (--timeout; with --timeout 0 it has no end). It ends
+sooner when the run parks again or finishes, and the command releases it when
+the run fails. A command that was killed releases nothing: the run can be
+resumed when the claim has ended, or at once with --take-over. The claim
+needs the checkpoint to be in the storage backend; a run whose checkpoint was
+never stored there is not claimed, and neither is a pipeline or an iterative
+workflow.
+
 Examples:
   looms workflow resume create-table.yaml create-table.checkpoint.pb --approve
   looms workflow resume create-table.yaml create-table.checkpoint.pb --revise "Use MULTISET and add COMPRESS"
@@ -271,8 +285,9 @@ func init() {
 	resumeCmd.Flags().BoolVar(&resumeReject, "reject", false, "Reject the pending gate, or the parked run, and end the workflow")
 	resumeCmd.Flags().StringVar(&resumeRevise, "revise", "", "Request a revision with this feedback; for a state machine that parked, run the state again with it")
 	resumeCmd.Flags().StringVar(&resumeWorkflowID, "workflow-id", "", "Resume the checkpoint stored under this workflow ID in the storage backend, instead of a checkpoint file")
-	resumeCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds")
+	resumeCmd.Flags().IntVar(&workflowTimeout, "timeout", 3600, "Execution timeout in seconds; for a state machine also how long this command's claim on the run holds (0: no timeout, and a claim with no end)")
 	resumeCmd.Flags().StringVar(&workflowSuspendTo, "suspend-to", "", "Write the next HITL gate checkpoint to this file if the run suspends again")
+	resumeCmd.Flags().BoolVar(&resumeTakeOver, "take-over", false, resumeTakeOverFlagHelp)
 	resumeCmd.Flags().StringVar(&workflowUser, "user", "", workflowUserFlagHelp)
 	resumeCmd.Flags().BoolVar(&workflowTrustFlag, "trust", false, workflowTrustFlagHelp)
 
@@ -565,10 +580,18 @@ func resumeWorkflow(workflowPath, checkpointFile string) error {
 //
 // An error is a failure before the run was taken up (the checkpoint could not
 // be loaded, its tenant does not match --user, it is not the newest of its
-// run (checkResumable), or the orchestrator could not start), or the failure
-// of a run that was taken up, which handleWorkflowOutcome has printed (a
-// printedFailure). It does not end the process: the caller closes the
-// runtime first.
+// run or another command holds the run (takeUpRun), or the orchestrator could
+// not start), or the failure of a run that was taken up, which
+// handleWorkflowOutcome has printed (a printedFailure). It does not end the
+// process: the caller closes the runtime first.
+//
+// For a state machine whose checkpoint is in a store that can claim, the
+// command holds a claim on the run from takeUpRun until it returns. The claim
+// ends at the command's own deadline (now plus --timeout; no end with
+// --timeout 0), and the run's context ends at that same instant, so the
+// claim never ends while this command may still start a step. The record
+// that a park or a finished run stores has no claim; on every other way out
+// the deferred releaseRunClaim takes the claim off the stored record.
 func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowPattern, checkpointFile, workflowID string, decision *loomv1.GateDecision) error {
 	var ckpt *loomv1.WorkflowCheckpoint
 	var err error
@@ -584,12 +607,29 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 		return err
 	}
 
-	// A state machine's checkpoint that is not the newest of its run is
-	// refused before any decision is applied, a rejection included: a resume
-	// of it would run the steps after it again, and a rejection of it would
-	// end the record of a run that went on.
-	if err := checkResumable(context.Background(), rt.openCheckpoints, workflowPath, ckpt); err != nil {
+	// A state machine's run is claimed before any decision is applied, a
+	// rejection included. A checkpoint that is not the newest of its run is
+	// refused: a resume of it would run the steps after it again, and a
+	// rejection of it would end the record of a run that went on. So is a
+	// run that another command holds: its steps are running.
+	nowMs := time.Now().UnixMilli()
+	var deadlineMs int64 // 0: no timeout, and a claim with no end
+	if workflowTimeout > 0 {
+		deadlineMs = nowMs + int64(workflowTimeout)*1000
+	}
+	claim := newResumeClaim(nowMs, deadlineMs)
+	claimed, err := takeUpRun(context.Background(), rt.openCheckpoints, workflowPath, ckpt, claim, resumeTakeOver)
+	if err != nil {
 		return err
+	}
+	if claimed {
+		rt.logger.Info("Claimed the workflow's run for this resume",
+			zap.String("workflow_id", ckpt.GetWorkflowId()),
+			zap.String("claimant", claim.GetClaimant()),
+			zap.Int64("claimed_at_ms", claim.GetClaimedAtMs()),
+			zap.Int64("expires_at_ms", claim.GetExpiresAtMs()),
+			zap.Bool("take_over", resumeTakeOver))
+		defer releaseRunClaim(context.Background(), rt.openCheckpoints, rt.logger, ckpt, claim)
 	}
 
 	fmt.Printf("📄 Resuming workflow: %s\n", workflowPath)
@@ -614,7 +654,14 @@ func (rt *workflowRuntime) resume(workflowPath string, pattern *loomv1.WorkflowP
 	startTime := time.Now()
 
 	ctx := context.Background()
-	if workflowTimeout > 0 {
+	switch {
+	case claimed && deadlineMs != 0:
+		// The claim ends at deadlineMs, so the run ends there too: the
+		// timeout of a claimed run counts from the claim, not from here.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, time.UnixMilli(deadlineMs))
+		defer cancel()
+	case workflowTimeout > 0:
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(workflowTimeout)*time.Second)
 		defer cancel()
@@ -682,6 +729,10 @@ func handleWorkflowOutcome(rt *workflowRuntime, workflowPath string, result *loo
 	printWorkflowResult(result, duration)
 	return nil
 }
+
+// resumeTakeOverFlagHelp is the --take-over help text of resume. It says what
+// the flag costs when it is used on a command that is not dead.
+const resumeTakeOverFlagHelp = "Resume a state machine although another command's claim on its run still holds, and replace that claim with this command's. Use it only when the other command was killed: if it is still alive, the steps after the park run twice"
 
 // workflowTrustFlagHelp is the --trust help text shared by run and resume.
 const workflowTrustFlagHelp = "Run the workflow file as your own even though it is in the saved-workflows folder ($LOOM_DATA_DIR/workflows), which a remote caller can write. A saved workflow that a delegate state names is never trusted"
@@ -854,6 +905,11 @@ func persistCheckpoint(ctx context.Context, open openCheckpointStoreFunc, logger
 	}
 	ckpt = proto.Clone(ckpt).(*loomv1.WorkflowCheckpoint)
 	ckpt.TenantUserId = tenant
+	// A checkpoint that is written is one that no command has taken up yet.
+	// The engine builds every checkpoint new and sets no claim; this keeps
+	// that true here whatever the caller passes, so that the record of a
+	// park never carries the claim of the command that parked it.
+	ckpt.ResumeClaim = nil
 
 	data, err := proto.Marshal(ckpt)
 	if err != nil {
