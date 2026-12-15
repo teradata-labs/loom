@@ -310,6 +310,30 @@ CREATE INDEX idx_artifacts_session ON artifacts(session_id);
 
 **Note**: The schema also includes FTS5 sync triggers (insert/update/delete) and an artifacts FTS5 virtual table. The `-tags fts5` build tag is required for FTS5 support.
 
+**Message search index** (✅ Implemented): each `messages_fts5` row is keyed by the id of its message (`rowid = messages.id`). The update and delete triggers find the row with `WHERE rowid = OLD.id`, a primary-key lookup, and the update trigger runs only for `id`, `session_id`, `role`, `content` and `timestamp`. The trigger definitions are in `docs/architecture/memory-systems.md`.
+
+**One-time rebuild at the first start after an upgrade**: a database written by a build before this change has triggers that delete by `message_id` and index rows with other rowids. The session store upgrades the index when it opens the database; there is no storage migration for it. Every command that opens the storage backend does the upgrade, for example `looms serve` and `looms workflow run`. `looms upgrade` opens it too and makes no backup for it: with no pending migration it reports that the database is up to date and stops before its backup step, and with a pending migration it makes its backup after the rebuild. `looms upgrade --backup-only` and `looms upgrade --dry-run` do not open the session store. Run `--backup-only` first for a copy of the database from before the rebuild. Run `--dry-run` to see if a rebuild is due (below). What an operator must know before the first start:
+
+- **How long.** The store replaces the triggers and rebuilds the index from `messages` in one transaction, then prints `Message search index rebuilt once, keyed by message id (N messages, T)` to stderr. Measured on an Apple M4 Pro: 3.0 s for 40,000 messages of about 1 KB each. Only that size was measured; the time grows with the number and the size of the messages.
+- **The write lock.** The store holds the write lock of the database file for the whole rebuild. Other processes that write to the same file wait, and a writer that has waited for its busy timeout (5 s) fails with `database is locked`. Start the new build while no other process writes to the file.
+- **No setting and no progress.** No setting postpones or skips the rebuild. The start prints nothing until the rebuild is done.
+- **If it fails** (the disk is full, or another process holds the write lock for more than 5 s): the earlier triggers and index stay, the server starts, and it logs `message search index upgrade failed` (also `WARNING: message search index upgrade failed (non-fatal): ...` on stderr). Search works. Folds and other updates and deletes of messages stay slow in a large database. The next start tries again.
+- **Search results.** A search finds the same messages after the rebuild. Hits with equal scores can come back in a different order, and a search with a limit can return a different one of several equally scored messages. This applies to every database in which a message was updated (a fold, a task attribution, a tool-result rewrite) before the rebuild; the cause is in `docs/architecture/memory-systems.md`.
+- **Later starts** read three rows of `sqlite_master` and do not rebuild.
+- **A database that only the migrator opens** (`loom decision replay` on a file that no build with the keyed index has opened) keeps the earlier triggers until a session store opens it.
+
+**`looms upgrade --dry-run` changes nothing** (✅ Implemented): the dry run does not build the stores. It opens the database file read-only (SQLite `mode=ro`, with the key of an encrypted database), reads the applied migration versions and the three index triggers, and prints what an upgrade would do. When the database still has the earlier triggers and holds messages it prints:
+
+```
+The message search index will be rebuilt once on the next upgrade or server start (N messages).
+The rebuild holds the write lock of the database file. See docs/reference/sqlite-guidance.md.
+```
+
+- **No lock wait.** The dry run takes no write lock. It runs while a server has the database open, also while another process holds the write lock.
+- **No new database.** When the file does not exist, the dry run says so, lists every migration as pending and creates nothing.
+- **Files beside the database.** For a database in WAL mode SQLite creates the `-wal` (empty) and `-shm` files for the read when no process has the database open, as it does for every reader. The database file is not written. The next process that opens the database uses these files.
+- **What it does not list.** The other schema statements the stores run when they open a database (`CREATE ... IF NOT EXISTS`, columns added to the tables of an earlier build).
+
 ### Usage
 
 ```go

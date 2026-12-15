@@ -1,6 +1,12 @@
 package sqlitedriver
 
-import "strings"
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"strings"
+)
 
 // Options selects per-connection SQLite settings rendered into a DSN by DSN.
 //
@@ -57,4 +63,79 @@ func DSN(path string, opts Options) string {
 		sep = "&"
 	}
 	return path + sep + strings.Join(params, "&")
+}
+
+// ReadOnlyPath renders the path of an existing database file as a "file:"
+// URI with mode=ro, for DSN or EncryptedDSN. A connection opened from it
+// cannot write: SQLite opens the file read-only, so every statement that
+// would change the database fails with "attempt to write a readonly
+// database", and the connection does not checkpoint the write-ahead log when
+// it closes. It does not create a missing file; the open fails instead.
+//
+// agent.OpenDBReadOnly uses it for `looms upgrade --dry-run`, which must
+// inspect a database that a server may have open without a change to it.
+//
+// Both drivers this package can register take the same URI, so the result
+// needs no build tag. Do not add WAL to the Options of such a DSN: setting
+// the journal mode is a write.
+//
+// For a database in WAL mode SQLite creates the "-wal" (empty) and "-shm"
+// files beside the database for the read when they are not there, as it does
+// for every reader of such a database. The database file is not written.
+//
+// A path that is a "file:" URI already keeps its parameters and gains
+// mode=ro. ReadOnlyPath returns an error for a path that names no file ("",
+// ":memory:") and for a URI that sets another mode.
+func ReadOnlyPath(path string) (string, error) {
+	if path == "" || path == ":memory:" {
+		return "", errors.New("sqlitedriver: a read-only open needs the path of a database file")
+	}
+	if !strings.HasPrefix(path, "file:") {
+		return fileURI(filepath.ToSlash(path)) + "?mode=ro", nil
+	}
+
+	base, query, hasQuery := strings.Cut(path, "?")
+	if !hasQuery || query == "" {
+		return base + "?mode=ro", nil
+	}
+	params, err := url.ParseQuery(query)
+	if err != nil {
+		return "", fmt.Errorf("sqlitedriver: cannot read the parameters of the database URI: %w", err)
+	}
+	switch mode := params.Get("mode"); {
+	case !params.Has("mode"):
+		return path + "&mode=ro", nil
+	case mode == "ro" && len(params["mode"]) == 1:
+		return path, nil
+	default:
+		return "", fmt.Errorf("sqlitedriver: the database URI sets mode=%s; a read-only open needs mode=ro or no mode", mode)
+	}
+}
+
+// fileURIEscaper escapes the three characters that end or alter the path
+// part of a SQLite URI. SQLite decodes %HH in the path, so "%" is escaped
+// too.
+var fileURIEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
+
+// fileURI renders a file path with forward slashes as a SQLite "file:" URI
+// (https://www.sqlite.org/uri.html). An absolute path gets an empty
+// authority ("file:///abs/x.db"), so a path that starts with two slashes (a
+// UNC path) keeps both. A path with a drive letter gets the form SQLite
+// documents for Windows ("file:///C:/dir/x.db"). A relative path stays
+// relative ("file:dir/x.db").
+func fileURI(slashPath string) string {
+	escaped := fileURIEscaper.Replace(slashPath)
+	switch {
+	case strings.HasPrefix(slashPath, "/"):
+		return "file://" + escaped
+	case len(slashPath) >= 2 && slashPath[1] == ':' && isASCIILetter(slashPath[0]):
+		return "file:///" + escaped
+	default:
+		return "file:" + escaped
+	}
+}
+
+// isASCIILetter reports whether b can be a Windows drive letter.
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }

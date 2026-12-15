@@ -327,7 +327,7 @@ just upgrade
 
 # Or run the upgrade command directly
 looms upgrade              # Backup + migrate (default)
-looms upgrade --dry-run    # Show pending migrations without applying
+looms upgrade --dry-run    # Show what an upgrade would do; change nothing
 looms upgrade --backup-only # Create a backup only
 looms upgrade --no-backup  # Skip backup (not recommended)
 looms upgrade --yes        # Skip confirmation prompt

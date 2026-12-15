@@ -19,6 +19,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/storage/backend"
 	"github.com/teradata-labs/loom/pkg/storage/sqlite"
@@ -32,9 +33,20 @@ var upgradeCmd = &cobra.Command{
 By default, creates a backup before applying migrations (SQLite only).
 Supports both SQLite and PostgreSQL backends.
 
+--dry-run changes nothing in the database. It does not open the stores. It
+reads the applied migration versions (SQLite: on a read-only connection;
+PostgreSQL: one SELECT), lists the pending migrations, and says when the next
+upgrade or server start will rebuild the message search index (SQLite). It
+does not list the other schema statements the SQLite stores run when they
+open a database.
+
+A run without --dry-run opens the stores first. On a SQLite database from a
+build before the keyed message search index, that open rebuilds the index,
+before the backup step. Run --backup-only first for a copy from before it.
+
 Examples:
   looms upgrade                 # Upgrade with backup (default)
-  looms upgrade --dry-run       # Show pending migrations without applying
+  looms upgrade --dry-run       # Show what an upgrade would do; change nothing
   looms upgrade --backup-only   # Only create a backup, don't migrate
   looms upgrade --no-backup     # Skip backup (not recommended)
   looms upgrade --yes           # Skip confirmation prompt`,
@@ -49,7 +61,7 @@ var (
 )
 
 func init() {
-	upgradeCmd.Flags().BoolVar(&upgradeDryRun, "dry-run", false, "Show pending migrations without applying")
+	upgradeCmd.Flags().BoolVar(&upgradeDryRun, "dry-run", false, "Show what an upgrade would do (pending migrations, SQLite search index rebuild) and change nothing")
 	upgradeCmd.Flags().BoolVar(&upgradeBackupOnly, "backup-only", false, "Only create a backup, don't migrate")
 	upgradeCmd.Flags().BoolVar(&upgradeNoBackup, "no-backup", false, "Skip backup (not recommended)")
 	upgradeCmd.Flags().BoolVarP(&upgradeYes, "yes", "y", false, "Skip confirmation prompt")
@@ -79,8 +91,16 @@ func runUpgrade(cmd *cobra.Command, _ []string) error {
 		return runSQLiteBackupOnly(cmd)
 	}
 
-	// Create storage backend
 	storageCfg := config.BuildProtoStorageConfig()
+
+	// A dry run must change nothing, so it must not build the backend: on
+	// SQLite that opens the session store, which creates tables and rebuilds
+	// the message search index of a database from an earlier build.
+	if upgradeDryRun {
+		return runUpgradeDryRun(ctx, cmd, storageCfg, tracer)
+	}
+
+	// Create storage backend
 	storageBackend, err := backend.NewStorageBackend(ctx, storageCfg, tracer)
 	if err != nil {
 		return fmt.Errorf("failed to create storage backend: %w", err)
@@ -92,12 +112,10 @@ func runUpgrade(cmd *cobra.Command, _ []string) error {
 	if !hasMigrations {
 		_, _ = fmt.Fprintf(w, "This backend does not support migration introspection.\n")
 		_, _ = fmt.Fprintf(w, "Running migrations directly...\n")
-		if !upgradeDryRun {
-			if err := storageBackend.Migrate(ctx); err != nil {
-				return fmt.Errorf("migration failed: %w", err)
-			}
-			_, _ = fmt.Fprintf(w, "\nUpgrade complete.\n")
+		if err := storageBackend.Migrate(ctx); err != nil {
+			return fmt.Errorf("migration failed: %w", err)
 		}
+		_, _ = fmt.Fprintf(w, "\nUpgrade complete.\n")
 		return nil
 	}
 
@@ -125,12 +143,6 @@ func runUpgrade(cmd *cobra.Command, _ []string) error {
 		_, _ = fmt.Fprintf(w, "  %03d: %s\n", m.Version, m.Description)
 	}
 	_, _ = fmt.Fprintln(w)
-
-	// Dry-run mode: print and exit
-	if upgradeDryRun {
-		_, _ = fmt.Fprintf(w, "[dry-run] No changes applied.\n")
-		return nil
-	}
 
 	// Confirmation prompt
 	if !upgradeYes {
@@ -177,6 +189,54 @@ func runUpgrade(cmd *cobra.Command, _ []string) error {
 	}
 
 	_, _ = fmt.Fprintf(w, "\nUpgrade complete.\n")
+	return nil
+}
+
+// runUpgradeDryRun is `looms upgrade --dry-run`. It prints what an upgrade
+// would do and changes nothing: backend.PreviewUpgrade reads a SQLite
+// database on a read-only connection and does not build the stores. runUpgrade
+// calls it before it builds the storage backend.
+func runUpgradeDryRun(ctx context.Context, cmd *cobra.Command, storageCfg *loomv1.StorageConfig, tracer observability.Tracer) error {
+	w := cmd.OutOrStdout()
+
+	preview, err := backend.PreviewUpgrade(ctx, storageCfg, tracer)
+	if err != nil {
+		return fmt.Errorf("failed to inspect the database: %w", err)
+	}
+
+	if preview.DatabaseMissing {
+		_, _ = fmt.Fprintf(w, "Database file does not exist: %s\n", preview.DatabasePath)
+		_, _ = fmt.Fprintf(w, "An upgrade or a server start creates it.\n")
+	} else {
+		_, _ = fmt.Fprintf(w, "Current schema version: %d\n", preview.CurrentVersion)
+	}
+
+	indexWork := preview.MessageIndexTriggersOnly || (preview.MessageIndexRebuild && preview.MessageIndexMessages > 0)
+	switch {
+	case len(preview.Pending) > 0:
+		_, _ = fmt.Fprintf(w, "Pending migrations: %d\n\n", len(preview.Pending))
+		for _, m := range preview.Pending {
+			_, _ = fmt.Fprintf(w, "  %03d: %s\n", m.Version, m.Description)
+		}
+		_, _ = fmt.Fprintln(w)
+	case indexWork:
+		_, _ = fmt.Fprintf(w, "No pending migrations.\n")
+	default:
+		_, _ = fmt.Fprintf(w, "Database is up to date. No pending migrations.\n")
+	}
+
+	// The session store prints no rebuild line for a database with no
+	// messages (a new one), so the dry run prints no notice for it.
+	if preview.MessageIndexRebuild && preview.MessageIndexMessages > 0 {
+		_, _ = fmt.Fprintf(w, "The message search index will be rebuilt once on the next upgrade or server start (%d messages).\n",
+			preview.MessageIndexMessages)
+		_, _ = fmt.Fprintf(w, "The rebuild holds the write lock of the database file. See docs/reference/sqlite-guidance.md.\n")
+	}
+	if preview.MessageIndexTriggersOnly {
+		_, _ = fmt.Fprintf(w, "The message search triggers will be replaced on the next upgrade or server start. The index will not be rebuilt.\n")
+	}
+
+	_, _ = fmt.Fprintf(w, "[dry-run] No changes applied.\n")
 	return nil
 }
 
