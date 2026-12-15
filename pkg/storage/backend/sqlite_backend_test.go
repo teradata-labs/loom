@@ -15,6 +15,7 @@ package backend
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -162,6 +163,26 @@ func TestNewStorageBackend_UnspecifiedType(t *testing.T) {
 
 	_, ok := backend.(*SQLiteBackend)
 	assert.True(t, ok, "UNSPECIFIED should default to SQLiteBackend")
+}
+
+func TestNewStorageBackend_SQLiteErrorReturnsNilInterface(t *testing.T) {
+	// A regular file where the database directory should be makes the
+	// SQLite path unopenable.
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(notADir, nil, 0o600))
+
+	cfg := &loomv1.StorageConfig{
+		Backend: loomv1.StorageBackendType_STORAGE_BACKEND_TYPE_SQLITE,
+		Sqlite: &loomv1.SQLiteStorageConfig{
+			Path: filepath.Join(notADir, "test.db"),
+		},
+	}
+
+	backend, err := NewStorageBackend(context.Background(), cfg, nil)
+	require.Error(t, err)
+	// Compare with == rather than assert.Nil, which also accepts a nil
+	// pointer wrapped in a non-nil interface.
+	assert.True(t, backend == nil, "backend should be a nil interface on error, got %#v", backend)
 }
 
 func TestNewStorageBackend_PostgresRequiresConfig(t *testing.T) {
