@@ -29,6 +29,7 @@ import (
 	llmjudge "github.com/teradata-labs/loom/pkg/evals/judges/llm"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -47,7 +48,13 @@ type Judge interface {
 	// Evaluate performs the evaluation and returns a verdict
 	Evaluate(ctx context.Context, evalCtx *loomv1.EvaluationContext) (*loomv1.JudgeResult, error)
 
-	// Weight returns the weight for aggregation (default: 1.0)
+	// Weight returns the weight of this judge in the weighted average. It
+	// must be a finite number that is 0 or greater (see judgeweight.Validate). The
+	// judges built from a JudgeConfig never return 0: they read a config
+	// weight of 0 as the default, 1. An implementation that returns 0 is
+	// reported with the others and counts for nothing in the weighted
+	// average; when every judge that answered returns 0, the aggregator
+	// refuses the set (hawk build).
 	Weight() float64
 
 	// Criticality returns the judge criticality level (sync vs async)
@@ -82,6 +89,15 @@ type LLMJudge struct {
 // its own LlmConfig or Model override. Pass opts to supply an LLMProviderFactory
 // that enables per-judge LLM configuration from JudgeConfig.LlmConfig.
 //
+// config.Weight must be a finite number that is 0 or greater; 0 means the
+// default, 1. Any other weight is refused with an error that wraps
+// judgeweight.ErrInvalid (see judgeweight.Validate).
+//
+// The constructor does not change config. It applies the defaults (weight 1,
+// minimum passing score 80, critical criticality) to a copy that the judge
+// keeps; read them from the judge (Weight, Criticality, Config). Several
+// goroutines may build judges from one config.
+//
 // LLM resolution order:
 //  1. config.LlmConfig (full LLMConfig with provider/model/params) -- requires factory
 //  2. config.Model (simple model string) -- uses fallback provider with model override (not yet wired)
@@ -93,6 +109,10 @@ func NewLLMJudge(llmProvider types.LLMProvider, config *loomv1.JudgeConfig, trac
 	if config.Name == "" {
 		return nil, fmt.Errorf("judge name required")
 	}
+	// The defaults below go into this judge's own copy. The caller's config
+	// can be shared: the judge service builds a judge for each evaluation
+	// from the one config it stored, on concurrent goroutines.
+	config = ownConfig(config)
 
 	// Apply options
 	options := &llmJudgeOptions{}
@@ -119,6 +139,12 @@ func NewLLMJudge(llmProvider types.LLMProvider, config *loomv1.JudgeConfig, trac
 	// Phase 8: Validate custom dimension configuration
 	if err := validateCustomDimensions(config); err != nil {
 		return nil, fmt.Errorf("invalid custom dimension config: %w", err)
+	}
+
+	// Refuse a weight that is not a finite number of 0 or more, before the
+	// default below turns 0 into 1 (see judgeweight.Validate).
+	if err := validateConfigWeight(config); err != nil {
+		return nil, err
 	}
 
 	// Set defaults
@@ -326,7 +352,10 @@ type AgentJudge struct {
 	tracer observability.Tracer
 }
 
-// NewAgentJudge creates a new judge using a Loom agent.
+// NewAgentJudge creates a new judge using a Loom agent. config.Weight follows
+// the rule of judgeweight.Validate: a finite number that is 0 or greater, with 0
+// read as the default, 1. Like NewLLMJudge it does not change config: the
+// defaults go into a copy that the judge keeps.
 func NewAgentJudge(agent *agent.Agent, config *loomv1.JudgeConfig, tracer observability.Tracer) (*AgentJudge, error) {
 	if agent == nil {
 		return nil, fmt.Errorf("agent required")
@@ -334,10 +363,18 @@ func NewAgentJudge(agent *agent.Agent, config *loomv1.JudgeConfig, tracer observ
 	if config == nil {
 		return nil, fmt.Errorf("judge config required")
 	}
+	// The defaults below go into this judge's own copy (see NewLLMJudge).
+	config = ownConfig(config)
 
 	// Phase 8: Validate custom dimension configuration
 	if err := validateCustomDimensions(config); err != nil {
 		return nil, fmt.Errorf("invalid custom dimension config: %w", err)
+	}
+
+	// Refuse a weight that is not a finite number of 0 or more, before the
+	// default below turns 0 into 1 (see judgeweight.Validate).
+	if err := validateConfigWeight(config); err != nil {
+		return nil, err
 	}
 
 	// Set defaults
@@ -475,6 +512,13 @@ Provide a structured evaluation with:
 		evalCtx.LatencyMs,
 		a.config.Criteria,
 	)
+}
+
+// ownConfig returns the copy of a judge config that a constructor keeps and
+// writes its defaults into. Every constructor calls it before its first
+// write, so no constructor changes the config it was given.
+func ownConfig(config *loomv1.JudgeConfig) *loomv1.JudgeConfig {
+	return proto.Clone(config).(*loomv1.JudgeConfig)
 }
 
 // validateCustomDimensions validates custom dimension configuration (Phase 8).

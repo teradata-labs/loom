@@ -337,7 +337,7 @@ func (e *HawkJudgeExporter) flush(ctx context.Context, verdicts []*loomv1.JudgeR
 		}
 		return fmt.Errorf("failed to export verdicts to Hawk: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if span != nil {
 		span.SetAttribute("http.status_code", resp.StatusCode)

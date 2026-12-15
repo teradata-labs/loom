@@ -22,6 +22,7 @@ package judges
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -65,6 +66,46 @@ func TestRegistry_Register_Duplicate(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already registered")
 	assert.Equal(t, 1, registry.Count())
+}
+
+// TestRegistry_Register_Weight checks the weight rule where a judge written
+// in Go enters the set: its Weight() must be a finite number of 0 or more.
+// 0 is accepted here: for a judge it is an effective weight (the judge is
+// reported and counts for nothing in the weighted average), not "no weight".
+func TestRegistry_Register_Weight(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		weight    float64
+		wantShown string // empty means the judge must be registered
+	}{
+		{name: "NaN", weight: math.NaN(), wantShown: "NaN"},
+		{name: "positive infinity", weight: math.Inf(1), wantShown: "+Inf"},
+		{name: "negative infinity", weight: math.Inf(-1), wantShown: "-Inf"},
+		{name: "negative", weight: -2, wantShown: "-2"},
+		{name: "zero", weight: 0},
+		{name: "valid", weight: 2.5},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			registry := NewRegistry()
+			// mockJudge reports its weight as written, also 0.
+			judge := &mockJudge{id: "weight-judge-id", name: "weight-judge", weight: tt.weight}
+
+			err := registry.Register(judge)
+
+			if tt.wantShown == "" {
+				require.NoError(t, err, "a judge with this weight must be registered")
+				assert.Equal(t, 1, registry.Count(), "the judge must be in the registry")
+				return
+			}
+			requireWeightRefusal(t, err, "weight-judge", tt.wantShown)
+			assert.Equal(t, 0, registry.Count(), "a refused judge must not be in the registry")
+		})
+	}
 }
 
 func TestRegistry_Unregister(t *testing.T) {

@@ -298,7 +298,7 @@ graph TD
 - Multi-dimensional scoring (quality, safety, performance, cost)
 - Hawk verdict export for analysis (Phase 9)
 - DSPy integration for judge optimization
-- ⚠️ Test coverage: build errors in `pkg/evals/judges/` (requires `hawk` build tag; `judges/llm` subpackage at 86.2%)
+- Tests: the orchestrator, aggregator, registry and retry code of `pkg/evals/judges/` is behind the `hawk` build tag. Its tests compile and run in CI with `-tags fts5,hawk` (`just test-hawk`); before December 2026 they did not compile. Coverage of that package is not measured here (`judges/llm` subpackage at 86.2%)
 
 **See**: [Judge System](judge-system.md)
 
