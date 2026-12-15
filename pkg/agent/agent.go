@@ -451,7 +451,23 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 		store := a.graphMemoryStore
 		agentName := a.graphMemoryKey()
 		a.skillOrchestrator.SetOnSkillEviction(func(sessionID string, skill *skills.Skill, activeFor time.Duration) {
+			// Graph memory is per user: touch the memories of the user whose
+			// session evicted the skill, never another user's. A session this
+			// agent no longer has can't be attributed, so nothing is touched.
+			// (One orchestrator shared by several agents keeps only the last
+			// agent's callback, so a session of another agent lands here too.)
+			sess, ok := a.GetSession(sessionID)
+			if !ok || sess == nil {
+				zap.L().Debug("eviction salience boost skipped: session not found on this agent",
+					zap.String("agent", agentName),
+					zap.String("session_id", sessionID),
+					zap.String("skill", skill.Name))
+				return
+			}
 			ctx := context.Background()
+			if sess.UserID != "" {
+				ctx = types.ContextWithUserID(ctx, sess.UserID)
+			}
 
 			// Build search query from skill name + first 3 keywords.
 			query := skill.Name

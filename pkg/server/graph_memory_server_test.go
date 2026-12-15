@@ -691,3 +691,31 @@ func TestGraphMemoryServer_GetGraphStats(t *testing.T) {
 	assert.Equal(t, int32(1), resp.Stats.MemoryCount)
 	assert.Equal(t, int32(1), resp.Stats.ActiveMemoryCount)
 }
+
+// notFoundStore reports every memory ID as one the caller cannot see, the way
+// the stores do for another user's memory (memory.ErrNotFound, wrapped).
+type notFoundStore struct{ *mockGraphMemoryStore }
+
+func (notFoundStore) Forget(context.Context, string) error {
+	return fmt.Errorf("forget memory: %w", memory.ErrNotFound)
+}
+
+func (notFoundStore) Supersede(context.Context, string, *memory.Memory) (*memory.Memory, error) {
+	return nil, fmt.Errorf("supersede memory: %w", memory.ErrNotFound)
+}
+
+func TestGraphMemoryServer_ForgetSupersede_NotFound(t *testing.T) {
+	base := newMockGraphMemoryStore()
+	srv := NewGraphMemoryServer(notFoundStore{base}, zap.NewNop())
+	ctx := context.Background()
+
+	_, err := srv.Forget(ctx, &loomv1.ForgetRequest{AgentId: "agent-1", MemoryId: "someone-elses"})
+	assert.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+
+	// Supersede reads the old memory first; seed one so the store's own
+	// Supersede is what reports not found.
+	remembered, err := srv.Remember(ctx, &loomv1.RememberRequest{AgentId: "agent-1", Content: "fact", MemoryType: "fact"})
+	require.NoError(t, err)
+	_, err = srv.Supersede(ctx, &loomv1.SupersedeRequest{AgentId: "agent-1", OldMemoryId: remembered.Memory.Id, NewContent: "changed"})
+	assert.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+}

@@ -118,7 +118,12 @@ func graphKeyToolCall(t *testing.T, a *Agent, params map[string]interface{}) str
 // graphKeySeed writes a "fraud" entity and a memory linked to it under agentID.
 func graphKeySeed(t *testing.T, store memory.GraphMemoryStore, agentID string) (*memory.Entity, *memory.Memory) {
 	t.Helper()
-	ctx := context.Background()
+	return graphKeySeedAs(t, context.Background(), store, agentID)
+}
+
+// graphKeySeedAs is graphKeySeed for the user in ctx.
+func graphKeySeedAs(t *testing.T, ctx context.Context, store memory.GraphMemoryStore, agentID string) (*memory.Entity, *memory.Memory) {
+	t.Helper()
 	ent, err := store.CreateEntity(ctx, &memory.Entity{AgentID: agentID, Name: "fraud", EntityType: "concept"})
 	require.NoError(t, err)
 	mem, err := store.Remember(ctx, &memory.Memory{
@@ -297,13 +302,14 @@ func TestGraphMemory_SkillEvictionUsesKey(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Name = "old"
 	cfg.GraphMemoryAgentID = "u1"
-	_ = NewAgent(&mockBackend{}, &searchQueryLLM{content: "x"},
+	ag := NewAgent(&mockBackend{}, &searchQueryLLM{content: "x"},
 		WithConfig(cfg), WithSkillOrchestrator(orch),
 		WithGraphMemoryStore(store, &loomv1.GraphMemoryConfig{Enabled: true}))
 
 	before, err := store.GetMemory(ctx, "u1", mem.ID)
 	require.NoError(t, err)
 
+	ag.CreateSession(ctx, "s", "")
 	orch.ActivateSkill("s", &skills.Skill{Name: "fraud"}, "test", "", 0.1)
 	orch.ActivateSkill("s", &skills.Skill{Name: "other"}, "test", "", 0.9) // evicts "fraud"
 
@@ -311,6 +317,40 @@ func TestGraphMemory_SkillEvictionUsesKey(t *testing.T) {
 		after, err := store.GetMemory(ctx, "u1", mem.ID)
 		return err == nil && after.AccessCount > before.AccessCount
 	}, 3*time.Second, 20*time.Millisecond, "eviction must touch memories keyed by the ID")
+}
+
+// Graph memory is per user: a skill evicted in alice's session touches
+// alice's memories and leaves the same agent's default-user memories alone.
+func TestGraphMemory_SkillEvictionTouchesTheSessionsUser(t *testing.T) {
+	store := newTestGraphMemoryStore(t)
+	alice := types.ContextWithUserID(context.Background(), "alice")
+	_, aliceMem := graphKeySeedAs(t, alice, store, "u1")
+	_, defaultMem := graphKeySeed(t, store, "u1")
+
+	orch := skills.NewOrchestrator(skills.NewLibrary(), skills.WithMaxConcurrentSkills(1))
+	cfg := DefaultConfig()
+	cfg.Name = "old"
+	cfg.GraphMemoryAgentID = "u1"
+	ag := NewAgent(&mockBackend{}, &searchQueryLLM{content: "x"},
+		WithConfig(cfg), WithSkillOrchestrator(orch),
+		WithGraphMemoryStore(store, &loomv1.GraphMemoryConfig{Enabled: true}))
+
+	aliceBefore, err := store.GetMemory(alice, "u1", aliceMem.ID)
+	require.NoError(t, err)
+	defaultBefore, err := store.GetMemory(context.Background(), "u1", defaultMem.ID)
+	require.NoError(t, err)
+
+	ag.CreateSession(alice, "alice-session", "")
+	orch.ActivateSkill("alice-session", &skills.Skill{Name: "fraud"}, "test", "", 0.1)
+	orch.ActivateSkill("alice-session", &skills.Skill{Name: "other"}, "test", "", 0.9) // evicts "fraud"
+
+	require.Eventually(t, func() bool {
+		after, err := store.GetMemory(alice, "u1", aliceMem.ID)
+		return err == nil && after.AccessCount > aliceBefore.AccessCount
+	}, 3*time.Second, 20*time.Millisecond, "eviction must touch the session user's memories")
+	defaultAfter, err := store.GetMemory(context.Background(), "u1", defaultMem.ID)
+	require.NoError(t, err)
+	assert.Equal(t, defaultBefore.AccessCount, defaultAfter.AccessCount, "another user's memories are not touched")
 }
 
 func TestWithGraphMemoryAgentID(t *testing.T) {
