@@ -113,6 +113,12 @@ type Memory struct {
 	// protectedRecentTurns is K (HLD §5.1), forwarded to each SegmentedMemory.
 	protectedRecentTurns int
 
+	// messageLabeler / labelJoin are forwarded to each SegmentedMemory
+	// (WithMessageLabeler / WithLabelJoin): per-message labels at the arrival
+	// and replay seams, and the join a fold's summary applies to the replaced
+	// messages' labels.
+	messageLabeler func(*Message) map[string]string
+	labelJoin      func(a, b map[string]string) map[string]string
 	// ownerMaxContextTokens and ownerReservedOutputTokens are the limits the
 	// Memory's owner set through SetContextLimits (NewAgent applies the agent
 	// Config's limits through it too). maxContextTokens and
@@ -632,6 +638,8 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 	ctxDebug := m.ctxDebug
 	skillDeactivation := m.skillDeactivation
 	protectedTurns := m.protectedRecentTurns
+	messageLabeler := m.messageLabeler
+	labelJoin := m.labelJoin
 	gen := m.modelGen
 	m.mu.RUnlock()
 
@@ -799,6 +807,12 @@ func (m *Memory) getOrCreate(ctx context.Context, sessionID, agentID, parentSess
 	segMem.SetSkillDeactivationHook(skillDeactivation)
 	if protectedTurns > 0 {
 		segMem.SetProtectedRecentTurns(protectedTurns)
+	}
+	if messageLabeler != nil {
+		segMem.SetMessageLabeler(messageLabeler)
+	}
+	if labelJoin != nil {
+		segMem.SetLabelJoin(labelJoin)
 	}
 
 	session := &Session{
@@ -1021,12 +1035,14 @@ func dropFoldedCalls(ctx context.Context, store SessionStorage, sessionID string
 }
 
 // loadSummary installs the newest 'fold' summary version from the snapshot
-// table (HLD §4.6, §8).
+// table (HLD §4.6, §8): rows are {"n","text","labels"} JSON under
+// snapshot_type='fold'; the renderer reads max(n). Snapshots written before
+// the labels key existed unmarshal with a nil Labels — the pre-labels load.
 func (m *Memory) loadSummary(ctx context.Context, store SessionStorage, sessionID string, segMem *SegmentedMemory) {
 	if store == nil || segMem == nil {
 		return
 	}
-	n, text, err := newestFold(ctx, store, sessionID)
+	n, text, labels, err := newestFold(ctx, store, sessionID)
 	if err != nil {
 		m.logger.Warn("Failed to load summary versions",
 			zap.String("session_id", sessionID),
@@ -1034,32 +1050,35 @@ func (m *Memory) loadSummary(ctx context.Context, store SessionStorage, sessionI
 		return
 	}
 	if n > 0 {
-		segMem.setSummary(n, text)
+		segMem.setSummary(n, text, labels)
 	}
 }
 
-// newestFold is a session's newest summary version: rows are {"n","text"}
+// newestFold is a session's newest summary version: rows are {"n","text","labels"}
 // JSON under snapshot_type='fold', and the newest is max(n). n is 0 when the
-// session never folded.
-func newestFold(ctx context.Context, store SessionStorage, sessionID string) (int, string, error) {
+// session never folded. Snapshots written before the labels key existed
+// unmarshal with a nil Labels — the pre-labels load.
+func newestFold(ctx context.Context, store SessionStorage, sessionID string) (int, string, map[string]string, error) {
 	snapshots, err := store.LoadMemorySnapshots(ctx, sessionID, "fold", 0)
 	if err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
 	bestN, bestText := 0, ""
+	var bestLabels map[string]string
 	for _, snap := range snapshots {
 		var v struct {
-			N    int    `json:"n"`
-			Text string `json:"text"`
+			N      int               `json:"n"`
+			Text   string            `json:"text"`
+			Labels map[string]string `json:"labels"`
 		}
 		if err := json.Unmarshal([]byte(snap.Content), &v); err != nil {
 			continue
 		}
 		if v.N > bestN {
-			bestN, bestText = v.N, v.Text
+			bestN, bestText, bestLabels = v.N, v.Text, v.Labels
 		}
 	}
-	return bestN, bestText, nil
+	return bestN, bestText, bestLabels, nil
 }
 
 // SetProtectedRecentTurns configures K (config ProtectedRecentTurns) — the
@@ -1089,6 +1108,35 @@ func (m *Memory) SetSkillDeactivationHook(fn func(sessionID, skillName string)) 
 	for _, session := range m.sessions {
 		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
 			segMem.SetSkillDeactivationHook(fn)
+		}
+	}
+}
+
+// SetMessageLabeler wires the per-message labeler (WithMessageLabeler) into
+// every session's memory (existing and future): fn runs where a message
+// enters L1 — arrival or the restore replay — and its result is stored on
+// the message.
+func (m *Memory) SetMessageLabeler(fn func(*Message) map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.messageLabeler = fn
+	for _, session := range m.sessions {
+		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
+			segMem.SetMessageLabeler(fn)
+		}
+	}
+}
+
+// SetLabelJoin wires the join a fold's summary applies to the replaced
+// messages' labels (WithLabelJoin) into every session's memory (existing and
+// future). Nil restores the default join.
+func (m *Memory) SetLabelJoin(fn func(a, b map[string]string) map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.labelJoin = fn
+	for _, session := range m.sessions {
+		if segMem, ok := session.SegmentedMem.(*SegmentedMemory); ok && segMem != nil {
+			segMem.SetLabelJoin(fn)
 		}
 	}
 }
@@ -1160,6 +1208,12 @@ func (m *Memory) ensureSessionMemory(session *Session, sessionID string,
 		segMem.SetSkillDeactivationHook(m.skillDeactivation)
 		if m.protectedRecentTurns > 0 {
 			segMem.SetProtectedRecentTurns(m.protectedRecentTurns)
+		}
+		if m.messageLabeler != nil {
+			segMem.SetMessageLabeler(m.messageLabeler)
+		}
+		if m.labelJoin != nil {
+			segMem.SetLabelJoin(m.labelJoin)
 		}
 	}
 }

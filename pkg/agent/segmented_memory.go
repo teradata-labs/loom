@@ -18,6 +18,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -194,6 +195,17 @@ type SegmentedMemory struct {
 	// skillDeactivation is the skills orchestrator's deactivation path, called
 	// when fold flags a region containing a manage_skills load pair.
 	skillDeactivation func(sessionID, skillName string)
+
+	// messageLabeler runs when a message enters L1 — arrival (AddMessage) or
+	// restore (ReplayMessages) — and a clone of its result is stored on the
+	// message (WithMessageLabeler), so the labeler cannot reach live state
+	// after the call. Label values are opaque.
+	messageLabeler func(*Message) map[string]string
+
+	// labelJoin joins the labels of the messages a fold's summary replaces,
+	// applied pairwise in context order (WithLabelJoin). Nil uses
+	// defaultLabelJoin.
+	labelJoin func(a, b map[string]string) map[string]string
 
 	// Observability
 	tracer observability.Tracer
@@ -427,12 +439,24 @@ func (sm *SegmentedMemory) currentTurnLocked() int64 {
 }
 
 // AddMessage appends a message to L1 (HLD §1: arrival appends — nothing is
-// examined, sized, flagged, or transformed at arrival). The incremental token
-// caches are updated for reporting only; no mechanism here acts on them.
+// examined, sized, flagged, or transformed at arrival). The one arrival hook
+// is the labeler (WithMessageLabeler): it runs once, here, where the message
+// enters the context, and its result rides the stored row into every later
+// compile. The incremental token caches are updated for reporting only; no
+// mechanism here acts on them.
 func (sm *SegmentedMemory) AddMessage(ctx context.Context, msg Message) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
+	if sm.messageLabeler != nil && msg.Labels == nil {
+		// Cloned: the labeler may hold onto the map it returns, and the row's
+		// labels are live state it must not reach after the call.
+		msg.Labels = maps.Clone(sm.messageLabeler(&msg))
+	} else if msg.Labels != nil {
+		// Cloned too: a caller-supplied map stays the caller's, so a later
+		// mutation of it cannot reach live state or the next fold's summary.
+		msg.Labels = maps.Clone(msg.Labels)
+	}
 	sm.recordThinkingPrefixLocked(&msg)
 	sm.contextMessages = append(sm.contextMessages, msg)
 	sm.arrivals++
@@ -557,7 +581,13 @@ func (sm *SegmentedMemory) adjustCompressionBoundary(toCompressCount int) int {
 // ReplayMessages bulk-loads rows into L1 (reload, HLD §8): a pure append of
 // rows already filtered folded=false by the store read. T = max(Turn) over the
 // read rows — nothing else to restore; live and restored are the same read of
-// the same rows.
+// the same rows. The labeler runs on each row as it re-enters the context;
+// the restored session carries the same labels for a labeler reading only
+// Role, Content, ToolCalls and ToolUseID — TaskID, SessionContext and
+// sub-second Timestamp differ between the live row and the restored one (and
+// between stores). The rows' labels are in-memory only and do not ride the
+// store. The caller's slice is consumed: memory.go's
+// restore path hands over a dedicated copy.
 func (sm *SegmentedMemory) ReplayMessages(ctx context.Context, messages []Message) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -566,6 +596,17 @@ func (sm *SegmentedMemory) ReplayMessages(ctx context.Context, messages []Messag
 		return
 	}
 
+	for i := range messages {
+		if messages[i].Labels != nil {
+			// Cloned: a caller-supplied map stays the caller's, so a later
+			// mutation of it cannot reach live state or the next fold.
+			messages[i].Labels = maps.Clone(messages[i].Labels)
+		} else if sm.messageLabeler != nil {
+			// Cloned: the labeler may hold onto the map it returns, and the
+			// row's labels are live state it must not reach after the call.
+			messages[i].Labels = maps.Clone(sm.messageLabeler(&messages[i]))
+		}
+	}
 	sm.contextMessages = append(sm.contextMessages, messages...)
 	sm.arrivals += uint64(len(messages))
 	sm.l1Dirty = true
