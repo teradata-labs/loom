@@ -390,6 +390,7 @@ func (a *MCPToolAdapter) Execute(ctx context.Context, params map[string]interfac
 	// offload, the persist-time row bound and the retrieval page bound are the
 	// only size logic, so no second bound may cut the payload upstream here.
 	data := convertMCPContent(mcpResult.Content)
+	images := attachMCPImages(data, mcpResult.Content)
 
 	// Session-handle lifecycle (issue #345): collect minted handles for
 	// end-of-conversation auto-release; drop ones the agent released itself.
@@ -419,6 +420,7 @@ func (a *MCPToolAdapter) Execute(ctx context.Context, params map[string]interfac
 		Data:            data,
 		ExecutionTimeMs: executionTime,
 		Metadata:        metadata,
+		Images:          images,
 	}
 	// Success-path long-running-job marker (protocol.MetaAwaitResource): the
 	// server says this result's real outcome is the named resource's terminal
@@ -518,6 +520,32 @@ func convertMCPContent(content []protocol.Content) interface{} {
 	}
 
 	return results
+}
+
+// attachMCPImages moves the image items of a multi-item result (the shape
+// convertMCPContent makes) out of the text and onto the result as images, so
+// the model sees the picture instead of reading its base64. An item it moves
+// keeps its type and mimeType and gains "attached": true in place of "data".
+// An image that cannot be sent (shuttle.CheckImage) stays as it was.
+func attachMCPImages(data interface{}, content []protocol.Content) []shuttle.Image {
+	items, ok := data.([]map[string]interface{})
+	if !ok || len(items) != len(content) {
+		return nil
+	}
+	var images []shuttle.Image
+	for i, c := range content {
+		if c.Type != "image" || len(images) == shuttle.MaxImagesPerResult {
+			continue
+		}
+		img := shuttle.Image{MediaType: c.MimeType, Data: c.Data}
+		if shuttle.CheckImage(img) != nil {
+			continue
+		}
+		delete(items[i], "data")
+		items[i]["attached"] = true
+		images = append(images, img)
+	}
+	return images
 }
 
 // AdaptMCPTools converts all tools from an MCP client to shuttle.Tool instances

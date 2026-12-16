@@ -466,7 +466,20 @@ func convertMessages(messages []llmtypes.Message, declared map[string]string) []
 	// uses.
 	var emptyIDCalls llm.EmptyIDCalls
 
+	// Images a tool returned go in a user content right after the run of
+	// function responses they belong to, so the responses stay together.
+	var pendingImages []Part
+	flushImages := func() {
+		if len(pendingImages) > 0 {
+			contents = append(contents, Content{Role: "user", Parts: pendingImages})
+			pendingImages = nil
+		}
+	}
+
 	for _, msg := range messages {
+		if msg.Role != "tool" {
+			flushImages()
+		}
 		switch msg.Role {
 		case "system":
 			// Gemini doesn't have a system role, prepend as user message
@@ -605,10 +618,28 @@ func convertMessages(messages []llmtypes.Message, declared map[string]string) []
 					},
 				},
 			})
+			pendingImages = append(pendingImages, toolImageParts(msg)...)
 		}
 	}
+	flushImages()
 
 	return contents
+}
+
+// toolImageParts are the base64 images a tool returned (on a tool row
+// ContentBlocks hold the images only) as inline data parts, after a line
+// naming the call.
+func toolImageParts(msg llmtypes.Message) []Part {
+	var parts []Part
+	for _, b := range msg.ContentBlocks {
+		if b.Type == "image" && b.Image != nil && b.Image.Source.Type == "base64" {
+			parts = append(parts, Part{InlineData: &InlineData{MimeType: b.Image.Source.MediaType, Data: b.Image.Source.Data}})
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return append([]Part{{Text: "Images returned by tool call " + msg.ToolUseID + ":"}}, parts...)
 }
 
 func (c *Client) convertTools(ctx context.Context, tools []shuttle.Tool, nameMap map[string]string) ([]FunctionDeclaration, error) {

@@ -540,7 +540,7 @@ func (c *SDKClient) convertMessagesToSDK(messages []llmtypes.Message) ([]anthrop
 			// and a following user text sidecar (e.g. manage_skills's skill
 			// body) share one wire user message with mixed content blocks.
 			sdkMessages = appendUserOrCoalesceSDK(sdkMessages, []anthropic.ContentBlockParamUnion{
-				anthropic.NewToolResultBlock(msg.ToolUseID, msg.Content, false),
+				sdkToolResultBlock(msg),
 			})
 		}
 		// Prompt-cache breakpoint the compile flagged (§ prompt caching). ROM and
@@ -969,3 +969,25 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 // Ensure SDKClient implements both LLMProvider and StreamingLLMProvider interfaces
 var _ llmtypes.LLMProvider = (*SDKClient)(nil)
 var _ llmtypes.StreamingLLMProvider = (*SDKClient)(nil)
+
+// sdkToolResultBlock is a tool row as a tool_result block: its text, then any
+// images the tool returned (on a tool row ContentBlocks hold the images only).
+func sdkToolResultBlock(msg llmtypes.Message) anthropic.ContentBlockParamUnion {
+	block := anthropic.NewToolResultBlock(msg.ToolUseID, msg.Content, false)
+	for _, b := range msg.ContentBlocks {
+		if b.Type != "image" || b.Image == nil || b.Image.Source.Type != "base64" {
+			continue
+		}
+		block.OfToolResult.Content = append(block.OfToolResult.Content, anthropic.ToolResultBlockParamContentUnion{
+			OfImage: &anthropic.ImageBlockParam{
+				Source: anthropic.ImageBlockParamSourceUnion{
+					OfBase64: &anthropic.Base64ImageSourceParam{
+						Data:      b.Image.Source.Data,
+						MediaType: anthropic.Base64ImageSourceMediaType(b.Image.Source.MediaType),
+					},
+				},
+			},
+		})
+	}
+	return block
+}

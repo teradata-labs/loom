@@ -15,9 +15,11 @@ package bedrock
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
@@ -25,6 +27,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	loomtypes "github.com/teradata-labs/loom/pkg/types"
 )
 
 // ChatStream is DISABLED due to bugs with document.NewLazyDocument causing empty tool inputs.
@@ -84,19 +87,8 @@ func (c *Client) convertMessagesToConverse(messages []llmtypes.Message, nameMap 
 							})
 						}
 					case "image":
-						if block.Image != nil {
-							var imageSource bedrocktypes.ImageSource
-							if block.Image.Source.Type == "base64" {
-								imageSource = &bedrocktypes.ImageSourceMemberBytes{
-									Value: []byte(block.Image.Source.Data),
-								}
-							}
-							contentBlocks = append(contentBlocks, &bedrocktypes.ContentBlockMemberImage{
-								Value: bedrocktypes.ImageBlock{
-									Format: bedrocktypes.ImageFormat(block.Image.Source.MediaType),
-									Source: imageSource,
-								},
-							})
+						if img, ok := converseImage(block.Image); ok {
+							contentBlocks = append(contentBlocks, &bedrocktypes.ContentBlockMemberImage{Value: img})
 						}
 					}
 				}
@@ -183,9 +175,9 @@ func (c *Client) convertMessagesToConverse(messages []llmtypes.Message, nameMap 
 			pendingToolResults = append(pendingToolResults, &bedrocktypes.ContentBlockMemberToolResult{
 				Value: bedrocktypes.ToolResultBlock{
 					ToolUseId: aws.String(msg.ToolUseID),
-					Content: []bedrocktypes.ToolResultContentBlock{
+					Content: append([]bedrocktypes.ToolResultContentBlock{
 						toolResultContent,
-					},
+					}, converseToolImages(msg)...),
 				},
 			})
 		}
@@ -277,4 +269,36 @@ func (c *Client) convertToolsToConverse(ctx context.Context, tools []shuttle.Too
 	return &bedrocktypes.ToolConfiguration{
 		Tools: converseTools,
 	}, nil
+}
+
+// converseImage is an agent image as a Converse image block. Converse takes
+// the raw bytes (the SDK encodes them) and the format without the "image/"
+// prefix ("png", "jpeg", "gif", "webp"); a URL source or bad base64 is skipped.
+func converseImage(img *loomtypes.ImageContent) (bedrocktypes.ImageBlock, bool) {
+	if img == nil || img.Source.Type != "base64" {
+		return bedrocktypes.ImageBlock{}, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(img.Source.Data)
+	if err != nil {
+		return bedrocktypes.ImageBlock{}, false
+	}
+	return bedrocktypes.ImageBlock{
+		Format: bedrocktypes.ImageFormat(strings.TrimPrefix(strings.ToLower(img.Source.MediaType), "image/")),
+		Source: &bedrocktypes.ImageSourceMemberBytes{Value: raw},
+	}, true
+}
+
+// converseToolImages are the images a tool returned, as tool result content
+// (on a tool row ContentBlocks hold the images only).
+func converseToolImages(msg llmtypes.Message) []bedrocktypes.ToolResultContentBlock {
+	var out []bedrocktypes.ToolResultContentBlock
+	for _, b := range msg.ContentBlocks {
+		if b.Type != "image" {
+			continue
+		}
+		if img, ok := converseImage(b.Image); ok {
+			out = append(out, &bedrocktypes.ToolResultContentBlockMemberImage{Value: img})
+		}
+	}
+	return out
 }

@@ -94,6 +94,10 @@ type Result struct {
 	// content. Honored only when the agent has a ResourceAwaitHandler wired
 	// (agent.WithResourceAwait); otherwise the result passes through as-is.
 	AwaitResource *AwaitResource
+
+	// Images are pictures for the model to see with this result (see Image).
+	// Not persisted: json:"-" keeps them out of the stored tool_result.
+	Images []Image `json:"-"`
 }
 
 // AwaitResource names the resource whose next terminal update carries the

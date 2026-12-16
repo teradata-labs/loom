@@ -614,13 +614,14 @@ func (c *Client) convertMessages(messages []llmtypes.Message, native bool) []oll
 					Content:    msg.Content,
 					ToolName:   name,
 					ToolCallID: issuedToolCallID(msg.ToolUseID),
+					Images:     toolImages(msg),
 				})
 			} else {
 				// Fallback path: tool_result inlined as a user message. Route
 				// through the coalesce helper so a following user-role sidecar
 				// (e.g. manage_skills's skill body) folds into the same
 				// message instead of producing consecutive user messages.
-				apiMessages = appendUserOrCoalesceOllama(apiMessages, fmt.Sprintf("Tool result: %s", msg.Content), nil)
+				apiMessages = appendUserOrCoalesceOllama(apiMessages, fmt.Sprintf("Tool result: %s", msg.Content), toolImages(msg))
 			}
 		}
 	}
@@ -1037,3 +1038,15 @@ var _ llmtypes.LLMProvider = (*Client)(nil)
 
 // Ensure Client implements StreamingLLMProvider interface.
 var _ llmtypes.StreamingLLMProvider = (*Client)(nil)
+
+// toolImages are the base64 images a tool returned (on a tool row
+// ContentBlocks hold the images only), in Ollama's images field.
+func toolImages(msg llmtypes.Message) []string {
+	var images []string
+	for _, b := range msg.ContentBlocks {
+		if b.Type == "image" && b.Image != nil && b.Image.Source.Type == "base64" {
+			images = append(images, b.Image.Source.Data)
+		}
+	}
+	return images
+}

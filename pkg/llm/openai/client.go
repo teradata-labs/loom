@@ -600,7 +600,23 @@ func (c *Client) convertMessages(messages []llmtypes.Message) []ChatMessage {
 		}
 	}
 
+	// Chat-completions tool messages carry text only, so images a tool
+	// returned go in a user message right after the run of tool messages they
+	// belong to (a user message between two tool messages would split the
+	// assistant's tool calls from their results).
+	var pendingImages []map[string]interface{}
+	flushImages := func() {
+		if len(pendingImages) == 0 {
+			return
+		}
+		apiMessages = append(apiMessages, ChatMessage{Role: "user", Content: pendingImages})
+		pendingImages = nil
+	}
+
 	for i, msg := range messages {
+		if msg.Role != "tool" {
+			flushImages()
+		}
 		switch msg.Role {
 		case "system":
 			// System messages always use plain text
@@ -749,8 +765,10 @@ func (c *Client) convertMessages(messages []llmtypes.Message) []ChatMessage {
 				Content:    msg.Content,
 				ToolCallID: msg.ToolUseID,
 			})
+			pendingImages = append(pendingImages, toolImageParts(msg)...)
 		}
 	}
+	flushImages()
 
 	// Prompt-cache breakpoints: the compile marks the "perfect place" (ROM,
 	// summary, last message before any current-turn offload stub). Each maps 1:1
@@ -1780,3 +1798,34 @@ var _ llmtypes.LLMProvider = (*Client)(nil)
 
 // Ensure Client implements StreamingLLMProvider interface.
 var _ llmtypes.StreamingLLMProvider = (*Client)(nil)
+
+// toolImageParts are the images a tool returned (on a tool row ContentBlocks
+// hold the images only) as user-message content parts: a line naming the
+// call, then each image as a data URL.
+func toolImageParts(msg llmtypes.Message) []map[string]interface{} {
+	var parts []map[string]interface{}
+	for _, b := range msg.ContentBlocks {
+		if b.Type != "image" || b.Image == nil {
+			continue
+		}
+		url := b.Image.Source.URL
+		if b.Image.Source.Type == "base64" {
+			url = fmt.Sprintf("data:%s;base64,%s", b.Image.Source.MediaType, b.Image.Source.Data)
+		}
+		if url == "" {
+			continue
+		}
+		parts = append(parts, map[string]interface{}{
+			"type":      "image_url",
+			"image_url": map[string]interface{}{"url": url},
+		})
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	label := map[string]interface{}{
+		"type": "text",
+		"text": fmt.Sprintf("Images returned by tool call %s:", msg.ToolUseID),
+	}
+	return append([]map[string]interface{}{label}, parts...)
+}

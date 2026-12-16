@@ -1742,12 +1742,12 @@ func (a *Agent) synthesizeParkedResult(ctx Context, sess *Session, call ToolCall
 			zap.String("tool", call.Name),
 			zap.Error(persistErr))
 	}
-	a.appendMessage(ctx, sess, Message{
+	a.appendMessage(ctx, sess, withToolImages(Message{
 		Role:       "tool",
 		Content:    a.formatToolResult(ctx, sess.ID, call.Name, res, nil),
 		ToolUseID:  call.ID,
 		ToolResult: res,
 		AgentID:    a.GetID(),
 		Timestamp:  time.Now(),
-	}, false)
+	}, res), false)
 }

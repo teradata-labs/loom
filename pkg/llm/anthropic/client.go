@@ -597,9 +597,10 @@ func (c *Client) convertMessages(messages []llmtypes.Message) ([]TextBlockParam,
 			// skill body) ride in one wire message with mixed content blocks.
 			apiMessages = appendUserOrCoalesce(apiMessages, []ContentBlock{
 				{
-					Type:      "tool_result",
-					ToolUseID: msg.ToolUseID,
-					Content:   msg.Content,
+					Type:         "tool_result",
+					ToolUseID:    msg.ToolUseID,
+					Content:      msg.Content,
+					ContentParts: toolResultParts(msg),
 				},
 			})
 		}
@@ -1264,3 +1265,31 @@ var _ llmtypes.LLMProvider = (*Client)(nil)
 
 // Ensure Client implements StreamingLLMProvider interface.
 var _ llmtypes.StreamingLLMProvider = (*Client)(nil)
+
+// toolResultParts is a tool row's content as blocks when the tool returned
+// images (on a tool row ContentBlocks hold the images; the text is Content):
+// the text, then each image. Nil when there are no images, so the result
+// goes as a plain string as before.
+func toolResultParts(msg llmtypes.Message) []ContentBlock {
+	var images []ContentBlock
+	for _, b := range msg.ContentBlocks {
+		if b.Type == "image" && b.Image != nil {
+			images = append(images, ContentBlock{
+				Type: "image",
+				Source: &ImageSource{
+					Type:      b.Image.Source.Type,
+					MediaType: b.Image.Source.MediaType,
+					Data:      b.Image.Source.Data,
+					URL:       b.Image.Source.URL,
+				},
+			})
+		}
+	}
+	if len(images) == 0 {
+		return nil
+	}
+	if msg.Content == "" {
+		return images
+	}
+	return append([]ContentBlock{{Type: "text", Text: msg.Content}}, images...)
+}

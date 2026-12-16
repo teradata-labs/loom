@@ -4173,14 +4173,14 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 	// Deduplication: compute canonical key from tool name + sorted JSON input
 	dedupKey := toolCall.Name + "|" + canonicalJSON(toolCall.Input)
 	if cachedResult, ok := st.turnDedup[dedupKey]; ok {
-		a.appendMessage(ctx, session, Message{
+		a.appendMessage(ctx, session, withToolImages(Message{
 			Role:       "tool",
 			Content:    a.formatToolResult(ctx, session.ID, toolCall.Name, cachedResult, nil) + "\n(deduplicated — reused result from identical call in this turn)",
 			ToolUseID:  toolCall.ID,
 			ToolResult: cachedResult,
 			AgentID:    a.GetID(),
 			Timestamp:  time.Now(),
-		}, false)
+		}, cachedResult), false)
 		*st.allToolExecutions = append(*st.allToolExecutions, ToolExecution{
 			ToolName: toolCall.Name,
 			Input:    toolCall.Input,
@@ -4498,14 +4498,14 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 	}
 
 	// Add tool result to conversation
-	if _, persisted := a.appendMessage(ctx, session, Message{
+	if _, persisted := a.appendMessage(ctx, session, withToolImages(Message{
 		Role:       "tool",
 		Content:    formattedResult,
 		ToolUseID:  toolCall.ID, // Store ID for Bedrock/Anthropic format conversion
 		ToolResult: result,
 		AgentID:    a.GetID(), // Track which agent executed this tool
 		Timestamp:  time.Now(),
-	}, false); !persisted {
+	}, result), false); !persisted {
 		st.rowNotPersisted = true
 	}
 

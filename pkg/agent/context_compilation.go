@@ -830,6 +830,13 @@ func (sm *SegmentedMemory) msgTokensLocked(tc *TokenCounter, m *Message) int {
 			n += tc.CountTokens(string(b))
 		}
 	}
+	for _, b := range m.ContentBlocks {
+		// Images (a user turn's, or a tool's on its tool row) count by size;
+		// their base64 is never tokenized as text.
+		if b.Type == "image" {
+			n += imageTokens(b.Image)
+		}
+	}
 	return n + msgFramingTokens
 }
 

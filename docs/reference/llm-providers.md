@@ -1192,3 +1192,10 @@ type StreamingLLMProvider interface {
 - [HuggingFace Integration](./llm-huggingface/) - Open-source models
 - [Agent Configuration](./agent-configuration/) - Agent YAML spec
 - [Observability Guide](../guides/integration/observability/) - Hawk integration
+
+## Images in Tool Results
+
+A tool can return images with its result (`shuttle.Result.Images`, and MCP
+`image` items). Anthropic, Bedrock, OpenAI (and clients built on it), Gemini and
+Ollama send them to the model as images; Azure OpenAI does not. See
+[Images in Tool Results](./tool-result-images/).

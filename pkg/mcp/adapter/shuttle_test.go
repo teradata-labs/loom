@@ -2029,3 +2029,23 @@ func TestExecute_NoAwaitMetaLeavesResultUnstamped(t *testing.T) {
 	assert.True(t, result.Success)
 	assert.Nil(t, result.AwaitResource)
 }
+
+// Image items move onto the result as images: the text keeps the item's type
+// and mimeType, without its base64.
+func TestAttachMCPImages(t *testing.T) {
+	content := []protocol.Content{
+		{Type: "text", Text: "Here is the chart"},
+		{Type: "image", Data: "aGVsbG8=", MimeType: "image/png"},
+		{Type: "image", Data: "aGVsbG8=", MimeType: "image/tiff"},
+	}
+	data := convertMCPContent(content)
+	images := attachMCPImages(data, content)
+
+	require.Len(t, images, 1)
+	assert.Equal(t, shuttle.Image{MediaType: "image/png", Data: "aGVsbG8="}, images[0])
+	items := data.([]map[string]interface{})
+	assert.Equal(t, map[string]interface{}{"type": "image", "mimeType": "image/png", "attached": true}, items[1])
+	assert.Equal(t, "aGVsbG8=", items[2]["data"], "an image that cannot be sent stays as it was")
+
+	assert.Nil(t, attachMCPImages("just text", []protocol.Content{{Type: "text", Text: "just text"}}))
+}
