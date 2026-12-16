@@ -1,0 +1,451 @@
+// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+package builtin
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/teradata-labs/loom/pkg/session"
+	"github.com/teradata-labs/loom/pkg/shuttle"
+)
+
+// anchorCall is one request the fake Anchor server received.
+type anchorCall struct {
+	Method string
+	Path   string
+	Query  string
+	APIKey string
+	Body   map[string]interface{}
+}
+
+// fakeAnchor records requests and answers like the Anchor REST API.
+type fakeAnchor struct {
+	mu       sync.Mutex
+	calls    []anchorCall
+	statusOf map[string]int // path -> forced status
+}
+
+func (f *fakeAnchor) handler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		call := anchorCall{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, APIKey: r.Header.Get("anchor-api-key")}
+		if len(raw) > 0 {
+			require.NoError(t, json.Unmarshal(raw, &call.Body))
+		}
+		f.mu.Lock()
+		f.calls = append(f.calls, call)
+		status := f.statusOf[r.URL.Path]
+		f.mu.Unlock()
+
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"Session not found"}}`))
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sessions":
+			_, _ = w.Write([]byte(`{"data":{"id":"anchor-123","cdp_url":"wss://cdp","live_view_url":"https://live.example/anchor-123"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sessions/anchor-123/screenshot":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("\x89PNG fake"))
+		case r.URL.Path == "/v1/tools/execute-code":
+			if strings.Contains(r.URL.RawQuery, "not-ready") {
+				_, _ = w.Write([]byte(`{"success":false,"message":"failed","error":"page is not ready"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"message":"ok","output":"{\"url\":\"https://example.com/\",\"title\":\"Example Domain\",\"text\":\"Example Domain\",\"truncated\":false}"}`))
+		case r.URL.Path == "/v1/tools/perform-web-task":
+			_, _ = w.Write([]byte(`{"data":{"result":{"title":"Example Domain"}}}`))
+		default:
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}
+	}
+}
+
+func (f *fakeAnchor) last() anchorCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[len(f.calls)-1]
+}
+
+func (f *fakeAnchor) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+// setupWebBrowse points the tool at a fake Anchor server and gives the test
+// its own Loom session ID, so tests never share browseSessions entries.
+func setupWebBrowse(t *testing.T) (*WebBrowseTool, *fakeAnchor, context.Context) {
+	fake := &fakeAnchor{statusOf: map[string]int{}}
+	server := httptest.NewServer(fake.handler(t))
+	t.Cleanup(server.Close)
+
+	t.Setenv(AnchorAPIKeyEnv, "test-key")
+	t.Setenv("LOOM_WEB_BROWSE_ANCHOR_ENDPOINT", server.URL)
+	t.Setenv("LOOM_DATA_DIR", t.TempDir())
+
+	loomSessionID := "sess-" + t.Name()
+	t.Cleanup(func() { forgetBrowseSession(loomSessionID) })
+	return NewWebBrowseTool(), fake, session.WithSessionID(context.Background(), loomSessionID)
+}
+
+func TestWebBrowseTool_NameAndSchema(t *testing.T) {
+	tool := NewWebBrowseTool()
+	assert.Equal(t, "web_browse", tool.Name())
+
+	schema := tool.InputSchema()
+	assert.Equal(t, []string{"action"}, schema.Required)
+	for _, a := range WebBrowseActions {
+		assert.Contains(t, schema.Properties["action"].Enum, a)
+	}
+	assert.False(t, shuttle.IsConcurrencySafe(tool), "steps on one browser depend on order")
+}
+
+func TestWebBrowseTool_MissingAPIKey(t *testing.T) {
+	ctx, _ := sessionCtx(t)
+	result, err := NewWebBrowseTool().Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+	assert.False(t, result.Success)
+	assert.Equal(t, "NO_PROVIDER", result.Error.Code)
+	assert.Contains(t, result.Error.Message, "anchorbrowser_api_key")
+}
+
+func TestWebBrowseTool_NoSession(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "navigate", "url": "https://example.com"})
+	require.NoError(t, err)
+	assert.False(t, result.Success)
+	assert.Equal(t, "NO_SESSION", result.Error.Code)
+
+	result, err = tool.Execute(ctx, map[string]interface{}{"action": "end"})
+	require.NoError(t, err)
+	assert.True(t, result.Success, "end without a session is a no-op")
+	assert.Equal(t, 0, fake.count())
+}
+
+func TestWebBrowseTool_SessionFlow(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+	require.True(t, result.Success, "%+v", result.Error)
+	assert.Equal(t, "https://live.example/anchor-123", result.Data.(map[string]interface{})["live_view_url"])
+	start := fake.last()
+	assert.Equal(t, "/v1/sessions", start.Path)
+	assert.Equal(t, "test-key", start.APIKey)
+	assert.Empty(t, start.Body, "default session sends an empty body")
+
+	steps := []struct {
+		params   map[string]interface{}
+		method   string
+		path     string
+		query    string
+		wantBody map[string]interface{}
+		code     string // page actions: expected Playwright code, sent to execute-code
+	}{
+		{
+			params:   map[string]interface{}{"action": "navigate", "url": "https://example.com"},
+			method:   http.MethodPost,
+			path:     "/v1/sessions/anchor-123/goto",
+			wantBody: map[string]interface{}{"url": "https://example.com"},
+		},
+		{
+			params: map[string]interface{}{"action": "click", "x": 100.0, "y": 200.0},
+			code:   "await page.mouse.click(100, 200); return true;",
+		},
+		{
+			params: map[string]interface{}{"action": "click", "selector": "#submit"},
+			code:   `await page.click("#submit", { timeout: 10000 }); return true;`,
+		},
+		{
+			params: map[string]interface{}{"action": "type", "text": "hello"},
+			code:   `await page.keyboard.type("hello"); return true;`,
+		},
+		{
+			params: map[string]interface{}{"action": "type", "selector": "input[name='custtel']", "text": "555-0100"},
+			code:   `await page.fill("input[name='custtel']", "555-0100", { timeout: 10000 }); return true;`,
+		},
+		{
+			params: map[string]interface{}{"action": "key", "keys": []interface{}{"Ctrl", "L"}},
+			code:   `await page.keyboard.press("Control+L"); return true;`,
+		},
+		{
+			params: map[string]interface{}{"action": "scroll", "x": 640.0, "y": 400.0, "delta_y": 300.0},
+			code:   "await page.mouse.move(640, 400); await page.mouse.wheel(0, 300); return true;",
+		},
+		{
+			params:   map[string]interface{}{"action": "task", "prompt": "Return the page title", "url": "https://example.com"},
+			method:   http.MethodPost,
+			path:     "/v1/tools/perform-web-task",
+			query:    "sessionId=anchor-123",
+			wantBody: map[string]interface{}{"prompt": "Return the page title", "url": "https://example.com"},
+		},
+		{
+			params: map[string]interface{}{"action": "end"},
+			method: http.MethodDelete,
+			path:   "/v1/sessions/anchor-123",
+		},
+	}
+	for _, step := range steps {
+		action := step.params["action"].(string)
+		result, err := tool.Execute(ctx, step.params)
+		require.NoError(t, err, action)
+		require.True(t, result.Success, "%s: %+v", action, result.Error)
+
+		if action != "end" {
+			assert.Equal(t, true, result.Data.(map[string]interface{})["session_open"], action)
+		}
+
+		got := fake.last()
+		if step.code != "" {
+			assert.Equal(t, "/v1/tools/execute-code", got.Path, action)
+			assert.Equal(t, "sessionId=anchor-123", got.Query, action)
+			assert.Equal(t, map[string]interface{}{"code": step.code}, got.Body, action)
+			continue
+		}
+		assert.Equal(t, step.method, got.Method, action)
+		assert.Equal(t, step.path, got.Path, action)
+		assert.Equal(t, step.query, got.Query, action)
+		assert.Equal(t, step.wantBody, got.Body, action)
+	}
+
+	result, err = tool.Execute(ctx, map[string]interface{}{"action": "navigate", "url": "https://example.com"})
+	require.NoError(t, err)
+	assert.Equal(t, "NO_SESSION", result.Error.Code, "end forgets the session")
+}
+
+func TestWebBrowseTool_TaskReturnsResult(t *testing.T) {
+	tool, _, ctx := setupWebBrowse(t)
+	_, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "task", "prompt": "Return the page title"})
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	resp := result.Data.(map[string]interface{})["response"].(map[string]interface{})
+	assert.Equal(t, map[string]interface{}{"title": "Example Domain"}, resp["result"])
+}
+
+func TestWebBrowseTool_StartOptions(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+
+	result, err := tool.Execute(ctx, map[string]interface{}{
+		"action":         "start",
+		"url":            "https://example.com",
+		"proxy_country":  "de",
+		"captcha_solver": true,
+		"extra_stealth":  true,
+	})
+	require.NoError(t, err)
+	require.True(t, result.Success)
+
+	assert.Equal(t, map[string]interface{}{
+		"session": map[string]interface{}{
+			"initial_url": "https://example.com",
+			"proxy":       map[string]interface{}{"active": true, "type": "anchor_proxy", "country_code": "de"},
+		},
+		"browser": map[string]interface{}{
+			"captcha_solver": map[string]interface{}{"active": true},
+			"extra_stealth":  map[string]interface{}{"active": true},
+		},
+	}, fake.last().Body)
+}
+
+func TestWebBrowseTool_StartTwice(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+
+	_, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+	assert.False(t, result.Success)
+	assert.Equal(t, "SESSION_EXISTS", result.Error.Code)
+	assert.Equal(t, 1, fake.count(), "second start does not open another billed session")
+}
+
+func TestWebBrowseTool_Screenshot(t *testing.T) {
+	tool, _, ctx := setupWebBrowse(t)
+	_, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "screenshot"})
+	require.NoError(t, err)
+	require.True(t, result.Success, "%+v", result.Error)
+
+	path := result.Data.(map[string]interface{})["path"].(string)
+	assert.Equal(t, filepath.Join(os.Getenv("LOOM_DATA_DIR"), "screenshots"), filepath.Dir(path))
+	png, err := os.ReadFile(path) // #nosec G304 -- path written by the tool under a test temp dir
+	require.NoError(t, err)
+	assert.Equal(t, []byte("\x89PNG fake"), png)
+}
+
+func TestWebBrowseTool_SessionEndedRemotely(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+	_, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+
+	fake.mu.Lock()
+	fake.statusOf["/v1/sessions/anchor-123/goto"] = http.StatusNotFound
+	fake.mu.Unlock()
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "navigate", "url": "https://example.com"})
+	require.NoError(t, err)
+	assert.Equal(t, "SESSION_ENDED", result.Error.Code)
+	_, open := lookupBrowseSession(session.SessionIDFromContext(ctx))
+	assert.False(t, open)
+}
+
+func TestWebBrowseTool_InvalidParams(t *testing.T) {
+	tool, _, ctx := setupWebBrowse(t)
+	_, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+
+	for _, params := range []map[string]interface{}{
+		{},
+		{"action": "navigate"},
+		{"action": "click"},
+		{"action": "type"},
+		{"action": "key"},
+		{"action": "scroll", "x": 1.0, "y": 1.0},
+		{"action": "task"},
+	} {
+		result, err := tool.Execute(ctx, params)
+		require.NoError(t, err)
+		assert.Equal(t, "INVALID_PARAMS", result.Error.Code, "%v", params)
+	}
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "fly"})
+	require.NoError(t, err)
+	assert.Equal(t, "INVALID_ACTION", result.Error.Code)
+}
+
+func TestWebBrowseCleanupHook_EndsBrowser(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+	loomSessionID := session.SessionIDFromContext(ctx)
+	hook := NewWebBrowseCleanupHook(nil, nil)
+
+	hook(context.Background(), loomSessionID)
+	assert.Equal(t, 0, fake.count(), "no browser, no request")
+
+	_, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+	hook(context.Background(), loomSessionID)
+
+	got := fake.last()
+	assert.Equal(t, http.MethodDelete, got.Method)
+	assert.Equal(t, "/v1/sessions/anchor-123", got.Path)
+	_, open := lookupBrowseSession(loomSessionID)
+	assert.False(t, open)
+}
+
+func TestWebBrowseTool_ConcurrentSessions(t *testing.T) {
+	tool, _, _ := setupWebBrowse(t)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := fmt.Sprintf("concurrent-%d", i)
+			defer forgetBrowseSession(id)
+			ctx := session.WithSessionID(context.Background(), id)
+			result, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+			assert.NoError(t, err)
+			assert.True(t, result.Success)
+			result, err = tool.Execute(ctx, map[string]interface{}{"action": "navigate", "url": "https://example.com"})
+			assert.NoError(t, err)
+			assert.True(t, result.Success)
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestWebBrowseTool_Content(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+	_, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "content", "max_chars": 500.0})
+	require.NoError(t, err)
+	require.True(t, result.Success, "%+v", result.Error)
+
+	data := result.Data.(map[string]interface{})
+	assert.Equal(t, "https://example.com/", data["url"])
+	assert.Equal(t, "Example Domain", data["title"])
+	assert.Equal(t, "Example Domain", data["text"])
+	assert.Equal(t, false, data["truncated"])
+	assert.Equal(t, true, data["session_open"])
+
+	got := fake.last()
+	assert.Equal(t, "/v1/tools/execute-code", got.Path)
+	assert.Equal(t, "sessionId=anchor-123", got.Query)
+	assert.Contains(t, got.Body["code"], "text.slice(0, 500)")
+	assert.Contains(t, got.Body["code"], `e.type === "password" ? ""`, "password values are never returned")
+	assert.Contains(t, got.Body["code"], fmt.Sprintf("})), %d);", MaxContentFields))
+}
+
+func TestWebBrowseTool_ContentDefaultsAndFailure(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+	_, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+
+	_, err = tool.Execute(ctx, map[string]interface{}{"action": "content"})
+	require.NoError(t, err)
+	assert.Contains(t, fake.last().Body["code"], fmt.Sprintf("text.slice(0, %d)", DefaultContentMaxChars))
+
+	storeBrowseSession(session.SessionIDFromContext(ctx), browseSession{provider: "anchor", id: "not-ready"})
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "content"})
+	require.NoError(t, err)
+	assert.False(t, result.Success)
+	assert.Equal(t, "PAGE_ACTION_FAILED", result.Error.Code)
+	assert.Contains(t, result.Error.Message, "page is not ready")
+}
+
+func TestWebBrowseTool_PageActionFailure(t *testing.T) {
+	tool, _, ctx := setupWebBrowse(t)
+	storeBrowseSession(session.SessionIDFromContext(ctx), browseSession{provider: "anchor", id: "not-ready"})
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "click", "selector": "#missing"})
+	require.NoError(t, err)
+	assert.False(t, result.Success)
+	assert.Equal(t, "PAGE_ACTION_FAILED", result.Error.Code)
+	assert.Contains(t, result.Error.Message, "page is not ready")
+}
+
+func TestJSStringEscapesInput(t *testing.T) {
+	assert.Equal(t, `"a\"); alert(1); (\""`, jsString(`a"); alert(1); ("`))
+	assert.Equal(t, `"line\nbreak \u2028"`, jsString("line\nbreak \u2028"))
+}
+
+func TestKeyCombo(t *testing.T) {
+	for _, tc := range []struct {
+		keys []string
+		want string
+	}{
+		{[]string{"Enter"}, "Enter"},
+		{[]string{"Ctrl", "L"}, "Control+L"},
+		{[]string{"cmd", "shift", "T"}, "Meta+Shift+T"},
+		{[]string{"Esc"}, "Escape"},
+		{[]string{"Down"}, "ArrowDown"},
+	} {
+		assert.Equal(t, tc.want, keyCombo(tc.keys), "%v", tc.keys)
+	}
+}
