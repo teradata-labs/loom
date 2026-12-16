@@ -12,7 +12,6 @@
 - [The web-browse Skill](#the-web-browse-skill)
 - [Configuration Reference](#configuration-reference)
 - [Troubleshooting](#troubleshooting)
-- [Anchor-Specific Features: Anchor's MCP Server](#anchor-specific-features-anchors-mcp-server)
 - [Limitations](#limitations)
 - [Next Steps](#next-steps)
 
@@ -36,7 +35,7 @@ The `web_browse` tool gives an agent a cloud browser. The agent drives it one st
 
 📋 Planned:
 - More providers
-- Identities (managed logins and sign-in links) in `web_browse`; for Anchor, see [Anchor-Specific Features](#anchor-specific-features-anchors-mcp-server)
+- Identities (managed logins and sign-in links) in `web_browse`
 - Async `task` runs with status polling
 - File downloads and uploads
 - Setting `<select>` dropdowns with `type`
@@ -247,15 +246,6 @@ An unknown `provider` stops `looms serve` at startup.
 | `BROWSE_FAILED` | The provider returned an error; the message includes its status and text | With Anchor, a 400 on `start` usually means captcha solving or stealth without `proxy_country`; a 402 means the account is out of credits |
 
 If `looms serve` stops while a browser is open, Loom does not end it; the provider's timeouts do. With Anchor, pages that return an HTTP error status (such as 404) cannot be opened with `navigate`.
-
-## Anchor-Specific Features: Anchor's MCP Server
-
-Anchor's identities (managed logins with sign-in links), saved tasks and verified site actions are not part of `web_browse`. Anchor exposes them through its hosted MCP server (`https://api.anchorbrowser.io/v1/mcp`), with [Anchor's own skill](https://github.com/anchorbrowser/skills) written for those tools. ⚠️ Partial: tested 2026-12-15 with gpt-4.1; the agent listed the account's logins and read pages through Anchor's tools, but did not load the skill on its own or end the browsers it opened. Setup notes from that test:
-
-- Pass the key as a header: `headers: { anchor-api-key: "${ANCHORBROWSER_API_KEY}" }` on a `streamable-http` server entry.
-- List the server on the agent with `tools: ["*"]`; an entry without a tool list registers none.
-- Import the skill with `loom skills add <clone>/anchorbrowser` (the folder holding `SKILL.md`), then add `emit_tasks: false` to the imported YAML.
-- Use either the MCP server or `web_browse` on one agent, not both.
 
 ## Limitations
 
