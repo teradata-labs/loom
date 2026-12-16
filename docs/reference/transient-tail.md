@@ -50,6 +50,15 @@ shed current-turn notes, and a value that changes every call is still the
 worst case: each change pins a new note that stays for the rest of the turn,
 until the turn's pinned tails together cross the cap and fail the turn.
 
+The cap can be reached after tools have already run in the turn. Then the
+turn returns `ErrTransientTailTooLarge` instead of a final reply, and the
+earlier provider calls and any tool side effects have already happened;
+nothing is rolled back. This is intended: a tail that grows without bound is
+a defect in the embedding application, and dropping the tail to continue would
+hide it. Treat the error as "the turn did work and did not finish", not as
+"nothing happened". `TestTransientTail_PerTurnAccumulationHitsTheCap` pins
+it: nine calls carry nine values, and the tenth sample fails before any send.
+
 ## Prompt-cache cost across turns
 
 Within a turn the tail sits outside the cached prefix: it is pinned once and

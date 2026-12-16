@@ -667,3 +667,62 @@ func TestHygiene_FullLoop_NoTaskTool_OneCallAndThePlanSettles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_DEFERRED, got.Status)
 }
+
+// A step waiting behind a step still in progress is not "never started":
+// under AUTO_FIX the in-progress step goes back to OPEN and the waiting step
+// is left alone. Deferring it would lose it for good (DEFERRED is terminal,
+// so nothing releases it when the first step finishes). Reported at review
+// on #762 with this reproducer.
+func TestEndOfTurnHygiene_AutoFix_LeavesAWaitingStepAlone(t *testing.T) {
+	rig := newHygieneTestRig(t)
+	ctx := context.Background()
+	rig.agent.skillOrchestrator.ActivateSkill(rig.session.ID, &skills.Skill{Name: "sql"}, "test", "", 1.0)
+
+	first := rig.seedTask(t, "sql", "step-0", loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS, true)
+	second := rig.seedTask(t, "sql", "step-1", loomv1.TaskStatus_TASK_STATUS_OPEN, false)
+	require.NoError(t, rig.taskManager.AddDependency(ctx, &task.TaskDependency{
+		FromTaskID: second.ID, ToTaskID: first.ID,
+		Type: loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
+	}))
+
+	rig.agent.config.SkillsConfig = &skills.SkillsConfig{
+		Hygiene: &loomv1.HygieneConfig{Policy: loomv1.HygienePolicy_HYGIENE_POLICY_AUTO_FIX},
+	}
+	retries := 0
+	_, outcome := rig.agent.runEndOfTurnHygiene(ctx, rig.session, &retries)
+	require.NotNil(t, outcome)
+
+	got, err := rig.taskManager.GetTask(ctx, second.ID)
+	require.NoError(t, err)
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, got.Status,
+		"a step waiting behind a step still in progress must not be deferred as never started")
+}
+
+// A plain OPEN/OPEN chain: the first step was never started and is flagged;
+// the step waiting on it is not. AUTO_FIX defers only the first.
+func TestEndOfTurnHygiene_AutoFix_OpenChainDefersOnlyTheReadyStep(t *testing.T) {
+	rig := newHygieneTestRig(t)
+	ctx := context.Background()
+	rig.agent.skillOrchestrator.ActivateSkill(rig.session.ID, &skills.Skill{Name: "sql"}, "test", "", 1.0)
+
+	first := rig.seedTask(t, "sql", "step-0", loomv1.TaskStatus_TASK_STATUS_OPEN, false)
+	second := rig.seedTask(t, "sql", "step-1", loomv1.TaskStatus_TASK_STATUS_OPEN, false)
+	require.NoError(t, rig.taskManager.AddDependency(ctx, &task.TaskDependency{
+		FromTaskID: second.ID, ToTaskID: first.ID,
+		Type: loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS,
+	}))
+
+	rig.agent.config.SkillsConfig = &skills.SkillsConfig{
+		Hygiene: &loomv1.HygieneConfig{Policy: loomv1.HygienePolicy_HYGIENE_POLICY_AUTO_FIX},
+	}
+	retries := 0
+	_, outcome := rig.agent.runEndOfTurnHygiene(ctx, rig.session, &retries)
+	require.NotNil(t, outcome)
+
+	gotFirst, err := rig.taskManager.GetTask(ctx, first.ID)
+	require.NoError(t, err)
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_DEFERRED, gotFirst.Status, "the ready, never-started step is deferred")
+	gotSecond, err := rig.taskManager.GetTask(ctx, second.ID)
+	require.NoError(t, err)
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, gotSecond.Status, "the step waiting on it is left alone")
+}

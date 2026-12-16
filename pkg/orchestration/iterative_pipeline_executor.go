@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1480,7 +1481,7 @@ func (e *IterativePipelineExecutor) buildCheckpoint(
 		ModelsUsed:         modelsUsed,
 		ValidationWarnings: validationWarnings,
 		Iteration:          types.SafeInt32(e.currentIteration),
-		GateRevisionCounts: e.gateRevisions,
+		GateRevisionCounts: maps.Clone(e.gateRevisions),
 		PendingGate:        gateReq,
 		SharedMemory:       snapshotWorkflowMemory(ctx, e.orchestrator),
 		CreatedAtMs:        time.Now().UnixMilli(),
@@ -1553,7 +1554,7 @@ func (e *IterativePipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.Wor
 		state.modelsUsed = make(map[string]string)
 	}
 	if ckpt.GateRevisionCounts != nil {
-		e.gateRevisions = ckpt.GateRevisionCounts
+		e.gateRevisions = maps.Clone(ckpt.GateRevisionCounts)
 	}
 	for i, snap := range ckpt.StageSnapshots {
 		if snap.FullOutput == "" {
