@@ -28,7 +28,7 @@ The `web_browse` tool gives an agent a cloud browser. The agent drives it one st
 - One browser per conversation, ended by `end` or when the conversation's session is deleted (the deletion hook is logged, traced and bounded to 10 seconds)
 - `web_browse` runs only for agents that list it (dynamic registration skips it) and is indexed as requiring approval
 - `web-browse` skill (`skills/web-browse.yaml`) with usage rules adapted from Anchor's agent skill
-- Tested against a fake Anchor server, and live-tested 2026-12-15 against the Anchor API with OpenAI gpt-4.1 (20 browsing tasks, 10 at a time)
+- Tested against a fake Anchor server and an in-memory provider
 
 ⚠️ Partial:
 - Screenshots are saved as PNG files for people to look at; the model cannot see them (`analyze_image` returns the image as base64 text, not as an image the model can read)
