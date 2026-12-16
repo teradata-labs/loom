@@ -1,6 +1,6 @@
 # Cloud Browser (web_browse) Guide
 
-**Version**: v1.4.0
+**Version**: Unreleased
 
 ## Table of Contents
 
@@ -245,7 +245,9 @@ An unknown `provider` stops `looms serve` at startup.
 | `NOT_SUPPORTED` | The provider has no task agent | Use the step actions |
 | `BROWSE_FAILED` | The provider returned an error; the message includes its status and text | With Anchor, a 400 on `start` usually means captcha solving or stealth without `proxy_country`; a 402 means the account is out of credits |
 
-If `looms serve` stops while a browser is open, Loom does not end it; the provider's timeouts do. With Anchor, pages that return an HTTP error status (such as 404) cannot be opened with `navigate`.
+If `start` fails without returning a session ID, Loom may still have opened a browser. After a network error, a server error or an unreadable response, Loom checks Anchor once and attempts to close only sessions carrying that start's exact tag. If the session isn't listed yet, cleanup fails or `looms serve` stops, billing can continue until the provider's timeout.
+
+With Anchor, `navigate` can fail on pages that return an HTTP error status (such as 404).
 
 ## Limitations
 

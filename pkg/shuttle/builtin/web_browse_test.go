@@ -36,9 +36,23 @@ type anchorCall struct {
 
 // fakeAnchor records requests and answers like the Anchor REST API.
 type fakeAnchor struct {
-	mu       sync.Mutex
-	calls    []anchorCall
-	statusOf map[string]int // path -> forced status
+	mu         sync.Mutex
+	calls      []anchorCall
+	statusOf   map[string]int // path -> forced status
+	createBody string         // overrides the create response body when set
+	listBody   string         // simulate an empty or unfiltered status response
+	createdTag string         // tag sent with the last create call
+}
+
+// startTag returns the session tag a create call sent.
+func startTag(body map[string]interface{}) string {
+	sess, _ := body["session"].(map[string]interface{})
+	tags, _ := sess["tags"].([]interface{})
+	if len(tags) != 1 {
+		return ""
+	}
+	tag, _ := tags[0].(string)
+	return tag
 }
 
 func (f *fakeAnchor) handler(t *testing.T) http.HandlerFunc {
@@ -51,6 +65,11 @@ func (f *fakeAnchor) handler(t *testing.T) http.HandlerFunc {
 		f.mu.Lock()
 		f.calls = append(f.calls, call)
 		status := f.statusOf[r.URL.Path]
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/sessions" {
+			// Anchor allocates the session even when the reply then fails.
+			f.createdTag = startTag(call.Body)
+		}
+		createBody, createdTag, listBody := f.createBody, f.createdTag, f.listBody
 		f.mu.Unlock()
 
 		if status != 0 {
@@ -60,7 +79,21 @@ func (f *fakeAnchor) handler(t *testing.T) http.HandlerFunc {
 		}
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/sessions":
+			if createBody != "" {
+				_, _ = w.Write([]byte(createBody))
+				return
+			}
 			_, _ = w.Write([]byte(`{"data":{"id":"anchor-123","cdp_url":"wss://cdp","live_view_url":"https://live.example/anchor-123"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sessions/all/status":
+			if listBody != "" {
+				_, _ = w.Write([]byte(listBody))
+				return
+			}
+			items := "[]"
+			if tag := r.URL.Query().Get("tags"); tag != "" && tag == createdTag {
+				items = fmt.Sprintf(`[{"session_id":"orphan-1","status":"running","tags":[%q],"created_at":"2026-12-16T00:00:00Z"}]`, tag)
+			}
+			_, _ = w.Write([]byte(`{"data":{"count":1,"items":` + items + `}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/sessions/anchor-123/screenshot":
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write([]byte("\x89PNG fake"))
@@ -151,7 +184,9 @@ func TestWebBrowseTool_SessionFlow(t *testing.T) {
 	start := fake.last()
 	assert.Equal(t, "/v1/sessions", start.Path)
 	assert.Equal(t, "test-key", start.APIKey)
-	assert.Empty(t, start.Body, "default session sends an empty body")
+	assert.Regexp(t, `^loom-web-browse-[0-9a-f]{16}$`, startTag(start.Body))
+	assert.Equal(t, map[string]interface{}{"session": map[string]interface{}{"tags": []interface{}{startTag(start.Body)}}}, start.Body,
+		"default session sends only the start tag")
 
 	steps := []struct {
 		params   map[string]interface{}
@@ -257,16 +292,18 @@ func TestWebBrowseTool_StartOptions(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, result.Success)
 
+	body := fake.last().Body
 	assert.Equal(t, map[string]interface{}{
 		"session": map[string]interface{}{
 			"initial_url": "https://example.com",
 			"proxy":       map[string]interface{}{"active": true, "type": "anchor_proxy", "country_code": "de"},
+			"tags":        []interface{}{startTag(body)},
 		},
 		"browser": map[string]interface{}{
 			"captcha_solver": map[string]interface{}{"active": true},
 			"extra_stealth":  map[string]interface{}{"active": true},
 		},
-	}, fake.last().Body)
+	}, body)
 }
 
 func TestWebBrowseTool_StartTwice(t *testing.T) {
@@ -448,4 +485,90 @@ func TestKeyCombo(t *testing.T) {
 	} {
 		assert.Equal(t, tc.want, keyCombo(tc.keys), "%v", tc.keys)
 	}
+}
+
+// A start whose create call fails after Anchor allocated the session ends that
+// session by its tag, so it does not bill until the idle timeout.
+func TestWebBrowseTool_FailedStartEndsSessionCreatedAnyway(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(f *fakeAnchor)
+	}{
+		{"server error", func(f *fakeAnchor) { f.statusOf["/v1/sessions"] = http.StatusBadGateway }},
+		{"reply without an ID", func(f *fakeAnchor) { f.createBody = `{"data":{}}` }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool, fake, ctx := setupWebBrowse(t)
+			fake.mu.Lock()
+			tc.setup(fake)
+			fake.mu.Unlock()
+
+			result, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+			require.NoError(t, err)
+			assert.False(t, result.Success)
+			assert.Contains(t, result.Error.Message, "ended 1 session(s) Anchor created anyway")
+
+			fake.mu.Lock()
+			calls := append([]anchorCall(nil), fake.calls...)
+			fake.mu.Unlock()
+			require.Len(t, calls, 3, "create, list by tag, end")
+			assert.Equal(t, "/v1/sessions/all/status", calls[1].Path)
+			assert.Equal(t, "tags="+startTag(calls[0].Body), calls[1].Query)
+			assert.Equal(t, http.MethodDelete, calls[2].Method)
+			assert.Equal(t, "/v1/sessions/orphan-1", calls[2].Path)
+			_, open := lookupBrowseSession(session.SessionIDFromContext(ctx))
+			assert.False(t, open)
+		})
+	}
+}
+
+func TestWebBrowseTool_RecoveryRequiresExactTag(t *testing.T) {
+	const tag = "loom-web-browse-1234567890abcdef"
+	for _, tc := range []struct {
+		name, items string
+		wantDelete  bool
+	}{
+		{"empty", `[]`, false},
+		{"no match", `[{"session_id":"other","tags":["other"]},{"session_id":"untagged"}]`, false},
+		{"mixed", `[{"session_id":"prefix","tags":["` + tag + `-extra"]},
+			{"session_id":"ours","tags":["other","` + tag + `"]},
+			{"session_id":"untagged"},{"session_id":"","tags":["` + tag + `"]}]`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, fake, ctx := setupWebBrowse(t)
+			fake.mu.Lock()
+			fake.listBody = `{"data":{"items":` + tc.items + `}}`
+			fake.mu.Unlock()
+
+			ctx, cancel := context.WithCancel(ctx)
+			cancel()
+			err := newAnchorBrowserProvider().endTagged(ctx, tag, context.DeadlineExceeded)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			require.NotEmpty(t, fake.calls)
+			require.Equal(t, http.MethodGet, fake.calls[0].Method)
+			require.Equal(t, "tags="+tag, fake.calls[0].Query)
+			if !tc.wantDelete {
+				require.Len(t, fake.calls, 1)
+				return
+			}
+			require.Len(t, fake.calls, 2)
+			require.Equal(t, http.MethodDelete, fake.calls[1].Method)
+			require.Equal(t, "/v1/sessions/ours", fake.calls[1].Path)
+		})
+	}
+}
+
+// A 4xx on create means Anchor allocated nothing, so there is nothing to look up.
+func TestWebBrowseTool_RejectedStartDoesNotLookUp(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+	fake.mu.Lock()
+	fake.statusOf["/v1/sessions"] = http.StatusPaymentRequired
+	fake.mu.Unlock()
+
+	result, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+	require.NoError(t, err)
+	assert.False(t, result.Success)
+	assert.Equal(t, 1, fake.count(), "only the create call")
 }

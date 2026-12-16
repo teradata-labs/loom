@@ -8,12 +8,16 @@ package builtin
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -64,8 +68,13 @@ func (a *anchorBrowserProvider) sessionPath(id string) string {
 }
 
 func (a *anchorBrowserProvider) Start(ctx context.Context, opts BrowserStartOptions) (BrowserSession, error) {
-	// An empty body is Anchor's default session; options are added only when asked.
-	sessionCfg := map[string]interface{}{}
+	// Anchor's default session, plus only the options asked for. The tag lets a
+	// session that was created without its ID reaching us be found and ended.
+	tag, err := newStartTag()
+	if err != nil {
+		return BrowserSession{}, err
+	}
+	sessionCfg := map[string]interface{}{"tags": []string{tag}}
 	browserCfg := map[string]interface{}{}
 	if opts.URL != "" {
 		sessionCfg["initial_url"] = opts.URL
@@ -89,6 +98,9 @@ func (a *anchorBrowserProvider) Start(ctx context.Context, opts BrowserStartOpti
 
 	respBody, err := a.call(ctx, http.MethodPost, "/v1/sessions", nil, body)
 	if err != nil {
+		if startMayHaveCreated(err) {
+			return BrowserSession{}, a.endTagged(ctx, tag, err)
+		}
 		return BrowserSession{}, err
 	}
 	var resp struct {
@@ -98,9 +110,68 @@ func (a *anchorBrowserProvider) Start(ctx context.Context, opts BrowserStartOpti
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(respBody, &resp); err != nil || resp.Data.ID == "" {
-		return BrowserSession{}, fmt.Errorf("anchor did not return a session ID")
+		return BrowserSession{}, a.endTagged(ctx, tag, fmt.Errorf("anchor did not return a session ID"))
 	}
 	return BrowserSession{ID: resp.Data.ID, LiveViewURL: resp.Data.LiveViewURL}, nil
+}
+
+// newStartTag returns a per-start tag unique enough to find one session by.
+func newStartTag() (string, error) {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("failed to generate session tag: %w", err)
+	}
+	return "loom-web-browse-" + hex.EncodeToString(b), nil
+}
+
+// startMayHaveCreated reports whether a failed create may still have created a
+// session: a transport error or 5xx may come after Anchor allocated it, while a
+// 4xx (bad options, no credits, rate limit) means it did not.
+func startMayHaveCreated(err error) bool {
+	var apiErr *anchorAPIError
+	if errors.As(err, &apiErr) {
+		return apiErr.status >= http.StatusInternalServerError
+	}
+	return true
+}
+
+// endTagged ends any session carrying tag after a failed start and returns
+// startErr annotated with the outcome. It runs on a fresh context bounded by
+// WebBrowseCleanupTimeout, since the start call's context may have expired.
+func (a *anchorBrowserProvider) endTagged(ctx context.Context, tag string, startErr error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), WebBrowseCleanupTimeout)
+	defer cancel()
+
+	respBody, err := a.call(ctx, http.MethodGet, "/v1/sessions/all/status", url.Values{"tags": {tag}}, nil)
+	if err != nil {
+		return fmt.Errorf("%w; could not check for a session created anyway (Anchor's idle timeout ends it): %v", startErr, err)
+	}
+	var list struct {
+		Data struct {
+			Items []struct {
+				SessionID string   `json:"session_id"`
+				Tags      []string `json:"tags"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(respBody, &list); err != nil {
+		return fmt.Errorf("%w; could not read Anchor's session list: %v", startErr, err)
+	}
+	ended := 0
+	for _, item := range list.Data.Items {
+		// Never rely on the server-side filter alone to authorize a deletion.
+		if item.SessionID == "" || !slices.Contains(item.Tags, tag) {
+			continue
+		}
+		if err := a.End(ctx, item.SessionID); err != nil && !errors.Is(err, ErrBrowserSessionGone) {
+			return fmt.Errorf("%w; could not end session %s created anyway (Anchor's idle timeout ends it): %v", startErr, item.SessionID, err)
+		}
+		ended++
+	}
+	if ended > 0 {
+		return fmt.Errorf("%w; ended %d session(s) Anchor created anyway", startErr, ended)
+	}
+	return startErr
 }
 
 func (a *anchorBrowserProvider) Navigate(ctx context.Context, sessionID, target string) error {
