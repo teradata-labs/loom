@@ -145,6 +145,10 @@ The pass is live: when the skill and task subsystems are both wired, it runs at 
 - When `retryCount >= maxRetries` under `REQUIRE_FIX`, the policy is silently downgraded to `AUTO_FIX` so the loop terminates. The outcome records the fallthrough reason.
 - HITL spawning is best-effort: when no `HITLSpawner` is wired, `BLOCKED` violations under `AUTO_FIX` are logged and the task is left in `BLOCKED` (still a violation but at least transparent).
 
+### Agents without the `task_board` tool (opt-in)
+
+By default an agent without the `task_board` tool gets the configured policy like any other agent. A host can set `HygieneConfig.settle_without_task_tool: true` for such an agent (it cannot act on a `REQUIRE_FIX` request). Then, unless the policy is `WARN_ONLY`, the agent is not asked to fix its board: at the end of a turn the runtime (`Agent.settleSkillPlan`) moves each unfinished `OPEN` or `IN_PROGRESS` skill step to `DEFERRED` with a `[hygiene]` note saying the turn ended before the step ran. Nothing is marked `DONE`, no "closed" history entry and no completion memory are written, and a `BLOCKED` step is left for a person. `DEFERRED` keeps the plan resumable: the auditor treats it as settled, and the step can be reopened. The setting is ignored for agents that have the tool.
+
 ### Report
 
 **Responsibility**: A passive value type carrying the list of `Violation` records, the resolved `Policy`, and helpers for formatting (`FormatToolMessage`) and counting (`CountByKind`).
@@ -237,6 +241,8 @@ classify(task) -> (ViolationKind, ok)
    if task.Status == IN_PROGRESS:    return IN_PROGRESS_ORPHAN, true
    if task.Status == BLOCKED:        return BLOCKED_NO_HITL,    true
    if task.Status == OPEN and task.ClaimedAt == nil:
+       if lister is a ReadinessChecker and not IsReady(task):
+                                     return _,                  false   # waiting its turn
                                      return OPEN_UNSTARTED,     true
    otherwise:                        return _,                  false
 ```
@@ -245,9 +251,10 @@ classify(task) -> (ViolationKind, ok)
 - `IN_PROGRESS` is always a violation: the lane semantics say "an agent is on this right now," but the turn is ending, so no agent is on it. This is the highest-confidence dirty state.
 - `BLOCKED` is conservatively a violation. The auditor cannot inspect the conversation transcript to verify whether the blocking question was surfaced, so it assumes nothing was surfaced. False positives are tolerable; the cost is one extra LLM turn where the agent re-states the question.
 - `OPEN` distinguishes "never claimed" from "claimed-then-released." The latter is not a violation: the agent at least tried. The former is the failure mode the original requirement describes — tasks created and silently abandoned.
+- A never-claimed `OPEN` task whose BLOCKS dependencies are unfinished is waiting its turn, not abandoned: a BLOCKS edge leaves its dependent `OPEN`, and deferring it would lose the step for good (`DEFERRED` is terminal, so nothing releases it when its blocker finishes). The auditor asks the lister through the optional `ReadinessChecker` interface (`task.Manager.IsReady`; a compile-time assertion keeps the two in step). A lister without it keeps the old rule. `IsReady` fails closed, so during a dependency-read outage an unstarted step is left alone for that turn rather than deferred.
 - `DEFERRED`, `DONE`, `CANCELLED` are healthy terminal states.
 
-**Complexity**: O(active_skills × tasks_per_skill), dominated by the SQL prefix scan — one per active skill. With emission unwired every scan returns zero rows, so the audit costs one empty prefix scan per skill loaded in the session; the classification pass itself is a status-field check.
+**Complexity**: O(active_skills × tasks_per_skill), dominated by the SQL prefix scan — one per active skill. With emission unwired every scan returns zero rows, so the audit costs one empty prefix scan per skill loaded in the session; the classification pass is a status-field check, plus one readiness read (the task's dependencies and their blockers) per never-claimed `OPEN` task.
 
 ### Fallthrough Logic
 

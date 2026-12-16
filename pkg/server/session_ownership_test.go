@@ -236,3 +236,104 @@ func TestWeaveStoreOnlySessionCannotBeSquatted(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
+
+// After a restart a session lives only in the store until its next message
+// arrives. Its owner can still read it (a client reopening the conversation
+// shows it); anyone else gets exactly what a missing session produces.
+func TestStoreOnlySessionIsReadableByOwnerOnly(t *testing.T) {
+	store, err := agent.NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), observability.NewNoOpTracer())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	ag := createTestAgent()
+	srv := NewMultiAgentServer(map[string]*agent.Agent{"agent-1": ag}, store)
+	srv.SetEnforceSessionOwnership(true)
+
+	ownerCtx := ctxFor("owner")
+	stored := &agent.Session{ID: "stored-only", Name: "Conversation", AgentID: ag.GetName(), Context: map[string]interface{}{}}
+	require.NoError(t, store.SaveSession(ownerCtx, stored))
+	require.NoError(t, store.SaveMessage(ownerCtx, "stored-only", &agent.Message{Role: "user", Content: "plan my meals"}, true))
+	_, inMemory := ag.GetSession("stored-only")
+	require.False(t, inMemory)
+
+	got, err := srv.GetSession(ownerCtx, &loomv1.GetSessionRequest{SessionId: "stored-only"})
+	require.NoError(t, err)
+	assert.Equal(t, "Conversation", got.Name)
+
+	history, err := srv.GetConversationHistory(ownerCtx, &loomv1.GetConversationHistoryRequest{SessionId: "stored-only"})
+	require.NoError(t, err)
+	require.Len(t, history.Messages, 1)
+	assert.Equal(t, "plan my meals", history.Messages[0].Content)
+
+	list, err := srv.ListSessions(ownerCtx, &loomv1.ListSessionsRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.Sessions, 1)
+	assert.Equal(t, "stored-only", list.Sessions[0].Id)
+	assert.EqualValues(t, 1, list.TotalCount)
+
+	// Reading does not load the session into memory (the next message does).
+	_, inMemory = ag.GetSession("stored-only")
+	assert.False(t, inMemory)
+
+	otherCtx := ctxFor("someone-else")
+	_, errCross := srv.GetSession(otherCtx, &loomv1.GetSessionRequest{SessionId: "stored-only"})
+	_, errMissing := srv.GetSession(otherCtx, &loomv1.GetSessionRequest{SessionId: "no-such-session"})
+	require.Error(t, errCross)
+	assert.Equal(t, errMissing.Error(), errCross.Error(), "wrong-owner must be indistinguishable from not-found")
+	_, err = srv.GetConversationHistory(otherCtx, &loomv1.GetConversationHistoryRequest{SessionId: "stored-only"})
+	assert.Equal(t, codes.NotFound, status.Code(err))
+	list, err = srv.ListSessions(otherCtx, &loomv1.ListSessionsRequest{})
+	require.NoError(t, err)
+	assert.Empty(t, list.Sessions)
+}
+
+// A session row its owner's store cannot read answers UNAVAILABLE to the
+// owner, as the other session RPCs do, so a client does not take the
+// conversation as gone; to anyone else it is NOT_FOUND, like a missing id.
+// ListSessions leaves the row out and still answers. Runs on SQLite, and on
+// Postgres when TEST_POSTGRES_URL is set.
+func TestStoreOnlyUnreadableSessionIsUnavailableToOwner(t *testing.T) {
+	fixtures := []struct {
+		name  string
+		build func(t *testing.T) storeFixture
+	}{
+		{name: "sqlite", build: sqliteFixture},
+		{name: "postgres", build: postgresFixture},
+	}
+	for _, f := range fixtures {
+		t.Run(f.name, func(t *testing.T) {
+			fx := f.build(t)
+			ag := createTestAgent()
+			srv := NewMultiAgentServer(map[string]*agent.Agent{"agent-1": ag}, fx.store)
+			srv.SetEnforceSessionOwnership(true)
+
+			owner := fx.id("owner")
+			unreadable, readable := fx.id("unreadable"), fx.id("readable")
+			ownerCtx := ctxFor(owner)
+			require.NoError(t, fx.store.SaveSession(ownerCtx, &agent.Session{ID: unreadable, AgentID: ag.GetName(), Context: map[string]interface{}{}}))
+			require.NoError(t, fx.store.SaveSession(ownerCtx, &agent.Session{ID: readable, AgentID: ag.GetName(), Context: map[string]interface{}{}}))
+			fx.damage(t, unreadable)
+			t.Cleanup(func() { fx.repair(t, unreadable) })
+
+			_, err := srv.GetSession(ownerCtx, &loomv1.GetSessionRequest{SessionId: unreadable})
+			assert.Equal(t, codes.Unavailable, status.Code(err))
+			_, err = srv.GetConversationHistory(ownerCtx, &loomv1.GetConversationHistoryRequest{SessionId: unreadable})
+			assert.Equal(t, codes.Unavailable, status.Code(err))
+
+			list, err := srv.ListSessions(ownerCtx, &loomv1.ListSessionsRequest{})
+			require.NoError(t, err)
+			require.Len(t, list.Sessions, 1)
+			assert.Equal(t, readable, list.Sessions[0].Id)
+
+			otherCtx := ctxFor(fx.id("someone-else"))
+			_, errCross := srv.GetSession(otherCtx, &loomv1.GetSessionRequest{SessionId: unreadable})
+			_, errMissing := srv.GetSession(otherCtx, &loomv1.GetSessionRequest{SessionId: fx.id("no-such-session")})
+			require.Error(t, errCross)
+			assert.Equal(t, errMissing.Error(), errCross.Error())
+
+			fx.repair(t, unreadable)
+			_, err = srv.GetSession(ownerCtx, &loomv1.GetSessionRequest{SessionId: unreadable})
+			assert.NoError(t, err)
+		})
+	}
+}

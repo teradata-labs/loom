@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -25,9 +26,62 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	bedrocktypes "github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/types"
+	"go.uber.org/zap"
 )
+
+// inferenceConfig is what a Converse call sends beside its messages. A
+// temperature is sent only when one was configured, and never to a model
+// that refuses the field (refusesTemperature): the server's llm.temperature
+// and the provider factory default to 1.0, so a configured value reaches this
+// client whether or not anyone chose it.
+func (c *Client) inferenceConfig() *bedrocktypes.InferenceConfiguration {
+	cfg := &bedrocktypes.InferenceConfiguration{
+		MaxTokens: aws.Int32(types.SafeInt32(c.maxTokens)),
+	}
+	if c.temperature != 0 && !refusesTemperature(c.modelID) {
+		cfg.Temperature = aws.Float32(float32(c.temperature))
+	}
+	return cfg
+}
+
+// refusesTemperature reports whether a Bedrock model refuses any request
+// that carries a temperature ("This model doesn't support the temperature
+// field"). The OpenAI GPT models do (us.openai.gpt-5.4 and later). The
+// open-weight gpt-oss models are OpenAI ids too and are sent a configured
+// temperature as every other model is: the Bedrock user guide maps the
+// OpenAI temperature field to Converse's inferenceConfig.temperature for
+// them and shows a Converse request that carries one
+// (https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-openai.html).
+//
+// The model is recognised by its id (IsOpenAIModel), so one behind an ARN
+// that carries no model name is not recognised and is sent a configured
+// temperature.
+func refusesTemperature(modelID string) bool {
+	return IsOpenAIModel(modelID) && !strings.Contains(strings.ToLower(modelID), "gpt-oss")
+}
+
+// noteTemperatureLeftOut records that a temperature somebody chose is not
+// being sent: a span event on each request, and one log line for the life of
+// the client. 1.0 is not reported: it is what the server's llm.temperature
+// and the provider factory hand over when nobody set one, and a line for it
+// would be written for every such model on every server.
+func (c *Client) noteTemperatureLeftOut(ctx context.Context) {
+	if c.temperature == 0 || c.temperature == 1.0 || !refusesTemperature(c.modelID) {
+		return
+	}
+	c.temperatureLeftOut.Do(func() {
+		zap.L().Warn("bedrock: the configured temperature is not sent; the model refuses the field and runs at its own",
+			zap.String("model", c.modelID), zap.Float64("temperature", c.temperature))
+	})
+	if span := observability.SpanFromContext(ctx); span != nil {
+		span.AddEvent("llm.temperature.left_out", map[string]interface{}{
+			"model": c.modelID, "temperature": c.temperature,
+		})
+	}
+}
 
 // ChatConverse implements non-streaming using AWS Bedrock Converse API.
 // This is the modern, unified API that properly handles tool use.
@@ -47,13 +101,11 @@ func (c *Client) ChatConverse(ctx context.Context, messages []llmtypes.Message, 
 	}
 
 	// Build Converse input
+	c.noteTemperatureLeftOut(ctx)
 	input := &bedrockruntime.ConverseInput{
-		ModelId:  aws.String(c.modelID),
-		Messages: converseMessages,
-		InferenceConfig: &bedrocktypes.InferenceConfiguration{
-			MaxTokens:   aws.Int32(types.SafeInt32(c.maxTokens)),
-			Temperature: aws.Float32(float32(c.temperature)),
-		},
+		ModelId:         aws.String(c.modelID),
+		Messages:        converseMessages,
+		InferenceConfig: c.inferenceConfig(),
 	}
 
 	// Debug logging if LOOM_DEBUG_BEDROCK is set

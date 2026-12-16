@@ -33,6 +33,31 @@ const DefaultMaxGateRevisions = 3
 // it get the feedback appended as a clearly-labeled section instead.
 const RevisionFeedbackPlaceholder = "{{revision_feedback}}"
 
+// AgentQuestionRequestType is HITLGateRequest.request_type on a checkpoint that
+// suspended because a stage's agent asked a person a question (its turn ended
+// in agent.TurnParkedError), not because a configured hitl_gate fired. Such a
+// checkpoint points BACK at the asking stage (NextStageIndex is that stage's
+// index, StageSnapshots holds only the stages before it): approving it re-runs
+// that stage with the person's answer in GateDecision.feedback. The stage
+// needs no hitl_gate, REVISE is not valid for it, and it consumes no gate
+// revision. A stage that asks again after an answer suspends with every answer
+// it has had in stage_answers, and the next resume threads them all into its
+// prompt. The question itself lives in the host's own request store, keyed
+// by the stage's session; PendingGate.question only carries the park notice.
+const AgentQuestionRequestType = "agent_question"
+
+// IsAgentQuestionCheckpoint reports whether ckpt suspended on an agent's
+// question (see AgentQuestionRequestType) rather than on a hitl_gate.
+func IsAgentQuestionCheckpoint(ckpt *loomv1.WorkflowCheckpoint) bool {
+	return ckpt.GetPendingGate().GetRequestType() == AgentQuestionRequestType
+}
+
+// agentAnswerSource is the revisionSource used to thread a person's answer to
+// an agent's question into the re-run stage's prompt; injectRevisionFeedback
+// words its header differently for it, because "your output was sent back for
+// revision" would be false for a stage that stopped to ask.
+const agentAnswerSource = "the person you asked"
+
 // ErrSuspendWorkflow can be returned by an HITLHandler to request durable
 // suspension instead of deciding inline. A nil handler suspends by default.
 var ErrSuspendWorkflow = errors.New("workflow suspension requested")
@@ -218,7 +243,24 @@ func injectRevisionFeedback(prompt, feedback, source string) string {
 	if strings.Contains(prompt, RevisionFeedbackPlaceholder) {
 		return strings.ReplaceAll(prompt, RevisionFeedbackPlaceholder, feedback)
 	}
+	if source == agentAnswerSource {
+		return fmt.Sprintf("%s\n\n## ANSWER TO YOUR QUESTION (from %s)\nThis stage stopped earlier to ask a person for input. They have answered; use the answer below and carry on with the task:\n\n%s", prompt, source, feedback)
+	}
 	return fmt.Sprintf("%s\n\n## REVISION FEEDBACK (from %s)\nYour previous output for this stage was sent back for revision. Address this feedback:\n\n%s", prompt, source, feedback)
+}
+
+// formatStageAnswers renders every answer a stage has had, oldest first, as the
+// feedback threaded into its re-run. One answer is passed through unchanged.
+func formatStageAnswers(answers []string) string {
+	if len(answers) <= 1 {
+		return strings.Join(answers, "")
+	}
+	var b strings.Builder
+	b.WriteString("You have asked more than one question in this run. Every answer so far, oldest first; the last one answers your latest question:")
+	for i, a := range answers {
+		b.WriteString(fmt.Sprintf("\n\nAnswer %d:\n%s", i+1, a))
+	}
+	return b.String()
 }
 
 // formatRestartFeedback renders a RestartRequest's reason and parameters as

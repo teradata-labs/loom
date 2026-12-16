@@ -218,6 +218,11 @@ func (s *SessionStore) initSchema() error {
 		cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0,
 		cache_create_5m_tokens INTEGER NOT NULL DEFAULT 0,
 		thinking_tokens INTEGER NOT NULL DEFAULT 0,
+		-- The thinking text of an assistant message, as the provider returned
+		-- it. Kept for reading a session back; never sent to a provider.
+		thinking_content TEXT NOT NULL DEFAULT '',
+		-- Why the provider ended the reply the message was made from.
+		stop_reason TEXT NOT NULL DEFAULT '',
 		evicted INTEGER NOT NULL DEFAULT 0,
 		folded INTEGER NOT NULL DEFAULT 0,
 		turn INTEGER NOT NULL DEFAULT 0,
@@ -407,6 +412,12 @@ func (s *SessionStore) initSchema() error {
 		"cache_create_1h_tokens": "ALTER TABLE messages ADD COLUMN cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0",
 		"cache_create_5m_tokens": "ALTER TABLE messages ADD COLUMN cache_create_5m_tokens INTEGER NOT NULL DEFAULT 0",
 		"thinking_tokens":        "ALTER TABLE messages ADD COLUMN thinking_tokens INTEGER NOT NULL DEFAULT 0",
+		// thinking_content is the thinking text of an assistant message. '' is
+		// every existing row: its thinking was not kept.
+		"thinking_content": "ALTER TABLE messages ADD COLUMN thinking_content TEXT NOT NULL DEFAULT ''",
+		// stop_reason is why the provider ended the reply. '' is every existing
+		// row, and every row no reply was made from.
+		"stop_reason": "ALTER TABLE messages ADD COLUMN stop_reason TEXT NOT NULL DEFAULT ''",
 		// incarnation is the session's creation nonce (nanosecond, stamped
 		// once, never updated): created_at survives the round trip at SECOND
 		// resolution only, so the implicit-task epoch needs its own column to
@@ -425,7 +436,7 @@ func (s *SessionStore) initSchema() error {
 		switch columnName {
 		case "session_context", "message_agent_id", "evicted", "folded", "turn", "task_id",
 			"input_tokens", "output_tokens", "cache_read_tokens", "cache_create_tokens", "model",
-			"effort", "cache_create_1h_tokens", "cache_create_5m_tokens", "thinking_tokens":
+			"effort", "cache_create_1h_tokens", "cache_create_5m_tokens", "thinking_tokens", "thinking_content", "stop_reason":
 			table = "messages"
 		case "admission_decision":
 			table = "tool_executions"
@@ -868,8 +879,8 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 	}
 
 	query := `
-		INSERT INTO messages (session_id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		INSERT INTO messages (session_id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, thinking_content, stop_reason, evicted, folded, turn)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 			(SELECT COALESCE(MAX(turn), 0) + ? FROM messages WHERE session_id = ?))
 	`
 
@@ -895,6 +906,8 @@ func (s *SessionStore) SaveMessage(ctx context.Context, sessionID string, msg *M
 		msg.CacheCreate1hTokens,
 		msg.CacheCreate5mTokens,
 		msg.ThinkingTokens,
+		msg.Thinking,
+		msg.StopReason,
 		evicted,
 		folded,
 		turnIncrement,
@@ -981,7 +994,7 @@ func (s *SessionStore) loadMessagesLocked(ctx context.Context, sessionID string)
 	// The owner predicate is defense in depth: callers guard first, but this
 	// helper must not become a cross-user read if a future caller forgets.
 	query := `
-		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn
+		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, task_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, thinking_content, stop_reason, evicted, folded, turn
 		FROM messages
 		WHERE session_id = ? AND folded = 0
 		AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id AND user_id = ?)
@@ -1025,6 +1038,8 @@ func (s *SessionStore) loadMessagesLocked(ctx context.Context, sessionID string)
 			&msg.CacheCreate1hTokens,
 			&msg.CacheCreate5mTokens,
 			&msg.ThinkingTokens,
+			&msg.Thinking,
+			&msg.StopReason,
 			&evicted,
 			&folded,
 			&msg.Turn,
@@ -1133,7 +1148,7 @@ func (s *SessionStore) ListMessagesBySeqRange(ctx context.Context, sessionID str
 	defer s.mu.RUnlock()
 
 	query := `
-		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, folded, turn
+		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json, session_context, agent_id, timestamp, token_count, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, thinking_content, stop_reason, evicted, folded, turn
 		FROM messages
 		WHERE session_id = ? AND id BETWEEN ? AND ?
 		ORDER BY id ASC
@@ -1176,6 +1191,8 @@ func (s *SessionStore) ListMessagesBySeqRange(ctx context.Context, sessionID str
 			&msg.CacheCreate1hTokens,
 			&msg.CacheCreate5mTokens,
 			&msg.ThinkingTokens,
+			&msg.Thinking,
+			&msg.StopReason,
 			&evicted,
 			&folded,
 			&msg.Turn,
@@ -1282,7 +1299,7 @@ func (s *SessionStore) LoadMessagesForAgent(ctx context.Context, agentID string)
 	query := `
 		SELECT DISTINCT m.id, m.role, m.content, m.tool_calls_json, m.tool_use_id,
 		       m.tool_result_json, m.session_context, m.agent_id, m.timestamp, m.token_count, m.cost_usd,
-		       m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens,
+		       m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens, m.thinking_content, m.stop_reason,
 		       m.evicted, m.turn, m.session_id
 		FROM messages m
 		WHERE m.folded = 0
@@ -1343,6 +1360,8 @@ func (s *SessionStore) LoadMessagesForAgent(ctx context.Context, agentID string)
 			&msg.CacheCreate1hTokens,
 			&msg.CacheCreate5mTokens,
 			&msg.ThinkingTokens,
+			&msg.Thinking,
+			&msg.StopReason,
 			&evicted,
 			&msg.Turn,
 			&sessionID,
@@ -1452,7 +1471,7 @@ func (s *SessionStore) LoadMessagesFromParentSession(ctx context.Context, sessio
 	query := `
 		SELECT id, role, content, tool_calls_json, tool_use_id, tool_result_json,
 		       session_context, agent_id, timestamp, token_count, cost_usd,
-		       input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, evicted, turn
+		       input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, model, effort, cache_create_1h_tokens, cache_create_5m_tokens, thinking_tokens, thinking_content, stop_reason, evicted, turn
 		FROM messages
 		WHERE session_id = ? AND folded = 0
 		AND session_context IN ('coordinator', 'shared')
@@ -1497,6 +1516,8 @@ func (s *SessionStore) LoadMessagesFromParentSession(ctx context.Context, sessio
 			&msg.CacheCreate1hTokens,
 			&msg.CacheCreate5mTokens,
 			&msg.ThinkingTokens,
+			&msg.Thinking,
+			&msg.StopReason,
 			&evicted,
 			&msg.Turn,
 		)
@@ -1724,6 +1745,67 @@ func (s *SessionStore) ListSessions(ctx context.Context) ([]string, error) {
 
 	span.SetAttribute("session_count", fmt.Sprintf("%d", len(sessionIDs)))
 	return sessionIDs, nil
+}
+
+// ListSessionSummaries returns the caller's sessions, newest first, with
+// their details and message counts but not their messages: one query, so a
+// list costs the same however long the conversations are. A row whose
+// context cannot be read is returned with Err set, as LoadSession fails for
+// it.
+func (s *SessionStore) ListSessionSummaries(ctx context.Context) ([]SessionSummary, error) {
+	ctx, span := s.tracer.StartSpan(ctx, "session_store.list_session_summaries")
+	defer s.tracer.EndSpan(span)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	userID := storeUserID(ctx)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT s.id, s.name, s.agent_id, s.parent_session_id, s.context_json, s.created_at, s.updated_at,
+		       s.total_cost_usd, s.total_tokens, COALESCE(s.incarnation, 0),
+		       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.folded = 0)
+		FROM sessions s
+		WHERE s.user_id = ?
+		ORDER BY s.updated_at DESC`, userID)
+	if err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("failed to query sessions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []SessionSummary
+	for rows.Next() {
+		var (
+			session                        Session
+			sessionName, agentID, parentID sql.NullString
+			contextJSON                    string
+			createdAt, updatedAt           int64
+			messageCount                   int
+		)
+		if err := rows.Scan(&session.ID, &sessionName, &agentID, &parentID, &contextJSON, &createdAt, &updatedAt,
+			&session.TotalCostUSD, &session.TotalTokens, &session.Incarnation, &messageCount); err != nil {
+			span.RecordError(err)
+			return nil, fmt.Errorf("failed to scan session: %w", err)
+		}
+		if err := json.Unmarshal([]byte(contextJSON), &session.Context); err != nil {
+			out = append(out, SessionSummary{ID: session.ID, Err: fmt.Errorf("failed to unmarshal context: %w", err)})
+			continue
+		}
+		session.Name = sessionName.String
+		session.AgentID = agentID.String
+		session.ParentSessionID = parentID.String
+		session.UserID = userID
+		session.CreatedAt = time.Unix(createdAt, 0)
+		session.UpdatedAt = time.Unix(updatedAt, 0)
+		out = append(out, SessionSummary{ID: session.ID, Session: &session, MessageCount: messageCount})
+	}
+	if err := rows.Err(); err != nil {
+		span.RecordError(err)
+		return nil, fmt.Errorf("error iterating sessions: %w", err)
+	}
+
+	span.SetAttribute("session_count", fmt.Sprintf("%d", len(out)))
+	return out, nil
 }
 
 // FoldMessages writes summary version n (snapshot_type='fold', content = JSON
@@ -2146,7 +2228,7 @@ func (s *SessionStore) SearchMessages(ctx context.Context, sessionID, query stri
 		sqlQuery = `
 			SELECT m.role, m.content, m.tool_calls_json,
 			       m.tool_use_id, m.tool_result_json, m.timestamp, m.token_count, m.cost_usd,
-			       m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens
+			       m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens, m.thinking_content, m.stop_reason
 			FROM messages_fts5
 			JOIN messages m ON messages_fts5.message_id = m.id
 			JOIN sessions sess ON m.session_id = sess.id
@@ -2160,7 +2242,7 @@ func (s *SessionStore) SearchMessages(ctx context.Context, sessionID, query stri
 		sqlQuery = `
 			SELECT m.role, m.content, m.tool_calls_json,
 			       m.tool_use_id, m.tool_result_json, m.timestamp, m.token_count, m.cost_usd,
-			       m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens
+			       m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens, m.thinking_content, m.stop_reason
 			FROM messages_fts5
 			JOIN messages m ON messages_fts5.message_id = m.id
 			JOIN sessions sess ON m.session_id = sess.id
@@ -2200,6 +2282,8 @@ func (s *SessionStore) SearchMessages(ctx context.Context, sessionID, query stri
 			&msg.CacheCreate1hTokens,
 			&msg.CacheCreate5mTokens,
 			&msg.ThinkingTokens,
+			&msg.Thinking,
+			&msg.StopReason,
 		)
 		if err != nil {
 			span.RecordError(err)
@@ -2275,7 +2359,7 @@ func (s *SessionStore) SearchMessagesByAgent(ctx context.Context, agentID, query
 	sqlQuery := `
 		SELECT m.role, m.content, m.tool_calls_json,
 		       m.tool_use_id, m.tool_result_json, m.timestamp, m.token_count, m.cost_usd,
-			       m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens
+			       m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_create_tokens, m.model, m.effort, m.cache_create_1h_tokens, m.cache_create_5m_tokens, m.thinking_tokens, m.thinking_content, m.stop_reason
 		FROM messages_fts5
 		JOIN messages m ON messages_fts5.message_id = m.id
 		JOIN sessions s ON m.session_id = s.id
@@ -2315,6 +2399,8 @@ func (s *SessionStore) SearchMessagesByAgent(ctx context.Context, agentID, query
 			&msg.CacheCreate1hTokens,
 			&msg.CacheCreate5mTokens,
 			&msg.ThinkingTokens,
+			&msg.Thinking,
+			&msg.StopReason,
 		)
 		if err != nil {
 			span.RecordError(err)

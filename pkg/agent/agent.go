@@ -463,7 +463,23 @@ func NewAgent(backend fabric.ExecutionBackend, llmProvider LLMProvider, opts ...
 		store := a.graphMemoryStore
 		agentName := a.graphMemoryKey()
 		a.skillOrchestrator.SetOnSkillEviction(func(sessionID string, skill *skills.Skill, activeFor time.Duration) {
+			// Graph memory is per user: touch the memories of the user whose
+			// session evicted the skill, never another user's. A session this
+			// agent no longer has can't be attributed, so nothing is touched.
+			// (One orchestrator shared by several agents keeps only the last
+			// agent's callback, so a session of another agent lands here too.)
+			sess, ok := a.GetSession(sessionID)
+			if !ok || sess == nil {
+				zap.L().Debug("eviction salience boost skipped: session not found on this agent",
+					zap.String("agent", agentName),
+					zap.String("session_id", sessionID),
+					zap.String("skill", skill.Name))
+				return
+			}
 			ctx := context.Background()
+			if sess.UserID != "" {
+				ctx = types.ContextWithUserID(ctx, sess.UserID)
+			}
 
 			// Build search query from skill name + first 3 keywords.
 			query := skill.Name
@@ -2409,6 +2425,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// SUM(messages.cost) over the session equals the whole conversation's
 	// cost.
 	row := response.rowUsage()
+	stopReason, _ := response.Metadata["stop_reason"].(string)
 	_, replyPersisted := a.appendMessage(ctx, session, Message{
 		Role: "assistant",
 		// Turn-ending message: thinking text rides for persistence; no blocks
@@ -2417,6 +2434,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 		// unchanged: thinkingPrefix in context_compilation.go.)
 		Content:           response.Content,
 		Thinking:          response.Thinking,
+		StopReason:        stopReason,
 		AgentID:           a.GetID(), // Track which agent generated this response
 		Timestamp:         time.Now(),
 		TokenCount:        row.TotalTokens,
@@ -3857,13 +3875,18 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			// check.
 			a.pruneStepIfResolved(ctx, session.ID, thisStep, true)
 			if strings.TrimSpace(llmResp.Content) == "" && !emptyRetried {
-				// One-shot retry: nudge the LLM to produce a response.
+				// One-shot retry: nudge the LLM to produce a response. The
+				// empty reply itself is stored nowhere, so the thinking it
+				// came with rides this row to the store; a provider is never
+				// sent it.
 				emptyRetried = true
 				a.appendMessage(ctx, session, Message{
-					Role:      roleEmptyResponseRetry,
-					Content:   "Your previous response was empty. Please provide a response summarizing what you found or explaining what went wrong.",
-					AgentID:   a.GetID(),
-					Timestamp: time.Now(),
+					Role:       roleEmptyResponseRetry,
+					Content:    "Your previous response was empty. Please provide a response summarizing what you found or explaining what went wrong.",
+					Thinking:   llmResp.Thinking,
+					StopReason: llmResp.StopReason,
+					AgentID:    a.GetID(),
+					Timestamp:  time.Now(),
 				}, false)
 				continue // re-enter conversation loop for one more LLM call
 			}
@@ -3944,6 +3967,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			Content:           llmResp.Content,
 			ToolCalls:         llmResp.ToolCalls,
 			Thinking:          llmResp.Thinking,
+			StopReason:        llmResp.StopReason,
 			ThinkingBlocks:    llmResp.ThinkingBlocks,
 			AgentID:           a.GetID(), // Track which agent generated this response
 			TokenCount:        row.TotalTokens,
@@ -3978,7 +4002,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// assistantPersisted alone reports success for a batch that was never
 		// written anywhere — exactly the stranding this gate exists to stop.
 		if a.hitlPark != nil && assistantPersisted && a.memory.HasStore() {
-			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage, tools); parkErr != nil {
+			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage, turnCalls, tools); parkErr != nil {
 				return nil, parkErr
 			}
 		}
@@ -4708,6 +4732,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 			"max_turns_hit":   turnCount >= a.config.MaxTurns,
 			"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
 			"synthesized":     true,
+			"stop_reason":     finalResp.StopReason,
 		},
 	}, nil
 }

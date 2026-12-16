@@ -7,7 +7,10 @@ package orchestration
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -33,6 +36,18 @@ type PipelineExecutor struct {
 	// suspension/resume verify against the host-visible iterative pattern.
 	fingerprintOverride string
 
+	// askSalt/askStageIndex give the stage re-run after an agent question its
+	// own session id (see stageSessionID). Set only by resumeAgentQuestion.
+	askSalt       string
+	askStageIndex int
+
+	// answeredSalts maps the index of every stage that ran on a person's
+	// answer earlier in the run to the session salt it ran under (read from
+	// its result's metadata, see answerSaltMetadataKey). A stage rewound to by
+	// a later gate's REVISE re-runs under it: its unsalted session still ends
+	// in the parked tool call.
+	answeredSalts map[int]string
+
 	// aux collects the LLM calls this executor makes itself (run_usage.go).
 	aux auxUsage
 }
@@ -55,7 +70,9 @@ type pipelineState struct {
 
 	// One result per executed stage pass, in execution order. A stage
 	// attempt that a retry replaced is not here; its cost goes to the
-	// executor's aux collector (run_usage.go), which is not checkpointed.
+	// executor's aux collector (run_usage.go), which a checkpoint carries as
+	// carried_usage. A failed attempt whose retry parked on a question is
+	// still kept here as attempt history, as it was before carried_usage.
 	allResults []*loomv1.AgentResult
 
 	// Full output per completed stage of the current pass, index-aligned.
@@ -78,6 +95,51 @@ type pipelineState struct {
 
 	// Human-readable source of revisionFeedback for the prompt header.
 	revisionSource string
+
+	// Every answer a person has given the stage at askStageIndex, oldest
+	// first (set only by resumeAgentQuestion). A checkpoint taken when that
+	// stage asks again carries them (WorkflowCheckpoint.stage_answers), since
+	// each answered re-run starts a fresh session.
+	stageAnswers []string
+}
+
+// Metadata keys recorded on the result of a stage that ran on a person's
+// answer: the session salt it ran under and every answer it had (a JSON array,
+// oldest first). They ride all_results into every later checkpoint, gate
+// checkpoints included, so a stage that a later REVISE rewinds to re-runs
+// outside its parked session and still sees its answers. Per stage: each
+// asking stage's answers are on its own result.
+const (
+	answerSaltMetadataKey    = "answer_session_salt"
+	answerAnswersMetadataKey = "stage_answers"
+)
+
+// recordedAnswers returns the session salt and answers recorded on the latest
+// result of stage idx that ran on an answer, or "" and nil.
+func recordedAnswers(results []*loomv1.AgentResult, idx int) (string, []string) {
+	for j := len(results) - 1; j >= 0; j-- {
+		res := results[j]
+		md := res.GetMetadata()
+		if si, ok := resultStageIndex(res); !ok || si != idx || md[answerSaltMetadataKey] == "" {
+			continue
+		}
+		var answers []string
+		if err := json.Unmarshal([]byte(md[answerAnswersMetadataKey]), &answers); err != nil {
+			answers = nil
+		}
+		return md[answerSaltMetadataKey], answers
+	}
+	return "", nil
+}
+
+// answersFor returns the session salt and the answers stage idx has had: the
+// stage being re-run on an answer now, or one that ran on an answer earlier
+// in the run (from results).
+func (e *PipelineExecutor) answersFor(idx int, state *pipelineState, results []*loomv1.AgentResult) (string, []string) {
+	if e.askSalt != "" && idx == e.askStageIndex {
+		return e.askSalt, state.stageAnswers
+	}
+	return recordedAnswers(results, idx)
 }
 
 // pipelineFingerprint returns the fingerprint recorded in checkpoints taken
@@ -148,13 +210,12 @@ func (e *PipelineExecutor) Execute(ctx context.Context) (*loomv1.WorkflowResult,
 func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) (*loomv1.WorkflowResult, error) {
 	startTime := time.Now()
 
-	fp, err := e.pipelineFingerprint()
-	if err != nil {
-		return nil, fmt.Errorf("resume: failed to fingerprint pipeline: %w", err)
+	if err := e.checkResume(ctx, ckpt, decision); err != nil {
+		return nil, err
 	}
-	if fp != ckpt.ConfigFingerprint {
-		return nil, fmt.Errorf("resume: workflow definition changed since suspension (fingerprint %s != checkpoint %s) — re-run the workflow instead", fp, ckpt.ConfigFingerprint)
-	}
+	// What the run used before it suspended and no checkpointed result
+	// carries: the executor's own calls and a parked turn's (run_usage.go).
+	e.aux.seed(ckpt.GetCarriedUsage())
 
 	workflowID := ckpt.WorkflowId
 	if workflowID == "" {
@@ -170,22 +231,19 @@ func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowChec
 		workflowSpan.SetAttribute("resume.next_stage_index", fmt.Sprintf("%d", ckpt.NextStageIndex))
 	}
 
-	if err := e.validateStagesAndAgents(ctx); err != nil {
-		return nil, err
+	// A question checkpoint points BACK at the asking stage (checkResume
+	// checked it as one), so it does not take the gate path below.
+	if IsAgentQuestionCheckpoint(ckpt) {
+		return e.resumeAgentQuestion(ctx, startTime, workflowID, ckpt, decision)
 	}
 
 	gatedIndex := int(ckpt.NextStageIndex) - 1
-	if gatedIndex < 0 || gatedIndex >= len(e.pattern.Stages) || len(ckpt.StageSnapshots) != gatedIndex+1 {
-		return nil, fmt.Errorf("resume: corrupt checkpoint (next_stage_index=%d, snapshots=%d, stages=%d)",
-			ckpt.NextStageIndex, len(ckpt.StageSnapshots), len(e.pattern.Stages))
-	}
-
 	state := &pipelineState{
 		allResults:         ckpt.AllResults,
 		stageOutputs:       make([]string, 0, len(e.pattern.Stages)),
-		modelsUsed:         ckpt.ModelsUsed,
+		modelsUsed:         maps.Clone(ckpt.ModelsUsed),
 		validationWarnings: ckpt.ValidationWarnings,
-		gateRevisions:      ckpt.GateRevisionCounts,
+		gateRevisions:      maps.Clone(ckpt.GateRevisionCounts),
 	}
 	if state.modelsUsed == nil {
 		state.modelsUsed = make(map[string]string)
@@ -203,22 +261,14 @@ func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowChec
 		state.currentInput = e.deriveInputFromOutput(gatedIndex+1, state.stageOutputs[gatedIndex])
 
 	case loomv1.GateAction_GATE_ACTION_REVISE:
+		// checkResume proved the gate, the feedback, the target and the
+		// revision budget.
 		gate := e.pattern.Stages[gatedIndex].HitlGate
-		if gate == nil {
-			return nil, fmt.Errorf("resume: checkpointed gate stage %s has no hitl_gate", e.pattern.Stages[gatedIndex].AgentId)
-		}
-		if strings.TrimSpace(decision.Feedback) == "" {
-			return nil, fmt.Errorf("resume: REVISE decision requires feedback")
-		}
 		target, err := resolveReviseTarget(e.pattern.Stages, gatedIndex, gate)
 		if err != nil {
 			return nil, fmt.Errorf("resume: %w", err)
 		}
-		gatedAgentID := e.pattern.Stages[gatedIndex].AgentId
-		state.gateRevisions[gatedAgentID]++
-		if state.gateRevisions[gatedAgentID] > maxGateRevisions(gate) {
-			return nil, fmt.Errorf("resume: gate on stage %s exceeded max_revisions (%d)", gatedAgentID, maxGateRevisions(gate))
-		}
+		state.gateRevisions[e.pattern.Stages[gatedIndex].AgentId]++
 		state.startIndex = target
 		state.stageOutputs = state.stageOutputs[:target]
 		if target == 0 {
@@ -243,6 +293,147 @@ func (e *PipelineExecutor) Resume(ctx context.Context, ckpt *loomv1.WorkflowChec
 		zap.Int("start_stage", state.startIndex+1))
 
 	return e.executeFrom(ctx, startTime, workflowID, state)
+}
+
+// resumeAgentQuestion continues a pipeline suspended on an agent's question
+// (see AgentQuestionRequestType). APPROVE re-runs the asking stage with the
+// person's answer (decision.Feedback) threaded into its prompt; the stage has
+// no hitl_gate and no gate revision is consumed. REVISE is meaningless for a
+// question (checkQuestionDecision refuses it), and REJECT never gets here
+// (Orchestrator.ResumeWorkflow ends it).
+func (e *PipelineExecutor) resumeAgentQuestion(ctx context.Context, startTime time.Time, workflowID string, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) (*loomv1.WorkflowResult, error) {
+	// checkResume proved the checkpoint, the asking stage and the answer.
+	idx := int(ckpt.NextStageIndex)
+
+	// Unique per suspension, so asking again after this answer and being
+	// answered again never reuses the session that is parked.
+	stamp := ckpt.CreatedAtMs
+	if stamp == 0 {
+		stamp = time.Now().UnixMilli()
+	}
+	e.askStageIndex = idx
+	e.askSalt = fmt.Sprintf("-answer%d", stamp)
+
+	// The re-run starts a fresh session, so it sees only what its prompt
+	// carries: every answer the stage has had, not just this one.
+	answers := append(append([]string(nil), ckpt.GetStageAnswers()...), decision.Feedback)
+
+	state := &pipelineState{
+		allResults:         ckpt.AllResults,
+		stageOutputs:       make([]string, 0, len(e.pattern.Stages)),
+		modelsUsed:         maps.Clone(ckpt.ModelsUsed),
+		validationWarnings: ckpt.ValidationWarnings,
+		gateRevisions:      maps.Clone(ckpt.GateRevisionCounts),
+		startIndex:         idx,
+		revisionFeedback:   formatStageAnswers(answers),
+		revisionSource:     agentAnswerSource,
+		stageAnswers:       answers,
+	}
+	if state.modelsUsed == nil {
+		state.modelsUsed = make(map[string]string)
+	}
+	if state.gateRevisions == nil {
+		state.gateRevisions = make(map[string]int32)
+	}
+	for _, snap := range ckpt.StageSnapshots {
+		state.stageOutputs = append(state.stageOutputs, snap.FullOutput)
+	}
+	if idx == 0 {
+		state.currentInput = e.pattern.InitialPrompt
+	} else {
+		state.currentInput = e.deriveInputFromOutput(idx, state.stageOutputs[idx-1])
+	}
+
+	restoreWorkflowMemory(ctx, e.orchestrator, ckpt)
+
+	e.orchestrator.logger.Info("Resuming pipeline on an agent's answer",
+		zap.String("workflow_id", workflowID),
+		zap.Int("start_stage", idx+1))
+
+	return e.executeFrom(ctx, startTime, workflowID, state)
+}
+
+// checkResume runs every check Resume makes before a stage executes, and
+// changes nothing (Orchestrator.validateResume calls it ahead of any board
+// write): the definition is the one the checkpoint was taken against, its
+// agents are registered, the checkpoint is well formed, a revision has
+// feedback, a target and budget left, and an agent's question gets an answer.
+func (e *PipelineExecutor) checkResume(ctx context.Context, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) error {
+	fp, err := e.pipelineFingerprint()
+	if err != nil {
+		return fmt.Errorf("resume: failed to fingerprint pipeline: %w", err)
+	}
+	if fp != ckpt.ConfigFingerprint {
+		return fmt.Errorf("resume: workflow definition changed since suspension (fingerprint %s != checkpoint %s) — re-run the workflow instead", fp, ckpt.ConfigFingerprint)
+	}
+	if err := e.validateStagesAndAgents(ctx); err != nil {
+		return err
+	}
+	if IsAgentQuestionCheckpoint(ckpt) {
+		return checkQuestionDecision(e.pattern.Stages, ckpt, decision)
+	}
+	return checkGateDecision(e.pattern.Stages, ckpt, decision)
+}
+
+// checkQuestionDecision checks a checkpoint taken on an agent's question (see
+// AgentQuestionRequestType) and the answer to it. The checkpoint points back at
+// the asking stage, with only the stages before it completed; the decision must
+// approve with a non-blank answer. REVISE is refused: the stage has no gate and
+// no output to send back.
+func checkQuestionDecision(stages []*loomv1.PipelineStage, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) error {
+	idx := int(ckpt.NextStageIndex)
+	if idx < 0 || idx >= len(stages) || len(ckpt.StageSnapshots) != idx {
+		return fmt.Errorf("resume: corrupt question checkpoint (next_stage_index=%d, snapshots=%d, stages=%d)",
+			ckpt.NextStageIndex, len(ckpt.StageSnapshots), len(stages))
+	}
+	if asking := ckpt.GetPendingGate().GetStageAgentId(); asking != stages[idx].AgentId {
+		return fmt.Errorf("resume: corrupt question checkpoint (asking stage %q is not stage %d, %q)",
+			asking, idx+1, stages[idx].AgentId)
+	}
+	switch decision.GetAction() {
+	case loomv1.GateAction_GATE_ACTION_APPROVE:
+	case loomv1.GateAction_GATE_ACTION_REVISE:
+		return fmt.Errorf("resume: a question from stage %s can only be answered (approve with the answer) or rejected, not revised", stages[idx].AgentId)
+	default:
+		return fmt.Errorf("resume: unsupported decision %s for a question", decision.GetAction())
+	}
+	if strings.TrimSpace(decision.GetFeedback()) == "" {
+		return fmt.Errorf("resume: an answer is required to continue stage %s", stages[idx].AgentId)
+	}
+	return nil
+}
+
+// checkGateDecision checks a checkpoint's gate position against the stages and
+// a decision against that gate. Shared by the pipeline and iterative resumes.
+func checkGateDecision(stages []*loomv1.PipelineStage, ckpt *loomv1.WorkflowCheckpoint, decision *loomv1.GateDecision) error {
+	gatedIndex := int(ckpt.NextStageIndex) - 1
+	if gatedIndex < 0 || gatedIndex >= len(stages) || len(ckpt.StageSnapshots) != gatedIndex+1 {
+		return fmt.Errorf("resume: corrupt checkpoint (next_stage_index=%d, snapshots=%d, stages=%d)",
+			ckpt.NextStageIndex, len(ckpt.StageSnapshots), len(stages))
+	}
+
+	switch decision.GetAction() {
+	case loomv1.GateAction_GATE_ACTION_APPROVE:
+		return nil
+	case loomv1.GateAction_GATE_ACTION_REVISE:
+		gate := stages[gatedIndex].HitlGate
+		if gate == nil {
+			return fmt.Errorf("resume: checkpointed gate stage %s has no hitl_gate", stages[gatedIndex].AgentId)
+		}
+		if strings.TrimSpace(decision.Feedback) == "" {
+			return fmt.Errorf("resume: REVISE decision requires feedback")
+		}
+		if _, err := resolveReviseTarget(stages, gatedIndex, gate); err != nil {
+			return fmt.Errorf("resume: %w", err)
+		}
+		gatedAgentID := stages[gatedIndex].AgentId
+		if ckpt.GetGateRevisionCounts()[gatedAgentID]+1 > maxGateRevisions(gate) {
+			return fmt.Errorf("resume: gate on stage %s exceeded max_revisions (%d)", gatedAgentID, maxGateRevisions(gate))
+		}
+		return nil
+	default:
+		return fmt.Errorf("resume: unsupported gate decision %s", decision.GetAction())
+	}
 }
 
 // deriveInputFromOutput computes the {{previous}} input the next stage would
@@ -278,13 +469,82 @@ func (e *PipelineExecutor) buildCheckpoint(ctx context.Context, workflowID strin
 		NextStageIndex:     int32(gatedIndex + 1), // #nosec G115 -- stage counts are tiny
 		StageSnapshots:     snaps,
 		AllResults:         state.allResults,
-		ModelsUsed:         state.modelsUsed,
+		ModelsUsed:         maps.Clone(state.modelsUsed),
 		ValidationWarnings: state.validationWarnings,
-		GateRevisionCounts: state.gateRevisions,
+		GateRevisionCounts: maps.Clone(state.gateRevisions),
 		PendingGate:        gateReq,
+		CarriedUsage:       e.aux.snapshot(),
 		SharedMemory:       snapshotWorkflowMemory(ctx, e.orchestrator),
 		CreatedAtMs:        time.Now().UnixMilli(),
 	}, nil
+}
+
+// suspendOnAgentQuestion turns a parked stage turn into a durable suspension.
+// The checkpoint points back at stage index i (NextStageIndex = i) with only
+// the stages completed before it, so Resume re-runs the asking stage: the turn
+// never finished, so there is no output of its own to keep. The slices are the
+// executor's loop-local ones: stageOutputs must hold exactly the i stages that
+// completed before the asking stage; allResults is attempt history.
+func (e *PipelineExecutor) suspendOnAgentQuestion(
+	ctx context.Context,
+	workflowID string,
+	state *pipelineState,
+	i int,
+	allResults []*loomv1.AgentResult,
+	stageOutputs []string,
+	modelsUsed map[string]string,
+	validationWarnings []string,
+	parkErr error,
+) error {
+	stage := e.pattern.Stages[i]
+	if len(stageOutputs) != i {
+		return fmt.Errorf("stage %d parked but %d earlier stage outputs are recorded; cannot checkpoint: %w", i+1, len(stageOutputs), parkErr)
+	}
+	state.allResults = allResults
+	state.stageOutputs = stageOutputs
+	state.modelsUsed = modelsUsed
+	state.validationWarnings = validationWarnings
+
+	gateReq := &loomv1.HITLGateRequest{
+		WorkflowId:   workflowID,
+		StageAgentId: stage.AgentId,
+		StageNumber:  int32(i + 1), // #nosec G115 -- stage counts are tiny
+		Question:     parkErr.Error(),
+		RequestType:  AgentQuestionRequestType,
+	}
+	// The parked turn returned no result, so its calls are counted here and
+	// carried in the checkpoint; the host reads the request by id, not text.
+	var parked *agent.TurnParkedError
+	if errors.As(parkErr, &parked) {
+		e.aux.addParked(parked)
+		gateReq.ParkedRequestId = parked.RequestID
+		gateReq.ParkedSessionId = parked.SessionID
+	}
+	// buildCheckpoint points at gatedIndex+1. The asking stage has no output,
+	// so name the stage before it: the checkpoint then points back at i.
+	ckpt, err := e.buildCheckpoint(ctx, workflowID, state, i-1, gateReq)
+	if err != nil {
+		return err
+	}
+	// The stage asking again after an answer (now, or in an earlier pass a
+	// later gate rewound) keeps the answers it already has; the next resume
+	// adds its own to them.
+	if _, answers := e.answersFor(i, state, allResults); len(answers) > 0 {
+		ckpt.StageAnswers = append([]string(nil), answers...)
+	}
+	e.orchestrator.logger.Info("Pipeline suspended on an agent question",
+		zap.String("workflow_id", workflowID),
+		zap.String("stage", stage.AgentId),
+		zap.Int("stage_num", i+1))
+	e.orchestrator.emitProgress(WorkflowProgressEvent{
+		PatternType:    "pipeline",
+		Message:        fmt.Sprintf("Stage %d of %d is waiting for an answer", i+1, len(e.pattern.Stages)),
+		Progress:       int32(float64(i) / float64(len(e.pattern.Stages)) * 100), // #nosec G115
+		CurrentAgentID: stage.AgentId,
+		PartialResults: allResults,
+		HITLRequest:    gateReq,
+	})
+	return &WorkflowSuspended{Checkpoint: ckpt}
 }
 
 // executeFrom runs pipeline stages starting at state.startIndex until
@@ -295,6 +555,14 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 	currentInput := state.currentInput
 	modelsUsed := state.modelsUsed
 	validationWarnings := state.validationWarnings
+
+	// Stages that ran on an answer in an earlier pass keep their session salt.
+	e.answeredSalts = make(map[int]string)
+	for idx := range e.pattern.Stages {
+		if salt, _ := recordedAnswers(allResults, idx); salt != "" {
+			e.answeredSalts[idx] = salt
+		}
+	}
 
 	for i := state.startIndex; i < len(e.pattern.Stages); {
 		stage := e.pattern.Stages[i]
@@ -315,8 +583,22 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 		// Build prompt for this stage. Revision feedback (from a HITL gate
 		// REVISE decision) is threaded into the first stage executed after
 		// the jump, then consumed; the call also blanks stray placeholders.
-		prompt := e.buildStagePrompt(stage, currentInput, stageOutputs)
-		prompt = injectRevisionFeedback(prompt, state.revisionFeedback, state.revisionSource)
+		// The feedback is kept for this stage's output-validation retry,
+		// which builds its prompt afresh: a person's answer that the failed
+		// output never repeated would otherwise be lost to the retry.
+		// A stage that ran on a person's answer and is reached again (a later
+		// gate's REVISE rewound to it, or to a stage before it) gets its
+		// answers again: its re-run starts from its prompt alone.
+		stageFeedback, stageFeedbackSource := state.revisionFeedback, state.revisionSource
+		_, stageAnswers := e.answersFor(i, state, allResults)
+		addFeedback := func(p string) string {
+			p = injectRevisionFeedback(p, stageFeedback, stageFeedbackSource)
+			if len(stageAnswers) > 0 && (stageFeedback == "" || stageFeedbackSource != agentAnswerSource) {
+				p = injectRevisionFeedback(p, formatStageAnswers(stageAnswers), agentAnswerSource)
+			}
+			return p
+		}
+		prompt := addFeedback(e.buildStagePrompt(stage, currentInput, stageOutputs))
 		state.revisionFeedback = ""
 
 		// Execute stage with agent span. Capability leveling is opt-in per
@@ -338,6 +620,13 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 		e.orchestrator.tracer.EndSpan(stageSpan)
 
 		if err != nil {
+			// An agent that asked a person a question ends its turn parked.
+			// That is a pause, not a failure: suspend with a checkpoint that
+			// points back at this stage so the answer re-runs it.
+			var parked *agent.TurnParkedError
+			if errors.As(err, &parked) {
+				return nil, e.suspendOnAgentQuestion(ctx, workflowID, state, i, allResults, stageOutputs, modelsUsed, validationWarnings, err)
+			}
 			return nil, fmt.Errorf("stage %d failed: %w", stageNum, err)
 		}
 
@@ -403,7 +692,19 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 					// Pass prior stage outputs (excluding current failed output) to avoid
 					// leaking the failed output into {{history}} in the retry prompt.
 					priorOutputs := stageOutputs[:len(stageOutputs)-1]
-					retryResult, retryModel := e.retryStage(ctx, workflowID, stage, currentInput, priorOutputs, stageNum, result.Output, validationFailure)
+					retryResult, retryModel, retryErr := e.retryStage(ctx, workflowID, stage, currentInput, priorOutputs, stageNum, result.Output, validationFailure, addFeedback)
+					if retryErr != nil {
+						// The retry attempt parked on a question: the stage
+						// asks again, so it re-runs from scratch on the answer.
+						// The failed first attempt is not a completed stage
+						// (its output is dropped), but it stays in all_results
+						// as attempt history, as a revised stage's superseded
+						// attempt does: the run is about to suspend, and the
+						// aux collector a replaced attempt's cost goes to is
+						// not checkpointed, so this is the only way the run's
+						// cost still counts it.
+						return nil, e.suspendOnAgentQuestion(ctx, workflowID, state, i, allResults, stageOutputs[:len(stageOutputs)-1], modelsUsed, validationWarnings, retryErr)
+					}
 					if retryResult != nil {
 						// The retry replaces the failed attempt's result; keep
 						// the replaced attempt's calls in the run's cost.
@@ -422,6 +723,18 @@ func (e *PipelineExecutor) executeFrom(ctx context.Context, startTime time.Time,
 				} else {
 					return nil, fmt.Errorf("stage %d output validation failed: %s", stageNum, validationFailure)
 				}
+			}
+		}
+
+		// Record the answers this stage ran on (see answerSaltMetadataKey).
+		if salt, answers := e.answersFor(i, state, allResults); salt != "" && len(answers) > 0 {
+			if encoded, err := json.Marshal(answers); err == nil {
+				if result.Metadata == nil {
+					result.Metadata = make(map[string]string, 2)
+				}
+				result.Metadata[answerSaltMetadataKey] = salt
+				result.Metadata[answerAnswersMetadataKey] = string(encoded)
+				e.answeredSalts[i] = salt
 			}
 		}
 
@@ -679,8 +992,21 @@ func (e *PipelineExecutor) executeStageWithSpan(ctx context.Context, workflowID 
 }
 
 // stageSessionID is the session ID a stage's first (or only) chat runs under.
+//
+// The stage that is re-run on a person's answer gets a session of its own
+// (askSalt): the session it asked in still ends in the parked tool batch and
+// owns a pending request, so a host that keeps its agents (and their sessions)
+// across the suspension would refuse the new turn, and the model would see an
+// unfinished tool call. The answer reaches the re-run through its prompt.
 func (e *PipelineExecutor) stageSessionID(workflowID string, stage *loomv1.PipelineStage, stageNum int) string {
-	return fmt.Sprintf("%s-stage%d-%s", workflowID, stageNum, stage.AgentId)
+	id := fmt.Sprintf("%s-stage%d-%s", workflowID, stageNum, stage.AgentId)
+	if e.askSalt != "" && stageNum-1 == e.askStageIndex {
+		id += e.askSalt
+	} else if salt := e.answeredSalts[stageNum-1]; salt != "" {
+		// Ran on an answer in an earlier pass: never the parked session.
+		id += salt
+	}
+	return id
 }
 
 // runStageAgent runs one stage chat under an agent span and builds its
@@ -1071,7 +1397,10 @@ func (e *PipelineExecutor) validateStageOutputSchema(output string, schema strin
 
 // retryStage retries a pipeline stage after validation failure. Each retry uses
 // a fresh session ID and includes the failure reason in the prompt. Returns nil
-// if all retries are exhausted (caller should use graceful degradation).
+// if all retries are exhausted (caller should use graceful degradation). The
+// error is non-nil only when a retry attempt parked on a question for a person
+// (agent.TurnParkedError): that must suspend the run, not be retried or
+// swallowed like an ordinary failed attempt.
 func (e *PipelineExecutor) retryStage(
 	ctx context.Context,
 	workflowID string,
@@ -1081,15 +1410,18 @@ func (e *PipelineExecutor) retryStage(
 	stageNum int,
 	failedOutput string,
 	validationFailure string,
-) (*loomv1.AgentResult, string) {
+	addFeedback func(string) string,
+) (*loomv1.AgentResult, string, error) {
 	maxRetries := cappedRetries(stage.RetryPolicy.MaxRetries)
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if ctx.Err() != nil {
-			return nil, ""
+			return nil, "", nil
 		}
-		// Build retry prompt with validation feedback
-		basePrompt := e.buildStagePrompt(stage, previousInput, allOutputs)
+		// Build retry prompt with validation feedback. The feedback the failed
+		// attempt was given (a person's answer, a reviewer's revision) goes in
+		// again: nothing guarantees the failed output repeated it.
+		basePrompt := addFeedback(e.buildStagePrompt(stage, previousInput, allOutputs))
 		retryPrompt := e.buildStageRetryPrompt(basePrompt, failedOutput, validationFailure, stage.OutputSchema, stage.RetryPolicy.IncludeValidValues, attempt, maxRetries)
 
 		// Fresh session ID for retry
@@ -1103,6 +1435,10 @@ func (e *PipelineExecutor) retryStage(
 
 		result, model, err := e.executeStageWithSpan(ctx, retryWorkflowID, stage, retryPrompt, stageNum)
 		if err != nil {
+			var parked *agent.TurnParkedError
+			if errors.As(err, &parked) {
+				return nil, "", err
+			}
 			e.orchestrator.logger.Warn("Stage retry execution failed",
 				zap.Int("stage", stageNum),
 				zap.Int("attempt", attempt),
@@ -1136,7 +1472,7 @@ func (e *PipelineExecutor) retryStage(
 			e.orchestrator.logger.Info("Stage passed validation after retry",
 				zap.Int("stage", stageNum),
 				zap.Int("attempt", attempt))
-			return result, model
+			return result, model, nil
 		}
 
 		// This attempt failed validation and its result is dropped; keep its
@@ -1151,7 +1487,7 @@ func (e *PipelineExecutor) retryStage(
 	e.orchestrator.logger.Warn("Stage failed validation after all retries, continuing with last output",
 		zap.Int("stage", stageNum),
 		zap.Int("retries", maxRetries))
-	return nil, ""
+	return nil, "", nil
 }
 
 // buildStageRetryPrompt constructs a retry prompt that explains what went wrong
