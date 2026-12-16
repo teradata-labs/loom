@@ -190,6 +190,12 @@ const (
 	MemoryTypeFailure       = "failure"
 	MemoryTypeObservation   = "observation"
 	MemoryTypeConsolidation = "consolidation"
+	// MemoryTypeFailureRecovery holds an abstract problem -> solution lesson
+	// learned when the agent recovers from a failure. Distinct from
+	// MemoryTypeFailure (produced by the conversation extractor, which skips
+	// tool messages): these records are failure-keyed and carry an actionable
+	// solution for reuse. See docs/plans/failure-recovery-memory-spec.md.
+	MemoryTypeFailureRecovery = "failure_recovery"
 	// MemoryTypeLesson is durable working knowledge an agent verified by
 	// doing: an error and the fix that observably resolved it, a schema fact
 	// learned by probing, an environment quirk. The extraction prompt only
@@ -203,6 +209,11 @@ const (
 	// LessonPartitionSuffix follows an agent's graph-memory key to name its
 	// private lesson partition ("<key>__lessons").
 	LessonPartitionSuffix = "__lessons"
+	// FailureRecoveryPartitionSuffix follows an agent's graph-memory key to name
+	// the partition only the failure-recovery engine reads and writes
+	// ("<key>__failure_recovery"), so the per-turn graph-memory recall and the
+	// lesson miner never see these rows.
+	FailureRecoveryPartitionSuffix = "__failure_recovery"
 	// FleetLessonPartition is the partition every agent on a server shares
 	// when fleet_lesson_sharing is on.
 	FleetLessonPartition = "__fleet_lessons__"

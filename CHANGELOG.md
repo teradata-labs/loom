@@ -426,6 +426,27 @@ Reported `cost_usd` figures change for the models below; compare costs across th
 
 ### Added
 
+#### Failure-Recovery Memory
+- Opt-in durable memory of abstract problem -> solution lessons, learned when an agent recovers from a tool failure and stored in graph memory (`pkg/failurerecovery`). Off by default (`failure_recovery.enabled`); once enabled, `proactive.enabled` and `proactive.llm_intent` default to true (one extra model call per user turn for `llm_intent`, skipped while the agent has no stored lessons) and can be set to false.
+- Reactive recall injects a matching lesson when a tool fails; proactive recall (separately gated) pre-warns at the start of a user query.
+- Configured with the new proto field `BehaviorConfig.failure_recovery` (`FailureRecoveryConfig`, `FailureRecoveryProactiveConfig`, `FailureRecoveryLLMAbstractionConfig`) and `behavior.failure_recovery` in agent YAML. Options: `user_scoped`, `preserve_details`, `proactive.llm_intent`, `llm_abstraction`.
+- Optional LLM-drafted lessons (`llm_abstraction`) require `user_scoped: true`; loading a config with `llm_abstraction.enabled` and no `user_scoped` fails, and the engine will not build the LLM abstractor without it. Drafts pass a leak gate (a best-effort pattern filter, not an allowlist) and fall back to rule-based abstraction on error. The gate checks quoted or bracketed values, dotted names and tokens containing a digit; an unquoted table name, a login without a dot, or a name inside a sentence is not detected (pinned by `TestLeaksRawLiteral_KnownLimits`). Recalled remedies are injected as quoted text labelled as reference data, not instructions.
+- A hint is the remedy derived from the earlier error text; it is not verified for the current call, and the injected note says so.
+- After a failed tool batch, remedies are delivered in the graph-memory lesson lane's `<system-reminder>` (not appended to the tool result), as a labelled section, de-duplicated against the lane's lessons by word overlap and capped at 3. At turn start the pitfall note is joined to the lane's note.
+- Failure-recovery rows use memory type `failure_recovery` in their own partition (`<agent>__failure_recovery`), separate from the graph-memory `lesson` lane. There is no de-duplication between the two lanes.
+- Background lesson drafting runs on its own `failure_recovery.learn` span, and the server waits for it at shutdown before closing the registry.
+- `semantic_only` was removed from the proto (field 9 reserved); the deterministic pre-execution guard design record was deleted.
+- Requires a graph memory store. Uses a vector embedder when configured, otherwise FTS5.
+- Postgres migration `000033` adds (the next free number after `000032` at the time of writing; whichever PR merges later renumbers) `graph_memories.embedding_model` and, only when the pgvector extension is available, a dimension-agnostic `embedding vector` column. Without pgvector the migration succeeds, embeddings are not stored, and recall uses keyword search. Status: Beta; see `docs/plans/failure-recovery-memory-spec.md` for limits.
+
+#### Graph-Memory Eviction
+- Optional background sweep (`storage.memory_eviction.*`, disabled by default) that decays salience of idle rows and soft-evicts stale, rarely reused memories by setting `expires_at`; nothing is deleted. Works on SQLite and PostgreSQL. Decay needs an explicit `max_idle_seconds` (`decay_factor > 0` with `max_idle_seconds: 0` is rejected at load, as is a negative value). On PostgreSQL the sweep needs a role with `BYPASSRLS` (or a superuser), which turns row-level security off for every request on the store's single pool; the server checks this at startup and, if the role lacks it, does not start the sweep and logs "Graph-memory eviction sweep NOT started".
+
+#### Bedrock Embeddings
+- Bedrock embedding provider (`pkg/embedding/bedrock.go`), Amazon Titan Text Embeddings V2 only (other Bedrock embedding models are rejected at construction), with a configurable `embedding.region`, falling back to the LLM `bedrock_region`.
+
+#### MCP Embedded-Error Detection
+- `detect_embedded_errors` per MCP server: promotes a successful tool result whose payload encodes an application-level failure (for example `{"ok":false,"error":"..."}`) to a tool error. Off by default.
 - **Task attribution and timeline read model (#378)** — `taskctx.Attribution` on the context stamps `task_id` onto messages and human requests on both backends; `TimelineReader` merges `messages`, `task_history` and `human_requests` projections for a task (no RPC yet). `ImplicitTaskConfig` (`TaskBoardConfig` field 7) tunes runtime recording: `mode`, `triggers`, `excluded_triggers`, `max_per_session`, `agent_visible`; unparseable values fail closed.
 - **`Task.created_via` on the wire** (`task.proto` field 29) so API and UI consumers of `ListTasks`/`GetBoard` can tell runtime-minted tasks from an agent's own. Tasks created over the `CreateTask` RPC without an explicit value are stamped `user`.
 - **`task.TaskCanceller`** optional store capability: a status-guarded cancel, implemented by the SQLite and Postgres stores, so a cancel racing a close is decided at the row and never flips a DONE task to CANCELLED. Stores without it take a guarded read-modify-write fallback.

@@ -32,6 +32,7 @@ import (
 	"go.uber.org/zap"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/embedding"
 	"github.com/teradata-labs/loom/pkg/llm/vercelgateway"
 	"github.com/teradata-labs/loom/pkg/types"
 )
@@ -313,6 +314,13 @@ llm:
 	gc := vercelGatewayConfigFrom(cfg.LLM)
 	assert.Equal(t, testGatewayKey, gc.APIKey)
 	require.NoError(t, gc.Routing.Validate())
+}
+
+func TestBedrockEmbeddingModel(t *testing.T) {
+	assert.Equal(t, embedding.DefaultTitanModelID, bedrockEmbeddingModel(""))
+	assert.Equal(t, embedding.DefaultTitanModelID, bedrockEmbeddingModel("text-embedding-3-small"), "the OpenAI viper default must not reach Bedrock")
+	assert.Equal(t, "amazon.titan-embed-text-v2:0", bedrockEmbeddingModel("amazon.titan-embed-text-v2:0"))
+	assert.Equal(t, "cohere.embed-english-v3", bedrockEmbeddingModel("cohere.embed-english-v3"), "explicit choices pass through to the embedder's own validation")
 }
 
 func TestNewVercelGatewayEmbedder(t *testing.T) {

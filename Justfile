@@ -119,6 +119,18 @@ test-e2e-storage-all:
 test-pkg pkg:
     GOWORK=off go test -tags fts5 -race -v ./{{pkg}}/...
 
+# Demo the failure-recovery memory POC against a live Postgres/pgvector DB.
+# Tells the two-session story (learn once, reuse across sessions) and asserts
+# every claim, including PII-safety. Uses the keyword (FTS) fallback path, so no
+# embedder is required. The DB URL is read from TEST_POSTGRES_URL (no default
+# credentials are embedded here), or pass it explicitly:
+#   just demo-failure-recovery postgres://user:pass@host:5432/db
+demo-failure-recovery db=env_var_or_default("TEST_POSTGRES_URL", ""):
+    @test -n "{{db}}" || (echo "set TEST_POSTGRES_URL or pass a postgres:// URL as the argument" >&2; exit 1)
+    TEST_POSTGRES_URL="{{db}}" \
+        GOWORK=off go test -tags "fts5 integration" -v -count=1 \
+        ./pkg/storage/postgres/ -run TestDemo_FailureRecovery_CrossSession
+
 # Run benchmarks
 bench:
     GOWORK=off go test -tags fts5 -bench=. -benchmem ./...

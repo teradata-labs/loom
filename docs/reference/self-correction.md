@@ -480,6 +480,19 @@ Suggestions:
 **Strategy**: Limited retry (max 3 attempts)
 
 
+## MCP Embedded-Error Detection
+
+`mcp.servers.<name>.detect_embedded_errors` (default `false`) promotes a successful MCP tool result to a tool error when its JSON payload encodes a failure, for example `{"ok": false, "error": "..."}`. It is for servers that report failures as successful results instead of setting `isError`, so failure recovery and retry logic can react.
+
+A top-level `"status": "failed"` or a non-empty `"error"` field counts as a failure. A tool that successfully reports a failed domain state, such as a job-status tool returning `{"status": "failed"}`, is therefore also promoted. Enable the option only for servers known to encode errors in the payload.
+
+```yaml
+mcp:
+  servers:
+    my-gateway:
+      detect_embedded_errors: true
+```
+
 ## Circuit Breakers
 
 ### Overview

@@ -102,6 +102,55 @@ const (
 	DefaultBedrockTemperature = 1.0
 )
 
+// LoadAWSConfig builds the AWS config for Bedrock from cfg. It is the single
+// credential path shared by the LLM client and the embeddings client
+// (pkg/embedding). Precedence: bearer token > explicit keys > named profile >
+// default credential chain. cfg.Region must already be set.
+func LoadAWSConfig(ctx context.Context, cfg Config) (aws.Config, error) {
+	var (
+		awsCfg aws.Config
+		err    error
+	)
+
+	switch {
+	case cfg.BearerToken != "":
+		// Bearer token bypasses SigV4; no credentials needed.
+		awsCfg, err = config.LoadDefaultConfig(ctx, config.WithRegion(cfg.Region))
+	case cfg.AccessKeyID != "" && cfg.SecretAccessKey != "":
+		awsCfg, err = config.LoadDefaultConfig(ctx,
+			config.WithRegion(cfg.Region),
+			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
+				cfg.AccessKeyID,
+				cfg.SecretAccessKey,
+				cfg.SessionToken,
+			)),
+		)
+	case cfg.Profile != "":
+		awsCfg, err = config.LoadDefaultConfig(ctx,
+			config.WithRegion(cfg.Region),
+			config.WithSharedConfigProfile(cfg.Profile),
+		)
+	default:
+		awsCfg, err = config.LoadDefaultConfig(ctx, config.WithRegion(cfg.Region))
+	}
+	if err != nil {
+		return awsCfg, fmt.Errorf("failed to load AWS config: %w", err)
+	}
+
+	// Configure bearer auth on the aws.Config so the bedrockruntime client
+	// uses it instead of SigV4 signing.
+	if cfg.BearerToken != "" {
+		token := cfg.BearerToken
+		awsCfg.BearerAuthTokenProvider = bearer.TokenProviderFunc(
+			func(context.Context) (bearer.Token, error) {
+				return bearer.Token{Value: token}, nil
+			},
+		)
+		awsCfg.AuthSchemePreference = []string{"httpBearerAuth"}
+	}
+	return awsCfg, nil
+}
+
 // NewClient creates a new Bedrock client.
 func NewClient(cfg Config) (*Client, error) {
 	// Set defaults - check environment variables first
@@ -127,55 +176,9 @@ func NewClient(cfg Config) (*Client, error) {
 		cfg.MaxTokens = DefaultBedrockMaxTokens
 	}
 
-	// Build AWS config.
-	// Bearer token is highest priority — skip SigV4 credential loading entirely.
-	var awsCfg aws.Config
-	var err error
-
-	if cfg.BearerToken != "" {
-		// Option 0: Bearer token (bypasses SigV4 — no credentials needed)
-		awsCfg, err = config.LoadDefaultConfig(context.Background(),
-			config.WithRegion(cfg.Region),
-		)
-	} else if cfg.AccessKeyID != "" && cfg.SecretAccessKey != "" {
-		// Option 1: Explicit credentials provided
-		awsCfg, err = config.LoadDefaultConfig(context.Background(),
-			config.WithRegion(cfg.Region),
-			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
-				cfg.AccessKeyID,
-				cfg.SecretAccessKey,
-				cfg.SessionToken,
-			)),
-		)
-	} else if cfg.Profile != "" {
-		// Option 2: Use named profile
-		awsCfg, err = config.LoadDefaultConfig(context.Background(),
-			config.WithRegion(cfg.Region),
-			config.WithSharedConfigProfile(cfg.Profile),
-		)
-	} else {
-		// Option 3: Use default credentials chain (IAM role, env vars, profile)
-		awsCfg, err = config.LoadDefaultConfig(context.Background(),
-			config.WithRegion(cfg.Region),
-		)
-	}
-
+	awsCfg, err := LoadAWSConfig(context.Background(), cfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load AWS config: %w", err)
-	}
-
-	// When bearer token is set programmatically, configure it on the aws.Config
-	// so the bedrockruntime client uses bearer auth instead of SigV4 signing.
-	// This is consistent with client_sdk.go and makes the token visible in
-	// the config object for debugging.
-	if cfg.BearerToken != "" {
-		token := cfg.BearerToken
-		awsCfg.BearerAuthTokenProvider = bearer.TokenProviderFunc(
-			func(ctx context.Context) (bearer.Token, error) {
-				return bearer.Token{Value: token}, nil
-			},
-		)
-		awsCfg.AuthSchemePreference = []string{"httpBearerAuth"}
+		return nil, err
 	}
 
 	// Initialize rate limiter - shared per (region, model) quota boundary.

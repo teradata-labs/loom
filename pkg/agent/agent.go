@@ -32,6 +32,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/decision/sites"
 	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/fabric"
+	"github.com/teradata-labs/loom/pkg/failurerecovery"
 	"github.com/teradata-labs/loom/pkg/llm"
 	mcpadapter "github.com/teradata-labs/loom/pkg/mcp/adapter"
 	"github.com/teradata-labs/loom/pkg/memory"
@@ -3202,6 +3203,13 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		return nil, fmt.Errorf("reading the execution-event step counter: %w", stepErr)
 	}
 
+	// Proactive failure-recovery notes: computed per turn (again on a resumed
+	// turn) and carried like the graph-memory note, as a turn reminder, never a
+	// stored message.
+	pitfallNote := a.failureRecoveryPitfallNote(ctx, session, memoryNote)
+	// One block per turn: the lane's note and the pitfall note ride together.
+	memoryNote, pitfallNote = mergeTurnNotes(memoryNote, pitfallNote)
+
 	// Conversation loop
 	for turnCount < a.config.MaxTurns && toolExecutionCount < a.config.MaxToolExecutions {
 		if leaseErr := sessionLeaseLost(ctx); leaseErr != nil {
@@ -3238,7 +3246,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// exactly the high-pressure moment) and never persisted. Each budget
 		// reminder is sent once per turn, on the first call that crosses its
 		// threshold (TurnReminder): its count is the one at that call.
-		reminders := []TurnReminder{{Kind: ReminderGraphMemory, Text: memoryNote}}
+		reminders := []TurnReminder{{Kind: ReminderGraphMemory, Text: memoryNote}, {Kind: ReminderFailureRecovery, Text: pitfallNote}}
 		if session.SegmentedMem != nil {
 			// Check tool execution reminder
 			toolReminder := buildSoftReminder(toolExecutionCount, a.config.MaxToolExecutions)
@@ -4001,8 +4009,8 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// lesson partition with the error text, so a lesson whose trigger is
 		// the error itself (invisible to the conversation-start lane, which
 		// matches task wording) lands right before the model's retry turn.
-		if len(st.errTexts) > 0 {
-			a.injectErrorLessons(ctx, session, st.errTexts)
+		if len(st.errTexts) > 0 || len(st.frHints) > 0 {
+			a.injectBatchRecall(ctx, session, st.errTexts, st.frHints)
 		}
 
 		// This step's batch finished dispatching inline (the common, non-crash
@@ -4028,7 +4036,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	// If we hit max turns/executions, make one final LLM call to synthesize results
 	// This ensures the agent provides meaningful output instead of a generic error message
 	emitProgress(ctx, StageSynthesis, synthesisStageProgress, "Synthesizing tool execution results", "")
-	resp, err := a.synthesizeFinalResponse(ctx, session, span, memoryNote, turnCount, toolExecutionCount, allToolExecutions, turnUsage, turnCalls, unbilled, &folds)
+	resp, err := a.synthesizeFinalResponse(ctx, session, span, memoryNote, pitfallNote, turnCount, toolExecutionCount, allToolExecutions, turnUsage, turnCalls, unbilled, &folds)
 	if err == nil {
 		unbilled = Usage{} // the final row carries it (synthesizeFinalResponse)
 	}
@@ -4074,7 +4082,10 @@ type batchState struct {
 	// batchState rather than the loop because dispatchOneCall — which fills
 	// it — is shared with ResumeChat's parked-batch completion.
 	errTexts []string
-
+	// frHints: failure-recovery remedies recalled for this batch's failed
+	// calls. They are rendered with the lane's block after the batch (one
+	// injection per batch), not appended to the tool results.
+	frHints []frBatchHint
 	// Resource-await park (park_resource.go). parkableTail mirrors the
 	// pre-scan's durability gate and is set ONLY by the conversation loop —
 	// the resume path leaves it false, so completions never nest a resource
@@ -4253,7 +4264,7 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 	// A failed intent is returned on the prepared call, not committed here: the
 	// call must not run, and settleCall commits its error row so that a group
 	// member's row still lands after the rows of the members before it.
-	//
+
 	// The call's context will record the tools this provider call advertised
 	// (after recovery filtering), so a script engine never re-derives a wider
 	// set. On resume st.tools is the requesting call's recorded projection,
@@ -4476,6 +4487,33 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 		}
 	}
 
+	// === FEATURE INTEGRATION: Failure-Recovery Memory ===
+	// Best-effort, off by default. On failure: classify the error, stage the
+	// abstracted failure, and recall any known fix (reactive). On success: learn
+	// the lesson if this tool just recovered (write-once). Uses the stable agent
+	// name so lessons persist across sessions, and classifies each failure into
+	// tool_args / guardrail / tool_exec so scoping stays sharp. Recalled remedies
+	// are buffered on the batch and injected once with the lane's block.
+	// See docs/plans/failure-recovery-memory-spec.md.
+	if a.failureRecovery.Enabled() {
+		span.SetAttribute("config.failure_recovery", true)
+		if err != nil || (result != nil && result.Error != nil) {
+			errText := failureErrorText(result, err)
+			class := failurerecovery.ClassifyError(errText)
+			a.failureRecovery.OnToolFailure(session.ID, class, toolCall.Name, errText)
+			if hints := a.failureRecovery.ReactiveHints(ctx, a.config.Name, session.ID, class, toolCall.Name, errText, span); len(hints) > 0 {
+				st.frHints = append(st.frHints, frBatchHint{Tool: toolCall.Name, Hints: hints})
+				span.AddEvent("failure_recovery.hint_injected", map[string]interface{}{
+					"failure_recovery.hook":  "reactive",
+					"failure_recovery.class": class,
+					"failure_recovery.hints": len(hints),
+				})
+			}
+		} else {
+			a.failureRecovery.OnToolSuccess(ctx, a.config.Name, session.ID, toolCall.Name, span)
+		}
+	}
+
 	// Format tool result with escalation if needed
 	formattedResult := a.formatToolResult(ctx, session.ID, toolCall.Name, result, err)
 	if escalationMsg != "" {
@@ -4560,7 +4598,7 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 // row holds it, on the synthesis fallback too; Usage stays the synthesis
 // call's own. folds is the turn's notice: a relief pass of this send that
 // sheds is counted in it and announced (foldNotice.announce); nil skips that.
-func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *observability.Span, memoryNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int, unbilled Usage, folds *foldNotice) (*Response, error) {
+func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *observability.Span, memoryNote, pitfallNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int, unbilled Usage, folds *foldNotice) (*Response, error) {
 	// Add a synthesis request to the conversation
 	// Include explicit format instructions since they may have been compressed in context
 	synthesisPrompt := "You must provide your final answer NOW with whatever information you have gathered so far. Summarize your findings: what actions were taken, what results were produced, and any remaining steps the user would need to complete manually. Be concise and actionable. You MUST respond with text — do not return an empty response."
@@ -4578,7 +4616,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 	segMem, _ := session.SegmentedMem.(*SegmentedMemory)
 	if segMem != nil {
 		a.setAdvertisedTools(segMem, nil)
-		segMem.SetTransientTail(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote})
+		segMem.SetTransientTail(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote}, TurnReminder{Kind: ReminderFailureRecovery, Text: pitfallNote})
 	}
 	// The loop ends here when the last step used up the tool budget, so this
 	// send can carry that step's results: the same check as a loop send.
@@ -4587,10 +4625,10 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 	// no-op then, and pins it here when the loop never sent it.
 	synthesisMessages := func() []Message {
 		if segMem != nil {
-			segMem.PinTurnNotes(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote})
+			segMem.PinTurnNotes(TurnReminder{Kind: ReminderGraphMemory, Text: memoryNote}, TurnReminder{Kind: ReminderFailureRecovery, Text: pitfallNote})
 			return session.GetMessages()
 		}
-		return withSystemReminder(session.GetMessages(), memoryNote)
+		return withSystemReminder(session.GetMessages(), memoryNote, pitfallNote)
 	}
 	sendSynthesis := func() (*LLMResponse, error) {
 		msgs := synthesisMessages()
@@ -5857,6 +5895,9 @@ func (a *Agent) DeleteSession(sessionID string) {
 	// Release the session's decision-layer budget accounting, which is
 	// likewise bounded by live sessions only because retirement frees it.
 	a.decisionRouter.ForgetSession(sessionID)
+	// Drop the failure-recovery tracker (staged, never-recovered failures).
+	// EndSession is nil-receiver-safe.
+	a.failureRecovery.EndSession(sessionID)
 }
 
 // ApprovedSet returns the executor's approved-set accessor; nil until one is
@@ -5897,6 +5938,13 @@ func (a *Agent) ClearAllSessions() {
 	if a.implicitTasks != nil {
 		for _, s := range a.memory.ListSessions() {
 			a.implicitTasks.ForgetSession(s.ID)
+		}
+	}
+	// Failure-recovery trackers are per-session too; free them before ClearAll
+	// empties the list (EndSession is nil-receiver-safe).
+	if a.failureRecovery != nil {
+		for _, s := range a.memory.ListSessions() {
+			a.failureRecovery.EndSession(s.ID)
 		}
 	}
 	a.memory.ClearAll()
@@ -6472,6 +6520,15 @@ func WithGraphMemoryStore(store memory.GraphMemoryStore, config *loomv1.GraphMem
 	return func(a *Agent) {
 		a.graphMemoryStore = store
 		a.graphMemoryConfig = config
+	}
+}
+
+// WithFailureRecovery installs the failure-recovery memory engine. The engine is
+// best-effort and disabled unless its own config enables it, so this option is
+// always safe to pass. See docs/plans/failure-recovery-memory-spec.md.
+func WithFailureRecovery(engine *failurerecovery.Engine) Option {
+	return func(a *Agent) {
+		a.failureRecovery = engine
 	}
 }
 
