@@ -153,7 +153,7 @@ func formatFailureRecoveryHint(tool string, hints []string) string {
 
 // latestUserIntent returns the most recent user message content, used as the
 // task intent for proactive recall. Intent is already natural-language and
-// PII-lighter than tool arguments (spec Â§9).
+// PII-lighter than tool arguments (spec §9).
 func latestUserIntent(session *types.Session) string {
 	msgs := session.GetMessages()
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -168,8 +168,10 @@ func latestUserIntent(session *types.Session) string {
 // intent against stored problems and returns the notes as text for the turn's
 // reminder, or "" when there is nothing to say. Computed per turn (and again on
 // a resumed turn, since nothing of it is stored). Best-effort; gated by
-// ProactiveEnabled.
-func (a *Agent) failureRecoveryPitfallNote(ctx context.Context, session *types.Session) string {
+// ProactiveEnabled. laneNote is the graph-memory note for the same turn; a
+// remedy that restates one of its lines is dropped, and at most
+// maxMergedFailureRecoveryHints remain.
+func (a *Agent) failureRecoveryPitfallNote(ctx context.Context, session *types.Session, laneNote string) string {
 	if !a.failureRecovery.ProactiveEnabled() {
 		return ""
 	}
@@ -182,6 +184,7 @@ func (a *Agent) failureRecoveryPitfallNote(ctx context.Context, session *types.S
 	defer a.tracer.EndSpan(span)
 
 	hints := a.failureRecovery.ProactiveHints(ctx, a.config.Name, intent, span)
+	hints = dedupeProactiveHints(hints, laneNote)
 	if len(hints) == 0 {
 		return ""
 	}

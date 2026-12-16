@@ -3206,7 +3206,9 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	// Proactive failure-recovery notes: computed per turn (again on a resumed
 	// turn) and carried like the graph-memory note, as a turn reminder, never a
 	// stored message.
-	pitfallNote := a.failureRecoveryPitfallNote(ctx, session)
+	pitfallNote := a.failureRecoveryPitfallNote(ctx, session, memoryNote)
+	// One block per turn: the lane's note and the pitfall note ride together.
+	memoryNote, pitfallNote = mergeTurnNotes(memoryNote, pitfallNote)
 
 	// Conversation loop
 	for turnCount < a.config.MaxTurns && toolExecutionCount < a.config.MaxToolExecutions {
@@ -4007,8 +4009,8 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// lesson partition with the error text, so a lesson whose trigger is
 		// the error itself (invisible to the conversation-start lane, which
 		// matches task wording) lands right before the model's retry turn.
-		if len(st.errTexts) > 0 {
-			a.injectErrorLessons(ctx, session, st.errTexts)
+		if len(st.errTexts) > 0 || len(st.frHints) > 0 {
+			a.injectBatchRecall(ctx, session, st.errTexts, st.frHints)
 		}
 
 		// This step's batch finished dispatching inline (the common, non-crash
@@ -4080,7 +4082,10 @@ type batchState struct {
 	// batchState rather than the loop because dispatchOneCall — which fills
 	// it — is shared with ResumeChat's parked-batch completion.
 	errTexts []string
-
+	// frHints: failure-recovery remedies recalled for this batch's failed
+	// calls. They are rendered with the lane's block after the batch (one
+	// injection per batch), not appended to the tool results.
+	frHints []frBatchHint
 	// Resource-await park (park_resource.go). parkableTail mirrors the
 	// pre-scan's durability gate and is set ONLY by the conversation loop —
 	// the resume path leaves it false, so completions never nest a resource
@@ -4487,9 +4492,9 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 	// abstracted failure, and recall any known fix (reactive). On success: learn
 	// the lesson if this tool just recovered (write-once). Uses the stable agent
 	// name so lessons persist across sessions, and classifies each failure into
-	// tool_args / guardrail / tool_exec so scoping stays sharp.
+	// tool_args / guardrail / tool_exec so scoping stays sharp. Recalled remedies
+	// are buffered on the batch and injected once with the lane's block.
 	// See docs/plans/failure-recovery-memory-spec.md.
-	var failureRecoveryHint string
 	if a.failureRecovery.Enabled() {
 		span.SetAttribute("config.failure_recovery", true)
 		if err != nil || (result != nil && result.Error != nil) {
@@ -4497,7 +4502,7 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 			class := failurerecovery.ClassifyError(errText)
 			a.failureRecovery.OnToolFailure(session.ID, class, toolCall.Name, errText)
 			if hints := a.failureRecovery.ReactiveHints(ctx, a.config.Name, session.ID, class, toolCall.Name, errText, span); len(hints) > 0 {
-				failureRecoveryHint = formatFailureRecoveryHint(toolCall.Name, hints)
+				st.frHints = append(st.frHints, frBatchHint{Tool: toolCall.Name, Hints: hints})
 				span.AddEvent("failure_recovery.hint_injected", map[string]interface{}{
 					"failure_recovery.hook":  "reactive",
 					"failure_recovery.class": class,
@@ -4513,9 +4518,6 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 	formattedResult := a.formatToolResult(ctx, session.ID, toolCall.Name, result, err)
 	if escalationMsg != "" {
 		formattedResult = formatToolResultWithEscalation(formattedResult, err, escalationMsg)
-	}
-	if failureRecoveryHint != "" {
-		formattedResult += failureRecoveryHint
 	}
 
 	// Advisory note after repeated identical calls (the call itself already ran).

@@ -1713,8 +1713,8 @@ func (a *Agent) completeParkedBatch(ctx Context, sess *Session, batch Message, r
 	// dispatchOneCall fills st.errTexts on both paths, so without this a
 	// resumed batch's failures would collect lesson evidence and silently
 	// drop it — the drift sharing the dispatch body exists to prevent.
-	if len(st.errTexts) > 0 {
-		a.injectErrorLessons(ctx, sess, st.errTexts)
+	if len(st.errTexts) > 0 || len(st.frHints) > 0 {
+		a.injectBatchRecall(ctx, sess, st.errTexts, st.frHints)
 	}
 }
 
