@@ -2082,6 +2082,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 
 	// Inject session ID into context for tool access
 	ctx = session.WithSessionID(ctx, sessionID)
+	ctx = observability.ContextWithTracer(ctx, a.tracer)
 
 	// Session-handle lifecycle (issue #345): MCP tools that mint session
 	// handles get them auto-released when this conversation ends. Agent

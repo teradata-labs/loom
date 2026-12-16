@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,9 +21,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/session"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/types"
 )
 
 // anchorCall is one request the fake Anchor server received.
@@ -328,7 +333,8 @@ func TestWebBrowseTool_Screenshot(t *testing.T) {
 	require.True(t, result.Success, "%+v", result.Error)
 
 	path := result.Data.(map[string]interface{})["path"].(string)
-	assert.Equal(t, filepath.Join(os.Getenv("LOOM_DATA_DIR"), "screenshots"), filepath.Dir(path))
+	assert.Equal(t, filepath.Join(os.Getenv("LOOM_DATA_DIR"), "artifacts", "sessions",
+		session.SessionIDFromContext(ctx), "scratchpad", "web-browse"), filepath.Dir(filepath.Dir(path)))
 	png, err := os.ReadFile(path) // #nosec G304 -- path written by the tool under a test temp dir
 	require.NoError(t, err)
 	assert.Equal(t, []byte("\x89PNG fake"), png)
@@ -435,8 +441,137 @@ func TestWebBrowseTool_Content(t *testing.T) {
 	assert.Equal(t, "/v1/tools/execute-code", got.Path)
 	assert.Equal(t, "sessionId=anchor-123", got.Query)
 	assert.Contains(t, got.Body["code"], "text.slice(0, 500)")
-	assert.Contains(t, got.Body["code"], `e.type === "password" ? ""`, "password values are never returned")
-	assert.Contains(t, got.Body["code"], fmt.Sprintf("})), %d);", MaxContentFields))
+	assert.Contains(t, got.Body["code"], fmt.Sprintf("}, %d);", MaxContentFields))
+}
+
+func TestWebBrowseContentFieldFiltering(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("Node is needed to execute the browser snippet")
+	}
+	tool, fake, ctx := setupWebBrowse(t)
+	for _, action := range []string{"start", "content"} {
+		res, err := tool.Execute(ctx, map[string]interface{}{"action": action})
+		require.NoError(t, err)
+		require.True(t, res.Success)
+	}
+	// Execute the exact outgoing snippet with synthetic DOM controls.
+	const fixture = `
+const getComputedStyle = () => ({visibility:"visible"});
+const controls = [
+  {type:"hidden", name:"csrf"}, {hidden:true}, {type:"password"},
+  {name:"card_number"}, {id:"security-code"}, {autocomplete:"billing cc-exp"},
+  {name:"expiry_month"}, {placeholder:"CVV"}, {labels:[{textContent:"Card number"}]},
+  {name:"api_key"}, {autocomplete:"one-time-code"}, {name:"authToken"},
+  {name:"customer", value:"Alex"}, {type:"checkbox", checked:true, value:"yes"}
+].map(e => ({tagName:"INPUT", type:"text", value:"SENSITIVE", getClientRects:()=>[1],
+  getAttribute:()=>null, ...e}));
+const page = {innerText:()=>"", title:()=>"", url:()=>"", $$eval:(_,fn,max)=>fn(controls,max)};
+(async () => {
+`
+	cmd := exec.CommandContext(t.Context(), "node", "-")
+	cmd.Stdin = strings.NewReader(fixture + fake.last().Body["code"].(string) +
+		"\n})().then(p => console.log(JSON.stringify(p.fields)));")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	require.NotContains(t, string(out), "SENSITIVE")
+	require.NotContains(t, string(out), "csrf")
+	var fields []struct {
+		Value   string
+		Checked bool
+	}
+	require.NoError(t, json.Unmarshal(out, &fields))
+	require.Len(t, fields, 12)
+	assert.Equal(t, "Alex", fields[len(fields)-2].Value)
+	assert.True(t, fields[len(fields)-1].Checked)
+}
+
+func TestWebBrowseScreenshotLifecycle(t *testing.T) {
+	tool, _, ctx := setupWebBrowse(t)
+	id := session.SessionIDFromContext(ctx)
+	other := session.WithSessionID(ctx, id+"-other")
+	t.Cleanup(func() { forgetBrowseSession(id + "-other") })
+	capture := func(c context.Context) string {
+		c = types.ContextWithUserID(c, "alice")
+		var path string
+		for _, action := range []string{"start", "screenshot", "end"} {
+			if action == "screenshot" {
+				res, err := tool.Execute(types.ContextWithUserID(c, "bob"), map[string]interface{}{"action": action})
+				require.NoError(t, err)
+				require.False(t, res.Success)
+			}
+			res, err := tool.Execute(c, map[string]interface{}{"action": action})
+			require.NoError(t, err)
+			require.True(t, res.Success, "%+v", res.Error)
+			if action == "screenshot" {
+				path = res.Data.(map[string]interface{})["path"].(string)
+			}
+		}
+		return path
+	}
+	first, second := capture(ctx), capture(other)
+	require.NotEqual(t, filepath.Dir(first), filepath.Dir(second))
+	require.FileExists(t, first)
+	note := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(first))), "note.txt")
+	require.NoError(t, os.WriteFile(note, []byte("keep"), 0o600))
+	hook := NewWebBrowseCleanupHook(nil, nil)
+	hook(ctx, id)
+	assert.NoFileExists(t, first)
+	assert.FileExists(t, note)
+	assert.FileExists(t, second)
+	hook(other, id+"-other")
+	assert.NoFileExists(t, second)
+}
+
+func TestWebBrowseRecoveryTelemetry(t *testing.T) {
+	for _, tc := range []struct {
+		outcome, failPath string
+		found, ended      int
+	}{
+		{"recovered", "", 1, 1},
+		{"no_match", "", 0, 0},
+		{"failed", "/v1/sessions/all/status", 0, 0},
+		{"failed", "/v1/sessions/orphan-1", 1, 0},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			tool, fake, ctx := setupWebBrowse(t)
+			core, logs := observer.New(zap.InfoLevel)
+			t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
+			tracer := observability.NewMockTracer()
+			ctx = observability.ContextWithTracer(ctx, tracer)
+			fake.mu.Lock()
+			fake.statusOf["/v1/sessions"] = 502
+			if tc.failPath != "" {
+				fake.statusOf[tc.failPath] = 500
+			}
+			if tc.outcome == "no_match" {
+				fake.listBody = `{"data":{"items":[]}}`
+			}
+			fake.mu.Unlock()
+			res, err := tool.Execute(ctx, map[string]interface{}{"action": "start"})
+			require.NoError(t, err)
+			require.False(t, res.Success)
+			span := tracer.GetSpanByName("web_browse.recovery")
+			require.NotNil(t, span)
+			require.False(t, span.EndTime.IsZero())
+			entries := logs.FilterMessage("web_browse.recovery").All()
+			require.Len(t, entries, 1)
+			for key, expected := range map[string]interface{}{
+				"tag": fake.createdTag, "outcome": tc.outcome, "found": tc.found, "ended": tc.ended,
+			} {
+				assert.EqualValues(t, expected, entries[0].ContextMap()[key])
+				assert.EqualValues(t, expected, span.Attributes[key])
+			}
+			if tc.failPath != "" {
+				assert.Equal(t, zap.WarnLevel, entries[0].Level)
+				assert.Equal(t, observability.StatusError, span.Status.Code)
+				assert.Contains(t, entries[0].ContextMap()["error"], "HTTP 500")
+				assert.NotContains(t, fmt.Sprint(span.Attributes, entries), "Session not found")
+			} else {
+				assert.Equal(t, zap.InfoLevel, entries[0].Level)
+				assert.Equal(t, observability.StatusOK, span.Status.Code)
+			}
+		})
+	}
 }
 
 func TestWebBrowseTool_ContentDefaultsAndFailure(t *testing.T) {

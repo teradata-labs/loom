@@ -24,7 +24,7 @@ The `web_browse` tool gives an agent a cloud browser. The agent drives it one st
 ✅ Implemented:
 - `web_browse` with the actions `start`, `navigate`, `content`, `screenshot`, `click`, `type`, `key`, `scroll`, `task`, `end`
 - Provider interface with one provider, `anchor`; `tools.web_browse.provider` picks one, and when it is empty the one provider with credentials set is used
-- `content` returns the current page's URL, title, visible text and form fields (name, id, value, checked; password values are left out), so the agent reads pages as text and can check what it filled in
+- `content` returns the page URL, title, visible text and form fields so the agent can check what it filled in.
 - One browser per conversation, ended by `end` or when the conversation's session is deleted (the deletion hook is logged, traced and bounded to 10 seconds)
 - `web_browse` runs only for agents that list it (dynamic registration skips it) and is indexed as requiring approval
 - `web-browse` skill (`skills/web-browse.yaml`) with usage rules adapted from Anchor's agent skill
@@ -118,7 +118,7 @@ Result:
 {"action": "content", "url": "https://example.com/", "title": "Example Domain", "text": "Example Domain\nThis domain is for use in documentation examples...", "truncated": false, "fields": [], "session_open": true}
 ```
 
-`max_chars` caps the text (default 8000). `fields` lists up to 50 inputs, selects and text areas with their `tag`, `type`, `name`, `id`, `value` and `checked`; password values are always empty. Every result while a browser is open carries `session_open: true` and a reminder to call `end`.
+`max_chars` caps the text (default 8000). `fields` lists up to 50 visible inputs, selects and text areas. Anchor's browser script omits hidden fields and masks values and checked states for passwords, files and fields it recognizes as sensitive from their type, name, ID, autocomplete or labels. This is best effort: unmarked fields, visible text, URLs and screenshots can still contain sensitive data. Never pass secrets to `type` or `task`.
 
 ### Save a screenshot
 
@@ -129,10 +129,10 @@ Result:
 Result:
 
 ```json
-{"action": "screenshot", "path": "/Users/you/.loom/screenshots/web_browse-<session>-<timestamp>.png", "bytes": 48213, "session_open": true}
+{"action": "screenshot", "path": "/Users/you/.loom/artifacts/sessions/<session>/scratchpad/web-browse/<owner-hash>/capture-<timestamp>.png", "bytes": 48213, "session_open": true}
 ```
 
-Screenshots are for people to look at; they stay in `<loom data dir>/screenshots` until you delete them.
+Screenshots are temporary files in the conversation's scratchpad. `end` closes the browser but keeps the captures. Deleting the Loom session in `looms serve` removes its browser captures, so copy any you want to keep first. There is no time-based pruning. The tool checks the browser owner's user ID when available; separate directories do not isolate users who share filesystem access. Use separate data directories and OS permissions for mutually untrusted tenants.
 
 ### Interact with the page
 
@@ -245,7 +245,9 @@ An unknown `provider` stops `looms serve` at startup.
 | `NOT_SUPPORTED` | The provider has no task agent | Use the step actions |
 | `BROWSE_FAILED` | The provider returned an error; the message includes its status and text | With Anchor, a 400 on `start` usually means captcha solving or stealth without `proxy_country`; a 402 means the account is out of credits |
 
-If `start` fails without returning a session ID, Loom may still have opened a browser. After a network error, a server error or an unreadable response, Loom checks Anchor once and attempts to close only sessions carrying that start's exact tag. If the session isn't listed yet, cleanup fails or `looms serve` stops, billing can continue until the provider's timeout.
+If `start` fails without returning a session ID, Loom may still have opened a browser. After a network error, a server error or an unreadable response, Loom checks Anchor once and attempts to close only sessions carrying that start's exact tag. The `web_browse.recovery` log and span report how many browsers matched and how many closed.
+
+Browser mappings live in memory. After a `looms serve` restart, Loom cannot reconnect to or close an earlier browser. If recovery misses a session or the server stops, billing can continue until the provider ends it. Anchor's defaults are 5 minutes idle and 20 minutes total, whichever comes first.
 
 With Anchor, `navigate` can fail on pages that return an HTTP error status (such as 404).
 

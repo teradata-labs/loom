@@ -7,11 +7,11 @@ package builtin
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,10 +20,12 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/teradata-labs/loom/pkg/artifacts"
 	"github.com/teradata-labs/loom/pkg/config"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/session"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/types"
 )
 
 const (
@@ -148,6 +150,7 @@ func browseHTTPTimeout() time.Duration {
 
 // browseSession is the provider session a Loom session owns.
 type browseSession struct {
+	owner    string
 	provider string
 	id       string
 }
@@ -198,6 +201,10 @@ func newWebBrowseCleanupHook(logger *zap.Logger, tracer observability.Tracer, pr
 	}
 	return func(ctx context.Context, loomSessionID string) {
 		s, ok := forgetBrowseSession(loomSessionID)
+		// Explicit end releases the browser, not the conversation's captures.
+		if err := removeBrowseScreenshots(loomSessionID); err != nil {
+			logger.Warn("web_browse: screenshot cleanup failed", zap.Error(err))
+		}
 		if !ok {
 			return
 		}
@@ -373,7 +380,7 @@ func (t *WebBrowseTool) Execute(ctx context.Context, params map[string]interface
 	}
 
 	s, ok := lookupBrowseSession(loomSessionID)
-	if !ok || loomSessionID == "" {
+	if !ok || loomSessionID == "" || s.owner != types.UserIDFromContext(ctx) {
 		if action == "end" {
 			return &shuttle.Result{
 				Success:         true,
@@ -542,12 +549,62 @@ func (t *WebBrowseTool) startSession(ctx context.Context, start time.Time, loomS
 	if err != nil {
 		return browseError(start, loomSessionID, "start", err)
 	}
-	s := browseSession{provider: p.Name(), id: bs.ID}
+	s := browseSession{provider: p.Name(), id: bs.ID, owner: types.UserIDFromContext(ctx)}
 	storeBrowseSession(loomSessionID, s)
 	return browseOK(start, s, map[string]interface{}{"action": "start", "started": true, "live_view_url": bs.LiveViewURL}, true)
 }
 
-var unsafeFileChars = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+// Use a dedicated subtree so deleting a session never removes other scratch files.
+func browseScreenshotDir(id string) (string, error) {
+	dir, err := artifacts.GetScratchpadDir(id)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Rel(config.GetLoomDataDir(), filepath.Join(dir, "web-browse"))
+}
+
+func removeBrowseScreenshots(id string) error {
+	dir, err := browseScreenshotDir(id)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(config.GetLoomDataDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return root.RemoveAll(dir)
+}
+
+func saveBrowseScreenshot(id string, s browseSession, png []byte) (string, error) {
+	dir, err := browseScreenshotDir(id)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(config.GetLoomDataDir())
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	dir = filepath.Join(dir, fmt.Sprintf("%x", sha256.Sum256([]byte(s.owner))))
+	if err := root.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	name := filepath.Join(dir, fmt.Sprintf("capture-%d.png", time.Now().UnixNano()))
+	file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := file.Write(png)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		_ = root.Remove(name)
+		return "", err
+	}
+	return filepath.Join(root.Name(), name), nil
+}
 
 // screenshot saves the current page as a PNG in the Loom data directory and
 // returns its path, for a person to look at.
@@ -557,13 +614,13 @@ func (t *WebBrowseTool) screenshot(ctx context.Context, start time.Time, p Brows
 		return browseError(start, loomSessionID, "screenshot", err)
 	}
 
-	dir := config.GetLoomSubDir("screenshots")
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return browseFail(start, "SCREENSHOT_FAILED", fmt.Sprintf("Cannot create %s: %v", dir, err), "Check permissions on the Loom data directory")
+	browseSessions.Lock()
+	defer browseSessions.Unlock()
+	if current, ok := browseSessions.m[loomSessionID]; !ok || current != s {
+		return browseFail(start, "SESSION_ENDED", "Browser ended during capture", "Start a new browser")
 	}
-	name := fmt.Sprintf("web_browse-%s-%d.png", unsafeFileChars.ReplaceAllString(loomSessionID, "_"), time.Now().UnixNano())
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, png, 0o600); err != nil {
+	path, err := saveBrowseScreenshot(loomSessionID, s, png)
+	if err != nil {
 		return browseFail(start, "SCREENSHOT_FAILED", fmt.Sprintf("Cannot write screenshot: %v", err), "Check permissions on the Loom data directory")
 	}
 	return browseOK(start, s, map[string]interface{}{"action": "screenshot", "path": path, "bytes": len(png)}, true)

@@ -19,6 +19,11 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/teradata-labs/loom/pkg/observability"
 )
 
 // Anchor Browser provider defaults (endpoint can be overridden via LOOM_WEB_BROWSE_ANCHOR_ENDPOINT).
@@ -141,10 +146,57 @@ func startMayHaveCreated(err error) bool {
 func (a *anchorBrowserProvider) endTagged(ctx context.Context, tag string, startErr error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), WebBrowseCleanupTimeout)
 	defer cancel()
+	tracer := observability.TracerFromContext(ctx)
+	ctx, span := tracer.StartSpan(ctx, "web_browse.recovery",
+		observability.WithAttribute("web_browse.provider", a.Name()),
+		observability.WithAttribute("tag", tag))
+	defer tracer.EndSpan(span)
 
+	started := time.Now()
+	found, ended, err := a.closeTaggedSessions(ctx, tag)
+	outcome := "no_match"
+	level := zap.InfoLevel
+	if err != nil {
+		level = zap.WarnLevel
+		outcome = "failed"
+		span.RecordError(err)
+	} else {
+		span.Status = observability.Status{Code: observability.StatusOK}
+		if ended > 0 {
+			outcome = "recovered"
+		}
+	}
+	span.SetAttribute("found", found)
+	span.SetAttribute("ended", ended)
+	span.SetAttribute("outcome", outcome)
+	zap.L().Log(level, "web_browse.recovery", zap.String("tag", tag),
+		zap.Int("found", found), zap.Int("ended", ended), zap.String("outcome", outcome),
+		zap.Duration("duration", time.Since(started)), zap.Error(err))
+	if err != nil {
+		return fmt.Errorf("%w; %v; a browser may remain open until timeout", startErr, err)
+	}
+	if ended > 0 {
+		return fmt.Errorf("%w; ended %d session(s) Anchor created anyway", startErr, ended)
+	}
+	return startErr
+}
+
+// Only expose the recovery stage and status to telemetry, never response bodies.
+func recoveryError(stage string, err error) error {
+	var apiErr *anchorAPIError
+	if errors.As(err, &apiErr) {
+		return fmt.Errorf("session %s failed (HTTP %d)", stage, apiErr.status)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("session %s timed out", stage)
+	}
+	return fmt.Errorf("session %s failed", stage)
+}
+
+func (a *anchorBrowserProvider) closeTaggedSessions(ctx context.Context, tag string) (found, ended int, err error) {
 	respBody, err := a.call(ctx, http.MethodGet, "/v1/sessions/all/status", url.Values{"tags": {tag}}, nil)
 	if err != nil {
-		return fmt.Errorf("%w; could not check for a session created anyway (Anchor's idle timeout ends it): %v", startErr, err)
+		return 0, 0, recoveryError("lookup", err)
 	}
 	var list struct {
 		Data struct {
@@ -154,24 +206,22 @@ func (a *anchorBrowserProvider) endTagged(ctx context.Context, tag string, start
 			} `json:"items"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(respBody, &list); err != nil {
-		return fmt.Errorf("%w; could not read Anchor's session list: %v", startErr, err)
+	if json.Unmarshal(respBody, &list) != nil || list.Data.Items == nil {
+		return 0, 0, errors.New("invalid Anchor session list")
 	}
-	ended := 0
 	for _, item := range list.Data.Items {
 		// Never rely on the server-side filter alone to authorize a deletion.
 		if item.SessionID == "" || !slices.Contains(item.Tags, tag) {
 			continue
 		}
-		if err := a.End(ctx, item.SessionID); err != nil && !errors.Is(err, ErrBrowserSessionGone) {
-			return fmt.Errorf("%w; could not end session %s created anyway (Anchor's idle timeout ends it): %v", startErr, item.SessionID, err)
+		found++
+		if endErr := a.End(ctx, item.SessionID); endErr != nil && !errors.Is(endErr, ErrBrowserSessionGone) {
+			err = recoveryError("delete", endErr)
+			continue
 		}
 		ended++
 	}
-	if ended > 0 {
-		return fmt.Errorf("%w; ended %d session(s) Anchor created anyway", startErr, ended)
-	}
-	return startErr
+	return found, ended, err
 }
 
 func (a *anchorBrowserProvider) Navigate(ctx context.Context, sessionID, target string) error {
@@ -180,13 +230,20 @@ func (a *anchorBrowserProvider) Navigate(ctx context.Context, sessionID, target 
 }
 
 func (a *anchorBrowserProvider) Content(ctx context.Context, sessionID string, maxChars, maxFields int) (map[string]interface{}, error) {
-	// Field values are not part of the page text, so they come back
-	// separately; password values are left out.
+	// Filter inside the browser, before field values enter the provider response.
 	code := fmt.Sprintf(`const text = await page.innerText("body");
-const fields = await page.$$eval("input, select, textarea", (els, max) => els.slice(0, max).map(e => ({
-  tag: e.tagName.toLowerCase(), type: e.type || "", name: e.name || "", id: e.id || "",
-  value: e.type === "password" ? "" : (e.value || ""), checked: e.checked === true,
-})), %d);
+const fields = await page.$$eval("input, select, textarea", (els, max) => {
+  const sensitive = /password|passwd|passcode|pwd|secret|token|csrf|xsrf|apikey|accesskey|privatekey|authcode|verificationcode|securitycode|one(time|use)|otp|2fa|mfa|pin(code)?$|card|cc(num|exp|name|type|csc|month|year)|exp(iry|iration|month|year|date)|cvc|cvv|csc|^pan$|iban|routingnumber|accountnumber|ssn/;
+  return els.filter(e => e.type !== "hidden" && !e.hidden && e.getClientRects().length &&
+    getComputedStyle(e).visibility === "visible").slice(0, max).map(e => {
+    const hints = [e.type, e.name, e.id, e.autocomplete, e.placeholder, e.getAttribute("aria-label"),
+      ...Array.from(e.labels || [], l => l.textContent)];
+    const redact = e.type === "file" || hints.some(h =>
+      sensitive.test((h || "").toLowerCase().replace(/[^a-z0-9]/g, "")));
+    return {tag: e.tagName.toLowerCase(), type: e.type || "", name: e.name || "", id: e.id || "",
+      value: redact ? "" : (e.value || ""), checked: !redact && e.checked === true};
+  });
+}, %d);
 return { url: page.url(), title: await page.title(), text: text.slice(0, %d), truncated: text.length > %d, fields };`, maxFields, maxChars, maxChars)
 
 	output, err := a.runOnPage(ctx, sessionID, code)
