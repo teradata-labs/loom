@@ -51,22 +51,6 @@ func TestFailureErrorText(t *testing.T) {
 	}
 }
 
-func TestFormatFailureRecoveryHint(t *testing.T) {
-	assert.Empty(t, formatFailureRecoveryHint("t", nil))
-
-	one := formatFailureRecoveryHint("query", []string{"quote the identifier"})
-	assert.Contains(t, one, failureRecoveryHintMarker)
-	assert.Contains(t, one, `"query"`)
-	assert.Contains(t, one, "Suggested remedy")
-	assert.Contains(t, one, "quote the identifier")
-	assert.NotContains(t, one, "resolved before")
-
-	many := formatFailureRecoveryHint("query", []string{"fix a", "fix b"})
-	assert.Contains(t, many, "Suggested remedies")
-	assert.Contains(t, many, "- fix a")
-	assert.Contains(t, many, "- fix b")
-}
-
 func TestLatestUserIntentSkipsReminderRows(t *testing.T) {
 	s := &types.Session{ID: "s"}
 	assert.Empty(t, latestUserIntent(s))

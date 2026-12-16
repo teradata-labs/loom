@@ -294,6 +294,31 @@ func TestLeaksRawLiteral(t *testing.T) {
 	}
 }
 
+// TestLeaksRawLiteral_KnownLimits records what the gate does NOT catch, so the
+// limit is stated by a test instead of a comment. Identifiers that are not
+// quoted, dotted or digit-bearing carry no marker, so echoing them passes. This
+// is why llm_abstraction requires user_scoped: the drafted text is shown only to
+// the user whose error it came from. If the gate becomes an allowlist, these
+// cases should flip to true.
+func TestLeaksRawLiteral_KnownLimits(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		candidate string
+	}{
+		{"unquoted table name", "Object customers_master does not exist", "create customers_master first"},
+		{"login without a dot", "Access denied for user jsmith", "grant access to jsmith"},
+		{"name inside a sentence", "Row for Alice Johnson not found", "no row for Alice Johnson exists"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if leaksRawLiteral(tc.raw, tc.candidate) {
+				t.Errorf("gate now catches %q; update this test and the docs that state the limit", tc.name)
+			}
+		})
+	}
+}
+
 func TestParseLesson(t *testing.T) {
 	tests := []struct {
 		name    string

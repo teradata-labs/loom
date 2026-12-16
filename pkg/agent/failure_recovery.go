@@ -16,7 +16,6 @@ package agent
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"go.uber.org/zap"
@@ -110,8 +109,8 @@ func BuildFailureRecoveryOptions(deps FailureRecoveryWiringDeps) []Option {
 // best-effort and no-op when the engine is nil or disabled.
 // See docs/plans/failure-recovery-memory-spec.md.
 
-// failureRecoveryHintMarker opens an injected reactive-fix block appended to a
-// failing tool result, mirroring the escalation-message convention.
+// failureRecoveryHintMarker opens the reactive remedy section that rides in the
+// lesson lane's <system-reminder> after a failed tool batch.
 const failureRecoveryHintMarker = "[Failure-Recovery Hint]"
 
 // failureRecoveryPitfallMarker opens the proactive-pitfall note. The note rides
@@ -130,25 +129,6 @@ func failureErrorText(result *shuttle.Result, err error) string {
 		return result.Error.Message
 	}
 	return "unknown error"
-}
-
-// formatFailureRecoveryHint renders reactive fix hints for injection after a
-// failing tool result.
-func formatFailureRecoveryHint(tool string, hints []string) string {
-	if len(hints) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "\n\n%s A similar failure of %q was recorded earlier. ", failureRecoveryHintMarker, tool)
-	if len(hints) == 1 {
-		fmt.Fprintf(&b, "Suggested remedy (derived from the earlier error text, not verified for this call): %s.", hints[0])
-		return b.String()
-	}
-	b.WriteString("Suggested remedies (derived from earlier error text, not verified for this call):")
-	for _, h := range hints {
-		fmt.Fprintf(&b, "\n- %s", h)
-	}
-	return b.String()
 }
 
 // latestUserIntent returns the most recent user message content, used as the
