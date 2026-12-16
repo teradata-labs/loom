@@ -647,6 +647,37 @@ func TestSessionStore_ConcurrentLoadSession(t *testing.T) {
 	}
 }
 
+// What a session has cost is the sum of what its messages cost — every one,
+// folded or not — and nothing of another session's.
+func TestSessionStore_SessionCostIsTheSumOfItsMessages(t *testing.T) {
+	store, err := NewSessionStore(t.TempDir()+"/test.db", observability.NewNoOpTracer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	ctx := context.Background()
+	for _, id := range []string{"mine", "other"} {
+		_ = store.SaveSession(ctx, &Session{ID: id, Context: map[string]interface{}{}, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+	}
+	for _, m := range []struct {
+		session string
+		cost    float64
+		folded  bool
+	}{{"mine", 0.25, false}, {"mine", 0.5, true}, {"mine", 0, false}, {"other", 4, false}} {
+		msg := Message{Role: "assistant", Content: "x", Timestamp: time.Now(), CostUSD: m.cost, Folded: m.folded}
+		if err := store.SaveMessage(ctx, m.session, &msg, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := store.SessionCost(ctx, "mine")
+	if err != nil || got != 0.75 {
+		t.Fatalf("the session cost $%.2f (%v), want $0.75", got, err)
+	}
+	if got, err := store.SessionCost(ctx, "nobody"); err != nil || got != 0 {
+		t.Fatalf("a session with no messages cost $%.2f (%v)", got, err)
+	}
+}
+
 // CreateSessionIfAbsent inserts a missing row and leaves an existing row as
 // it is: a stand-in is never saved over a stored session (E7).
 func TestSessionStore_CreateSessionIfAbsent(t *testing.T) {
@@ -673,4 +704,105 @@ func TestSessionStore_CreateSessionIfAbsent(t *testing.T) {
 	assert.Equal(t, "a", got.AgentID, "the agent is unchanged")
 	assert.Equal(t, "v", got.Context["k"], "the context is unchanged")
 	assert.InDelta(t, 1.5, got.TotalCostUSD, 1e-9, "the cost is unchanged")
+}
+
+// WriteAtomically makes the session writes inside it one unit: all of them
+// are stored when the function returns nil, and none when it returns an
+// error or panics. After each outcome the store lock is free: the next
+// operation answers. A reader on another goroutine that starts while the
+// transaction is open sees none of its rows, or all of them once it
+// committed; it never sees a part.
+func TestSessionStore_WriteAtomicallyStoresAllOrNothing(t *testing.T) {
+	errStop := fmt.Errorf("stop")
+	tests := []struct {
+		name string
+		// end is how the function ends, after it wrote a session, two rows
+		// and a summary.
+		end func() error
+		// wantErr is the error WriteAtomically must return; panics is
+		// whether the function panics instead.
+		wantErr  error
+		panics   bool
+		wantRows int
+	}{
+		{name: "the function returns nil", end: func() error { return nil }, wantRows: 2},
+		{name: "the function returns an error", end: func() error { return errStop }, wantErr: errStop},
+		{name: "the function panics", end: func() error { panic("the write panicked") }, panics: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+			require.NoError(t, err, "open the store")
+			t.Cleanup(func() { _ = store.Close() })
+
+			// The reader starts when the transaction has written its rows.
+			wrote := make(chan struct{})
+			seen := make(chan int, 1)
+			go func() {
+				<-wrote
+				rows, rerr := store.ListMessagesBySeqRange(ctx, "s", 0, 1<<62)
+				if rerr != nil {
+					seen <- -1
+					return
+				}
+				seen <- len(rows)
+			}()
+			write := func(ctx context.Context) error {
+				created, err := store.CreateSessionIfAbsent(ctx, &Session{ID: "s", AgentID: "a", CreatedAt: time.Now(), UpdatedAt: time.Now()})
+				if err != nil || !created {
+					return fmt.Errorf("claim the session: created=%v: %w", created, err)
+				}
+				first := &Message{Role: "user", Content: "one"}
+				if err := store.SaveMessage(ctx, "s", first, true); err != nil {
+					return err
+				}
+				if err := store.SaveMessage(ctx, "s", &Message{Role: "assistant", Content: "two"}, false); err != nil {
+					return err
+				}
+				var seq int64
+				if _, err := fmt.Sscan(first.ID, &seq); err != nil {
+					return fmt.Errorf("the first row has no id: %w", err)
+				}
+				// A call inside the transaction joins it: these writes are
+				// committed or rolled back with the ones above.
+				if err := store.WriteAtomically(ctx, func(ctx context.Context) error {
+					if err := store.FoldMessages(ctx, "s", []int64{seq}, 1, "summary"); err != nil {
+						return err
+					}
+					return store.SaveSession(ctx, &Session{ID: "s", AgentID: "a", Name: "saved", CreatedAt: time.Now(), UpdatedAt: time.Now()})
+				}); err != nil {
+					return err
+				}
+				close(wrote)
+				return tt.end()
+			}
+			if tt.panics {
+				require.Panics(t, func() { _ = store.WriteAtomically(ctx, write) }, "the panic must reach the caller")
+			} else {
+				err = store.WriteAtomically(ctx, write)
+				if tt.wantErr != nil {
+					require.ErrorIs(t, err, tt.wantErr, "the function's error must be returned")
+				} else {
+					require.NoError(t, err, "the transaction must commit")
+				}
+			}
+
+			assert.Contains(t, []int{0, tt.wantRows}, <-seen, "a reader that started during the transaction sees none of its rows, or all of them after a commit")
+			want := map[string]int{"sessions": 0, "messages": 0, "memory_snapshots": 0, "tool_executions": 0}
+			if tt.wantRows > 0 {
+				want = map[string]int{"sessions": 1, "messages": tt.wantRows, "memory_snapshots": 1, "tool_executions": 0}
+			}
+			assert.Equal(t, want, storedRowsOf(t, store, "s"), "what the store holds after the transaction")
+			exists, err := store.SessionExists(ctx, "s")
+			require.NoError(t, err, "the store must answer after the transaction")
+			assert.Equal(t, tt.wantRows > 0, exists, "the session exists only after a commit")
+			if tt.wantRows > 0 {
+				got, err := store.LoadSession(ctx, "s")
+				require.NoError(t, err, "load the committed session")
+				require.NotNil(t, got, "the committed session loads")
+				assert.Equal(t, "saved", got.Name, "the save inside the transaction is stored")
+			}
+		})
+	}
 }

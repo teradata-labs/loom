@@ -15,6 +15,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1428,6 +1429,13 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		opts = append(opts, WithoutBuiltinTool(name))
 	}
 
+	// task_list is opt-in: an agent gets it when its configuration lists it
+	// in tools.builtin. It is built with the agent, so it is not one of
+	// builtin.ByName's tools; the option makes NewAgent register it.
+	if config.Tools != nil && slices.Contains(config.Tools.Builtin, "task_list") {
+		opts = append(opts, WithTaskList())
+	}
+
 	// Create memory with session storage for trace persistence
 	var memory *Memory
 	var sessionStore SessionStorage
@@ -1473,6 +1481,24 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	} else {
 		// Use registry's default session store
 		sessionStore = r.sessionStore
+	}
+
+	// With an event log, the session lease row references the session row
+	// (holdSessionLease), so an agent that keeps its sessions in memory only
+	// would fail every turn when it takes the lease. Such an agent stores
+	// its sessions in the registry's session store, the store the event log
+	// shares. The event log already writes every LLM and tool call to that
+	// database, so this adds no new place where the conversation is kept.
+	if sessionStore == nil && r.eventLog != nil {
+		if r.sessionStore != nil {
+			r.logger.Info("Agent asks for in-memory sessions; the event log needs stored sessions, so the registry's session store is used",
+				zap.String("agent", config.Name))
+			sessionStore = r.sessionStore
+			inRegistryStore = true
+		} else {
+			r.logger.Warn("Agent has an event log but no session store; every turn will fail to take the session lease",
+				zap.String("agent", config.Name))
+		}
 	}
 
 	if sessionStore != nil {

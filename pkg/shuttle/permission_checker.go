@@ -19,6 +19,28 @@ import (
 	"strings"
 )
 
+// yoloWithheldKey marks a context on which YOLO mode does not apply.
+type yoloWithheldKey struct{}
+
+// WithoutYOLO marks ctx so that a PermissionChecker in YOLO mode still applies
+// its rules to the call: disabled_tools, allowed_tools and require_approval,
+// as with YOLO off. A host sets it on a call that neither the operator nor a
+// model of the operator's agent made. The state-machine engine sets it on
+// each tool-state call of a workflow that is not the operator's own
+// (orchestration.PatternPolicy.Operator is false, the default).
+func WithoutYOLO(ctx context.Context) context.Context {
+	return context.WithValue(ctx, yoloWithheldKey{}, true)
+}
+
+// yoloWithheld reports whether ctx carries WithoutYOLO.
+func yoloWithheld(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	withheld, _ := ctx.Value(yoloWithheldKey{}).(bool)
+	return withheld
+}
+
 // PermissionChecker checks if a tool can be executed based on configuration.
 // Entries in the allow/deny lists match a tool name either exactly or, when the
 // entry ends with "*", by prefix. This lets a whole MCP server's tools be
@@ -146,8 +168,9 @@ func (pc *PermissionChecker) CheckPermission(ctx context.Context, toolName strin
 // canonical registry name. A disabled match on either name wins over an allow
 // match, so an alias cannot bypass an operator deny.
 func (pc *PermissionChecker) checkPermissionNames(ctx context.Context, toolName, canonicalToolName string, params map[string]interface{}) error {
-	// YOLO mode bypasses all checks
-	if pc.yolo {
+	// YOLO mode bypasses all checks, except on a call whose host withheld it
+	// (WithoutYOLO).
+	if pc.yolo && !yoloWithheld(ctx) {
 		return nil
 	}
 
@@ -187,9 +210,19 @@ func (pc *PermissionChecker) mayRequireApproval() bool {
 	return pc != nil && !pc.yolo && pc.requireApproval
 }
 
-// IsYOLOMode returns true if YOLO mode is enabled.
+// IsYOLOMode returns true if YOLO mode is enabled in the configuration. It
+// does not know the call: a tool that decides a check of its own on YOLO mode
+// uses YOLOFor, so that a host that withheld YOLO (WithoutYOLO) is obeyed.
 func (pc *PermissionChecker) IsYOLOMode() bool {
 	return pc.yolo
+}
+
+// YOLOFor reports whether YOLO mode applies to the call ctx belongs to: it is
+// enabled and the host did not withhold it (WithoutYOLO). A tool that skips a
+// check of its own in YOLO mode calls it, as manage_skills does for the
+// approval of a high-risk skill. A nil checker has no YOLO mode.
+func (pc *PermissionChecker) YOLOFor(ctx context.Context) bool {
+	return pc != nil && pc.yolo && !yoloWithheld(ctx)
 }
 
 // IsToolAllowed returns true if a tool is explicitly allowed (whitelist),

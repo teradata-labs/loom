@@ -5,24 +5,41 @@ namespace: loom.shell
 prompts:
   - id: shell_execute
     content: |
-      Execute shell commands to interact with the filesystem, run programs, and perform system operations.
-      Provides full access to the command line with streaming output and error handling.
+      Execute shell commands: run programs and scripts, git, build and test
+      tools, and standard Unix utilities.
 
       Prefer file_read for reading and searching files, and file_write/edit_files
       for changing them; use shell for everything else.
 
-      Use this tool to:
-      - Execute scripts and programs
-      - Interact with git, dbt, npm, docker, and other tools
-      - Process files with standard Unix utilities
-      - Chain commands with pipes and redirects
+      One command: pass `command`. The result has its stdout, its stderr and
+      its exit code. Check the exit code before assuming success.
 
-      Features:
-      - Streaming output (see results as they arrive)
-      - Separate stdout and stderr capture
-      - Exit code reporting
-      - Working directory persistence across commands
-      - Environment variable support
+      Several commands: pass `commands` (an array) in place of `command`. One
+      call runs up to 5, in PARALLEL, each in its own shell — `cd` and
+      variables do NOT carry between them, so use `working_dir`, absolute
+      paths, or chain with `&&` inside a single command. The result is one
+      text with a `== label ==` section per command, always in the order you
+      listed them. A failing command is an `ERROR: exit N` section and the
+      others still run. Commands after the fifth are not run; each has a
+      `NOT RUN` section.
+        commands: [
+          "git status --short",
+          {"command": "git diff --stat", "label": "diff"},
+          {"command": "make build && make test", "label": "build and test"}
+        ]
+      Independent work is a batch: git status and git diff, several checks.
+      Dependent steps chain with `&&` inside one command: build && test.
+
+      Output limits. One command returns at most 12 KiB of each stream: longer
+      output keeps its start and its end around a notice that states how many
+      bytes were left out. In a batch each command has an output budget
+      (default 64 KiB, or its own `max_output_bytes`), cut in the same way.
+      Rerun with a filter (grep, head, tail) to see the middle.
+
+      Time limits. `timeout_seconds` is the limit of the command (default
+      300), or of each command of a batch (default 270); the maximum is 600.
+      A command that passes its limit is stopped with every process it
+      started, and what it had printed is returned.
 
       Best practices:
       - Use absolute paths when possible
@@ -31,24 +48,12 @@ prompts:
       - Use && to chain dependent commands
       - Use ; to run commands sequentially regardless of errors
 
-      Common patterns:
-      - File operations: cat file.txt, echo "content" > file.txt
-      - Git operations: git status, git add ., git commit -m "message"
-      - Docker: docker ps, docker logs container_id
-      - Process management: ps aux | grep process, kill -9 PID
-      - File search: find . -name "*.go" -type f
-
       Safety:
-      - Commands run with your user permissions
+      - Commands run with the permissions of the user that runs the server
       - No sudo/elevation by default
-      - Sensitive paths (like /etc) may be restricted
+      - Sensitive paths (like /etc) are refused as a working directory
+      - Sensitive variables passed in `env` are removed
       - Long-running commands may timeout
-
-      Examples:
-      - List files: shell_execute(command="ls -la")
-      - Git status: shell_execute(command="git status")
-      - Read file: shell_execute(command="cat README.md")
-      - Chain commands: shell_execute(command="cd src && go test ./...")
 
     tags:
       - tool
@@ -56,5 +61,5 @@ prompts:
       - command
       - filesystem
     metadata:
-      version: "v1.0"
-      description: "Shell command execution tool"
+      version: "v2.0"
+      description: "Shell command execution tool, single command or parallel batch"

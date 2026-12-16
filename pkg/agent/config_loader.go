@@ -2360,7 +2360,8 @@ Sub-agents: %s`,
 
 // workflowAgentIDs extracts the ordered, de-duplicated set of agent IDs a
 // canonical orchestration workflow references, recursing into nested patterns
-// (conditional branches and default_branch, the iterative base pipeline). The
+// (conditional branches and default_branch, the iterative base pipeline, a
+// state machine's inline delegated workflows). The
 // accepted spec.type vocabulary is exactly the canonical hyphenated set shared
 // with pkg/validation and pkg/orchestration — pinned by the loader contract
 // test so it cannot drift from the validator again.
@@ -2494,6 +2495,38 @@ func (c *workflowAgentCollector) collect(spec map[string]interface{}) error {
 			}
 			if err := c.collect(defaultSpec); err != nil {
 				return fmt.Errorf("conditional default_branch: %w", err)
+			}
+		}
+
+	case "state-machine":
+		// The bodies the engine's parser reads (orchestration
+		// convertStateMachinePattern): an agent body names its agent; a
+		// delegate body holds its child workflow inline, or names it. A named
+		// child is found by the host when the state runs, so its agents are
+		// not known here. A tool body names no agent. States are read in
+		// sorted order, so sub-agent registration order is stable.
+		states, _ := spec["states"].(map[string]interface{})
+		names := make([]string, 0, len(states))
+		for name := range states {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			stateMap, ok := states[name].(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if body, ok := stateMap["agent"].(map[string]interface{}); ok {
+				if id, ok := body["agent_id"].(string); ok {
+					c.add(id)
+				}
+			}
+			if body, ok := stateMap["delegate"].(map[string]interface{}); ok {
+				if child, ok := body["workflow"].(map[string]interface{}); ok {
+					if err := c.collect(child); err != nil {
+						return fmt.Errorf("state %s delegated workflow: %w", name, err)
+					}
+				}
 			}
 		}
 

@@ -1,0 +1,23 @@
+apiVersion: loom/v1
+kind: Agent
+metadata:
+  name: note-writer
+  version: "1.0.0"
+  description: "Writes a one-sentence note for the note-and-check state machine"
+  labels:
+    workflow: note-and-check
+
+spec:
+  system_prompt: |
+    Write the note the step asks for, in one sentence.
+
+  # The CHECK state of note-and-check runs shell_execute with this agent's
+  # tools: a tool state can call only a tool that one of the workflow's own
+  # agents has.
+  tools:
+    - shell_execute
+
+  config:
+    max_turns: 5
+    max_tool_executions: 5
+    timeout_seconds: 120

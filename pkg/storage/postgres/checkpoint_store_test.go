@@ -15,12 +15,16 @@ package postgres
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/internal/checkpointtest"
 	"github.com/teradata-labs/loom/pkg/checkpoint"
 	"github.com/teradata-labs/loom/pkg/observability"
 )
@@ -196,4 +200,128 @@ func TestCheckpointStore_RejectsEmptyWorkflowID(t *testing.T) {
 	_, err := store.LoadCheckpoint(ctx, "")
 	require.ErrorIs(t, err, checkpoint.ErrWorkflowIDRequired)
 	require.ErrorIs(t, store.DeleteCheckpoint(ctx, ""), checkpoint.ErrWorkflowIDRequired)
+}
+
+// claimHarness is the store on pool, with tenants that no other test uses:
+// each name gets a user ID of its own, and the rows of those users are
+// deleted through adminPool when the test ends.
+func claimHarness(t *testing.T, adminPool, pool *pgxpool.Pool) checkpointtest.Harness {
+	t.Helper()
+	var mu sync.Mutex
+	users := map[string]string{}
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		ids := make([]string, 0, len(users))
+		for _, id := range users {
+			ids = append(ids, id)
+		}
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM workflow_checkpoints WHERE user_id = ANY($1)", ids)
+	})
+	return checkpointtest.Harness{
+		Store: NewCheckpointStore(pool, observability.NewNoOpTracer()),
+		Tenant: func(name string) context.Context {
+			mu.Lock()
+			defer mu.Unlock()
+			if users[name] == "" {
+				users[name] = hrUniqueID("claim-" + name)
+			}
+			return ContextWithUserID(context.Background(), users[name])
+		},
+	}
+}
+
+// TestCheckpointStore_Claim runs the tables of checkpoint.CheckpointClaimer
+// that every store runs: a claim on the expected record; the three refusals;
+// a claim whose end has passed; a claim with no end; a take-over; a release
+// by the claimant and by another.
+func TestCheckpointStore_Claim(t *testing.T) {
+	pool := migratedAdminPool(t)
+	checkpointtest.RunClaimSuite(t, func(t *testing.T) checkpointtest.Harness { return claimHarness(t, pool, pool) })
+}
+
+// TestCheckpointStore_ClaimIsTenantScoped runs the store as the test
+// database's own user. In CI and on a developer's Postgres that user is a
+// superuser, which row-level security does not apply to: there, what keeps
+// one tenant's claim and release off another tenant's record is the user_id
+// predicate of the store's own statements.
+func TestCheckpointStore_ClaimIsTenantScoped(t *testing.T) {
+	pool := migratedAdminPool(t)
+	checkpointtest.RunClaimTenancy(t, claimHarness(t, pool, pool))
+}
+
+// TestCheckpointStore_ClaimIsTenantScoped_RLSSubject runs the store as a role
+// that row-level security applies to (see rlsSubjectPool): a claim and a
+// release reach the caller's own record only, and the row lock of a claim
+// (SELECT ... FOR UPDATE) is allowed to that role by the table's policy.
+func TestCheckpointStore_ClaimIsTenantScoped_RLSSubject(t *testing.T) {
+	adminPool := migratedAdminPool(t)
+	checkpointtest.RunClaimTenancy(t, claimHarness(t, adminPool, rlsSubjectPool(t, adminPool)))
+}
+
+// TestCheckpointStore_ClaimsAtOnce: sixteen goroutines claim one record at
+// the same moment, twenty-five times over. Exactly one is granted each time,
+// and the others are refused with the winner's claim.
+func TestCheckpointStore_ClaimsAtOnce(t *testing.T) {
+	pool := migratedAdminPool(t)
+	checkpointtest.RunClaimRace(t, claimHarness(t, pool, pool), 16, 25)
+}
+
+// A claim must wait while another transaction holds the row, and must then
+// read what that transaction wrote. The first transaction here is held open
+// after its read (it is the store's own updateStored, with a decision that
+// waits). A second claim that could read the row in that time would find no
+// claim on it and be granted, and so would the first: two claimants for one
+// run.
+//
+// The test passes only when the second claim is still waiting 300 ms after
+// the first transaction read the row, and is refused with the first one's
+// claim once that transaction commits.
+func TestCheckpointStore_ClaimWaitsForTheRowLock(t *testing.T) {
+	pool := migratedAdminPool(t)
+	h := claimHarness(t, pool, pool)
+	store := h.Store.(*CheckpointStore)
+	ctx := h.Tenant("alice")
+	rec := &loomv1.WorkflowCheckpoint{WorkflowId: "wf-lock", CreatedAtMs: 1_700_000_000_000}
+	require.NoError(t, store.SaveCheckpoint(ctx, rec), "store the record")
+	first := &loomv1.ResumeClaim{Claimant: "host a, process 1", ClaimedAtMs: 1_700_000_010_000}
+	second := &loomv1.ResumeClaim{Claimant: "host b, process 2", ClaimedAtMs: 1_700_000_010_000}
+
+	hasRead, mayWrite := make(chan struct{}), make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := store.updateStored(ctx, "wf-lock", func(stored *loomv1.WorkflowCheckpoint) (*loomv1.WorkflowCheckpoint, error) {
+			close(hasRead)
+			<-mayWrite
+			return checkpoint.ApplyClaim(stored, checkpoint.ClaimRequest{Expected: rec, Claim: first})
+		})
+		firstDone <- err
+	}()
+	<-hasRead
+
+	type result struct {
+		claimed bool
+		err     error
+	}
+	secondDone := make(chan result, 1)
+	go func() {
+		claimed, err := store.ClaimCheckpoint(ctx, checkpoint.ClaimRequest{Expected: rec, Claim: second})
+		secondDone <- result{claimed, err}
+	}()
+	select {
+	case got := <-secondDone:
+		close(mayWrite)
+		<-firstDone
+		t.Fatalf("the second claim returned (%v, %v) while the first transaction was open: it did not wait for the row lock", got.claimed, got.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	close(mayWrite)
+	require.NoError(t, <-firstDone, "the first transaction commits")
+	got := <-secondDone
+	require.False(t, got.claimed, "the second claim must not be granted")
+	require.ErrorIs(t, got.err, checkpoint.ErrClaimHeld, "the second claim is refused because a claim holds")
+	var refused *checkpoint.ClaimRefusedError
+	require.ErrorAs(t, got.err, &refused, "the refusal is typed")
+	require.Equal(t, first.GetClaimant(), refused.Holder.GetClaimant(), "the refusal names the first claimant")
 }

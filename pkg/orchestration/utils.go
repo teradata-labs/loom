@@ -25,9 +25,15 @@ func extractToolNames(toolExecutions []agent.ToolExecution) []string {
 
 // ExtractAgentIDs returns all agent IDs referenced in a workflow pattern.
 // Used to determine which agents need to be loaded before execution.
-// This is called by ExecuteWorkflow RPC to load all required agents from the registry.
+// This is called by ExecuteWorkflow RPC to load all required agents from the registry,
+// and by the state-machine executor to scope AgentTools to the machine's own agents.
+// A nil pattern names no agents: a delegate state that names its child by
+// workflow_name has no inline workflow, and the named child is read when it runs.
 func ExtractAgentIDs(pattern *loomv1.WorkflowPattern) []string {
 	var ids []string
+	if pattern == nil {
+		return nil
+	}
 
 	switch p := pattern.Pattern.(type) {
 	case *loomv1.WorkflowPattern_Pipeline:
@@ -47,6 +53,16 @@ func ExtractAgentIDs(pattern *loomv1.WorkflowPattern) []string {
 		ids = append(ids, p.Debate.AgentIds...)
 		if p.Debate.ModeratorAgentId != "" {
 			ids = append(ids, p.Debate.ModeratorAgentId)
+		}
+
+	case *loomv1.WorkflowPattern_StateMachine:
+		for _, st := range p.StateMachine.GetStates() {
+			if b := st.GetAgent(); b != nil {
+				ids = append(ids, b.GetAgentId())
+			}
+			if d := st.GetDelegate(); d != nil {
+				ids = append(ids, ExtractAgentIDs(d.GetWorkflow())...)
+			}
 		}
 
 	case *loomv1.WorkflowPattern_Conditional:

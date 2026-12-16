@@ -73,8 +73,9 @@ func TestPipeline_PartialResultsEmittedAfterEachStage(t *testing.T) {
 	var events []WorkflowProgressEvent
 
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 		ProgressCallback: func(event WorkflowProgressEvent) {
 			mu.Lock()
 			events = append(events, event)
@@ -142,8 +143,9 @@ func TestPipeline_PartialResultsProgressPercentage(t *testing.T) {
 	var events []WorkflowProgressEvent
 
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 		ProgressCallback: func(event WorkflowProgressEvent) {
 			mu.Lock()
 			events = append(events, event)
@@ -197,8 +199,9 @@ func TestPipeline_PartialResultsNextAgentID(t *testing.T) {
 	var events []WorkflowProgressEvent
 
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 		ProgressCallback: func(event WorkflowProgressEvent) {
 			mu.Lock()
 			events = append(events, event)
@@ -254,8 +257,9 @@ func TestPipeline_ThinkingCapturedInMetadata(t *testing.T) {
 	ag := createMockAgent(t, "thinker", thinkingLLM)
 
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 	orch.RegisterAgent("thinker", ag)
 
@@ -288,8 +292,9 @@ func TestPipeline_EmptyThinkingOmittedFromMetadata(t *testing.T) {
 	ag := createMockAgent(t, "plain", noThinkingLLM)
 
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 	orch.RegisterAgent("plain", ag)
 
@@ -328,8 +333,9 @@ func TestPipeline_ChatWithProgressUsedWhenCallbackInContext(t *testing.T) {
 	ag := createMockAgent(t, "prog-agent", newMockLLMProvider("done"))
 
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 	orch.RegisterAgent("prog-agent", ag)
 
@@ -365,8 +371,9 @@ func TestPipeline_NoProgressCallbackUsesChat(t *testing.T) {
 	ag := createMockAgent(t, "simple-agent", newMockLLMProvider("simple output"))
 
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 	})
 	orch.RegisterAgent("simple-agent", ag)
 
@@ -394,8 +401,9 @@ func TestPipeline_PartialResultsCostAndDuration(t *testing.T) {
 	var events []WorkflowProgressEvent
 
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 		ProgressCallback: func(event WorkflowProgressEvent) {
 			mu.Lock()
 			events = append(events, event)
@@ -449,8 +457,9 @@ func TestPipeline_PartialResultsMessageFormat(t *testing.T) {
 	var events []WorkflowProgressEvent
 
 	orch := NewOrchestrator(Config{
-		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		PatternPolicy: PatternPolicy{Operator: true},
+		Logger:        zaptest.NewLogger(t),
+		Tracer:        observability.NewNoOpTracer(),
 		ProgressCallback: func(event WorkflowProgressEvent) {
 			mu.Lock()
 			events = append(events, event)

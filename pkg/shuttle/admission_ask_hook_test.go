@@ -192,6 +192,34 @@ func TestAskRule_AC2_GovernedCall_HITLResolver_RaisesRequestThenAdmitsOnApproval
 	require.Equal(t, 1, tool.ExecuteCount, "the approved tool body runs exactly once")
 }
 
+// tools.permissions.allowed_tools does not answer an ask binding. The
+// permission hook allows a listed tool, and the chain combines Deny over Ask
+// over Allow, so the call still needs a person. The remedy text of
+// agent.ExecuteTool's approval_required refusal and the security model state
+// this; the test keeps them true.
+func TestAskRule_AllowedToolsDoesNotAnswerTheAsk(t *testing.T) {
+	tests := []struct {
+		name string
+		perm PermissionConfig
+	}{
+		{name: "the tool is in allowed_tools, approval required for the rest", perm: PermissionConfig{RequireApproval: true, AllowedTools: []string{"sql_execute"}}},
+		{name: "every tool is in allowed_tools", perm: PermissionConfig{AllowedTools: []string{"*"}}},
+		{name: "YOLO mode", perm: PermissionConfig{YOLO: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := askChain(t, ChainDeps{Perm: NewPermissionChecker(tc.perm)})
+			tool := countingTool("sql_execute")
+
+			dec := execFor(chain, tool).
+				Preflight(context.Background(), "sql_execute", map[string]interface{}{"sql": "GRANT ROLE admin TO alice"})
+
+			require.Equal(t, Ask, dec.Kind, "the ask binding still asks for a tool that tools.permissions allows")
+			require.Equal(t, 0, tool.ExecuteCount, "a preflight does not run the tool body")
+		})
+	}
+}
+
 // -- AC6: no resolver wired ⇒ the governed call fails closed to Deny ----------
 
 // Built with no AskResolver in its deps, the ask binding's governed call is

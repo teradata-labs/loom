@@ -47,7 +47,8 @@ var (
 // luaLateAskReason is the deny reason of the grant nested calls execute under.
 // A hook that answers Ask during execution, after Preflight allowed the call,
 // is resolved by that grant at once instead of waiting on a human; the bridge
-// recognizes this reason and reports approval_required.
+// asks the grant whether it was used (shuttle.AskGrant.Used) and then reports
+// approval_required. It does not look for this text in the result.
 const luaLateAskReason = "lua: this call needs approval; call the tool directly so the user can approve it"
 
 // luaToolSummaryMax bounds the one-line descriptions ListTools returns.
@@ -238,8 +239,8 @@ func (h *luaHost) CallTool(ctx context.Context, name string, args map[string]any
 	// Execute under a deny grant: if a hook answers Ask now (state changed
 	// since Preflight), the chain resolves it from the grant at once instead
 	// of calling the blocking resolver.
-	execCtx := shuttle.ContextWithAskGrant(callCtx, &shuttle.AskGrant{Approved: false, Reason: luaLateAskReason})
-	res, err := h.agent.executor.ExecuteWithTool(execCtx, tool, args)
+	grant := &shuttle.AskGrant{Approved: false, Reason: luaLateAskReason}
+	res, err := h.agent.executor.ExecuteWithTool(shuttle.ContextWithAskGrant(callCtx, grant), tool, args)
 	if err != nil {
 		span.SetAttribute("lua.decision", "allow")
 		return &luasandbox.CallResult{
@@ -255,11 +256,16 @@ func (h *luaHost) CallTool(ctx context.Context, name string, args map[string]any
 			Decision: "allow",
 		}, nil
 	}
-	return h.mapResult(name, res, span), nil
+	return h.mapResult(name, res, grant.Used(), span), nil
 }
 
-// mapResult converts an executed call's Result for the script.
-func (h *luaHost) mapResult(name string, res *shuttle.Result, span *observability.Span) *luasandbox.CallResult {
+// mapResult converts an executed call's Result for the script. lateAsk says
+// that the chain answered an Ask from the call's deny grant
+// (shuttle.AskGrant.Used): a hook asked for an approval only at execution.
+// The result is then reported as approval_required. A Deny of a hook and a
+// permission_denied result of the tool itself stay a deny, whatever their
+// text.
+func (h *luaHost) mapResult(name string, res *shuttle.Result, lateAsk bool, span *observability.Span) *luasandbox.CallResult {
 	if res.Success && res.AwaitResource != nil {
 		// Parking a turn on a long-running job is an agent-loop feature;
 		// a script polls instead.
@@ -295,7 +301,7 @@ func (h *luaHost) mapResult(name string, res *shuttle.Result, span *observabilit
 		Decision: "allow",
 	}
 	switch {
-	case e.Code == luasandbox.CodePermissionDenied && strings.Contains(e.Message, luaLateAskReason):
+	case lateAsk:
 		out.Error = &luasandbox.CallError{
 			Code:       luasandbox.CodeApprovalRequired,
 			Message:    name + " needs the user's approval",

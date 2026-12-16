@@ -1,0 +1,250 @@
+---
+# Text the state-machine engine (pkg/orchestration) sends to a model. Each
+# entry is a template: the engine fills {{.name}} with plain text and adds the
+# blank lines between the parts itself. {loom_state} (one brace) is a run
+# variable that the engine fills later, when the step's prompt is built.
+# Keep each text equal to its Go fallback in pkg/orchestration/engine_text.go;
+# TestEngineTextsInTheShippedRegistry fails when the two differ.
+name: orchestration
+namespace: loom.state_machine
+---
+prompts:
+  - id: signal_contract
+    content: |
+      == SIGNAL CONTRACT ==
+      Your reply MUST end with exactly one line: a JSON object whose "signal" is one of {{.signals}}. Nothing after that line. A reply without it does not count as done.
+    tags: [orchestration, state_machine]
+    metadata:
+      version: "v1.0"
+      description: "The last part of every agent step's prompt: the signals the step may end with. signals is a JSON-quoted list."
+
+  - id: signal_fields
+    content: |
+      With "{{.signal}}" the same object also carries: {{.fields}}.
+    tags: [orchestration, state_machine]
+    metadata:
+      version: "v1.0"
+      description: "One line after the signal contract for each signal that must carry payload fields. fields is a JSON-quoted list."
+
+  - id: escalate_instruction
+    content: |
+      This step is {loom_state}. If you cannot do the work, say so, name this step, and end with {"signal":"escalate"}.
+    tags: [orchestration, state_machine]
+    metadata:
+      version: "v1.0"
+      description: "The way out: added once to the instructions of every agent step that may escalate."
+
+  - id: send_back
+    content: |
+      Your response format or state is invalid.
+      The line: {{.line}}
+      What is wrong with it: {{.reason}}
+      Your answer stands. Send it again in the expected format.
+    tags: [orchestration, state_machine]
+    metadata:
+      version: "v1.0"
+      description: "The whole turn an agent step gets when the loop cannot use its answer."
+
+  - id: message_in_flight
+    content: |
+      message in flight:
+      {{.message}}
+    tags: [orchestration, state_machine]
+    metadata:
+      version: "v1.0"
+      description: "The message that came to a step with the move into it."
+
+  - id: working_folder
+    content: |
+      Working folder for this step: {{.dir}}
+    tags: [orchestration, state_machine]
+    metadata:
+      version: "v1.0"
+      description: "Where the step's tools start."
+
+  - id: step_map_header
+    content: |
+      The loop's steps, in walk order. To send the loop to one, end with its word; what you say above the word is what that step reads:
+    tags: [orchestration, state_machine, manager]
+    metadata:
+      version: "v1.0"
+      description: "The first line of the step map added to the manager's instructions."
+
+  - id: step_map_agent
+    content: |
+      - `{{.word}}` → {{.state}}: {{.purpose}}
+    tags: [orchestration, state_machine, manager]
+    metadata:
+      version: "v1.0"
+      description: "Step map line: an agent step, with the first line of its instructions."
+
+  - id: step_map_terminal
+    content: |
+      - {{.state}}: the loop ends here (not a step you can name)
+    tags: [orchestration, state_machine, manager]
+    metadata:
+      version: "v1.0"
+      description: "Step map line: a terminal state."
+
+  - id: step_map_child_returns
+    content: |
+      - `{{.word}}` → {{.state}}: runs a child loop for you, and comes back to you
+    tags: [orchestration, state_machine, manager]
+    metadata:
+      version: "v1.0"
+      description: "Step map line: a delegate step that the manager calls and that comes back to it."
+
+  - id: step_map_phase
+    content: |
+      - `{{.word}}` → {{.state}}: a phase; sent back after it stopped, it takes up at the step that stopped
+    tags: [orchestration, state_machine, manager]
+    metadata:
+      version: "v1.0"
+      description: "Step map line: a delegate step that is a stage of the walk."
+
+  - id: step_map_child
+    content: |
+      - {{.state}}: runs a child loop (not a step you can name)
+    tags: [orchestration, state_machine, manager]
+    metadata:
+      version: "v1.0"
+      description: "Step map line: a delegate step the manager cannot name."
+
+  - id: step_map_tool_named
+    content: |
+      - `{{.word}}` → {{.state}}: a fixed step the loop runs itself; sent back, it runs again
+    tags: [orchestration, state_machine, manager]
+    metadata:
+      version: "v1.0"
+      description: "Step map line: a tool step the manager can send the loop back to."
+
+  - id: step_map_tool
+    content: |
+      - {{.state}}: a fixed step the loop runs itself (not a step you can name)
+    tags: [orchestration, state_machine, manager]
+    metadata:
+      version: "v1.0"
+      description: "Step map line: a tool step the manager cannot name."
+
+  - id: raised_from
+    content: |
+      From: {{.path}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "First line of an escalation as its hearer gets it. path is the states down to the step that raised it, joined with ' › ', each with its item in parentheses."
+
+  - id: can_end_with
+    content: |
+      This step can end with: {{.ends}} · {{.escalate}} → you
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "What the step that raised an escalation can end with. ends is its words, each with the state it leads to; escalate is the escalation word."
+
+  - id: can_end_with_only_escalate
+    content: |
+      This step can end with: {{.escalate}} → you
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "The can_end_with line for a step that has no words of its own."
+
+  - id: manager_word_here
+    content: |
+      Your word `{{.word}}` sends the loop back to this step.
+    tags: [orchestration, state_machine, escalation, manager]
+    metadata:
+      version: "v1.0"
+      description: "The manager's word that sends the walk back to one of its machine's own steps."
+
+  - id: manager_word_below
+    content: |
+      Your word `{{.word}}` goes back to this step only. No other step runs until this one ends with its word.
+    tags: [orchestration, state_machine, escalation, manager]
+    metadata:
+      version: "v1.0"
+      description: "The manager's word that sends the walk back to the step in a child loop that raised the escalation."
+
+  - id: it_said
+    content: |
+      It said:
+      {{.said}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "What the step that raised an escalation said."
+
+  - id: unusable_escalation
+    content: |
+      {{.state}} ended twice with a response the loop could not read.
+      The line: {{.line}}
+      What is wrong with it: {{.reason}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "The escalation of a step whose answer the loop could not read after it was sent back once."
+
+  - id: unusable_said
+    content: |
+      What it said: {{.said}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "Added to unusable_escalation: what the step said above its last line."
+
+  - id: could_not_run
+    content: |
+      {{.state}} could not run: {{.cause}}
+    tags: [orchestration, state_machine, escalation]
+    metadata:
+      version: "v1.0"
+      description: "The escalation of a step that could not run. cause is the error."
+
+  - id: reason_empty
+    content: |
+      the answer is empty
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: it is empty. Goes into send_back and unusable_escalation as reason."
+
+  - id: reason_not_json
+    content: |
+      it is not valid JSON: {{.error}}
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its last line starts with { but is not JSON. error is the parser's error."
+
+  - id: reason_no_signal
+    content: |
+      it has no "signal"
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its JSON line has no signal."
+
+  - id: reason_not_a_word
+    content: |
+      {{.word}} is not a word this step can end with
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its signal is not one of the step's words. word is quoted."
+
+  - id: reason_not_a_word_plain
+    content: |
+      it is not a word this step can end with
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its last line is not a JSON signal and not one of the step's words."
+
+  - id: reason_missing_fields
+    content: |
+      {{.word}} came without {{.fields}}
+    tags: [orchestration, state_machine, send_back]
+    metadata:
+      version: "v1.0"
+      description: "Why the loop cannot use an answer: its signal came without the payload fields the spec names. word is quoted; fields is a comma-separated list."

@@ -192,3 +192,37 @@ func TestWithoutBuiltinTool_RetrievalTools(t *testing.T) {
 		assert.False(t, ag.tools.IsRegistered("recall"), "recall must NOT surface")
 	})
 }
+
+// TestTaskListIsOptIn verifies the default tool surface of an existing agent
+// does not change: task_list surfaces only for an agent that asks for it with
+// WithTaskList, and WithoutBuiltinTool still hides it.
+func TestTaskListIsOptIn(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []Option
+		want bool
+	}{
+		{name: "not registered by default", opts: nil, want: false},
+		{name: "registered with WithTaskList", opts: []Option{WithTaskList()}, want: true},
+		{name: "suppression wins over WithTaskList", opts: []Option{WithTaskList(), WithoutBuiltinTool("task_list")}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ag := NewAgent(nil, nil, tt.opts...)
+			assert.Equal(t, tt.want, ag.tools.IsRegistered("task_list"), "task_list registration")
+		})
+	}
+}
+
+// TestDisabledToolsEnvIsNotRead verifies no process environment variable
+// changes an agent's tool surface: the per-agent WithoutBuiltinTool option is
+// the one way to hide a tool.
+func TestDisabledToolsEnvIsNotRead(t *testing.T) {
+	t.Setenv("LOOM_DISABLED_TOOLS", "recall")
+	ag := NewAgent(nil, nil)
+	var names []string
+	for _, tool := range ag.advertisedTools(nil) {
+		names = append(names, tool.Name())
+	}
+	assert.Contains(t, names, "recall", "LOOM_DISABLED_TOOLS must not hide a tool")
+}

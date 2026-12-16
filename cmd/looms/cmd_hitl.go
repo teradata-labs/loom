@@ -208,10 +208,25 @@ func openHITLStore(ctx context.Context, tracer observability.Tracer) (shuttle.Hu
 	return store, func() { _ = store.Close() }, ctx, nil
 }
 
-// createTracerFromConfig creates a tracer based on the global config.
-func createTracerFromConfig() observability.Tracer {
+// createTracerFromConfig creates a tracer based on the global config, and
+// the call that closes it. Each `looms hitl` command defers that call before
+// it starts its own span, so the tracer is closed after the span has ended.
+//
+// The Hawk tracer keeps spans in a buffer and sends them on a timer; only
+// its Close sends what the buffer still holds. A command that ends before
+// the first tick, which is every command, sent nothing without it. Close
+// has no deadline of its own: against an endpoint that refuses the
+// connection it tries four times. NewHawkTracer returns an interface in a
+// build without the tag hawk and the tracer itself with it, so the closer
+// is found through the interface in both.
+//
+// The close runs when the command returns. A command that fails ends the
+// process with os.Exit, which runs no deferred call: its span is not ended
+// and not sent.
+func createTracerFromConfig() (observability.Tracer, func()) {
+	nothing := func() {}
 	if config == nil || !config.Observability.Enabled {
-		return observability.NewNoOpTracer()
+		return observability.NewNoOpTracer(), nothing
 	}
 
 	// Create Hawk tracer if endpoint configured
@@ -222,19 +237,28 @@ func createTracerFromConfig() observability.Tracer {
 		})
 		if err != nil {
 			// Fall back to no-op tracer on error
-			return observability.NewNoOpTracer()
+			return observability.NewNoOpTracer(), nothing
 		}
-		return tracer
+		closer, ok := observability.Tracer(tracer).(interface{ Close() error })
+		if !ok {
+			return tracer, nothing
+		}
+		return tracer, func() {
+			if err := closer.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: the Hawk tracer could not send its last spans: %v\n", err)
+			}
+		}
 	}
 
-	return observability.NewNoOpTracer()
+	return observability.NewNoOpTracer(), nothing
 }
 
 func runHitlList(cmd *cobra.Command, args []string) {
 	ctx := context.Background()
 
 	// Create tracer
-	tracer := createTracerFromConfig()
+	tracer, closeTracer := createTracerFromConfig()
+	defer closeTracer()
 	ctx, span := tracer.StartSpan(ctx, "cli.hitl.list")
 	defer tracer.EndSpan(span)
 
@@ -322,7 +346,8 @@ func runHitlShow(cmd *cobra.Command, args []string) {
 	ctx := context.Background()
 
 	// Create tracer
-	tracer := createTracerFromConfig()
+	tracer, closeTracer := createTracerFromConfig()
+	defer closeTracer()
 	ctx, span := tracer.StartSpan(ctx, "cli.hitl.show")
 	defer tracer.EndSpan(span)
 
@@ -416,7 +441,8 @@ func runHitlExpire(cmd *cobra.Command, args []string) {
 	requestID := args[0]
 	ctx := context.Background()
 
-	tracer := createTracerFromConfig()
+	tracer, closeTracer := createTracerFromConfig()
+	defer closeTracer()
 	ctx, span := tracer.StartSpan(ctx, "cli.hitl.expire")
 	defer tracer.EndSpan(span)
 	span.SetAttribute("request_id", requestID)
@@ -489,7 +515,8 @@ func runHitlRespond(cmd *cobra.Command, args []string) {
 	ctx := context.Background()
 
 	// Create tracer
-	tracer := createTracerFromConfig()
+	tracer, closeTracer := createTracerFromConfig()
+	defer closeTracer()
 	ctx, span := tracer.StartSpan(ctx, "cli.hitl.respond")
 	defer tracer.EndSpan(span)
 

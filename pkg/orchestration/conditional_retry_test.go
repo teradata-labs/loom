@@ -29,7 +29,7 @@ func TestConditionalRetry_GarbageOutputRetried(t *testing.T) {
 	bugLLM := newMockLLMProvider("Fixed the bug!")
 	bugAgent := createMockAgent(t, "bug-agent", bugLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("classifier", classifier)
 	orch.RegisterAgent("bug-agent", bugAgent)
 
@@ -86,7 +86,7 @@ func TestConditionalRetry_MaxRetriesExhausted(t *testing.T) {
 	)
 	classifier := createMockAgent(t, "classifier", classifierLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("classifier", classifier)
 
 	pattern := &loomv1.WorkflowPattern{
@@ -125,7 +125,7 @@ func TestConditionalRetry_MaxRetriesWithDefault(t *testing.T) {
 	defaultLLM := newMockLLMProvider("Default handler output")
 	defaultAgent := createMockAgent(t, "default-agent", defaultLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("classifier", classifier)
 	orch.RegisterAgent("default-agent", defaultAgent)
 
@@ -174,7 +174,7 @@ func TestConditionalRetry_NoRetryPolicy(t *testing.T) {
 	classifierLLM := newMockLLMProvider("I'm not sure")
 	classifier := createMockAgent(t, "classifier", classifierLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("classifier", classifier)
 
 	pattern := &loomv1.WorkflowPattern{
@@ -209,7 +209,7 @@ func TestConditionalRetry_CoercionAvoidsRetry(t *testing.T) {
 	bugLLM := newMockLLMProvider("Bug fixed!")
 	bugAgent := createMockAgent(t, "bug-fixer", bugLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("classifier", classifier)
 	orch.RegisterAgent("bug-fixer", bugAgent)
 
@@ -259,7 +259,7 @@ func TestConditionalRetry_RetryCallCount(t *testing.T) {
 	bugLLM := newMockLLMProvider("Fixed!")
 	bugAgent := createMockAgent(t, "bug-agent", bugLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("classifier", classifier)
 	orch.RegisterAgent("bug-agent", bugAgent)
 
@@ -306,7 +306,7 @@ func TestConditionalRetry_ZeroMaxRetries(t *testing.T) {
 	classifierLLM := newMockLLMProvider("garbage")
 	classifier := createMockAgent(t, "classifier", classifierLLM)
 
-	orch := NewOrchestrator(Config{Logger: logger, Tracer: tracer})
+	orch := NewOrchestrator(Config{PatternPolicy: PatternPolicy{Operator: true}, Logger: logger, Tracer: tracer})
 	orch.RegisterAgent("classifier", classifier)
 
 	pattern := &loomv1.WorkflowPattern{

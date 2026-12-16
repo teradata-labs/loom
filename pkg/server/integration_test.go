@@ -332,7 +332,8 @@ func TestServer_ListTools_OnlyLoadPatternBaseTool(t *testing.T) {
 
 	// The always-present base tools: load_pattern (pattern library configured
 	// from construction), plus query_tool_result and recall — registered
-	// always (HLD §6/§7.1). No other builtin auto-registers.
+	// always (HLD §6/§7.1). No other builtin auto-registers; task_list is
+	// opt-in (agent.WithTaskList).
 	expected := map[string]bool{"load_pattern": true, "query_tool_result": true, "recall": true}
 	names := make([]string, len(resp.Tools))
 	for i, tl := range resp.Tools {

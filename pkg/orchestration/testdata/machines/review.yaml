@@ -1,0 +1,69 @@
+# A draft goes round an author and a reviewer until the reviewer approves it,
+# then a tool publishes it. Written by hand; see ../README.md.
+apiVersion: loom/v1
+kind: Workflow
+metadata:
+  name: review
+  description: Draft, review, revise until approved, then publish.
+spec:
+  type: state-machine
+  entry_state: DRAFT
+  loopback_states:
+    - REVIEW
+    - REVISE
+  signal_fields:
+    blocked:
+      - reason
+  states:
+    DRAFT:
+      agent:
+        agent_id: author
+        instructions: write-draft
+      vocab:
+        - drafted
+        - blocked
+      route:
+        drafted: REVIEW
+
+    REVIEW:
+      agent:
+        agent_id: reviewer
+        instructions: review-draft
+      vocab:
+        - approved
+        - changes
+        - blocked
+      route:
+        approved:
+          next_state: PUBLISH
+          hook: {name: record-approval}
+        changes: REVISE
+
+    REVISE:
+      agent:
+        agent_id: author
+        instructions: revise-draft
+      vocab:
+        - revised
+        - withdrawn
+      route:
+        revised: REVIEW
+        withdrawn: STOPPED
+
+    PUBLISH:
+      tool:
+        name: publish
+      vocab:
+        - published
+        - failed
+      route:
+        published:
+          next_state: DONE
+          dismiss: ["*"]
+          checkpoint: true
+        failed: REVISE
+
+    DONE:
+      terminal: true
+    STOPPED:
+      terminal: true

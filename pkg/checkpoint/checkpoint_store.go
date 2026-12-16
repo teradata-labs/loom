@@ -41,12 +41,22 @@ var ErrWorkflowIDRequired = errors.New("checkpoint: workflow ID is required")
 // ("<pattern>-<8 hex>") do not collide in practice.
 //
 // A stored checkpoint stays resumable until DeleteCheckpoint removes it. The
-// resume path calls it once the workflow completes or is rejected, so a
-// finished workflow cannot be resumed a second time from the store.
+// resume path calls it once a pipeline or an iterative workflow completes or
+// is rejected, so a finished workflow cannot be resumed a second time from
+// the store. For a state machine the resume path saves, in the place of the
+// checkpoint, the note that the run finished (a record with
+// run_finished_at_ms set, orchestration.FinishedRecord), and reads it to
+// refuse a later resume of a checkpoint file of that run.
 //
 // LoadCheckpoint returns (nil, nil) for a workflow ID with no saved
 // checkpoint, matching the no-error-on-absence convention used elsewhere in
 // this codebase (e.g. shuttle.HumanRequestStore.Get).
+//
+// None of these three methods keeps two resumes of one checkpoint apart: a
+// read and a later write are two transactions. A store that can do so also
+// implements CheckpointClaimer (claim.go), which is optional and is not part
+// of this interface, so that a store written against this interface keeps
+// compiling.
 type CheckpointStore interface {
 	// SaveCheckpoint persists ckpt, replacing any checkpoint the caller already
 	// holds for the same WorkflowId (a workflow has at most one live

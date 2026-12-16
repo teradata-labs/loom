@@ -266,6 +266,10 @@ type Agent struct {
 	// agent code only consults this map.
 	suppressedBuiltinTools map[string]bool
 
+	// taskListEnabled is set by WithTaskList. NewAgent registers the
+	// task_list tool only when it is true; the tool is opt-in.
+	taskListEnabled bool
+
 	// Per-session advertised-tool projection. The shared tools Registry is the
 	// definition store (what CAN exist); advertisement is scoped per session so
 	// one session's event never changes another's tool list.
