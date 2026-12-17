@@ -72,6 +72,13 @@ func (a *anchorBrowserProvider) sessionPath(id string) string {
 	return "/v1/sessions/" + url.PathEscape(id)
 }
 
+func (a *anchorBrowserProvider) StartFlags() map[string]string {
+	return map[string]string{
+		"captcha_solver": "start: solve captchas; needs proxy_country",
+		"extra_stealth":  "start: extra stealth; needs proxy_country",
+	}
+}
+
 func (a *anchorBrowserProvider) Start(ctx context.Context, opts BrowserStartOptions) (BrowserSession, error) {
 	// Anchor's default session, plus only the options asked for. The tag lets a
 	// session that was created without its ID reaching us be found and ended.
@@ -87,10 +94,10 @@ func (a *anchorBrowserProvider) Start(ctx context.Context, opts BrowserStartOpti
 	if opts.ProxyCountry != "" {
 		sessionCfg["proxy"] = map[string]interface{}{"active": true, "type": "anchor_proxy", "country_code": opts.ProxyCountry}
 	}
-	if opts.CaptchaSolver {
+	if opts.Flags["captcha_solver"] {
 		browserCfg["captcha_solver"] = map[string]interface{}{"active": true}
 	}
-	if opts.ExtraStealth {
+	if opts.Flags["extra_stealth"] {
 		browserCfg["extra_stealth"] = map[string]interface{}{"active": true}
 	}
 	body := map[string]interface{}{}
@@ -199,14 +206,18 @@ func (a *anchorBrowserProvider) closeTaggedSessions(ctx context.Context, tag str
 		return 0, 0, recoveryError("lookup", err)
 	}
 	var list struct {
-		Data struct {
+		Data *struct {
+			Count int `json:"count"`
 			Items []struct {
 				SessionID string   `json:"session_id"`
 				Tags      []string `json:"tags"`
 			} `json:"items"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(respBody, &list) != nil || list.Data.Items == nil {
+	// Empty lists can omit items or encode it as null. A missing envelope or
+	// a positive count with no rows is not evidence that no browser exists.
+	if json.Unmarshal(respBody, &list) != nil || list.Data == nil ||
+		list.Data.Count < 0 || (list.Data.Count > 0 && len(list.Data.Items) == 0) {
 		return 0, 0, errors.New("invalid Anchor session list")
 	}
 	for _, item := range list.Data.Items {

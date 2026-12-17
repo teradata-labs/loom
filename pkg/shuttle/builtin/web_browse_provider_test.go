@@ -79,6 +79,16 @@ func sessionCtx(t *testing.T) (context.Context, string) {
 	return session.WithSessionID(context.Background(), id), id
 }
 
+func TestWebBrowseStartFlagsFollowProvider(t *testing.T) {
+	t.Setenv(AnchorAPIKeyEnv, "fake")
+	anchor := NewWebBrowseTool().InputSchema()
+	other := toolWith(&fakeBrowserProvider{name: "other"}).InputSchema()
+	for _, name := range []string{"captcha_solver", "extra_stealth"} {
+		require.Contains(t, anchor.Properties, name)
+		require.NotContains(t, other.Properties, name)
+	}
+}
+
 func TestWebBrowseTool_Traits(t *testing.T) {
 	tool := NewWebBrowseTool()
 	wrapped := shuttle.NewPromptAwareTool(tool, stubRegistry{}, "tools.web_browse")

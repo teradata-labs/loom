@@ -28,6 +28,7 @@ import (
 // fields leave the variables as they were.
 func TestExportConfigToEnv_WebBrowse(t *testing.T) {
 	t.Setenv(builtin.WebBrowseProviderEnv, "")
+	t.Setenv(builtin.WebBrowseMaxScreenshotsEnv, "")
 	t.Setenv(builtin.AnchorAPIKeyEnv, "")
 	t.Setenv("LOOM_WEB_BROWSE_ANCHOR_ENDPOINT", "")
 	t.Setenv("LOOM_WEB_BROWSE_TIMEOUT_SECONDS", "")
@@ -40,13 +41,15 @@ func TestExportConfigToEnv_WebBrowse(t *testing.T) {
 	assert.Empty(t, os.Getenv("LOOM_WEB_BROWSE_TIMEOUT_SECONDS"))
 
 	cfg.Tools.WebBrowse = WebBrowseConfig{
-		Provider:       " Anchor ",
-		AnchorAPIKey:   "sk-anchor",
-		Endpoints:      WebBrowseEndpointsConfig{Anchor: "https://anchor.internal"},
-		TimeoutSeconds: 120,
+		Provider:                 " Anchor ",
+		MaxScreenshotsPerSession: 7,
+		AnchorAPIKey:             "sk-anchor",
+		Endpoints:                WebBrowseEndpointsConfig{Anchor: "https://anchor.internal"},
+		TimeoutSeconds:           120,
 	}
 	exportConfigToEnv(cfg)
 	assert.Equal(t, "anchor", os.Getenv(builtin.WebBrowseProviderEnv))
+	assert.Equal(t, "7", os.Getenv(builtin.WebBrowseMaxScreenshotsEnv))
 	assert.Equal(t, "sk-anchor", os.Getenv(builtin.AnchorAPIKeyEnv))
 	assert.Equal(t, "https://anchor.internal", os.Getenv("LOOM_WEB_BROWSE_ANCHOR_ENDPOINT"))
 	assert.Equal(t, "120", os.Getenv("LOOM_WEB_BROWSE_TIMEOUT_SECONDS"))
@@ -70,6 +73,9 @@ func TestValidate_WebBrowseProvider(t *testing.T) {
 	err := cfg("browserbase").Validate()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tools.web_browse.provider")
+	c := cfg("anchor")
+	c.Tools.WebBrowse.MaxScreenshotsPerSession = -1
+	require.ErrorContains(t, c.Validate(), "max_screenshots_per_session")
 }
 
 func TestListAvailableSecretKeys_AnchorBrowser(t *testing.T) {

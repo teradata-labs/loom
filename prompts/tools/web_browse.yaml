@@ -6,13 +6,13 @@ prompts:
   - id: web_browse
     content: |
       Control a cloud browser, one step per call. The browser comes from the
-      configured provider (providers: anchor). Each conversation owns at most one
+      configured provider. Each conversation owns at most one
       browser session; you never pass a session ID.
 
       Actions:
       - start: open a session. Returns live_view_url, which a person can open to
-        watch or take over. Optional: url (start page), proxy_country (ISO-2),
-        captcha_solver and extra_stealth (both need proxy_country).
+        watch or take over. Optional: url (start page), proxy_country (ISO-2)
+        and any additional flags listed by the configured provider.
       - content: read the current page. Returns its URL, title, visible text
         (max_chars caps it) and form fields with their name, id, value and
         checked state. Use it to read results, to find selectors, and to check
@@ -33,8 +33,7 @@ prompts:
       - end: end the session.
 
       Rules:
-      - Start with a plain session. Add proxy_country, captcha_solver or
-        extra_stealth only when a site blocks the plain session.
+      - Start with a plain session. Use provider options only when needed.
       - Always call end when finished, on success and on failure. A session bills
         until it ends; results say session_open while it is running. If end
         fails, retry it.

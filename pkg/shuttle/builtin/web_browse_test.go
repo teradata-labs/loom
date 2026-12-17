@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -485,6 +486,93 @@ const page = {innerText:()=>"", title:()=>"", url:()=>"", $$eval:(_,fn,max)=>fn(
 	assert.True(t, fields[len(fields)-1].Checked)
 }
 
+func TestWebBrowseOwnerMismatchCannotEnd(t *testing.T) {
+	tool, fake, ctx := setupWebBrowse(t)
+	owner := types.ContextWithUserID(ctx, "alice")
+	res, err := tool.Execute(owner, map[string]any{"action": "start"})
+	require.NoError(t, err)
+	require.True(t, res.Success)
+	for _, caller := range []context.Context{ctx, types.ContextWithUserID(ctx, "bob")} {
+		res, err = tool.Execute(caller, map[string]any{"action": "end"})
+		require.NoError(t, err)
+		require.False(t, res.Success)
+		require.Equal(t, "NO_SESSION", res.Error.Code)
+	}
+	require.Equal(t, 1, fake.count())
+	res, err = tool.Execute(owner, map[string]any{"action": "end"})
+	require.NoError(t, err)
+	require.True(t, res.Success)
+	require.Equal(t, http.MethodDelete, fake.last().Method)
+}
+
+func TestWebBrowseScreenshotRetention(t *testing.T) {
+	tool, _, ctx := setupWebBrowse(t)
+	t.Setenv(WebBrowseMaxScreenshotsEnv, "2")
+	run := func(action string) map[string]any {
+		res, err := tool.Execute(ctx, map[string]any{"action": action})
+		require.NoError(t, err)
+		require.True(t, res.Success, "%+v", res.Error)
+		return res.Data.(map[string]any)
+	}
+	run("start")
+	first := run("screenshot")["path"].(string)
+	note := filepath.Join(filepath.Dir(first), "capture-note.png")
+	require.NoError(t, os.WriteFile(note, []byte("keep"), 0o600))
+	second := run("screenshot")["path"].(string)
+	run("end")
+	run("start")
+	third := run("screenshot")["path"].(string)
+	require.NoFileExists(t, first)
+	require.FileExists(t, second)
+	require.FileExists(t, third)
+	require.FileExists(t, note)
+}
+
+func TestWebBrowseConcurrentCaptureDeletion(t *testing.T) {
+	tool, _, ctx := setupWebBrowse(t)
+	id := session.SessionIDFromContext(ctx)
+	other := session.WithSessionID(ctx, id+"-other")
+	defer forgetBrowseSession(id + "-other")
+	for _, c := range []context.Context{ctx, other} {
+		res, err := tool.Execute(c, map[string]any{"action": "start"})
+		require.NoError(t, err)
+		require.True(t, res.Success)
+	}
+	unlock := lockCaptures(id)
+	var once sync.Once
+	defer once.Do(unlock)
+	capture := func(c context.Context) <-chan *shuttle.Result {
+		done := make(chan *shuttle.Result, 1)
+		go func() {
+			res, _ := tool.Execute(c, map[string]any{"action": "screenshot"})
+			done <- res
+		}()
+		return done
+	}
+	pending := capture(ctx)
+	select {
+	case res := <-capture(other):
+		require.True(t, res.Success)
+	case <-time.After(5 * time.Second):
+		t.Fatal("another session blocked behind a capture")
+	}
+	done := make(chan struct{})
+	go func() {
+		NewWebBrowseCleanupHook(nil, nil)(ctx, id)
+		close(done)
+	}()
+	require.Eventually(t, func() bool {
+		_, ok := lookupBrowseSession(id)
+		return !ok
+	}, 5*time.Second, time.Millisecond)
+	once.Do(unlock)
+	<-done
+	require.False(t, (<-pending).Success)
+	dir, err := browseScreenshotDir(id)
+	require.NoError(t, err)
+	require.NoDirExists(t, filepath.Join(os.Getenv("LOOM_DATA_DIR"), dir))
+}
+
 func TestWebBrowseScreenshotLifecycle(t *testing.T) {
 	tool, _, ctx := setupWebBrowse(t)
 	id := session.SessionIDFromContext(ctx)
@@ -520,6 +608,37 @@ func TestWebBrowseScreenshotLifecycle(t *testing.T) {
 	assert.FileExists(t, second)
 	hook(other, id+"-other")
 	assert.NoFileExists(t, second)
+}
+
+func TestWebBrowseRecoveryListShapes(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		valid bool
+	}{
+		{`{"data":{"items":[]}}`, true},
+		{`{"data":{"items":null}}`, true},
+		{`{"data":{"count":0}}`, true},
+		{`{"data":{"count":1,"items":null}}`, false},
+		{`{"data":{"items":"invalid"}}`, false},
+		{`{"error":"unexpected"}`, false},
+		{`{`, false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			_, fake, ctx := setupWebBrowse(t)
+			fake.mu.Lock()
+			fake.listBody = tc.body
+			fake.mu.Unlock()
+			found, ended, err := newAnchorBrowserProvider().closeTaggedSessions(ctx, "test")
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			require.Zero(t, found)
+			require.Zero(t, ended)
+			require.Equal(t, 1, fake.count())
+		})
+	}
 }
 
 func TestWebBrowseRecoveryTelemetry(t *testing.T) {

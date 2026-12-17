@@ -1010,6 +1010,8 @@ type WebBrowseConfig struct {
 	// Endpoints holds provider API base URLs (configurable for proxies)
 	Endpoints WebBrowseEndpointsConfig `mapstructure:"endpoints"`
 
+	MaxScreenshotsPerSession int `mapstructure:"max_screenshots_per_session"`
+
 	// TimeoutSeconds is the HTTP client timeout per call; a task call drives
 	// the browser for many steps before it returns (default: 300)
 	TimeoutSeconds int `mapstructure:"timeout_seconds"`
@@ -1612,6 +1614,7 @@ func setDefaults() {
 	viper.SetDefault("tools.web_browse.endpoints.anchor", builtin.DefaultAnchorEndpoint)
 	viper.SetDefault("tools.web_browse.timeout_seconds", int(builtin.DefaultBrowseTimeout.Seconds()))
 	viper.SetDefault("tools.web_browse.anchor_api_key", "")
+	viper.SetDefault("tools.web_browse.max_screenshots_per_session", builtin.DefaultMaxScreenshots)
 
 	// Tool executor defaults
 	viper.SetDefault("tools.executor.timeout_seconds", 30)
@@ -2013,6 +2016,9 @@ func (c *Config) Validate() error {
 			p, strings.Join(builtin.WebSearchProviders, ", "))
 	}
 
+	if c.Tools.WebBrowse.MaxScreenshotsPerSession < 0 {
+		return fmt.Errorf("tools.web_browse.max_screenshots_per_session must not be negative")
+	}
 	if p := c.Tools.WebBrowse.Provider; strings.TrimSpace(p) != "" && !builtin.IsWebBrowseProvider(p) {
 		return fmt.Errorf("tools.web_browse.provider %q is not a browser provider (use one of: %s)",
 			p, strings.Join(builtin.WebBrowseProviders, ", "))
@@ -2410,6 +2416,7 @@ tools:
 
   # Cloud browser tool: add web_browse to an agent's tools to use it
   web_browse:
+    max_screenshots_per_session: 20
     # provider: anchor  # empty = the one provider whose credentials are set
     # anchor_api_key: set via keyring (looms config set-key anchorbrowser_api_key)
     endpoints:

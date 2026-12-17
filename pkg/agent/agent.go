@@ -2080,9 +2080,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 		p.contentBlocks = append([]ContentBlock{{Type: "text", Text: userMessage}}, p.contentBlocks...)
 	}
 
-	// Inject session ID into context for tool access
-	ctx = session.WithSessionID(ctx, sessionID)
-	ctx = observability.ContextWithTracer(ctx, a.tracer)
+	ctx = a.toolSessionContext(ctx, sessionID)
 
 	// Session-handle lifecycle (issue #345): MCP tools that mint session
 	// handles get them auto-released when this conversation ends. Agent
@@ -4997,6 +4995,12 @@ func (e *toolBreakerOpenError) Error() string {
 }
 
 func (e *toolBreakerOpenError) Unwrap() error { return e.cause }
+
+// toolSessionContext keeps the agent's tracer available to tools on both new
+// and resumed turns. Admission wrappers preserve values but not Context.Tracer.
+func (a *Agent) toolSessionContext(ctx context.Context, id string) context.Context {
+	return observability.ContextWithTracer(session.WithSessionID(ctx, id), a.tracer)
+}
 
 // runTool executes one tool call: context wrapping plus the optional circuit
 // breaker (failure isolation) and the executor call. It touches no session,

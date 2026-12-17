@@ -1534,6 +1534,9 @@ func exportConfigToEnv(cfg *Config) {
 		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
 		_ = os.Setenv("LOOM_WEB_BROWSE_ANCHOR_ENDPOINT", cfg.Tools.WebBrowse.Endpoints.Anchor)
 	}
+	if limit := cfg.Tools.WebBrowse.MaxScreenshotsPerSession; limit > 0 {
+		_ = os.Setenv(builtin.WebBrowseMaxScreenshotsEnv, strconv.Itoa(limit))
+	}
 	if cfg.Tools.WebBrowse.TimeoutSeconds > 0 {
 		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
 		_ = os.Setenv("LOOM_WEB_BROWSE_TIMEOUT_SECONDS", strconv.Itoa(cfg.Tools.WebBrowse.TimeoutSeconds))

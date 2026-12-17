@@ -57,9 +57,7 @@ prompt:
     Start with a plain session (action=start with no options). Add options only when evidence
     warrants them:
     - A geo-fenced site or a required location: proxy_country, set up front.
-    - A confirmed bot wall (challenge page, captcha that never clears, "access denied" or
-      "unusual traffic"): end the session and start a new one with proxy_country,
-      captcha_solver and extra_stealth together. Stealth and captcha solving need the proxy.
+    - If the site blocks access, report the barrier and use only options listed by the provider.
     - A login wall is the site's rule, not a bot wall. Tell the user instead of escalating.
     If the provider rejects an option because of the account's plan, stop and explain the constraint.
 
@@ -68,7 +66,8 @@ prompt:
 
     ## Provider notes
 
-    - anchor: the proxy and captcha solving need Anchor's Starter plan and extra stealth its
+    - anchor: captcha_solver and extra_stealth require proxy_country.
+      The proxy and captcha solving need Anchor's Starter plan and extra stealth its
       Growth plan. Each task call uses Anchor AI steps, billed on top of session time; use the
       step actions for simple navigation.
   constraints:

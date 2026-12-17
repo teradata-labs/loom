@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -40,6 +41,10 @@ const (
 	// MaxContentFields caps the form fields the content action returns.
 	MaxContentFields = 50
 
+	// DefaultMaxScreenshots bounds temporary captures per conversation and owner.
+	DefaultMaxScreenshots      = 20
+	WebBrowseMaxScreenshotsEnv = "LOOM_WEB_BROWSE_MAX_SCREENSHOTS_PER_SESSION"
+
 	// WebBrowseCleanupTimeout bounds ending a browser from the session-delete
 	// hook, which runs on the delete path.
 	WebBrowseCleanupTimeout = 10 * time.Second
@@ -60,10 +65,14 @@ var WebBrowseActions = []string{"start", "navigate", "content", "screenshot", "c
 // BrowserStartOptions are the session options a start call may ask for. A
 // provider that cannot honor one returns an error rather than ignoring it.
 type BrowserStartOptions struct {
-	URL           string
-	ProxyCountry  string
-	CaptchaSolver bool
-	ExtraStealth  bool
+	URL          string
+	ProxyCountry string
+	Flags        map[string]bool
+}
+
+// Optional start flags belong to the selected adapter, not every browser.
+type browserStartFlags interface {
+	StartFlags() map[string]string
 }
 
 // BrowserSession is a started provider session.
@@ -254,7 +263,7 @@ func (t *WebBrowseTool) Name() string {
 // Deprecated: Description loaded from PromptRegistry (prompts/tools/web_browse.yaml).
 // This fallback is used only when prompts are not configured.
 func (t *WebBrowseTool) Description() string {
-	return `Control a cloud browser, one step per call. Call start first; it returns a live_view_url a person can open to watch or take over. Read the page with content (URL, title, visible text, form fields). Act with navigate, click (CSS selector or x/y), type (selector optional), key and scroll. task hands a plain-English goal to the provider's browser agent, where supported. Call end when finished: a session bills until it ends. Providers: anchor.`
+	return `Control a cloud browser, one step per call. Call start first; it returns a live_view_url a person can open to watch or take over. Read the page with content (URL, title, visible text, form fields). Act with navigate, click (CSS selector or x/y), type (selector optional), key and scroll. task hands a plain-English goal to the provider's browser agent, where supported. Call end when finished: a session bills until it ends.`
 }
 
 func (t *WebBrowseTool) InputSchema() *shuttle.JSONSchema {
@@ -262,26 +271,31 @@ func (t *WebBrowseTool) InputSchema() *shuttle.JSONSchema {
 	for i, a := range WebBrowseActions {
 		actions[i] = a
 	}
-	return shuttle.NewObjectSchema(
+	schema := shuttle.NewObjectSchema(
 		"Parameters for web browsing",
 		map[string]*shuttle.JSONSchema{
-			"action":         shuttle.NewStringSchema("Step to perform. start opens the browser and end closes it; read pages with content").WithEnum(actions...),
-			"url":            shuttle.NewStringSchema("navigate: page to open. start, task: optional start page"),
-			"selector":       shuttle.NewStringSchema("click, type: CSS selector of the target, e.g. input[name='email']. Preferred over x/y"),
-			"x":              shuttle.NewNumberSchema("click, scroll: X pixel coordinate on the page"),
-			"y":              shuttle.NewNumberSchema("click, scroll: Y pixel coordinate on the page"),
-			"text":           shuttle.NewStringSchema("type: text to enter; with selector, fills that field (replacing its value)"),
-			"keys":           shuttle.NewArraySchema("key: keys pressed together, e.g. [\"Enter\"] or [\"Ctrl\",\"L\"]", shuttle.NewStringSchema("Key")),
-			"delta_y":        shuttle.NewNumberSchema("scroll: pixels to scroll; positive is down"),
-			"max_chars":      shuttle.NewNumberSchema(fmt.Sprintf("content: most characters of page text to return (default %d)", DefaultContentMaxChars)),
-			"prompt":         shuttle.NewStringSchema("task: goal for the provider's browser agent, what to return and where to stop"),
-			"output_schema":  {Type: "object", Description: `task: JSON Schema for the result, e.g. {"type":"object","properties":{...}}`},
-			"proxy_country":  shuttle.NewStringSchema("start: ISO-2 country for the provider's proxy; only after a plain session is blocked"),
-			"captcha_solver": shuttle.NewBooleanSchema("start: solve captchas; needs proxy_country"),
-			"extra_stealth":  shuttle.NewBooleanSchema("start: extra stealth; needs proxy_country"),
+			"action":        shuttle.NewStringSchema("Step to perform. start opens the browser and end closes it; read pages with content").WithEnum(actions...),
+			"url":           shuttle.NewStringSchema("navigate: page to open. start, task: optional start page"),
+			"selector":      shuttle.NewStringSchema("click, type: CSS selector of the target, e.g. input[name='email']. Preferred over x/y"),
+			"x":             shuttle.NewNumberSchema("click, scroll: X pixel coordinate on the page"),
+			"y":             shuttle.NewNumberSchema("click, scroll: Y pixel coordinate on the page"),
+			"text":          shuttle.NewStringSchema("type: text to enter; with selector, fills that field (replacing its value)"),
+			"keys":          shuttle.NewArraySchema("key: keys pressed together, e.g. [\"Enter\"] or [\"Ctrl\",\"L\"]", shuttle.NewStringSchema("Key")),
+			"delta_y":       shuttle.NewNumberSchema("scroll: pixels to scroll; positive is down"),
+			"max_chars":     shuttle.NewNumberSchema(fmt.Sprintf("content: most characters of page text to return (default %d)", DefaultContentMaxChars)),
+			"prompt":        shuttle.NewStringSchema("task: goal for the provider's browser agent, what to return and where to stop"),
+			"output_schema": {Type: "object", Description: `task: JSON Schema for the result, e.g. {"type":"object","properties":{...}}`},
+			"proxy_country": shuttle.NewStringSchema("start: ISO-2 country for the provider's proxy; only after a plain session is blocked"),
 		},
 		[]string{"action"},
 	)
+	p, _ := t.resolveProvider()
+	if flags, ok := p.(browserStartFlags); ok {
+		for name, desc := range flags.StartFlags() {
+			schema.Properties[name] = shuttle.NewBooleanSchema(desc)
+		}
+	}
+	return schema
 }
 
 func (t *WebBrowseTool) Backend() string {
@@ -380,7 +394,10 @@ func (t *WebBrowseTool) Execute(ctx context.Context, params map[string]interface
 	}
 
 	s, ok := lookupBrowseSession(loomSessionID)
-	if !ok || loomSessionID == "" || s.owner != types.UserIDFromContext(ctx) {
+	if ok && s.owner != types.UserIDFromContext(ctx) {
+		return browseFail(start, "NO_SESSION", "No browser is available to this caller", "Use the original conversation and account"), nil
+	}
+	if !ok || loomSessionID == "" {
 		if action == "end" {
 			return &shuttle.Result{
 				Success:         true,
@@ -542,8 +559,12 @@ func (t *WebBrowseTool) startSession(ctx context.Context, start time.Time, loomS
 	opts := BrowserStartOptions{}
 	opts.URL, _ = params["url"].(string)
 	opts.ProxyCountry, _ = params["proxy_country"].(string)
-	opts.CaptchaSolver, _ = params["captcha_solver"].(bool)
-	opts.ExtraStealth, _ = params["extra_stealth"].(bool)
+	if flags, ok := p.(browserStartFlags); ok {
+		opts.Flags = make(map[string]bool)
+		for name := range flags.StartFlags() {
+			opts.Flags[name], _ = params[name].(bool)
+		}
+	}
 
 	bs, err := p.Start(ctx, opts)
 	if err != nil {
@@ -552,6 +573,39 @@ func (t *WebBrowseTool) startSession(ctx context.Context, start time.Time, loomS
 	s := browseSession{provider: p.Name(), id: bs.ID, owner: types.UserIDFromContext(ctx)}
 	storeBrowseSession(loomSessionID, s)
 	return browseOK(start, s, map[string]interface{}{"action": "start", "started": true, "live_view_url": bs.LiveViewURL}, true)
+}
+
+// Only serialize file operations for the same conversation. A browser may
+// already be closed when the session deletion hook runs, so key by Loom ID.
+type captureLock struct {
+	sync.Mutex
+	users int
+}
+
+var captureLocks = struct {
+	sync.Mutex
+	byID map[string]*captureLock
+}{byID: make(map[string]*captureLock)}
+
+func lockCaptures(id string) func() {
+	captureLocks.Lock()
+	l := captureLocks.byID[id]
+	if l == nil {
+		l = &captureLock{}
+		captureLocks.byID[id] = l
+	}
+	l.users++
+	captureLocks.Unlock()
+	l.Lock()
+	return func() {
+		l.Unlock()
+		captureLocks.Lock()
+		l.users--
+		if l.users == 0 {
+			delete(captureLocks.byID, id)
+		}
+		captureLocks.Unlock()
+	}
 }
 
 // Use a dedicated subtree so deleting a session never removes other scratch files.
@@ -564,6 +618,8 @@ func browseScreenshotDir(id string) (string, error) {
 }
 
 func removeBrowseScreenshots(id string) error {
+	unlock := lockCaptures(id)
+	defer unlock()
 	dir, err := browseScreenshotDir(id)
 	if err != nil {
 		return err
@@ -593,7 +649,7 @@ func saveBrowseScreenshot(id string, s browseSession, png []byte) (string, error
 	if err := root.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	name := filepath.Join(dir, fmt.Sprintf("capture-%d.png", time.Now().UnixNano()))
+	name := filepath.Join(dir, fmt.Sprintf("capture-%019d.png", time.Now().UnixNano()))
 	file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", err
@@ -603,7 +659,40 @@ func saveBrowseScreenshot(id string, s browseSession, png []byte) (string, error
 		_ = root.Remove(name)
 		return "", err
 	}
+	if err := pruneBrowseScreenshots(root, dir); err != nil {
+		zap.L().Warn("web_browse: could not prune old captures", zap.Error(err))
+	}
 	return filepath.Join(root.Name(), name), nil
+}
+
+func pruneBrowseScreenshots(root *os.Root, dir string) error {
+	limit, err := strconv.Atoi(os.Getenv(WebBrowseMaxScreenshotsEnv))
+	if err != nil || limit < 1 {
+		limit = DefaultMaxScreenshots
+	}
+	// ReadDir returns names in lexical order. Fixed-width timestamps sort oldest first.
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(dir))
+	if err != nil {
+		return err
+	}
+	var captures []string
+	for _, entry := range entries {
+		base := entry.Name()
+		if !entry.Type().IsRegular() || !strings.HasPrefix(base, "capture-") || !strings.HasSuffix(base, ".png") {
+			continue
+		}
+		stamp := strings.TrimSuffix(strings.TrimPrefix(base, "capture-"), ".png")
+		if _, err := strconv.ParseUint(stamp, 10, 64); len(stamp) == 19 && err == nil {
+			captures = append(captures, filepath.Join(dir, base))
+		}
+	}
+	for len(captures) > limit {
+		if err := root.Remove(captures[0]); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		captures = captures[1:]
+	}
+	return nil
 }
 
 // screenshot saves the current page as a PNG in the Loom data directory and
@@ -614,9 +703,9 @@ func (t *WebBrowseTool) screenshot(ctx context.Context, start time.Time, p Brows
 		return browseError(start, loomSessionID, "screenshot", err)
 	}
 
-	browseSessions.Lock()
-	defer browseSessions.Unlock()
-	if current, ok := browseSessions.m[loomSessionID]; !ok || current != s {
+	unlock := lockCaptures(loomSessionID)
+	defer unlock()
+	if current, ok := lookupBrowseSession(loomSessionID); !ok || current != s {
 		return browseFail(start, "SESSION_ENDED", "Browser ended during capture", "Start a new browser")
 	}
 	path, err := saveBrowseScreenshot(loomSessionID, s, png)
