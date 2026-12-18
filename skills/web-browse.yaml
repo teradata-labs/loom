@@ -66,7 +66,10 @@ prompt:
 
     ## Provider notes
 
-    - anchor: captcha_solver and extra_stealth require proxy_country.
+    - anchor: If a plain session hits a confirmed bot challenge on a site that permits
+      automation, end that session (action=end). Start a new session (action=start)
+      with proxy_country, captcha_solver=true and extra_stealth=true together.
+      Both flags require proxy_country. If the challenge persists, stop and report it.
       The proxy and captcha solving need Anchor's Starter plan and extra stealth its
       Growth plan. Each task call uses Anchor AI steps, billed on top of session time; use the
       step actions for simple navigation.

@@ -33,7 +33,10 @@ prompts:
       - end: end the session.
 
       Rules:
-      - Start with a plain session. Use provider options only when needed.
+      - Start with a plain session. Use provider options only when needed: if a
+        confirmed bot challenge blocks a plain session on a site that permits
+        automation, end it and restart with the options the provider notes give
+        for that case. If the challenge persists, stop and report it.
       - Always call end when finished, on success and on failure. A session bills
         until it ends; results say session_open while it is running. If end
         fails, retry it.
