@@ -114,6 +114,10 @@ type Message struct {
 	// the provider; the wire form is ThinkingBlocks.
 	Thinking string
 
+	// ThinkingMs is how long the model call took from its request to its last
+	// reasoning text (0 without Thinking). Display and persistence only.
+	ThinkingMs int64
+
 	// StopReason is why the provider ended the reply this message was made
 	// from (end_turn, tool_use, max_tokens, ...). Stored for reading a session
 	// back; never sent to a provider.
@@ -305,6 +309,10 @@ type LLMResponse struct {
 	// Thinking contains the agent's internal reasoning process
 	// (for models that support extended thinking like Claude with thinking blocks)
 	Thinking string
+
+	// ThinkingMs is how long the call took from its request to its last
+	// reasoning text (0 without Thinking).
+	ThinkingMs int64
 
 	// ThinkingBlocks carries the structured thinking blocks (with provider
 	// signatures) for verbatim in-turn replay; Thinking above remains the

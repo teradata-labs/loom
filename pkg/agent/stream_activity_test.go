@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -240,4 +241,24 @@ func TestChatWithStreaming_ThinkingDeltasBecomeThinkingEvents(t *testing.T) {
 	// remainder flushed before the final event.
 	assert.Equal(t, 3, batches)
 	assert.Equal(t, strings.Join(thinking, ""), got.String(), "batches concatenate to the full thinking, in order")
+}
+
+// slowThinkingProvider waits before reasoning (prompt processing) and again
+// before answering, so the reasoning time is measurable.
+type slowThinkingProvider struct{ thinkingStreamingProvider }
+
+func (p *slowThinkingProvider) ChatStream(ctx context.Context, _ []llmtypes.Message, _ []shuttle.Tool, cb llmtypes.TokenCallback) (*llmtypes.LLMResponse, error) {
+	time.Sleep(40 * time.Millisecond)
+	llmtypes.NotifyThinkingDelta(ctx, "plan")
+	time.Sleep(200 * time.Millisecond)
+	cb("answer")
+	return &llmtypes.LLMResponse{Content: "answer", Thinking: "plan"}, nil
+}
+
+func TestChatWithStreaming_ThinkingMsRunsFromRequestToLastReasoning(t *testing.T) {
+	a := &Agent{llm: &slowThinkingProvider{}}
+	resp, err := a.chatWithStreaming(newTestContextWithProgress(nil), a.currentLLM(), []Message{{Role: "user", Content: "hi"}}, nil, func(ProgressEvent) {})
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, resp.ThinkingMs, int64(40), "the wait before reasoning counts")
+	assert.Less(t, resp.ThinkingMs, int64(200), "writing the answer after reasoning does not")
 }

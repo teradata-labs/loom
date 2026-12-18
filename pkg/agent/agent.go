@@ -2405,6 +2405,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 		// unchanged: thinkingPrefix in context_compilation.go.)
 		Content:           response.Content,
 		Thinking:          response.Thinking,
+		ThinkingMs:        response.ThinkingMs,
 		StopReason:        stopReason,
 		AgentID:           a.GetID(), // Track which agent generated this response
 		Timestamp:         time.Now(),
@@ -2927,6 +2928,9 @@ type Response struct {
 	// Thinking contains the agent's internal reasoning process
 	// (for models that support extended thinking)
 	Thinking string
+
+	// ThinkingMs is how long the final call took to finish reasoning.
+	ThinkingMs int64
 }
 
 // ToolExecution records a tool execution.
@@ -3978,6 +3982,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 				TurnLLMCalls:   turnCalls,
 				ToolExecutions: allToolExecutions,
 				Thinking:       llmResp.Thinking,
+				ThinkingMs:     llmResp.ThinkingMs,
 				Metadata:       meta,
 			}, nil
 		}
@@ -3992,6 +3997,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			Content:           llmResp.Content,
 			ToolCalls:         llmResp.ToolCalls,
 			Thinking:          llmResp.Thinking,
+			ThinkingMs:        llmResp.ThinkingMs,
 			StopReason:        llmResp.StopReason,
 			ThinkingBlocks:    llmResp.ThinkingBlocks,
 			AgentID:           a.GetID(), // Track which agent generated this response
@@ -4778,6 +4784,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 		TurnLLMCalls:   turnCalls,
 		ToolExecutions: allToolExecutions,
 		Thinking:       finalResp.Thinking,
+		ThinkingMs:     finalResp.ThinkingMs,
 		Metadata: map[string]interface{}{
 			"turns":           turnCount + 1, // Include synthesis turn
 			"tool_executions": toolExecutionCount,

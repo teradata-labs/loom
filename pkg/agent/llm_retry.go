@@ -142,7 +142,12 @@ func (a *Agent) chatWithRetry(ctx Context, messages []Message, tools []shuttle.T
 	// shared quota (see observeSchedulerOutcome).
 	defer func() { a.observeSchedulerOutcome(err) }()
 
-	return a.dispatchChat(ctx, messages, tools)
+	start := time.Now()
+	resp, err = a.dispatchChat(ctx, messages, tools)
+	if resp != nil && resp.Thinking != "" && resp.ThinkingMs == 0 {
+		resp.ThinkingMs = time.Since(start).Milliseconds()
+	}
+	return resp, err
 }
 
 // observeSchedulerOutcome feeds the slot scheduler's provider-agnostic AIMD
@@ -733,6 +738,7 @@ func (a *Agent) chatWithStreaming(ctx Context, client LLMProvider, messages []Me
 	// of a silent wait that lasts until the answer starts.
 	var thinkingPending strings.Builder
 	var thinkingPendingDeltas int
+	var lastThinkingAt time.Time
 	lastThinkingFlush := startTime
 	flushThinking := func(now time.Time) {
 		if thinkingPending.Len() == 0 {
@@ -762,6 +768,7 @@ func (a *Agent) chatWithStreaming(ctx Context, client LLMProvider, messages []Me
 			thinkingPending.WriteString(delta)
 			thinkingPendingDeltas++
 			now := time.Now()
+			lastThinkingAt = now
 			if thinkingPendingDeltas >= flushTokenCount || now.Sub(lastThinkingFlush) >= flushInterval {
 				flushThinking(now)
 			}
@@ -796,6 +803,10 @@ func (a *Agent) chatWithStreaming(ctx Context, client LLMProvider, messages []Me
 			continue
 		}
 		return nil, err
+	}
+
+	if resp.Thinking != "" && !lastThinkingAt.IsZero() {
+		resp.ThinkingMs = lastThinkingAt.Sub(startTime).Milliseconds()
 	}
 
 	// Emit final progress event with complete content
