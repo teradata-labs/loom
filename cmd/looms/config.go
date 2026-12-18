@@ -831,6 +831,9 @@ type ToolsConfig struct {
 	// WebSearch holds web search tool configuration
 	WebSearch WebSearchConfig `mapstructure:"web_search"`
 
+	// WebBrowse holds cloud browser tool configuration
+	WebBrowse WebBrowseConfig `mapstructure:"web_browse"`
+
 	// Permissions holds tool permission configuration
 	Permissions ToolPermissionsConfig `mapstructure:"permissions"`
 
@@ -993,6 +996,31 @@ type WebSearchEndpointsConfig struct {
 
 	// DuckDuckGo is the DuckDuckGo API endpoint (default: https://api.duckduckgo.com/)
 	DuckDuckGo string `mapstructure:"duckduckgo"`
+}
+
+// WebBrowseConfig holds web_browse (cloud browser) settings.
+type WebBrowseConfig struct {
+	// Provider is the browser provider web_browse uses. Empty selects the one
+	// provider whose credentials are configured.
+	Provider string `mapstructure:"provider"`
+
+	// AnchorAPIKey for the Anchor Browser provider (from CLI/env/keyring only)
+	AnchorAPIKey string `mapstructure:"anchor_api_key"`
+
+	// Endpoints holds provider API base URLs (configurable for proxies)
+	Endpoints WebBrowseEndpointsConfig `mapstructure:"endpoints"`
+
+	MaxScreenshotsPerSession int `mapstructure:"max_screenshots_per_session"`
+
+	// TimeoutSeconds is the HTTP client timeout per call; a task call drives
+	// the browser for many steps before it returns (default: 300)
+	TimeoutSeconds int `mapstructure:"timeout_seconds"`
+}
+
+// WebBrowseEndpointsConfig holds configurable API endpoints for web_browse providers.
+type WebBrowseEndpointsConfig struct {
+	// Anchor is the Anchor Browser API base URL (default: https://api.anchorbrowser.io)
+	Anchor string `mapstructure:"anchor"`
 }
 
 // LearningConfig holds configuration for the learning agent (self-improvement system).
@@ -1582,6 +1610,12 @@ func setDefaults() {
 	viper.SetDefault("tools.web_search.tavily_api_key", "")
 	viper.SetDefault("tools.web_search.serpapi_key", "")
 
+	viper.SetDefault("tools.web_browse.provider", "")
+	viper.SetDefault("tools.web_browse.endpoints.anchor", builtin.DefaultAnchorEndpoint)
+	viper.SetDefault("tools.web_browse.timeout_seconds", int(builtin.DefaultBrowseTimeout.Seconds()))
+	viper.SetDefault("tools.web_browse.anchor_api_key", "")
+	viper.SetDefault("tools.web_browse.max_screenshots_per_session", builtin.DefaultMaxScreenshots)
+
 	// Tool executor defaults
 	viper.SetDefault("tools.executor.timeout_seconds", 30)
 	viper.SetDefault("tools.executor.max_retries", 3)
@@ -1761,6 +1795,12 @@ func GetSecretMappings() []SecretMapping {
 			KeyringKey: "serpapi_key",
 			Setter:     func(c *Config, val string) { c.Tools.WebSearch.SerpAPIKey = val },
 			IsSet:      func(c *Config) bool { return c.Tools.WebSearch.SerpAPIKey != "" },
+		},
+		// Cloud browser tool API key
+		{
+			KeyringKey: "anchorbrowser_api_key",
+			Setter:     func(c *Config, val string) { c.Tools.WebBrowse.AnchorAPIKey = val },
+			IsSet:      func(c *Config) bool { return c.Tools.WebBrowse.AnchorAPIKey != "" },
 		},
 		// MCP-specific secrets (Teradata)
 		{
@@ -1974,6 +2014,14 @@ func (c *Config) Validate() error {
 	if p := c.Tools.WebSearch.OnlyProvider; strings.TrimSpace(p) != "" && !builtin.IsWebSearchProvider(p) {
 		return fmt.Errorf("tools.web_search.only_provider %q is not a web search provider (use one of: %s)",
 			p, strings.Join(builtin.WebSearchProviders, ", "))
+	}
+
+	if c.Tools.WebBrowse.MaxScreenshotsPerSession < 0 {
+		return fmt.Errorf("tools.web_browse.max_screenshots_per_session must not be negative")
+	}
+	if p := c.Tools.WebBrowse.Provider; strings.TrimSpace(p) != "" && !builtin.IsWebBrowseProvider(p) {
+		return fmt.Errorf("tools.web_browse.provider %q is not a browser provider (use one of: %s)",
+			p, strings.Join(builtin.WebBrowseProviders, ", "))
 	}
 
 	if err := c.Decision.endpoint().Validate(); err != nil {
@@ -2366,6 +2414,15 @@ tools:
     # Brave Search also excellent (2000 searches/month FREE)
     # DuckDuckGo works without API key (factual queries only, limited results)
 
+  # Cloud browser tool: add web_browse to an agent's tools to use it
+  web_browse:
+    max_screenshots_per_session: 20
+    # provider: anchor  # empty = the one provider whose credentials are set
+    # anchor_api_key: set via keyring (looms config set-key anchorbrowser_api_key)
+    endpoints:
+      anchor: https://api.anchorbrowser.io
+    timeout_seconds: 300  # per call; a task call runs many browser steps
+
   # run_lua: lets the model run a short Lua script that calls its own tools
   # through the same admission hooks as direct calls. Off by default; an agent
   # must also list run_lua in tools.builtin, and must have tools.hooks or
@@ -2453,5 +2510,6 @@ mcp:
 #   looms config set-key brave_search_api_key
 #   looms config set-key tavily_api_key
 #   looms config set-key serpapi_key
+#   looms config set-key anchorbrowser_api_key
 `
 }

@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -1521,6 +1522,25 @@ func exportConfigToEnv(cfg *Config) {
 		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
 		_ = os.Setenv(builtin.WebSearchOnlyProviderEnv, p)
 	}
+	if cfg.Tools.WebBrowse.AnchorAPIKey != "" {
+		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
+		_ = os.Setenv(builtin.AnchorAPIKeyEnv, cfg.Tools.WebBrowse.AnchorAPIKey)
+	}
+	if p := strings.ToLower(strings.TrimSpace(cfg.Tools.WebBrowse.Provider)); p != "" {
+		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
+		_ = os.Setenv(builtin.WebBrowseProviderEnv, p)
+	}
+	if cfg.Tools.WebBrowse.Endpoints.Anchor != "" {
+		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
+		_ = os.Setenv("LOOM_WEB_BROWSE_ANCHOR_ENDPOINT", cfg.Tools.WebBrowse.Endpoints.Anchor)
+	}
+	if limit := cfg.Tools.WebBrowse.MaxScreenshotsPerSession; limit > 0 {
+		_ = os.Setenv(builtin.WebBrowseMaxScreenshotsEnv, strconv.Itoa(limit))
+	}
+	if cfg.Tools.WebBrowse.TimeoutSeconds > 0 {
+		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
+		_ = os.Setenv("LOOM_WEB_BROWSE_TIMEOUT_SECONDS", strconv.Itoa(cfg.Tools.WebBrowse.TimeoutSeconds))
+	}
 	// Safe mode for the file tools. Only set when asked: the env var is also
 	// the direct switch for a library embedding, and writing "false" here
 	// would override a caller that set it before start.
@@ -1743,6 +1763,9 @@ func runServe(cmd *cobra.Command, args []string) {
 
 	// Extract individual stores from backend
 	store := storageBackend.SessionStorage()
+	// A cloud browser bills until it ends, so end the one a session opened
+	// when that session is deleted.
+	store.RegisterCleanupHook(builtin.NewWebBrowseCleanupHook(logger, tracer))
 
 	// Durable execution log (opt-in, execution_log.enabled). Every agent built
 	// below records it, so `loom sessions resume` can finish a turn a crash

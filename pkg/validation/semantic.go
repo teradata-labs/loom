@@ -334,6 +334,7 @@ func validateTools(tools []interface{}) ([]ValidationError, []ValidationWarning)
 	builtinTools := []string{
 		"http_request",
 		"web_search",
+		"web_browse",
 		"file_write",
 		"file_read",
 		"analyze_image",
@@ -649,6 +650,10 @@ func findClosestTool(tool string, validTools map[string]bool) string {
 		"search_web":    "web_search",
 		"websearch":     "web_search",
 		"google_search": "web_search",
+
+		// web_browse variations
+		"browser": "web_browse",
+		"browse":  "web_browse",
 
 		// file operations
 		"read_file":  "file_read",
