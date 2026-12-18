@@ -1482,12 +1482,14 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				}
 			}
 
-			// Extract thinking deltas — accumulated only, never forwarded to
-			// the token callback (thinking is not user-visible output).
+			// Extract thinking deltas. They never reach the token callback
+			// (thinking is not answer text); the thinking hook shows them live.
 			if choice.Delta.ReasoningContent != "" {
 				reasoningBuffer.WriteString(choice.Delta.ReasoningContent)
+				llmtypes.NotifyThinkingDelta(ctx, choice.Delta.ReasoningContent)
 			} else if choice.Delta.Reasoning != "" {
 				reasoningBuffer.WriteString(choice.Delta.Reasoning)
+				llmtypes.NotifyThinkingDelta(ctx, choice.Delta.Reasoning)
 			}
 			if c.reasoningObject {
 				for _, d := range choice.Delta.ReasoningDetails {
@@ -1509,6 +1511,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 					blk.Type = tb.Type
 				}
 				blk.Thinking += tb.Thinking
+				// A proxy that streams both shapes sends the text in reasoning_content
+				// (shown above); only block-only streams are shown from here.
+				if choice.Delta.ReasoningContent == "" && choice.Delta.Reasoning == "" {
+					llmtypes.NotifyThinkingDelta(ctx, tb.Thinking)
+				}
 				if tb.Signature != "" {
 					blk.Signature = tb.Signature
 				}

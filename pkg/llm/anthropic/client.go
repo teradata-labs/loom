@@ -962,10 +962,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				}
 				switch event.Delta.Type {
 				case "thinking_delta":
-					// Accumulated only — thinking never reaches the token callback.
+					// Never reaches the token callback; the thinking hook shows it live.
 					if blk, ok := thinkBlocks[event.Index]; ok {
 						blk.Thinking += event.Delta.Thinking
 					}
+					llmtypes.NotifyThinkingDelta(ctx, event.Delta.Thinking)
 				case "signature_delta":
 					if blk, ok := thinkBlocks[event.Index]; ok {
 						blk.Signature += event.Delta.Signature

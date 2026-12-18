@@ -7,6 +7,8 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -184,4 +186,58 @@ func TestChatWithStreaming_ToolInputProgressCarriesCallIndex(t *testing.T) {
 	assert.Equal(t, int32(1), inputEvents[1].ToolCallIndex)
 	assert.Equal(t, "files", inputEvents[0].ToolCallID)
 	assert.Equal(t, inputEvents[0].ToolCallID, inputEvents[1].ToolCallID, "both calls share one ID — only the index tells them apart")
+}
+
+// thinkingStreamingProvider reports reasoning through the thinking hook, then
+// streams the answer.
+type thinkingStreamingProvider struct {
+	thinking []string
+	tokens   []string
+}
+
+func (p *thinkingStreamingProvider) Name() string  { return "thinking-stream" }
+func (p *thinkingStreamingProvider) Model() string { return "test-model" }
+
+func (p *thinkingStreamingProvider) Chat(context.Context, []llmtypes.Message, []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	return &llmtypes.LLMResponse{Content: "chat"}, nil
+}
+
+func (p *thinkingStreamingProvider) ChatStream(ctx context.Context, _ []llmtypes.Message, _ []shuttle.Tool, cb llmtypes.TokenCallback) (*llmtypes.LLMResponse, error) {
+	for _, d := range p.thinking {
+		llmtypes.NotifyThinkingDelta(ctx, d)
+	}
+	for _, tok := range p.tokens {
+		cb(tok)
+	}
+	return &llmtypes.LLMResponse{Content: strings.Join(p.tokens, ""), StopReason: "end_turn"}, nil
+}
+
+func TestChatWithStreaming_ThinkingDeltasBecomeThinkingEvents(t *testing.T) {
+	var thinking []string
+	for i := 0; i < 45; i++ {
+		thinking = append(thinking, fmt.Sprintf("t%d ", i))
+	}
+	var events []ProgressEvent
+	ctx := newTestContextWithProgress(nil)
+	a := &Agent{llm: &thinkingStreamingProvider{thinking: thinking, tokens: []string{"answer"}}}
+
+	_, err := a.chatWithStreaming(ctx, a.currentLLM(), []Message{{Role: "user", Content: "hi"}}, nil, func(e ProgressEvent) { events = append(events, e) })
+	require.NoError(t, err)
+
+	var got strings.Builder
+	batches := 0
+	for _, e := range events {
+		if !e.IsThinkingStream {
+			assert.NotContains(t, e.PartialContent, "t0", "thinking must never leak into the answer text")
+			continue
+		}
+		batches++
+		assert.False(t, e.Droppable, "a thinking batch carries text and must not be dropped")
+		assert.False(t, e.IsTokenStream)
+		got.WriteString(e.ThinkingDelta)
+	}
+	// 45 deltas within microseconds: batched by count (20, 20) plus the
+	// remainder flushed before the final event.
+	assert.Equal(t, 3, batches)
+	assert.Equal(t, strings.Join(thinking, ""), got.String(), "batches concatenate to the full thinking, in order")
 }

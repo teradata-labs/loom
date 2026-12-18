@@ -722,6 +722,16 @@ type ProgressEvent struct {
 	// IsTokenStream indicates if this event is a token streaming update
 	IsTokenStream bool
 
+	// IsThinkingStream marks a batch of reasoning text the model streamed
+	// before or between its answer tokens; ThinkingDelta holds only the text
+	// new since the previous thinking event of the same LLM call, so a
+	// consumer appends it. Never Droppable: a lost batch is a gap in the text.
+	IsThinkingStream bool
+
+	// ThinkingDelta is the reasoning text added since the last thinking event;
+	// set only on IsThinkingStream events.
+	ThinkingDelta string
+
 	// IsToolInputStream indicates the provider is streaming tool-input
 	// (function-call argument) bytes. It carries no argument content — tool
 	// input is never rendered as partial text — and exists so a long
