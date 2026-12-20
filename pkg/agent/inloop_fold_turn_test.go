@@ -122,7 +122,7 @@ func (f *foldingStream) ChatStream(_ context.Context, msgs []Message, _ []shuttl
 
 func foldingAgent(t *testing.T, model *foldingStream, opts ...Option) (*Agent, *SessionStore) {
 	t.Helper()
-	return foldingAgentWith(t, model, nil)
+	return foldingAgentOn(t, model, nil, nil, opts...)
 }
 
 // foldingAgentWith is foldingAgent with the config changed by edit before the
