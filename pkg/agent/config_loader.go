@@ -560,7 +560,8 @@ type GraphMemoryConfigYAML struct {
 	MaxEntitiesPerExtraction      int     `yaml:"max_entities_per_extraction"`
 	ConversationExtractionCadence int     `yaml:"conversation_extraction_cadence"`
 	ExtractionTimeoutSeconds      int     `yaml:"extraction_timeout_seconds"`
-	FleetLessonSharing            bool    `yaml:"fleet_lesson_sharing"` // opt-in: share mined lessons across all agents
+	FleetLessonSharing            bool    `yaml:"fleet_lesson_sharing"`       // opt-in: share mined lessons across all agents
+	ShareLessonsAcrossUsers       bool    `yaml:"share_lessons_across_users"` // opt-in: share mined lessons among the agent's users
 }
 
 // MemoryCompressionConfigYAML represents memory compression configuration in YAML
@@ -1547,6 +1548,7 @@ func parseGraphMemoryConfig(yaml *GraphMemoryConfigYAML) *loomv1.GraphMemoryConf
 		ConversationExtractionCadence: conversationExtractionCadence,
 		ExtractionTimeoutSeconds:      extractionTimeoutSeconds,
 		FleetLessonSharing:            yaml.FleetLessonSharing,
+		ShareLessonsAcrossUsers:       yaml.ShareLessonsAcrossUsers,
 	}
 }
 
@@ -2002,6 +2004,7 @@ func protoToYAML(config *loomv1.AgentConfig) *AgentConfigYAML {
 				ConversationExtractionCadence: int(config.Memory.GraphMemory.ConversationExtractionCadence),
 				ExtractionTimeoutSeconds:      int(config.Memory.GraphMemory.ExtractionTimeoutSeconds),
 				FleetLessonSharing:            config.Memory.GraphMemory.FleetLessonSharing,
+				ShareLessonsAcrossUsers:       config.Memory.GraphMemory.ShareLessonsAcrossUsers,
 			}
 		}
 	}
