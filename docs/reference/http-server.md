@@ -189,7 +189,7 @@ server:
 | `enabled` | bool | `true` | Enable/disable CORS |
 | `allowed_origins` | []string | `["*"]` | Allowed origin domains (wildcard or specific) |
 | `allowed_methods` | []string | `["GET", "POST", ...]` | Allowed HTTP methods |
-| `allowed_headers` | []string | `["*"]` | Allowed request headers |
+| `allowed_headers` | []string | `["*"]` | Allowed request headers. A list that contains `*` is sent as `*, Authorization`: in the Fetch standard `*` does not cover the `Authorization` header, so a browser that follows it refuses a cross-origin bearer token otherwise (Chrome 159 accepts it under `*` alone; other browsers were not tested). A list without `*` is sent as configured, so name `Authorization` in it when clients sign in. |
 | `exposed_headers` | []string | `["Content-Length", ...]` | Headers exposed to browser |
 | `allow_credentials` | bool | `false` | Allow credentials (cookies, auth headers) |
 | `max_age` | int | `86400` | Preflight cache duration (seconds) |

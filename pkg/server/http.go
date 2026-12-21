@@ -281,6 +281,30 @@ func (h *HTTPServer) Stop(ctx context.Context) error {
 	return h.httpServer.Shutdown(ctx)
 }
 
+// corsAllowHeaders renders the Access-Control-Allow-Headers value for the
+// configured list. In the Fetch standard "*" does not cover Authorization (a
+// "CORS non-wildcard request-header name"): a browser that follows it sends
+// a cross-origin bearer token only when the header is named. Chrome 159
+// accepts the token under "*" alone; the standard does not. A list that
+// allows every header therefore names Authorization too, so the default
+// configuration does not depend on which browser the client runs in.
+func corsAllowHeaders(allowed []string) string {
+	wildcard, authorization := false, false
+	for _, header := range allowed {
+		switch {
+		case header == "*":
+			wildcard = true
+		case strings.EqualFold(header, "Authorization"):
+			authorization = true
+		}
+	}
+	headers := strings.Join(allowed, ", ")
+	if wildcard && !authorization {
+		headers += ", Authorization"
+	}
+	return headers
+}
+
 // corsMiddleware adds CORS headers to HTTP responses
 func (h *HTTPServer) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -308,14 +332,7 @@ func (h *HTTPServer) corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Methods", methods)
 		}
 
-		if len(h.corsConfig.AllowedHeaders) > 0 {
-			headers := ""
-			for i, header := range h.corsConfig.AllowedHeaders {
-				if i > 0 {
-					headers += ", "
-				}
-				headers += header
-			}
+		if headers := corsAllowHeaders(h.corsConfig.AllowedHeaders); headers != "" {
 			w.Header().Set("Access-Control-Allow-Headers", headers)
 		}
 
