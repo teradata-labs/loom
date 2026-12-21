@@ -95,6 +95,26 @@ func NewHTTPServerWithCORS(grpcServer *MultiAgentServer, httpAddr, grpcAddr stri
 	}
 }
 
+// newGatewayMux builds the grpc-gateway mux for the HTTP server.
+//
+// It keeps the gateway's legacy incoming-header rule: an HTTP header named
+// Grpc-Metadata-<key> reaches the gRPC server as metadata <key>. grpc-gateway
+// v2.33.0 stopped doing this by default, which dropped every key the server
+// reads from HTTP callers: x-user-id (UserIDHeader), the idempotency key
+// (types.IdempotencyKeyMetadataKey) and the slot origin
+// (SlotOriginMetadataKey). Without it an HTTP caller that sends
+// Grpc-Metadata-X-User-Id runs as the default user, or is refused when
+// require_user_id is set. The trust model is unchanged: these keys are
+// client-asserted on gRPC too, so a fronting proxy that authenticates users
+// must strip Grpc-Metadata-* headers a client sends, exactly as it strips
+// x-user-id (docs/reference/security-model.md).
+func newGatewayMux() *runtime.ServeMux {
+	return runtime.NewServeMux(
+		runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{}),
+		runtime.WithLegacyHeaderMatching(),
+	)
+}
+
 // SetAppHTMLProvider sets the provider used to serve UI apps over HTTP.
 // Must be called before Start(); not safe for concurrent use.
 func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
@@ -104,9 +124,7 @@ func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 // Start starts the HTTP server
 func (h *HTTPServer) Start(ctx context.Context) error {
 	// Create gRPC-gateway mux
-	mux := runtime.NewServeMux(
-		runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{}),
-	)
+	mux := newGatewayMux()
 
 	// Connect to gRPC server
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
