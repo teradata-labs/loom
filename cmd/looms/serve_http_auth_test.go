@@ -16,10 +16,13 @@ package main
 
 import (
 	"context"
+	cryptotls "crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -40,6 +43,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/server"
+	loomtls "github.com/teradata-labs/loom/pkg/tls"
 )
 
 // serveTestApps is the app registry of the HTTP server under test.
@@ -76,7 +80,8 @@ func serveHTTPHandler(t *testing.T, c *Config) http.Handler {
 	chain, err := buildServeInterceptors(t.Context(), c, server.UserIDConfig{DefaultUserID: "default-user"}, logger)
 	require.NoError(t, err)
 
-	httpSrv := newServeHTTPServer(server.NewMultiAgentServer(nil, nil), "", "127.0.0.1:1", logger, server.DefaultCORSConfig(), chain)
+	httpSrv := newServeHTTPServer(server.NewMultiAgentServer(nil, nil), "", "127.0.0.1:1", logger, server.DefaultCORSConfig(), chain, nil)
+	t.Cleanup(func() { _ = httpSrv.Stop(context.Background()) })
 	httpSrv.SetAppHTMLProvider(serveTestApps{})
 	handler, err := httpSrv.Handler(t.Context())
 	require.NoError(t, err)
@@ -84,21 +89,24 @@ func serveHTTPHandler(t *testing.T, c *Config) http.Handler {
 }
 
 // The HTTP server looms serve builds applies the server's auth configuration
-// to the routes it serves in-process. With auth required, SSE StreamWeave and
-// the /apps routes answer 401 without a valid bearer token and serve with
-// one; with auth optional they serve a caller who sends none and refuse an
-// invalid token; with auth disabled they serve a caller who sends none.
+// to every route: the ones it serves in-process (SSE StreamWeave, /apps) and
+// the gateway routes, which reach the service through the in-memory gRPC
+// server (GET /v1/server/config stands for them). With auth required they
+// answer 401 without a valid bearer token and serve with one; with auth
+// optional they serve a caller who sends none and refuse an invalid token;
+// with auth disabled they serve a caller who sends none.
 // This is the test that fails if the HTTP server is ever built without the
-// chain, which would serve those routes to anyone.
+// chain, or its in-memory gRPC server started without it, which would serve
+// those routes to anyone.
 func TestServeHTTPServer_InProcessRoutesFollowAuthConfig(t *testing.T) {
 	required := authCfg()
 	optional := authCfg()
 	optional.Server.Auth.Mode = "optional"
 	disabled := &Config{}
 
-	type want struct{ sse, appsIndex, app int }
-	refused := want{http.StatusUnauthorized, http.StatusUnauthorized, http.StatusUnauthorized}
-	served := want{http.StatusOK, http.StatusOK, http.StatusOK}
+	type want struct{ sse, appsIndex, app, gateway int }
+	refused := want{http.StatusUnauthorized, http.StatusUnauthorized, http.StatusUnauthorized, http.StatusUnauthorized}
+	served := want{http.StatusOK, http.StatusOK, http.StatusOK, http.StatusOK}
 	const none, valid, invalid = "", "valid", "invalid"
 	tests := []struct {
 		name  string
@@ -141,6 +149,10 @@ func TestServeHTTPServer_InProcessRoutesFollowAuthConfig(t *testing.T) {
 			app := do(http.MethodGet, "/apps/data-chart", "")
 			assert.Equal(t, tt.want.app, app.Code, "GET /apps/data-chart")
 			assert.Equal(t, tt.want.app == http.StatusOK, strings.Contains(app.Body.String(), "Data Chart App"))
+
+			gateway := do(http.MethodGet, "/v1/server/config", "")
+			assert.Equal(t, tt.want.gateway, gateway.Code, "GET /v1/server/config: %s", gateway.Body.String())
+			assert.Equal(t, tt.want.gateway == http.StatusOK, strings.Contains(gateway.Body.String(), `"tls"`))
 		})
 	}
 }
@@ -255,4 +267,126 @@ func TestServeGRPCServer_KeepsTheDefaultReceiveLimit(t *testing.T) {
 		return name == "MaxRecvMsgSize"
 	})
 	assert.Empty(t, uses, "looms serve sets a gRPC receive limit: size pkg/server's maxRequestBodyBytes from it")
+}
+
+// With server TLS enabled, looms serve's HTTP port serves HTTPS with the TLS
+// manager's certificate, and its gateway routes work: they reach the service
+// through the in-memory gRPC server, not through the network gRPC port,
+// which requires TLS. Before, the port served plain HTTP (a bearer token
+// crossed the network in the clear on a server whose configuration requires
+// TLS for exactly that reason) and every gateway route answered 503.
+func TestServeHTTPServer_TLSManagerServesHTTPS(t *testing.T) {
+	mgr, err := loomtls.NewManager(&loomv1.TLSConfig{Enabled: true, Mode: "self-signed"})
+	require.NoError(t, err)
+	cert, err := mgr.TLSConfig().GetCertificate(&cryptotls.ClientHelloInfo{})
+	require.NoError(t, err)
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	require.NoError(t, err)
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	client := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &cryptotls.Config{RootCAs: roots, MinVersion: cryptotls.VersionTLS12}},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+
+	cfg := authCfg()
+	logger := zaptest.NewLogger(t)
+	chain, err := buildServeInterceptors(t.Context(), cfg, server.UserIDConfig{DefaultUserID: "default-user"}, logger)
+	require.NoError(t, err)
+
+	serve := func(t *testing.T, tlsManager *loomtls.Manager) string {
+		t.Helper()
+		// 127.0.0.1:1 is the network gRPC address: nothing listens there,
+		// so a gateway route that is served did not go through it.
+		httpSrv := newServeHTTPServer(server.NewMultiAgentServer(nil, nil), "", "127.0.0.1:1", logger, server.DefaultCORSConfig(), chain, tlsManager)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() { done <- httpSrv.Serve(context.Background(), ln) }()
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			assert.NoError(t, httpSrv.Stop(ctx))
+			assert.NoError(t, <-done)
+		})
+		return ln.Addr().String()
+	}
+	get := func(t *testing.T, url, token string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+		require.NoError(t, err)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, string(body)
+	}
+
+	t.Run("TLS manager: HTTPS, gateway served, auth enforced", func(t *testing.T) {
+		addr := serve(t, mgr)
+
+		code, body := get(t, "https://"+addr+"/health", "")
+		assert.Equal(t, http.StatusOK, code, body)
+
+		code, body = get(t, "https://"+addr+"/v1/server/config", "")
+		assert.Equal(t, http.StatusUnauthorized, code, body)
+
+		code, body = get(t, "https://"+addr+"/v1/server/config", serveTestToken(t, cfg))
+		assert.Equal(t, http.StatusOK, code, body)
+		assert.Contains(t, body, `"tls"`)
+
+		// A plain-HTTP request reaches no route, with or without a token.
+		code, body = get(t, "http://"+addr+"/v1/server/config", serveTestToken(t, cfg))
+		assert.Equal(t, http.StatusBadRequest, code, body)
+		assert.NotContains(t, body, `"tls"`)
+	})
+
+	t.Run("no TLS manager: plain HTTP", func(t *testing.T) {
+		addr := serve(t, nil)
+
+		code, body := get(t, "http://"+addr+"/v1/server/config", serveTestToken(t, cfg))
+		assert.Equal(t, http.StatusOK, code, body)
+	})
+}
+
+// runServe hands its TLS manager to newServeHTTPServer. If it passed nil,
+// the HTTP port of a TLS-enabled server would serve plain HTTP while every
+// behavior test above stayed green, so this test reads the source: the call
+// in runServe ends with the tlsManager variable, the one runServe builds
+// the gRPC credentials from.
+func TestServeHTTPServer_RunServePassesItsTLSManager(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "cmd_serve.go", nil, parser.SkipObjectResolution)
+	require.NoError(t, err)
+
+	var calls []*ast.CallExpr
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "runServe" {
+			continue
+		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "newServeHTTPServer" {
+					calls = append(calls, call)
+				}
+			}
+			return true
+		})
+	}
+	require.Len(t, calls, 1, "runServe calls newServeHTTPServer once")
+	last, ok := calls[0].Args[len(calls[0].Args)-1].(*ast.Ident)
+	require.True(t, ok, "the last argument is a variable")
+	assert.Equal(t, "tlsManager", last.Name)
+
+}
+
+func TestHTTPScheme(t *testing.T) {
+	assert.Equal(t, "https", httpScheme(true))
+	assert.Equal(t, "http", httpScheme(false))
 }

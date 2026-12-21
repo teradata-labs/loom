@@ -1585,15 +1585,42 @@ func (c serveInterceptors) grpcServerOptions() []grpc.ServerOption {
 	}
 }
 
-// newServeHTTPServer builds the HTTP server of looms serve with the chain
-// installed. The SSE StreamWeave endpoint and the /apps routes are served
-// in-process, not through the gRPC server, so they run the chain themselves;
-// an HTTP server built without it would serve them to anyone.
-func newServeHTTPServer(svc *server.MultiAgentServer, httpAddr, grpcAddr string, logger *zap.Logger, cors server.CORSConfig, chain serveInterceptors) *server.HTTPServer {
+// newServeHTTPServer builds the HTTP server of looms serve.
+//
+// The chain is installed on it: the SSE StreamWeave endpoint and the /apps
+// routes are served in-process, not through the gRPC server, so they run the
+// chain themselves; an HTTP server built without it would serve them to
+// anyone.
+//
+// The gateway routes reach the service through an in-memory gRPC server
+// started here with the same chain, never through the network listener. A
+// gateway route therefore requires what the gRPC door requires, and works
+// however the network listener is secured (the gateway has no certificate to
+// present to a listener that requires TLS).
+//
+// With a TLS manager (server.tls.enabled), the HTTP port serves HTTPS with
+// the certificate the gRPC port presents, so a bearer token sent to either
+// port is encrypted. A nil tlsManager serves plain HTTP.
+func newServeHTTPServer(svc *server.MultiAgentServer, httpAddr, grpcAddr string, logger *zap.Logger, cors server.CORSConfig, chain serveInterceptors, tlsManager *tls.Manager) *server.HTTPServer {
 	httpSrv := server.NewHTTPServerWithCORS(svc, httpAddr, grpcAddr, logger, cors)
 	httpSrv.SetStreamInterceptors(chain.stream...)
 	httpSrv.SetUnaryInterceptors(chain.unary...)
+	httpSrv.UseInProcessGateway(server.StartInProcessGRPC(func(r grpc.ServiceRegistrar) {
+		loomv1.RegisterLoomServiceServer(r, svc)
+	}, chain.grpcServerOptions()...))
+	if tlsManager != nil {
+		httpSrv.SetTLSConfig(tlsManager.TLSConfig())
+	}
 	return httpSrv
+}
+
+// httpScheme is the URL scheme of the HTTP port: https when the server has
+// TLS enabled.
+func httpScheme(tlsEnabled bool) string {
+	if tlsEnabled {
+		return "https"
+	}
+	return "http"
 }
 
 func runServe(cmd *cobra.Command, args []string) {
@@ -4099,13 +4126,16 @@ func runServe(cmd *cobra.Command, args []string) {
 			}
 		}
 
-		httpSrv = newServeHTTPServer(loomService, httpAddr, addr, logger, corsConfig, interceptors)
+		// With server TLS enabled the HTTP port serves HTTPS with the gRPC
+		// port's certificate.
+		scheme := httpScheme(tlsManager != nil)
+		httpSrv = newServeHTTPServer(loomService, httpAddr, addr, logger, corsConfig, interceptors, tlsManager)
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
 			httpSrv.SetAppHTMLProvider(uiRegistry)
 			logger.Info("UI apps available via HTTP",
-				zap.String("url", fmt.Sprintf("http://%s/apps/", httpAddr)))
+				zap.String("url", fmt.Sprintf("%s://%s/apps/", scheme, httpAddr)))
 		}
 
 		go func() {
@@ -4118,8 +4148,9 @@ func runServe(cmd *cobra.Command, args []string) {
 		// Wait a moment for HTTP server to start
 		time.Sleep(100 * time.Millisecond)
 		logger.Info("HTTP/REST+SSE endpoints available",
-			zap.String("sse_endpoint", fmt.Sprintf("http://%s/v1/weave:stream", httpAddr)),
-			zap.String("health_endpoint", fmt.Sprintf("http://%s/health", httpAddr)))
+			zap.Bool("tls", tlsManager != nil),
+			zap.String("sse_endpoint", fmt.Sprintf("%s://%s/v1/weave:stream", scheme, httpAddr)),
+			zap.String("health_endpoint", fmt.Sprintf("%s://%s/health", scheme, httpAddr)))
 	}
 
 	// Start soft-delete cleanup goroutine if storage supports it (PostgreSQL)
