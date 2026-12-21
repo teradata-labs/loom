@@ -110,7 +110,7 @@ The weaver has four tools configured in its agent spec:
 | `tool_search` | Discover available tools via FTS search. The weaver uses this to find the right tools for the agents it creates. |
 | `task_board` | Track the weaver's own multi-step work as dependency-aware kanban tasks (used by the slash-triggered planning skills). |
 
-The `agent_management` tool is security-restricted: only the weaver and guide agents can use it. The guide agent is further restricted to read-only access (`list` and `read` only).
+The `agent_management` tool is security-restricted: only the weaver and guide agents can use it. The guide agent is further restricted to read-only access (`list`, `read`, `presets` and `templates` only).
 
 ### The WEAVER.rom Ground-Truth Reference
 

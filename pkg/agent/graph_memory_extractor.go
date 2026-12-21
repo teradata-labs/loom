@@ -358,10 +358,7 @@ func (a *Agent) extractGraphMemoryAsync(ctx context.Context, sessionID string) {
 	}()
 
 	// Use compressorLLM for extraction (cheaper/smaller model), fall back to main LLM.
-	llmProvider := a.llm
-	if a.compressorLLM != nil {
-		llmProvider = a.compressorLLM
-	}
+	llmProvider := a.compressorOrAgentLLM()
 
 	// Single-pass extraction with date anchoring.
 	prompt := buildGraphMemoryExtractionPromptWithDate(

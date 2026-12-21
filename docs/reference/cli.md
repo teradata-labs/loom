@@ -13,6 +13,7 @@ Command reference for `loom` (client) and `looms` (server).
 - [looms config](#looms-config) - Manage server configuration and secrets
 - [looms hitl](#looms-hitl) - Human-in-the-loop request management
 - [looms upgrade](#looms-upgrade) - Upgrade database schema
+- [looms graph-memory](#looms-graph-memory) - Give graph memory written before per-user scoping to one person
 - [looms pattern](#looms-pattern) - Create and watch patterns
 - [looms workflow](#looms-workflow) - Manage and execute workflow orchestrations
 - [looms learning](#looms-learning) - Manage learning agent operations
@@ -60,6 +61,7 @@ Command reference for `loom` (client) and `looms` (server).
 | `looms hitl show` | Show HITL request details; for an approval, also the call digest and the held call's parameters as JSON (for `shell_execute`, the whole command), noting any left out for size. Control, format (bidi, zero-width) and line-separator characters are escaped in every field shown (IDs, type, priority, status, question, digest, context, response), and inside the JSON | `<request-id>`, `--db` |
 | `looms hitl respond` | Respond to HITL request | `<request-id>`, `--status`, `--message` |
 | `looms upgrade` | Upgrade database schema | `--dry-run`, `--no-backup`, `--yes` |
+| `looms graph-memory adopt` | Move graph memory stored under `default-user` to one person (SQLite) | `--to`, `--agent`, `--dry-run`, `--keep-lessons` |
 | `looms pattern create` | Create a new pattern | `<name>`, `--thread`, `--file` |
 | `looms pattern watch` | Watch pattern updates | `--thread`, `--category` |
 | `looms workflow validate` | Validate workflow YAML | `<file>` |
@@ -362,6 +364,62 @@ looms upgrade
 Upgrade without prompting:
 ```bash
 looms upgrade --yes
+```
+
+
+### looms graph-memory
+
+Maintain graph memory.
+
+#### looms graph-memory adopt
+
+Move graph memory stored under `default-user` to a named user. Graph memory is
+scoped per user; on SQLite, everything written before that change is stored
+under `default-user`, which only requests with no user ID reach. For a
+deployment one person used before the upgrade, this moves their entities,
+relationships, memories and lessons to them, in one transaction. For an agent
+with `share_lessons_across_users`, pass `--keep-lessons`: it reads its lessons
+under `default-user`, so they stay there. It suits one-person deployments: all `default-user` rows go to the one user
+named, so memory several people shared under `default-user` cannot be split
+between them.
+
+Run it after `looms upgrade`, with the server stopped. It refuses while
+migrations are pending. It takes the database's write lock before it reads, so
+a server writing at the same time waits or makes it fail; no row is lost or
+moved twice. If the user already has an entity with the same name
+in the same agent, nothing is moved and the names are listed. PostgreSQL graph
+memory was already stored per user, so there it prints that there is nothing
+to adopt.
+
+**Usage:**
+```bash
+looms graph-memory adopt --to <user> [flags]
+```
+
+**Flags:**
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--to` | string | (required) | User ID to receive the memory: the ID the server sees on that person's requests |
+| `--agent` | string | every agent | Only this graph-memory agent ID and its lessons (`<agent>__lessons`). Lessons in the partition every agent shares (`fleet_lesson_sharing`) move only without `--agent`; the summary counts the ones left |
+| `--dry-run` | bool | `false` | Show what would move without changing anything |
+| `--keep-lessons` | bool | `false` | Leave lessons under `default-user` (for agents with `share_lessons_across_users`) |
+
+**Examples:**
+
+See what would move:
+```bash
+looms graph-memory adopt --to alice --dry-run
+```
+
+Move it:
+```bash
+looms graph-memory adopt --to alice
+```
+
+Only one agent's memory:
+```bash
+looms graph-memory adopt --to alice --agent sql-helper
 ```
 
 
@@ -782,7 +840,7 @@ looms validate <subcommand> [flags]
 | `dir <path>` | Validate all YAML files in a directory recursively |
 
 The `file` subcommand automatically detects file type by reading the `kind` field in the YAML:
-- `Agent` -- Agent configuration
+- `Agent` -- Agent configuration. After the structure check, the file is loaded and validated the way `looms serve` loads it at start (the YAML loader, then `ValidateAgentConfig`), so a file the server refuses fails here. A file in the legacy layout (`agent:` at the top, no `kind`) gets the same two checks. The loader expands environment variables; run the command in the server's environment.
 - `AgentTemplate` -- Agent template configuration
 - `Workflow` -- Workflow configuration
 - `Skill` -- Skill configuration
@@ -955,6 +1013,17 @@ With custom timeout:
 loom chat --thread sql-agent --timeout 10m "run a long analysis"
 ```
 
+**With `--session`**, the server resolves the session for the caller before it
+runs the turn (`Weave` and `StreamWeave`):
+
+| Session | Result |
+|---------|--------|
+| The caller's own | The turn runs on the stored history |
+| An id the session store does not have | A new session starts under that id |
+| Another user's | gRPC `NOT_FOUND` (`session not found`), whether its stored row can be read or not |
+| The caller's own, and the session store cannot load it | gRPC `UNAVAILABLE`. No turn runs and nothing is stored. Retry: the next call after the store can read the session runs on the stored history |
+| Any id, and the session store answers nothing (an outage) | gRPC `UNAVAILABLE`, the same for every id |
+
 
 ### loom agents
 
@@ -1014,7 +1083,7 @@ loom sessions <subcommand> [flags]
 | `delete <session-id>` | Delete a session and its conversation history |
 | `resume <session-id>` | Finish a turn that a server crash interrupted (needs `execution_log.enabled`) |
 | `resolve-gap <session-id>` | Record the outcome of the tool call `resume` reported as an execution gap |
-| `compact <session-id>` | Stub older tool results and fold older turns into the summary, keeping the newest turns |
+| `compact <session-id>` | Fold older turns into the summary, keeping the newest turns |
 
 **Flags (list):**
 
@@ -1059,7 +1128,8 @@ log. See the [Crash Resume guide](../guides/crash-resume.md).
 | Execution gap | The call's tool, call ID, step and position, and the `resolve-gap` commands | 1 |
 | Refused (gRPC `FAILED_PRECONDITION`) | The turn was not recorded, its batch was not saved, the execution log is off, or a human decision is pending | 1 |
 | Busy (gRPC `ABORTED`) | Another process holds the session's lease (a live turn or another resume) | 1 |
-| Not found (gRPC `NOT_FOUND`) | No such session for the caller | 1 |
+| Unavailable (gRPC `UNAVAILABLE`) | The session store cannot load the caller's own session, or answers nothing; nothing ran. Retry once the store answers | 1 |
+| Not found (gRPC `NOT_FOUND`) | No such session for the caller: the id is missing or another user's, with no difference between the two | 1 |
 
 #### loom sessions resolve-gap
 
@@ -1077,14 +1147,18 @@ loom sessions resolve-gap sess_abc123def456 --outcome succeeded --result '{"rows
 loom sessions resolve-gap sess_abc123def456 --outcome failed
 ```
 
-Exits 1 with gRPC `FAILED_PRECONDITION` when the session has no execution gap.
+Exits 1 with gRPC `FAILED_PRECONDITION` when the session has no execution gap,
+with gRPC `NOT_FOUND` when the session is missing or another user's, and with
+gRPC `UNAVAILABLE` when the session store cannot load the caller's own session
+or answers nothing (retry once the store answers).
 
 #### loom sessions compact
 
-Calls the server's `CompactSession` RPC between turns. Older tool results become
-stubs the agent can fetch again, and older turns are folded into the session's
-running summary (one LLM call). The system prompt, the summary and the newest
-turns stay verbatim. See [Memory Systems](../architecture/memory-systems.md).
+Calls the server's `CompactSession` RPC between turns. Older turns are folded
+into the session's running summary (one LLM call); no tool result is stubbed.
+The system prompt, the summary and the newest turns stay verbatim. Without a
+summary nothing is folded and the command fails. See
+[Memory Systems](../architecture/memory-systems.md#manual-compaction-and-the-request-size-log).
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
@@ -1094,12 +1168,12 @@ turns stay verbatim. See [Memory Systems](../architecture/memory-systems.md).
 
 | Result | Output | Exit code |
 |--------|--------|-----------|
-| Compacted | What was stubbed or folded, turns kept, estimated tokens before and after | 0 |
+| Compacted | What was folded, turns kept, estimated tokens before and after | 0 |
 | Nothing older than the kept turns | `Nothing to compact: ...` | 0 |
 | Busy (gRPC `ABORTED`) | A turn or another compaction is running on the session | 1 |
 | Refused (gRPC `FAILED_PRECONDITION`) | The session waits for a human decision | 1 |
-| Unavailable (gRPC `UNAVAILABLE`) | No summary could be produced, or the result could not be saved; history is unchanged | 1 |
-| Not found (gRPC `NOT_FOUND`) | No such session for the caller | 1 |
+| Unavailable (gRPC `UNAVAILABLE`) | No summary could be produced, the result could not be saved, the session store cannot load the caller's own session, or the session store answers nothing; history is unchanged | 1 |
+| Not found (gRPC `NOT_FOUND`) | No such session for the caller: the id is missing or another user's, with no difference between the two | 1 |
 
 ```bash
 loom sessions compact sess_abc123def456 --focus "keep the final SQL and the open approvals"

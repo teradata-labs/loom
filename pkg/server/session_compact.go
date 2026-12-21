@@ -71,13 +71,12 @@ func compactSessionResponse(res agent.CompactResult, err error) (*loomv1.Compact
 		return nil, compactSessionStatus(err)
 	}
 	return &loomv1.CompactSessionResponse{
-		Compacted:          res.Compacted,
-		ToolResultsStubbed: res.ToolResultsStubbed,
-		TurnsFolded:        res.TurnsFolded,
-		TurnsKept:          int32(res.TurnsKept), // #nosec G115 -- at most the session's turn count
-		TokensBefore:       int64(res.TokensBefore),
-		TokensAfter:        int64(res.TokensAfter),
-		SummaryVersion:     int32(res.SummaryVersion), // #nosec G115 -- one version per fold
+		Compacted:      res.Compacted,
+		TurnsFolded:    res.TurnsFolded,
+		TurnsKept:      int32(res.TurnsKept), // #nosec G115 -- at most the session's turn count
+		TokensBefore:   int64(res.TokensBefore),
+		TokensAfter:    int64(res.TokensAfter),
+		SummaryVersion: int32(res.SummaryVersion), // #nosec G115 -- one version per fold
 	}, nil
 }
 
@@ -90,7 +89,7 @@ func compactSessionStatus(err error) error {
 		return status.Error(codes.Aborted, err.Error())
 	case errors.As(err, &parked):
 		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, agent.ErrSummaryUnavailable), errors.Is(err, agent.ErrCompactionNotSaved):
+	case errors.Is(err, agent.ErrSummaryUnavailable), errors.Is(err, agent.ErrCompactionNotSaved), errors.Is(err, agent.ErrSessionNotLoaded):
 		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, err.Error())

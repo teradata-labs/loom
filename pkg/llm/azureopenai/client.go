@@ -218,6 +218,11 @@ func (c *Client) Model() string {
 	return c.deploymentID
 }
 
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.maxTokens }
+
 // Chat sends a conversation to Azure OpenAI and returns the response.
 func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
 	// Convert messages to OpenAI format (Azure uses same structure)
@@ -348,6 +353,13 @@ func (c *Client) callAPI(ctx context.Context, req *openai.ChatCompletionRequest)
 	respBody, err := io.ReadAll(httpResp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+
+	// Positive identification of the provider's context-too-long refusal —
+	// the relief trigger.
+	if llm.IsOpenAIContextTooLong(httpResp.StatusCode, respBody) {
+		return nil, llm.AsContextTooLong(llm.WrapHTTPStatus(httpResp.StatusCode,
+			fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))))
 	}
 
 	// Parse response
@@ -784,7 +796,11 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	// Check status code before streaming
 	if httpResp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(httpResp.Body)
-		return nil, fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		err := fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody))
+		if llm.IsOpenAIContextTooLong(httpResp.StatusCode, respBody) {
+			return nil, llm.AsContextTooLong(err)
+		}
+		return nil, err
 	}
 
 	// Process SSE stream (same logic as OpenAI)

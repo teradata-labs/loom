@@ -140,8 +140,17 @@ const (
 type LoomServiceClient interface {
 	// Weave executes a user query by selecting patterns, executing tools,
 	// and weaving LLM intelligence with domain knowledge.
+	//
+	// With a session_id, the session is resolved for the caller before an
+	// agent is selected. An id the session store does not have starts a new
+	// session. A session of another user is NOT_FOUND. UNAVAILABLE when the
+	// session store cannot load the caller's own session, or cannot answer at
+	// all: no turn runs and nothing is stored, so retry once the store
+	// answers.
 	Weave(ctx context.Context, in *WeaveRequest, opts ...grpc.CallOption) (*WeaveResponse, error)
 	// StreamWeave executes a query and streams incremental progress updates.
+	// It resolves a session_id as Weave does, with the same NOT_FOUND and
+	// UNAVAILABLE statuses.
 	StreamWeave(ctx context.Context, in *WeaveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WeaveProgress], error)
 	// LoadPatterns loads pattern definitions from a directory or repository.
 	LoadPatterns(ctx context.Context, in *LoadPatternsRequest, opts ...grpc.CallOption) (*LoadPatternsResponse, error)
@@ -170,11 +179,16 @@ type LoomServiceClient interface {
 	// the turn ran). Calls recorded as complete are backfilled from the log,
 	// calls never started are dispatched, and the turn's reply is produced. A
 	// call whose outcome is unknown is reported as an execution gap, to be
-	// settled with ResolveExecutionGap before resuming again.
+	// settled with ResolveExecutionGap before resuming again. A session that is
+	// missing or another user's is NOT_FOUND, with no difference between the
+	// two. UNAVAILABLE when the session store cannot load the caller's own
+	// session, or cannot answer at all (retry once it answers).
 	ResumeSession(ctx context.Context, in *ResumeSessionRequest, opts ...grpc.CallOption) (*ResumeSessionResponse, error)
 	// ResolveExecutionGap records an operator's finding for the tool call that
 	// ResumeSession reported as an execution gap, so ResumeSession can continue
-	// the turn.
+	// the turn. A session that is missing or another user's is NOT_FOUND, with
+	// no difference between the two. UNAVAILABLE when the session store cannot
+	// load the caller's own session, or cannot answer at all.
 	//
 	// The recorded result is the caller's assertion, not tool output, but the
 	// agent treats it as real tool output. It is stored marked as manually
@@ -190,12 +204,15 @@ type LoomServiceClient interface {
 	// GetConversationHistory retrieves conversation history for a session.
 	GetConversationHistory(ctx context.Context, in *GetConversationHistoryRequest, opts ...grpc.CallOption) (*ConversationHistory, error)
 	// CompactSession compacts a session's context on request, between turns:
-	// older tool results become re-fetchable stubs and older turns fold into the
-	// running summary, while the system prompt, the summary and the newest
-	// keep_turns turns stay verbatim. Folding makes an LLM call. Refused while a
-	// turn runs on the session (ABORTED) or while it waits for a human decision
-	// (FAILED_PRECONDITION); UNAVAILABLE when no summary could be produced or the
-	// result could not be saved, in which case history is unchanged.
+	// older turns fold into the running summary, while the system prompt, the
+	// summary and the newest keep_turns turns stay verbatim. It folds only; no
+	// tool result is stubbed. Folding makes an LLM call, and it never drops a
+	// turn without a summary. Refused while a turn runs on the session (ABORTED)
+	// or while it waits for a human decision (FAILED_PRECONDITION); UNAVAILABLE
+	// when no summary could be produced, the result could not be saved, or the
+	// session store cannot load the caller's own session or cannot answer at
+	// all; in each case history is unchanged. A session that is missing or
+	// another user's is NOT_FOUND, with no difference between the two.
 	CompactSession(ctx context.Context, in *CompactSessionRequest, opts ...grpc.CallOption) (*CompactSessionResponse, error)
 	// RegisterTool dynamically registers a new tool.
 	RegisterTool(ctx context.Context, in *RegisterToolRequest, opts ...grpc.CallOption) (*RegisterToolResponse, error)
@@ -1423,8 +1440,17 @@ func (c *loomServiceClient) CreateWorkflowFromTemplate(ctx context.Context, in *
 type LoomServiceServer interface {
 	// Weave executes a user query by selecting patterns, executing tools,
 	// and weaving LLM intelligence with domain knowledge.
+	//
+	// With a session_id, the session is resolved for the caller before an
+	// agent is selected. An id the session store does not have starts a new
+	// session. A session of another user is NOT_FOUND. UNAVAILABLE when the
+	// session store cannot load the caller's own session, or cannot answer at
+	// all: no turn runs and nothing is stored, so retry once the store
+	// answers.
 	Weave(context.Context, *WeaveRequest) (*WeaveResponse, error)
 	// StreamWeave executes a query and streams incremental progress updates.
+	// It resolves a session_id as Weave does, with the same NOT_FOUND and
+	// UNAVAILABLE statuses.
 	StreamWeave(*WeaveRequest, grpc.ServerStreamingServer[WeaveProgress]) error
 	// LoadPatterns loads pattern definitions from a directory or repository.
 	LoadPatterns(context.Context, *LoadPatternsRequest) (*LoadPatternsResponse, error)
@@ -1453,11 +1479,16 @@ type LoomServiceServer interface {
 	// the turn ran). Calls recorded as complete are backfilled from the log,
 	// calls never started are dispatched, and the turn's reply is produced. A
 	// call whose outcome is unknown is reported as an execution gap, to be
-	// settled with ResolveExecutionGap before resuming again.
+	// settled with ResolveExecutionGap before resuming again. A session that is
+	// missing or another user's is NOT_FOUND, with no difference between the
+	// two. UNAVAILABLE when the session store cannot load the caller's own
+	// session, or cannot answer at all (retry once it answers).
 	ResumeSession(context.Context, *ResumeSessionRequest) (*ResumeSessionResponse, error)
 	// ResolveExecutionGap records an operator's finding for the tool call that
 	// ResumeSession reported as an execution gap, so ResumeSession can continue
-	// the turn.
+	// the turn. A session that is missing or another user's is NOT_FOUND, with
+	// no difference between the two. UNAVAILABLE when the session store cannot
+	// load the caller's own session, or cannot answer at all.
 	//
 	// The recorded result is the caller's assertion, not tool output, but the
 	// agent treats it as real tool output. It is stored marked as manually
@@ -1473,12 +1504,15 @@ type LoomServiceServer interface {
 	// GetConversationHistory retrieves conversation history for a session.
 	GetConversationHistory(context.Context, *GetConversationHistoryRequest) (*ConversationHistory, error)
 	// CompactSession compacts a session's context on request, between turns:
-	// older tool results become re-fetchable stubs and older turns fold into the
-	// running summary, while the system prompt, the summary and the newest
-	// keep_turns turns stay verbatim. Folding makes an LLM call. Refused while a
-	// turn runs on the session (ABORTED) or while it waits for a human decision
-	// (FAILED_PRECONDITION); UNAVAILABLE when no summary could be produced or the
-	// result could not be saved, in which case history is unchanged.
+	// older turns fold into the running summary, while the system prompt, the
+	// summary and the newest keep_turns turns stay verbatim. It folds only; no
+	// tool result is stubbed. Folding makes an LLM call, and it never drops a
+	// turn without a summary. Refused while a turn runs on the session (ABORTED)
+	// or while it waits for a human decision (FAILED_PRECONDITION); UNAVAILABLE
+	// when no summary could be produced, the result could not be saved, or the
+	// session store cannot load the caller's own session or cannot answer at
+	// all; in each case history is unchanged. A session that is missing or
+	// another user's is NOT_FOUND, with no difference between the two.
 	CompactSession(context.Context, *CompactSessionRequest) (*CompactSessionResponse, error)
 	// RegisterTool dynamically registers a new tool.
 	RegisterTool(context.Context, *RegisterToolRequest) (*RegisterToolResponse, error)

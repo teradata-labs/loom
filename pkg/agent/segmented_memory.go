@@ -105,6 +105,12 @@ type SegmentedMemory struct {
 	// blocks themselves.
 	thinkingPrefix map[[sha256.Size]byte][sha256.Size]byte
 
+	// foldedTurn is the turn in which a committed fold last dropped the
+	// thinking blocks of the rows it kept (dropThinkingLocked). While that
+	// turn is the current one, its tool-calling rows have no blocks
+	// (FoldedThisTurn). In memory only, like the blocks themselves.
+	foldedTurn int64
+
 	// requestModel and requestToolsDigest identify the provider call beyond
 	// its messages (SetRequestIdentity); they seed the thinkingPrefix
 	// fingerprint.
@@ -138,42 +144,15 @@ type SegmentedMemory struct {
 	// bound, persist-time row bound, retrieval page bound. Bytes.
 	threshold int
 
-	// offloadExempt names the tools whose CURRENT-TURN results always render
-	// whole (§5.2 step 6 carve-out) — for tools whose full output is the
-	// product of the call, read inline in the producing turn, where an offload
-	// stub would defeat the call. Exemption is a render condition of the
-	// producing turn only: prior-turn and evicted rows render stubs as usual,
-	// and the persist-time row bound (§4.1) still applies — the re-run door
-	// covers later turns.
-	offloadExempt map[string]bool
-
-	// protectedRecentTurns is K (HLD §5.1): the K newest turns are never
-	// touched by relief.
+	// protectedRecentTurns is K as the agent's Config set it; 0 means not set
+	// in code, and protectedTurnsLocked falls back to the profile, then the
+	// default. The fold keeps the last K turns of either role; the pressure
+	// ladder starts at K.
 	protectedRecentTurns int
 
 	// reliefInFlight guards ReleasePressure: fold releases the lock across
 	// its compressor call, and this keeps a second pass from interleaving.
 	reliefInFlight bool
-
-	// fallbackTurns, when > 0, narrows what is sent to the provider to ROM, the
-	// summary, active skills' bodies and the newest fallbackTurns turns
-	// (EnsureFits), for the rest of turn fallbackTurn only. Provider-send only
-	// (GetMessagesForSend): history readers, the store, relief and the estimate
-	// still see everything.
-	fallbackTurns int64
-	fallbackTurn  int64
-
-	// pressureOffload names (by ToolUseID) the current-turn tool results that
-	// relief's last-resort rung renders as offload stubs (§5.2 step 6) even
-	// though they are at or under the threshold — the one relief operation
-	// that touches turn T, taken only after every prior-turn evict and fold
-	// has failed to reach the release mark. In-memory render state, never
-	// persisted: the payload stays in L1 and query_tool_result still reads it,
-	// and once the turn advances the rows are ordinary prior-turn rows that
-	// the evict ladder handles. pressureOffloadTurn scopes the set to the turn
-	// it was built in, so a stale set is inert without a turn-start hook.
-	pressureOffload     map[string]bool
-	pressureOffloadTurn int64
 
 	// compressorFailedThisPass records that a fold's compressor already
 	// failed in the current relief pass, so later folds in the same pass skip
@@ -186,10 +165,16 @@ type SegmentedMemory struct {
 	// compactFocus is the user's steer for a manual compaction (Compact). Set
 	// only while Compact runs; the fold hands it to the compressor.
 	compactFocus string
+	// summaryHeading and summaryCaveat frame the compiled summary row, from
+	// the prompt registry through the compressor (SetCompressor). Empty means
+	// the shipped text (foldPromptFallbacks).
+	summaryHeading string
+	summaryCaveat  string
 
 	// foldRequireSummary makes a fold abort instead of dropping its region
-	// unsummarised when the compressor fails. Set only by AutoCompact: nothing
-	// forces that compaction, so losing history for it is never worth it.
+	// unsummarised when the compressor fails. Set only by Compact (a manual
+	// compaction): nothing forces it, so losing history for it is never worth
+	// it. The refusal-driven relief ladder leaves it false.
 	foldRequireSummary bool
 
 	// foldAbortedNoSummary records that a fold aborted under foldRequireSummary
@@ -197,15 +182,10 @@ type SegmentedMemory struct {
 	// "nothing to fold".
 	foldAbortedNoSummary bool
 
-	// compactPersistErr records the latest failure to persist an evict or fold
-	// (relief logs it and carries on), so a manual Compact can report that nothing
-	// was saved instead of an ordinary no-op.
+	// compactPersistErr records the latest failure to persist a fold (relief
+	// logs it and carries on), so a manual Compact can report that nothing was
+	// saved instead of an ordinary no-op.
 	compactPersistErr error
-
-	// lastAutoCompactTurn is the turn of the latest AutoCompact attempt, which
-	// spaces attempts out so a context the kept turns keep above the threshold
-	// does not pay a summary call every turn.
-	lastAutoCompactTurn int64
 
 	// estimateCalibration scales relief's tiktoken estimate toward the
 	// provider's own prompt count (ObservePromptTokens). Zero reads as 1.0.
@@ -242,6 +222,12 @@ type MemoryCompressor interface {
 	IsEnabled() bool
 }
 
+// defaultContextWindowTokens is the window a session's memory budgets
+// against when no window is configured (the Claude Sonnet 4.5 window). A
+// Vercel AI Gateway agent can take a smaller window from the catalog; see
+// gatewayBudgetWindow.
+const defaultContextWindowTokens = 200000
+
 // NewSegmentedMemory creates a new segmented memory instance with ROM content.
 // If maxContextTokens or reservedOutputTokens are 0, defaults to Claude Sonnet 4.5 values (200K/20K)
 func NewSegmentedMemory(romContent string, maxContextTokens, reservedOutputTokens int) *SegmentedMemory {
@@ -256,38 +242,26 @@ func NewSegmentedMemory(romContent string, maxContextTokens, reservedOutputToken
 // percentages of usable context; a missing or inverted pair falls back to
 // 90/60.
 func NewSegmentedMemoryWithCompression(romContent string, maxContextTokens, reservedOutputTokens int, profile CompressionProfile) *SegmentedMemory {
-	// Use defaults if not specified (backwards compatibility)
-	if maxContextTokens == 0 {
-		maxContextTokens = 200000 // Claude Sonnet 4.5 default
-	}
-	if reservedOutputTokens == 0 {
-		reservedOutputTokens = maxContextTokens / 10 // 10% of the window, not a flat 20K
-	}
-	// Reserve must leave a positive working budget. Cap the reserve at half
-	// the window on small/misconfigured limits.
-	if reservedOutputTokens >= maxContextTokens {
-		reservedOutputTokens = maxContextTokens / 2
-	}
+	maxContextTokens, reservedOutputTokens = normalizeContextLimits(maxContextTokens, reservedOutputTokens)
 
 	// Initialize token counter and budget
 	tokenCounter := GetTokenCounter()
 	tokenBudget := NewTokenBudget(maxContextTokens, reservedOutputTokens)
 
 	sm := &SegmentedMemory{
-		romContent:           romContent,
-		tools:                make([]string, 0),
-		contextMessages:      make([]Message, 0),
-		sessionStore:         nil, // Set via SetSessionStore
-		sessionID:            "",  // Set via SetSessionStore
-		tokenCounter:         tokenCounter,
-		tokenBudget:          tokenBudget,
-		compressor:           nil,                           // Set via SetCompressor after initialization
-		tracer:               observability.NewNoOpTracer(), // Set via SetTracer
-		maxL1Tokens:          profile.MaxL1Tokens,
-		minL1Messages:        profile.MinL1Messages,
-		compressionProfile:   profile,
-		threshold:            int(storage.DefaultSharedMemoryThreshold),
-		protectedRecentTurns: defaultProtectedRecentTurns,
+		romContent:         romContent,
+		tools:              make([]string, 0),
+		contextMessages:    make([]Message, 0),
+		sessionStore:       nil, // Set via SetSessionStore
+		sessionID:          "",  // Set via SetSessionStore
+		tokenCounter:       tokenCounter,
+		tokenBudget:        tokenBudget,
+		compressor:         nil,                           // Set via SetCompressor after initialization
+		tracer:             observability.NewNoOpTracer(), // Set via SetTracer
+		maxL1Tokens:        profile.MaxL1Tokens,
+		minL1Messages:      profile.MinL1Messages,
+		compressionProfile: profile,
+		threshold:          int(storage.DefaultSharedMemoryThreshold),
 	}
 
 	// Initialize all per-layer token caches
@@ -298,10 +272,71 @@ func NewSegmentedMemoryWithCompression(romContent string, maxContextTokens, rese
 
 // SetCompressor sets the memory compressor for fold (HLD §5.4).
 // Should be called after agent initialization to avoid dependency cycles.
+//
+// It also resolves the summary row's framing text (summaryRowHeadingKey,
+// summaryRowCaveatKey) from the compressor's prompt registry, before taking
+// the lock, so the compile never reads the registry. A compressor without a
+// registry gives the shipped text.
 func (sm *SegmentedMemory) SetCompressor(compressor MemoryCompressor) {
+	heading, caveat := compressorFraming(compressor)
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.compressor = compressor
+	sm.summaryHeading = heading
+	sm.summaryCaveat = caveat
+}
+
+// normalizeContextLimits applies the memory's defaults to a window and a
+// reply reservation: an unset window is defaultContextWindowTokens, an unset
+// reservation is a tenth of the window, and the reservation never takes more
+// than half the window. NewSegmentedMemoryWithCompression and adoptModel
+// call it, so a switched session and a new one agree.
+func normalizeContextLimits(maxContextTokens, reservedOutputTokens int) (int, int) {
+	if maxContextTokens <= 0 {
+		maxContextTokens = defaultContextWindowTokens
+	}
+	if reservedOutputTokens <= 0 {
+		reservedOutputTokens = maxContextTokens / 10 // 10% of the window, not a flat 20K
+	}
+	// Reserve must leave a positive working budget. Cap the reserve at half
+	// the window on small/misconfigured limits.
+	if reservedOutputTokens >= maxContextTokens {
+		reservedOutputTokens = maxContextTokens / 2
+	}
+	return maxContextTokens, reservedOutputTokens
+}
+
+// adoptModel replaces, in one critical section, what the session takes from
+// the agent's model: the reranking provider (llm, nil keeps it), the fold
+// compressor with its framing text (compressor, nil keeps it) and the
+// window and reply reservation (when setLimits). Memory.applyModelUpdate
+// calls it on a runtime model switch, so a fold or a compile sees the old
+// set or the new set, never a mix. The framing text is resolved by the
+// caller, outside the lock, as SetCompressor does.
+func (sm *SegmentedMemory) adoptModel(llm LLMProvider, compressor MemoryCompressor, heading, caveat string, setLimits bool, window, reserved int) {
+	window, reserved = normalizeContextLimits(window, reserved)
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if llm != nil {
+		sm.llmProvider = llm
+	}
+	if compressor != nil {
+		sm.compressor = compressor
+		sm.summaryHeading = heading
+		sm.summaryCaveat = caveat
+	}
+	if setLimits {
+		sm.tokenBudget.SetLimits(window, reserved)
+	}
+}
+
+// compressorFraming resolves the summary row's framing text from
+// compressor's prompt registry (the shipped text without one). SetCompressor
+// and the model switch call it before they take a lock.
+func compressorFraming(compressor MemoryCompressor) (heading, caveat string) {
+	heading = strings.TrimSpace(foldPromptText(context.Background(), compressor, summaryRowHeadingKey))
+	caveat = strings.TrimSpace(foldPromptText(context.Background(), compressor, summaryRowCaveatKey))
+	return heading, caveat
 }
 
 // SetSharedMemory sets the shared memory store (backs explicit shared_memory tools).
@@ -347,8 +382,7 @@ func (sm *SegmentedMemory) SetSessionStore(store SessionStorage, sessionID strin
 }
 
 // SetThreshold sets the one threshold value in bytes (HLD §5.1: one value,
-// three roles — compile-time offload bound, persist-time row bound, retrieval
-// page bound). Non-positive values keep the current threshold; positive values
+// three roles — arrival bound, stored-row bound, retrieval page bound). Non-positive values keep the current threshold; positive values
 // below minThreshold clamp to it — the truncation tail alone runs ~150 bytes,
 // so a tinier bound could not hold stored = core + tail ≤ threshold.
 func (sm *SegmentedMemory) SetThreshold(bytes int64) {
@@ -365,23 +399,6 @@ func (sm *SegmentedMemory) SetThreshold(bytes int64) {
 // minThreshold is the floor for the §5.1 threshold: enough room for the §4.1
 // truncation tail plus a meaningful core.
 const minThreshold = 256
-
-// SetOffloadExemptTools replaces the set of tool names whose current-turn
-// results always render whole regardless of the threshold (§5.2 step 6
-// carve-out). Empty names are ignored; an empty slice clears the set.
-// Exemption affects only the producing turn's render: prior-turn and evicted
-// rows still render stubs, and the persist-time row bound (§4.1) is unchanged.
-func (sm *SegmentedMemory) SetOffloadExemptTools(names []string) {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	exempt := make(map[string]bool, len(names))
-	for _, n := range names {
-		if n != "" {
-			exempt[n] = true
-		}
-	}
-	sm.offloadExempt = exempt
-}
 
 // Threshold returns the configured threshold in bytes.
 func (sm *SegmentedMemory) Threshold() int {
@@ -407,32 +424,6 @@ func (sm *SegmentedMemory) currentTurnLocked() int64 {
 		}
 	}
 	return t
-}
-
-// DropTurnPayloads is the TURN END drop (HLD §1, §7.3; blueprint A1), run when
-// a new turn starts: every prior-turn tool message's in-memory content is
-// replaced by its persisted-row form (truncated core + tail), so a long-lived
-// loom agent does not grow by one payload set per turn. Cloud gets this for
-// free by being stateless.
-func (sm *SegmentedMemory) DropTurnPayloads() {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	if sm.threshold <= 0 {
-		return
-	}
-	changed := false
-	for i := range sm.contextMessages {
-		m := &sm.contextMessages[i]
-		if m.Role == "tool" && len(m.Content) > sm.threshold {
-			m.Content = truncateToolRowContent(m.Content, sm.threshold)
-			changed = true
-		}
-	}
-	if changed {
-		sm.l1Dirty = true
-		sm.updateTokenCount()
-		sm.tokenCountDirty = false
-	}
 }
 
 // AddMessage appends a message to L1 (HLD §1: arrival appends — nothing is
@@ -697,36 +688,30 @@ func (sm *SegmentedMemory) recountKernel() {
 	sm.cachedKernelTokens = tokenFigure(sm.kernelBytes)
 }
 
-// GetMessagesForLLM builds the compiled context (ContextCompilation, HLD §5.2
-// steps 1–7): the whole conversation, as history readers see it.
+// SettledMessagesForLLM is the compiled context without the pending pair —
+// the last assistant row and the results after it. It is what the fold call
+// sends: the summary covers the settled past, and the pending pair is kept
+// whole by the fold, so the call need not carry the step's results. It is
+// the previous call's request exactly, and reads all of it from the cache.
+func (sm *SegmentedMemory) SettledMessagesForLLM() []Message {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	settled := sm.contextMessages
+	for i := len(settled) - 1; i >= 0; i-- {
+		if settled[i].Role == "assistant" {
+			settled = settled[:i]
+			break
+		}
+	}
+	return sm.compileMessagesLocked(settled, sm.currentTurnLocked())
+}
+
+// GetMessagesForLLM builds the compiled context for the LLM call
+// (ContextCompilation, HLD §5.2 steps 1–7).
 func (sm *SegmentedMemory) GetMessagesForLLM() []Message {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	return sm.compileLocked()
-}
-
-// GetMessagesForSend is the compiled context as the provider is sent it: the
-// whole conversation, or the fallback view when the pre-flight guard narrowed
-// this turn's sends (EnsureFits). Only provider calls read it.
-func (sm *SegmentedMemory) GetMessagesForSend() []Message {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-	return sm.sendViewLocked()
-}
-
-// sendViewLocked is GetMessagesForSend. Must hold lock.
-func (sm *SegmentedMemory) sendViewLocked() []Message {
-	return sm.compileViewLocked(sm.sendFloorLocked())
-}
-
-// sendFloorLocked is the oldest turn the provider is sent: 0 (all of them)
-// unless EnsureFits chose the fallback view in the current turn. Must hold lock.
-func (sm *SegmentedMemory) sendFloorLocked() int64 {
-	t := sm.currentTurnLocked()
-	if sm.fallbackTurns <= 0 || sm.fallbackTurn != t {
-		return 0
-	}
-	return t - sm.fallbackTurns + 1
 }
 
 // GetContextWindow renders the compiled context as a formatted string, via the
@@ -802,10 +787,9 @@ func (sm *SegmentedMemory) ResetContext() {
 	sm.summary = summaryState{}
 	sm.patternName = ""
 	sm.thinkingPrefix = nil
+	sm.foldedTurn = 0
 	sm.transientTail = ""
 	sm.turnNotes = nil
-	sm.fallbackTurns, sm.fallbackTurn = 0, 0
-	sm.lastAutoCompactTurn = 0
 
 	sm.fullRecount()
 	sm.tokenCountDirty = false

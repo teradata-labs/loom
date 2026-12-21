@@ -18,9 +18,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -398,6 +398,9 @@ func (s *GraphMemoryServer) Forget(ctx context.Context, req *loomv1.ForgetReques
 
 	err := s.store.Forget(ctx, req.MemoryId)
 	if err != nil {
+		if isNotFound(err) {
+			return nil, status.Errorf(codes.NotFound, "memory not found: %s", req.MemoryId)
+		}
 		s.logger.Error("forget failed", zap.Error(err), zap.String("agent_id", req.AgentId))
 		return nil, status.Errorf(codes.Internal, "forget: %v", err)
 	}
@@ -441,6 +444,9 @@ func (s *GraphMemoryServer) Supersede(ctx context.Context, req *loomv1.Supersede
 
 	created, err := s.store.Supersede(ctx, req.OldMemoryId, newMem)
 	if err != nil {
+		if isNotFound(err) {
+			return nil, status.Errorf(codes.NotFound, "old memory not found: %s", req.OldMemoryId)
+		}
 		s.logger.Error("supersede failed", zap.Error(err), zap.String("agent_id", req.AgentId))
 		return nil, status.Errorf(codes.Internal, "supersede: %v", err)
 	}
@@ -686,12 +692,12 @@ func neighborDirectionToString(d loomv1.NeighborDirection) string {
 	}
 }
 
-// isNotFound returns true if the error indicates a not-found condition.
+// isNotFound reports whether err means the row is not there (for the
+// caller). Both graph memory stores wrap memory.ErrNotFound; a bare no-rows
+// error from either database counts too. Any other error, whatever its
+// text, is not a not-found.
 func isNotFound(err error) bool {
-	if errors.Is(err, sql.ErrNoRows) {
-		return true
-	}
-	return strings.Contains(err.Error(), "not found")
+	return errors.Is(err, memory.ErrNotFound) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, pgx.ErrNoRows)
 }
 
 // unixMilliToTimePtr converts a Unix millisecond timestamp to a *time.Time.

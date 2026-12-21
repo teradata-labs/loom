@@ -30,9 +30,10 @@ func resultLLMCalls(c *loomv1.AgentExecutionCost) int32 {
 // covers one run. It adds to the run totals only; agent_costs_usd stays the
 // sum of the returned results. Safe for concurrent use.
 //
-// auxUsage is not checkpointed. When a pipeline suspends at a HITL gate and
-// later resumes, the calls collected before the suspension are not in the
-// resumed run's totals; the checkpointed AgentResults are.
+// A pipeline checkpoint carries it (WorkflowCheckpoint.carried_usage), so a
+// run that suspends at a review gate or on an agent's question and resumes
+// still counts these calls, along with the parked turn's own (addParked). The
+// iterative executor's restart loop does not carry it yet.
 type auxUsage struct {
 	mu      sync.Mutex
 	costUSD float64
@@ -79,4 +80,51 @@ func (a *auxUsage) applyTo(c *loomv1.WorkflowCost) {
 	c.TotalCostUsd += a.costUSD
 	c.TotalTokens += types.SafeInt32(a.tokens)
 	c.LlmCalls += types.SafeInt32(a.calls)
+}
+
+// addParked records the LLM calls of a turn that parked on a person's
+// question. The turn returned no Response, so no AgentResult carries them.
+// An older agent that does not count calls reports 0; a parked turn made at
+// least the parking call, so it counts as one whenever it reports usage.
+func (a *auxUsage) addParked(p *agent.TurnParkedError) {
+	if p == nil {
+		return
+	}
+	calls := p.TurnLLMCalls
+	if calls == 0 && (p.TurnUsage.TotalTokens > 0 || p.TurnUsage.CostUSD > 0) {
+		calls = 1
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.costUSD += p.TurnUsage.CostUSD
+	a.tokens += p.TurnUsage.TotalTokens
+	a.calls += calls
+}
+
+// snapshot is what the collector holds, for a checkpoint. Nil when it holds
+// nothing, so a checkpoint with no carried usage stays as it was.
+func (a *auxUsage) snapshot() *loomv1.AgentExecutionCost {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.calls == 0 && a.tokens == 0 && a.costUSD == 0 {
+		return nil
+	}
+	return &loomv1.AgentExecutionCost{
+		CostUsd:     a.costUSD,
+		TotalTokens: types.SafeInt32(a.tokens),
+		LlmCalls:    types.SafeInt32(a.calls),
+	}
+}
+
+// seed starts the collector from a checkpoint's carried usage, so a resumed
+// run counts what the run used before it suspended.
+func (a *auxUsage) seed(c *loomv1.AgentExecutionCost) {
+	if c == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.costUSD += c.GetCostUsd()
+	a.tokens += int(c.GetTotalTokens())
+	a.calls += int(c.GetLlmCalls())
 }

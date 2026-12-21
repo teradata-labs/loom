@@ -16,6 +16,7 @@ package agent
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/teradata-labs/loom/pkg/llm"
@@ -33,53 +34,69 @@ type requestBreakdown struct {
 	Messages int
 	Tools    int
 
-	SystemPromptTokens int // first system message (ROM)
-	SummaryTokens      int // remaining system messages (running summary)
-	ToolSchemaTokens   int // advertised tool schemas
-	HistoryTokens      int // user and assistant text
-	ToolCallTokens     int // assistant tool-call inputs
-	ToolResultTokens   int // tool results rendered whole
-	ToolStubTokens     int // tool results already offloaded or evicted to stubs
-	SkillBodyTokens    int // skill-body rows
-	ReminderTokens     int // transient system-reminder tail
-	ThinkingTokens     int // replayed thinking blocks
-
-	ToolResults        int // tool-result rows, stubs included
-	StubbedToolResults int
-	LargestToolResult  int // tokens of the biggest whole tool result
+	SystemPromptTokens      int // system messages (ROM)
+	SummaryTokens           int // the running summary (a user-role system-reminder)
+	ToolSchemaTokens        int // advertised tool schemas
+	HistoryTokens           int // user and assistant text
+	ToolCallTokens          int // assistant tool-call inputs
+	ToolResultTokens        int // tool results sent whole
+	BoundedToolResultTokens int // tool results bounded at arrival (write rule §4.1)
+	SkillBodyTokens         int // skill-body rows
+	ReminderTokens          int // other system-reminder rows (recall note, turn notes)
+	ThinkingTokens          int // replayed thinking blocks
+	ToolResults             int // tool-result rows, bounded ones included
+	BoundedToolResults      int // tool-result rows bounded at arrival
+	LargestToolResult       int // tokens of the biggest whole tool result
 }
 
 // total is the sum of every part.
 func (b requestBreakdown) total() int {
 	return b.SystemPromptTokens + b.SummaryTokens + b.ToolSchemaTokens + b.HistoryTokens +
-		b.ToolCallTokens + b.ToolResultTokens + b.ToolStubTokens + b.SkillBodyTokens +
+		b.ToolCallTokens + b.ToolResultTokens + b.BoundedToolResultTokens + b.SkillBodyTokens +
 		b.ReminderTokens + b.ThinkingTokens
 }
 
-// stubHeadScanBytes bounds where a stub's head must end: a tool name and a
-// token count, so a payload that merely starts with "[" is ruled out after
-// this many bytes rather than scanned whole.
-const stubHeadScanBytes = 512
+// boundedTailScanBytes bounds how far from the end of a tool row the §4.1
+// tail may start. The longest tail is pageableTailFormat with four numbers and
+// a tool_use_id, well under this, so a payload is never scanned whole.
+const boundedTailScanBytes = 1024
 
-// stubHeadEnd is the literal that closes stubHeadFormat, after the token count.
-var stubHeadEnd = stubHeadFormat[strings.LastIndex(stubHeadFormat, "%d")+len("%d"):]
+// boundedTailHead is the part both §4.1 tails share, from "[truncated: " to
+// the token figures: the common prefix of truncationTailFormat and
+// pageableTailFormat. isBoundedToolResult parses it, so the log cannot drift
+// from the formats.
+var boundedTailHead = commonPrefix(truncationTailFormat, pageableTailFormat)
 
-// isOffloadStub reports whether a tool row's content is a relief or size-rule
-// stub (offload, pressure offload or eviction) rather than the payload: the
-// stub head (stubHeadFormat) followed by the held or evicted phrase. Only the
-// head is examined, so a stub with a long preview line is still recognized.
-func isOffloadStub(content string) bool {
-	open := stubHeadFormat[:strings.Index(stubHeadFormat, "%s")]
-	if !strings.HasPrefix(content, open) {
+// commonPrefix is the longest prefix a and b share.
+func commonPrefix(a, b string) string {
+	n := 0
+	for n < len(a) && n < len(b) && a[n] == b[n] {
+		n++
+	}
+	return a[:n]
+}
+
+// isBoundedToolResult reports whether a tool row's content was bounded at
+// arrival (boundToolRow): it ends with a §4.1 tail (pageableTailFormat, or
+// truncationTailFormat when the threshold is too small for the pageable one)
+// whose first figure is the number of bytes in front of it. That check rules
+// out a payload that only quotes a tail. Only the end of the row is examined.
+func isBoundedToolResult(content string) bool {
+	if !strings.HasSuffix(content, "]") {
 		return false
 	}
-	head := content[:min(len(content), stubHeadScanBytes)]
-	i := strings.Index(head, stubHeadEnd)
+	open := boundedTailHead[:strings.Index(boundedTailHead, "%d")]
+	from := max(len(content)-boundedTailScanBytes, 0)
+	i := strings.LastIndex(content[from:], open)
 	if i < 0 {
 		return false
 	}
-	rest := content[i+len(stubHeadEnd):]
-	return strings.HasPrefix(rest, stubHeldPhrase) || strings.HasPrefix(rest, stubEvictedPhrase)
+	i += from
+	var shown, total, shownTokens, totalTokens int
+	if n, err := fmt.Sscanf(content[i:], boundedTailHead, &shown, &total, &shownTokens, &totalTokens); err != nil || n != 4 {
+		return false
+	}
+	return shown == i && shown < total
 }
 
 // messageTextBytes is the text a message sends: Content, or the text blocks
@@ -97,36 +114,37 @@ func messageTextBytes(m *Message) int {
 
 // measureRequest sizes one provider request by part. It must see messages
 // BEFORE normalizeWireRoles, which folds the skill-body role into "user".
-func measureRequest(messages []Message, tools []shuttle.Tool) requestBreakdown {
+// summaryOpen is the opening of the summary row the session's memory sends
+// (SegmentedMemory.SummaryRowPrefix); a user row that starts with it is
+// counted as the summary.
+func measureRequest(messages []Message, tools []shuttle.Tool, summaryOpen string) requestBreakdown {
 	var b requestBreakdown
 	b.Messages = len(messages)
 	b.Tools = len(tools)
 	b.ToolSchemaTokens = tokenFigure(advertisedToolsBytes(tools))
 
-	seenSystem := false
 	for i := range messages {
 		m := &messages[i]
 		n := tokenFigure(messageTextBytes(m))
 
 		switch {
 		case m.Role == "system":
-			if !seenSystem {
-				b.SystemPromptTokens += n
-				seenSystem = true
-			} else {
-				b.SummaryTokens += n
-			}
+			b.SystemPromptTokens += n
 		case m.Role == roleSkillBody:
 			b.SkillBodyTokens += n
 		case m.Role == "tool":
 			b.ToolResults++
-			if isOffloadStub(m.Content) {
-				b.StubbedToolResults++
-				b.ToolStubTokens += n
+			if isBoundedToolResult(m.Content) {
+				b.BoundedToolResults++
+				b.BoundedToolResultTokens += n
 			} else {
 				b.ToolResultTokens += n
 				b.LargestToolResult = max(b.LargestToolResult, n)
 			}
+		case m.Role == "user" && strings.HasPrefix(m.Content, summaryOpen):
+			// The summary row is a system-reminder too; it is counted as the
+			// summary, not as a reminder.
+			b.SummaryTokens += n
 		case IsSystemReminder(*m):
 			b.ReminderTokens += n
 		default:
@@ -151,7 +169,7 @@ func measureRequest(messages []Message, tools []shuttle.Tool) requestBreakdown {
 func (a *Agent) logRequest(ctx Context, b requestBreakdown, resp *LLMResponse, err error) {
 	fields := []zap.Field{
 		zap.String("session_id", session.SessionIDFromContext(ctx)),
-		zap.String("model", a.llmModel()),
+		zap.String("model", a.GetLLMModel()),
 		zap.Int("messages", b.Messages),
 		zap.Int("tools", b.Tools),
 		zap.Int("est_total_tokens", b.total()),
@@ -161,12 +179,12 @@ func (a *Agent) logRequest(ctx Context, b requestBreakdown, resp *LLMResponse, e
 		zap.Int("est_history_tokens", b.HistoryTokens),
 		zap.Int("est_tool_call_tokens", b.ToolCallTokens),
 		zap.Int("est_tool_result_tokens", b.ToolResultTokens),
-		zap.Int("est_tool_stub_tokens", b.ToolStubTokens),
+		zap.Int("est_bounded_tool_result_tokens", b.BoundedToolResultTokens),
 		zap.Int("est_skill_body_tokens", b.SkillBodyTokens),
 		zap.Int("est_reminder_tokens", b.ReminderTokens),
 		zap.Int("est_thinking_tokens", b.ThinkingTokens),
 		zap.Int("tool_results", b.ToolResults),
-		zap.Int("stubbed_tool_results", b.StubbedToolResults),
+		zap.Int("bounded_tool_results", b.BoundedToolResults),
 		zap.Int("largest_tool_result_tokens", b.LargestToolResult),
 	}
 	switch {
@@ -184,11 +202,4 @@ func (a *Agent) logRequest(ctx Context, b requestBreakdown, resp *LLMResponse, e
 		fields = append(fields, zap.String("outcome", "error"), zap.Error(err))
 	}
 	zap.L().Info("llm request: part sizes", fields...)
-}
-
-func (a *Agent) llmModel() string {
-	if a.llm == nil {
-		return ""
-	}
-	return a.llm.Model()
 }

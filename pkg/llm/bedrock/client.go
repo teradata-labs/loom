@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -54,6 +55,11 @@ type Client struct {
 	useConverse bool
 	// rateLimiter handles request rate limiting to prevent AWS throttling
 	rateLimiter *llm.RateLimiter
+	// temperatureLeftOut and maxLengthLeftOut hold which "left out of the
+	// request" lines this client has logged, so each is logged once: the
+	// client is shared across sessions and every request repeats the cause.
+	temperatureLeftOut sync.Once
+	maxLengthLeftOut   sync.Map // tool name -> struct{}
 }
 
 // Config holds configuration for the Bedrock client.
@@ -70,7 +76,7 @@ type Config struct {
 	// Model Configuration
 	ModelID     string  // Default: us.anthropic.claude-sonnet-4-5-20250929-v1:0
 	MaxTokens   int     // Default: 4096
-	Temperature float64 // Default: 1.0
+	Temperature float64 // Sent only when set; 0 leaves it to the model
 	// ThinkingLevel requests extended thinking ("", "none" = off). Adaptive
 	// (summarized) on 4.6+/5 model ids, budget tiers on older ones.
 	ThinkingLevel string
@@ -85,9 +91,14 @@ type Config struct {
 //   - AWS_DEFAULT_REGION / LOOM_LLM_BEDROCK_REGION
 const (
 	// DefaultBedrockModelID uses Claude Sonnet 4.5 with cross-region inference profile (us.* prefix)
-	DefaultBedrockModelID     = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-	DefaultBedrockRegion      = "us-west-2"
-	DefaultBedrockMaxTokens   = 4096
+	DefaultBedrockModelID   = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+	DefaultBedrockRegion    = "us-west-2"
+	DefaultBedrockMaxTokens = 4096
+	// DefaultBedrockTemperature is the value the clients used to fill in for
+	// an unset Config.Temperature. They fill in none now.
+	//
+	// Deprecated: no client reads it; it is kept so that code naming it
+	// still builds. Set Config.Temperature to send a temperature.
 	DefaultBedrockTemperature = 1.0
 )
 
@@ -114,9 +125,6 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	if cfg.MaxTokens == 0 {
 		cfg.MaxTokens = DefaultBedrockMaxTokens
-	}
-	if cfg.Temperature == 0 {
-		cfg.Temperature = DefaultBedrockTemperature
 	}
 
 	// Build AWS config.
@@ -225,6 +233,41 @@ func (c *Client) Model() string {
 	return c.modelID
 }
 
+// messagesRequest is the Anthropic Messages payload every InvokeModel call
+// starts from. A temperature is sent only when one was configured: some models
+// refuse the field outright, so an unset one is left to the model.
+func (c *Client) messagesRequest(apiMessages []map[string]interface{}) map[string]interface{} {
+	request := map[string]interface{}{
+		"anthropic_version": "bedrock-2023-05-31",
+		"max_tokens":        c.maxTokens,
+		"messages":          apiMessages,
+	}
+	if c.temperature != 0 {
+		request["temperature"] = c.temperature
+	}
+	return request
+}
+
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.maxTokens }
+
+// runtimeCallError wraps the error of one Bedrock runtime call (InvokeModel or
+// Converse) for Chat's caller. Bedrock's refusal of a prompt over the model's
+// window is marked llm.ErrContextTooLong (llm.IsBedrockContextTooLong), as the
+// Anthropic-SDK client marks it: the agent's recovery (relief pass, then the
+// step's results replaced) runs only on that error, and without the mark a
+// refused step on a Converse model ended the turn. Any other error is wrapped
+// as before.
+func runtimeCallError(what string, err error) error {
+	wrapped := fmt.Errorf("%s: %w", what, err)
+	if llm.IsBedrockContextTooLong(err) {
+		return llm.AsContextTooLong(wrapped)
+	}
+	return wrapped
+}
+
 // Chat sends a conversation to Bedrock and returns the response.
 func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
 	// Non-Anthropic models speak Converse only; the Anthropic Messages payload
@@ -243,12 +286,7 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 
 	// Build request (Bedrock uses Anthropic's message format)
 	// AWS docs: anthropic_version MUST be "bedrock-2023-05-31" for all Claude models
-	request := map[string]interface{}{
-		"anthropic_version": "bedrock-2023-05-31",
-		"max_tokens":        c.maxTokens,
-		"temperature":       c.temperature,
-		"messages":          apiMessages,
-	}
+	request := c.messagesRequest(apiMessages)
 
 	// Add system prompt if present (Anthropic Messages API requires separate system field)
 	if systemPrompt != "" {
@@ -297,7 +335,7 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 			})
 		})
 		if err != nil {
-			return nil, fmt.Errorf("bedrock invocation failed: %w", err)
+			return nil, runtimeCallError("bedrock invocation failed", err)
 		}
 		output = result.(*bedrockruntime.InvokeModelOutput)
 	} else {
@@ -308,7 +346,7 @@ func (c *Client) Chat(ctx context.Context, messages []llmtypes.Message, tools []
 			ContentType: aws.String("application/json"),
 		})
 		if err != nil {
-			return nil, fmt.Errorf("bedrock invocation failed: %w", err)
+			return nil, runtimeCallError("bedrock invocation failed", err)
 		}
 	}
 
@@ -353,12 +391,7 @@ func (c *Client) chatStreamDisabled(ctx context.Context, messages []llmtypes.Mes
 	systemPrompt, apiMessages := c.convertMessages(messages)
 
 	// AWS docs: anthropic_version MUST be "bedrock-2023-05-31" for all Claude models
-	request := map[string]interface{}{
-		"anthropic_version": "bedrock-2023-05-31",
-		"max_tokens":        c.maxTokens,
-		"temperature":       c.temperature,
-		"messages":          apiMessages,
-	}
+	request := c.messagesRequest(apiMessages)
 
 	// Add system prompt if present (Anthropic Messages API requires separate system field)
 	if systemPrompt != "" {
@@ -713,11 +746,17 @@ func (c *Client) convertResponse(resp *bedrockResponse, nameMap map[string]strin
 			TotalTokens:  resp.Usage.InputTokens + resp.Usage.OutputTokens,
 			CostUSD: c.calculateCost(resp.Usage.InputTokens, resp.Usage.OutputTokens,
 				resp.Usage.CacheReadInputTokens, resp.Usage.CacheCreationInputTokens),
+			CacheReadInputTokens:     resp.Usage.CacheReadInputTokens,
+			CacheCreationInputTokens: resp.Usage.CacheCreationInputTokens,
 		},
 		Metadata: map[string]interface{}{
 			"model":       c.modelID,
 			"stop_reason": resp.StopReason,
 		},
+	}
+	if cc := resp.Usage.CacheCreation; cc != nil {
+		llmResp.Usage.CacheCreation1hInputTokens = cc.Ephemeral1hInputTokens
+		llmResp.Usage.CacheCreation5mInputTokens = cc.Ephemeral5mInputTokens
 	}
 
 	// Extract content and tool calls
@@ -810,6 +849,12 @@ type bedrockUsage struct {
 	// must be parsed to cost the call correctly.
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	// CacheCreation splits the cache write by entry lifetime, as the
+	// Anthropic Messages body on InvokeModel reports it; nil when absent.
+	CacheCreation *struct {
+		Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens"`
+		Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens"`
+	} `json:"cache_creation,omitempty"`
 }
 
 // bedrockStreamChunk represents a chunk from Bedrock's streaming response.

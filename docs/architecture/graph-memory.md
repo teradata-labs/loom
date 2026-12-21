@@ -176,7 +176,7 @@ Salience-driven graph-backed episodic memory for persistent, cross-session agent
 **Responsibility**: Represent mutable current-state knowledge as a directed graph.
 
 **Entities** are nodes with:
-- `name` (UNIQUE per agent_id) -- the human-readable identifier
+- `name` (UNIQUE per agent_id and user_id) -- the human-readable identifier
 - `entity_type` -- person, tool, pattern, concept, project, device, etc.
 - `properties_json` -- arbitrary structured data
 - Mutable: name, type, properties can all be updated
@@ -191,9 +191,103 @@ Salience-driven graph-backed episodic memory for persistent, cross-session agent
 
 **Invariant**:
 ```
-Entity(agent_id, name) is UNIQUE per agent
+Entity(agent_id, user_id, name) is UNIQUE per user of an agent
 Edge(source_id, target_id, relation) is UNIQUE (upsert on conflict)
 ```
+
+### Per-user scope
+
+Several people can share one agent, so every store operation is scoped to the
+caller: the user ID in the request context (`types.UserIDFromContext`). In
+the SQLite store an empty ID means `types.DefaultUserID` (`default-user`); the
+PostgreSQL store requires an ID and returns an error without one. On a `looms` server
+that ID comes from the Supabase JWT subject when auth is on, otherwise from
+the `x-user-id` header, otherwise the configured default.
+
+- **Writes** (`CreateEntity`, `Relate`, `Remember`, `Supersede`, ...) store the
+  caller's user ID on the row.
+- **Reads** (`GetEntity`, `ListEntities`, `SearchEntities`, `Neighbors`,
+  `Recall`, `ContextFor`, `GetLineage`, ...) return only the caller's rows.
+- **Changes** affect only the caller's rows. `UpdateEntity`, `DeleteEntity`,
+  `GetMemory`, `Forget`, `Supersede`, `Consolidate`, and `Relate` onto
+  another user's entity report a row they cannot see as not found (wraps
+  `memory.ErrNotFound`), whether it does not exist or belongs to someone
+  else, so a caller cannot learn that another user's row exists. The
+  graph-memory gRPC service answers `NOT_FOUND` for them. `Unrelate`,
+  `TouchMemories` and `AdjustSalience` leave another user's rows unchanged
+  and return no error.
+- **Salience upkeep is per user too.** `DecayAll` decays only the caller's
+  memories for the agent; a job that decays a whole agent runs it once per
+  user ID.
+- **Names are per user**: two users of one agent can each have an entity
+  named `mom`.
+
+The SQLite store enforces this in its queries. The PostgreSQL store does too,
+in addition to row-level security, which does not apply to a superuser or
+table owner role. A deployment that sends no user ID (one person, local
+SQLite) keeps every row under `default-user`, as before.
+
+**Lessons are per user unless the agent opts in.** By default lessons follow
+the same scope as everything else: a lesson mined in one user's session is
+stored under that user and recalled only in that user's sessions, because a
+lesson can quote the user's SQL, table names or values. With
+`share_lessons_across_users: true` in the agent's `graph_memory` config, the
+agent stores and recalls its lesson partition (`lessonPartition`, private or
+`fleet_lesson_sharing`) as `default-user` (`agent.LessonStoreContext`), so a
+lesson minted in one person's conversation is recalled in another's, and
+outcome credit from either moves it. Only the miner writes there; what the
+agent learns about a person stays with that person either way. Turn it on
+only where the agent's users may see each other's work. Switching it moves no
+lessons: those stored under a user before it is turned on stay with that user
+(and are no longer recalled, since the agent then reads the shared ones), and
+those stored as `default-user` while it was on are not recalled for named
+users after it is turned off.
+
+**Upgrading a one-person SQLite deployment.** Before per-user scoping the
+SQLite store wrote every row as `default-user`. A deployment that starts
+sending a user ID (sign-in, or the `x-user-id` header) would no longer see
+that memory. `looms graph-memory adopt --to <user>` moves the entities,
+relationships, memories and lessons stored under `default-user` to that user,
+in one transaction. `--dry-run` prints the counts, `--agent <graph-memory
+agent ID>` limits it to one agent and its `<agent>__lessons` partition (lessons
+in the fleet partition every agent shares move only without it, and the
+summary counts those left), and `--keep-lessons` leaves lessons under
+`default-user` for an agent with `share_lessons_across_users`. If the user
+already has an entity with the same name in the same agent, nothing moves and
+the names are listed (`memory.ErrAdoptConflict`). Everything goes to the one
+user named, so memory several people shared under `default-user` cannot be
+split between them. Run it after `looms upgrade`, with the server stopped. It
+is the optional `memory.DefaultUserAdopter` store capability, which the SQLite
+store implements; PostgreSQL graph memory was already per user, so there is
+nothing to adopt there.
+
+Apart from lessons with `share_lessons_across_users`, graph memory has no shared scope yet: every row belongs
+to one user. Until there is one, memory meant for every user of an agent
+(team facts, shared conventions) belongs in the agent's configuration,
+patterns or skills.
+
+#### 📋 Planned: shared memory for groups
+
+Not implemented. People who work or live together (a family, a team) want
+some memories shared between them while the rest stay private: "the
+dentist is Dr. Lee", "sales numbers are in the finance database". A sketch,
+to be agreed in an issue before any code:
+
+- **A scope on each row** beside `user_id`: the user (today's behaviour), a
+  group the user belongs to, or the whole agent.
+- **Membership decides what is shared.** Reads return the caller's own rows
+  plus the rows of the groups the caller is in; membership comes from the
+  host (an interface the store asks, or group IDs carried in the request
+  context alongside the user ID), so loom does not have to keep its own
+  user directory.
+- **Sharing is a choice, never a default.** A memory becomes shared only when
+  the user or the agent says so (for example a `scope` on `Remember`, or a
+  "share with group" action); extraction keeps writing private memories.
+- **Names per scope.** Uniqueness would become (agent_id, scope, name), so a
+  group's "mom" and a member's own "mom" can both exist; recall would say
+  which scope a memory came from.
+- **Leaving a group** stops its memories being recalled for that user; what
+  the user shared stays with the group unless they take it back.
 
 
 ### Episodic Memory (Memories)
@@ -372,7 +466,7 @@ Uses multiplicative combination (`CombineScores` in `pkg/memory/salience.go:122`
 1. Extract topic from the most recent user message (truncated to 200 chars)
 2. Query `ContextFor()` on the agent's own entity name, using topic as search filter
 3. Format result via `EntityRecall.Format()` into structured text
-4. Return the note `[Graph Memory Context]\n{formatted_recall}`. The turn's first LLM call sends it as a `<system-reminder>` user message after the user message, and every later call of the turn, the synthesis call included, sends it at that same position (`SegmentedMemory.PinTurnNotes`). Soft reminders and the tool-change note are pinned the same way, after the rows of the call that first sent them. A status reminder whose text changes from call to call (the tool and turn budget reminders, the context relief warning) is sent once per turn with the first call's figures, since a later call can't replace it; event notes (a repeat-call hint, a tool-set delta) are sent on every call that carries one, except a resend after a refusal, which adds no row and repeats none of them (`TurnReminder` in `pkg/agent/context_compilation.go`). It is never added to the stored session, so it is not persisted and a resumed turn recalls again. When the next turn starts, the turn's reminders are no longer compiled.
+4. Return the note `[Graph Memory Context]\n{formatted_recall}`. The turn's first LLM call sends it as a `<system-reminder>` user message after the user message, and every later call of the turn, the synthesis call included, sends it at that same position (`SegmentedMemory.PinTurnNotes`). Soft reminders and the tool-change note are pinned the same way, after the rows of the call that first sent them. A status reminder whose text changes from call to call (the tool and turn budget reminders) is sent once per turn with the first call's figures, since a later call can't replace it; event notes (a repeat-call hint, a tool-set delta) are sent on every call that carries one, except a resend after a refusal, which adds no row and repeats none of them (`TurnReminder` in `pkg/agent/context_compilation.go`). It is never added to the stored session, so it is not persisted and a resumed turn recalls again. When the next turn starts, the turn's reminders are no longer compiled.
 
    The reminder stays in place for the whole turn because of preserved thinking (https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): a thinking block stays valid only while everything sent before it is unchanged, and removing a text block from an earlier user turn invalidates the thinking blocks after it. A reminder appended to the end of each call and dropped on the next would do that on the second call of every tool turn, which is a 400 `invalid_request_error` for accounts created on or after 2026-08-31 on Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1. Pinned in place, the request only grows within a turn. The thinking fingerprint (`thinkingPrefix`) includes the pinned reminders, so a settled turn's thinking written after a reminder is left out once the reminder is gone.
 
@@ -510,7 +604,7 @@ Chat Loop      Agent              GraphMemoryStore    Session
 ├───────────────────┤     ├───────────────────┤     ├─────────────────────┤
 │ id (PK)           │◀────│ source_id (FK)    │     │ id (PK)             │
 │ agent_id          │◀────│ target_id (FK)    │     │ agent_id            │
-│ name (UNIQUE/aid) │     │ agent_id          │     │ content             │
+│ name (UNIQUE/a,u) │     │ agent_id          │     │ content             │
 │ entity_type       │     │ relation          │     │ summary             │
 │ properties_json   │     │ properties_json   │     │ memory_type         │
 │ owner             │     │ UNIQUE(s,t,rel)   │     │ source              │

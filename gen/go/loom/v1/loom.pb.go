@@ -53,21 +53,30 @@ const (
 	ExecutionStage_EXECUTION_STAGE_SELF_CORRECTION   ExecutionStage = 6
 	ExecutionStage_EXECUTION_STAGE_COMPLETED         ExecutionStage = 7
 	ExecutionStage_EXECUTION_STAGE_FAILED            ExecutionStage = 8
+	// The agent folded its context during the turn: the settled past is now a
+	// summary. One message is sent for each fold the turn commits, when it
+	// commits: a fold the agent made at the start mark, or a relief pass after
+	// the provider refused a prompt as too long. message gives the fold's
+	// number in the turn and the estimated context size after it. The turn goes
+	// on with the next stage. A compaction the caller asks for (CompactSession)
+	// is not part of a turn and sends no message.
+	ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD ExecutionStage = 10
 )
 
 // Enum value maps for ExecutionStage.
 var (
 	ExecutionStage_name = map[int32]string{
-		0: "EXECUTION_STAGE_UNSPECIFIED",
-		1: "EXECUTION_STAGE_PATTERN_SELECTION",
-		2: "EXECUTION_STAGE_SCHEMA_DISCOVERY",
-		3: "EXECUTION_STAGE_LLM_GENERATION",
-		4: "EXECUTION_STAGE_TOOL_EXECUTION",
-		9: "EXECUTION_STAGE_HUMAN_IN_THE_LOOP",
-		5: "EXECUTION_STAGE_GUARDRAIL_CHECK",
-		6: "EXECUTION_STAGE_SELF_CORRECTION",
-		7: "EXECUTION_STAGE_COMPLETED",
-		8: "EXECUTION_STAGE_FAILED",
+		0:  "EXECUTION_STAGE_UNSPECIFIED",
+		1:  "EXECUTION_STAGE_PATTERN_SELECTION",
+		2:  "EXECUTION_STAGE_SCHEMA_DISCOVERY",
+		3:  "EXECUTION_STAGE_LLM_GENERATION",
+		4:  "EXECUTION_STAGE_TOOL_EXECUTION",
+		9:  "EXECUTION_STAGE_HUMAN_IN_THE_LOOP",
+		5:  "EXECUTION_STAGE_GUARDRAIL_CHECK",
+		6:  "EXECUTION_STAGE_SELF_CORRECTION",
+		7:  "EXECUTION_STAGE_COMPLETED",
+		8:  "EXECUTION_STAGE_FAILED",
+		10: "EXECUTION_STAGE_CONTEXT_FOLD",
 	}
 	ExecutionStage_value = map[string]int32{
 		"EXECUTION_STAGE_UNSPECIFIED":       0,
@@ -80,6 +89,7 @@ var (
 		"EXECUTION_STAGE_SELF_CORRECTION":   6,
 		"EXECUTION_STAGE_COMPLETED":         7,
 		"EXECUTION_STAGE_FAILED":            8,
+		"EXECUTION_STAGE_CONTEXT_FOLD":      10,
 	}
 )
 
@@ -685,7 +695,11 @@ type WeaveProgress struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Current stage
 	Stage ExecutionStage `protobuf:"varint,1,opt,name=stage,proto3,enum=loom.v1.ExecutionStage" json:"stage,omitempty"`
-	// Progress percentage (0-100)
+	// Progress percentage (0-100). Each stage has its own figures inside that
+	// range, and a stage a turn repeats is held at the top of its band: LLM
+	// generation at 40 and tool execution at 80, however long the turn runs.
+	// The one value outside the range is -1, on the "Still executing" message a
+	// long tool call sends every 10 seconds: it means that no figure is known.
 	Progress int32 `protobuf:"varint,2,opt,name=progress,proto3" json:"progress,omitempty"`
 	// Current operation description
 	Message string `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
@@ -767,10 +781,19 @@ type WeaveProgress struct {
 	// progress event to its tool-started event
 	// by tool_call_id. On providers that deliver calls in order (Anthropic,
 	// Bedrock, Gemini, Ollama) the index matches position when nothing is
-	// dropped. Gemini repeats the function name in tool_call_id, so two
-	// parallel calls to the same tool share an ID and only this index tells
-	// them apart. The agent's throttling keys on the same index, so events for
-	// one call never interleave with another's. A bare activity pulse (no
+	// dropped. The Gemini client makes the tool_call_id of every call, and
+	// the Ollama client makes one for a call that Ollama returns without an
+	// id ("loomcall_" and 24 hex characters); a made id is not repeated. Every
+	// other tool_call_id is the provider's id, passed through unchecked, so
+	// it is as unique as the provider makes it. Two parallel calls to the
+	// same tool differ in this index on every provider, and in tool_call_id
+	// where the ids are unique. The index is still what orders the
+	// calls of a response, and what identifies a call whose id has not
+	// arrived yet (an OpenAI-compatible proxy can send arguments before the
+	// id). The agent's throttling keys on the same index, so events for
+	// one call never interleave with another's. A session stored before
+	// Gemini calls had their own ids holds the function name as the id of
+	// each of its Gemini calls. A bare activity pulse (no
 	// tool_call_id, no tool_name, 0 bytes) carries index 0 without being call
 	// 0; skip pulses.
 	ToolCallIndex int32 `protobuf:"varint,24,opt,name=tool_call_index,json=toolCallIndex,proto3" json:"tool_call_index,omitempty"`
@@ -1708,8 +1731,13 @@ type LLMCost struct {
 	CacheReadInputTokens int32 `protobuf:"varint,7,opt,name=cache_read_input_tokens,json=cacheReadInputTokens,proto3" json:"cache_read_input_tokens,omitempty"`
 	// Tokens written to prompt cache (billed at 1.25x input price for Anthropic).
 	CacheCreationInputTokens int32 `protobuf:"varint,8,opt,name=cache_creation_input_tokens,json=cacheCreationInputTokens,proto3" json:"cache_creation_input_tokens,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// True when cost_usd includes an estimate: at least one call in this usage
+	// had no gateway-reported cost and no published rate for its model, and was
+	// priced at the median rate of the same creator's models in the gateway
+	// catalog (vercel-ai-gateway). Clients show such a cost with an asterisk.
+	CostEstimated bool `protobuf:"varint,9,opt,name=cost_estimated,json=costEstimated,proto3" json:"cost_estimated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LLMCost) Reset() {
@@ -1796,6 +1824,13 @@ func (x *LLMCost) GetCacheCreationInputTokens() int32 {
 		return x.CacheCreationInputTokens
 	}
 	return 0
+}
+
+func (x *LLMCost) GetCostEstimated() bool {
+	if x != nil {
+		return x.CostEstimated
+	}
+	return false
 }
 
 // ContextState reports the agent's memory and context window state after a response.
@@ -4398,11 +4433,17 @@ type CompactSessionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// False when nothing older than keep_turns was left to compact.
 	Compacted bool `protobuf:"varint,1,opt,name=compacted,proto3" json:"compacted,omitempty"`
-	// Older tool results were replaced by re-fetchable stubs.
+	// Always false: a tool result is bounded as it arrives and is never
+	// replaced by a stub later.
+	//
+	// Deprecated: Marked as deprecated in loom/v1/loom.proto.
 	ToolResultsStubbed bool `protobuf:"varint,2,opt,name=tool_results_stubbed,json=toolResultsStubbed,proto3" json:"tool_results_stubbed,omitempty"`
 	// Older turns were folded into the running summary.
 	TurnsFolded bool `protobuf:"varint,3,opt,name=turns_folded,json=turnsFolded,proto3" json:"turns_folded,omitempty"`
-	// Newest turns left verbatim.
+	// Newest turns left verbatim. A long region is folded in chunks; when a
+	// later chunk cannot be summarized or saved, the earlier chunks stay folded
+	// and this counts every turn still verbatim, which can be more than
+	// keep_turns. The call still succeeds.
 	TurnsKept int32 `protobuf:"varint,4,opt,name=turns_kept,json=turnsKept,proto3" json:"turns_kept,omitempty"`
 	// Estimated context size before the compaction.
 	TokensBefore int64 `protobuf:"varint,5,opt,name=tokens_before,json=tokensBefore,proto3" json:"tokens_before,omitempty"`
@@ -4451,6 +4492,7 @@ func (x *CompactSessionResponse) GetCompacted() bool {
 	return false
 }
 
+// Deprecated: Marked as deprecated in loom/v1/loom.proto.
 func (x *CompactSessionResponse) GetToolResultsStubbed() bool {
 	if x != nil {
 		return x.ToolResultsStubbed
@@ -8610,8 +8652,14 @@ type ModelInfo struct {
 	IsReasoning bool `protobuf:"varint,10,opt,name=is_reasoning,json=isReasoning,proto3" json:"is_reasoning,omitempty"`
 	// Whether this model should appear in UI dropdowns (false = API-only or deprecated)
 	ShowInDropdown bool `protobuf:"varint,11,opt,name=show_in_dropdown,json=showInDropdown,proto3" json:"show_in_dropdown,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Cost per 1M prompt-cache read tokens (USD). 0 = not published; clients
+	// then derive it from the input rate with the vendor's multiplier.
+	CostPer_1MCacheReadUsd float64 `protobuf:"fixed64,12,opt,name=cost_per_1m_cache_read_usd,json=costPer1mCacheReadUsd,proto3" json:"cost_per_1m_cache_read_usd,omitempty"`
+	// Cost per 1M prompt-cache write tokens (USD). 0 = not published; clients
+	// then derive it from the input rate with the vendor's multiplier.
+	CostPer_1MCacheWriteUsd float64 `protobuf:"fixed64,13,opt,name=cost_per_1m_cache_write_usd,json=costPer1mCacheWriteUsd,proto3" json:"cost_per_1m_cache_write_usd,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *ModelInfo) Reset() {
@@ -8719,6 +8767,20 @@ func (x *ModelInfo) GetShowInDropdown() bool {
 		return x.ShowInDropdown
 	}
 	return false
+}
+
+func (x *ModelInfo) GetCostPer_1MCacheReadUsd() float64 {
+	if x != nil {
+		return x.CostPer_1MCacheReadUsd
+	}
+	return 0
+}
+
+func (x *ModelInfo) GetCostPer_1MCacheWriteUsd() float64 {
+	if x != nil {
+		return x.CostPer_1MCacheWriteUsd
+	}
+	return 0
 }
 
 // ToolPermissionRequest requests permission to execute a tool.
@@ -11776,7 +11838,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\bCostInfo\x12$\n" +
 	"\x0etotal_cost_usd\x18\x01 \x01(\x01R\ftotalCostUsd\x12+\n" +
 	"\bllm_cost\x18\x02 \x01(\v2\x10.loom.v1.LLMCostR\allmCost\x12(\n" +
-	"\x10backend_cost_usd\x18\x03 \x01(\x01R\x0ebackendCostUsd\"\xb7\x02\n" +
+	"\x10backend_cost_usd\x18\x03 \x01(\x01R\x0ebackendCostUsd\"\xde\x02\n" +
 	"\aLLMCost\x12!\n" +
 	"\ftotal_tokens\x18\x01 \x01(\x05R\vtotalTokens\x12!\n" +
 	"\finput_tokens\x18\x02 \x01(\x05R\vinputTokens\x12#\n" +
@@ -11785,7 +11847,8 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x05model\x18\x05 \x01(\tR\x05model\x12\x1a\n" +
 	"\bprovider\x18\x06 \x01(\tR\bprovider\x125\n" +
 	"\x17cache_read_input_tokens\x18\a \x01(\x05R\x14cacheReadInputTokens\x12=\n" +
-	"\x1bcache_creation_input_tokens\x18\b \x01(\x05R\x18cacheCreationInputTokens\"\xc8\x01\n" +
+	"\x1bcache_creation_input_tokens\x18\b \x01(\x05R\x18cacheCreationInputTokens\x12%\n" +
+	"\x0ecost_estimated\x18\t \x01(\bR\rcostEstimated\"\xc8\x01\n" +
 	"\fContextState\x12%\n" +
 	"\x0eactive_pattern\x18\x01 \x01(\tR\ractivePattern\x12.\n" +
 	"\x13context_tokens_used\x18\x02 \x01(\x03R\x11contextTokensUsed\x12,\n" +
@@ -11997,10 +12060,10 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
 	"\n" +
 	"keep_turns\x18\x02 \x01(\x05R\tkeepTurns\x12\x14\n" +
-	"\x05focus\x18\x03 \x01(\tR\x05focus\"\x9b\x02\n" +
+	"\x05focus\x18\x03 \x01(\tR\x05focus\"\x9f\x02\n" +
 	"\x16CompactSessionResponse\x12\x1c\n" +
-	"\tcompacted\x18\x01 \x01(\bR\tcompacted\x120\n" +
-	"\x14tool_results_stubbed\x18\x02 \x01(\bR\x12toolResultsStubbed\x12!\n" +
+	"\tcompacted\x18\x01 \x01(\bR\tcompacted\x124\n" +
+	"\x14tool_results_stubbed\x18\x02 \x01(\bB\x02\x18\x01R\x12toolResultsStubbed\x12!\n" +
 	"\fturns_folded\x18\x03 \x01(\bR\vturnsFolded\x12\x1d\n" +
 	"\n" +
 	"turns_kept\x18\x04 \x01(\x05R\tturnsKept\x12#\n" +
@@ -12335,7 +12398,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\bcost_usd\x18\x06 \x01(\x02R\acostUsd\x12\x16\n" +
 	"\x06winner\x18\a \x01(\tR\x06winner\x12\x1c\n" +
 	"\n" +
-	"ab_test_id\x18\b \x01(\tR\babTestId\"\x93\x03\n" +
+	"ab_test_id\x18\b \x01(\tR\babTestId\"\x8b\x04\n" +
 	"\tModelInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -12348,7 +12411,9 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x11max_output_tokens\x18\t \x01(\x05R\x0fmaxOutputTokens\x12!\n" +
 	"\fis_reasoning\x18\n" +
 	" \x01(\bR\visReasoning\x12(\n" +
-	"\x10show_in_dropdown\x18\v \x01(\bR\x0eshowInDropdown\"\xda\x01\n" +
+	"\x10show_in_dropdown\x18\v \x01(\bR\x0eshowInDropdown\x129\n" +
+	"\x1acost_per_1m_cache_read_usd\x18\f \x01(\x01R\x15costPer1mCacheReadUsd\x12;\n" +
+	"\x1bcost_per_1m_cache_write_usd\x18\r \x01(\x01R\x16costPer1mCacheWriteUsd\"\xda\x01\n" +
 	"\x15ToolPermissionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -12603,7 +12668,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\vtotal_users\x18\x04 \x01(\x05R\n" +
 	"totalUsers\x12$\n" +
 	"\x0etotal_cost_usd\x18\x05 \x01(\x01R\ftotalCostUsd\x12!\n" +
-	"\ftotal_tokens\x18\x06 \x01(\x03R\vtotalTokens*\xf2\x02\n" +
+	"\ftotal_tokens\x18\x06 \x01(\x03R\vtotalTokens*\x94\x03\n" +
 	"\x0eExecutionStage\x12\x1f\n" +
 	"\x1bEXECUTION_STAGE_UNSPECIFIED\x10\x00\x12%\n" +
 	"!EXECUTION_STAGE_PATTERN_SELECTION\x10\x01\x12$\n" +
@@ -12614,7 +12679,9 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x1fEXECUTION_STAGE_GUARDRAIL_CHECK\x10\x05\x12#\n" +
 	"\x1fEXECUTION_STAGE_SELF_CORRECTION\x10\x06\x12\x1d\n" +
 	"\x19EXECUTION_STAGE_COMPLETED\x10\a\x12\x1a\n" +
-	"\x16EXECUTION_STAGE_FAILED\x10\b*\x8a\x01\n" +
+	"\x16EXECUTION_STAGE_FAILED\x10\b\x12 \n" +
+	"\x1cEXECUTION_STAGE_CONTEXT_FOLD\x10\n" +
+	"*\x8a\x01\n" +
 	"\x0fStorageLocation\x12 \n" +
 	"\x1cSTORAGE_LOCATION_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17STORAGE_LOCATION_MEMORY\x10\x01\x12\x19\n" +

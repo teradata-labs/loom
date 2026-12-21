@@ -18,7 +18,7 @@ turned up defects in golua that an embedder cannot work around safely from outsi
 Upstream status (checked 2026-11-16): arnodel/golua merged #130, #131, #132, #134, #135,
 #136 and #138 on 2026-10-11 and released them in v0.4.0. It merged #236, #237 and #238
 on 2026-11-11 and 2026-11-12; no release has them yet (the latest is v0.4.1, 2026-11-05).
-#133 (`Interrupt`) is still open. The four loom-only changes are not yet proposed. This copy is still based on
+#133 (`Interrupt`) is still open. The five loom-only changes are not yet proposed. This copy is still based on
 v0.3.0; once upstream has released every change, it can be replaced by the module again.
 
 | Change | Upstream PR | Files |
@@ -38,6 +38,7 @@ v0.3.0; once upstream has released every change, it can be replaced by the modul
 | `string.rep(s, n, sep)` with `s` and `sep` both empty has a result of size 0, so the memory charge saw nothing, and it then looped n times in Go with no CPU charge and no `Interrupt` poll: `string.rep("", 2^62, "")` did not return within 3 s against a 300 ms wall or a cancel at 100 ms, and would run for centuries. It now returns `""` at once, as reference Lua does | [#237](https://github.com/arnodel/golua/pull/237), merged 2026-11-12, not yet released | `lib/stringlib/stringlib.go` |
 | Expanding a named vararg table (`...` after `function f(... xs)`) whose `n` is larger than its array part built `n` values with `make` and `n` reads, uncharged, and a script controls `n` up to 2^30 - 1. With a 32 MiB budget and `xs.n = 1 << 24`, passing `...` to a call grew the heap by 384 MiB before the memory limit fired, and `{...}` ran to completion. The expansion now charges `n` values of memory and `n` CPU before it allocates | [#238](https://github.com/arnodel/golua/pull/238), merged 2026-11-11, not yet released | `runtime/varargtable.go`, `runtime/luacont.go` |
 | Hexadecimal integer strings (`tonumber("0x…")`, string-to-number coercion) parsed only their last 16 digits, so a bad digit further left was ignored: `tonumber("0xg0000000000000000")` returned 0 where reference Lua returns nil. The digits are now accumulated in a `uint64` that wraps, as the Lua manual specifies (§3.1) and as `l_str2int` does, and every digit is checked. A second sign after a leading `+` (`"+-10"`, `"++10"`) was accepted by `strconv` and is now rejected, as in reference Lua, and so is an underscore, which `strconv.ParseFloat` accepted between digits (`"1_0.5"` was 10.5). CodeQL (`go/incorrect-integer-conversion`) reported the `strconv.ParseUint` narrowing; the array part's three `uintptr(i)` length updates it also reported were already bounded by the slice length and now carry a `math.MaxInt` check next to the conversion | not yet proposed; loom-only until it is in the fork | `runtime/numconv.go`, `runtime/hashtable.go` |
+| `Parser.Stat` ended with a `return nil, nil` after a `switch` whose every case returns. `go vet` reports it as unreachable code, and fails on it whenever the package is vetted with no cached result. The statement is removed; behaviour is unchanged | not yet proposed; loom-only until it is in the fork | `parsing/parser.go` |
 
 Every modified file starts with a "Modified for loom" notice. No other file differs
 from upstream except for the rewritten import paths.
