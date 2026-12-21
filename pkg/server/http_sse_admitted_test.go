@@ -15,9 +15,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -406,4 +409,82 @@ func TestHandleApps_InterceptorSeesRequestMessage(t *testing.T) {
 	get, ok := reqs[1].(*loomv1.GetUIAppRequest)
 	require.True(t, ok, "got %T", reqs[1])
 	assert.Equal(t, "data-chart", get.GetName())
+}
+
+// uploadRecorder is a LoomService that accepts UploadArtifact and records
+// the size of the content it received.
+type uploadRecorder struct {
+	loomv1.UnimplementedLoomServiceServer
+	received atomic.Int64
+}
+
+func (u *uploadRecorder) UploadArtifact(_ context.Context, req *loomv1.UploadArtifactRequest) (*loomv1.UploadArtifactResponse, error) {
+	u.received.Store(int64(len(req.GetContent())))
+	return &loomv1.UploadArtifactResponse{}, nil
+}
+
+// The request-body limit does not refuse over HTTP what the gRPC server
+// accepts. A bytes field is base64 in JSON, so an upload whose message is
+// just under the gRPC limit is a JSON body a third larger: it reaches the
+// service. An upload whose message is over the gRPC limit, in a body under
+// the HTTP limit, is refused by the gRPC server, not by the HTTP door.
+func TestHandler_RequestBodyLimitAdmitsWhatGRPCAccepts(t *testing.T) {
+	svc := &uploadRecorder{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	grpcServer := grpc.NewServer()
+	loomv1.RegisterLoomServiceServer(grpcServer, svc)
+	go func() { _ = grpcServer.Serve(lis) }()
+	t.Cleanup(grpcServer.Stop)
+
+	h := NewHTTPServer(nil, "", lis.Addr().String(), zaptest.NewLogger(t))
+	handler, err := h.Handler(t.Context())
+	require.NoError(t, err)
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+
+	upload := func(t *testing.T, contentBytes int) (int, string, int) {
+		t.Helper()
+		content := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xAB}, contentBytes))
+		body := `{"name":"f.bin","content":"` + content + `"}`
+		resp, err := http.Post(ts.URL+"/v1/artifacts", "application/json", strings.NewReader(body))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp.StatusCode, readBody(t, resp), len(body)
+	}
+
+	t.Run("message just under the gRPC limit", func(t *testing.T) {
+		const contentBytes = grpcMaxReceiveBytes - 1024
+		status, body, bodyBytes := upload(t, contentBytes)
+		require.Greater(t, bodyBytes, grpcMaxReceiveBytes, "the JSON body is larger than the gRPC limit")
+		require.Less(t, bodyBytes, maxRequestBodyBytes)
+		assert.Equal(t, http.StatusOK, status, body)
+		assert.EqualValues(t, contentBytes, svc.received.Load())
+	})
+
+	t.Run("message over the gRPC limit, body under the HTTP limit", func(t *testing.T) {
+		svc.received.Store(0)
+		status, body, bodyBytes := upload(t, grpcMaxReceiveBytes+1024)
+		require.Less(t, bodyBytes, maxRequestBodyBytes)
+		assert.Equal(t, http.StatusTooManyRequests, status, body) // the gateway's status for ResourceExhausted
+		assert.Contains(t, body, "received message larger than max")
+		assert.Zero(t, svc.received.Load())
+	})
+}
+
+// A response writer that cannot flush cannot carry SSE: the handler answers
+// 500 before it runs anything.
+func TestStreamWeaveSSE_WriterThatCannotFlush(t *testing.T) {
+	ran := false
+	h := NewHTTPServer(nil, "", "", zaptest.NewLogger(t))
+	h.SetStreamInterceptors(func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
+		ran = true
+		return nil
+	})
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/weave:stream", strings.NewReader(`{"query":"hi"}`))
+	h.handleStreamWeaveSSE(struct{ http.ResponseWriter }{rr}, req)
+
+	assert.Equal(t, http.StatusInternalServerError, rr.Code)
+	assert.False(t, ran)
 }

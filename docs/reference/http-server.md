@@ -100,7 +100,9 @@ This applies to the TUI: its `/apps` command lists the apps over gRPC, with the 
 
 **Added in**: Unreleased (after v1.4.0). Earlier versions read a request body of any size.
 
-The server reads at most 4 MiB (4,194,304 bytes) of a request body on every route. That is the size the gRPC server accepts for one message. A larger body is refused: `/v1/weave:stream` answers `413 Request Entity Too Large` and starts no stream; a gateway route answers `400 Bad Request` (`request body too large`) without calling the gRPC server. The limit is not configurable.
+The server reads at most 8 MiB (8,388,608 bytes) of a request body on every route. A larger body is refused: `/v1/weave:stream` answers `413 Request Entity Too Large` and starts no stream; a gateway route answers `400 Bad Request` (`request body too large`) without calling the gRPC server. The limit is not configurable.
+
+The limit is twice the 4 MiB the gRPC server accepts for one message. A JSON body is larger than the message it encodes: a `bytes` field, such as the `content` of `POST /v1/artifacts`, is base64 in JSON, four thirds of its size. So a request under the gRPC limit is under this one, and an upload of up to about 4 MiB of content works over HTTP as it does over gRPC. A gateway request whose body is under 8 MiB and whose message is over 4 MiB is refused by the gRPC server: `429 Too Many Requests` (`received message larger than max`), as before.
 
 `/v1/weave:stream` reads its body only after the request is admitted, so a request without the credentials the server requires is refused without its body being read.
 

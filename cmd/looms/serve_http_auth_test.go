@@ -17,9 +17,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -175,4 +179,47 @@ func TestServeInterceptors_GRPCServerOptionsCarryTheChain(t *testing.T) {
 	require.NoError(t, err)
 	_, err = stream.Recv()
 	assert.Equal(t, codes.Unauthenticated, status.Code(err), "stream, no token: %v", err)
+}
+
+// looms serve builds its HTTP server in one place, newServeHTTPServer, which
+// installs the interceptor chain. A second construction site would serve
+// SSE StreamWeave and /apps without the chain while every behavior test
+// above stayed green, so this test reads the package's source: no function
+// other than newServeHTTPServer calls a server.NewHTTPServer* constructor.
+func TestServeHTTPServer_OneConstructionSite(t *testing.T) {
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool {
+		return !strings.HasSuffix(fi.Name(), "_test.go")
+	}, parser.SkipObjectResolution)
+	require.NoError(t, err)
+
+	sites := map[string][]string{} // enclosing function -> positions
+	for _, pkg := range pkgs {
+		for _, file := range pkg.Files {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					if x, ok := sel.X.(*ast.Ident); ok && x.Name == "server" && strings.HasPrefix(sel.Sel.Name, "NewHTTPServer") {
+						sites[fn.Name.Name] = append(sites[fn.Name.Name], fset.Position(call.Pos()).String())
+					}
+					return true
+				})
+			}
+		}
+	}
+
+	require.Len(t, sites["newServeHTTPServer"], 1, "newServeHTTPServer builds the HTTP server")
+	delete(sites, "newServeHTTPServer")
+	assert.Empty(t, sites, "the HTTP server is built outside newServeHTTPServer, without the interceptor chain")
 }

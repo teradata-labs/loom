@@ -192,12 +192,20 @@ func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 	h.appHTMLProvider = p
 }
 
-// maxRequestBodyBytes bounds the body of every HTTP request. It is the size
-// the gRPC server accepts for one message (grpc-go's default receive limit,
-// which looms serve does not raise), so the HTTP door reads no more of a
-// request than the gRPC door would take. The limit applies before any
-// handler runs: a body is never read past it, with or without credentials.
-const maxRequestBodyBytes = 4 << 20
+// grpcMaxReceiveBytes is the size of one message the gRPC server accepts:
+// grpc-go's default receive limit, which looms serve does not raise.
+const grpcMaxReceiveBytes = 4 << 20
+
+// maxRequestBodyBytes bounds the body of every HTTP request: twice the size
+// of a message the gRPC server accepts. A JSON body is larger than the
+// message it encodes (a bytes field, such as an uploaded artifact, is base64:
+// four thirds of its size, plus the JSON around it), so the bound must sit
+// above the gRPC limit or the HTTP door would refuse requests the gRPC door
+// takes. Twice leaves room for that; the gRPC server still refuses a gateway
+// request whose message is over its own limit. The bound applies before any
+// handler runs: no more than this is read from a body, with or without
+// credentials.
+const maxRequestBodyBytes = 2 * grpcMaxReceiveBytes
 
 // Handler builds the handler the server serves: the in-process routes, the
 // grpc-gateway routes behind them, CORS, and the request-body limit. Start
@@ -477,11 +485,19 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 	// The context carries the client-asserted slot origin
 	// (X-Loom-Slot-Origin) as incoming gRPC metadata so interactive HTTP
 	// turns bypass door admission exactly like interactive gRPC turns.
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		// SSE needs to flush each event. Every net/http response writer can;
+		// a middleware that wraps the writer without Flush cannot.
+		h.logger.Error("SSE is not possible: the response writer cannot flush", zap.String("path", r.URL.Path))
+		http.Error(w, "Streaming is not supported", http.StatusInternalServerError)
+		return
+	}
 	stream := &sseStreamWrapper{
 		ctx:     withHTTPSlotOrigin(ctx, r),
 		body:    r.Body,
 		writer:  w,
-		flusher: w.(http.Flusher),
+		flusher: flusher,
 		logger:  h.logger,
 	}
 
