@@ -84,3 +84,15 @@ variable that reaches the sink**, not on a value derived from it.
 - **Permissive TrustManager in `internal/supabaseauth/management_test.go`**: test-only client talking to a local `httptest` loopback server.
 - **Path Traversal ×14 in `cmd/looms/cmd_serve.go`, `cmd/loom-mcp`, `cmd/workflow-viz`, `cmd/loom-bench-harness`, and the longmemeval eval scripts**: every flagged path is a CLI flag, positional argument, or operator-authored config — standard "operator picks the file" cases with no network attack surface.
 - **postMessage validation in `conversation-viewer.html`, `explain-plan-visualizer.html`, `data-quality-dashboard.html`**: all three already implement TOFU origin pinning plus JSON-RPC 2.0 shape validation. The host origin is unknowable at build time under the `ui://` MCP Apps scheme, so `'*'` is used only for the initial handshake before locking.
+
+## govulncheck, code scanning and Dependabot (2026-12-21)
+
+A pass over every open security finding on `main` at `80bb1042`: code scanning, Dependabot, secret scanning, repository security advisories, `govulncheck` and `gosec`.
+
+| Finding | Where | Status |
+|---|---|---|
+| 18 advisories with a call path, all in the Go standard library; two also in `golang.org/x/net` v0.62.0 (GO-2026-7051, -7052) | `go.mod` (`go 1.26.7`) | **Fixed**: `go 1.26.12` and `golang.org/x/net` v0.64.0. `govulncheck -tags fts5 ./...` then reports no vulnerability with a call path. Closes #457; the excelize part of #457 was fixed earlier by v2.11.1. |
+| `gosec` (local build, `-exclude-dir=gen -exclude-dir=third_party`) | whole tree | 0 issues, 301 `#nosec` annotations. |
+| Secret scanning | repository | No open alert. |
+
+`govulncheck` is not part of `just check` or of CI. It needs network access to `vuln.go.dev`; run `govulncheck -tags fts5 ./...` by hand after a Go release or a dependency bump.

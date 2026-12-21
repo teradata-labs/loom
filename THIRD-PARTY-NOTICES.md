@@ -150,10 +150,10 @@ graph — test-only and build-time modules are not distributed and are excluded.
 | `go.uber.org/zap` | `v1.28.0` |
 | `go.yaml.in/yaml/v3` | `v3.0.5` |
 | `go.yaml.in/yaml/v4` | `v4.0.0-rc.2` |
-| `golang.org/x/crypto` | `v0.59.0` |
+| `golang.org/x/crypto` | `v0.60.0` |
 | `golang.org/x/image` | `v0.45.0` |
 | `golang.org/x/mod` | `v0.43.0` |
-| `golang.org/x/net` | `v0.62.0` |
+| `golang.org/x/net` | `v0.64.0` |
 | `golang.org/x/sync` | `v0.25.0` |
 | `golang.org/x/sys` | `v0.50.0` |
 | `golang.org/x/term` | `v0.48.0` |
