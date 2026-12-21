@@ -1548,6 +1548,54 @@ func buildServerAuthConfig(config *Config, logger *zap.Logger) server.AuthConfig
 	}
 }
 
+// serveInterceptors is the interceptor chain of looms serve: what decides
+// whether a call is admitted and which user it runs as. The gRPC server and
+// the HTTP server's in-process routes (SSE StreamWeave, /apps) both take it
+// from here, so no door is served with a different chain, or with none.
+type serveInterceptors struct {
+	unary  []grpc.UnaryServerInterceptor
+	stream []grpc.StreamServerInterceptor
+}
+
+// buildServeInterceptors builds the chain from the server configuration. When
+// Supabase-JWT auth is enabled the authenticator runs first and establishes
+// the user identity from the token's subject; the user-ID interceptor then
+// defers to that identity (see extractUserID in pkg/server). When auth is
+// disabled, only the user-ID interceptor runs.
+func buildServeInterceptors(ctx context.Context, config *Config, userIDCfg server.UserIDConfig, logger *zap.Logger) (serveInterceptors, error) {
+	var chain serveInterceptors
+	if config.Server.Auth.Enabled {
+		authr, err := server.NewAuthenticator(ctx, buildServerAuthConfig(config, logger))
+		if err != nil {
+			return serveInterceptors{}, err
+		}
+		chain.unary = append(chain.unary, authr.UnaryServerInterceptor())
+		chain.stream = append(chain.stream, authr.StreamServerInterceptor())
+	}
+	chain.unary = append(chain.unary, server.UserIDUnaryInterceptor(userIDCfg))
+	chain.stream = append(chain.stream, server.UserIDStreamInterceptor(userIDCfg))
+	return chain, nil
+}
+
+// grpcServerOptions returns the chain as gRPC server options.
+func (c serveInterceptors) grpcServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(c.unary...),
+		grpc.ChainStreamInterceptor(c.stream...),
+	}
+}
+
+// newServeHTTPServer builds the HTTP server of looms serve with the chain
+// installed. The SSE StreamWeave endpoint and the /apps routes are served
+// in-process, not through the gRPC server, so they run the chain themselves;
+// an HTTP server built without it would serve them to anyone.
+func newServeHTTPServer(svc *server.MultiAgentServer, httpAddr, grpcAddr string, logger *zap.Logger, cors server.CORSConfig, chain serveInterceptors) *server.HTTPServer {
+	httpSrv := server.NewHTTPServerWithCORS(svc, httpAddr, grpcAddr, logger, cors)
+	httpSrv.SetStreamInterceptors(chain.stream...)
+	httpSrv.SetUnaryInterceptors(chain.unary...)
+	return httpSrv
+}
+
 func runServe(cmd *cobra.Command, args []string) {
 	// Validate configuration
 	if err := config.Validate(); err != nil {
@@ -2808,34 +2856,23 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Warn("SQLite backend does not support user ID requirement; require_user_id ignored")
 	}
 
-	// Build the interceptor chain. When Supabase-JWT auth is enabled it runs
-	// first and establishes the user identity from the token's subject; the
-	// legacy user-id interceptor then defers to that identity (see extractUserID).
-	// When auth is disabled, only the legacy interceptor runs (unchanged behavior).
-	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 2)
-	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
+	// One interceptor chain for the gRPC server and for the routes the HTTP
+	// server serves in-process (see serveInterceptors).
+	interceptors, err := buildServeInterceptors(context.Background(), config, userIDCfg, logger)
+	if err != nil {
+		logger.Fatal("failed to initialize Supabase-JWT authenticator", zap.Error(err))
+	}
 	if config.Server.Auth.Enabled {
-		authr, err := server.NewAuthenticator(context.Background(), buildServerAuthConfig(config, logger))
-		if err != nil {
-			logger.Fatal("failed to initialize Supabase-JWT authenticator", zap.Error(err))
-		}
-		unaryInterceptors = append(unaryInterceptors, authr.UnaryServerInterceptor())
-		streamInterceptors = append(streamInterceptors, authr.StreamServerInterceptor())
 		logger.Info("Supabase-JWT authentication enabled",
 			zap.String("mode", config.Server.Auth.Mode),
 			zap.Bool("hs256", config.Server.Auth.Supabase.JWTSecret != ""),
 			zap.Bool("jwks", config.Server.Auth.Supabase.JWKSURL != ""),
 		)
 	}
-	unaryInterceptors = append(unaryInterceptors, server.UserIDUnaryInterceptor(userIDCfg))
-	streamInterceptors = append(streamInterceptors, server.UserIDStreamInterceptor(userIDCfg))
 
 	// Create gRPC server with optional TLS and the interceptor chain.
 	var grpcServer *grpc.Server
-	serverOpts := []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(unaryInterceptors...),
-		grpc.ChainStreamInterceptor(streamInterceptors...),
-	}
+	serverOpts := interceptors.grpcServerOptions()
 	if tlsManager != nil {
 		creds := credentials.NewTLS(tlsManager.TLSConfig())
 		serverOpts = append(serverOpts, grpc.Creds(creds))
@@ -4062,12 +4099,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			}
 		}
 
-		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
-		// The SSE StreamWeave endpoint and the /apps routes are served
-		// in-process, not through the gRPC server, so they run the same
-		// interceptors (authentication, user identity) themselves.
-		httpSrv.SetStreamInterceptors(streamInterceptors...)
-		httpSrv.SetUnaryInterceptors(unaryInterceptors...)
+		httpSrv = newServeHTTPServer(loomService, httpAddr, addr, logger, corsConfig, interceptors)
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
