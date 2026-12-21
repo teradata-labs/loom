@@ -75,6 +75,22 @@ The response includes `sessions` for the current page and `total_count`: the num
 
 The `/apps/` endpoint serves the HTML UI for Loom apps. Requests to `/apps` (without trailing slash) are redirected to `/apps/`.
 
+**Changed in**: Unreleased (after v1.4.0). Earlier versions served `/apps/` and `/apps/<name>` to any caller.
+
+`/apps/` and `/apps/<name>` are served in-process, so `looms serve` runs the gRPC unary interceptors on them itself, as it does for the `ListUIApps` and `GetUIApp` RPCs:
+
+| Server setting | `/apps/` and `/apps/<name>` |
+|----------------|------------------------------|
+| `server.auth.enabled: true` | `401 Unauthorized` without a valid `Authorization: Bearer <jwt>` header. A request that is not admitted gets `401` whatever the app name, so it cannot tell a valid name from an invalid or unknown one. |
+| Auth disabled, PostgreSQL storage with `storage.postgres.require_user_id: true` | `401 Unauthorized` without a `Grpc-Metadata-X-User-Id` header. |
+| Auth disabled otherwise | Open, as before. |
+
+A browser does not add an `Authorization` header when it navigates to a page. With auth enabled, open an app page through a proxy that adds the header, or fetch the HTML with a script that sends it. There is no cookie or query-parameter sign-in for `/apps/`.
+
+### Routes that are not authenticated
+
+`/health`, `/swagger-ui`, `/openapi.json` and the redirect from `/apps` to `/apps/` serve fixed content and never require credentials. Every other route requires what the gRPC server requires.
+
 ## CORS Configuration
 
 ### Development (Default)

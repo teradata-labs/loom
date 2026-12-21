@@ -94,6 +94,59 @@ func TestStreamWeaveSSE_IdentityMatchesGateway(t *testing.T) {
 	}
 }
 
+// With the chain looms serve installs when server.auth.enabled is true (the
+// JWT authenticator, then the user-ID interceptor), an SSE request without a
+// valid bearer token gets 401 and never reaches StreamWeave; a valid token is
+// admitted and the turn runs as the token's subject, whatever user the client
+// asserts in a Grpc-Metadata-X-User-Id header. The server has no gRPC service
+// attached, so a call that reached StreamWeave would fail the test; the last
+// interceptor records the identity and stops the admitted call.
+func TestStreamWeaveSSE_AuthEnabledChain(t *testing.T) {
+	secret := []byte("sse-test-secret")
+	valid := mintHS256(t, secret, validClaims())
+
+	tests := []struct {
+		name       string
+		headers    map[string]string
+		wantStatus int
+		wantUser   string // empty: the call must not get past the authenticator
+	}{
+		{"no credentials", nil, http.StatusUnauthorized, ""},
+		{"user id header without a token", map[string]string{"Grpc-Metadata-X-User-Id": "alice"}, http.StatusUnauthorized, ""},
+		{"token signed with another key", map[string]string{
+			"Authorization": "Bearer " + mintHS256(t, []byte("other-secret"), validClaims()),
+		}, http.StatusUnauthorized, ""},
+		{"malformed token", map[string]string{"Authorization": "Bearer not-a-jwt"}, http.StatusUnauthorized, ""},
+		{"valid token", map[string]string{"Authorization": "Bearer " + valid}, http.StatusForbidden, "user-123"},
+		{"valid token and a different user id header", map[string]string{
+			"Authorization":           "Bearer " + valid,
+			"Grpc-Metadata-X-User-Id": "alice",
+		}, http.StatusForbidden, "user-123"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			admitted := false
+			var got string
+			h := NewHTTPServer(nil, "", "", zaptest.NewLogger(t))
+			h.SetStreamInterceptors(
+				testHS256Authenticator(t, secret).StreamServerInterceptor(),
+				UserIDStreamInterceptor(UserIDConfig{DefaultUserID: "default-user"}),
+				func(_ any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
+					admitted = true
+					got = postgres.UserIDFromContext(ss.Context())
+					return status.Error(codes.PermissionDenied, "stop before the agent runs")
+				},
+			)
+
+			resp := postSSE(t, h, tt.headers)
+			assert.Equal(t, tt.wantStatus, resp.StatusCode)
+			assert.NotEqual(t, "text/event-stream", resp.Header.Get("Content-Type"))
+			assert.Equal(t, tt.wantUser != "", admitted)
+			assert.Equal(t, tt.wantUser, got)
+		})
+	}
+}
+
 // The chain runs interceptors first-outermost, like grpc.ChainStreamInterceptor,
 // and is nil when there are none (embedders and tests that configure none get
 // the previous behavior).

@@ -79,6 +79,12 @@ type HTTPServer struct {
 	// in-process rather than over gRPC, so it runs the chain itself. Nil
 	// means no interceptors (embedders and tests that configure none).
 	streamInterceptor grpc.StreamServerInterceptor
+
+	// unaryInterceptor is the gRPC server's unary-interceptor chain. The
+	// /apps routes read the app registry in-process rather than over gRPC,
+	// so they run the chain themselves before serving anything. Nil means
+	// no interceptors.
+	unaryInterceptor grpc.UnaryServerInterceptor
 }
 
 // NewHTTPServer creates an HTTP server that proxies to gRPC
@@ -153,6 +159,32 @@ func chainStreamInterceptors(interceptors []grpc.StreamServerInterceptor) grpc.S
 	}
 }
 
+// SetUnaryInterceptors installs the gRPC server's unary interceptors, in the
+// order the gRPC server chains them, so the /apps routes are authenticated
+// exactly like the ListUIApps and GetUIApp RPCs they stand in for. Must be
+// called before Start(); not safe for concurrent use.
+func (h *HTTPServer) SetUnaryInterceptors(interceptors ...grpc.UnaryServerInterceptor) {
+	h.unaryInterceptor = chainUnaryInterceptors(interceptors)
+}
+
+// chainUnaryInterceptors composes interceptors so the first is outermost,
+// matching grpc.ChainUnaryInterceptor. Returns nil for an empty list.
+func chainUnaryInterceptors(interceptors []grpc.UnaryServerInterceptor) grpc.UnaryServerInterceptor {
+	if len(interceptors) == 0 {
+		return nil
+	}
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		next := handler
+		for i := len(interceptors) - 1; i >= 0; i-- {
+			interceptor, inner := interceptors[i], next
+			next = func(ctx context.Context, req any) (any, error) {
+				return interceptor(ctx, req, info, inner)
+			}
+		}
+		return next(ctx, req)
+	}
+}
+
 // SetAppHTMLProvider sets the provider used to serve UI apps over HTTP.
 // Must be called before Start(); not safe for concurrent use.
 func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
@@ -171,7 +203,12 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to register gateway: %w", err)
 	}
 
-	// Create root mux with custom handlers
+	// Create root mux with custom handlers. A handler registered here does
+	// not pass through the gRPC server, so no interceptor runs for it: one
+	// that reads or runs anything a caller must be allowed to reach has to
+	// run the interceptor chain itself, as the SSE and /apps handlers do.
+	// /health, /swagger-ui and /openapi.json serve fixed content and are
+	// open by design.
 	rootMux := http.NewServeMux()
 
 	// Health check
@@ -612,7 +649,15 @@ func (h *HTTPServer) handleApps(w http.ResponseWriter, r *http.Request) {
 	// "/apps/" -> index, "/apps/data-chart" -> individual app
 	name := strings.TrimPrefix(r.URL.Path, "/apps/")
 	if name == "" {
-		h.handleAppsIndex(w, r)
+		if h.admitUnary(w, r, listUIAppsFullMethod) {
+			h.handleAppsIndex(w, r)
+		}
+		return
+	}
+
+	// Admission comes before the name check, so a caller who is not admitted
+	// learns nothing from the difference between 400 and 404.
+	if !h.admitUnary(w, r, getUIAppFullMethod) {
 		return
 	}
 
@@ -622,6 +667,38 @@ func (h *HTTPServer) handleApps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.handleAppHTML(w, r, name)
+}
+
+// The /apps routes serve what these RPCs serve, so interceptors see them
+// under the RPCs' names.
+const (
+	listUIAppsFullMethod = "/loom.v1.LoomService/ListUIApps"
+	getUIAppFullMethod   = "/loom.v1.LoomService/GetUIApp"
+)
+
+// admitUnary runs the unary interceptor chain for a request that a custom
+// handler serves in-process, with HTTP headers mapped to gRPC metadata by the
+// gateway's rules. It reports whether the request was admitted; when it was
+// not, it has written the HTTP error (401 for a missing or invalid bearer
+// token when auth is enabled) and the caller must write nothing more. With
+// no interceptors installed every request is admitted.
+func (h *HTTPServer) admitUnary(w http.ResponseWriter, r *http.Request, fullMethod string) bool {
+	if h.unaryInterceptor == nil {
+		return true
+	}
+	ctx, err := runtime.AnnotateIncomingContext(r.Context(), h.gatewayMux, r, fullMethod)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Invalid request: %v", err), http.StatusBadRequest)
+		return false
+	}
+	_, err = h.unaryInterceptor(ctx, nil, &grpc.UnaryServerInfo{Server: h.grpcServer, FullMethod: fullMethod},
+		func(context.Context, any) (any, error) { return nil, nil })
+	if err != nil {
+		st, _ := status.FromError(err)
+		http.Error(w, st.Message(), runtime.HTTPStatusFromCode(st.Code()))
+		return false
+	}
+	return true
 }
 
 // isValidAppName returns true if the name contains only safe characters

@@ -4063,9 +4063,11 @@ func runServe(cmd *cobra.Command, args []string) {
 		}
 
 		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
-		// The SSE StreamWeave endpoint calls the service in-process, so it runs
-		// the same stream interceptors (authentication, user identity) itself.
+		// The SSE StreamWeave endpoint and the /apps routes are served
+		// in-process, not through the gRPC server, so they run the same
+		// interceptors (authentication, user identity) themselves.
 		httpSrv.SetStreamInterceptors(streamInterceptors...)
+		httpSrv.SetUnaryInterceptors(unaryInterceptors...)
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
