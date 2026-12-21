@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -191,8 +192,20 @@ func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 	h.appHTMLProvider = p
 }
 
-// Start starts the HTTP server
-func (h *HTTPServer) Start(ctx context.Context) error {
+// maxRequestBodyBytes bounds the body of every HTTP request. It is the size
+// the gRPC server accepts for one message (grpc-go's default receive limit,
+// which looms serve does not raise), so the HTTP door reads no more of a
+// request than the gRPC door would take. The limit applies before any
+// handler runs: a body is never read past it, with or without credentials.
+const maxRequestBodyBytes = 4 << 20
+
+// Handler builds the handler the server serves: the in-process routes, the
+// grpc-gateway routes behind them, CORS, and the request-body limit. Start
+// calls it; a test or an embedder that serves the routes itself calls it
+// instead of Start. It registers the gateway routes on the server's gateway
+// mux, so call it once per server. ctx bounds the gateway's connection to the
+// gRPC server.
+func (h *HTTPServer) Handler(ctx context.Context) (http.Handler, error) {
 	// gRPC-gateway mux (built in the constructor; shared with the SSE handler)
 	mux := h.gatewayMux
 
@@ -200,7 +213,7 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	err := loomv1.RegisterLoomServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts)
 	if err != nil {
-		return fmt.Errorf("failed to register gateway: %w", err)
+		return nil, fmt.Errorf("failed to register gateway: %w", err)
 	}
 
 	// Create root mux with custom handlers. A handler registered here does
@@ -242,6 +255,15 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 		handler = h.corsMiddleware(rootMux)
 	}
 
+	return http.MaxBytesHandler(handler, maxRequestBodyBytes), nil
+}
+
+// Start starts the HTTP server
+func (h *HTTPServer) Start(ctx context.Context) error {
+	handler, err := h.Handler(ctx)
+	if err != nil {
+		return err
+	}
 	h.httpServer.Handler = handler
 
 	// Start server
@@ -409,23 +431,25 @@ func (h *HTTPServer) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 // the gateway see it.
 const streamWeaveFullMethod = "/loom.v1.LoomService/StreamWeave"
 
-// handleStreamWeaveSSE handles SSE streaming for /v1/weave:stream
+// handleStreamWeaveSSE handles SSE streaming for /v1/weave:stream.
+//
+// It serves StreamWeave in-process, in the shape of the gRPC handler that
+// protoc generates for the RPC: the interceptor chain runs first, the request
+// message is then read from the stream (RecvMsg), and the service is called
+// with the stream the chain handed over. An interceptor therefore sees the
+// same call on this door as on the gRPC door: the same method name and
+// metadata, the request through RecvMsg, every event through SendMsg. The
+// body is not read, and nothing is written, until the chain admits the call.
 func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Parse request body
-	var req loomv1.WeaveRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid request: %v", err), http.StatusBadRequest)
-		return
-	}
-
 	// Map HTTP headers to incoming gRPC metadata the way the gateway does
-	// (Authorization, Grpc-Metadata-* headers), so the interceptors below
-	// resolve identity from the same inputs as every other HTTP route.
+	// (Authorization, Grpc-Metadata-* headers, Grpc-Timeout as the call's
+	// deadline), so the interceptors below resolve identity from the same
+	// inputs as every other HTTP route.
 	ctx, err := runtime.AnnotateIncomingContext(r.Context(), h.gatewayMux, r, streamWeaveFullMethod,
 		runtime.WithHTTPPathPattern("/v1/weave:stream"))
 	if err != nil {
@@ -438,16 +462,22 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 	// turns bypass door admission exactly like interactive gRPC turns.
 	stream := &sseStreamWrapper{
 		ctx:     withHTTPSlotOrigin(ctx, r),
+		body:    r.Body,
 		writer:  w,
 		flusher: w.(http.Flusher),
 		logger:  h.logger,
 	}
 
-	// SSE headers are written only once the interceptors admit the call, so
-	// an authentication failure is a plain HTTP error status, not a stream.
+	// SSE headers are written only once the interceptors admit the call and
+	// the request decodes, so a refusal is a plain HTTP error status, not a
+	// stream.
 	started := false
 	run := func(_ any, ss grpc.ServerStream) error {
-		stream.ctx = ss.Context()
+		req := new(loomv1.WeaveRequest)
+		if err := ss.RecvMsg(req); err != nil {
+			return err
+		}
+
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
@@ -463,6 +493,7 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 		// surfaces to the browser as a client-cancelled request and an empty
 		// response even though the agent was still working. A ~15s heartbeat
 		// keeps bytes flowing so those idle timeouts don't trigger.
+		callCtx := ss.Context()
 		heartbeatDone := make(chan struct{})
 		var heartbeatWg sync.WaitGroup
 		heartbeatWg.Add(1)
@@ -472,7 +503,7 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 			defer ticker.Stop()
 			for {
 				select {
-				case <-stream.ctx.Done():
+				case <-callCtx.Done():
 					return
 				case <-heartbeatDone:
 					return
@@ -491,7 +522,10 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 			heartbeatWg.Wait()
 		}()
 
-		return h.grpcServer.StreamWeave(&req, stream)
+		// ss is the stream as the interceptors left it: its context carries
+		// the identity they resolved, and its SendMsg is theirs.
+		return h.grpcServer.StreamWeave(req,
+			&grpc.GenericServerStream[loomv1.WeaveRequest, loomv1.WeaveProgress]{ServerStream: ss})
 	}
 
 	if h.streamInterceptor != nil {
@@ -506,8 +540,11 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !started {
-		st, _ := status.FromError(err)
-		http.Error(w, st.Message(), runtime.HTTPStatusFromCode(st.Code()))
+		httpStatus := 0
+		if stream.bodyTooLarge {
+			httpStatus = http.StatusRequestEntityTooLarge
+		}
+		h.refuse(w, r, streamWeaveFullMethod, err, httpStatus)
 		return
 	}
 	if isClientCanceled(err) {
@@ -521,6 +558,27 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 	}
 	// Send error as SSE event
 	stream.writeError(err)
+}
+
+// refuse answers a request that an in-process route turned away before it
+// served anything: the interceptor chain did not admit it, or its body did
+// not decode. The response is a plain HTTP error with the gateway's status
+// for the gRPC code (httpStatus overrides it when non-zero). The refusal is
+// logged with the route and the caller's address, never with a credential,
+// so a refused request on these routes can be traced.
+func (h *HTTPServer) refuse(w http.ResponseWriter, r *http.Request, fullMethod string, err error, httpStatus int) {
+	st, _ := status.FromError(err)
+	if httpStatus == 0 {
+		httpStatus = runtime.HTTPStatusFromCode(st.Code())
+	}
+	h.logger.Info("HTTP request refused",
+		zap.String("grpc_method", fullMethod),
+		zap.String("path", r.URL.Path),
+		zap.String("grpc_code", st.Code().String()),
+		zap.Int("http_status", httpStatus),
+		zap.String("remote_addr", r.RemoteAddr),
+	)
+	http.Error(w, st.Message(), httpStatus)
 }
 
 // isClientCanceled reports whether err represents a client-initiated stream
@@ -541,7 +599,15 @@ func isClientCanceled(err error) bool {
 
 // sseStreamWrapper implements loomv1.LoomService_StreamWeaveServer for SSE
 type sseStreamWrapper struct {
-	ctx     context.Context
+	ctx context.Context
+
+	// body is the HTTP request body. RecvMsg decodes the call's one request
+	// message from it; bodyTooLarge records that it exceeded the server's
+	// request-body limit.
+	body         io.Reader
+	received     bool
+	bodyTooLarge bool
+
 	writer  http.ResponseWriter
 	flusher http.Flusher
 	logger  *zap.Logger
@@ -631,12 +697,33 @@ func (s *sseStreamWrapper) Context() context.Context {
 	return s.ctx
 }
 
+// SendMsg writes one StreamWeave event as an SSE event. It is what the
+// service's Send reaches through any interceptor that wraps the stream.
 func (s *sseStreamWrapper) SendMsg(m interface{}) error {
-	return fmt.Errorf("SendMsg not implemented for SSE")
+	progress, ok := m.(*loomv1.WeaveProgress)
+	if !ok {
+		return status.Errorf(codes.Internal, "SSE stream cannot send %T", m)
+	}
+	return s.Send(progress)
 }
 
+// RecvMsg decodes the call's request message from the HTTP body, once; a
+// server-streaming call has one request, so a second read is io.EOF. The
+// body is JSON with the snake_case field names of the SSE wire format.
 func (s *sseStreamWrapper) RecvMsg(m interface{}) error {
-	return fmt.Errorf("RecvMsg not implemented for SSE")
+	if s.received {
+		return io.EOF
+	}
+	s.received = true
+	if err := json.NewDecoder(s.body).Decode(m); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			s.bodyTooLarge = true
+			return status.Errorf(codes.ResourceExhausted, "request body is larger than %d bytes", tooLarge.Limit)
+		}
+		return status.Errorf(codes.InvalidArgument, "Invalid request: %v", err)
+	}
+	return nil
 }
 
 // handleApps dispatches to either the app index or individual app HTML.
@@ -649,7 +736,7 @@ func (h *HTTPServer) handleApps(w http.ResponseWriter, r *http.Request) {
 	// "/apps/" -> index, "/apps/data-chart" -> individual app
 	name := strings.TrimPrefix(r.URL.Path, "/apps/")
 	if name == "" {
-		if h.admitUnary(w, r, listUIAppsFullMethod) {
+		if h.admitUnary(w, r, listUIAppsFullMethod, &loomv1.ListUIAppsRequest{}) {
 			h.handleAppsIndex(w, r)
 		}
 		return
@@ -657,7 +744,7 @@ func (h *HTTPServer) handleApps(w http.ResponseWriter, r *http.Request) {
 
 	// Admission comes before the name check, so a caller who is not admitted
 	// learns nothing from the difference between 400 and 404.
-	if !h.admitUnary(w, r, getUIAppFullMethod) {
+	if !h.admitUnary(w, r, getUIAppFullMethod, &loomv1.GetUIAppRequest{Name: name}) {
 		return
 	}
 
@@ -678,11 +765,13 @@ const (
 
 // admitUnary runs the unary interceptor chain for a request that a custom
 // handler serves in-process, with HTTP headers mapped to gRPC metadata by the
-// gateway's rules. It reports whether the request was admitted; when it was
-// not, it has written the HTTP error (401 for a missing or invalid bearer
-// token when auth is enabled) and the caller must write nothing more. With
-// no interceptors installed every request is admitted.
-func (h *HTTPServer) admitUnary(w http.ResponseWriter, r *http.Request, fullMethod string) bool {
+// gateway's rules. req is the request message of the RPC the route stands in
+// for, so an interceptor sees what it would see on the gRPC door. It reports
+// whether the request was admitted; when it was not, it has written the HTTP
+// error (401 for a missing or invalid bearer token when the server requires
+// one) and the caller must write nothing more. With no interceptors
+// installed every request is admitted.
+func (h *HTTPServer) admitUnary(w http.ResponseWriter, r *http.Request, fullMethod string, req any) bool {
 	if h.unaryInterceptor == nil {
 		return true
 	}
@@ -691,11 +780,10 @@ func (h *HTTPServer) admitUnary(w http.ResponseWriter, r *http.Request, fullMeth
 		http.Error(w, fmt.Sprintf("Invalid request: %v", err), http.StatusBadRequest)
 		return false
 	}
-	_, err = h.unaryInterceptor(ctx, nil, &grpc.UnaryServerInfo{Server: h.grpcServer, FullMethod: fullMethod},
+	_, err = h.unaryInterceptor(ctx, req, &grpc.UnaryServerInfo{Server: h.grpcServer, FullMethod: fullMethod},
 		func(context.Context, any) (any, error) { return nil, nil })
 	if err != nil {
-		st, _ := status.FromError(err)
-		http.Error(w, st.Message(), runtime.HTTPStatusFromCode(st.Code()))
+		h.refuse(w, r, fullMethod, err, 0)
 		return false
 	}
 	return true
