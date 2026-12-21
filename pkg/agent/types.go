@@ -308,10 +308,9 @@ type Agent struct {
 	implicitTasks *task.ImplicitEmitter
 
 	// Graph memory automatic extraction (mirrors finding extraction pattern).
-	enableGraphMemoryExtraction        bool
-	graphExtractionCadence             int
-	graphToolExecutionsSinceExtraction int
-	graphExtractionWG                  sync.WaitGroup // tracks in-flight async extractions
+	enableGraphMemoryExtraction bool
+	graphExtractionCadence      int
+	graphExtractionWG           sync.WaitGroup // tracks in-flight async extractions
 	// toolLedgerMu guards toolLedgers: per-session tool-execution ledgers
 	// for the lesson miner (graph_memory_lessons.go). Recorded at execution
 	// time so mining is immune to context compilation evicting early turns

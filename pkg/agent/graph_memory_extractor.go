@@ -254,7 +254,13 @@ Rules:
 // extractGraphMemoryAsync extracts entities, relationships, and memories from
 // recent conversation turns and stores them in graph memory. This function is
 // called asynchronously after N tool executions (cadence).
-func (a *Agent) extractGraphMemoryAsync(ctx context.Context, sessionID string) {
+//
+// session is the instance that reached the trigger. Extraction begins only if
+// that same instance is still registered under its ID when it starts: a session
+// deleted before then is not extracted, and a session ID recreated since then
+// does not stand in for it. Deleting the session after extraction has started
+// does not cancel the in-flight extraction.
+func (a *Agent) extractGraphMemoryAsync(ctx context.Context, session *Session) {
 	if !a.enableGraphMemoryExtraction || a.graphMemoryStore == nil {
 		return
 	}
@@ -268,8 +274,8 @@ func (a *Agent) extractGraphMemoryAsync(ctx context.Context, sessionID string) {
 	extractCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	session, ok := a.memory.GetSession(sessionID)
-	if !ok {
+	sessionID := session.ID
+	if current, ok := a.memory.GetSession(sessionID); !ok || current != session {
 		return
 	}
 
