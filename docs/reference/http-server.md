@@ -27,6 +27,23 @@ looms serve --http-port 5006
 looms serve --http-port 0
 ```
 
+## HTTP or HTTPS
+
+The HTTP port follows `server.tls.enabled`:
+
+| `server.tls.enabled` | The HTTP port serves | Base URL |
+|---|---|---|
+| `false` (default) | Plain HTTP | `http://<host>:<http_port>` |
+| `true` | HTTPS only, with the certificate the gRPC port presents. A plain-HTTP request gets `400 Bad Request` (`Client sent an HTTP request to an HTTPS server.`) and reaches no route. | `https://<host>:<http_port>` |
+
+The examples on this page use `http://localhost:5006`; on a TLS-enabled server use `https://` (and `curl --cacert <ca file>`, or `-k` for a self-signed development certificate). A health probe on a TLS-enabled server needs HTTPS too (Kubernetes: `scheme: HTTPS` on the `httpGet` probe). See [TLS Configuration](./tls.md).
+
+**Changed in**: Unreleased (after v1.4.0). In v1.4.0 and earlier the HTTP port served plain HTTP even with TLS enabled, and the gateway routes answered `503` on such a server.
+
+The gateway routes reach the service over an in-memory gRPC connection inside the server process, with the interceptor chain of the gRPC port. They do not connect to the gRPC port, so they work whether or not it requires TLS.
+
+Embedders: `HTTPServer.SetTLSConfig` makes an `HTTPServer` serve HTTPS, `HTTPServer.UseInProcessGateway(server.StartInProcessGRPC(register, serverOptions...))` gives its gateway the in-memory connection (without it the gateway dials the gRPC address with no transport security), and `HTTPServer.Serve(ctx, listener)` serves on a listener you choose.
+
 ## Endpoints
 
 ### Core Endpoints
@@ -90,7 +107,7 @@ A `Grpc-Metadata-X-User-Id` value that is longer than 256 characters or contains
 
 A browser does not add an `Authorization` header when it navigates to a page. With auth required, open an app page through a proxy that adds the header, or fetch the HTML with a script that sends it. There is no cookie or query-parameter sign-in for `/apps/`.
 
-This applies to the TUI: its `/apps` command lists the apps over gRPC, with the TUI's own credentials, and then opens `http://<http address>/apps/<name>` in the browser. On a server with auth required the list still works, and the page the browser opens is the `401` response (`authorization bearer token required`) unless a proxy in front of the HTTP port adds the header. The TUI does not detect this and still reports `Opened <name> in browser` ([#811](https://github.com/teradata-labs/loom/issues/811)).
+This applies to the TUI: its `/apps` command lists the apps over gRPC, with the TUI's own credentials, and then opens `http://<http address>/apps/<name>` in the browser (`https://` when the server reports TLS enabled). On a server with auth required the list still works, and the page the browser opens is the `401` response (`authorization bearer token required`) unless a proxy in front of the HTTP port adds the header. The TUI does not detect this and still reports `Opened <name> in browser` ([#811](https://github.com/teradata-labs/loom/issues/811)).
 
 ### Routes that are not authenticated
 
