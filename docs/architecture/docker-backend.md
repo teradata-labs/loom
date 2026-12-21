@@ -1392,7 +1392,7 @@ TraceCollector detects version field, routes to appropriate parser.
 
 **Relationship**: Docker backend uses Docker Engine REST API for container lifecycle management (create, start, exec, logs, stop, remove)
 
-**Adaptation**: Wrapper around official `github.com/docker/docker/client` Go SDK with:
+**Adaptation**: Wrapper around the official Go client, `github.com/moby/moby/client` (types from `github.com/moby/moby/api`; before 2026-12 the same client under its old module path, `github.com/docker/docker`), with:
 - Error handling and retry logic (transient failures)
 - Context timeout enforcement (default 30 seconds)
 - Structured logging for debugging (zap integration)

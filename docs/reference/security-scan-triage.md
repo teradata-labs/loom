@@ -68,11 +68,11 @@ rejected inputs are Windows drive-relative paths (`C:x`) and reserved device nam
 (`NUL`). Lesson for future scans: **place the analyzer-modeled check on the exact
 variable that reaches the sink**, not on a value derived from it.
 
-## No fix available upstream
+## No fix available upstream (as first triaged; see the Status column)
 
 | Finding | Location | Status |
 |---|---|---|
-| `github.com/docker/docker` vulns (incl. the "Symlink Attack"-class docker-cp races GO-2026-5617/5668, archive endpoint GO-2026-5746, AuthZ bypass GO-2026-4887/4883) | `go.mod` | Docker migrated the engine to `github.com/moby/moby/v2`; fixes exist only there (≥ 2.0.0-beta.14, still beta). Every version of the `docker/docker` module path is permanently marked vulnerable. All five CVEs are **daemon-side**; Loom uses only the client SDK (`pkg/docker/executor.go`). Revisit when moby/v2 reaches GA. |
+| `github.com/docker/docker` vulns (incl. the "Symlink Attack"-class docker-cp races GO-2026-5617/5668, archive endpoint GO-2026-5746, AuthZ bypass GO-2026-4887/4883, plus GO-2026-7067 and Dependabot alert #56, GHSA-6m9p-4h64-m6vh, Swarm overlay networks) | `go.mod` | **Resolved 2026-12-21 by removing the module.** No release of the `github.com/docker/docker` module path has the fixes (the engine moved to `github.com/moby/moby/v2`), and all of these are daemon-side; Loom never ran that code. `pkg/docker` now uses the client that Moby publishes as its own modules, `github.com/moby/moby/client` v0.6.4 and `github.com/moby/moby/api` v1.57.1, so `github.com/docker/docker` is no longer in `go.mod`. `govulncheck -tags fts5 ./...` lists 0 vulnerabilities in required modules for it (it listed 6 before). The earlier note here, "revisit when moby/v2 reaches GA", no longer applies: the client does not need the engine module. |
 
 ## Verified false positives / intentional behavior
 

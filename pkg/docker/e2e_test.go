@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -37,9 +37,8 @@ func requireDockerImage(t *testing.T, image string) {
 	}
 
 	host := detectDockerHost()
-	cli, err := client.NewClientWithOpts(
+	cli, err := client.New(
 		client.WithHost(host),
-		client.WithAPIVersionNegotiation(),
 	)
 	if err != nil {
 		t.Skipf("skipping: cannot create Docker client: %v", err)
@@ -48,7 +47,7 @@ func requireDockerImage(t *testing.T, image string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := cli.Ping(ctx); err != nil {
+	if _, err := cli.Ping(ctx, client.PingOptions{}); err != nil {
 		t.Skipf("skipping: no Docker daemon reachable at %s: %v", host, err)
 	}
 	if _, err := cli.ImageInspect(ctx, image); err != nil {

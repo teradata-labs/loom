@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -282,9 +282,9 @@ func NewLocalScheduler(ctx context.Context, config LocalSchedulerConfig) (*Local
 	)
 
 	// Create Docker client
-	dockerClient, err := client.NewClientWithOpts(
+	dockerClient, err := client.New(
+		// API version negotiation is the client's default.
 		client.WithHost(config.DockerHost),
-		client.WithAPIVersionNegotiation(),
 	)
 	if err != nil {
 		logger.Error("failed to create Docker client", zap.Error(err))
@@ -293,7 +293,7 @@ func NewLocalScheduler(ctx context.Context, config LocalSchedulerConfig) (*Local
 
 	// Verify Docker daemon is reachable
 	logger.Debug("pinging Docker daemon")
-	if _, err := dockerClient.Ping(ctx); err != nil {
+	if _, err := dockerClient.Ping(ctx, client.PingOptions{}); err != nil {
 		// #nosec G104 -- best-effort cleanup on initialization failure
 		_ = dockerClient.Close()
 		logger.Error("failed to ping Docker daemon", zap.Error(err))
