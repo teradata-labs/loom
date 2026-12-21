@@ -269,6 +269,15 @@ message HygieneConfig {
   // Maximum number of REQUIRE_FIX retries per turn before falling through
   // to AUTO_FIX. <=0 falls back to the default of 2.
   int32 max_retries = 3;
+  // Opt-in for agents that have no task_board tool. Such an agent cannot act
+  // on a REQUIRE_FIX request, so with this set the runtime settles its skill
+  // plan at the end of a turn instead of asking: an unfinished OPEN or
+  // IN_PROGRESS step is moved to DEFERRED with a note saying the turn ended
+  // before the step ran. Nothing is marked DONE and no completion is recorded,
+  // so the plan can be picked up again. BLOCKED steps are left for a person.
+  // Ignored under WARN_ONLY and for agents that have the task_board tool.
+  // Default false: the configured policy applies as it does to every agent.
+  bool settle_without_task_tool = 4;
 }
 
 // SkillBindingMode controls how an agent loads a bound skill into context.

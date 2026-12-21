@@ -264,7 +264,7 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// position in the original batch" invariant for a later resume.
 	if a.hitlPark != nil && a.memory.HasStore() && len(neverAttempted) > 0 {
 		items := a.classifyParkItems(agentCtx, neverAttempted, neverAttemptedPositions)
-		if parkErr := a.parkItems(agentCtx, sess, items, Usage{}, Usage{}, nil, false); parkErr != nil {
+		if parkErr := a.parkItems(agentCtx, sess, items, Usage{}, Usage{}, 0, nil, false); parkErr != nil {
 			var parked *TurnParkedError
 			if errors.As(parkErr, &parked) {
 				parkedAgain = true

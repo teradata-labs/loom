@@ -114,6 +114,11 @@ type Message struct {
 	// the provider; the wire form is ThinkingBlocks.
 	Thinking string
 
+	// StopReason is why the provider ended the reply this message was made
+	// from (end_turn, tool_use, max_tokens, ...). Stored for reading a session
+	// back; never sent to a provider.
+	StopReason string
+
 	// ThinkingBlocks carries the assistant's extended-thinking blocks for
 	// replay: always within the turn (tool-loop continuations), and on a
 	// settled turn only while the compiled context before the message — with
@@ -630,6 +635,11 @@ const (
 	StageSelfCorrection   ExecutionStage = "self_correction"
 	StageCompleted        ExecutionStage = "completed"
 	StageFailed           ExecutionStage = "failed"
+	// StageContextFold reports that the agent folded its context during the
+	// turn. The conversation loop sends one event with this stage for each
+	// fold the turn commits, when it commits: an in-loop fold, or a relief
+	// pass after a provider refusal that shed. The turn goes on after it.
+	StageContextFold ExecutionStage = "context_fold"
 )
 
 // HITLRequestInfo carries information about a HITL request during streaming.

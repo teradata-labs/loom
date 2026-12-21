@@ -718,3 +718,28 @@ func TestWorkflowSuspendedAndGateRejectedErrors(t *testing.T) {
 	assert.Contains(t, r.Error(), "designer")
 	assert.Contains(t, r.Error(), "no")
 }
+
+// A resume never changes the checkpoint it was given: the revision counts are
+// copied, so a checkpoint resumed again (after a failed resume, or by a host
+// retrying) starts from the count it recorded, not an inflated one.
+func TestPipelineGate_ResumeLeavesTheCheckpointsRevisionCountAlone(t *testing.T) {
+	t.Parallel()
+
+	pattern := gatedPipelinePattern(&loomv1.HITLGate{})
+	orch, _, _, _ := newGateTestOrchestrator(t, nil)
+
+	_, err := orch.ExecutePattern(context.Background(), pattern)
+	var suspended *WorkflowSuspended
+	require.ErrorAs(t, err, &suspended)
+	original := suspended.Checkpoint
+	revise := &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_REVISE, Feedback: "Use MULTISET"}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, err = orch.ResumeWorkflow(context.Background(), pattern, original, revise)
+		var again *WorkflowSuspended
+		require.ErrorAs(t, err, &again)
+		assert.Equal(t, int32(1), again.Checkpoint.GateRevisionCounts["designer"],
+			"resume %d of the same checkpoint counts one revision", attempt)
+		assert.Zero(t, original.GateRevisionCounts["designer"], "the resumed checkpoint is unchanged")
+	}
+}

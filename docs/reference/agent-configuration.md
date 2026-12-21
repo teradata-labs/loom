@@ -580,6 +580,7 @@ Under `spec.memory.graph_memory`.
 | `max_recall_candidates` | `int` | `50` | Max memories to consider during recall |
 | `default_salience` | `float64` | `0.5` | Initial salience for new memories |
 | `fleet_lesson_sharing` | `bool` | `false` (opt-in) | Store mined lessons in one partition shared by every agent on the server (`__fleet_lessons__`) instead of the agent's private `<key>__lessons` partition (key: `Config.GraphMemoryAgentID` when set, otherwise the agent name). Affects only where lessons are stored and recalled; the lesson lane below runs either way. Do not enable it with untrusted tool servers: see [Security Model](security-model.md). |
+| `share_lessons_across_users` | `bool` | `false` (opt-in) | Share mined lessons among everyone using the agent (stored and recalled as `default-user`) instead of keeping each user's lessons to that user, like the rest of graph memory. A lesson can quote one user's SQL, table names or values: do not enable it where users must not see each other's data. See [Security Model](security-model.md). |
 
 ```yaml
 spec:
@@ -604,7 +605,7 @@ spec:
 
 #### Lesson lane (on by default)
 
-Agents with graph memory get a lesson lane without any configuration. `fleet_lesson_sharing` changes only which partition it uses. Design: [Lesson grounding and outcome credit](../architecture/lesson-grounding-and-credit.md).
+Agents with graph memory get a lesson lane without any configuration. `fleet_lesson_sharing` changes only which partition it uses, and `share_lessons_across_users` only whether its lessons are each user's own or shared by all the agent's users. Design: [Lesson grounding and outcome credit](../architecture/lesson-grounding-and-credit.md).
 
 - **Mining, at turn end.** When graph memory and `enable_extraction` are both on (the defaults), the end of every `Chat()` call (one user message) starts a background pass over that turn's tool ledger. It looks for a failed call followed by a later successful call of the same kind with an observable change between them. If it finds at least one such pair, it makes **one extra LLM call**, using the `compressor_llm` role if set, otherwise the agent's LLM, with a 30 s timeout. A turn with no error-then-fix pair makes no call, and a chat-only turn does not mine earlier turns again. Only a session that recorded no ledger in this process (for example, one restored from storage after a restart) is mined from its message history instead, and only once. The lessons it returns are stored with `memory_type: lesson`. A lesson that names none of the changed fragments is dropped.
 - **Recall.** At conversation start, matching lessons are added to the graph-memory context block, also when no ordinary memory matches. When a tool batch contains failures, the error text is used to query the lesson partition again, and any lessons not yet shown are appended to the conversation as a **user-role `<system-reminder>` message** before the model's retry turn. It is stored under the synthetic role `lesson_reminder` and sent to the provider as `user`, never as `system`: providers move system messages to the head of the request, so a system message added after a tool result would miss every message-level cache breakpoint. This happens at most 5 times per session. Error-time injection needs only graph memory to be enabled, not `enable_extraction`.
@@ -638,6 +639,7 @@ Under `spec.memory.memory_compression`.
 | `batch_sizes.normal` | `int` | profile-dependent | Messages per batch (normal) |
 | `batch_sizes.warning` | `int` | profile-dependent | Messages per batch (warning) |
 | `batch_sizes.critical` | `int` | profile-dependent | Messages per batch (critical) |
+| `disable_auto_fold` | `bool` | `false` | Turns the automatic fold off. See [Turning the automatic fold off](#turning-the-automatic-fold-off) |
 
 **Workload profiles**:
 
@@ -810,6 +812,45 @@ The check does not cover three cases:
   server, `GET /v1/agents/{id}` (`GetAgent`) returns one agent's block as
   `config.memory.memoryCompression`.
 
+#### Turning the automatic fold off
+
+**Status**: ✅ Implemented (`pkg/agent/fold_switch_test.go`, `pkg/agent/fold_switch_config_test.go`)
+
+`disable_auto_fold` is a `bool`. The default is `false`: the fold is on, and an agent file that does not set the key behaves as before. A Go embedder sets `agent.Config.DisableAutoFold`; `agent.RegistryAgentConfig` sets it from this key.
+
+```yaml
+spec:
+  memory:
+    memory_compression:
+      disable_auto_fold: true
+```
+
+| Where loom folds on its own | `disable_auto_fold: false` (default) | `disable_auto_fold: true` |
+|---|---|---|
+| The estimate reaches `critical_threshold_percent` of the usable window | The next call is a fold call; its reply becomes the summary. `max_failed_fold_rounds` limits how often it is asked again | No fold call is made, so `max_failed_fold_rounds` has no effect. The context grows |
+| The provider refuses a prompt as too long | One relief pass (a fold through the compressor) and one resend | No relief pass and no resend. The turn ends with the recoverable `context_exhausted` error |
+| The provider refuses the synthesis send that ends a turn at its budget | One relief pass and one resend | No relief pass and no resend. The response is the budget message, with `synthesis_error` in its metadata |
+
+The switch does not change these:
+
+- **The step check.** A step whose results together do not fit the provider's window is replaced with a note before the send. After a refusal, a step in flight is replaced with the same note and sent once more; with the switch on, that happens after the relief pass.
+- **A compaction the caller asks for.** `CompactSession` (`loom sessions compact`, `Agent.CompactSession`) folds as before.
+- **The load of a session that holds folds.** The reload drops the calls whose results are folded, as before. Turning the switch on or off does not change what a stored session sends.
+
+`context_exhausted` is an `*agent.RecoverableError` with `ErrorType` `context_exhausted`. Its cause is `llm.ErrContextTooLong`, and its payload has `estimate` and `target` (tokens). A host that gets it can ask for a compaction of the session (`CompactSession`, which the switch does not stop), or start a new session.
+
+**Hot reload.** The registry rebuilds the agent when its file is reloaded (`Registry.ReloadAgent`), and the rebuilt agent has the new value. `looms serve` builds its agents' config with the same `RegistryAgentConfig`. A turn in flight ends with the value it started with.
+
+**Downgrade.** A loom older than this change does not know the key and ignores it without a word: the agent file loader is not strict, and proto3 drops an unknown field. After a rollback to such a build the fold is on again, and a newer client that sends the field to an older server over gRPC gets an agent with the fold on. Over the HTTP gateway an older server refuses such a request with `unknown field` and creates or reloads no agent, because the gateway decodes JSON strictly. To check a running agent, look for the `fold.armed` span event on the `agent.conversation_loop` span or the `inloopFold: armed` log line: either one means the fold is on.
+
+**Limits.**
+
+- With the switch off nothing shortens the settled context during a turn, so it can pass the provider's window. From then on the step check replaces the results of every step with the note (the model no longer reads its tool results), and a refusal by the provider ends the turn.
+- A provider that does not refuse an over-long prompt gives no such end. Ollama cuts the prompt to its window (`num_ctx`) and answers from what is left: the oldest context is gone, the answer looks normal, and the turn reports no error. The only sign is one warning per turn in the server log, at the first send whose estimate is above the usable window (`automatic fold is off and the context estimate is above the usable window`, with `estimate_tokens` and `usable_window_tokens`), and the `fold.off_over_window` span event. The usable window of the warning is the smaller of two figures, each less the reply reservation: the window loom budgets against (`llm.max_context_tokens`, 200,000 when not set) and the window the provider serves (`llm.max_model_context_tokens`, else the model's listed window). The warning needs one of them to be right. An Ollama model that nothing lists, served with a `num_ctx` that neither key states, gets no warning: loom then knows no window below 200,000. Keep the fold on for an agent on such a provider. If the fold must be off, set `llm.max_model_context_tokens` to the window the server really serves; that gives the warning its line and fits a step in flight to it. Neither setting shortens the settled context.
+- The switch is one key of the `memory_compression` block, so the load errors above apply: a bad value in another key of the block fails the agent config, and the agent is not built with the fold on.
+
+**What a turn reports of its folds** (switch on): `Response.Metadata["auto_compaction"]` and the `CONTEXT_FOLD` progress stage. The metadata key is on the Go `Response` only, for an embedder: `Weave` and `StreamWeave` do not send it. Over gRPC or HTTP, `StreamWeave` carries the stage and unary `Weave` carries neither. See [Memory Systems](../architecture/memory-systems.md#the-automatic-fold-its-switch-and-its-notice) for the seven entries of the key and for which fold is counted.
+
 ---
 
 ### Behavior Configuration
@@ -879,6 +920,7 @@ Governs the end-of-turn audit that catches skill-emitted tasks left in `IN_PROGR
 | `enabled` | `*bool` | `true` (when unset) | Enable end-of-turn auditing. Uses proto3 optional so the loader distinguishes "not specified" (default true) from "explicitly false". |
 | `policy` | enum `HygienePolicy` | `REQUIRE_FIX` | Action taken when violations are found. See enum below. |
 | `max_retries` | `int32` | `2` | Cap on `REQUIRE_FIX` retries per turn before falling through to `AUTO_FIX` so the loop terminates. Values `<= 0` fall back to the default. |
+| `settle_without_task_tool` | `bool` | `false` | For an agent without the `task_board` tool, which cannot act on a fix-up request. When `true` (and `policy` is not `WARN_ONLY`), the agent is not asked to fix its board; its unfinished `OPEN` and `IN_PROGRESS` skill steps are moved to `DEFERRED` with a `[hygiene]` note saying the turn ended before the step ran. Nothing is marked `DONE` and no completion memory is written; `BLOCKED` steps are left as they are. Ignored for agents that have the tool. When `false`, the configured `policy` applies as for any agent. |
 
 **`HygienePolicy` enum values**:
 

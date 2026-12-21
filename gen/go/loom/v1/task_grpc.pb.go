@@ -84,7 +84,9 @@ type TaskServiceClient interface {
 	RemoveDependency(ctx context.Context, in *RemoveTaskDependencyRequest, opts ...grpc.CallOption) (*RemoveTaskDependencyResponse, error)
 	// GetReadyFront returns tasks with all dependencies satisfied (ready to work on).
 	GetReadyFront(ctx context.Context, in *GetReadyFrontRequest, opts ...grpc.CallOption) (*GetReadyFrontResponse, error)
-	// GetBlockedTasks returns tasks waiting on unfinished dependencies.
+	// GetBlockedTasks returns tasks in BLOCKED status: explicit holds, and rows an earlier build
+	// blocked automatically. A task that only waits on an unfinished BLOCKS dependency is OPEN and
+	// is not listed; GetReadyFront and ClaimTask enforce that order.
 	GetBlockedTasks(ctx context.Context, in *GetBlockedTasksRequest, opts ...grpc.CallOption) (*GetBlockedTasksResponse, error)
 	// CreateBoard creates a new kanban board.
 	CreateBoard(ctx context.Context, in *CreateBoardRequest, opts ...grpc.CallOption) (*CreateBoardResponse, error)
@@ -347,7 +349,9 @@ type TaskServiceServer interface {
 	RemoveDependency(context.Context, *RemoveTaskDependencyRequest) (*RemoveTaskDependencyResponse, error)
 	// GetReadyFront returns tasks with all dependencies satisfied (ready to work on).
 	GetReadyFront(context.Context, *GetReadyFrontRequest) (*GetReadyFrontResponse, error)
-	// GetBlockedTasks returns tasks waiting on unfinished dependencies.
+	// GetBlockedTasks returns tasks in BLOCKED status: explicit holds, and rows an earlier build
+	// blocked automatically. A task that only waits on an unfinished BLOCKS dependency is OPEN and
+	// is not listed; GetReadyFront and ClaimTask enforce that order.
 	GetBlockedTasks(context.Context, *GetBlockedTasksRequest) (*GetBlockedTasksResponse, error)
 	// CreateBoard creates a new kanban board.
 	CreateBoard(context.Context, *CreateBoardRequest) (*CreateBoardResponse, error)
