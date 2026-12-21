@@ -7,11 +7,13 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -74,6 +76,14 @@ type HTTPServer struct {
 	// to map HTTP headers to gRPC metadata, so both paths see a request the
 	// same way.
 	gatewayMux *runtime.ServeMux
+
+	// tlsConfig, when set, makes the server serve HTTPS (SetTLSConfig).
+	tlsConfig *tls.Config
+
+	// inProcessGRPC, when set, is how the gateway reaches the service
+	// (UseInProcessGateway); otherwise it dials grpcAddr without transport
+	// security.
+	inProcessGRPC *InProcessGRPC
 
 	// streamInterceptor is the gRPC server's stream-interceptor chain
 	// (authentication, user identity). The SSE handler calls StreamWeave
@@ -186,6 +196,26 @@ func chainUnaryInterceptors(interceptors []grpc.UnaryServerInterceptor) grpc.Una
 	}
 }
 
+// SetTLSConfig makes the server serve HTTPS with cfg instead of plain HTTP.
+// Pass the configuration the gRPC server uses, so both ports present the
+// same certificate and nothing on either port travels in the clear. The
+// server keeps its own copy of cfg (net/http adds its protocol list to the
+// configuration it serves with); a nil cfg serves plain HTTP. Must be called
+// before Start(); not safe for concurrent use.
+func (h *HTTPServer) SetTLSConfig(cfg *tls.Config) {
+	h.tlsConfig = cfg.Clone()
+}
+
+// UseInProcessGateway makes the gateway routes reach the service through g,
+// an in-memory gRPC server, instead of dialing the gRPC address. The default
+// dial uses no transport security, so it cannot reach a gRPC server that
+// requires TLS: every gateway route then answers 503. Start g with the same
+// interceptor chain as the network gRPC server. The HTTP server stops g when
+// it stops. Must be called before Start(); not safe for concurrent use.
+func (h *HTTPServer) UseInProcessGateway(g *InProcessGRPC) {
+	h.inProcessGRPC = g
+}
+
 // SetAppHTMLProvider sets the provider used to serve UI apps over HTTP.
 // Must be called before Start(); not safe for concurrent use.
 func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
@@ -220,9 +250,15 @@ func (h *HTTPServer) Handler(ctx context.Context) (http.Handler, error) {
 	// gRPC-gateway mux (built in the constructor; shared with the SSE handler)
 	mux := h.gatewayMux
 
-	// Connect to gRPC server
+	// Connect to the gRPC server: in memory when one was given, otherwise
+	// over the network without transport security.
+	endpoint := h.grpcAddr
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	err := loomv1.RegisterLoomServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts)
+	if h.inProcessGRPC != nil {
+		endpoint = h.inProcessGRPC.Target()
+		opts = h.inProcessGRPC.DialOptions()
+	}
+	err := loomv1.RegisterLoomServiceHandlerFromEndpoint(ctx, mux, endpoint, opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to register gateway: %w", err)
 	}
@@ -269,27 +305,54 @@ func (h *HTTPServer) Handler(ctx context.Context) (http.Handler, error) {
 	return http.MaxBytesHandler(handler, maxRequestBodyBytes), nil
 }
 
-// Start starts the HTTP server
+// Start starts the HTTP server on its address: HTTPS when a TLS
+// configuration was set, plain HTTP otherwise.
 func (h *HTTPServer) Start(ctx context.Context) error {
+	ln, err := net.Listen("tcp", h.httpServer.Addr)
+	if err != nil {
+		return fmt.Errorf("HTTP server failed: %w", err)
+	}
+	return h.Serve(ctx, ln)
+}
+
+// Serve serves on ln until Stop: HTTPS when a TLS configuration was set,
+// plain HTTP otherwise. It closes ln. Start is Serve on the server's own
+// address; use Serve to choose the listener (a test's ephemeral port, a
+// socket handed over by a supervisor).
+func (h *HTTPServer) Serve(ctx context.Context, ln net.Listener) error {
 	handler, err := h.Handler(ctx)
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 	h.httpServer.Handler = handler
 
-	// Start server
-	h.logger.Info("Starting HTTP server", zap.String("addr", h.httpServer.Addr))
-	if err := h.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	h.logger.Info("Starting HTTP server",
+		zap.String("addr", ln.Addr().String()),
+		zap.Bool("tls", h.tlsConfig != nil))
+	if h.tlsConfig != nil {
+		// The certificate comes from the configuration (GetCertificate), so
+		// no certificate or key file is named here.
+		h.httpServer.TLSConfig = h.tlsConfig
+		err = h.httpServer.ServeTLS(ln, "", "")
+	} else {
+		err = h.httpServer.Serve(ln)
+	}
+	if err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("HTTP server failed: %w", err)
 	}
-
 	return nil
 }
 
-// Stop gracefully stops the HTTP server
+// Stop gracefully stops the HTTP server, then the in-memory gRPC server the
+// gateway used, if any.
 func (h *HTTPServer) Stop(ctx context.Context) error {
 	h.logger.Info("Stopping HTTP server")
-	return h.httpServer.Shutdown(ctx)
+	err := h.httpServer.Shutdown(ctx)
+	if h.inProcessGRPC != nil {
+		h.inProcessGRPC.Stop()
+	}
+	return err
 }
 
 // corsAllowHeaders renders the Access-Control-Allow-Headers value for the
