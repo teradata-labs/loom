@@ -90,7 +90,7 @@ A `Grpc-Metadata-X-User-Id` value that is longer than 256 characters or contains
 
 A browser does not add an `Authorization` header when it navigates to a page. With auth required, open an app page through a proxy that adds the header, or fetch the HTML with a script that sends it. There is no cookie or query-parameter sign-in for `/apps/`.
 
-This applies to the TUI: its `/apps` command lists the apps over gRPC, with the TUI's own credentials, and then opens `http://<http address>/apps/<name>` in the browser. On a server with auth required the list still works, and the page the browser opens is the `401` response (`authorization bearer token required`) unless a proxy in front of the HTTP port adds the header. The TUI does not detect this and still reports `Opened <name> in browser`.
+This applies to the TUI: its `/apps` command lists the apps over gRPC, with the TUI's own credentials, and then opens `http://<http address>/apps/<name>` in the browser. On a server with auth required the list still works, and the page the browser opens is the `401` response (`authorization bearer token required`) unless a proxy in front of the HTTP port adds the header. The TUI does not detect this and still reports `Opened <name> in browser` ([#811](https://github.com/teradata-labs/loom/issues/811)).
 
 ### Routes that are not authenticated
 
