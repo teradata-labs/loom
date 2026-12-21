@@ -204,8 +204,9 @@ const grpcMaxReceiveBytes = 4 << 20
 // is up to three times its UTF-8 size. Four times covers both, so the HTTP
 // door takes those requests whenever the gRPC door does. It is not a ceiling
 // for every encoding: a body can still exceed it while its message fits the
-// gRPC limit, when most of it is \u-escaped ASCII or control characters (six
-// bytes each) or whitespace. The gRPC server still refuses a gateway request
+// gRPC limit, for example when most of it is \u-escaped ASCII or control
+// characters (six bytes each), whitespace, or many small fields whose JSON
+// names outweigh their values. The gRPC server still refuses a gateway request
 // whose message is over its own limit. The bound applies before any handler
 // runs: no more than this is read from a body, with or without credentials.
 const maxRequestBodyBytes = 4 * grpcMaxReceiveBytes

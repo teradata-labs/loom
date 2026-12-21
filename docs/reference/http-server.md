@@ -127,7 +127,7 @@ A request that `/v1/weave:stream` or an `/apps` route refuses before it serves a
 | `http_status` | The HTTP status sent |
 | `remote_addr` | The caller's address as the server sees it (the proxy's address behind a proxy) |
 
-The line never contains the token or any other header value. Gateway routes are refused by the gRPC server, which does not write this line.
+The line never contains the token or any other header value. A gateway route is refused either by the gateway in this process (a body over the limit, a body that does not decode, a malformed `Grpc-Timeout`) or by the gRPC server (missing or invalid credentials). Neither writes this line.
 
 ## CORS Configuration
 
