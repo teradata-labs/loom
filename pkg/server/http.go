@@ -196,16 +196,19 @@ func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 // grpc-go's default receive limit, which looms serve does not raise.
 const grpcMaxReceiveBytes = 4 << 20
 
-// maxRequestBodyBytes bounds the body of every HTTP request: twice the size
-// of a message the gRPC server accepts. A JSON body is larger than the
-// message it encodes (a bytes field, such as an uploaded artifact, is base64:
-// four thirds of its size, plus the JSON around it), so the bound must sit
-// above the gRPC limit or the HTTP door would refuse requests the gRPC door
-// takes. Twice leaves room for that; the gRPC server still refuses a gateway
-// request whose message is over its own limit. The bound applies before any
-// handler runs: no more than this is read from a body, with or without
-// credentials.
-const maxRequestBodyBytes = 2 * grpcMaxReceiveBytes
+// maxRequestBodyBytes bounds the body of every HTTP request: four times the
+// size of a message the gRPC server accepts. A JSON body is larger than the
+// message it encodes, by a factor that depends on the client's encoder: a
+// bytes field (an uploaded artifact) is base64, four thirds of its size, and
+// non-ASCII text written as \u escapes (the default of Python's json module)
+// is up to three times its UTF-8 size. Four times covers both, so the HTTP
+// door takes those requests whenever the gRPC door does. It is not a ceiling
+// for every encoding: a body can still exceed it while its message fits the
+// gRPC limit, when most of it is \u-escaped ASCII or control characters (six
+// bytes each) or whitespace. The gRPC server still refuses a gateway request
+// whose message is over its own limit. The bound applies before any handler
+// runs: no more than this is read from a body, with or without credentials.
+const maxRequestBodyBytes = 4 * grpcMaxReceiveBytes
 
 // Handler builds the handler the server serves: the in-process routes, the
 // grpc-gateway routes behind them, CORS, and the request-body limit. Start
@@ -478,7 +481,9 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 	ctx, err := runtime.AnnotateIncomingContext(r.Context(), h.gatewayMux, r, streamWeaveFullMethod,
 		runtime.WithHTTPPathPattern("/v1/weave:stream"))
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid request: %v", err), http.StatusBadRequest)
+		// A header the gateway's rules cannot map (a malformed Grpc-Timeout):
+		// 400, as on a gateway route.
+		h.refuse(w, r, streamWeaveFullMethod, err, 0)
 		return
 	}
 
@@ -594,8 +599,8 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 }
 
 // refuse answers a request that an in-process route turned away before it
-// served anything: the interceptor chain did not admit it, or its body did
-// not decode. The response is a plain HTTP error with the gateway's status
+// served anything: a header did not map to gRPC metadata, the interceptor
+// chain did not admit it, or its body did not decode. The response is a plain HTTP error with the gateway's status
 // for the gRPC code (httpStatus overrides it when non-zero). The refusal is
 // logged with the route and the caller's address, never with a credential,
 // so a refused request on these routes can be traced.
@@ -810,7 +815,7 @@ func (h *HTTPServer) admitUnary(w http.ResponseWriter, r *http.Request, fullMeth
 	}
 	ctx, err := runtime.AnnotateIncomingContext(r.Context(), h.gatewayMux, r, fullMethod)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid request: %v", err), http.StatusBadRequest)
+		h.refuse(w, r, fullMethod, err, 0)
 		return false
 	}
 	_, err = h.unaryInterceptor(ctx, req, &grpc.UnaryServerInfo{Server: h.grpcServer, FullMethod: fullMethod},

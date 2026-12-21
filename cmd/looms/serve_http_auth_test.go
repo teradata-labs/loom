@@ -181,45 +181,78 @@ func TestServeInterceptors_GRPCServerOptionsCarryTheChain(t *testing.T) {
 	assert.Equal(t, codes.Unauthenticated, status.Code(err), "stream, no token: %v", err)
 }
 
-// looms serve builds its HTTP server in one place, newServeHTTPServer, which
-// installs the interceptor chain. A second construction site would serve
-// SSE StreamWeave and /apps without the chain while every behavior test
-// above stayed green, so this test reads the package's source: no function
-// other than newServeHTTPServer calls a server.NewHTTPServer* constructor.
-func TestServeHTTPServer_OneConstructionSite(t *testing.T) {
+// selectorUses returns, for each non-test file of this package, where it
+// refers to a name of the imported package at importPath that match accepts,
+// keyed by the enclosing function ("" at package level). It follows the
+// file's own name for the import, so an aliased import is found too, and it
+// looks at every reference, not only calls.
+func selectorUses(t *testing.T, importPath string, match func(name string) bool) map[string][]string {
+	t.Helper()
 	fset := token.NewFileSet()
 	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool {
 		return !strings.HasSuffix(fi.Name(), "_test.go")
 	}, parser.SkipObjectResolution)
 	require.NoError(t, err)
 
-	sites := map[string][]string{} // enclosing function -> positions
+	uses := map[string][]string{}
 	for _, pkg := range pkgs {
 		for _, file := range pkg.Files {
-			for _, decl := range file.Decls {
-				fn, ok := decl.(*ast.FuncDecl)
-				if !ok || fn.Body == nil {
+			local := ""
+			for _, imp := range file.Imports {
+				if strings.Trim(imp.Path.Value, `"`) != importPath {
 					continue
 				}
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					call, ok := n.(*ast.CallExpr)
+				local = importPath[strings.LastIndex(importPath, "/")+1:]
+				if imp.Name != nil {
+					local = imp.Name.Name
+				}
+			}
+			if local == "" {
+				continue
+			}
+			for _, decl := range file.Decls {
+				enclosing := ""
+				if fn, ok := decl.(*ast.FuncDecl); ok {
+					enclosing = fn.Name.Name
+				}
+				ast.Inspect(decl, func(n ast.Node) bool {
+					sel, ok := n.(*ast.SelectorExpr)
 					if !ok {
 						return true
 					}
-					sel, ok := call.Fun.(*ast.SelectorExpr)
-					if !ok {
-						return true
-					}
-					if x, ok := sel.X.(*ast.Ident); ok && x.Name == "server" && strings.HasPrefix(sel.Sel.Name, "NewHTTPServer") {
-						sites[fn.Name.Name] = append(sites[fn.Name.Name], fset.Position(call.Pos()).String())
+					if x, ok := sel.X.(*ast.Ident); ok && x.Name == local && match(sel.Sel.Name) {
+						uses[enclosing] = append(uses[enclosing], fset.Position(sel.Pos()).String())
 					}
 					return true
 				})
 			}
 		}
 	}
+	return uses
+}
 
+// looms serve builds its HTTP server in one place, newServeHTTPServer, which
+// installs the interceptor chain. A second construction site would serve
+// SSE StreamWeave and /apps without the chain while every behavior test
+// above stayed green, so this test reads the package's source: nothing
+// other than newServeHTTPServer refers to a server.NewHTTPServer*
+// constructor.
+func TestServeHTTPServer_OneConstructionSite(t *testing.T) {
+	sites := selectorUses(t, "github.com/teradata-labs/loom/pkg/server", func(name string) bool {
+		return strings.HasPrefix(name, "NewHTTPServer")
+	})
 	require.Len(t, sites["newServeHTTPServer"], 1, "newServeHTTPServer builds the HTTP server")
 	delete(sites, "newServeHTTPServer")
 	assert.Empty(t, sites, "the HTTP server is built outside newServeHTTPServer, without the interceptor chain")
+}
+
+// The HTTP server's request-body limit is sized from grpc-go's default
+// receive limit (pkg/server: grpcMaxReceiveBytes). looms serve does not
+// raise that limit; if it ever does, the HTTP limit has to follow, and this
+// test is the reminder.
+func TestServeGRPCServer_KeepsTheDefaultReceiveLimit(t *testing.T) {
+	uses := selectorUses(t, "google.golang.org/grpc", func(name string) bool {
+		return name == "MaxRecvMsgSize"
+	})
+	assert.Empty(t, uses, "looms serve sets a gRPC receive limit: size pkg/server's maxRequestBodyBytes from it")
 }

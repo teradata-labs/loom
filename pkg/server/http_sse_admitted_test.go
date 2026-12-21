@@ -423,11 +423,14 @@ func (u *uploadRecorder) UploadArtifact(_ context.Context, req *loomv1.UploadArt
 	return &loomv1.UploadArtifactResponse{}, nil
 }
 
-// The request-body limit does not refuse over HTTP what the gRPC server
-// accepts. A bytes field is base64 in JSON, so an upload whose message is
-// just under the gRPC limit is a JSON body a third larger: it reaches the
-// service. An upload whose message is over the gRPC limit, in a body under
-// the HTTP limit, is refused by the gRPC server, not by the HTTP door.
+// The request-body limit takes over HTTP what the gRPC server accepts, for
+// the encodings it is sized for. A bytes field is base64 in JSON, so an
+// upload whose message is just under the gRPC limit is a JSON body a third
+// larger: it reaches the service. So does non-ASCII text written as \u
+// escapes, at three times its size. An upload whose message is over the
+// gRPC limit, in a body under the HTTP limit, is refused by the gRPC server,
+// not by the HTTP door. The limit is not a ceiling for every encoding, and
+// one case pins what it refuses.
 func TestHandler_RequestBodyLimitAdmitsWhatGRPCAccepts(t *testing.T) {
 	svc := &uploadRecorder{}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -462,6 +465,36 @@ func TestHandler_RequestBodyLimitAdmitsWhatGRPCAccepts(t *testing.T) {
 		assert.EqualValues(t, contentBytes, svc.received.Load())
 	})
 
+	// Non-ASCII text as \u escapes, the way Python's json module writes it
+	// by default: an emoji is 4 bytes of UTF-8 and 12 bytes of JSON.
+	t.Run("escaped non-ASCII text, message just under the gRPC limit", func(t *testing.T) {
+		svc.received.Store(-1)
+		const emoji = (grpcMaxReceiveBytes - 1024) / 4
+		body := `{"name":"f.bin","purpose":"` + strings.Repeat(`\ud83d\ude00`, emoji) + `"}`
+		require.Greater(t, len(body), 2*grpcMaxReceiveBytes, "the JSON body is nearly three times the message")
+		require.Less(t, len(body), maxRequestBodyBytes)
+		resp, err := http.Post(ts.URL+"/v1/artifacts", "application/json", strings.NewReader(body))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		assert.Equal(t, http.StatusOK, resp.StatusCode, readBody(t, resp))
+		assert.EqualValues(t, 0, svc.received.Load(), "the service ran (with no content)")
+	})
+
+	// What the limit does not cover: ASCII written as \u escapes is six
+	// times its size, so a message under the gRPC limit can be a body over
+	// the HTTP limit. The HTTP door refuses it; the service is not called.
+	t.Run("escaped ASCII text, body over the HTTP limit", func(t *testing.T) {
+		svc.received.Store(-1)
+		const chars = maxRequestBodyBytes/6 + 1024 // under the gRPC limit as a message
+		require.Less(t, chars, grpcMaxReceiveBytes)
+		body := `{"name":"f.bin","purpose":"` + strings.Repeat(`\u0061`, chars) + `"}`
+		resp, err := http.Post(ts.URL+"/v1/artifacts", "application/json", strings.NewReader(body))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, readBody(t, resp))
+		assert.EqualValues(t, -1, svc.received.Load(), "the service was not called")
+	})
+
 	t.Run("message over the gRPC limit, body under the HTTP limit", func(t *testing.T) {
 		svc.received.Store(0)
 		status, body, bodyBytes := upload(t, grpcMaxReceiveBytes+1024)
@@ -487,4 +520,30 @@ func TestStreamWeaveSSE_WriterThatCannotFlush(t *testing.T) {
 
 	assert.Equal(t, http.StatusInternalServerError, rr.Code)
 	assert.False(t, ran)
+}
+
+// A header the gateway's rules cannot map to gRPC metadata is a 400 on the
+// in-process routes, as on a gateway route, with the gRPC error's message
+// and a log line.
+func TestInProcessRoutes_MalformedGrpcTimeoutIsRefusedAndLogged(t *testing.T) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	h := NewHTTPServer(nil, "", "", zap.New(core))
+	h.SetAppHTMLProvider(newTestProvider())
+	admit := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		return handler(ctx, req)
+	}
+	h.SetUnaryInterceptors(admit)
+
+	sse := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/weave:stream", strings.NewReader(`{"query":"hi"}`))
+	req.Header.Set("Grpc-Timeout", "soon")
+	h.handleStreamWeaveSSE(sse, req)
+	apps := getApps(h, "/apps/", map[string]string{"Grpc-Timeout": "soon"})
+
+	for name, rr := range map[string]*httptest.ResponseRecorder{"sse": sse, "apps": apps} {
+		assert.Equal(t, http.StatusBadRequest, rr.Code, name)
+		assert.Contains(t, rr.Body.String(), "invalid grpc-timeout", name)
+		assert.NotContains(t, rr.Body.String(), "rpc error", name)
+	}
+	assert.Len(t, logs.FilterMessage("HTTP request refused").All(), 2)
 }
