@@ -15,7 +15,12 @@ setting the option.
   the budget-exhausted synthesis call. A recovery resend of the same call (a
   context-too-long refusal) reuses the sampled value — fn is not called again
   for it. The sampled value feeds both the relief estimate and the request
-  build, so the two never disagree.
+  build, so the two never disagree on a call that carries the tail.
+- **In-loop fold calls.** fn runs for a fold call too: the value counts toward
+  the decision to fold and toward the size cap. The fold call does not send it,
+  and the next call runs fn again, so it carries the state as it is then. Do not
+  treat a run of fn as proof that the value was sent; the
+  `transient_tail.added` span event marks each newly sent value.
 - **Where the value goes.** Trimmed, it rides a `<system-reminder>` user
   message after the turn's built-in notes. With segmented memory it is pinned
   in place with those notes and stays there for the rest of the turn.
@@ -39,9 +44,11 @@ relief estimate's own bytes-per-token factor. The check runs at the sample
 point, before anything is sent: the sampled value plus every distinct tail
 already pinned this turn must fit under the cap. A value over it fails the
 turn with `ErrTransientTailTooLarge` — no provider call, no relief, the
-session history untouched. The window is the served window when a server
-caps the model, else the catalog listing, the legacy prefix table, or the
-configured fold line. When no window is known for the provider and config,
+session history untouched. The window is the served window
+(`max_model_context_tokens`) while the agent runs the model it was built with,
+else the current model's catalog listing, the legacy prefix table, or the
+configured fold line. After a runtime model switch the cap follows the new
+model. When no window is known for the provider and config,
 the cap cannot be computed and the check is skipped with one debug line —
 intended: the budget then rests on the embedding application.
 

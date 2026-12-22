@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/teradata-labs/loom/pkg/llm/catalog"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
@@ -48,19 +47,15 @@ var tailWindowDebugOnce sync.Once
 // fraction passes and anything the estimate counts over it fails. 0 when no
 // window is known — the check then does not run.
 func (a *Agent) transientTailLimitBytes() int {
-	// Same window precedence as ProviderPromptCeiling's window block: the
-	// served window first (a server that caps the model states it), then the
-	// catalog, the legacy prefix table, and finally the configured fold line.
-	window := 0
-	// currentLLM takes a.mu: a runtime model switch writes a.llm under it.
-	llm := a.currentLLM()
-	if a.config.MaxModelContextTokens > 0 {
-		window = a.config.MaxModelContextTokens
-	} else if info := catalog.Lookup(llm.Name(), llm.Model()); info != nil && info.ContextWindow > 0 {
-		window = int(info.ContextWindow)
-	} else if limits := GetModelContextLimits(llm.Model()); limits != nil {
-		window = limits.MaxContextTokens
-	} else {
+	// The client and its served window are read together under a.mu, as in
+	// promptCeiling: a runtime model switch writes a.llm, and the configured
+	// served window describes only the model the agent was built with.
+	a.mu.RLock()
+	llm := a.llm
+	served := a.servedWindowLocked(llm)
+	a.mu.RUnlock()
+	window := modelWindow(llm.Name(), llm.Model(), served)
+	if window <= 0 {
 		window = a.config.MaxContextTokens
 	}
 	if window <= 0 {

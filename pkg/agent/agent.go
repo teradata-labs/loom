@@ -879,7 +879,11 @@ func WithEventLog(store eventlog.EventLogStore) Option {
 // send of an iteration and the budget-exhausted synthesis call — once for
 // both the ReleasePressure relief estimate and the request build, so the
 // estimate counts the value the request carries; a recovery resend of the
-// same call reuses the value. Its trimmed output rides a <system-reminder>
+// same call reuses the value. An in-loop fold call runs fn too, and its value
+// counts toward the fold decision and the size cap, but a fold call does not
+// send it: the call after the fold runs fn again. So a run of fn does not mean
+// that the value was sent; the transient_tail.added span event marks each newly
+// sent value. The trimmed output rides a <system-reminder>
 // user message after the turn's built-in notes. With segmented memory it is
 // pinned with those notes (PinTurnNotes) for the rest of the turn — inside
 // the thinking fingerprint, like the built-in notes, so a later call never
@@ -3337,7 +3341,9 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// The caller tail is sampled once per provider call and read by both
 		// the relief estimate and the request build (review round 3, F7): the
 		// estimate must count the value the request carries. A recovery
-		// resend of the same call reuses the value.
+		// resend of the same call reuses the value. It is sampled before the
+		// fold decision, which counts it, so a pass that turns into a fold call
+		// has a value it does not send; the call after the fold samples again.
 		var tail string
 		// A scripted replay turn makes no provider call, so the tail is not
 		// sampled for it: the caller's function cannot fail a turn that sends
