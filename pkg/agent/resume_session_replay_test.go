@@ -781,7 +781,8 @@ func TestResumeSession_DeclinedReplayIsTraced(t *testing.T) {
 			cfg := DefaultConfig()
 			cfg.PatternConfig = DefaultPatternConfig()
 			cfg.PatternConfig.UseLLMClassifier = false
-			ag := NewAgent(&mockBackend{}, &scriptedLLM{}, WithConfig(cfg), WithEventLog(recorder), WithTracer(tracer))
+			model := &scriptedLLM{}
+			ag := NewAgent(&mockBackend{}, model, WithConfig(cfg), WithEventLog(recorder), WithTracer(tracer))
 			ag.tools.Register(&crashingTool{})
 			sess := ag.memory.GetOrCreateSessionWithAgent(ctx, id, ag.config.Name, "")
 			ag.appendMessage(ctx, sess, Message{Role: "user", Content: "go"}, true)
@@ -798,6 +799,12 @@ func TestResumeSession_DeclinedReplayIsTraced(t *testing.T) {
 			}
 			require.Len(t, declined, 1)
 			require.Equal(t, tc.reason, declined[0].Attributes["reason"])
+			if tc.reason == "store_read_failed" {
+				// The batch may have run and been folded away, so it must not
+				// run again: the turn asks the model instead.
+				require.Zero(t, countToolBatches(sess), "no recorded row is added")
+				require.Equal(t, 1, model.calls, "the model is called")
+			}
 		})
 	}
 }
