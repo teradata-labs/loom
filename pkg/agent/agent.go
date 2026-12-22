@@ -665,9 +665,12 @@ func WithMemory(memory *Memory) Option {
 // never persisted: on a restore the labeler runs again, so a caller-set
 // Labels map does not survive unless a deterministic labeler recomputes it.
 // Restart-stable labels are guaranteed only for a labeler reading Role,
-// Content, ToolCalls and ToolUseID: TaskID, SessionContext and sub-second
-// Timestamp differ between a live row and the row a restore returns (and
-// between stores), so a labeler reading them can label the same message
+// Content and ToolUseID. ToolCalls is stable only until an in-loop fold: the
+// fold removes the settled tool calls of the messages it keeps, so the live
+// row keeps the label it got at arrival, and after a restart the labeler sees
+// the row without those calls. TaskID, SessionContext and sub-second Timestamp
+// differ between a live row and the row a restore returns (and between
+// stores). A labeler reading any of these can label the same message
 // differently after a restart.
 func WithMessageLabeler(fn func(msg *Message) map[string]string) Option {
 	return func(a *Agent) {

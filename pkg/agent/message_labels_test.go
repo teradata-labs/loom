@@ -892,6 +892,71 @@ func TestMessageLabels_InloopFoldJoinsAndPersistsLabels(t *testing.T) {
 		"the restored summary must carry the in-loop fold's labels")
 }
 
+// The restart guarantee after an in-loop fold: a label read from Role, Content
+// and ToolUseID is the same after a restart. One read from ToolCalls is not:
+// the fold removes the calls of the messages it keeps, so the live row keeps
+// its label and the restored row has nothing to label.
+func TestMessageLabels_RestartAfterInloopFold(t *testing.T) {
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	labeler := func(m *Message) map[string]string {
+		l := map[string]string{"role": m.Role, "size": fmt.Sprint(len(m.Content))}
+		if m.ToolUseID != "" {
+			l["answers"] = m.ToolUseID
+		}
+		if len(m.ToolCalls) > 0 {
+			l["call"] = m.ToolCalls[0].Name
+		}
+		return l
+	}
+	memory := func() *Memory {
+		m := NewMemoryWithStore(store)
+		m.SetMessageLabeler(labeler)
+		return m
+	}
+	live := memory().GetOrCreateSession(ctx, "s")
+	sm := live.SegmentedMem.(*SegmentedMemory)
+	sm.SetProtectedRecentTurns(2)
+	add := func(m Message, turnStart bool) {
+		require.NoError(t, store.SaveMessage(ctx, "s", &m, turnStart))
+		sm.AddMessage(ctx, m)
+	}
+	add(Message{Role: "user", Content: "the job"}, true)
+	for i := 1; i <= 7; i++ {
+		id := fmt.Sprintf("c%d", i)
+		add(Message{Role: "assistant", Content: fmt.Sprintf("thinking turn %d", i), ToolCalls: []ToolCall{{ID: id, Name: "shell_execute"}}}, false)
+		add(Message{Role: "tool", ToolUseID: id, Content: strings.Repeat("r", 3000)}, false)
+	}
+	applied, _ := sm.ApplyFoldReply(ctx, "state of work")
+	require.True(t, applied)
+
+	labels := func(sm *SegmentedMemory) map[string]map[string]string {
+		out := map[string]map[string]string{}
+		for _, m := range sm.GetMessages() {
+			out[m.Role+"|"+m.Content] = m.Labels
+		}
+		return out
+	}
+	before := labels(sm)
+	after := labels(memory().GetOrCreateSession(ctx, "s").SegmentedMem.(*SegmentedMemory))
+	require.Equal(t, len(before), len(after), "the restart returns the rows the fold kept")
+	changed := 0
+	for row, was := range before {
+		now := after[row]
+		for _, stable := range []string{"role", "size", "answers"} {
+			require.Equal(t, was[stable], now[stable], "%s: %s is stable", row, stable)
+		}
+		if was["call"] != now["call"] {
+			require.Equal(t, "shell_execute", was["call"], row)
+			require.Empty(t, now["call"], row)
+			changed++
+		}
+	}
+	require.Positive(t, changed, "a kept message lost its settled call, and so its call label")
+}
+
 // The documented contract on WithMessageLabeler: the labeler runs under the
 // session and memory locks, so a labeler that calls back into either
 // deadlocks. This pins the contract — a re-entrant labeler never completes.

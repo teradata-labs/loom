@@ -40,11 +40,19 @@ message. Rules:
 ### What a labeler may rely on
 
 The labeler re-runs on restore over the messages the store returns.
-Restart-stable labels are guaranteed only for labelers reading Role, Content,
-ToolCalls and ToolUseID; TaskID, SessionContext and sub-second Timestamp differ
-between live and restored rows and between stores. A labeler reading them can
-label the same message differently after a restart — keep a labeler on the four
-guaranteed fields.
+Restart-stable labels are guaranteed only for labelers reading Role, Content and
+ToolUseID. Two groups of fields are not stable:
+
+- **ToolCalls**, once an in-loop fold has run. The fold keeps recent assistant
+  messages but removes their settled tool calls. The live message keeps the label
+  it got when it arrived; after a restart the labeler sees the message without
+  those calls and can return a different label, or none. To keep a label that
+  depends on a tool, set it on the tool result, by its ToolUseID or Content.
+- **TaskID, SessionContext and sub-second Timestamp**, which differ between live
+  and restored rows and between stores.
+
+A labeler reading any of these can label the same message differently after a
+restart. Keep a labeler on the three guaranteed fields.
 
 ## Where labels are visible
 

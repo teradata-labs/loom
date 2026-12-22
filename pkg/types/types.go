@@ -192,9 +192,11 @@ type Message struct {
 	// the labeler runs again as each re-enters the context, so labels set by a
 	// caller rather than the labeler are lost on restore unless a
 	// deterministic labeler recomputes them. Restart-stable labels are
-	// guaranteed only for labelers reading Role, Content, ToolCalls and
-	// ToolUseID; TaskID, SessionContext and sub-second Timestamp differ
-	// between live and restored rows and between stores. The summary's joined
+	// guaranteed only for labelers reading Role, Content and ToolUseID. An
+	// in-loop fold removes the settled tool calls of the messages it keeps:
+	// the live row keeps its label, the restored row has no ToolCalls to
+	// label. TaskID, SessionContext and sub-second Timestamp differ between
+	// live and restored rows and between stores. The summary's joined
 	// labels ARE persisted in the fold snapshot, on stores implementing the
 	// optional agent.LabeledFoldStorage interface (agent.WithMessageLabeler).
 	Labels map[string]string

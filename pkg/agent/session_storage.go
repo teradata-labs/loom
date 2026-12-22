@@ -243,12 +243,6 @@ var _ SessionStorage = (*SessionStore)(nil)
 // labeled-fold capability.
 var _ LabeledFoldStorage = (*SessionStore)(nil)
 
-// warnDeprecatedOnce logs, once per process, that a deprecated call was made
-// and does nothing: a caller written against it learns the behavior is gone.
-func warnDeprecatedOnce(name, why string) {
-	warnOnce(name, "deprecated call has no effect", zap.String("call", name), zap.String("why", why))
-}
-
 // warnOnce logs msg the first time key is seen in this process.
 func warnOnce(key, msg string, fields ...zap.Field) {
 	if _, done := warnedOnce.LoadOrStore(key, true); done {

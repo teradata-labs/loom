@@ -583,9 +583,10 @@ func (sm *SegmentedMemory) adjustCompressionBoundary(toCompressCount int) int {
 // read rows — nothing else to restore; live and restored are the same read of
 // the same rows. The labeler runs on each row as it re-enters the context;
 // the restored session carries the same labels for a labeler reading only
-// Role, Content, ToolCalls and ToolUseID — TaskID, SessionContext and
-// sub-second Timestamp differ between the live row and the restored one (and
-// between stores). The rows' labels are in-memory only and do not ride the
+// Role, Content and ToolUseID. ToolCalls that an in-loop fold removed are gone
+// from the rows a reload passes here (dropFoldedCalls), and TaskID,
+// SessionContext and sub-second Timestamp differ between the live row and the
+// restored one (and between stores). The rows' labels are in-memory only and do not ride the
 // store. The caller's slice is consumed: memory.go's
 // restore path hands over a dedicated copy.
 func (sm *SegmentedMemory) ReplayMessages(ctx context.Context, messages []Message) {
