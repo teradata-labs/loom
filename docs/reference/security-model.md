@@ -132,9 +132,9 @@ handled by an upstream reverse proxy or API gateway.
 | Function | Status | Who Must Provide |
 |----------|--------|-----------------|
 | Password authentication | Not implemented | Reverse proxy / identity provider |
-| JWT verification | Not implemented | Reverse proxy / API gateway |
+| JWT verification | Supabase-issued JWTs only: `looms serve` verifies the bearer token when `server.auth.enabled: true` (provider `supabase`; HS256 secret or JWKS URL). Any other issuer is not supported | Reverse proxy / API gateway for other issuers |
 | OAuth 2.0 / OIDC | Not implemented | Reverse proxy / identity provider |
-| mTLS client certificate validation | Available via TLS config, but does not map cert to user ID | Reverse proxy or custom interceptor |
+| mTLS client certificate validation | Not implemented. The server never asks a client for a certificate, and `server.tls.manual.require_client_cert: true` is refused at startup | Reverse proxy that terminates mutual TLS |
 | Session token management | Not implemented | Reverse proxy / application layer |
 | Rate limiting per user | Not implemented | Reverse proxy / API gateway |
 | IP allowlisting | Not implemented | Reverse proxy / firewall |
@@ -395,8 +395,9 @@ Client (with client cert) --> Loom (mTLS, custom interceptor maps cert CN to x-u
 
 This requires a custom gRPC interceptor that extracts the Common Name (CN) or Subject
 Alternative Name (SAN) from the client certificate and injects it as the user ID. Loom's
-built-in mTLS support (see `docs/reference/tls.md`) handles TLS termination, but does not
-automatically map certificates to user IDs.
+own TLS (see `docs/reference/tls.md`) is server-only: it does not ask a client for a
+certificate, so this pattern also needs mutual TLS terminated in front of Loom (a proxy
+or service mesh), or in an embedder's own gRPC server. `looms serve` does not offer it.
 
 ### 5. Single-User Development (No Proxy)
 

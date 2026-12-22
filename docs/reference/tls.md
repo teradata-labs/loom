@@ -105,7 +105,7 @@ Loom supports **TLS/HTTPS** for securing gRPC and HTTP/SSE connections between c
 - gRPC over TLS (port 60051)
 - HTTP/REST+SSE over HTTPS (port 5006)
 
-**One setting, both ports**: with `server.tls.enabled: true` the gRPC port and the HTTP port both serve TLS, with the same certificate. The HTTP port then serves HTTPS only. A plain-HTTP request to it gets `400 Bad Request` (`Client sent an HTTP request to an HTTPS server.`) and reaches no route, so clients, health probes and a reverse proxy in front of the port must use `https://`. There is no setting that keeps the HTTP port on plain HTTP while TLS is enabled.
+**One setting, both ports**: with `server.tls.enabled: true` the gRPC port and the HTTP port both serve TLS, with the same certificate. The HTTP port then serves HTTPS only. A plain-HTTP request to it gets `400 Bad Request` (`Client sent an HTTP request to an HTTPS server.`) and reaches no route, so clients, health probes and a reverse proxy in front of the port must use `https://`. There is no setting that keeps the HTTP port on plain HTTP while TLS is enabled. A client that still uses `http://` shows in the server log at Warn, from logger `net/http`: `http: TLS handshake error from <address>: client sent an HTTP request to an HTTPS server`.
 
 **Changed in**: Unreleased (after v1.4.0). In v1.4.0 and earlier the HTTP port served plain HTTP even with TLS enabled: `/health`, `/v1/weave:stream` and `/apps` were served unencrypted, bearer tokens included, and every REST gateway route answered `503`, because the gateway connected to the gRPC port without TLS.
 
@@ -946,10 +946,10 @@ ip_addresses:
 
 **Type**: `int32`
 **Default**: `365`
-**Range**: `1` - `3650` (10 years)
+**Range**: `1` or more. No upper limit is enforced; 3650 (10 years) is a sensible maximum
 **Required**: No
 
-**Description**: Certificate validity period in days.
+**Description**: Certificate validity period in days. A negative value is refused at startup. In v1.4.0 and earlier, leaving the key out was refused too (`validity_days must be positive, got 0`); it now means 365.
 
 **Recommendation**:
 - Development: 365 days (1 year)
