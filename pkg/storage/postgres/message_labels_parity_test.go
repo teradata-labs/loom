@@ -28,12 +28,12 @@ import (
 	"github.com/teradata-labs/loom/pkg/observability"
 )
 
-// toolFieldLabeler labels from the fields a store round-trips (ToolUseID,
-// ToolCalls) only — the restart-stable subset of WithMessageLabeler's
-// contract. Role, Content, ToolCalls and ToolUseID are the fields a labeler
-// may rely on; a labeler reading TaskID, SessionContext or sub-second
-// Timestamp can label the same row differently live and restored, and
-// differently per store.
+// toolFieldLabeler labels from two fields both stores round-trip, ToolUseID and
+// ToolCalls. Only Role, Content and ToolUseID are restart-stable (see
+// WithMessageLabeler): ToolCalls is stable only until an in-loop fold. No row
+// is folded here, so this labeler may read it. A labeler reading TaskID,
+// SessionContext or sub-second Timestamp can label the same row differently
+// live and restored, and differently per store.
 func toolFieldLabeler(m *agent.Message) map[string]string {
 	if m.ToolUseID != "" {
 		return map[string]string{"tool_use": m.ToolUseID}
@@ -108,9 +108,10 @@ func runLabelParity(t *testing.T, ctx context.Context, store agent.SessionStorag
 		"a labeler reading only the round-tripped fields labels the restored rows identically")
 }
 
-// Replay parity for WithMessageLabeler on the restart-stable field subset,
-// on both stores: a labeler reading ToolUseID and ToolCalls[0].Name labels a
-// restored session identically to the live one. Dropping the labeler loop in
+// Replay parity for WithMessageLabeler on both stores, for a session with no
+// in-loop fold: a labeler reading ToolUseID and ToolCalls[0].Name labels the
+// restored rows identically to the live ones. ToolCalls is not restart-stable
+// after a fold (see WithMessageLabeler). Dropping the labeler loop in
 // agent.SegmentedMemory.ReplayMessages turns both subtests red.
 func TestMessageLabels_ReplayParity_ToolFields(t *testing.T) {
 	ctx := context.Background()
