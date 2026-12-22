@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -120,8 +121,25 @@ func NewHTTPServerWithCORS(grpcServer *MultiAgentServer, httpAddr, grpcAddr stri
 			ReadTimeout:  30 * time.Second,
 			WriteTimeout: 0, // No timeout for SSE
 			IdleTimeout:  120 * time.Second,
+			ErrorLog:     httpErrorLog(logger),
 		},
 	}
+}
+
+// httpErrorLog routes what net/http itself reports (a failed TLS handshake,
+// a panic in a handler, an accept error) into the server's logger at Warn.
+// Without it those lines go to the process's standard logger, outside the
+// structured log. The one an operator needs after enabling TLS is
+// "http: TLS handshake error from <address>: client sent an HTTP request to
+// an HTTPS server": a client that still uses http://. The lines carry the
+// peer address and the error text, never a header or a body.
+func httpErrorLog(logger *zap.Logger) *log.Logger {
+	errorLog, err := zap.NewStdLogAt(logger.Named("net/http"), zap.WarnLevel)
+	if err != nil {
+		// Only an unknown level is an error; Warn is known.
+		return zap.NewStdLog(logger)
+	}
+	return errorLog
 }
 
 // newGatewayMux builds the grpc-gateway mux for the HTTP server.
@@ -307,23 +325,58 @@ func (h *HTTPServer) Handler(ctx context.Context) (http.Handler, error) {
 }
 
 // Start starts the HTTP server on its address: HTTPS when a TLS
-// configuration was set, plain HTTP otherwise.
+// configuration was set, plain HTTP otherwise. It is Listen followed by
+// Serve.
 func (h *HTTPServer) Start(ctx context.Context) error {
-	ln, err := net.Listen("tcp", h.httpServer.Addr)
+	ln, err := h.Listen()
 	if err != nil {
-		return fmt.Errorf("HTTP server failed: %w", err)
+		return err
 	}
 	return h.Serve(ctx, ln)
 }
 
+// Listen opens the TCP listener for the server's address, for Serve. A
+// caller that needs to know the port is bound before it goes on (to report
+// the endpoints, or to stop when the port is taken) calls Listen itself and
+// then Serve in a goroutine; Start does both in one call.
+func (h *HTTPServer) Listen() (net.Listener, error) {
+	ln, err := net.Listen("tcp", h.listenAddr())
+	if err != nil {
+		return nil, fmt.Errorf("HTTP server failed: %w", err)
+	}
+	return ln, nil
+}
+
+// listenAddr is the address Listen binds: the server's own, or, when it has
+// none, the default port of the scheme it serves, as net/http does.
+func (h *HTTPServer) listenAddr() string {
+	if h.httpServer.Addr != "" {
+		return h.httpServer.Addr
+	}
+	if h.tlsConfig != nil {
+		return ":https"
+	}
+	return ":http"
+}
+
 // Serve serves on ln until Stop: HTTPS when a TLS configuration was set,
-// plain HTTP otherwise. It closes ln. Start is Serve on the server's own
-// address; use Serve to choose the listener (a test's ephemeral port, a
-// socket handed over by a supervisor).
+// plain HTTP otherwise. It closes ln on every return. Start is Serve on the
+// server's own address; use Serve to choose the listener (a test's ephemeral
+// port, a socket handed over by a supervisor).
+//
+// A TLS configuration that names no certificate (no Certificates, no
+// GetCertificate, no GetConfigForClient) is an error, returned before
+// anything is served.
 func (h *HTTPServer) Serve(ctx context.Context, ln net.Listener) error {
+	// net/http closes the listener once it serves on it, but not when it
+	// returns before that; closing it again is harmless.
+	defer func() { _ = ln.Close() }()
+
+	if h.tlsConfig != nil && !hasCertificateSource(h.tlsConfig) {
+		return errors.New("HTTP server failed: the TLS configuration names no certificate (Certificates, GetCertificate or GetConfigForClient)")
+	}
 	handler, err := h.Handler(ctx)
 	if err != nil {
-		_ = ln.Close()
 		return err
 	}
 	h.httpServer.Handler = handler
@@ -343,6 +396,12 @@ func (h *HTTPServer) Serve(ctx context.Context, ln net.Listener) error {
 		return fmt.Errorf("HTTP server failed: %w", err)
 	}
 	return nil
+}
+
+// hasCertificateSource reports whether a server can obtain a certificate
+// from cfg.
+func hasCertificateSource(cfg *tls.Config) bool {
+	return len(cfg.Certificates) > 0 || cfg.GetCertificate != nil || cfg.GetConfigForClient != nil
 }
 
 // Stop gracefully stops the HTTP server, then the in-memory gRPC server the

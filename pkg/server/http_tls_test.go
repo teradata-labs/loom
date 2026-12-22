@@ -27,6 +27,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -183,6 +185,97 @@ func TestHTTPServer_TLSOffersHTTP2(t *testing.T) {
 		require.NoError(t, err, proto)
 		assert.Equal(t, proto, conn.(*tls.Conn).ConnectionState().NegotiatedProtocol)
 		require.NoError(t, conn.Close())
+	}
+}
+
+// Serve closes the listener on every return, as its documentation says. A
+// TLS configuration that names no certificate is refused before anything is
+// served, with an error that says what is missing; net/http's own failure in
+// that case is "open : no such file or directory", and it leaves the
+// listener open.
+func TestHTTPServer_ServeWithoutACertificateFailsAndClosesTheListener(t *testing.T) {
+	h := NewHTTPServer(nil, "", "127.0.0.1:1", zap.NewNop())
+	h.SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	err = h.Serve(t.Context(), ln)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "names no certificate")
+
+	// Accept on a listener that is still open would block: the deadline turns
+	// that into a timeout error, which is not net.ErrClosed. Setting it on a
+	// closed listener is itself an error, ignored here.
+	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(2 * time.Second))
+	_, err = ln.Accept()
+	assert.ErrorIs(t, err, net.ErrClosed, "Serve left the listener open")
+}
+
+// Start listens on the server's own address; with none, on the default port
+// of the scheme it serves, as net/http does (not on a random port).
+func TestHTTPServer_ListenAddr(t *testing.T) {
+	tlsCfg, _ := selfSignedTLS(t)
+	tests := []struct {
+		name string
+		addr string
+		tls  bool
+		want string
+	}{
+		{"own address", "127.0.0.1:5006", false, "127.0.0.1:5006"},
+		{"own address with TLS", "127.0.0.1:5006", true, "127.0.0.1:5006"},
+		{"no address, plain HTTP", "", false, ":http"},
+		{"no address, TLS", "", true, ":https"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHTTPServer(nil, tt.addr, "127.0.0.1:1", zap.NewNop())
+			if tt.tls {
+				h.SetTLSConfig(tlsCfg)
+			}
+			assert.Equal(t, tt.want, h.listenAddr())
+		})
+	}
+}
+
+// Listen reports a port that is already taken as an error, before anything
+// is served.
+func TestHTTPServer_ListenFailsOnATakenPort(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = taken.Close() })
+
+	h := NewHTTPServer(nil, taken.Addr().String(), "127.0.0.1:1", zap.NewNop())
+	ln, err := h.Listen()
+	require.Error(t, err)
+	assert.Nil(t, ln)
+	assert.Contains(t, err.Error(), "HTTP server failed")
+}
+
+// What net/http itself reports reaches the server's logger. The line that
+// matters after TLS is enabled is the one for a client that still uses
+// http://: the operator sees who it is.
+func TestHTTPServer_NetHTTPErrorsReachTheLogger(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	tlsCfg, _ := selfSignedTLS(t)
+	h := NewHTTPServer(nil, "", "127.0.0.1:1", zap.New(core))
+	h.SetTLSConfig(tlsCfg)
+	addr := serveOnLoopback(t, h)
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	code, _ := httpGet(t, client, "http://"+addr+"/health", "Authorization", "Bearer fake-test-token")
+	require.Equal(t, http.StatusBadRequest, code)
+
+	const want = "client sent an HTTP request to an HTTPS server"
+	require.Eventually(t, func() bool {
+		return logs.FilterMessageSnippet(want).Len() > 0
+	}, 5*time.Second, 20*time.Millisecond, "net/http's handshake error did not reach the logger")
+	entry := logs.FilterMessageSnippet(want).All()[0]
+	assert.Equal(t, zapcore.WarnLevel, entry.Level)
+	assert.Equal(t, "net/http", entry.LoggerName)
+	assert.Contains(t, entry.Message, "127.0.0.1", "the line names the client")
+	for _, e := range logs.All() {
+		assert.NotContains(t, e.Message, "fake-test-token")
 	}
 }
 
