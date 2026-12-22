@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
@@ -90,8 +91,8 @@ func TestDockerClient_OldDaemonIsRefusedAtStartup(t *testing.T) {
 }
 
 // Against a daemon whose API is older than the client's newest but supported,
-// the client settles on the daemon's version at startup, and the calls that
-// follow use it.
+// the client settles on the daemon's version when the executor is created,
+// and the calls that follow use it.
 func TestDockerClient_NegotiatesDownToTheDaemonsVersion(t *testing.T) {
 	daemon := newFakeDaemon(t, "1.44")
 	ctx := context.Background()
@@ -103,6 +104,7 @@ func TestDockerClient_NegotiatesDownToTheDaemonsVersion(t *testing.T) {
 	executor, err := NewDockerExecutor(ctx, DockerExecutorConfig{DockerHost: daemon.host(), Scheduler: scheduler, Logger: logger})
 	require.NoError(t, err)
 	defer func() { _ = executor.Close() }()
+	assert.Equal(t, "1.44", executor.dockerClient.ClientVersion(), "settled by the startup ping, before any other call")
 
 	_, err = executor.GetContainerLogs(ctx, "abc", 0, false)
 	require.Error(t, err, "the fake daemon has no container")
@@ -154,12 +156,30 @@ func TestE2E_ContainerCalls(t *testing.T) {
 	}
 
 	// Stdin reaches the command, and its end is signalled: cat returns.
-	resp, err := executor.Execute(ctx, &loomv1.ExecuteRequest{
-		RuntimeType: loomv1.RuntimeType_RUNTIME_TYPE_PYTHON,
-		Command:     []string{"cat"},
-		Stdin:       []byte("sent on stdin\n"),
-		Config:      config,
-	})
+	// Execute cannot be cancelled while it reads output, so a cat that
+	// never sees the end of its input is given two minutes here, not the
+	// whole test binary's timeout.
+	type result struct {
+		resp *loomv1.ExecuteResponse
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := executor.Execute(ctx, &loomv1.ExecuteRequest{
+			RuntimeType: loomv1.RuntimeType_RUNTIME_TYPE_PYTHON,
+			Command:     []string{"cat"},
+			Stdin:       []byte("sent on stdin\n"),
+			Config:      config,
+		})
+		done <- result{resp, err}
+	}()
+	var resp *loomv1.ExecuteResponse
+	select {
+	case r := <-done:
+		resp, err = r.resp, r.err
+	case <-time.After(2 * time.Minute):
+		t.Fatal("cat did not return: the end of stdin was not signalled")
+	}
 	require.NoError(t, err)
 	require.Equal(t, int32(0), resp.ExitCode, string(resp.Stderr))
 	assert.Equal(t, "sent on stdin\n", string(resp.Stdout))

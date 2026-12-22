@@ -5,6 +5,8 @@ The Docker Backend provides containerized code execution within the Loom LLM age
 
 **Target Audience**: Architects, academics, advanced developers
 
+**Status**: ⚠️ Partial. This document describes the design. The code in `pkg/docker` differs from it in ways that matter: the scheduler never marks a container running, so a container is not reused, and not removed, after the execution that created it; nothing retries a failed call; and `Execute` has no timeout of its own and cannot be cancelled while it reads a command's output ([#816](https://github.com/teradata-labs/loom/issues/816)). The pool sizes, cold-start rates and other figures below are design estimates, not measurements of this code. No loom binary uses the package.
+
 
 ## Table of Contents
 
@@ -385,8 +387,8 @@ sequenceDiagram
 ```
 
 **Properties**:
-- **Synchronous Execution**: `Execute()` blocks until command completes or context timeout
-- **Error Handling**: Container creation failures trigger immediate retry with new pool entry
+- **Synchronous Execution**: `Execute()` blocks until the command completes. The Docker API calls take the caller's context; the read of the command's output does not watch it (#816)
+- **Error Handling**: A container creation failure is returned to the caller. Nothing is retried
 - **Concurrency**: Multiple executions run in parallel in separate containers (pool size limit applies)
 - **Observability**: Every execution creates parent span (`docker.execute`) with duration and exit code attributes
 
@@ -1161,18 +1163,16 @@ go test -race ./pkg/docker/...
 **Strategy**:
 - **No Nested Locks**: Single lock per critical section (no lock ordering concerns)
 - **Separation of Concerns**: Scheduler holds lock only for pool operations; Docker API calls happen in executor without scheduler lock held
-- **Timeouts**: Context timeout on Docker API calls (propagated via Go context)
+- **Timeouts**: The caller's context bounds each Docker API call. The package sets no timeout of its own
 
 **Worst-Case Scenario**: Docker daemon unresponsive
 1. `GetOrCreateContainer()` attempts Docker create API call
-2. Context timeout triggers after 30 seconds
+2. The call returns when the caller's context ends; without a deadline on that context it waits for the daemon
 3. Lock released, error returned to caller
 4. Stuck container marked "failed" (if partially created)
 5. Cleanup goroutine removes failed container in next run (5-minute interval)
 
-**Deadlock Testing**:
-- Stress test: 100 concurrent `Execute()` calls for 10 minutes (no deadlocks observed)
-- Chaos test: Docker daemon restart during execution (graceful recovery, no deadlocks)
+**Deadlock Testing**: 📋 Planned. The repository has no stress test (concurrent `Execute()` calls) and no test that restarts the daemon during an execution.
 
 
 ## Error Handling Philosophy
@@ -1184,7 +1184,7 @@ go test -race ./pkg/docker/...
 - **Invalid Container Request**: Return validation error (malformed proto enum, reserved env keys)
 
 **Graceful Degradation for Transient Errors**:
-- **Container Creation Timeout**: Retry once with exponential backoff, then fail
+- **Container Creation Failure or Timeout**: Returned to the caller. Nothing is retried (📋 a retry is planned)
 - **Trace Forwarding Failure**: Log warning, continue execution (observability optional, not critical path)
 
 **Zero-Tolerance for Data Loss**:
@@ -1205,8 +1205,8 @@ go test -race ./pkg/docker/...
 - **Container Pool Exhaustion**: Error returned (caller can retry or use different runtime)
 
 **Cleanup Errors** (background goroutine):
-- **Container Removal Failure**: Logged as error (`zap.Error`), container marked "failed" for retry
-- **Stuck Container**: Forced removal after 5-minute timeout (`docker rm -f`)
+- **Container Removal Failure**: Logged as error (`zap.Error`) and returned by the rotation; the removal is not retried
+- **Stuck Container**: An entry still in the creating state after 5 minutes is marked failed, and dropped from the scheduler after 10. The Docker container itself is not removed (#816)
 
 
 ### Recovery
