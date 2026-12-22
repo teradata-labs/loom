@@ -2788,59 +2788,38 @@ func runServe(cmd *cobra.Command, args []string) {
 
 	// Create TLS manager if enabled
 	var tlsManager *tls.Manager
+	var tlsConfig *loomv1.TLSConfig
 	if config.Server.TLS.Enabled {
 		logger.Info("TLS enabled", zap.String("mode", config.Server.TLS.Mode))
 
-		// Convert config to proto format
-		tlsConfig := &loomv1.TLSConfig{
-			Enabled: true,
-			Mode:    config.Server.TLS.Mode,
+		// Convert config to proto format. The manager fills in the defaults
+		// (a self-signed validity, a hostname), and GetServerConfig reports
+		// this same value, so what it reports is what the certificate has.
+		var known bool
+		tlsConfig, known = serveTLSConfig(config.Server.TLS)
+		if !known {
+			logger.Fatal("Unsupported TLS mode",
+				zap.String("mode", config.Server.TLS.Mode),
+				zap.String("supported", "manual, letsencrypt, or self-signed"))
 		}
 
-		// Add mode-specific config
 		switch config.Server.TLS.Mode {
 		case "manual":
-			tlsConfig.Manual = &loomv1.ManualTLSConfig{
-				CertFile: config.Server.TLS.Manual.CertFile,
-				KeyFile:  config.Server.TLS.Manual.KeyFile,
-				CaFile:   config.Server.TLS.Manual.CAFile,
-			}
 			logger.Info("  Manual TLS configuration",
 				zap.String("cert", config.Server.TLS.Manual.CertFile),
 				zap.String("key", config.Server.TLS.Manual.KeyFile))
 
 		case "letsencrypt":
-			tlsConfig.Letsencrypt = &loomv1.LetsEncryptConfig{
-				Domains:           config.Server.TLS.LetsEncrypt.Domains,
-				Email:             config.Server.TLS.LetsEncrypt.Email,
-				AcmeDirectoryUrl:  config.Server.TLS.LetsEncrypt.ACMEDirectoryURL,
-				HttpChallengePort: int32(config.Server.TLS.LetsEncrypt.HTTPChallengePort),
-				CacheDir:          config.Server.TLS.LetsEncrypt.CacheDir,
-				AutoRenew:         config.Server.TLS.LetsEncrypt.AutoRenew,
-				RenewBeforeDays:   int32(config.Server.TLS.LetsEncrypt.RenewBeforeDays),
-				AcceptTos:         config.Server.TLS.LetsEncrypt.AcceptTOS,
-			}
 			logger.Info("  Let's Encrypt configuration",
 				zap.Strings("domains", config.Server.TLS.LetsEncrypt.Domains),
 				zap.String("email", config.Server.TLS.LetsEncrypt.Email),
 				zap.String("acme", config.Server.TLS.LetsEncrypt.ACMEDirectoryURL))
 
 		case "self-signed":
-			tlsConfig.SelfSigned = &loomv1.SelfSignedConfig{
-				Hostnames:    config.Server.TLS.SelfSigned.Hostnames,
-				IpAddresses:  config.Server.TLS.SelfSigned.IPAddresses,
-				ValidityDays: int32(config.Server.TLS.SelfSigned.ValidityDays),
-				Organization: config.Server.TLS.SelfSigned.Organization,
-			}
 			logger.Info("  Self-signed configuration", zap.Strings("hostnames", config.Server.TLS.SelfSigned.Hostnames))
 			if len(config.Server.TLS.SelfSigned.IPAddresses) > 0 {
 				logger.Info("  IP addresses", zap.Strings("ips", config.Server.TLS.SelfSigned.IPAddresses))
 			}
-
-		default:
-			logger.Fatal("Unsupported TLS mode",
-				zap.String("mode", config.Server.TLS.Mode),
-				zap.String("supported", "manual, letsencrypt, or self-signed"))
 		}
 
 		var err error
@@ -3583,42 +3562,10 @@ func runServe(cmd *cobra.Command, args []string) {
 
 	// Configure TLS if enabled
 	if tlsManager != nil {
-		// Build TLS proto config
-		tlsProtoConfig := &loomv1.TLSConfig{
-			Enabled: true,
-			Mode:    config.Server.TLS.Mode,
-		}
-
-		// Add mode-specific TLS config
-		switch config.Server.TLS.Mode {
-		case "manual":
-			tlsProtoConfig.Manual = &loomv1.ManualTLSConfig{
-				CertFile: config.Server.TLS.Manual.CertFile,
-				KeyFile:  config.Server.TLS.Manual.KeyFile,
-				CaFile:   config.Server.TLS.Manual.CAFile,
-			}
-		case "letsencrypt":
-			tlsProtoConfig.Letsencrypt = &loomv1.LetsEncryptConfig{
-				Domains:           config.Server.TLS.LetsEncrypt.Domains,
-				Email:             config.Server.TLS.LetsEncrypt.Email,
-				AcmeDirectoryUrl:  config.Server.TLS.LetsEncrypt.ACMEDirectoryURL,
-				HttpChallengePort: int32(config.Server.TLS.LetsEncrypt.HTTPChallengePort),
-				CacheDir:          config.Server.TLS.LetsEncrypt.CacheDir,
-				AutoRenew:         config.Server.TLS.LetsEncrypt.AutoRenew,
-				RenewBeforeDays:   int32(config.Server.TLS.LetsEncrypt.RenewBeforeDays),
-				AcceptTos:         config.Server.TLS.LetsEncrypt.AcceptTOS,
-			}
-		case "self-signed":
-			tlsProtoConfig.SelfSigned = &loomv1.SelfSignedConfig{
-				Hostnames:    config.Server.TLS.SelfSigned.Hostnames,
-				IpAddresses:  config.Server.TLS.SelfSigned.IPAddresses,
-				ValidityDays: int32(config.Server.TLS.SelfSigned.ValidityDays),
-				Organization: config.Server.TLS.SelfSigned.Organization,
-			}
-		}
-
+		// The configuration the manager was built from, with the defaults
+		// the manager applied.
 		loomService.ConfigureTLS(tlsManager, &loomv1.ServerConfig{
-			Tls: tlsProtoConfig,
+			Tls: tlsConfig,
 		})
 	}
 

@@ -450,3 +450,23 @@ func TestHTTPServer_FailedServeClosesTheGateway(t *testing.T) {
 	defer h.gatewayMu.Unlock()
 	assert.Nil(t, h.gatewayCancel, "a failed Serve ends the gateway's context")
 }
+
+// A Serve that starts after Stop has finished opens no gateway: Stop has
+// already run, so nothing would end the gateway's context.
+func TestHTTPServer_ServeAfterStopOpensNoGateway(t *testing.T) {
+	h := NewHTTPServer(nil, "", "127.0.0.1:1", zap.NewNop())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, h.Stop(ctx))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, h.Serve(context.Background(), ln), "Serve on a stopped server returns nil, as after Stop")
+
+	h.gatewayMu.Lock()
+	defer h.gatewayMu.Unlock()
+	assert.Nil(t, h.gatewayCancel, "no gateway context is left open")
+
+	_, err = net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	assert.Error(t, err, "Serve closed its listener")
+}

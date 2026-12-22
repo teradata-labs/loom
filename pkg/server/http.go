@@ -89,9 +89,11 @@ type HTTPServer struct {
 	// gatewayCancel ends the context Serve gave the gateway, which closes
 	// the gateway's connection to the gRPC server. Stop calls it once the
 	// HTTP server has shut down; Serve calls it when it fails. gatewayMu
-	// guards it, because Stop runs on another goroutine than Serve.
+	// guards it, because Stop runs on another goroutine than Serve. stopped
+	// records that Stop has run, for a Serve that starts after it.
 	gatewayMu     sync.Mutex
 	gatewayCancel context.CancelFunc
+	stopped       bool
 
 	// streamInterceptor is the gRPC server's stream-interceptor chain
 	// (authentication, user identity). The SSE handler calls StreamWeave
@@ -385,9 +387,15 @@ func (h *HTTPServer) Serve(ctx context.Context, ln net.Listener) error {
 	// The gateway's connection to the gRPC server lives as long as its
 	// context. Stop ends it after the HTTP server has shut down, so a
 	// request still in flight keeps its connection; a failed Serve ends it
-	// here.
+	// here. A Serve that starts after Stop has nobody left to end it, so it
+	// opens no gateway and returns as a stopped server does.
 	gatewayCtx, cancel := context.WithCancel(ctx)
 	h.gatewayMu.Lock()
+	if h.stopped {
+		h.gatewayMu.Unlock()
+		cancel()
+		return nil
+	}
 	h.gatewayCancel = cancel
 	h.gatewayMu.Unlock()
 
@@ -440,6 +448,9 @@ func hasCertificateSource(cfg *tls.Config) bool {
 func (h *HTTPServer) Stop(ctx context.Context) error {
 	h.logger.Info("Stopping HTTP server")
 	err := h.httpServer.Shutdown(ctx)
+	h.gatewayMu.Lock()
+	h.stopped = true
+	h.gatewayMu.Unlock()
 	h.closeGateway()
 	if h.inProcessGRPC != nil {
 		h.inProcessGRPC.Stop()
