@@ -111,7 +111,12 @@ func NewDockerExecutor(ctx context.Context, config DockerExecutorConfig) (*Docke
 
 	// Verify Docker daemon is reachable
 	config.Logger.Debug("pinging Docker daemon")
-	if _, err := dockerClient.Ping(ctx, client.PingOptions{}); err != nil {
+	// The ping also negotiates the API version, so a daemon older than
+	// the client supports (API 1.40, Docker Engine 19.03) is refused here,
+	// with the client's reason. Without it the client drops that error
+	// and every later call fails with the daemon's "client version too
+	// new".
+	if _, err := dockerClient.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		// #nosec G104 -- best-effort cleanup on initialization failure
 		_ = dockerClient.Close()
 		config.Logger.Error("failed to ping Docker daemon", zap.Error(err))

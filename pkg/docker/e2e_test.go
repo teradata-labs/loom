@@ -83,6 +83,7 @@ func TestE2E_PythonExecution(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = executor.Close() }()
+	defer removeTestContainers(t, executor, scheduler)
 
 	// Python script that uses loom_trace library (automatically injected)
 	script := `
@@ -162,6 +163,7 @@ func TestE2E_NodeExecution(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = executor.Close() }()
+	defer removeTestContainers(t, executor, scheduler)
 
 	// Node.js script that uses loom-trace library (automatically injected)
 	script := `
@@ -236,6 +238,7 @@ func TestE2E_ErrorHandling(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = executor.Close() }()
+	defer removeTestContainers(t, executor, scheduler)
 
 	script := `
 import sys
@@ -288,6 +291,7 @@ func TestE2E_StderrCapture(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = executor.Close() }()
+	defer removeTestContainers(t, executor, scheduler)
 
 	script := `
 import sys

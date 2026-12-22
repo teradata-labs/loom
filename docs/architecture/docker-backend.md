@@ -1388,20 +1388,27 @@ TraceCollector detects version field, routes to appropriate parser.
 
 ### Docker Engine API
 
-**Reference**: [Docker Engine API v1.43](https://docs.docker.com/engine/api/v1.43/)
+**Reference**: [Docker Engine API](https://docs.docker.com/reference/api/engine/)
 
 **Relationship**: Docker backend uses Docker Engine REST API for container lifecycle management (create, start, exec, logs, stop, remove)
 
+**Supported daemons**: Docker Engine 19.03 or later (API 1.40). The client negotiates the API version with the daemon when the scheduler and the executor are created, between 1.40 and the client's newest (1.57 in `github.com/moby/moby/client` v0.6.4). An older daemon is refused there with the client's error (`the minimum supported API version is 1.40`).
+
 **Adaptation**: Wrapper around the official Go client, `github.com/moby/moby/client` (types from `github.com/moby/moby/api`; before 2026-12 the same client under its old module path, `github.com/docker/docker`), with:
-- Error handling and retry logic (transient failures)
-- Context timeout enforcement (default 30 seconds)
+- Errors wrapped with the step that failed
 - Structured logging for debugging (zap integration)
 
+The wrapper does not retry a failed call and sets no timeout of its own; a call is bounded by the context the caller passes.
+
 **Key API Calls**:
+- `Ping()`: Reach the daemon and negotiate the API version (startup), and health checks
 - `ContainerCreate()`: Create container from image with resource limits
-- `ContainerExecCreate()`: Prepare command execution in container
-- `ContainerExecAttach()`: Attach to exec instance for stdout/stderr streams
-- `ContainerRemove()`: Remove container with force flag option
+- `ContainerStart()`, `ContainerInspect()`: Start a container; start a stopped one again
+- `ExecCreate()`: Prepare command execution in container
+- `ExecAttach()`: Attach to exec instance for stdin and the stdout/stderr streams
+- `ExecInspect()`: Read the command's exit code
+- `ContainerLogs()`: Read the container's logs
+- `ContainerStop()`, `ContainerRemove()`: Stop and remove a container on rotation (remove with the force flag)
 
 
 ### W3C Trace Context
