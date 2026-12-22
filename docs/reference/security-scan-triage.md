@@ -92,7 +92,10 @@ A pass over every open security finding on `main` at `80bb1042`: code scanning, 
 | Finding | Where | Status |
 |---|---|---|
 | 18 advisories with a call path, all in the Go standard library; two also in `golang.org/x/net` v0.62.0 (GO-2026-7051, -7052) | `go.mod` (`go 1.26.7`) | **Fixed**: `go 1.26.12` and `golang.org/x/net` v0.64.0. `govulncheck -tags fts5 ./...` then reports no vulnerability with a call path. Closes #457; the excelize part of #457 was fixed earlier by v2.11.1. |
-| `gosec` (local build, `-exclude-dir=gen -exclude-dir=third_party`) | whole tree | 0 issues, 301 `#nosec` annotations. |
+| `github.com/docker/docker` v28.5.2 (Dependabot alert 56; six advisories: GO-2026-4883 and GO-2026-4887, both also listed in #457, and GO-2026-5617, -5668, -5746, -7067) | `go.mod` | **Open, owned by #809**. No release of `github.com/docker/docker` carries the fixes, so a version bump cannot close them; #809 moves `pkg/docker` to the `github.com/moby/moby` client module. `govulncheck -show verbose` lists the six at module level, with no call path from loom, so they do not change its exit code. The row above closes the call-path part of #457; this row stays open until #809 merges. |
+| Dependabot's grouped Go update (#806, 35 modules) | `go.mod` | **Blocked**: `mvdan.cc/sh/v3` 3.15.0 in the group fails the shell-jail contract tests. The two modules this pass needed (`golang.org/x/net`, `golang.org/x/crypto`) are bumped here to the versions #806 proposes. |
+| Repository security advisory GHSA-gp3c-54gf-v6jx (SSE StreamWeave without authentication) and code-scanning alerts 740 to 743 (vendored golua) | `pkg/server/http.go`; `third_party/golua` | Owned by #808 and #676. |
+| `gosec` (local build, `-exclude-dir=gen -exclude-dir=third_party`) | whole tree | 0 issues; 301 findings suppressed by `#nosec` annotations. |
 | Secret scanning | repository | No open alert. |
 
 `govulncheck` is not part of `just check` or of CI. It needs network access to `vuln.go.dev`; run `govulncheck -tags fts5 ./...` by hand after a Go release or a dependency bump.

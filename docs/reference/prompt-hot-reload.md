@@ -105,7 +105,7 @@ The Pattern Hot-Reload system enables **zero-downtime pattern updates** by watch
 
 1. **Filesystem Pattern Directory**: Hot-reload requires patterns stored on filesystem (not just embedded)
 2. **Writable Directory**: Pattern directory must be watchable by fsnotify
-3. **Go 1.25+**: Required for fsnotify v1.9.0
+3. **Go 1.26+**: the version the module builds with (see `go.mod`)
 
 **Verification**:
 
