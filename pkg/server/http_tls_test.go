@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -363,4 +364,89 @@ func TestHTTPServer_StopStopsTheInProcessGRPCServer(t *testing.T) {
 
 	_, err = client.GetServerConfig(ctx, &loomv1.GetServerConfigRequest{})
 	assert.Equal(t, codes.Unavailable, status.Code(err), "after Stop: %v", err)
+}
+
+// connEvents is a gRPC stats handler that reports when a client connection
+// to the server begins and ends.
+type connEvents struct {
+	began chan struct{}
+	ended chan struct{}
+}
+
+func (connEvents) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
+func (connEvents) HandleRPC(context.Context, stats.RPCStats)                       {}
+func (connEvents) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (c connEvents) HandleConn(_ context.Context, s stats.ConnStats) {
+	switch s.(type) {
+	case *stats.ConnBegin:
+		c.began <- struct{}{}
+	case *stats.ConnEnd:
+		c.ended <- struct{}{}
+	}
+}
+
+// Stop closes the gateway's connection to the gRPC server. Without that the
+// connection stays open until the process exits, one per HTTP server an
+// embedder starts and stops.
+func TestHTTPServer_StopClosesTheGatewayConnection(t *testing.T) {
+	events := connEvents{began: make(chan struct{}, 4), ended: make(chan struct{}, 4)}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	network := grpc.NewServer(grpc.StatsHandler(events))
+	registerConfigService(network)
+	go func() { _ = network.Serve(lis) }()
+	t.Cleanup(network.Stop)
+
+	h := NewHTTPServer(nil, "", lis.Addr().String(), zap.NewNop())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() { served <- h.Serve(context.Background(), ln) }()
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	code, body := httpGet(t, client, "http://"+ln.Addr().String()+"/v1/server/config", "", "")
+	require.Equal(t, http.StatusOK, code, body)
+
+	select {
+	case <-events.began:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the gateway never connected to the gRPC server")
+	}
+	select {
+	case <-events.ended:
+		t.Fatal("the gateway's connection ended while the HTTP server was still serving")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, h.Stop(ctx))
+	require.NoError(t, <-served, "Serve returns nil after Stop")
+
+	select {
+	case <-events.ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop left the gateway's connection to the gRPC server open")
+	}
+}
+
+// A Serve that fails after it built the gateway ends the gateway's context
+// itself: no Stop follows a failed Serve.
+func TestHTTPServer_FailedServeClosesTheGateway(t *testing.T) {
+	h := NewHTTPServer(nil, "", "127.0.0.1:1", zap.NewNop())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, ln.Close())
+
+	err = h.Serve(context.Background(), ln)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "HTTP server failed")
+
+	h.gatewayMu.Lock()
+	defer h.gatewayMu.Unlock()
+	assert.Nil(t, h.gatewayCancel, "a failed Serve ends the gateway's context")
 }

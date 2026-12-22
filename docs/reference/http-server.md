@@ -42,7 +42,7 @@ The examples on this page use `http://localhost:5006`; on a TLS-enabled server u
 
 The gateway routes reach the service over an in-memory gRPC connection inside the server process, with the interceptor chain of the gRPC port. They do not connect to the gRPC port, so they work whether or not it requires TLS.
 
-Embedders: `HTTPServer.SetTLSConfig` makes an `HTTPServer` serve HTTPS, `HTTPServer.UseInProcessGateway(server.StartInProcessGRPC(register, serverOptions...))` gives its gateway the in-memory connection (without it the gateway dials the gRPC address with no transport security), and `HTTPServer.Serve(ctx, listener)` serves on a listener you choose (`HTTPServer.Listen` opens the one for the server's address; `Start` is `Listen` then `Serve`). `Serve` refuses a TLS configuration that names no certificate.
+Embedders: `HTTPServer.SetTLSConfig` makes an `HTTPServer` serve HTTPS, `HTTPServer.UseInProcessGateway(server.StartInProcessGRPC(register, serverOptions...))` gives its gateway the in-memory connection (without it the gateway dials the gRPC address with no transport security), and `HTTPServer.Serve(ctx, listener)` serves on a listener you choose (`HTTPServer.Listen` opens the one for the server's address; `Start` is `Listen` then `Serve`). `Serve` refuses a TLS configuration that names no certificate. `Stop` shuts the HTTP server down, then closes the gateway's connection to the gRPC server, then stops the in-memory gRPC server.
 
 What `net/http` itself reports on the port (a failed TLS handshake, a panic in a handler, an accept error) is written to the server's log at Warn by the logger `net/http`.
 

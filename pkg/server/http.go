@@ -86,6 +86,13 @@ type HTTPServer struct {
 	// security.
 	inProcessGRPC *InProcessGRPC
 
+	// gatewayCancel ends the context Serve gave the gateway, which closes
+	// the gateway's connection to the gRPC server. Stop calls it once the
+	// HTTP server has shut down; Serve calls it when it fails. gatewayMu
+	// guards it, because Stop runs on another goroutine than Serve.
+	gatewayMu     sync.Mutex
+	gatewayCancel context.CancelFunc
+
 	// streamInterceptor is the gRPC server's stream-interceptor chain
 	// (authentication, user identity). The SSE handler calls StreamWeave
 	// in-process rather than over gRPC, so it runs the chain itself. Nil
@@ -375,8 +382,18 @@ func (h *HTTPServer) Serve(ctx context.Context, ln net.Listener) error {
 	if h.tlsConfig != nil && !hasCertificateSource(h.tlsConfig) {
 		return errors.New("HTTP server failed: the TLS configuration names no certificate (Certificates, GetCertificate or GetConfigForClient)")
 	}
-	handler, err := h.Handler(ctx)
+	// The gateway's connection to the gRPC server lives as long as its
+	// context. Stop ends it after the HTTP server has shut down, so a
+	// request still in flight keeps its connection; a failed Serve ends it
+	// here.
+	gatewayCtx, cancel := context.WithCancel(ctx)
+	h.gatewayMu.Lock()
+	h.gatewayCancel = cancel
+	h.gatewayMu.Unlock()
+
+	handler, err := h.Handler(gatewayCtx)
 	if err != nil {
+		h.closeGateway()
 		return err
 	}
 	h.httpServer.Handler = handler
@@ -393,9 +410,22 @@ func (h *HTTPServer) Serve(ctx context.Context, ln net.Listener) error {
 		err = h.httpServer.Serve(ln)
 	}
 	if err != nil && err != http.ErrServerClosed {
+		h.closeGateway()
 		return fmt.Errorf("HTTP server failed: %w", err)
 	}
 	return nil
+}
+
+// closeGateway closes the gateway's connection to the gRPC server, if Serve
+// opened one. Calling it again does nothing.
+func (h *HTTPServer) closeGateway() {
+	h.gatewayMu.Lock()
+	cancel := h.gatewayCancel
+	h.gatewayCancel = nil
+	h.gatewayMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // hasCertificateSource reports whether a server can obtain a certificate
@@ -404,11 +434,13 @@ func hasCertificateSource(cfg *tls.Config) bool {
 	return len(cfg.Certificates) > 0 || cfg.GetCertificate != nil || cfg.GetConfigForClient != nil
 }
 
-// Stop gracefully stops the HTTP server, then the in-memory gRPC server the
+// Stop gracefully stops the HTTP server, then closes the gateway's
+// connection to the gRPC server, then stops the in-memory gRPC server the
 // gateway used, if any.
 func (h *HTTPServer) Stop(ctx context.Context) error {
 	h.logger.Info("Stopping HTTP server")
 	err := h.httpServer.Shutdown(ctx)
+	h.closeGateway()
 	if h.inProcessGRPC != nil {
 		h.inProcessGRPC.Stop()
 	}
