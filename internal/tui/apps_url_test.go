@@ -33,6 +33,11 @@ func TestAppsBaseURL(t *testing.T) {
 		{"IPv4 wildcard with TLS", "0.0.0.0:5006", true, "https://localhost:5006"},
 		{"bracketed IPv6 wildcard", "[::]:5006", true, "https://localhost:5006"},
 		{"hostname", "loom.example.com:5006", true, "https://loom.example.com:5006"},
+		{"no host", ":5006", false, "http://localhost:5006"},
+		{"IPv6 literal is kept", "[2001:db8::1]:5006", true, "https://[2001:db8::1]:5006"},
+		{"IPv6 loopback is kept", "[::1]:5006", false, "http://[::1]:5006"},
+		{"IPv4 that contains 0.0.0.0 as text is kept", "10.0.0.0:5006", false, "http://10.0.0.0:5006"},
+		{"not host:port", "loom.example.com", true, "https://loom.example.com"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

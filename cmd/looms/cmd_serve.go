@@ -1614,6 +1614,24 @@ func newServeHTTPServer(svc *server.MultiAgentServer, httpAddr, grpcAddr string,
 	return httpSrv
 }
 
+// serveHTTPInBackground binds the HTTP server's port and serves on it in a
+// goroutine. It reports whether the port was bound: false means the HTTP
+// endpoints are not available, and the reason has been logged at Error.
+func serveHTTPInBackground(ctx context.Context, httpSrv *server.HTTPServer, logger *zap.Logger) bool {
+	ln, err := httpSrv.Listen()
+	if err != nil {
+		logger.Error("HTTP server failed to bind its port; the HTTP/REST+SSE endpoints are not available", zap.Error(err))
+		return false
+	}
+	logger.Info("Starting HTTP/SSE server", zap.String("address", ln.Addr().String()))
+	go func() {
+		if err := httpSrv.Serve(ctx, ln); err != nil {
+			logger.Error("HTTP server failed", zap.Error(err))
+		}
+	}()
+	return true
+}
+
 // httpScheme is the URL scheme of the HTTP port: https when the server has
 // TLS enabled.
 func httpScheme(tlsEnabled bool) string {
@@ -4138,19 +4156,16 @@ func runServe(cmd *cobra.Command, args []string) {
 				zap.String("url", fmt.Sprintf("%s://%s/apps/", scheme, httpAddr)))
 		}
 
-		go func() {
-			logger.Info("Starting HTTP/SSE server", zap.String("address", httpAddr))
-			if err := httpSrv.Start(context.Background()); err != nil {
-				logger.Error("HTTP server failed", zap.Error(err))
-			}
-		}()
-
-		// Wait a moment for HTTP server to start
-		time.Sleep(100 * time.Millisecond)
-		logger.Info("HTTP/REST+SSE endpoints available",
-			zap.Bool("tls", tlsManager != nil),
-			zap.String("sse_endpoint", fmt.Sprintf("%s://%s/v1/weave:stream", scheme, httpAddr)),
-			zap.String("health_endpoint", fmt.Sprintf("%s://%s/health", scheme, httpAddr)))
+		// The endpoints are reported only once the port is bound. When it
+		// cannot be bound the server goes on without its HTTP port, as it
+		// always has, and says so instead of reporting endpoints nobody can
+		// reach.
+		if serveHTTPInBackground(context.Background(), httpSrv, logger) {
+			logger.Info("HTTP/REST+SSE endpoints available",
+				zap.Bool("tls", tlsManager != nil),
+				zap.String("sse_endpoint", fmt.Sprintf("%s://%s/v1/weave:stream", scheme, httpAddr)),
+				zap.String("health_endpoint", fmt.Sprintf("%s://%s/health", scheme, httpAddr)))
+		}
 	}
 
 	// Start soft-delete cleanup goroutine if storage supports it (PostgreSQL)

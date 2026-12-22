@@ -64,7 +64,7 @@ func NewManager(config *loomv1.TLSConfig) (*Manager, error) {
 			config.SelfSigned = &loomv1.SelfSignedConfig{
 				Hostnames:    []string{"localhost"},
 				IpAddresses:  []string{"127.0.0.1"},
-				ValidityDays: 365,
+				ValidityDays: defaultSelfSignedValidityDays,
 				Organization: "Loom Development",
 			}
 		}

@@ -14,19 +14,32 @@
 
 package tui
 
-import "strings"
+import (
+	"net"
+	"net/netip"
+)
 
 // appsBaseURL is the base URL of the server's HTTP port as a browser on this
 // machine reaches it. httpAddr is the address the server binds
-// (ServerConfig.Network.HttpAddress); a wildcard bind address becomes
-// localhost. The scheme is https when the server has TLS enabled, because the
-// HTTP port then serves HTTPS only.
+// (ServerConfig.Network.HttpAddress). A bind address with no host or with a
+// wildcard host (0.0.0.0, ::) names every interface, which a browser cannot
+// open, so it becomes localhost; any other host, an IPv6 literal included,
+// is kept as it is. The scheme is https when the server has TLS enabled,
+// because the HTTP port then serves HTTPS only.
 func appsBaseURL(httpAddr string, tlsEnabled bool) string {
-	httpAddr = strings.Replace(httpAddr, "0.0.0.0", "localhost", 1)
-	httpAddr = strings.Replace(httpAddr, "[::]", "localhost", 1)
-	httpAddr = strings.Replace(httpAddr, "::", "localhost", 1)
+	scheme := "http://"
 	if tlsEnabled {
-		return "https://" + httpAddr
+		scheme = "https://"
 	}
-	return "http://" + httpAddr
+	host, port, err := net.SplitHostPort(httpAddr)
+	if err != nil {
+		// Not host:port; nothing to rewrite safely.
+		return scheme + httpAddr
+	}
+	if host == "" {
+		host = "localhost"
+	} else if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
+		host = "localhost"
+	}
+	return scheme + net.JoinHostPort(host, port)
 }

@@ -34,7 +34,10 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -384,6 +387,79 @@ func TestServeHTTPServer_RunServePassesItsTLSManager(t *testing.T) {
 	require.True(t, ok, "the last argument is a variable")
 	assert.Equal(t, "tlsManager", last.Name)
 
+}
+
+// The in-memory gRPC server the gateway uses is started with the chain's
+// options (serveInterceptors.grpcServerOptions), and the network gRPC server
+// with the same options plus its TLS credentials. A server option added to
+// the network server alone (a keepalive policy, a stats handler, a message
+// limit) would not reach gateway calls. This test reads runServe: the only
+// names it takes from the grpc package are the ones listed.
+func TestServeGRPCServer_OptionsComeFromTheChain(t *testing.T) {
+	allowed := map[string]bool{
+		"NewServer": true, // builds the network server from serverOpts
+		"Creds":     true, // the one option the in-memory server must not have
+		"Server":    true, // the variable's type
+	}
+	seen := map[string]bool{}
+	selectorUses(t, "google.golang.org/grpc", func(name string) bool {
+		seen[name] = true
+		return false
+	})
+	require.True(t, seen["NewServer"], "the scan found no grpc reference at all")
+	for name := range seen {
+		uses := selectorUses(t, "google.golang.org/grpc", func(n string) bool { return n == name })
+		if len(uses["runServe"]) > 0 {
+			assert.True(t, allowed[name], "runServe uses grpc.%s at %v: if it is a server option, add it to serveInterceptors.grpcServerOptions so the gateway's in-memory server gets it too; otherwise add it to this list", name, uses["runServe"])
+		}
+	}
+}
+
+// serveHTTPInBackground reports whether the HTTP port was bound. On a free
+// port it serves; on a taken port it logs the reason at Error and returns
+// false, so runServe does not report endpoints nobody can reach.
+func TestServeHTTPInBackground(t *testing.T) {
+	chain, err := buildServeInterceptors(t.Context(), &Config{}, server.UserIDConfig{DefaultUserID: "default-user"}, zaptest.NewLogger(t))
+	require.NoError(t, err)
+	newServer := func(t *testing.T, addr string, logger *zap.Logger) *server.HTTPServer {
+		t.Helper()
+		httpSrv := newServeHTTPServer(server.NewMultiAgentServer(nil, nil), addr, "127.0.0.1:1", logger, server.DefaultCORSConfig(), chain, nil)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = httpSrv.Stop(ctx)
+		})
+		return httpSrv
+	}
+
+	t.Run("free port: served", func(t *testing.T) {
+		core, logs := observer.New(zapcore.InfoLevel)
+		httpSrv := newServer(t, "127.0.0.1:0", zap.New(core))
+		require.True(t, serveHTTPInBackground(context.Background(), httpSrv, zap.New(core)))
+
+		started := logs.FilterMessage("Starting HTTP/SSE server").All()
+		require.Len(t, started, 1)
+		addr := started[0].ContextMap()["address"].(string)
+		resp, err := http.Get("http://" + addr + "/health")
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	t.Run("taken port: not served, and said so", func(t *testing.T) {
+		taken, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = taken.Close() })
+
+		core, logs := observer.New(zapcore.InfoLevel)
+		httpSrv := newServer(t, taken.Addr().String(), zap.New(core))
+		require.False(t, serveHTTPInBackground(context.Background(), httpSrv, zap.New(core)))
+
+		failed := logs.FilterLevelExact(zapcore.ErrorLevel).All()
+		require.Len(t, failed, 1)
+		assert.Contains(t, failed[0].Message, "endpoints are not available")
+		assert.Empty(t, logs.FilterMessage("Starting HTTP/SSE server").All())
+	})
 }
 
 func TestHTTPScheme(t *testing.T) {
