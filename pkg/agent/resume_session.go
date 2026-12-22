@@ -183,7 +183,10 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// and the step prune below apply the same durability facts the loop does for
 	// its own batch: a park must never stand on an assistant row that did not
 	// save, and a step whose assistant row is missing must stay in the log.
-	replayMsg, replayFound := a.replayRecordedMessage(ctx, sess, sessionID, events)
+	replayMsg, replayFound, replayDeclined := a.replayRecordedMessage(ctx, sess, sessionID, events)
+	if replayDeclined != "" {
+		span.AddEvent("resume_session.replay_declined", map[string]interface{}{"reason": replayDeclined})
+	}
 
 	// A batch whose tools ran but whose assistant message never saved leaves
 	// the session looking like an earlier batch just finished. Whatever the
@@ -535,7 +538,10 @@ func sameToolCall(a, b ToolCall) bool {
 //     intents is the unsaved-batch case, which stays a refusal);
 //   - the session ends in the turn's user message, or in a finished tool batch
 //     that awaits the next response, so the message goes where it belongs.
-func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessionID string, events []eventlog.ExecutionEvent) (Message, bool) {
+//
+// declined names why a recorded response was not replayed, for the resume's
+// trace; it is empty when the response is replayed or none was recorded.
+func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessionID string, events []eventlog.ExecutionEvent) (_ Message, found bool, declined string) {
 	var recorded *eventlog.ExecutionEvent
 	for i := range events {
 		e := &events[i]
@@ -544,7 +550,7 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 		}
 	}
 	if recorded == nil {
-		return Message{}, false
+		return Message{}, false, ""
 	}
 	highestIntent := -1
 	var intentAtHighest *eventlog.ExecutionEvent
@@ -555,27 +561,30 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 		}
 	}
 	if recorded.StepIndex != highestIntent {
-		return Message{}, false
+		return Message{}, false, "not_highest_step"
 	}
 	var resp LLMResponse
-	if err := json.Unmarshal(recorded.Payload, &resp); err != nil || len(resp.ToolCalls) == 0 {
-		return Message{}, false
+	if err := json.Unmarshal(recorded.Payload, &resp); err != nil {
+		return Message{}, false, "undecodable"
+	}
+	if len(resp.ToolCalls) == 0 {
+		return Message{}, false, "no_tool_calls"
 	}
 	// A response cut off at max_tokens is never replayed: its tool calls may
 	// be truncated, and it is the response the output-token breaker refuses.
 	// Deciding from the durable payload keeps the refusal standing when the
 	// breaker exit's best-effort prune fails.
 	if resp.StopReason == "max_tokens" {
-		return Message{}, false
+		return Message{}, false, "max_tokens"
 	}
 	for _, e := range events {
 		if e.EventType == eventlog.EventToolCallIntent && e.StepIndex == recorded.StepIndex && !isQueryToolResultIntent(e) {
-			return Message{}, false
+			return Message{}, false, "started_calls"
 		}
 	}
 	msgs := rawSessionMessages(sess)
 	if len(msgs) == 0 || !(unansweredTurnTail(msgs) || msgs[len(msgs)-1].Role == "tool") {
-		return Message{}, false
+		return Message{}, false, "not_awaiting_response"
 	}
 	// The response must be the answer to the turn the session still ends in.
 	// The intent payload carries that turn (the opening user message's Turn);
@@ -591,9 +600,17 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 		Model        string `json:"model"`
 		Fold         bool   `json:"fold"`
 	}
-	if intentAtHighest == nil || json.Unmarshal(intentAtHighest.Payload, &intentMeta) != nil || intentMeta.Fold ||
-		intentMeta.AnsweredTurn == nil || *intentMeta.AnsweredTurn != msgs[len(msgs)-1].Turn {
-		return Message{}, false
+	if intentAtHighest == nil || json.Unmarshal(intentAtHighest.Payload, &intentMeta) != nil {
+		return Message{}, false, "no_answered_turn"
+	}
+	if intentMeta.Fold {
+		return Message{}, false, "fold"
+	}
+	if intentMeta.AnsweredTurn == nil {
+		return Message{}, false, "no_answered_turn"
+	}
+	if *intentMeta.AnsweredTurn != msgs[len(msgs)-1].Turn {
+		return Message{}, false, "turn_mismatch"
 	}
 	saved := func(list []Message) bool {
 		for _, m := range list {
@@ -606,14 +623,14 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 		return false
 	}
 	if saved(msgs) {
-		return Message{}, false
+		return Message{}, false, "already_saved"
 	}
 	if a.memory != nil && a.memory.store != nil {
 		rows, err := a.memory.store.ListMessagesBySeqRange(ctx, sessionID, 1, math.MaxInt64)
 		if err != nil {
 			zap.L().Warn("failed to read folded messages; not replaying the recorded response",
 				zap.String("session_id", sessionID), zap.Error(err))
-			return Message{}, false
+			return Message{}, false, "store_read_failed"
 		}
 		var folded []Message
 		for _, m := range rows {
@@ -622,13 +639,14 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 			}
 		}
 		if saved(folded) {
-			return Message{}, false
+			return Message{}, false, "already_saved"
 		}
 	}
 	return Message{
 		Role:                "assistant",
 		Content:             resp.Content,
 		ToolCalls:           resp.ToolCalls,
+		StopReason:          resp.StopReason,
 		Thinking:            resp.Thinking,
 		ThinkingBlocks:      resp.ThinkingBlocks,
 		AgentID:             a.GetID(),
@@ -648,7 +666,7 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 		// from filling in the resuming agent's model.
 		Model:     intentMeta.Model,
 		Timestamp: time.Now(),
-	}, true
+	}, true, ""
 }
 
 // unansweredTurnTail reports whether msgs ends in a user message that opened

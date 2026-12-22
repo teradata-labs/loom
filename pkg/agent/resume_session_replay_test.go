@@ -107,8 +107,9 @@ func TestResumeSession_ReplayedRowCarriesTheRecordedBilling(t *testing.T) {
 	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, "s-replay-billing", ag.config.Name, "")
 	ag.appendMessage(ctx, sess, Message{Role: "user", Content: "run crashy"}, true)
 	payload, err := json.Marshal(LLMResponse{
-		Content:   "running it",
-		ToolCalls: []llmtypes.ToolCall{{ID: "c1", Name: "crashy", Input: map[string]interface{}{"n": 1}}},
+		Content:    "running it",
+		StopReason: "tool_use",
+		ToolCalls:  []llmtypes.ToolCall{{ID: "c1", Name: "crashy", Input: map[string]interface{}{"n": 1}}},
 		Usage: Usage{
 			TotalTokens:                100,
 			CostUSD:                    0.5,
@@ -148,6 +149,7 @@ func TestResumeSession_ReplayedRowCarriesTheRecordedBilling(t *testing.T) {
 	assert.Equal(t, 2, replayed.CacheCreate5mTokens)
 	assert.Equal(t, 4, replayed.ThinkingTokens)
 	assert.Equal(t, "high", replayed.Effort)
+	assert.Equal(t, "tool_use", replayed.StopReason, "the stored row carries the recorded stop reason")
 	assert.Equal(t, "test", replayed.Model, "the row names the model that answered, from the recorded intent")
 }
 
@@ -687,4 +689,99 @@ func TestResumeSession_ReplayWithStartedQueryToolResult(t *testing.T) {
 		require.False(t, m.ToolResult.Success)
 		require.Equal(t, "outcome_unknown", m.ToolResult.Error.Code)
 	})
+}
+
+// A declined replay costs a second model call, so the trace says why the
+// recorded response was not used. A log with no recorded response has nothing
+// to decline and traces nothing.
+func TestResumeSession_DeclinedReplayIsTraced(t *testing.T) {
+	const id = "s-replay-declined"
+	calls := []llmtypes.ToolCall{{ID: "c1", Name: "crashy", Input: map[string]interface{}{}}}
+	batch, err := json.Marshal(LLMResponse{StopReason: "tool_use", ToolCalls: calls})
+	require.NoError(t, err)
+	truncated, err := json.Marshal(LLMResponse{StopReason: "max_tokens", ToolCalls: calls})
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	intent := func(t *testing.T, log eventlog.EventLogStore, step int, typ eventlog.EventType, useID, payload string) {
+		t.Helper()
+		require.NoError(t, log.RecordIntent(ctx, id, step, 0, typ, useID, []byte(payload)))
+	}
+	result := func(t *testing.T, log eventlog.EventLogStore, payload []byte) {
+		t.Helper()
+		require.NoError(t, log.RecordResult(ctx, id, 0, 0, eventlog.EventLLMCallResult, "", payload))
+	}
+	for _, tc := range []struct {
+		reason string // "" means no replay_declined event
+		setup  func(t *testing.T, ag *Agent, sess *Session, log eventlog.EventLogStore, turn int64)
+	}{
+		{"", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, _ int64) {
+			intent(t, log, 0, eventlog.EventLLMCallIntent, "", `{"model":"test"}`)
+		}},
+		{"", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, turn int64) {
+			recordLLMResponse(t, log, id, 0, turn, batch) // replayed
+		}},
+		{"not_highest_step", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, turn int64) {
+			recordLLMResponse(t, log, id, 0, turn, batch)
+			intent(t, log, 1, eventlog.EventLLMCallIntent, "", `{"model":"test"}`)
+		}},
+		{"undecodable", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, turn int64) {
+			recordLLMResponse(t, log, id, 0, turn, []byte(`not json`))
+		}},
+		{"no_tool_calls", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, turn int64) {
+			recordLLMResponse(t, log, id, 0, turn, []byte(`{"content":"hello"}`))
+		}},
+		{"max_tokens", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, turn int64) {
+			recordLLMResponse(t, log, id, 0, turn, truncated)
+		}},
+		{"started_calls", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, turn int64) {
+			recordLLMResponse(t, log, id, 0, turn, batch)
+			intent(t, log, 0, eventlog.EventToolCallIntent, "c1", `{"tool_name":"crashy"}`)
+		}},
+		{"not_awaiting_response", func(t *testing.T, ag *Agent, sess *Session, log eventlog.EventLogStore, turn int64) {
+			ag.appendMessage(ctx, sess, Message{Role: "assistant", Content: "hello"}, false)
+			recordLLMResponse(t, log, id, 0, turn, batch)
+		}},
+		{"fold", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, turn int64) {
+			intent(t, log, 0, eventlog.EventLLMCallIntent, "", fmt.Sprintf(`{"answered_turn":%d,"fold":true}`, turn))
+			result(t, log, batch)
+		}},
+		{"no_answered_turn", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, _ int64) {
+			intent(t, log, 0, eventlog.EventLLMCallIntent, "", `{"model":"test"}`)
+			result(t, log, batch)
+		}},
+		{"turn_mismatch", func(t *testing.T, _ *Agent, _ *Session, log eventlog.EventLogStore, turn int64) {
+			recordLLMResponse(t, log, id, 0, turn+1, batch)
+		}},
+		{"already_saved", func(t *testing.T, ag *Agent, sess *Session, log eventlog.EventLogStore, _ int64) {
+			ag.appendMessage(ctx, sess, Message{Role: "assistant", ToolCalls: calls}, false)
+			ag.appendMessage(ctx, sess, Message{Role: "tool", ToolUseID: "c1", Content: "ok"}, false)
+			recordLLMResponse(t, log, id, 0, lastMessageTurn(sess), batch)
+		}},
+	} {
+		t.Run("reason="+tc.reason, func(t *testing.T) {
+			recorder := &recordingEventLog{}
+			tracer := &spanKeepingTracer{}
+			cfg := DefaultConfig()
+			cfg.PatternConfig = DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			ag := NewAgent(&mockBackend{}, &scriptedLLM{}, WithConfig(cfg), WithEventLog(recorder), WithTracer(tracer))
+			ag.tools.Register(&crashingTool{})
+			sess := ag.memory.GetOrCreateSessionWithAgent(ctx, id, ag.config.Name, "")
+			ag.appendMessage(ctx, sess, Message{Role: "user", Content: "go"}, true)
+			tc.setup(t, ag, sess, recorder, lastMessageTurn(sess))
+
+			// Some of these sessions are refused afterwards; the decline is
+			// traced either way.
+			_, _ = ag.ResumeSession(ctx, id)
+
+			declined := tracer.eventsNamed("resume_session.replay_declined")
+			if tc.reason == "" {
+				require.Empty(t, declined)
+				return
+			}
+			require.Len(t, declined, 1)
+			require.Equal(t, tc.reason, declined[0].Attributes["reason"])
+		})
+	}
 }

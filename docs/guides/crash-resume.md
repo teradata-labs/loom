@@ -99,6 +99,14 @@ is discarded, never a batch to run. Intents recorded before `answered_turn` exis
 carry no turn: those responses are never replayed, and the interrupted call
 is made again (see Limitations).
 
+When a recorded response is not replayed, the `agent.conversation.resume_session`
+span carries a `resume_session.replay_declined` event whose `reason` is one of
+`not_highest_step`, `undecodable`, `no_tool_calls`, `max_tokens`,
+`started_calls`, `not_awaiting_response`, `fold`, `no_answered_turn`,
+`turn_mismatch`, `already_saved` or `store_read_failed`. `already_saved`,
+`started_calls` and `not_awaiting_response` are normal for a resume that goes on
+from a saved batch.
+
 An execution gap means the process died while that call was running, or just
 after it ran but before its result was recorded. The two look the same, so
 resume does not guess: retrying could repeat a side effect (an email, a
@@ -243,7 +251,9 @@ loom sessions resume sess_checkout_7
 - Calls with an unknown outcome are never retried automatically. With
   `execution_log.unknown_outcome: stop` (the default) an operator settles them
   with `loom sessions resolve-gap`; with `fail`, resume records the call as
-  failed with "outcome unknown" and the turn goes on.
+  failed with "outcome unknown" and the turn goes on. Loom does not retry the
+  call, but the model sees the failure and can issue the same call again in the
+  same turn: keep `stop` for agents whose tools are not safe to run twice.
 - An LLM call interrupted by the crash is made again on resume, so its tokens
   are paid twice — except when the response was already recorded: resume
   replays a recorded response whose assistant message never saved and whose
