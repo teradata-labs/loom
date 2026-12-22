@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -691,6 +692,13 @@ func TestResumeSession_ReplayWithStartedQueryToolResult(t *testing.T) {
 	})
 }
 
+// failingRangeStore is a session store that cannot read folded messages.
+type failingRangeStore struct{ SessionStorage }
+
+func (failingRangeStore) ListMessagesBySeqRange(context.Context, string, int64, int64) ([]Message, error) {
+	return nil, errors.New("store down")
+}
+
 // A declined replay costs a second model call, so the trace says why the
 // recorded response was not used. A log with no recorded response has nothing
 // to decline and traces nothing.
@@ -757,6 +765,14 @@ func TestResumeSession_DeclinedReplayIsTraced(t *testing.T) {
 			ag.appendMessage(ctx, sess, Message{Role: "assistant", ToolCalls: calls}, false)
 			ag.appendMessage(ctx, sess, Message{Role: "tool", ToolUseID: "c1", Content: "ok"}, false)
 			recordLLMResponse(t, log, id, 0, lastMessageTurn(sess), batch)
+		}},
+		{"store_read_failed", func(t *testing.T, ag *Agent, sess *Session, log eventlog.EventLogStore, turn int64) {
+			store, err := NewSessionStore(filepath.Join(t.TempDir(), "replay.db"), ag.tracer)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			require.NoError(t, store.SaveSession(ctx, sess))
+			ag.memory.store = failingRangeStore{store}
+			recordLLMResponse(t, log, id, 0, turn, batch)
 		}},
 	} {
 		t.Run("reason="+tc.reason, func(t *testing.T) {
