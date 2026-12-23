@@ -42,12 +42,28 @@ func TestNewSQLiteBackend_Default(t *testing.T) {
 	assert.NotNil(t, backend.HumanRequestStore(), "HumanRequestStore should not be nil")
 }
 
+// defaultDataDir points the loom data directory of this test at a temporary
+// folder and returns the database path a nil config must then use. A test of
+// the default path must not run without it: with LOOM_DATA_DIR unset the
+// default is ~/.loom/loom.db, the database of whoever runs the tests, and
+// the constructor opens it and runs the schema setup of every store on it.
+func defaultDataDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("LOOM_DATA_DIR", dir)
+	return filepath.Join(dir, "loom.db")
+}
+
 func TestNewSQLiteBackend_NilConfig(t *testing.T) {
-	// nil config should use defaults - creates DB in default data dir
+	// A nil config uses the default: loom.db in the loom data directory.
+	dbPath := defaultDataDir(t)
+
 	backend, err := NewSQLiteBackend(nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, backend)
 	defer func() { _ = backend.Close() }()
+
+	assert.FileExists(t, dbPath, "a nil config opens loom.db in the loom data directory")
 }
 
 func TestSQLiteBackend_Ping(t *testing.T) {
@@ -135,6 +151,8 @@ func TestNewStorageBackend_SQLite(t *testing.T) {
 }
 
 func TestNewStorageBackend_NilConfig(t *testing.T) {
+	dbPath := defaultDataDir(t)
+
 	backend, err := NewStorageBackend(context.Background(), nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, backend)
@@ -142,6 +160,7 @@ func TestNewStorageBackend_NilConfig(t *testing.T) {
 
 	_, ok := backend.(*SQLiteBackend)
 	assert.True(t, ok, "nil config should default to SQLiteBackend")
+	assert.FileExists(t, dbPath, "a nil config opens loom.db in the loom data directory")
 }
 
 func TestNewStorageBackend_UnspecifiedType(t *testing.T) {

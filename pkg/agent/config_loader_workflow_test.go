@@ -17,17 +17,32 @@ import (
 	"github.com/teradata-labs/loom/pkg/validation"
 )
 
-// TestLoadWorkflowAgents_WeaverFormat tests loading a weaver-generated workflow
+// TestLoadWorkflowAgents_WeaverFormat tests loading a weaver-generated
+// workflow: an agent config with an embedded workflow section. The file is
+// written by the test. Before, the test read
+// ~/.loom/workflows/dnd-game-master-workflow.yaml of whoever ran it and
+// skipped when that file was missing, so it ran on no CI runner and, on a
+// developer's machine, depended on a file of theirs.
 func TestLoadWorkflowAgents_WeaverFormat(t *testing.T) {
-	homeDir, err := os.UserHomeDir()
-	require.NoError(t, err)
-
-	workflowPath := filepath.Join(homeDir, ".loom", "workflows", "dnd-game-master-workflow.yaml")
-
-	// Skip if workflow file doesn't exist
-	if _, err := os.Stat(workflowPath); os.IsNotExist(err) {
-		t.Skip("Workflow file not found, skipping test")
-	}
+	// The name field differs from the file name on purpose: the display
+	// name must come from the file name.
+	workflowYAML := `name: dnd-campaign-orchestrator
+description: Runs a tabletop session
+system_prompt: Coordinate the session.
+tools:
+  builtin:
+    - shell_execute
+workflow:
+  pattern: pipeline
+  agents:
+    - name: narrator
+      role: storyteller
+      tools:
+        - file_read
+    - name: rules-keeper
+`
+	workflowPath := filepath.Join(t.TempDir(), "dnd-game-master-workflow.yaml")
+	require.NoError(t, os.WriteFile(workflowPath, []byte(workflowYAML), 0o600))
 
 	// Create a mock LLM provider
 	provider := &mockLLMProvider{}
@@ -60,7 +75,7 @@ func TestLoadWorkflowAgents_WeaverFormat(t *testing.T) {
 	assert.Equal(t, "workflow_coordinator", coordinator.Metadata["type"])
 
 	// Check sub-agents are properly namespaced
-	require.NotEmpty(t, subAgents, "No sub-agents found")
+	require.Len(t, subAgents, 2, "one sub-agent for each agent of the workflow section")
 
 	for _, subAgent := range subAgents {
 		// Sub-agents should be namespaced as {workflow}:{agent-name} using filename
@@ -69,6 +84,23 @@ func TestLoadWorkflowAgents_WeaverFormat(t *testing.T) {
 		assert.Equal(t, "workflow_agent", subAgent.Metadata["type"])
 		assert.Equal(t, "dnd-game-master-workflow", subAgent.Metadata["workflow"])
 	}
+
+	// Each agent of the workflow section is its own sub-agent, in the file's
+	// order: its name after the workflow's, its own tools, and its role as
+	// the system prompt (the agent's name when the file gives no role).
+	narrator, keeper := subAgents[0], subAgents[1]
+	assert.Equal(t, "dnd-game-master-workflow:narrator", narrator.Name)
+	assert.Equal(t, "narrator", narrator.Metadata["agent_id"])
+	assert.Equal(t, []string{"file_read"}, narrator.GetTools().GetBuiltin(), "the narrator keeps its own tools")
+	assert.Equal(t, "storyteller", narrator.SystemPrompt, "the role is the system prompt")
+
+	assert.Equal(t, "dnd-game-master-workflow:rules-keeper", keeper.Name)
+	assert.Equal(t, "rules-keeper", keeper.Metadata["agent_id"])
+	assert.Empty(t, keeper.GetTools().GetBuiltin(), "an agent with no tools in the file has none")
+	assert.Equal(t, "rules-keeper", keeper.SystemPrompt, "with no role, the name is the system prompt")
+
+	// The coordinator keeps the tools of the file's root, not a sub-agent's.
+	assert.Equal(t, []string{"shell_execute"}, coordinator.GetTools().GetBuiltin())
 
 	t.Logf("✓ Coordinator: %s", coordinator.Name)
 	t.Logf("✓ Sub-agents (%d):", len(subAgents))
