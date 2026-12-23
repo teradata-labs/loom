@@ -57,6 +57,32 @@ type DBConfig struct {
 //	    EncryptionKey: os.Getenv("LOOM_DB_KEY"),
 //	})
 func OpenDB(config DBConfig) (*sql.DB, error) {
+	return openDB(config, false)
+}
+
+// OpenDBReadOnly opens an existing SQLite database, plain or encrypted, for
+// reading only. A statement that would change the database fails, and the
+// open does not create a missing file. It takes the key the way OpenDB does.
+//
+// backend.PreviewUpgrade calls it for `looms upgrade --dry-run`, which must
+// tell what an upgrade would do without a change to a database that a server
+// may have open. The mechanism is sqlitedriver.ReadOnlyPath (mode=ro).
+func OpenDBReadOnly(config DBConfig) (*sql.DB, error) {
+	return openDB(config, true)
+}
+
+// openDB is OpenDB and OpenDBReadOnly. The two differ only in the path they
+// hand to the driver, so the key lookup and the checks are in one place.
+func openDB(config DBConfig, readOnly bool) (*sql.DB, error) {
+	path := config.Path
+	if readOnly {
+		roPath, err := sqlitedriver.ReadOnlyPath(config.Path)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open database read-only: %w", err)
+		}
+		path = roPath
+	}
+
 	// busy_timeout and foreign_keys are per-connection settings, so they must
 	// ride in the DSN to reach every pooled connection — a post-open db.Exec
 	// configures only the one connection that runs it.
@@ -64,7 +90,7 @@ func OpenDB(config DBConfig) (*sql.DB, error) {
 		BusyTimeoutMS: 5000,
 		ForeignKeys:   true,
 	}
-	dsn := sqlitedriver.DSN(config.Path, opts)
+	dsn := sqlitedriver.DSN(path, opts)
 
 	// PRAGMA key is per-connection too, and gets it worse: an unkeyed
 	// connection to an encrypted database fails outright with "file is not a
@@ -88,7 +114,7 @@ func OpenDB(config DBConfig) (*sql.DB, error) {
 			return nil, fmt.Errorf("encryption enabled but no key provided (set EncryptionKey or LOOM_DB_KEY env var)")
 		}
 
-		keyedDSN, err := sqlitedriver.EncryptedDSN(config.Path, key, opts)
+		keyedDSN, err := sqlitedriver.EncryptedDSN(path, key, opts)
 		if err != nil {
 			return nil, fmt.Errorf("failed to set encryption key: %w", err)
 		}

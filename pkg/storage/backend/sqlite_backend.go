@@ -57,6 +57,39 @@ type SQLiteBackend struct {
 	tracer              observability.Tracer
 }
 
+// sqliteDBConfig returns the database path and the encryption settings of
+// cfg. A nil cfg or an empty path means the default path
+// ($LOOM_DATA_DIR/loom.db). NewSQLiteBackend and PreviewUpgrade both use it,
+// so a preview reads the file an upgrade would open.
+func sqliteDBConfig(cfg *loomv1.SQLiteStorageConfig) agent.DBConfig {
+	dbConfig := agent.DBConfig{Path: storage.GetDefaultLoomDBPath()}
+	if cfg == nil {
+		return dbConfig
+	}
+	if cfg.Path != "" {
+		dbConfig.Path = cfg.Path
+	}
+	if cfg.Encrypt {
+		dbConfig.EncryptDatabase = true
+		dbConfig.EncryptionKey = cfg.EncryptionKey
+	}
+	return dbConfig
+}
+
+// sqlitePendingMigrations converts migrations of the SQLite migrator to the
+// type MigrationInspector returns.
+func sqlitePendingMigrations(raw []sqlite.Migration) []*PendingMigration {
+	result := make([]*PendingMigration, len(raw))
+	for i, m := range raw {
+		result[i] = &PendingMigration{
+			Version:     safeInt32(m.Version),
+			Description: m.Description,
+			SQL:         m.UpSQL,
+		}
+	}
+	return result
+}
+
 // NewSQLiteBackend creates a new SQLite-backed storage backend.
 // If cfg is nil, uses default paths ($LOOM_DATA_DIR/loom.db).
 func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Tracer) (*SQLiteBackend, error) {
@@ -64,20 +97,9 @@ func NewSQLiteBackend(cfg *loomv1.SQLiteStorageConfig, tracer observability.Trac
 		tracer = observability.NewNoOpTracer()
 	}
 
-	// Determine database path
-	dbPath := storage.GetDefaultLoomDBPath()
-	if cfg != nil && cfg.Path != "" {
-		dbPath = cfg.Path
-	}
-
-	// Build encryption config
-	dbConfig := agent.DBConfig{
-		Path: dbPath,
-	}
-	if cfg != nil && cfg.Encrypt {
-		dbConfig.EncryptDatabase = true
-		dbConfig.EncryptionKey = cfg.EncryptionKey
-	}
+	// Database path and encryption settings
+	dbConfig := sqliteDBConfig(cfg)
+	dbPath := dbConfig.Path
 
 	// Create session store (main store, creates schema)
 	sessionStore, err := agent.NewSessionStoreWithConfig(dbConfig, tracer)
@@ -264,15 +286,7 @@ func (b *SQLiteBackend) PendingMigrations(ctx context.Context) ([]*PendingMigrat
 	if err != nil {
 		return nil, err
 	}
-	result := make([]*PendingMigration, len(raw))
-	for i, m := range raw {
-		result[i] = &PendingMigration{
-			Version:     safeInt32(m.Version),
-			Description: m.Description,
-			SQL:         m.UpSQL,
-		}
-	}
-	return result, nil
+	return sqlitePendingMigrations(raw), nil
 }
 
 // StorageDetails implements StorageDetailProvider by querying the migrator for
