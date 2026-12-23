@@ -13,9 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/client"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/docker/runtime"
 	"github.com/teradata-labs/loom/pkg/observability"
@@ -101,9 +100,9 @@ func NewDockerExecutor(ctx context.Context, config DockerExecutorConfig) (*Docke
 	config.Logger.Info("creating docker executor", zap.String("docker_host", config.DockerHost))
 
 	// Create Docker client
-	dockerClient, err := client.NewClientWithOpts(
+	dockerClient, err := client.New(
+		// API version negotiation is the client's default.
 		client.WithHost(config.DockerHost),
-		client.WithAPIVersionNegotiation(),
 	)
 	if err != nil {
 		config.Logger.Error("failed to create Docker client", zap.Error(err))
@@ -112,7 +111,12 @@ func NewDockerExecutor(ctx context.Context, config DockerExecutorConfig) (*Docke
 
 	// Verify Docker daemon is reachable
 	config.Logger.Debug("pinging Docker daemon")
-	if _, err := dockerClient.Ping(ctx); err != nil {
+	// The ping also negotiates the API version, so a daemon older than
+	// the client supports (API 1.40, Docker Engine 19.03) is refused here,
+	// with the client's reason. Without it the client drops that error
+	// and every later call fails with the daemon's "client version too
+	// new".
+	if _, err := dockerClient.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		// #nosec G104 -- best-effort cleanup on initialization failure
 		_ = dockerClient.Close()
 		config.Logger.Error("failed to ping Docker daemon", zap.Error(err))
@@ -317,14 +321,11 @@ func (de *DockerExecutor) createContainer(ctx context.Context, containerID strin
 
 	// Create container
 	de.logger.Debug("creating Docker container", zap.String("container_id", containerID))
-	resp, err := de.dockerClient.ContainerCreate(
-		ctx,
-		containerConfig,
-		hostConfig,
-		nil,         // NetworkingConfig
-		nil,         // Platform
-		containerID, // Container name
-	)
+	resp, err := de.dockerClient.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config:     containerConfig,
+		HostConfig: hostConfig,
+		Name:       containerID,
+	})
 	if err != nil {
 		de.logger.Error("failed to create container",
 			zap.String("container_id", containerID),
@@ -344,7 +345,7 @@ func (de *DockerExecutor) createContainer(ctx context.Context, containerID strin
 
 	// Start container
 	de.logger.Debug("starting container", zap.String("container_id", resp.ID))
-	if err := de.dockerClient.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if _, err := de.dockerClient.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
 		de.logger.Error("failed to start container",
 			zap.String("container_id", resp.ID),
 			zap.Error(err),
@@ -399,7 +400,7 @@ func (de *DockerExecutor) ensureContainerStarted(ctx context.Context, containerI
 	de.logger.Debug("ensuring container is started", zap.String("container_id", containerID))
 
 	// Inspect container to get current state
-	inspect, err := de.dockerClient.ContainerInspect(ctx, containerID)
+	inspect, err := de.dockerClient.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		de.logger.Error("failed to inspect container",
 			zap.String("container_id", containerID),
@@ -409,9 +410,9 @@ func (de *DockerExecutor) ensureContainerStarted(ctx context.Context, containerI
 	}
 
 	// If not running, start it
-	if !inspect.State.Running {
+	if state := inspect.Container.State; state == nil || !state.Running {
 		de.logger.Info("container not running, starting it", zap.String("container_id", containerID))
-		if err := de.dockerClient.ContainerStart(ctx, containerID, container.StartOptions{}); err != nil {
+		if _, err := de.dockerClient.ContainerStart(ctx, containerID, client.ContainerStartOptions{}); err != nil {
 			de.logger.Error("failed to start container",
 				zap.String("container_id", containerID),
 				zap.Error(err),
@@ -498,7 +499,7 @@ func (de *DockerExecutor) executeCommand(ctx context.Context, containerID string
 	}
 
 	// Create exec config
-	execConfig := container.ExecOptions{
+	execConfig := client.ExecCreateOptions{
 		Cmd:          command,
 		Env:          envVars,
 		WorkingDir:   workingDir,
@@ -508,7 +509,7 @@ func (de *DockerExecutor) executeCommand(ctx context.Context, containerID string
 	}
 
 	// Create exec instance
-	execID, err := de.dockerClient.ContainerExecCreate(ctx, containerID, execConfig)
+	execID, err := de.dockerClient.ExecCreate(ctx, containerID, execConfig)
 	if err != nil {
 		de.logger.Error("failed to create exec",
 			zap.String("container_id", containerID),
@@ -520,7 +521,7 @@ func (de *DockerExecutor) executeCommand(ctx context.Context, containerID string
 	de.logger.Debug("exec instance created", zap.String("exec_id", execID.ID))
 
 	// Attach to exec instance
-	attachResp, err := de.dockerClient.ContainerExecAttach(ctx, execID.ID, container.ExecAttachOptions{})
+	attachResp, err := de.dockerClient.ExecAttach(ctx, execID.ID, client.ExecAttachOptions{})
 	if err != nil {
 		de.logger.Error("failed to attach to exec",
 			zap.String("exec_id", execID.ID),
@@ -587,7 +588,7 @@ func (de *DockerExecutor) executeCommand(ctx context.Context, containerID string
 	}
 
 	// Get exit code
-	inspectResp, err := de.dockerClient.ContainerExecInspect(ctx, execID.ID)
+	inspectResp, err := de.dockerClient.ExecInspect(ctx, execID.ID, client.ExecInspectOptions{})
 	if err != nil {
 		de.logger.Error("failed to inspect exec", zap.Error(err))
 		return nil, nil, 0, fmt.Errorf("failed to inspect exec: %w", err)
@@ -678,7 +679,7 @@ func (de *DockerExecutor) rotateContainer(ctx context.Context, containerID strin
 	// Stop container
 	timeout := 10 // 10 seconds
 	de.logger.Debug("stopping container", zap.String("container_id", containerID), zap.Int("timeout_seconds", timeout))
-	if err := de.dockerClient.ContainerStop(ctx, containerID, container.StopOptions{Timeout: &timeout}); err != nil {
+	if _, err := de.dockerClient.ContainerStop(ctx, containerID, client.ContainerStopOptions{Timeout: &timeout}); err != nil {
 		de.logger.Warn("failed to stop container during rotation",
 			zap.String("container_id", containerID),
 			zap.Error(err),
@@ -688,7 +689,7 @@ func (de *DockerExecutor) rotateContainer(ctx context.Context, containerID strin
 
 	// Remove container
 	de.logger.Debug("removing container", zap.String("container_id", containerID))
-	if err := de.dockerClient.ContainerRemove(ctx, containerID, container.RemoveOptions{
+	if _, err := de.dockerClient.ContainerRemove(ctx, containerID, client.ContainerRemoveOptions{
 		Force: true,
 	}); err != nil {
 		de.logger.Error("failed to remove container",
@@ -723,7 +724,7 @@ func (de *DockerExecutor) Health(ctx context.Context) error {
 	}
 
 	de.logger.Debug("pinging Docker daemon")
-	_, err := de.dockerClient.Ping(ctx)
+	_, err := de.dockerClient.Ping(ctx, client.PingOptions{})
 	if err != nil {
 		de.logger.Error("Docker daemon ping failed", zap.Error(err))
 		return fmt.Errorf("docker daemon not reachable: %w", err)
@@ -762,7 +763,7 @@ func (de *DockerExecutor) GetContainerLogs(ctx context.Context, containerID stri
 	)
 
 	// Build log options
-	options := container.LogsOptions{
+	options := client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Timestamps: timestamps,

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -27,9 +27,8 @@ func skipUnlessDockerDaemon(t *testing.T) {
 	}
 
 	host := detectDockerHost()
-	cli, err := client.NewClientWithOpts(
+	cli, err := client.New(
 		client.WithHost(host),
-		client.WithAPIVersionNegotiation(),
 	)
 	if err != nil {
 		t.Skipf("skipping: cannot create Docker client: %v", err)
@@ -38,7 +37,7 @@ func skipUnlessDockerDaemon(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := cli.Ping(ctx); err != nil {
+	if _, err := cli.Ping(ctx, client.PingOptions{}); err != nil {
 		t.Skipf("skipping: no Docker daemon reachable at %s (Docker Desktop or OrbStack required): %v", host, err)
 	}
 }

@@ -5,6 +5,8 @@ The Docker Backend provides containerized code execution within the Loom LLM age
 
 **Target Audience**: Architects, academics, advanced developers
 
+**Status**: ⚠️ Partial. This document describes the design. The code in `pkg/docker` differs from it in ways that matter: the scheduler never marks a container running, so a container is not reused, and not removed, after the execution that created it; nothing retries a failed call; and `Execute` has no timeout of its own and cannot be cancelled while it reads a command's output ([#816](https://github.com/teradata-labs/loom/issues/816)). The pool sizes, cold-start rates and other figures below are design estimates, not measurements of this code. No loom binary uses the package.
+
 
 ## Table of Contents
 
@@ -385,8 +387,8 @@ sequenceDiagram
 ```
 
 **Properties**:
-- **Synchronous Execution**: `Execute()` blocks until command completes or context timeout
-- **Error Handling**: Container creation failures trigger immediate retry with new pool entry
+- **Synchronous Execution**: `Execute()` blocks until the command completes. The Docker API calls take the caller's context; the read of the command's output does not watch it (#816)
+- **Error Handling**: A container creation failure is returned to the caller. Nothing is retried
 - **Concurrency**: Multiple executions run in parallel in separate containers (pool size limit applies)
 - **Observability**: Every execution creates parent span (`docker.execute`) with duration and exit code attributes
 
@@ -1161,18 +1163,16 @@ go test -race ./pkg/docker/...
 **Strategy**:
 - **No Nested Locks**: Single lock per critical section (no lock ordering concerns)
 - **Separation of Concerns**: Scheduler holds lock only for pool operations; Docker API calls happen in executor without scheduler lock held
-- **Timeouts**: Context timeout on Docker API calls (propagated via Go context)
+- **Timeouts**: The caller's context bounds each Docker API call. The package sets no timeout of its own
 
 **Worst-Case Scenario**: Docker daemon unresponsive
 1. `GetOrCreateContainer()` attempts Docker create API call
-2. Context timeout triggers after 30 seconds
+2. The call returns when the caller's context ends; without a deadline on that context it waits for the daemon
 3. Lock released, error returned to caller
 4. Stuck container marked "failed" (if partially created)
 5. Cleanup goroutine removes failed container in next run (5-minute interval)
 
-**Deadlock Testing**:
-- Stress test: 100 concurrent `Execute()` calls for 10 minutes (no deadlocks observed)
-- Chaos test: Docker daemon restart during execution (graceful recovery, no deadlocks)
+**Deadlock Testing**: 📋 Planned. The repository has no stress test (concurrent `Execute()` calls) and no test that restarts the daemon during an execution.
 
 
 ## Error Handling Philosophy
@@ -1184,7 +1184,7 @@ go test -race ./pkg/docker/...
 - **Invalid Container Request**: Return validation error (malformed proto enum, reserved env keys)
 
 **Graceful Degradation for Transient Errors**:
-- **Container Creation Timeout**: Retry once with exponential backoff, then fail
+- **Container Creation Failure or Timeout**: Returned to the caller. Nothing is retried (📋 a retry is planned)
 - **Trace Forwarding Failure**: Log warning, continue execution (observability optional, not critical path)
 
 **Zero-Tolerance for Data Loss**:
@@ -1205,8 +1205,8 @@ go test -race ./pkg/docker/...
 - **Container Pool Exhaustion**: Error returned (caller can retry or use different runtime)
 
 **Cleanup Errors** (background goroutine):
-- **Container Removal Failure**: Logged as error (`zap.Error`), container marked "failed" for retry
-- **Stuck Container**: Forced removal after 5-minute timeout (`docker rm -f`)
+- **Container Removal Failure**: Logged as error (`zap.Error`) and returned by the rotation; the removal is not retried
+- **Stuck Container**: An entry still in the creating state after 5 minutes is marked failed, and dropped from the scheduler after 10. The Docker container itself is not removed (#816)
 
 
 ### Recovery
@@ -1388,20 +1388,27 @@ TraceCollector detects version field, routes to appropriate parser.
 
 ### Docker Engine API
 
-**Reference**: [Docker Engine API v1.43](https://docs.docker.com/engine/api/v1.43/)
+**Reference**: [Docker Engine API](https://docs.docker.com/reference/api/engine/)
 
 **Relationship**: Docker backend uses Docker Engine REST API for container lifecycle management (create, start, exec, logs, stop, remove)
 
-**Adaptation**: Wrapper around official `github.com/docker/docker/client` Go SDK with:
-- Error handling and retry logic (transient failures)
-- Context timeout enforcement (default 30 seconds)
+**Supported daemons**: Docker Engine 19.03 or later (API 1.40). The client negotiates the API version with the daemon when the scheduler and the executor are created, between 1.40 and the client's newest (1.57 in `github.com/moby/moby/client` v0.6.4). An older daemon is refused there with the client's error (`the minimum supported API version is 1.40`).
+
+**Adaptation**: Wrapper around the official Go client, `github.com/moby/moby/client` (types from `github.com/moby/moby/api`; before 2026-12 the same client under its old module path, `github.com/docker/docker`), with:
+- Errors wrapped with the step that failed
 - Structured logging for debugging (zap integration)
 
+The wrapper does not retry a failed call and sets no timeout of its own; a call is bounded by the context the caller passes.
+
 **Key API Calls**:
+- `Ping()`: Reach the daemon and negotiate the API version (startup), and health checks
 - `ContainerCreate()`: Create container from image with resource limits
-- `ContainerExecCreate()`: Prepare command execution in container
-- `ContainerExecAttach()`: Attach to exec instance for stdout/stderr streams
-- `ContainerRemove()`: Remove container with force flag option
+- `ContainerStart()`, `ContainerInspect()`: Start a container; start a stopped one again
+- `ExecCreate()`: Prepare command execution in container
+- `ExecAttach()`: Attach to exec instance for stdin and the stdout/stderr streams
+- `ExecInspect()`: Read the command's exit code
+- `ContainerLogs()`: Read the container's logs
+- `ContainerStop()`, `ContainerRemove()`: Stop and remove a container on rotation (remove with the force flag)
 
 
 ### W3C Trace Context
