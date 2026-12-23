@@ -494,7 +494,7 @@ Type in the editor to access quick commands:
 | `/model` | Switch LLM model/provider |
 | `/agents` | Open agents dialog |
 | `/workflows` | Open workflows dialog |
-| `/apps` | Open MCP apps browser |
+| `/apps` | Open MCP apps browser. Opens the app's page on the server's HTTP port in your browser; on a server that requires auth that page is a `401` unless a proxy adds the bearer token ([Apps Browser](http-server.md#apps-browser)) |
 | `/mcp` | Add MCP server |
 | `/patterns` | Open pattern browser |
 | `/sidebar` | Toggle sidebar |

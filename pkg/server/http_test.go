@@ -61,7 +61,7 @@ func TestCORSMiddleware(t *testing.T) {
 			requestMethod:      "GET",
 			expectedOrigin:     "https://example.com",
 			expectedMethods:    "GET, POST, DELETE",
-			expectedHeaders:    "*",
+			expectedHeaders:    "*, Authorization",
 			expectedStatusCode: http.StatusOK,
 		},
 		{
@@ -448,4 +448,44 @@ func TestIsClientCanceled(t *testing.T) {
 			assert.Equal(t, tt.want, isClientCanceled(tt.err))
 		})
 	}
+}
+
+// A list that allows every header also names Authorization, which "*" does
+// not cover in the Fetch standard; any other list is rendered as configured.
+func TestCORSAllowHeaders(t *testing.T) {
+	tests := []struct {
+		name    string
+		allowed []string
+		want    string
+	}{
+		{"wildcard", []string{"*"}, "*, Authorization"},
+		{"wildcard with other headers", []string{"Content-Type", "*"}, "Content-Type, *, Authorization"},
+		{"wildcard that already names it", []string{"*", "authorization"}, "*, authorization"},
+		{"explicit list is left alone", []string{"Content-Type", "X-Request-Id"}, "Content-Type, X-Request-Id"},
+		{"explicit list that names it", []string{"Content-Type", "Authorization"}, "Content-Type, Authorization"},
+		{"empty", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, corsAllowHeaders(tt.allowed))
+		})
+	}
+}
+
+// With the default configuration, the preflight for a cross-origin request
+// that carries a bearer token is answered with Authorization allowed.
+func TestCORSMiddleware_DefaultConfigAllowsAuthorization(t *testing.T) {
+	h := NewHTTPServer(nil, "", "", zap.NewNop())
+	handler := h.corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodOptions, "/v1/weave:stream", nil)
+	req.Header.Set("Origin", "https://app.example.com")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	req.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, "*, Authorization", rr.Header().Get("Access-Control-Allow-Headers"))
 }

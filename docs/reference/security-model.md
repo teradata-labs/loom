@@ -49,7 +49,7 @@ header is the sole source of user identity for all tenant-scoped operations.
 
 ### How It Works
 
-1. A client sends a gRPC request with `x-user-id` metadata.
+1. A client sends a gRPC request with `x-user-id` metadata. Over HTTP, the gateway forwards a header named `Grpc-Metadata-<key>` as gRPC metadata `<key>`, so an HTTP caller sends `Grpc-Metadata-X-User-Id`; a plain `X-User-Id` HTTP header is not forwarded.
 2. Loom's `UserIDUnaryInterceptor` or `UserIDStreamInterceptor` extracts the value.
 3. The value is validated for length and character constraints (see [What Loom Validates](#what-loom-validates)).
 4. The validated user ID is stored in the Go `context.Context` via `postgres.ContextWithUserID()`.
@@ -344,7 +344,7 @@ The proxy must:
 |---------------|---------|
 | Authenticate the user | JWT, OAuth, mTLS, SAML, or any identity protocol |
 | Set `x-user-id` header | With the verified user identity (e.g., email, sub claim, UUID) |
-| Strip client-provided `x-user-id` | Prevent clients from spoofing identity by sending their own header |
+| Strip client-provided `x-user-id` | Prevent clients from spoofing identity by sending their own header. On the HTTP port, strip client-provided `Grpc-Metadata-*` headers too: the gateway turns each one into gRPC metadata |
 | Forward to Loom gRPC | Over TLS or a trusted network |
 
 ### What Happens Without a Proxy
