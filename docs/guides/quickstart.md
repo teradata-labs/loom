@@ -31,7 +31,7 @@ Get a working Loom agent running in 5 minutes. The server (`looms`) hosts your a
 
 ## Prerequisites
 
-- **Go 1.25+**: [Download](https://go.dev/dl/)
+- **Go 1.26+**: [Download](https://go.dev/dl/). `go.mod` names the exact release (1.26.12 today). An older Go, from 1.21 on, downloads that toolchain by itself unless `GOTOOLCHAIN=local` is set.
 - **just**: `brew install just` (macOS) or `cargo install just`
 - **buf**: [Install](https://buf.build/docs/installation) (required for proto code generation)
 - **protoc-gen-go** and **protoc-gen-go-grpc**: Install with `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest && go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest`

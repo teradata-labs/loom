@@ -408,8 +408,9 @@ func listDeps(t target, plat platform, cgo string) ([]pkgInfo, error) {
 // builds the binaries. The standard library and runtime are linked into every
 // binary, so their BSD license text must travel with it like any other.
 //
-// The text comes from the toolchain selected for this module (go.mod pins
-// `toolchain`, and GOTOOLCHAIN switches any older local Go up to it), and it
+// The text comes from the toolchain selected for this module (the `go` line
+// of go.mod names the release, and GOTOOLCHAIN switches any older local Go up
+// to it), and it
 // has been identical across every Go release since 1.23, so -check does not
 // depend on who runs it.
 func goStdlibLicense() (string, error) {

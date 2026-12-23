@@ -24,7 +24,7 @@ Thank you for your interest in contributing to Loom! This document provides guid
 
 ### Prerequisites
 
-- **Go 1.24+** - Required for development
+- **Go 1.26+** - Required for development. `go.mod` names the exact release (1.26.12 today). An older Go, from 1.21 on, downloads that toolchain by itself unless `GOTOOLCHAIN=local` is set
 - **Buf CLI** - For proto generation (`brew install bufbuild/buf/buf` or see [buf.build](https://buf.build))
 - **Just** - Task runner (`brew install just` or `cargo install just`)
 - **Git** - Version control

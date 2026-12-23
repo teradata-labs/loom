@@ -55,7 +55,7 @@ Before using the Docker backend:
 3. **Go Development Environment** (for programmatic usage):
    ```bash
    go version
-   # Should be Go 1.25+
+   # Should be Go 1.26+ (go.mod names the exact release; an older Go downloads it unless GOTOOLCHAIN=local)
    ```
 
 4. **Hawk Service** (optional, for distributed tracing):

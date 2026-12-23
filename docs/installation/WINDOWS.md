@@ -68,7 +68,7 @@ scoop install loom loom-server
 
 ### Prerequisites
 
-1. **Go 1.25+**
+1. **Go 1.26+** (`go.mod` names the exact release (1.26.12 today). An older Go, from 1.21 on, downloads that toolchain by itself unless `GOTOOLCHAIN=local` is set)
    ```powershell
    # With winget
    winget install Golang.Go
