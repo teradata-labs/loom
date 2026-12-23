@@ -363,11 +363,7 @@ func (a *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return util.InfoMsg{Msg: "HTTP server not configured"}
 			}
 
-			// Replace wildcard addresses with localhost
-			httpAddr = strings.Replace(httpAddr, "0.0.0.0", "localhost", 1)
-			httpAddr = strings.Replace(httpAddr, "[::]", "localhost", 1)
-			httpAddr = strings.Replace(httpAddr, "::", "localhost", 1)
-			baseURL := "http://" + httpAddr
+			baseURL := appsBaseURL(httpAddr, serverCfg.GetTls().GetEnabled())
 
 			// Convert proto apps to dialog items
 			var items []appsDialog.AppItem

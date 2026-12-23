@@ -34,6 +34,8 @@ Apps can be created from three surfaces:
 
 All apps are served at `http://localhost:5006/apps/<name>` and as MCP resources at `ui://loom/<name>`.
 
+On a server with `server.auth.enabled: true` and `server.auth.mode: required`, `/apps/<name>` answers `401` without an `Authorization: Bearer <jwt>` header. A browser does not send one when it opens a page, so the URLs in this guide work in a browser only with auth disabled or optional, or behind a proxy that adds the header. The MCP resources are not affected. See [Apps Browser](../reference/http-server.md#apps-browser).
+
 ## Prerequisites
 
 - Loom server running (`looms serve`)

@@ -68,6 +68,8 @@ server:
   http_port: 5006  # default: 5006, 0 = disabled
 ```
 
+**Credentials** (Unreleased, after v1.4.0): the endpoint requires what the gRPC server requires. With `server.auth.enabled: true` and `server.auth.mode: required`, send `Authorization: Bearer <jwt>`; without a valid token the response is a plain `401` with no stream. The request body is limited to 16 MiB (`413` above it). See [SSE Authentication and Identity](http-server.md#sse-authentication-and-identity).
+
 **Enable HTTP/SSE**:
 ```bash
 looms config set server.http_port 5006

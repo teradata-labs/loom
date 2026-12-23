@@ -105,6 +105,12 @@ Loom supports **TLS/HTTPS** for securing gRPC and HTTP/SSE connections between c
 - gRPC over TLS (port 60051)
 - HTTP/REST+SSE over HTTPS (port 5006)
 
+**One setting, both ports**: with `server.tls.enabled: true` the gRPC port and the HTTP port both serve TLS, with the same certificate. The HTTP port then serves HTTPS only. A plain-HTTP request to it gets `400 Bad Request` (`Client sent an HTTP request to an HTTPS server.`) and reaches no route, so clients, health probes and a reverse proxy in front of the port must use `https://`. There is no setting that keeps the HTTP port on plain HTTP while TLS is enabled. A client that still uses `http://` shows in the server log at Warn, from logger `net/http`: `http: TLS handshake error from <address>: client sent an HTTP request to an HTTPS server`.
+
+**Changed in**: Unreleased (after v1.4.0). In v1.4.0 and earlier the HTTP port served plain HTTP even with TLS enabled: `/health`, `/v1/weave:stream` and `/apps` were served unencrypted, bearer tokens included, and every REST gateway route answered `503`, because the gateway connected to the gRPC port without TLS.
+
+**REST gateway connection**: the gateway routes on the HTTP port reach the service over an in-memory gRPC connection inside the server process, not through the gRPC port. They run the same authentication as the gRPC port and need no certificate of their own.
+
 **TLS Versions**:
 - Minimum: TLS 1.2
 - Recommended: TLS 1.3
@@ -128,8 +134,8 @@ Loom supports **TLS/HTTPS** for securing gRPC and HTTP/SSE connections between c
 
 | Service | Protocol | Default Port | TLS Required? |
 |---------|----------|--------------|---------------|
-| gRPC | gRPC/HTTP2 | 60051 | Optional |
-| HTTP/REST+SSE | HTTP/1.1 | 5006 | Optional |
+| gRPC | gRPC/HTTP2 | 60051 | Optional (`server.tls.enabled`) |
+| HTTP/REST+SSE | HTTP/1.1; HTTP/2 is also offered when TLS is enabled | 5006 | Optional; follows `server.tls.enabled`, same certificate as gRPC |
 | ACME Challenge | HTTP | 80 | Yes (Let's Encrypt mode only) |
 
 **Firewall Rules** (Let's Encrypt mode):
@@ -531,11 +537,11 @@ openssl rsa -noout -modulus -in server.key | openssl md5
 **Default**: `false`
 **Required**: No
 
-**Description**: Require client certificates (mutual TLS).
+**Description**: Require client certificates (mutual TLS). 📋 Planned: mutual TLS is not implemented.
 
 **Behavior**:
-- `false`: Client certificates optional (server-only TLS)
-- `true`: Client certificates required (mTLS), connections without client cert rejected
+- `false`: Server-only TLS. The server asks no client for a certificate.
+- `true`: With `server.tls.enabled: true`, `looms serve` refuses to start (`server.tls.manual.require_client_cert is true, but mutual TLS is not implemented`). In v1.4.0 and earlier the setting was accepted and ignored, and the server admitted clients without a certificate.
 
 **See**: [Mutual TLS (mTLS)](#mutual-tls-mtls) section.
 
@@ -940,10 +946,10 @@ ip_addresses:
 
 **Type**: `int32`
 **Default**: `365`
-**Range**: `1` - `3650` (10 years)
+**Range**: `1` or more. No upper limit is enforced; 3650 (10 years) is a sensible maximum
 **Required**: No
 
-**Description**: Certificate validity period in days.
+**Description**: Certificate validity period in days. A negative value is refused at startup. In v1.4.0 and earlier, leaving the key out was refused too (`validity_days must be positive, got 0`); it now means 365.
 
 **Recommendation**:
 - Development: 365 days (1 year)
@@ -1036,7 +1042,7 @@ Self-signed certificates are generated **in-memory only** and are **not persiste
 
 ## Mutual TLS (mTLS)
 
-> **Warning: mTLS is not yet implemented.** The `ca_file` and `require_client_cert` fields are accepted in configuration but are currently ignored. The server never sets `ClientAuth` or `ClientCAs` on the TLS config. See `pkg/tls/manual.go` for the TODO.
+> **Warning: mTLS is not yet implemented.** The server never sets `ClientAuth` or `ClientCAs` on the TLS config (see `pkg/tls/manual.go` for the TODO), so it cannot require or verify a client certificate. `require_client_cert: true` is refused at startup when TLS is enabled, so that no server runs that admits clients the configuration meant to keep out (in v1.4.0 and earlier it was accepted and ignored). `ca_file` is accepted and unused. Everything below this warning describes the planned behavior, not what the server does today; the configurations shown with `require_client_cert: true` do not start. To require client certificates today, terminate mutual TLS at a proxy in front of the server.
 
 ### Overview
 
@@ -1413,6 +1419,9 @@ grpcurl -v -insecure \
 ### Test HTTPS
 
 ```bash
+# Static health check (served by the HTTP server itself)
+curl -v https://loom.example.com:5006/health
+
 # Test HTTP gateway
 curl -v https://loom.example.com:5006/v1/health
 
@@ -1658,7 +1667,7 @@ nmap --script ssl-enum-ciphers -p 60051 loom.example.com
 
 ### 6. Enable mTLS for Service-to-Service
 
-> **Note**: mTLS is 📋 Planned but not yet implemented. The `ca_file` and `require_client_cert` fields are accepted in configuration but currently ignored. See the [mTLS section](#mutual-tls-mtls) for details.
+> **Note**: mTLS is 📋 Planned but not yet implemented. `require_client_cert: true` is refused at startup and `ca_file` is unused, so the configuration below does not start today. See the [mTLS section](#mutual-tls-mtls) for details.
 
 **Recommendation** (once implemented): Use mTLS for service-to-service communication in zero-trust networks.
 
@@ -1786,7 +1795,7 @@ server:
 
 **Options**:
 1. **Loom Server**: TLS handled by Loom (this guide)
-2. **Reverse Proxy**: TLS handled by nginx/Traefik (Loom uses plain gRPC)
+2. **Reverse Proxy**: TLS handled by nginx/Traefik (Loom runs with `server.tls.enabled: false` and serves plain gRPC and plain HTTP to the proxy). With `server.auth.enabled: true` Loom starts without TLS only on a loopback host, so the proxy must run on the same machine; otherwise enable TLS in Loom too and have the proxy connect to both ports over TLS.
 3. **Service Mesh**: TLS handled by Istio/Linkerd (transparent mTLS)
 
 **Recommendation**: Reverse proxy for advanced features, Loom for simplicity.

@@ -29,15 +29,24 @@ type SelfSignedProvider struct {
 	x509Cert *x509.Certificate
 }
 
-// NewSelfSignedProvider creates a self-signed certificate provider.
+// defaultSelfSignedValidityDays is the validity of a self-signed certificate
+// when server.tls.self_signed.validity_days is not set.
+const defaultSelfSignedValidityDays = 365
+
+// NewSelfSignedProvider creates a self-signed certificate provider. It
+// writes the defaults it applies (validity, hostname) into config.
 func NewSelfSignedProvider(config *loomv1.SelfSignedConfig) (*SelfSignedProvider, error) {
 	if config == nil {
 		return nil, fmt.Errorf("self-signed config is nil")
 	}
 
-	// Validate and apply defaults
-	if config.ValidityDays <= 0 {
+	// Validate and apply defaults. A validity that is not set (0) is the
+	// documented default; a negative one is a mistake.
+	if config.ValidityDays < 0 {
 		return nil, fmt.Errorf("validity_days must be positive, got %d", config.ValidityDays)
+	}
+	if config.ValidityDays == 0 {
+		config.ValidityDays = defaultSelfSignedValidityDays
 	}
 
 	// Default to localhost if no hostnames specified

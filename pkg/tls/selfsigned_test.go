@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/tls"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -166,6 +167,16 @@ func TestSelfSignedProvider_DefaultHostnames(t *testing.T) {
 	assert.Contains(t, status.Certificate.Domains, "localhost")
 }
 
+// validity_days that is not set means the default the proto documents, 365
+// days. It used to fail startup with "validity_days must be positive, got 0".
+func TestSelfSignedProvider_ValidityDefaultsTo365Days(t *testing.T) {
+	provider, err := NewSelfSignedProvider(&loomv1.SelfSignedConfig{Hostnames: []string{"localhost"}})
+	require.NoError(t, err)
+
+	validity := provider.x509Cert.NotAfter.Sub(provider.x509Cert.NotBefore)
+	assert.Equal(t, 365*24*time.Hour, validity)
+}
+
 func TestSelfSignedProvider_InvalidConfig(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -174,13 +185,6 @@ func TestSelfSignedProvider_InvalidConfig(t *testing.T) {
 		{
 			name:   "nil config",
 			config: nil,
-		},
-		{
-			name: "zero validity",
-			config: &loomv1.SelfSignedConfig{
-				Hostnames:    []string{"localhost"},
-				ValidityDays: 0,
-			},
 		},
 		{
 			name: "negative validity",

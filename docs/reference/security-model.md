@@ -49,7 +49,7 @@ header is the sole source of user identity for all tenant-scoped operations.
 
 ### How It Works
 
-1. A client sends a gRPC request with `x-user-id` metadata.
+1. A client sends a gRPC request with `x-user-id` metadata. Over HTTP, the gateway forwards a header named `Grpc-Metadata-<key>` as gRPC metadata `<key>`, so an HTTP caller sends `Grpc-Metadata-X-User-Id`; a plain `X-User-Id` HTTP header is not forwarded.
 2. Loom's `UserIDUnaryInterceptor` or `UserIDStreamInterceptor` extracts the value.
 3. The value is validated for length and character constraints (see [What Loom Validates](#what-loom-validates)).
 4. The validated user ID is stored in the Go `context.Context` via `postgres.ContextWithUserID()`.
@@ -132,9 +132,9 @@ handled by an upstream reverse proxy or API gateway.
 | Function | Status | Who Must Provide |
 |----------|--------|-----------------|
 | Password authentication | Not implemented | Reverse proxy / identity provider |
-| JWT verification | Not implemented | Reverse proxy / API gateway |
+| JWT verification | Supabase-issued JWTs only: `looms serve` verifies the bearer token when `server.auth.enabled: true` (provider `supabase`; HS256 secret or JWKS URL). Any other issuer is not supported | Reverse proxy / API gateway for other issuers |
 | OAuth 2.0 / OIDC | Not implemented | Reverse proxy / identity provider |
-| mTLS client certificate validation | Available via TLS config, but does not map cert to user ID | Reverse proxy or custom interceptor |
+| mTLS client certificate validation | Not implemented. The server never asks a client for a certificate, and `server.tls.manual.require_client_cert: true` is refused at startup | Reverse proxy that terminates mutual TLS |
 | Session token management | Not implemented | Reverse proxy / application layer |
 | Rate limiting per user | Not implemented | Reverse proxy / API gateway |
 | IP allowlisting | Not implemented | Reverse proxy / firewall |
@@ -344,7 +344,7 @@ The proxy must:
 |---------------|---------|
 | Authenticate the user | JWT, OAuth, mTLS, SAML, or any identity protocol |
 | Set `x-user-id` header | With the verified user identity (e.g., email, sub claim, UUID) |
-| Strip client-provided `x-user-id` | Prevent clients from spoofing identity by sending their own header |
+| Strip client-provided `x-user-id` | Prevent clients from spoofing identity by sending their own header. On the HTTP port, strip client-provided `Grpc-Metadata-*` headers too: the gateway turns each one into gRPC metadata |
 | Forward to Loom gRPC | Over TLS or a trusted network |
 
 ### What Happens Without a Proxy
@@ -395,8 +395,9 @@ Client (with client cert) --> Loom (mTLS, custom interceptor maps cert CN to x-u
 
 This requires a custom gRPC interceptor that extracts the Common Name (CN) or Subject
 Alternative Name (SAN) from the client certificate and injects it as the user ID. Loom's
-built-in mTLS support (see `docs/reference/tls.md`) handles TLS termination, but does not
-automatically map certificates to user IDs.
+own TLS (see `docs/reference/tls.md`) is server-only: it does not ask a client for a
+certificate, so this pattern also needs mutual TLS terminated in front of Loom (a proxy
+or service mesh), or in an embedder's own gRPC server. `looms serve` does not offer it.
 
 ### 5. Single-User Development (No Proxy)
 

@@ -27,6 +27,25 @@ looms serve --http-port 5006
 looms serve --http-port 0
 ```
 
+## HTTP or HTTPS
+
+The HTTP port follows `server.tls.enabled`:
+
+| `server.tls.enabled` | The HTTP port serves | Base URL |
+|---|---|---|
+| `false` (default) | Plain HTTP | `http://<host>:<http_port>` |
+| `true` | HTTPS only, with the certificate the gRPC port presents. A plain-HTTP request gets `400 Bad Request` (`Client sent an HTTP request to an HTTPS server.`) and reaches no route. | `https://<host>:<http_port>` |
+
+The examples on this page use `http://localhost:5006`; on a TLS-enabled server use `https://` (and `curl --cacert <ca file>`, or `-k` for a self-signed development certificate). A health probe on a TLS-enabled server needs HTTPS too (Kubernetes: `scheme: HTTPS` on the `httpGet` probe). See [TLS Configuration](./tls.md).
+
+**Changed in**: Unreleased (after v1.4.0). In v1.4.0 and earlier the HTTP port served plain HTTP even with TLS enabled, and the gateway routes answered `503` on such a server.
+
+The gateway routes reach the service over an in-memory gRPC connection inside the server process, with the interceptor chain of the gRPC port. They do not connect to the gRPC port, so they work whether or not it requires TLS.
+
+Embedders: `HTTPServer.SetTLSConfig` makes an `HTTPServer` serve HTTPS, `HTTPServer.UseInProcessGateway(server.StartInProcessGRPC(register, serverOptions...))` gives its gateway the in-memory connection (without it the gateway dials the gRPC address with no transport security), and `HTTPServer.Serve(ctx, listener)` serves on a listener you choose (`HTTPServer.Listen` opens the one for the server's address; `Start` is `Listen` then `Serve`). `Serve` refuses a TLS configuration that names no certificate. `Stop` shuts the HTTP server down, then closes the gateway's connection to the gRPC server, then stops the in-memory gRPC server.
+
+What `net/http` itself reports on the port (a failed TLS handshake, a panic in a handler, an accept error) is written to the server's log at Warn by the logger `net/http`.
+
 ## Endpoints
 
 ### Core Endpoints
@@ -74,6 +93,60 @@ The response includes `sessions` for the current page and `total_count`: the num
 - **Apps UI**: `GET /apps/` - Browse and interact with Loom apps (available when an app HTML provider is configured)
 
 The `/apps/` endpoint serves the HTML UI for Loom apps. Requests to `/apps` (without trailing slash) are redirected to `/apps/`.
+
+**Changed in**: Unreleased (after v1.4.0). Earlier versions served `/apps/` and `/apps/<name>` to any caller.
+
+`/apps/` and `/apps/<name>` are served in-process, so `looms serve` runs the gRPC unary interceptors on them itself, as it does for the `ListUIApps` and `GetUIApp` RPCs:
+
+| Server setting | `/apps/` and `/apps/<name>` |
+|----------------|------------------------------|
+| `server.auth.enabled: true`, `server.auth.mode: required` (the default mode) | `401 Unauthorized` without a valid `Authorization: Bearer <jwt>` header. A request that is not admitted gets `401` whatever the app name, so it cannot tell a valid name from an invalid or unknown one. |
+| `server.auth.enabled: true`, `server.auth.mode: optional` | A request with no token is served, as the gRPC server serves it in this mode: the rows for auth disabled apply. A token that is present but invalid gets `401`. **Optional mode does not protect app pages.** |
+| Auth disabled, PostgreSQL storage with `storage.postgres.require_user_id: true` | `401 Unauthorized` without a `Grpc-Metadata-X-User-Id` header. |
+| Auth disabled otherwise | Open, as before. |
+
+A `Grpc-Metadata-X-User-Id` value that is longer than 256 characters or contains a control character is refused with `400 Bad Request`, as on every other route.
+
+A browser does not add an `Authorization` header when it navigates to a page. With auth required, open an app page through a proxy that adds the header, or fetch the HTML with a script that sends it. There is no cookie or query-parameter sign-in for `/apps/`.
+
+This applies to the TUI: its `/apps` command lists the apps over gRPC, with the TUI's own credentials, and then opens `http://<http address>/apps/<name>` in the browser (`https://` when the server reports TLS enabled). On a server with auth required the list still works, and the page the browser opens is the `401` response (`authorization bearer token required`) unless a proxy in front of the HTTP port adds the header. The TUI does not detect this and still reports `Opened <name> in browser` ([#811](https://github.com/teradata-labs/loom/issues/811)).
+
+### Routes that are not authenticated
+
+`/health`, `/swagger-ui`, `/openapi.json` and the redirect from `/apps` to `/apps/` serve fixed content and never require credentials. Every other route requires what the gRPC server requires for the same call, in the same auth mode.
+
+### Request Body Limit
+
+**Added in**: Unreleased (after v1.4.0). Earlier versions read a request body of any size.
+
+The server reads at most 16 MiB (16,777,216 bytes) of a request body on every route. A larger body is refused: `/v1/weave:stream` answers `413 Request Entity Too Large` and starts no stream; a gateway route answers `400 Bad Request` (`request body too large`) without calling the gRPC server. The limit is not configurable.
+
+The limit is four times the 4 MiB the gRPC server accepts for one message, because a JSON body is larger than the message it encodes:
+
+| Content | Size in JSON | Effect |
+|---------|--------------|--------|
+| A `bytes` field, such as the `content` of `POST /v1/artifacts` | Base64: four thirds of its size | An upload of up to about 4 MiB of content works over HTTP as it does over gRPC. |
+| Non-ASCII text written as `\u` escapes (the default of Python's `json` module) | Up to three times its UTF-8 size | Accepted whenever the message fits the gRPC limit. |
+| ASCII or control characters written as `\u` escapes (six bytes each; Go's `encoding/json` writes `<`, `>` and `&` this way), or whitespace between tokens | Up to six times, or more with whitespace | A body like this can be over 16 MiB while its message is under 4 MiB. It is refused over HTTP; the same message is accepted over gRPC. |
+
+A gateway request whose body is under 16 MiB and whose message is over 4 MiB is refused by the gRPC server: `429 Too Many Requests` (`received message larger than max`), as before.
+
+`/v1/weave:stream` reads its body only after the request is admitted, so a request without the credentials the server requires is refused without its body being read.
+
+### Refused Requests in the Server Log
+
+A request that `/v1/weave:stream` or an `/apps` route refuses before it serves anything (a malformed `Grpc-Timeout` header, no valid credentials, a body that does not decode, a body over the limit) writes one log line at Info level:
+
+| Field | Value |
+|-------|-------|
+| message | `HTTP request refused` |
+| `grpc_method` | The RPC the route stands in for, for example `/loom.v1.LoomService/StreamWeave` |
+| `path` | The request path |
+| `grpc_code` | The gRPC status code, for example `Unauthenticated` |
+| `http_status` | The HTTP status sent |
+| `remote_addr` | The caller's address as the server sees it (the proxy's address behind a proxy) |
+
+The line never contains the token or any other header value. A gateway route is refused either by the gateway in this process (a body over the limit, a body that does not decode, a malformed `Grpc-Timeout`) or by the gRPC server (missing or invalid credentials). Neither writes this line.
 
 ## CORS Configuration
 
@@ -145,7 +218,7 @@ server:
 | `enabled` | bool | `true` | Enable/disable CORS |
 | `allowed_origins` | []string | `["*"]` | Allowed origin domains (wildcard or specific) |
 | `allowed_methods` | []string | `["GET", "POST", ...]` | Allowed HTTP methods |
-| `allowed_headers` | []string | `["*"]` | Allowed request headers |
+| `allowed_headers` | []string | `["*"]` | Allowed request headers. A list that contains `*` is sent as `*, Authorization`: in the Fetch standard `*` does not cover the `Authorization` header, so a browser that follows it refuses a cross-origin bearer token otherwise (Chrome 159 accepts it under `*` alone; other browsers were not tested). A list without `*` is sent as configured, so name `Authorization` in it when clients sign in. |
 | `exposed_headers` | []string | `["Content-Length", ...]` | Headers exposed to browser |
 | `allow_credentials` | bool | `false` | Allow credentials (cookies, auth headers) |
 | `max_age` | int | `86400` | Preflight cache duration (seconds) |
@@ -266,6 +339,25 @@ curl -X POST http://localhost:5006/v1/sessions \
 ```
 
 CORS headers will be present in response.
+
+### SSE Authentication and Identity
+
+**Changed in**: Unreleased (after v1.4.0). Earlier versions ran `/v1/weave:stream` without authentication or user identity.
+
+`/v1/weave:stream` calls the service in-process, so `looms serve` runs the gRPC stream interceptors on it itself. HTTP headers are mapped to gRPC metadata with the same rules as the gateway routes:
+
+| Header | Effect |
+|--------|--------|
+| `Authorization: Bearer <jwt>` | Verified when `server.auth.enabled: true`; the token subject becomes the user. |
+| `Grpc-Metadata-X-User-Id: <id>` | Legacy user identity when auth is disabled (as on gateway routes). |
+| neither | SQLite storage: `default-user`. PostgreSQL storage: `storage.postgres.default_user_id`, or `401 Unauthorized` when `storage.postgres.require_user_id` is true. Always `401` when `server.auth.enabled` is true and `server.auth.mode` is `required` (the default mode). |
+| `Grpc-Timeout: <n><unit>` | Sets the deadline of the turn, as on gateway routes (for example `30S`). When it passes, the stream ends with an error event (`"stage": "EXECUTION_STAGE_FAILED"`, `context deadline exceeded`). Without the header the HTTP server sets no deadline. |
+
+With `server.auth.mode: optional`, a request with no token is not refused: it runs as the user the `Grpc-Metadata-X-User-Id` header names, or as the default user, exactly as with auth disabled. A token that is present but invalid is refused with `401` in both modes. Use `required` when every SSE turn must be authenticated.
+
+A rejected request returns a plain HTTP error status before any SSE headers are written; the agent does not run, and the request body is not read. A body that does not decode as a `WeaveRequest` is `400 Bad Request` for an admitted caller.
+
+`HTTPServer` applies these rules only when the embedding program installs the gRPC server's interceptors on it (`SetStreamInterceptors`, `SetUnaryInterceptors`), as `looms serve` does. A program that builds an `HTTPServer` and installs none serves `/v1/weave:stream` and `/apps` to every caller.
 
 ### SSE Streaming
 

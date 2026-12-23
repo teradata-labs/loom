@@ -1548,6 +1548,99 @@ func buildServerAuthConfig(config *Config, logger *zap.Logger) server.AuthConfig
 	}
 }
 
+// serveInterceptors is the interceptor chain of looms serve: what decides
+// whether a call is admitted and which user it runs as. The gRPC server and
+// the HTTP server's in-process routes (SSE StreamWeave, /apps) both take it
+// from here, so no door is served with a different chain, or with none.
+type serveInterceptors struct {
+	unary  []grpc.UnaryServerInterceptor
+	stream []grpc.StreamServerInterceptor
+}
+
+// buildServeInterceptors builds the chain from the server configuration. When
+// Supabase-JWT auth is enabled the authenticator runs first and establishes
+// the user identity from the token's subject; the user-ID interceptor then
+// defers to that identity (see extractUserID in pkg/server). When auth is
+// disabled, only the user-ID interceptor runs.
+func buildServeInterceptors(ctx context.Context, config *Config, userIDCfg server.UserIDConfig, logger *zap.Logger) (serveInterceptors, error) {
+	var chain serveInterceptors
+	if config.Server.Auth.Enabled {
+		authr, err := server.NewAuthenticator(ctx, buildServerAuthConfig(config, logger))
+		if err != nil {
+			return serveInterceptors{}, err
+		}
+		chain.unary = append(chain.unary, authr.UnaryServerInterceptor())
+		chain.stream = append(chain.stream, authr.StreamServerInterceptor())
+	}
+	chain.unary = append(chain.unary, server.UserIDUnaryInterceptor(userIDCfg))
+	chain.stream = append(chain.stream, server.UserIDStreamInterceptor(userIDCfg))
+	return chain, nil
+}
+
+// grpcServerOptions returns the chain as gRPC server options.
+func (c serveInterceptors) grpcServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(c.unary...),
+		grpc.ChainStreamInterceptor(c.stream...),
+	}
+}
+
+// newServeHTTPServer builds the HTTP server of looms serve.
+//
+// The chain is installed on it: the SSE StreamWeave endpoint and the /apps
+// routes are served in-process, not through the gRPC server, so they run the
+// chain themselves; an HTTP server built without it would serve them to
+// anyone.
+//
+// The gateway routes reach the service through an in-memory gRPC server
+// started here with the same chain, never through the network listener. A
+// gateway route therefore requires what the gRPC door requires, and works
+// however the network listener is secured (the gateway has no certificate to
+// present to a listener that requires TLS).
+//
+// With a TLS manager (server.tls.enabled), the HTTP port serves HTTPS with
+// the certificate the gRPC port presents, so a bearer token sent to either
+// port is encrypted. A nil tlsManager serves plain HTTP.
+func newServeHTTPServer(svc *server.MultiAgentServer, httpAddr, grpcAddr string, logger *zap.Logger, cors server.CORSConfig, chain serveInterceptors, tlsManager *tls.Manager) *server.HTTPServer {
+	httpSrv := server.NewHTTPServerWithCORS(svc, httpAddr, grpcAddr, logger, cors)
+	httpSrv.SetStreamInterceptors(chain.stream...)
+	httpSrv.SetUnaryInterceptors(chain.unary...)
+	httpSrv.UseInProcessGateway(server.StartInProcessGRPC(func(r grpc.ServiceRegistrar) {
+		loomv1.RegisterLoomServiceServer(r, svc)
+	}, chain.grpcServerOptions()...))
+	if tlsManager != nil {
+		httpSrv.SetTLSConfig(tlsManager.TLSConfig())
+	}
+	return httpSrv
+}
+
+// serveHTTPInBackground binds the HTTP server's port and serves on it in a
+// goroutine. It reports whether the port was bound: false means the HTTP
+// endpoints are not available, and the reason has been logged at Error.
+func serveHTTPInBackground(ctx context.Context, httpSrv *server.HTTPServer, logger *zap.Logger) bool {
+	ln, err := httpSrv.Listen()
+	if err != nil {
+		logger.Error("HTTP server failed to bind its port; the HTTP/REST+SSE endpoints are not available", zap.Error(err))
+		return false
+	}
+	logger.Info("Starting HTTP/SSE server", zap.String("address", ln.Addr().String()))
+	go func() {
+		if err := httpSrv.Serve(ctx, ln); err != nil {
+			logger.Error("HTTP server failed", zap.Error(err))
+		}
+	}()
+	return true
+}
+
+// httpScheme is the URL scheme of the HTTP port: https when the server has
+// TLS enabled.
+func httpScheme(tlsEnabled bool) string {
+	if tlsEnabled {
+		return "https"
+	}
+	return "http"
+}
+
 func runServe(cmd *cobra.Command, args []string) {
 	// Validate configuration
 	if err := config.Validate(); err != nil {
@@ -2700,59 +2793,38 @@ func runServe(cmd *cobra.Command, args []string) {
 
 	// Create TLS manager if enabled
 	var tlsManager *tls.Manager
+	var tlsConfig *loomv1.TLSConfig
 	if config.Server.TLS.Enabled {
 		logger.Info("TLS enabled", zap.String("mode", config.Server.TLS.Mode))
 
-		// Convert config to proto format
-		tlsConfig := &loomv1.TLSConfig{
-			Enabled: true,
-			Mode:    config.Server.TLS.Mode,
+		// Convert config to proto format. The manager fills in the defaults
+		// (a self-signed validity, a hostname), and GetServerConfig reports
+		// this same value, so what it reports is what the certificate has.
+		var known bool
+		tlsConfig, known = serveTLSConfig(config.Server.TLS)
+		if !known {
+			logger.Fatal("Unsupported TLS mode",
+				zap.String("mode", config.Server.TLS.Mode),
+				zap.String("supported", "manual, letsencrypt, or self-signed"))
 		}
 
-		// Add mode-specific config
 		switch config.Server.TLS.Mode {
 		case "manual":
-			tlsConfig.Manual = &loomv1.ManualTLSConfig{
-				CertFile: config.Server.TLS.Manual.CertFile,
-				KeyFile:  config.Server.TLS.Manual.KeyFile,
-				CaFile:   config.Server.TLS.Manual.CAFile,
-			}
 			logger.Info("  Manual TLS configuration",
 				zap.String("cert", config.Server.TLS.Manual.CertFile),
 				zap.String("key", config.Server.TLS.Manual.KeyFile))
 
 		case "letsencrypt":
-			tlsConfig.Letsencrypt = &loomv1.LetsEncryptConfig{
-				Domains:           config.Server.TLS.LetsEncrypt.Domains,
-				Email:             config.Server.TLS.LetsEncrypt.Email,
-				AcmeDirectoryUrl:  config.Server.TLS.LetsEncrypt.ACMEDirectoryURL,
-				HttpChallengePort: int32(config.Server.TLS.LetsEncrypt.HTTPChallengePort),
-				CacheDir:          config.Server.TLS.LetsEncrypt.CacheDir,
-				AutoRenew:         config.Server.TLS.LetsEncrypt.AutoRenew,
-				RenewBeforeDays:   int32(config.Server.TLS.LetsEncrypt.RenewBeforeDays),
-				AcceptTos:         config.Server.TLS.LetsEncrypt.AcceptTOS,
-			}
 			logger.Info("  Let's Encrypt configuration",
 				zap.Strings("domains", config.Server.TLS.LetsEncrypt.Domains),
 				zap.String("email", config.Server.TLS.LetsEncrypt.Email),
 				zap.String("acme", config.Server.TLS.LetsEncrypt.ACMEDirectoryURL))
 
 		case "self-signed":
-			tlsConfig.SelfSigned = &loomv1.SelfSignedConfig{
-				Hostnames:    config.Server.TLS.SelfSigned.Hostnames,
-				IpAddresses:  config.Server.TLS.SelfSigned.IPAddresses,
-				ValidityDays: int32(config.Server.TLS.SelfSigned.ValidityDays),
-				Organization: config.Server.TLS.SelfSigned.Organization,
-			}
 			logger.Info("  Self-signed configuration", zap.Strings("hostnames", config.Server.TLS.SelfSigned.Hostnames))
 			if len(config.Server.TLS.SelfSigned.IPAddresses) > 0 {
 				logger.Info("  IP addresses", zap.Strings("ips", config.Server.TLS.SelfSigned.IPAddresses))
 			}
-
-		default:
-			logger.Fatal("Unsupported TLS mode",
-				zap.String("mode", config.Server.TLS.Mode),
-				zap.String("supported", "manual, letsencrypt, or self-signed"))
 		}
 
 		var err error
@@ -2813,34 +2885,23 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Warn("SQLite backend does not support user ID requirement; require_user_id ignored")
 	}
 
-	// Build the interceptor chain. When Supabase-JWT auth is enabled it runs
-	// first and establishes the user identity from the token's subject; the
-	// legacy user-id interceptor then defers to that identity (see extractUserID).
-	// When auth is disabled, only the legacy interceptor runs (unchanged behavior).
-	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 2)
-	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
+	// One interceptor chain for the gRPC server and for the routes the HTTP
+	// server serves in-process (see serveInterceptors).
+	interceptors, err := buildServeInterceptors(context.Background(), config, userIDCfg, logger)
+	if err != nil {
+		logger.Fatal("failed to initialize Supabase-JWT authenticator", zap.Error(err))
+	}
 	if config.Server.Auth.Enabled {
-		authr, err := server.NewAuthenticator(context.Background(), buildServerAuthConfig(config, logger))
-		if err != nil {
-			logger.Fatal("failed to initialize Supabase-JWT authenticator", zap.Error(err))
-		}
-		unaryInterceptors = append(unaryInterceptors, authr.UnaryServerInterceptor())
-		streamInterceptors = append(streamInterceptors, authr.StreamServerInterceptor())
 		logger.Info("Supabase-JWT authentication enabled",
 			zap.String("mode", config.Server.Auth.Mode),
 			zap.Bool("hs256", config.Server.Auth.Supabase.JWTSecret != ""),
 			zap.Bool("jwks", config.Server.Auth.Supabase.JWKSURL != ""),
 		)
 	}
-	unaryInterceptors = append(unaryInterceptors, server.UserIDUnaryInterceptor(userIDCfg))
-	streamInterceptors = append(streamInterceptors, server.UserIDStreamInterceptor(userIDCfg))
 
 	// Create gRPC server with optional TLS and the interceptor chain.
 	var grpcServer *grpc.Server
-	serverOpts := []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(unaryInterceptors...),
-		grpc.ChainStreamInterceptor(streamInterceptors...),
-	}
+	serverOpts := interceptors.grpcServerOptions()
 	if tlsManager != nil {
 		creds := credentials.NewTLS(tlsManager.TLSConfig())
 		serverOpts = append(serverOpts, grpc.Creds(creds))
@@ -3506,42 +3567,10 @@ func runServe(cmd *cobra.Command, args []string) {
 
 	// Configure TLS if enabled
 	if tlsManager != nil {
-		// Build TLS proto config
-		tlsProtoConfig := &loomv1.TLSConfig{
-			Enabled: true,
-			Mode:    config.Server.TLS.Mode,
-		}
-
-		// Add mode-specific TLS config
-		switch config.Server.TLS.Mode {
-		case "manual":
-			tlsProtoConfig.Manual = &loomv1.ManualTLSConfig{
-				CertFile: config.Server.TLS.Manual.CertFile,
-				KeyFile:  config.Server.TLS.Manual.KeyFile,
-				CaFile:   config.Server.TLS.Manual.CAFile,
-			}
-		case "letsencrypt":
-			tlsProtoConfig.Letsencrypt = &loomv1.LetsEncryptConfig{
-				Domains:           config.Server.TLS.LetsEncrypt.Domains,
-				Email:             config.Server.TLS.LetsEncrypt.Email,
-				AcmeDirectoryUrl:  config.Server.TLS.LetsEncrypt.ACMEDirectoryURL,
-				HttpChallengePort: int32(config.Server.TLS.LetsEncrypt.HTTPChallengePort),
-				CacheDir:          config.Server.TLS.LetsEncrypt.CacheDir,
-				AutoRenew:         config.Server.TLS.LetsEncrypt.AutoRenew,
-				RenewBeforeDays:   int32(config.Server.TLS.LetsEncrypt.RenewBeforeDays),
-				AcceptTos:         config.Server.TLS.LetsEncrypt.AcceptTOS,
-			}
-		case "self-signed":
-			tlsProtoConfig.SelfSigned = &loomv1.SelfSignedConfig{
-				Hostnames:    config.Server.TLS.SelfSigned.Hostnames,
-				IpAddresses:  config.Server.TLS.SelfSigned.IPAddresses,
-				ValidityDays: int32(config.Server.TLS.SelfSigned.ValidityDays),
-				Organization: config.Server.TLS.SelfSigned.Organization,
-			}
-		}
-
+		// The configuration the manager was built from, with the defaults
+		// the manager applied.
 		loomService.ConfigureTLS(tlsManager, &loomv1.ServerConfig{
-			Tls: tlsProtoConfig,
+			Tls: tlsConfig,
 		})
 	}
 
@@ -4067,27 +4096,28 @@ func runServe(cmd *cobra.Command, args []string) {
 			}
 		}
 
-		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
+		// With server TLS enabled the HTTP port serves HTTPS with the gRPC
+		// port's certificate.
+		scheme := httpScheme(tlsManager != nil)
+		httpSrv = newServeHTTPServer(loomService, httpAddr, addr, logger, corsConfig, interceptors, tlsManager)
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
 			httpSrv.SetAppHTMLProvider(uiRegistry)
 			logger.Info("UI apps available via HTTP",
-				zap.String("url", fmt.Sprintf("http://%s/apps/", httpAddr)))
+				zap.String("url", fmt.Sprintf("%s://%s/apps/", scheme, httpAddr)))
 		}
 
-		go func() {
-			logger.Info("Starting HTTP/SSE server", zap.String("address", httpAddr))
-			if err := httpSrv.Start(context.Background()); err != nil {
-				logger.Error("HTTP server failed", zap.Error(err))
-			}
-		}()
-
-		// Wait a moment for HTTP server to start
-		time.Sleep(100 * time.Millisecond)
-		logger.Info("HTTP/REST+SSE endpoints available",
-			zap.String("sse_endpoint", fmt.Sprintf("http://%s/v1/weave:stream", httpAddr)),
-			zap.String("health_endpoint", fmt.Sprintf("http://%s/health", httpAddr)))
+		// The endpoints are reported only once the port is bound. When it
+		// cannot be bound the server goes on without its HTTP port, as it
+		// always has, and says so instead of reporting endpoints nobody can
+		// reach.
+		if serveHTTPInBackground(context.Background(), httpSrv, logger) {
+			logger.Info("HTTP/REST+SSE endpoints available",
+				zap.Bool("tls", tlsManager != nil),
+				zap.String("sse_endpoint", fmt.Sprintf("%s://%s/v1/weave:stream", scheme, httpAddr)),
+				zap.String("health_endpoint", fmt.Sprintf("%s://%s/health", scheme, httpAddr)))
+		}
 	}
 
 	// Start soft-delete cleanup goroutine if storage supports it (PostgreSQL)

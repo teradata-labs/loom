@@ -1848,6 +1848,24 @@ func (c *Config) validateAuth() error {
 	return nil
 }
 
+// validateTLS refuses TLS settings the server would accept and not apply.
+//
+// Mutual TLS is not implemented: the server never asks a client for a
+// certificate. A configuration that requires client certificates must not
+// start a server that admits clients without one, so it is an error here
+// rather than a setting that is read and ignored.
+func (c *Config) validateTLS() error {
+	if !c.Server.TLS.Enabled {
+		return nil
+	}
+	if c.Server.TLS.Manual.RequireClientCert {
+		return fmt.Errorf("server.tls.manual.require_client_cert is true, but mutual TLS is not implemented: " +
+			"the server would accept clients without a certificate; remove the setting " +
+			"(and terminate mutual TLS at a proxy in front of the server if you need it)")
+	}
+	return nil
+}
+
 // isLoopbackHost reports whether a server host binds only the loopback interface.
 // An empty host binds all interfaces and is therefore NOT loopback.
 func isLoopbackHost(host string) bool {
@@ -1970,6 +1988,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid port: %d (must be 1-65535)", c.Server.Port)
 	}
 
+	if err := c.validateTLS(); err != nil {
+		return err
+	}
 	if err := c.validateAuth(); err != nil {
 		return err
 	}
