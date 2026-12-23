@@ -15,6 +15,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -1082,4 +1083,33 @@ func TestMessageLabels_ReplayedCallerLabelsDoNotAliasStoredRows(t *testing.T) {
 		"a replayed row must not alias the caller's map")
 	require.Equal(t, "me", messages[0].Labels["owner"],
 		"the row keeps the labels it arrived with")
+}
+
+// A resume that replays the recorded response adds the assistant message without
+// a provider call. It is labelled at arrival like any other, and so is the tool
+// result behind it.
+func TestMessageLabels_ReplayedResponseIsLabelled(t *testing.T) {
+	recorder := &recordingEventLog{}
+	ag := newEventLogAgent(t, &scriptedLLM{}, newSQLiteSessions(t), recorder, &crashingTool{})
+	ag.memory.SetMessageLabeler(func(m *Message) map[string]string {
+		return map[string]string{"role": m.Role}
+	})
+
+	ctx := context.Background()
+	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, "s-replay-labels", ag.config.Name, "")
+	ag.appendMessage(ctx, sess, Message{Role: "user", Content: "run crashy"}, true)
+	payload, err := json.Marshal(LLMResponse{
+		Content:   "running it",
+		ToolCalls: []llmtypes.ToolCall{{ID: "c1", Name: "crashy", Input: map[string]interface{}{"n": 1}}},
+	})
+	require.NoError(t, err)
+	recordLLMResponse(t, recorder, "s-replay-labels", 0, lastMessageTurn(sess), payload)
+	_, err = ag.ResumeSession(ctx, "s-replay-labels")
+	require.NoError(t, err)
+
+	messages := rawSessionMessages(sess)
+	require.Len(t, messages, 4) // question, replayed call, its result, reply
+	for _, m := range messages {
+		require.Equal(t, map[string]string{"role": m.Role}, m.Labels, m.Content)
+	}
 }
