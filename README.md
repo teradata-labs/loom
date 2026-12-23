@@ -160,7 +160,7 @@ See the [MCP Probe guide](docs/guides/mcp-probe.md) for negotiation, MRTR elicit
 |------|-------------|
 | `manage_skills` | Two actions: `list` the skill library annotated with what is active for the session, or `load` a skill by name so its instructions and required tools enter the session |
 | `load_pattern` | Load one pattern's content by reference (references come from a loaded skill's pattern list) |
-| `web_search` | Web search ([Tavily](https://www.tavily.com), [Brave](https://brave.com/search/api/), SerpAPI, or DuckDuckGo) |
+| `web_search` | Web search ([Keenable](https://keenable.ai), [Tavily](https://www.tavily.com), [Brave](https://brave.com/search/api/), SerpAPI, or DuckDuckGo) |
 | `file_read` / `file_write` | File system operations |
 | `http_request` / `grpc_call` | External service calls |
 | `shell_execute` | Sandboxed command execution |

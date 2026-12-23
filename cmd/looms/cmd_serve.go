@@ -1505,6 +1505,10 @@ func skipAgentForUnbuildableLLM(logger *zap.Logger, agentName, role string, llmC
 // so that builtin tools can access them without requiring explicit parameters.
 func exportConfigToEnv(cfg *Config) {
 	// Export web search API keys if configured
+	if cfg.Tools.WebSearch.KeenableAPIKey != "" {
+		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
+		_ = os.Setenv("KEENABLE_API_KEY", cfg.Tools.WebSearch.KeenableAPIKey)
+	}
 	if cfg.Tools.WebSearch.BraveAPIKey != "" {
 		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
 		_ = os.Setenv("BRAVE_API_KEY", cfg.Tools.WebSearch.BraveAPIKey)

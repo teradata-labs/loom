@@ -1,0 +1,114 @@
+// Copyright © 2026 Teradata Corporation - All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+package builtin
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// newMockedKeenableTool returns a tool whose Keenable and Tavily endpoints are
+// local servers. Tavily always answers with one result.
+func newMockedKeenableTool(t *testing.T, keenable http.HandlerFunc) *WebSearchTool {
+	t.Helper()
+	keenableServer := httptest.NewServer(keenable)
+	t.Cleanup(keenableServer.Close)
+	tavilyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[{"title":"Tavily","url":"https://example.com/tavily"}]}`))
+	}))
+	t.Cleanup(tavilyServer.Close)
+	tool := NewWebSearchTool()
+	tool.keenableEndpoint = keenableServer.URL
+	tool.tavilyEndpoint = tavilyServer.URL
+	return tool
+}
+
+func TestWebSearchKeenable_UsedFirstWhenKeyIsSet(t *testing.T) {
+	t.Setenv("KEENABLE_API_KEY", "kn-test")
+	t.Setenv("TAVILY_API_KEY", "tvly-test")
+	var body map[string]interface{}
+	tool := newMockedKeenableTool(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "kn-test", r.Header.Get("X-API-Key"), "the model's key must not be sent")
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		_, _ = w.Write([]byte(`{"results":[
+			{"title":"One","url":"https://example.com/1","snippet":"first","published_at":"2026-12-01T00:00:00Z"},
+			{"title":"Two","url":"https://example.com/2"}]}`))
+	})
+
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"query": "go release", "provider": "brave", "api_key": "brave-key", "max_results": float64(80),
+	})
+
+	require.NoError(t, err)
+	require.True(t, res.Success, "%+v", res.Error)
+	assert.Equal(t, "go release", body["query"])
+	assert.Equal(t, float64(50), body["max_results"], "clamped to the API's maximum")
+	data := res.Data.(map[string]interface{})
+	assert.Equal(t, "keenable", data["provider"])
+	assert.Equal(t, []SearchResult{
+		{Title: "One", URL: "https://example.com/1", Snippet: "first", PublishedAt: "2026-12-01T00:00:00Z"},
+		{Title: "Two", URL: "https://example.com/2"},
+	}, data["results"])
+}
+
+func TestWebSearchKeenable_TavilyStaysDefaultOrPinned(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"no Keenable key": {"TAVILY_API_KEY": "tvly-test"},
+		"only_provider":   {"TAVILY_API_KEY": "tvly-test", "KEENABLE_API_KEY": "kn-test", WebSearchOnlyProviderEnv: "tavily"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for key, value := range env {
+				t.Setenv(key, value)
+			}
+			tool := newMockedKeenableTool(t, func(http.ResponseWriter, *http.Request) {
+				t.Error("Keenable must not be called")
+			})
+			res, err := tool.Execute(context.Background(), map[string]interface{}{"query": "go"})
+			require.NoError(t, err)
+			require.True(t, res.Success, "%+v", res.Error)
+			assert.Equal(t, "tavily", res.Data.(map[string]interface{})["provider"])
+		})
+	}
+}
+
+func TestWebSearchKeenable_Failures(t *testing.T) {
+	for name, tt := range map[string]struct {
+		status int
+		body   string
+		want   string
+	}{
+		"error status":     {http.StatusPaymentRequired, `{"code":"insufficient_credits"}`, "status 402"},
+		"no results array": {http.StatusOK, `{}`, "no results array"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("KEENABLE_API_KEY", "kn-test")
+			tool := newMockedKeenableTool(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			})
+			res, err := tool.Execute(context.Background(), map[string]interface{}{"query": "go"})
+			require.NoError(t, err)
+			require.False(t, res.Success)
+			assert.Equal(t, "SEARCH_FAILED", res.Error.Code)
+			assert.Contains(t, res.Error.Message, tt.want)
+		})
+	}
+}
+
+func TestWebSearchKeenable_MissingKey(t *testing.T) {
+	res, err := NewWebSearchTool().Execute(context.Background(), map[string]interface{}{"query": "go", "provider": "keenable"})
+	require.NoError(t, err)
+	require.False(t, res.Success)
+	assert.Equal(t, "MISSING_API_KEY", res.Error.Code)
+	assert.Contains(t, res.Error.Suggestion, "KEENABLE_API_KEY")
+}
