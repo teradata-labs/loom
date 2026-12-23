@@ -50,7 +50,7 @@ func TestDogfooding_ConfigLoaderValidation(t *testing.T) {
 	// Create store to track results
 	store, err := NewStore(":memory:")
 	require.NoError(t, err)
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	// Create runner
 	runner := NewRunner(suite, agent, store, nil)
@@ -162,7 +162,7 @@ func (a *configValidatorAgent) validateConfig(yamlContent, testType, input strin
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-test.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {
@@ -183,7 +183,7 @@ func (a *configValidatorAgent) validateConfig(yamlContent, testType, input strin
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-test.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {
@@ -202,7 +202,7 @@ func (a *configValidatorAgent) validateConfig(yamlContent, testType, input strin
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-test.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {
@@ -232,7 +232,7 @@ func (a *configValidatorAgent) validateConfig(yamlContent, testType, input strin
 			// Validate MCP structure
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-mcp-test.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			// Wrap MCP config in a valid project structure
 			fullConfig := fmt.Sprintf(`apiVersion: loom/v1
@@ -257,7 +257,7 @@ spec:
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-test.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {
@@ -483,7 +483,7 @@ func TestDogfooding_BackendLoaderValidation(t *testing.T) {
 	// Create store to track results
 	store, err := NewStore(":memory:")
 	require.NoError(t, err)
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	// Create runner
 	runner := NewRunner(suite, agent, store, nil)
@@ -591,7 +591,7 @@ func (a *backendValidatorAgent) validateBackend(yamlContent, testType, input str
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-backend.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {
@@ -620,7 +620,7 @@ func (a *backendValidatorAgent) validateBackend(yamlContent, testType, input str
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-backend.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {
@@ -660,7 +660,7 @@ func (a *backendValidatorAgent) validateBackend(yamlContent, testType, input str
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-backend.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {
@@ -831,7 +831,7 @@ func TestDogfooding_PatternLoaderValidation(t *testing.T) {
 	// Create store to track results
 	store, err := NewStore(":memory:")
 	require.NoError(t, err)
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	// Create runner
 	runner := NewRunner(suite, agent, store, nil)
@@ -932,7 +932,7 @@ func (a *patternValidatorAgent) validatePattern(yamlContent, testType, input str
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-pattern.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {
@@ -959,7 +959,7 @@ func (a *patternValidatorAgent) validatePattern(yamlContent, testType, input str
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-pattern.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {
@@ -999,7 +999,7 @@ func (a *patternValidatorAgent) validatePattern(yamlContent, testType, input str
 		if yamlContent != "" {
 			tmpDir := os.TempDir()
 			tmpFile := filepath.Join(tmpDir, "dogfood-pattern.yaml")
-			defer os.Remove(tmpFile)
+			defer func() { _ = os.Remove(tmpFile) }()
 
 			err := os.WriteFile(tmpFile, []byte(yamlContent), 0644)
 			if err == nil {

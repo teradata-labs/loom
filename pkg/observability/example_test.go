@@ -35,7 +35,7 @@ func Example() {
 	if err != nil {
 		panic(err)
 	}
-	defer tracer.Flush(context.Background())
+	defer func() { _ = tracer.Flush(context.Background()) }()
 
 	// Start a conversation span
 	ctx := context.Background()

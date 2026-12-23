@@ -102,6 +102,10 @@ just lint
 # Run tests with race detector
 just test
 
+# Run the tests of the packages with code behind the `hawk` build tag
+# (`just test` builds with fts5 only and compiles none of it; see BUILD_TAGS.md)
+just test-hawk
+
 # Build binaries
 just build
 

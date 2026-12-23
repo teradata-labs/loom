@@ -118,7 +118,9 @@ func cutView(evalCtx *loomv1.EvaluationContext) bool {
 
 // NewDecisionJudge builds a DecisionJudge over an already constructed
 // decider. Defaults follow LLMJudge: weight 1, minimum passing score 80,
-// critical criticality.
+// critical criticality. The weight follows the rule of judgeweight.Validate: a
+// finite number that is 0 or greater, with 0 read as the default. It does
+// not change config: the defaults go into a copy that the judge keeps.
 func NewDecisionJudge(decider decision.Decider, config *loomv1.JudgeConfig, tracer observability.Tracer) (*DecisionJudge, error) {
 	if config == nil {
 		return nil, errors.New("judge config is required")
@@ -126,8 +128,14 @@ func NewDecisionJudge(decider decision.Decider, config *loomv1.JudgeConfig, trac
 	if decider == nil {
 		return nil, errors.New("decision judge: decider is required")
 	}
+	// The defaults below go into this judge's own copy (see NewLLMJudge).
+	config = ownConfig(config)
 	if err := validateCustomDimensions(config); err != nil {
 		return nil, fmt.Errorf("invalid custom dimension config: %w", err)
+	}
+	// Before the default below turns 0 into 1 (see judgeweight.Validate).
+	if err := validateConfigWeight(config); err != nil {
+		return nil, err
 	}
 	if config.Weight == 0 {
 		config.Weight = 1.0

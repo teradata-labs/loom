@@ -98,7 +98,7 @@ spec:
 	// Create store for persistence
 	store, err := NewStore(":memory:")
 	require.NoError(t, err)
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	// Create runner
 	runner := NewRunner(suite, agent, store, nil)
@@ -266,7 +266,7 @@ spec:
 	// Create store
 	store, err := NewStore(":memory:")
 	require.NoError(t, err)
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	// Run eval
 	runner := NewRunner(suite, agent, store, nil)

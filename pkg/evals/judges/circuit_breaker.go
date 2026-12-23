@@ -25,6 +25,7 @@ import (
 	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // CircuitState represents the state of the circuit breaker
@@ -75,10 +76,15 @@ type CircuitBreaker struct {
 	mu              sync.RWMutex
 }
 
-// NewCircuitBreaker creates a new circuit breaker with the given configuration
+// NewCircuitBreaker creates a new circuit breaker with the given
+// configuration. It does not change config: it applies its defaults to a
+// copy, because the config can belong to a judge that concurrent
+// evaluations share.
 func NewCircuitBreaker(config *loomv1.CircuitBreakerConfig) *CircuitBreaker {
 	if config == nil {
 		config = DefaultCircuitBreakerConfig()
+	} else {
+		config = proto.Clone(config).(*loomv1.CircuitBreakerConfig)
 	}
 
 	// Apply defaults

@@ -181,6 +181,13 @@ Register the judge:
 looms judge register config/judges/quality-judge.yaml
 ```
 
+`weight` must be a finite number that is 0 or greater; `0` or no `weight` key
+means the default, `1`. The server refuses any other value with
+`InvalidArgument` and names the judge and the value. The judge service checks
+the weight but does not use it: `looms judge evaluate --aggregation=weighted-average`
+counts every registered judge equally. See "Judge weight" in
+`docs/guides/multi-judge-evaluation.md`.
+
 A judge can also be backed by a typed decision model instead of a generative
 LLM (`type: JUDGE_TYPE_DECISION`, see `docs/architecture/decision-layer.md`).
 Each criterion line becomes one yes/no question with a probability; the

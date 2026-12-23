@@ -31,6 +31,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 )
 
 // HTTPError represents an HTTP error with status code
@@ -51,7 +52,10 @@ type RetryableJudge struct {
 	logger         *zap.Logger
 }
 
-// NewRetryableJudge creates a new retryable judge wrapper
+// NewRetryableJudge creates a new retryable judge wrapper. The orchestrator
+// calls it for each judge of each evaluation, with the judge's own config,
+// and evaluations run concurrently. So it does not change config: it
+// applies its defaults to a copy of config.RetryConfig.
 func NewRetryableJudge(judge Judge, config *loomv1.JudgeConfig, logger *zap.Logger) *RetryableJudge {
 	if logger == nil {
 		logger = zap.NewNop()
@@ -60,6 +64,8 @@ func NewRetryableJudge(judge Judge, config *loomv1.JudgeConfig, logger *zap.Logg
 	retryConfig := config.RetryConfig
 	if retryConfig == nil {
 		retryConfig = DefaultRetryConfig()
+	} else {
+		retryConfig = proto.Clone(retryConfig).(*loomv1.RetryConfig)
 	}
 
 	// Apply defaults

@@ -67,7 +67,7 @@ func FuzzPrivacyRedaction(f *testing.F) {
 		ctx := context.Background()
 
 		// Create a span with the text as an attribute
-		ctx, span := tracer.StartSpan(ctx, "test-operation")
+		_, span := tracer.StartSpan(ctx, "test-operation")
 		span.SetAttribute("test_text", text)
 		tracer.EndSpan(span)
 
@@ -323,7 +323,7 @@ func FuzzCredentialPatterns(f *testing.F) {
 		ctx := context.Background()
 
 		// Create span with attribute
-		ctx, span := tracer.StartSpan(ctx, "credential-test")
+		_, span := tracer.StartSpan(ctx, "credential-test")
 		span.SetAttribute(key, value)
 		tracer.EndSpan(span)
 
@@ -377,7 +377,7 @@ func FuzzSpanAttributeRedaction(f *testing.F) {
 			}()
 
 			ctx := context.Background()
-			ctx, span := tracer.StartSpan(ctx, "redaction-test")
+			_, span := tracer.StartSpan(ctx, "redaction-test")
 			span.SetAttribute(attrKey, attrValue)
 			tracer.EndSpan(span)
 		}()

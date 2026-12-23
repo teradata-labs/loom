@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 
@@ -28,6 +29,8 @@ import (
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -112,6 +115,121 @@ func TestJudgeServer_RegisterJudge(t *testing.T) {
 			if tt.wantID != "" {
 				assert.Equal(t, tt.wantID, resp.JudgeId)
 			}
+		})
+	}
+}
+
+// TestJudgeServer_RegisterJudge_Weight checks the weight rule where a judge
+// config enters over gRPC: a weight that is not a finite number of 0 or more
+// is refused with InvalidArgument at registration, names the judge and the
+// value, and is not stored. Before the rule the config was stored and every
+// later evaluation carried the weight.
+func TestJudgeServer_RegisterJudge_Weight(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		weight    float64
+		wantShown string // empty means the config must be registered
+	}{
+		{name: "NaN", weight: math.NaN(), wantShown: "NaN"},
+		{name: "positive infinity", weight: math.Inf(1), wantShown: "+Inf"},
+		{name: "negative infinity", weight: math.Inf(-1), wantShown: "-Inf"},
+		{name: "negative", weight: -0.5, wantShown: "-0.5"},
+		{name: "zero means the default", weight: 0},
+		{name: "valid", weight: 2.5},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestJudgeServer()
+			config := &loomv1.JudgeConfig{Id: "weight-judge-id", Name: "weight-judge", Weight: tt.weight}
+
+			resp, err := s.RegisterJudge(context.Background(), &loomv1.RegisterJudgeRequest{Config: config})
+
+			if tt.wantShown == "" {
+				require.NoError(t, err, "a config with this weight must be registered")
+				assert.Equal(t, "weight-judge-id", resp.GetJudgeId(), "the response must carry the judge id")
+				stored, getErr := s.GetJudgeConfig("weight-judge-id")
+				require.NoError(t, getErr, "the config must be stored")
+				// Exact: registration stores the weight as it was sent.
+				assert.Equal(t, tt.weight, stored.GetWeight(), "registration must not change the weight")
+				return
+			}
+
+			require.Error(t, err, "a config with this weight must be refused")
+			assert.Nil(t, resp, "a refusal must carry no response")
+			st, ok := status.FromError(err)
+			require.True(t, ok, "the refusal must be a gRPC status")
+			assert.Equal(t, codes.InvalidArgument, st.Code(), "a bad weight is the caller's error")
+			assert.Contains(t, st.Message(), `"weight-judge"`, "the refusal must name the judge")
+			assert.Contains(t, st.Message(), tt.wantShown+" given", "the refusal must show the value")
+			assert.Contains(t, st.Message(), "a finite number that is 0 or greater", "the refusal must say what is allowed")
+			_, getErr := s.GetJudgeConfig("weight-judge-id")
+			assert.Error(t, getErr, "a refused config must not be stored")
+		})
+	}
+}
+
+// TestJudgeServer_RegisterJudge_WeightRefusalIsNotAnErrorLogLine pins the
+// level of the log line for a refused weight. A bad weight is the caller's
+// input error; the caller gets it as InvalidArgument. No other handler of
+// this package logs an InvalidArgument at all, and this handler's other
+// line ("judge registered") is at debug. A client that sends bad weights in
+// a loop must not fill the error log, so the refusal is one debug line with
+// the judge and the value.
+func TestJudgeServer_RegisterJudge_WeightRefusalIsNotAnErrorLogLine(t *testing.T) {
+	t.Parallel()
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	s := NewJudgeServer(observability.NewNoOpTracer(), zap.New(core))
+
+	_, err := s.RegisterJudge(context.Background(), &loomv1.RegisterJudgeRequest{
+		Config: &loomv1.JudgeConfig{Id: "q-1", Name: "Quality Judge", Weight: -0.5},
+	})
+	require.Error(t, err, "the weight must be refused")
+
+	refusals := logs.FilterMessage("judge registration refused: weight is not allowed").All()
+	require.Len(t, refusals, 1, "the refusal must be logged once")
+	assert.Equal(t, zapcore.DebugLevel, refusals[0].Level, "a caller's input error is not a server error")
+	fields := refusals[0].ContextMap()
+	assert.Equal(t, "q-1", fields["judge_id"], "the line must carry the judge id")
+	assert.Equal(t, "Quality Judge", fields["judge_name"], "the line must carry the judge name")
+	assert.InDelta(t, -0.5, fields["weight"], 0, "the line must carry the weight")
+	assert.Contains(t, fields["error"], "-0.5 given", "the line must carry the refusal")
+	for _, entry := range logs.All() {
+		assert.Less(t, entry.Level, zapcore.WarnLevel, "a refused weight must write nothing at warn or above: %s", entry.Message)
+	}
+}
+
+// TestJudgeServer_RegisterJudge_WeightRefusalNamesTheJudge checks that the
+// service names a refused judge as every other entry point does
+// (judgeweight.Label): by its name, or by its id when it has no name.
+func TestJudgeServer_RegisterJudge_WeightRefusalNamesTheJudge(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		config    *loomv1.JudgeConfig
+		wantLabel string
+	}{
+		{name: "name and id", config: &loomv1.JudgeConfig{Id: "q-1", Name: "Quality Judge", Weight: -1}, wantLabel: `judge "Quality Judge"`},
+		{name: "id only", config: &loomv1.JudgeConfig{Id: "q-1", Weight: -1}, wantLabel: `judge "q-1"`},
+		{name: "neither", config: &loomv1.JudgeConfig{Weight: -1}, wantLabel: `judge ""`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestJudgeServer()
+
+			_, err := s.RegisterJudge(context.Background(), &loomv1.RegisterJudgeRequest{Config: tt.config})
+
+			st, ok := status.FromError(err)
+			require.True(t, ok, "the refusal must be a gRPC status")
+			require.Equal(t, codes.InvalidArgument, st.Code(), "a bad weight is the caller's error")
+			assert.Contains(t, st.Message(), tt.wantLabel, "the refusal must name the judge by its name, else by its id")
 		})
 	}
 }

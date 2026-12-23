@@ -1021,17 +1021,13 @@ func TestOrchestrator_HawkExport_ExportToHawkTrue(t *testing.T) {
 	defer mockServer.Close()
 
 	// Create Hawk exporter
-	exporter, err := observability.NewLLMJudgeExporter(&observability.HawkJudgeExporterConfig{
+	exporter := observability.NewHawkJudgeExporter(&observability.HawkJudgeExporterConfig{
 		Endpoint:      mockServer.URL,
 		APIKey:        "test-api-key",
 		BatchSize:     10,
 		FlushInterval: 100 * time.Millisecond,
 		BufferSize:    50,
 	})
-	if err != nil && err.Error() == "hawk judge exporter not compiled in (rebuild with -tags hawk)" {
-		t.Skip("Hawk not compiled in - skipping test")
-	}
-	require.NoError(t, err)
 	ctx := context.Background()
 	exporter.Start(ctx)
 	defer func() { _ = exporter.Stop(ctx) }()
@@ -1093,11 +1089,12 @@ func TestOrchestrator_HawkExport_ExportToHawkTrue(t *testing.T) {
 	assert.Len(t, result.Verdicts, 2)
 	assert.True(t, result.Metadata.ExportedToHawk, "ExportedToHawk should be true")
 
-	// Wait for async export
-	time.Sleep(200 * time.Millisecond)
+	// Stop flushes what is buffered and returns when the worker has sent it,
+	// so the count is final here and does not depend on the flush interval.
+	require.NoError(t, exporter.Stop(ctx), "the exporter should flush and stop")
 
-	// Verify verdicts were exported
-	assert.Greater(t, atomic.LoadInt32(&exportedVerdictCount), int32(0), "Verdicts should be exported to Hawk")
+	// Verify both verdicts were exported
+	assert.Equal(t, int32(2), atomic.LoadInt32(&exportedVerdictCount), "Both verdicts should be exported to Hawk")
 }
 
 // TestOrchestrator_HawkExport_ExportToHawkFalse tests that verdicts are NOT exported when export_to_hawk=false.
@@ -1108,17 +1105,13 @@ func TestOrchestrator_HawkExport_ExportToHawkFalse(t *testing.T) {
 	defer mockServer.Close()
 
 	// Create Hawk exporter
-	exporter, err := observability.NewLLMJudgeExporter(&observability.HawkJudgeExporterConfig{
+	exporter := observability.NewHawkJudgeExporter(&observability.HawkJudgeExporterConfig{
 		Endpoint:      mockServer.URL,
 		APIKey:        "test-api-key",
 		BatchSize:     10,
 		FlushInterval: 100 * time.Millisecond,
 		BufferSize:    50,
 	})
-	if err != nil && err.Error() == "hawk judge exporter not compiled in (rebuild with -tags hawk)" {
-		t.Skip("Hawk not compiled in - skipping test")
-	}
-	require.NoError(t, err)
 	ctx := context.Background()
 	exporter.Start(ctx)
 	defer func() { _ = exporter.Stop(ctx) }()
@@ -1163,8 +1156,9 @@ func TestOrchestrator_HawkExport_ExportToHawkFalse(t *testing.T) {
 	require.NotNil(t, result)
 	assert.False(t, result.Metadata.ExportedToHawk, "ExportedToHawk should be false")
 
-	// Wait to ensure no export happens
-	time.Sleep(200 * time.Millisecond)
+	// Stop flushes what is buffered and returns when the worker is done, so
+	// a verdict that was queued by mistake would have reached the server.
+	require.NoError(t, exporter.Stop(ctx), "the exporter should flush and stop")
 
 	// Verify no verdicts were exported
 	assert.Equal(t, int32(0), atomic.LoadInt32(&exportedVerdictCount), "No verdicts should be exported")
