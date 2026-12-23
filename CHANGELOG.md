@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Per-message labels survive compaction and restore
+- **`WithMessageLabeler`** attaches an opaque key/value label to every message entering a session's context — at arrival and on the restore replay after a restart. Pre-labelled messages pass through untouched; the labeler must not call back into the session or memory (it runs under the session and memory locks). Labels ride the compiled context rows `Session.GetMessages` returns.
+- **`WithLabelJoin`** joins the replaced messages' labels onto a fold's summary message. The default join keeps every distinct value per key (nothing is dropped, so a security label always survives), sorted and escape-comma-joined (`\,`, `\\`); `agent.SplitJoinedLabel` decodes a stored summary value back into its distinct values. A custom join must not modify its inputs.
+- **`LabeledFoldStorage`**, an optional `SessionStorage` capability found by type assertion, persists the summary's joined labels: the built-in SQLite and Postgres stores implement it and a restore brings the labels back. A store without it still folds, and logs a warning plus a `memory.fold_labels_dropped` span (`labels_persisted=false`) — the loss is visible, not silent. `FoldMessages` keeps its signature, so out-of-tree stores compile unchanged.
+- **`types.Message.Labels`** carries the labels. Row labels are never persisted: on a restore the labeler runs again, so a caller-set label survives only if a deterministic labeler recomputes it. Labels are restart-stable for a labeler that reads Role, Content and ToolUseID; an in-loop fold removes settled ToolCalls from the messages it keeps, so a label read from them can change after a restart.
+- Guide: `docs/guides/message-labels.md`.
+
 #### Web search: one provider only
 - **`tools.web_search.only_provider`** (`LOOM_WEB_SEARCH_ONLY_PROVIDER` for a library embedding) names the one provider `web_search` may use: `brave`, `tavily`, `serpapi` or `duckduckgo`. The `provider` and `api_key` the model passes are ignored, a set `TAVILY_API_KEY` no longer switches the search to Tavily, and a missing key says so without suggesting another provider, so a host that promises its users where their searches go can keep that promise. An unknown name stops `looms serve` at startup (config validation); in a library embedding, where only the variable is set, the tool refuses it with `INVALID_PROVIDER`, naming the setting and not other providers. Unset, nothing changes.
 

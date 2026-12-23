@@ -91,6 +91,17 @@ type Agent struct {
 	// is unavailable (returns ErrEventLogDisabled).
 	eventLog eventlog.EventLogStore
 
+	// messageLabeler, when set (WithMessageLabeler), runs where a message
+	// enters a session's context — arrival or the restore replay — and its
+	// result is stored on the message. Label values are opaque.
+	messageLabeler func(*Message) map[string]string
+
+	// labelJoin, when set (WithLabelJoin), joins the labels of the messages a
+	// compaction summary replaces, applied pairwise in context order. Nil uses
+	// the default join (per key, every distinct value sorted and
+	// comma-joined). A join must not modify its inputs.
+	labelJoin func(a, b map[string]string) map[string]string
+
 	// unknownOutcome decides what ResumeSession does with a call whose intent
 	// is recorded but whose result is not. The zero value stops with an
 	// ExecutionGap, as before.
