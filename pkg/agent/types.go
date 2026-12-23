@@ -91,6 +91,11 @@ type Agent struct {
 	// is unavailable (returns ErrEventLogDisabled).
 	eventLog eventlog.EventLogStore
 
+	// transientTail, when non-nil, supplies caller text that rides a
+	// <system-reminder> with the turn's built-in notes on every provider call
+	// (WithTransientTail).
+	transientTail func(ctx context.Context) string
+
 	// unknownOutcome decides what ResumeSession does with a call whose intent
 	// is recorded but whose result is not. The zero value stops with an
 	// ExecutionGap, as before.

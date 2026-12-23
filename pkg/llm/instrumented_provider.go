@@ -22,6 +22,7 @@ import (
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/types"
 )
 
 // InstrumentedProvider wraps any LLMProvider with observability instrumentation.
@@ -536,10 +537,18 @@ func setResponsePreviews(span *observability.Span, resp *llmtypes.LLMResponse) {
 
 // lastUserMessagePreview returns a bounded preview of the last user message.
 // For multi-modal messages it concatenates text blocks, skipping image blocks.
+// Messages the agent pinned as harness state (a <system-reminder> user
+// message — the turn's built-in notes and a caller tail set through
+// WithTransientTail) are skipped, so the preview stays what the user asked:
+// exporting the reminder would overwrite the question on every call and
+// ship the tail text to the trace backend.
 func lastUserMessagePreview(messages []llmtypes.Message) string {
 	for i := len(messages) - 1; i >= 0; i-- {
 		m := messages[i]
 		if m.Role != "user" {
+			continue
+		}
+		if strings.HasPrefix(m.Content, types.SystemReminderPrefix) {
 			continue
 		}
 		if m.Content != "" {
