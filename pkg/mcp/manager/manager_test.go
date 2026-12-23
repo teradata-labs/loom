@@ -15,14 +15,14 @@ package manager
 
 import (
 	"context"
+	"fmt"
 	"os"
-	"os/exec"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/teradata-labs/loom/internal/testutil/npxtest"
 	"go.uber.org/zap"
 )
 
@@ -301,35 +301,47 @@ func TestManager_Start_AlreadyStarted(t *testing.T) {
 	assert.Contains(t, err.Error(), "already started")
 }
 
-// npxServerStartTimeout bounds the start of an MCP server through npx, and
-// npxTestTimeout the whole test around it. On the Windows CI runner the
-// first start through npx can take longer than 30 seconds while other test
-// packages run, so both are generous. A start that works returns at once.
-const (
-	npxServerStartTimeout = "120s"
-	npxTestTimeout        = 150 * time.Second
-)
-
-// Integration test - requires npx
-func skipIfNoNPX(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("npx"); err != nil {
-		t.Skip("npx not found - skipping integration test")
+// npxFilesystemServer is the configuration of an MCP filesystem server that
+// the integration tests below start through npx, with access to dir. The
+// tests install the server first (npxtest.StartContext), outside every bound,
+// and start it with --offline, so the start makes no call to the npm registry
+// and npxtest.StartTimeout bounds only the start itself.
+func npxFilesystemServer(dir string) ServerConfig {
+	return ServerConfig{
+		Enabled:   true,
+		Transport: "stdio",
+		Command:   npxtest.Command,
+		Args:      npxtest.StartArgs(npxtest.FilesystemServer, dir),
+		Timeout:   npxtest.StartTimeout.String(),
 	}
 }
 
+// requireNPXServersStarted fails the test when Start returned startErr or
+// when one of the servers in names is not connected. Start returns nil when
+// at least one server connected, so a server that did not answer shows only
+// here. The failure is recorded (npxtest.RequireStarted): the later npx tests
+// of this package then skip and do not wait for the same start.
+func requireNPXServersStarted(t *testing.T, mgr *Manager, startErr error, names ...string) {
+	t.Helper()
+	if startErr == nil {
+		for _, name := range names {
+			if _, err := mgr.GetClient(name); err != nil {
+				startErr = fmt.Errorf("server %q did not connect within %s: %w", name, npxtest.StartTimeout, err)
+				break
+			}
+		}
+	}
+	npxtest.RequireStarted(t, startErr)
+}
+
 func TestManager_Integration_Lifecycle(t *testing.T) {
-	skipIfNoNPX(t)
+	// Integration test: needs npx. Skips without it, and after an earlier
+	// npx start failure in this package.
+	ctx := npxtest.StartContext(t, npxtest.FilesystemServer, npxtest.TestTimeout)
 
 	config := Config{
 		Servers: map[string]ServerConfig{
-			"filesystem": {
-				Enabled:   true,
-				Transport: "stdio",
-				Command:   "npx",
-				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   npxServerStartTimeout,
-			},
+			"filesystem": npxFilesystemServer(os.TempDir()),
 		},
 		ClientInfo: ClientInfo{
 			Name:    "loom-test",
@@ -340,14 +352,10 @@ func TestManager_Integration_Lifecycle(t *testing.T) {
 	logger := zap.NewNop()
 	mgr, err := NewManager(config, logger)
 	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
+	defer func() { _ = mgr.Stop() }()
 
 	// Start manager
-	err = mgr.Start(ctx)
-	require.NoError(t, err)
-	defer func() { _ = mgr.Stop() }()
+	requireNPXServersStarted(t, mgr, mgr.Start(ctx), "filesystem")
 
 	// Verify server is connected
 	names := mgr.ServerNames()
@@ -377,17 +385,11 @@ func TestManager_Integration_Lifecycle(t *testing.T) {
 }
 
 func TestManager_Integration_PartialFailure(t *testing.T) {
-	skipIfNoNPX(t)
+	ctx := npxtest.StartContext(t, npxtest.FilesystemServer, npxtest.TestTimeout)
 
 	config := Config{
 		Servers: map[string]ServerConfig{
-			"filesystem": {
-				Enabled:   true,
-				Transport: "stdio",
-				Command:   "npx",
-				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", os.TempDir()},
-				Timeout:   npxServerStartTimeout,
-			},
+			"filesystem": npxFilesystemServer(os.TempDir()),
 			"invalid": {
 				Enabled:   true,
 				Transport: "stdio",
@@ -404,14 +406,10 @@ func TestManager_Integration_PartialFailure(t *testing.T) {
 	logger := zap.NewNop()
 	mgr, err := NewManager(config, logger)
 	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
-
-	// Start should succeed even if one server fails
-	err = mgr.Start(ctx)
-	require.NoError(t, err) // Partial failure is OK
 	defer func() { _ = mgr.Stop() }()
+
+	// Start should succeed even if one server fails: partial failure is OK.
+	requireNPXServersStarted(t, mgr, mgr.Start(ctx), "filesystem")
 
 	// Filesystem should be connected
 	names := mgr.ServerNames()
@@ -469,27 +467,15 @@ func TestManager_Integration_DisabledServers(t *testing.T) {
 }
 
 func TestManager_Integration_MultipleServers(t *testing.T) {
-	skipIfNoNPX(t)
+	ctx := npxtest.StartContext(t, npxtest.FilesystemServer, npxtest.TestTimeout)
 
 	tmpDir1 := t.TempDir()
 	tmpDir2 := t.TempDir()
 
 	config := Config{
 		Servers: map[string]ServerConfig{
-			"fs1": {
-				Enabled:   true,
-				Transport: "stdio",
-				Command:   "npx",
-				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", tmpDir1},
-				Timeout:   npxServerStartTimeout,
-			},
-			"fs2": {
-				Enabled:   true,
-				Transport: "stdio",
-				Command:   "npx",
-				Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", tmpDir2},
-				Timeout:   npxServerStartTimeout,
-			},
+			"fs1": npxFilesystemServer(tmpDir1),
+			"fs2": npxFilesystemServer(tmpDir2),
 		},
 		ClientInfo: ClientInfo{
 			Name:    "loom-test",
@@ -500,13 +486,9 @@ func TestManager_Integration_MultipleServers(t *testing.T) {
 	logger := zap.NewNop()
 	mgr, err := NewManager(config, logger)
 	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(context.Background(), npxTestTimeout)
-	defer cancel()
-
-	err = mgr.Start(ctx)
-	require.NoError(t, err)
 	defer func() { _ = mgr.Stop() }()
+
+	requireNPXServersStarted(t, mgr, mgr.Start(ctx), "fs1", "fs2")
 
 	names := mgr.ServerNames()
 	assert.Len(t, names, 2)

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -293,31 +294,158 @@ func (s *absentRowStore) Get(ctx context.Context, id string) (*HumanRequest, err
 	return nil, nil
 }
 
-// a resolution landing in the final poll interval is honored: the
-// give-up path re-reads before denying.
+// A resolution that lands before the stored expiry is honored, also when it
+// lands in the final poll interval; one that lands after the expiry is
+// refused. The hold is 50 ms with a poll every 30 ms, so the resolver reads
+// the row at 30 ms and at 60 ms and the expiry falls between the two reads.
+//
+// The schedule runs on the fake clock of testing/synctest. Every instant
+// below is exact, so the result does not depend on how long a sleep takes on
+// the machine. With the real clock this test approved after a 40 ms sleep
+// against the 50 ms expiry; a timer with a granularity of about 15.6 ms (the
+// Windows default) can end that sleep after the expiry, and the store then
+// refuses the approve. That is the "after the expiry" case here, and Deny is
+// the correct decision for it.
 func TestAskResolver_LastIntervalApproval_Honored(t *testing.T) {
-	store := NewInMemoryHumanRequestStore()
-	notifier := &approveOnNotify{store: store, after: 40 * time.Millisecond}
-	r := NewHITLAskResolver(store, 50*time.Millisecond, 30*time.Millisecond, notifier)
-	d := r.Resolve(AdmissionRequest{Ctx: context.Background(), ToolName: "x", SessionID: "s"},
-		Decision{Kind: Ask})
-	require.Equal(t, Allow, d.Kind, "an approval that lands before the stored expiry must admit")
+	const (
+		hold = 50 * time.Millisecond
+		poll = 30 * time.Millisecond
+	)
+
+	tests := []struct {
+		name string
+		// approveAfter is when the human's approve reaches the store, counted
+		// from the moment the hold is raised. Not used with
+		// approveDuringPollRead.
+		approveAfter time.Duration
+		// approveDuringPollRead lands the approve while the resolver's poll
+		// read at 30 ms is in flight, and delivers that read, with the row
+		// still pending, only after the expiry. The poll loop then sees a
+		// pending row past its deadline: only the give-up path's re-read can
+		// find the approve.
+		approveDuringPollRead bool
+		wantKind              DecisionKind
+		wantReason            string
+		wantStatus            string
+		wantRespondedBy       string
+	}{
+		{
+			name:            "approve between the two polls, before the expiry",
+			approveAfter:    40 * time.Millisecond,
+			wantKind:        Allow,
+			wantStatus:      "approved",
+			wantRespondedBy: "human",
+		},
+		{
+			name:            "approve at the instant of the expiry",
+			approveAfter:    hold,
+			wantKind:        Allow,
+			wantStatus:      "approved",
+			wantRespondedBy: "human",
+		},
+		{
+			name:                  "approve during a poll read that returns after the expiry",
+			approveDuringPollRead: true,
+			wantKind:              Allow,
+			wantStatus:            "approved",
+			wantRespondedBy:       "human",
+		},
+		{
+			name:            "approve after the expiry: the store refuses it",
+			approveAfter:    hold + time.Millisecond,
+			wantKind:        Deny,
+			wantReason:      "approval timed out",
+			wantStatus:      "timeout",
+			wantRespondedBy: "system:expiry",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				inner := NewInMemoryHumanRequestStore()
+				var store HumanRequestStore = inner
+				var notifier Notifier
+				approved := make(chan struct{})
+				if tt.approveDuringPollRead {
+					store = &approveDuringReadStore{InMemoryHumanRequestStore: inner, approved: approved}
+				} else {
+					notifier = &approveOnNotify{store: inner, after: tt.approveAfter, approved: approved}
+				}
+				r := NewHITLAskResolver(store, hold, poll, notifier)
+
+				d := r.Resolve(AdmissionRequest{Ctx: context.Background(), ToolName: "x", SessionID: "s"},
+					Decision{Kind: Ask})
+
+				require.Equal(t, tt.wantKind, d.Kind,
+					"an approval that lands before the stored expiry must admit; a later one must not")
+				require.Equal(t, tt.wantReason, d.Reason, "deny reason")
+
+				// The approve attempt has been made before the row is read
+				// back: on the fake clock this wait takes no real time.
+				<-approved
+				rows, err := inner.ListBySession(context.Background(), "s")
+				require.NoError(t, err)
+				require.Len(t, rows, 1, "one approval request is raised")
+				require.Equal(t, tt.wantStatus, rows[0].Status,
+					"the stored row must agree with the decision that the caller received")
+				require.Equal(t, tt.wantRespondedBy, rows[0].RespondedBy, "who closed the row")
+			})
+		})
+	}
 }
 
-// approveOnNotify approves the request from a background goroutine shortly
-// after it is raised — inside the final poll interval for the test's timings.
+// approveOnNotify approves the request from a background goroutine a fixed
+// time after it is raised, and then closes approved. The store decides
+// whether the approve is in time.
 type approveOnNotify struct {
-	store HumanRequestStore
-	after time.Duration
+	store    HumanRequestStore
+	after    time.Duration
+	approved chan struct{}
 }
 
 func (n *approveOnNotify) Notify(ctx context.Context, req *HumanRequest) error {
 	id := req.ID
 	go func() {
+		defer close(n.approved)
 		time.Sleep(n.after)
 		_ = n.store.RespondToRequest(context.Background(), id, "approved", "", "human", nil)
 	}()
 	return nil
+}
+
+// approveDuringReadStore makes the first read of a pending row slow and
+// stale, the way a read over a network can be: the row is read as pending,
+// the human's approve lands (before the expiry, through the store's own
+// RespondToRequest), and the read reaches the caller only after the expiry
+// has passed. It then closes approved. Every other call goes to the embedded
+// store unchanged.
+type approveDuringReadStore struct {
+	*InMemoryHumanRequestStore
+	approved chan struct{}
+
+	mu    sync.Mutex
+	fired bool
+}
+
+func (s *approveDuringReadStore) Get(ctx context.Context, id string) (*HumanRequest, error) {
+	hr, err := s.InMemoryHumanRequestStore.Get(ctx, id)
+	if err != nil || hr == nil || hr.Status != "pending" {
+		return hr, err
+	}
+	s.mu.Lock()
+	first := !s.fired
+	s.fired = true
+	s.mu.Unlock()
+	if !first {
+		return hr, nil
+	}
+
+	defer close(s.approved)
+	if respondErr := s.RespondToRequest(context.Background(), id, "approved", "", "human", nil); respondErr != nil {
+		return nil, respondErr
+	}
+	time.Sleep(time.Until(hr.ExpiresAt) + time.Millisecond)
+	return hr, nil
 }
 
 func TestAskResolver_CancelExit_ClosesAbandonedRow(t *testing.T) {
