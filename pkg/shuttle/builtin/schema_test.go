@@ -55,6 +55,13 @@ func TestToolSchemaSize(t *testing.T) {
 			minDescWords:   20,
 		},
 		{
+			name:           "web_browse",
+			tool:           NewWebBrowseTool(),
+			maxSchemaBytes: 1799, // baseline=1749 — one action enum plus per-action params named by action
+			maxDescChars:   471,  // baseline=421 — workflow in one paragraph; prompts are off by default
+			minDescWords:   20,
+		},
+		{
 			name:           "file_write",
 			tool:           NewFileWriteTool(""),
 			maxSchemaBytes: 1068, // baseline=1018 — files batch array (tool-surface redesign)

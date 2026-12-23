@@ -21,6 +21,7 @@ func All(promptRegistry prompts.PromptRegistry) []shuttle.Tool {
 	tools := []shuttle.Tool{
 		NewHTTPClientTool(),
 		NewWebSearchTool(),
+		NewWebBrowseTool(),
 		NewFileWriteTool(""),
 		NewFileReadTool(""),
 		NewVisionTool(""),
@@ -52,6 +53,8 @@ func ByName(name string) shuttle.Tool {
 		return NewHTTPClientTool()
 	case "web_search":
 		return NewWebSearchTool()
+	case "web_browse":
+		return NewWebBrowseTool()
 	case "file_write":
 		return NewFileWriteTool("")
 	case "file_read":
@@ -87,6 +90,7 @@ func Names() []string {
 	return []string{
 		"http_request",
 		"web_search",
+		"web_browse",
 		"file_write",
 		"file_read",
 		"edit_files",

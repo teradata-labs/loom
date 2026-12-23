@@ -99,7 +99,8 @@ func (i *BuiltinIndexer) IndexWithOutcome(ctx context.Context) (*IndexOutcome, e
 
 		// Check if tool requires approval
 		name := strings.ToLower(t.Name())
-		if strings.Contains(name, "bash") ||
+		if shuttle.IsApprovalRequired(t) ||
+			strings.Contains(name, "bash") ||
 			strings.Contains(name, "exec") ||
 			strings.Contains(name, "write") {
 			tool.RequiresApproval = true
@@ -289,6 +290,7 @@ func extractCapabilities(name, description string) []string {
 		"generate":      {"generate", "create", "build", "make", "produce"},
 		"analyze":       {"analyze", "inspect", "examine", "review", "audit"},
 		"web_search":    {"web", "search", "google", "tavily", "browse"},
+		"web_browse":    {"browser", "click", "screenshot", "login", "navigate", "form"},
 		"code":          {"code", "function", "class", "method", "syntax"},
 		"git":           {"git", "commit", "branch", "merge", "pull", "push"},
 		"kubernetes":    {"kubernetes", "k8s", "pod", "deployment", "container"},

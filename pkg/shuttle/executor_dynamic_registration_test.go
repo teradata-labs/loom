@@ -218,3 +218,41 @@ func TestDynamicRegistration_NoBuiltinProvider(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "builtin tool provider not configured")
 }
+
+// TestDynamicRegistration_ExplicitOnlyBuiltinRefused verifies that a builtin
+// declaring itself explicit-only (web_browse: a metered cloud browser that can
+// submit forms) is never added for an agent that did not list it, and that the
+// tool index flags it as requiring approval.
+func TestDynamicRegistration_ExplicitOnlyBuiltinRefused(t *testing.T) {
+	ctx := context.Background()
+	reg := shuttle.NewRegistry()
+	exec := shuttle.NewExecutor(reg)
+
+	toolReg, err := registry.New(registry.Config{
+		DBPath:   ":memory:",
+		Indexers: []registry.Indexer{registry.NewBuiltinIndexer(nil)},
+	})
+	require.NoError(t, err)
+	defer func() { _ = toolReg.Close() }()
+	_, err = toolReg.IndexAll(ctx)
+	require.NoError(t, err)
+	exec.SetToolRegistry(toolReg)
+	exec.SetBuiltinToolProvider(builtin.NewProvider())
+
+	resp, err := toolReg.Search(ctx, &loomv1.SearchToolsRequest{Query: "web_browse", MaxResults: 5})
+	require.NoError(t, err)
+	var indexed *loomv1.IndexedTool
+	for _, r := range resp.Results {
+		if r.Tool != nil && r.Tool.Name == "web_browse" {
+			indexed = r.Tool
+		}
+	}
+	require.NotNil(t, indexed, "web_browse is indexed for discovery")
+	require.True(t, indexed.RequiresApproval, "web_browse is indexed as requiring approval")
+
+	_, err = exec.Execute(ctx, "web_browse", map[string]interface{}{"action": "start"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "runs only for agents that list it")
+	_, ok := reg.Get("web_browse")
+	require.False(t, ok, "web_browse was not registered")
+}
