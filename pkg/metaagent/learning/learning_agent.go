@@ -1081,7 +1081,10 @@ func (la *LearningAgent) StreamPatternMetrics(
 	}
 }
 
-// TunePatterns automatically adjusts pattern parameters based on effectiveness analysis
+// TunePatterns automatically adjusts pattern parameters based on effectiveness analysis.
+// When no pattern qualifies (the table has no usage for the request's domain
+// and agent in the last 24 hours), it returns no tuning and a summary of
+// zeros, not an error.
 func (la *LearningAgent) TunePatterns(
 	ctx context.Context,
 	req *loomv1.TunePatternsRequest,
@@ -1121,6 +1124,9 @@ func (la *LearningAgent) TunePatterns(
 	span.SetAttribute("patterns_analyzed", summary.PatternsAnalyzed)
 	span.SetAttribute("patterns_tuned", summary.PatternsTuned)
 	span.Status = observability.Status{Code: observability.StatusOK, Message: "Pattern tuning complete"}
+	if len(tunings) == 0 {
+		span.Status.Message = "No pattern qualified for tuning"
+	}
 
 	return &loomv1.TunePatternsResponse{
 		Tunings: tunings,
@@ -2005,7 +2011,8 @@ func (la *LearningAgent) applyPatternTunings(
 	return nil
 }
 
-// calculateTuningSummary computes aggregate tuning statistics
+// calculateTuningSummary computes aggregate tuning statistics. TunePatterns
+// calls it with the tunings it worked out; with none, every figure is 0.
 func (la *LearningAgent) calculateTuningSummary(tunings []*loomv1.PatternTuning) *loomv1.TuningSummary {
 	summary := &loomv1.TuningSummary{
 		PatternsAnalyzed:  safeInt32(len(tunings)),
@@ -2013,6 +2020,14 @@ func (la *LearningAgent) calculateTuningSummary(tunings []*loomv1.PatternTuning)
 		PatternsPromoted:  0,
 		PatternsDemoted:   0,
 		PatternsUnchanged: 0,
+	}
+
+	// No pattern qualified: the table has no usage for the domain and agent of
+	// the request in the window (an empty table included). The summary is all
+	// zeros. The averages below divide by the number of tunings; the integer
+	// one panics on zero.
+	if len(tunings) == 0 {
+		return summary
 	}
 
 	var totalSuccessImprovement float64

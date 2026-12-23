@@ -305,6 +305,8 @@ service LearningAgentService {
 }
 ```
 
+⚠️ **`looms serve` does not serve `TunePatterns`.** The server registers `server.LearningService` (`pkg/server/learning_service.go`), which forwards the six other RPCs and not this one, so the call fails with the gRPC code `Unimplemented`; `looms learning tune` fails with it. The tuning logic is `LearningAgent.TunePatterns` in `pkg/metaagent/learning`. It is reachable from a Go caller, or from a host that registers the learning agent itself. This applies wherever this page shows `TunePatterns` (the diagrams under "System Context" and "Architecture Overview" above).
+
 **AnalyzePatternEffectiveness Request** (`proto/loom/v1/learning.proto:53`):
 ```protobuf
 message AnalyzePatternEffectivenessRequest {
@@ -368,7 +370,7 @@ enum PatternRecommendation {
 
 **Responsibility**: Track and analyze runtime pattern performance and generate recommendations.
 
-**Core Structure** (`pkg/metaagent/learning/pattern_tracker.go:35`):
+**Core Structure** (`pkg/metaagent/learning/pattern_tracker.go:36`):
 ```go
 type PatternEffectivenessTracker struct {
     db     *sql.DB
@@ -381,6 +383,9 @@ type PatternEffectivenessTracker struct {
     // In-memory buffer: key = "pattern:variant:agent:window_start" -> stats
     buffer   map[string]*patternStats
     bufferMu sync.RWMutex
+
+    // One flush at a time (a channel, so that a wait ends with the context)
+    flushSem chan struct{}
 
     // Background goroutine control
     stopChan chan struct{}
@@ -409,6 +414,23 @@ func (t *PatternEffectivenessTracker) RecordUsage(
     // ... accumulate into buffer map keyed by "pattern:variant:agent:window_start"
 }
 ```
+
+**Figures that are not finite numbers** (`RecordUsage`): a figure is counted only when it is finite (not NaN, not an infinity), so each average stays over the figures that were counted.
+- A criterion score of the judge result that is not finite is left out; the rest of the judge result counts.
+- A judge result whose final score is not finite is left out whole; the usage counts.
+- A usage whose cost is not finite is refused whole: the cost average is over the usages of the row, so the usage cannot count without a cost.
+- Each such value is reported: one error-level line through zap's global logger (`pattern_name`, `variant`, `agent_id`, `field`, `dimension`, `value`, `left_out`), the span event `pattern_tracker.non_finite_value` on the `record_usage` span, and the metric `metaagent.pattern_tracker.non_finite_values`. Limit: `looms eval` sets neither the global logger nor a recording tracer, so there the value is left out with no message.
+- Where such a value can come from: the weighted average of the eval judges divides by the sum of the judge weights, and the weights of a suite are not checked. Weights that sum to zero (for example 1 and -1) give a final score of NaN or an infinity. The criterion scores of the shipped judges and the cost are finite.
+
+**Flush** (`flush`, unexported): the background loop calls it every `flushInterval`, and `Stop` calls it once more after the loop has ended.
+- Flushes run one at a time. A flush that starts while another is in flight waits for it to commit or fail, or until its context ends.
+- A write adds to the stored row. The buffer holds the usage since the last flush, and the table holds one row for each pattern, variant, agent and window. For each buffer entry the flush creates the row when there is none, reads it, adds the entry's sums and counts to it, works out the rates and averages again, and writes the row back, all in one transaction. A second flush in a window, the retry of a failed flush, a tracker that starts again and another tracker on the same file all add to the same row. The domain, LLM provider and LLM model of a row are those of its first write.
+- A flush that fails returns the error and puts the usage it took back into the buffer, merged with the usage recorded in the meantime. Its span carries `restored_keys` and `restored_usages`. The next flush adds that usage to its row. `Stop` returns the error of a final flush that failed; that usage is then not stored.
+- A stored JSON column that cannot be decoded (a hand edit, or a writer that is not loom) does not stop the flush. A flush is one transaction over all keys, so an error for one row would keep every key out of the table. The write takes the column as far as it can and rebuilds it: `error_types_json` is taken as empty (its earlier counts are lost); for `judge_criterion_sums_json` or `judge_criterion_counts_json` the stored averages give the sums, as for an old row, and the criteria are taken as empty when the averages cannot be decoded either. Every number column stays exact. After the commit the tracker writes one error-level line for each such column through zap's global logger (`column`, `pattern_name`, `variant`, `agent_id`, `window_start`, `error`), adds the span event `pattern_tracker.stored_column_undecodable` to the flush span, and records the metric `metaagent.pattern_tracker.undecodable_columns`. Limit: `looms eval` sets neither the global logger nor a recording tracer, so there the rebuild leaves no message.
+- A buffer entry that cannot be encoded does not stop the flush either. Finite figures can add up to a sum that JSON cannot hold (two criterion scores near the largest float64 give an infinity), alone or with the stored row. No retry can write such an entry, so the flush writes nothing for it, stores the other keys, and drops it. After the commit it reports the entry: one error-level line (`pattern_name`, `variant`, `agent_id`, `window_start`, `dropped_usages`, `error`), the span event `pattern_tracker.entry_dropped` and the attribute `entries_dropped` on the flush span, and the metric `metaagent.pattern_tracker.entries_dropped`. This is the one case where a flush that returns no error has not stored all the usage it took.
+- Metrics go to the MessageBus after the commit, for committed rows only. A metric is the row as stored (the window so far), not only the usage of that flush.
+- Limit: while every flush fails, the buffer keeps one entry for each pattern, variant, agent and window that was used. It has no cap.
+- Limit: a `looms` binary from before the sums existed still replaces the row when it writes to the same file.
 
 **Recommendation Logic** (implemented in `pkg/metaagent/learning/learning_agent.go:1713`):
 ```go
@@ -872,9 +894,42 @@ CREATE TABLE IF NOT EXISTS pattern_effectiveness (
     judge_criterion_scores_json TEXT,
     llm_provider TEXT,
     llm_model TEXT,
+    created_at INTEGER DEFAULT (strftime('%s', 'now')),
+    -- Sums and counts of the window; NULL in a row from before they existed
+    total_cost_usd REAL,
+    total_latency_ms INTEGER,
+    judge_evaluations_count INTEGER,
+    judge_pass_count INTEGER,
+    judge_total_score REAL,
+    judge_criterion_sums_json TEXT,
+    judge_criterion_counts_json TEXT,
     UNIQUE(pattern_name, variant, agent_id, window_start)
 );
 ```
+
+**Sums and derived columns of `pattern_effectiveness`.** The row stores what an exact merge of two writes needs, and the tracker works out the derived columns from it on every write:
+
+| Derived column (read by the learning agent) | Stored sum or count it is worked out from |
+|---|---|
+| `success_rate` | `success_count` / `total_usages` |
+| `avg_cost_usd` | `total_cost_usd` / `total_usages` |
+| `avg_latency_ms` | `total_latency_ms` / `total_usages` (integer division) |
+| `error_types_json` | itself: a map of counts, added per error type |
+| `judge_pass_rate` | `judge_pass_count` / `judge_evaluations_count`; NULL with no evaluation |
+| `judge_avg_score` | `judge_total_score` / `judge_evaluations_count`; NULL with no evaluation |
+| `judge_criterion_scores_json` | per criterion: `judge_criterion_sums_json` / `judge_criterion_counts_json` |
+
+**Upgrade of an existing file.** `InitSelfImprovementSchema` adds the seven sum and count columns to a table that an earlier version created (`ALTER TABLE ... ADD COLUMN` behind a `pragma_table_info` check, as `pkg/shuttle/human_store_sqlite.go` does). It changes no row: the new columns of an old row stay NULL. When the tracker next adds to such a row, it takes the missing figures to be (`storedPatternRow.stats`):
+- cost sum and latency sum: the average times `total_usages`. For the latency, up to one millisecond for each usage is lost, because the stored average was an integer division.
+- judge evaluations: `total_usages` when the row has a judge figure, otherwise 0. The old row does not say how many of its usages were judged. Two recorders shipped with the old schema, and the rule gives the true count for the rows of both. The eval runner records a usage only with its judge result, so each of its rows has a judge figure for every usage. `looms serve` of v1.3.0 recorded usage with no judge result (`Agent` called `Orchestrator.RecordPatternUsage`; removed in #278, before v1.4.0), so its rows have no judge figure and count no evaluation. Only a row where some usages were judged and others were not gets a count that is too high: its old judge figures then weigh more in the merged averages than they should. No shipped recorder wrote such a row; an embedder that calls `RecordUsage` itself can.
+- judge passes and score sum: `judge_pass_rate` and `judge_avg_score` times the evaluations.
+- sum and count of each criterion: its average times the evaluations, and the evaluations.
+
+An old row that gets no later write keeps its values and its NULL sums; the readers use the derived columns only.
+
+The span of the schema step (`metaagent.learning.init_self_improvement_schema`) carries `pattern_effectiveness_columns_added`: 7 on the open that upgrades a file, 0 on a file that has the columns. When two processes open an old file at the same time and one's `ALTER TABLE` fails because the other added the column first, that process goes on and its span gets the event `pattern_effectiveness.column_added_by_another_process` with the column and the error.
+
+Limit: the first open of an old file needs the write lock of the file for each of the seven `ALTER TABLE` statements; before, opening a file that had the table took no write lock. When another process holds the lock for longer than the busy timeout of the connection (5 s in `looms serve` and `looms eval`), `InitSelfImprovementSchema` returns an error such as `failed to upgrade pattern_effectiveness: add column total_cost_usd: database is locked (the table is from an earlier version of loom, and usage cannot be added to its rows without this column; if another process holds the write lock of the database file, open the database file again when that process is done)`. The error is not swallowed, because the tracker cannot add to a row without the columns: `looms serve` stops at startup with it, and `looms eval` prints it as a warning and records no judge metrics in that run. The columns added before the failure stay, and the next open adds the rest. The read that looks for each column can fail on a lock in the same way (in rollback-journal mode a process that commits holds the file exclusively for a moment); that error is `failed to upgrade pattern_effectiveness: look for column <name>: database is locked (...)` and ends with the same advice.
 
 **Metrics Collection** (`pkg/metaagent/learning/collector.go`):
 

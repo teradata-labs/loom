@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -402,33 +403,44 @@ func TestPatternEffectivenessTracker_TimeWindowSeparation(t *testing.T) {
 	tracker.bufferMu.RUnlock()
 }
 
+// The background loop writes the buffer on its tick with no explicit flush,
+// and Stop leaves the rows in place. The schedule runs on the fake clock of
+// testing/synctest: the sleep ends at the instant of the first tick, and
+// synctest.Wait returns when the loop's flush is done.
 func TestPatternEffectivenessTracker_FullLifecycle(t *testing.T) {
-	db, tracer, bus, cleanup := setupTrackerTest(t)
-	defer cleanup()
+	const flushInterval = 50 * time.Millisecond
 
-	tracker := NewPatternEffectivenessTracker(db, tracer, bus, 1*time.Hour, 50*time.Millisecond)
-	ctx := context.Background()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		db, _ := openGatedTrackerDB(t)
+		bus := communication.NewMessageBus(nil, nil, nil, nil)
+		t.Cleanup(func() { _ = bus.Close() })
+		tracker := NewPatternEffectivenessTracker(db, observability.NewNoOpTracer(), bus, 1*time.Hour, flushInterval)
 
-	// Start tracker
-	err := tracker.Start(ctx)
-	require.NoError(t, err)
+		// Start tracker
+		require.NoError(t, tracker.Start(ctx), "start the background loop")
+		t.Cleanup(func() { _ = tracker.Stop(ctx) })
 
-	// Record some usages
-	for i := 0; i < 5; i++ {
-		tracker.RecordUsage(ctx, "sql.joins.optimize", "control", "sql", "agent-1",
-			true, 0.01, 100*time.Millisecond, "", "anthropic", "claude-3", nil)
-	}
+		// Record some usages
+		for i := 0; i < 5; i++ {
+			tracker.RecordUsage(ctx, "sql.joins.optimize", "control", "sql", "agent-1",
+				true, 0.01, 100*time.Millisecond, "", "anthropic", "claude-3", nil)
+		}
+		require.Equal(t, 0, committedUsages(t, db), "nothing is written before the first tick")
 
-	// Wait for automatic flush
-	time.Sleep(200 * time.Millisecond)
+		// Wait for automatic flush
+		time.Sleep(flushInterval)
+		synctest.Wait()
+		assert.Equal(t, 5, committedUsages(t, db), "the automatic flush must write the buffer on its tick")
 
-	// Stop tracker (should trigger final flush)
-	err = tracker.Stop(ctx)
-	require.NoError(t, err)
+		// Stop tracker (its final flush has nothing left to write)
+		require.NoError(t, tracker.Stop(ctx), "stop the tracker")
 
-	// Verify data in database
-	var count int
-	err = db.QueryRow("SELECT COUNT(*) FROM pattern_effectiveness").Scan(&count)
-	require.NoError(t, err)
-	assert.GreaterOrEqual(t, count, 1, "Should have at least 1 record after full lifecycle")
+		// Verify data in database
+		var count int
+		err := db.QueryRow("SELECT COUNT(*) FROM pattern_effectiveness").Scan(&count)
+		require.NoError(t, err, "count the rows")
+		assert.Equal(t, 1, count, "Should have 1 record after full lifecycle")
+		assert.Equal(t, 5, committedUsages(t, db), "the row must hold the five usages")
+	})
 }
