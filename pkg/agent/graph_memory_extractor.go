@@ -661,13 +661,16 @@ func isPerTurnMemoryType(t string) bool {
 }
 
 // isMinerOnlyMemoryType reports whether a caller-supplied memory type is one
-// only the ledger-grounded lesson miner may write. Both other ingestion paths
-// — the per-turn extractor and the LLM-callable graph_memory tool — refuse
-// these outright, so "verified lesson" describes who wrote the row, not what
-// a prompt asked a model to do. Case- and space-insensitive because the
+// only a dedicated writer may write: the ledger-grounded lesson miner for
+// "lesson", the failure-recovery engine for "failure_recovery". Both other
+// ingestion paths — the per-turn extractor and the LLM-callable graph_memory
+// tool — refuse these outright, so the type describes who wrote the row, not
+// what a prompt asked a model to do. Case- and space-insensitive because the
 // values arrive from model output and tool input.
 func isMinerOnlyMemoryType(t string) bool {
-	return strings.EqualFold(strings.TrimSpace(t), memory.MemoryTypeLesson)
+	t = strings.TrimSpace(t)
+	return strings.EqualFold(t, memory.MemoryTypeLesson) ||
+		strings.EqualFold(t, memory.MemoryTypeFailureRecovery)
 }
 
 // sanitizeEventDate validates the (date, confidence) pair the extractor

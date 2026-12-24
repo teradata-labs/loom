@@ -79,6 +79,16 @@ type ServerConfig struct {
 	// to speak exactly that revision and fails without fallback.
 	ProtocolVersion string `yaml:"protocol_version" json:"protocol_version"`
 
+	// DetectEmbeddedErrors promotes a successful tool result whose payload
+	// encodes an application-level failure (e.g. {"ok":false,"error":"..."})
+	// to a tool error. Enable for MCP servers that report failures as
+	// successful results instead of setting isError, so failure-recovery and
+	// retry logic can react. Off by default. Caveat: a successful tool that
+	// reports a failed domain state (e.g. a job-status tool returning
+	// {"status":"failed"}) is also promoted, so enable it only for servers
+	// known to encode errors in the payload.
+	DetectEmbeddedErrors bool `yaml:"detect_embedded_errors" json:"detect_embedded_errors"`
+
 	// Timeout for server operations (e.g., "30s", "1m")
 	Timeout string `yaml:"timeout" json:"timeout"`
 

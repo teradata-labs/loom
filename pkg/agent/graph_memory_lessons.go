@@ -299,6 +299,28 @@ func errorLessonQuery(errText string) string {
 // as a user-role <system-reminder> (roleLessonReminder), never at system
 // role.
 func (a *Agent) injectErrorLessons(ctx context.Context, session *types.Session, errTexts []string) {
+	a.injectBatchRecall(ctx, session, errTexts, nil)
+}
+
+// injectBatchRecall is injectErrorLessons plus the failure-recovery remedies
+// recalled for the same batch. Both ride one reminder: the remedies are a
+// separate, labelled section after the lane's lessons, de-duplicated against
+// them and capped. When the lane delivers nothing (no match, already shown, cap
+// reached, lane off) the remedies are still delivered, alone, so enabling the
+// lane never silences failure-recovery.
+func (a *Agent) injectBatchRecall(ctx context.Context, session *types.Session, errTexts []string, frHints []frBatchHint) {
+	delivered := false
+	defer func() {
+		if delivered || len(frHints) == 0 {
+			return
+		}
+		if text := formatBatchFailureRecovery(frHints, nil); text != "" {
+			session.AddMessage(ctx, types.Message{
+				Role:    roleLessonReminder,
+				Content: "<system-reminder>\n" + text + "\n</system-reminder>",
+			})
+		}
+	}()
 	if a.graphMemoryStore == nil || len(errTexts) == 0 {
 		return
 	}
@@ -407,6 +429,17 @@ func (a *Agent) injectErrorLessons(ctx context.Context, session *types.Session, 
 			sb.WriteString("\n")
 		}
 	}
+	// The failure-recovery remedies share this reminder as their own labelled
+	// section, de-duplicated against the lessons above.
+	laneTexts := make([]string, 0, len(fresh))
+	for _, m := range fresh {
+		laneTexts = append(laneTexts, m.Content)
+	}
+	if extra := formatBatchFailureRecovery(frHints, laneTexts); extra != "" {
+		sb.WriteString("\n")
+		sb.WriteString(extra)
+		sb.WriteString("\n")
+	}
 	// A user-role <system-reminder>, never a system message — the same rule
 	// as withReminder in runConversationLoop. Providers fold system-role
 	// messages into the system parameter at the HEAD of the request (the
@@ -421,6 +454,7 @@ func (a *Agent) injectErrorLessons(ctx context.Context, session *types.Session, 
 		Content: "<system-reminder>\n" + strings.TrimRight(sb.String(), "\n") + "\n</system-reminder>",
 	})
 	injectedVerified, injectedProbation = len(verified), len(probation)
+	delivered = true
 	outcome = "injected"
 }
 

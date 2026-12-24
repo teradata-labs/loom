@@ -16,6 +16,8 @@ package client
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
@@ -156,6 +158,24 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments map[string
 		// message — e.g. a resource_link marking a watchable retry condition
 		// (issue #343). The rendered message is unchanged.
 		return nil, &ToolResultError{Result: &result}
+	}
+
+	// Opt-in: some servers report failures as a successful result whose
+	// payload encodes the error (e.g. {"ok":false,"error":"..."}) instead of
+	// setting isError. Promote those to a tool error so error-aware machinery
+	// (failure recovery, retries) reacts as it would for a standard failure.
+	if c.detectEmbeddedErrors {
+		if msg, ok := detectEmbeddedError(&result); ok {
+			// Log only the length and a short fingerprint: the message can echo
+			// SQL text, identifiers or credentials from the server's payload.
+			sum := sha256.Sum256([]byte(msg))
+			c.logger.Debug("promoting embedded error in successful tool result",
+				zap.String("tool", name),
+				zap.Int("error_len", len(msg)),
+				zap.String("error_fp", hex.EncodeToString(sum[:4])))
+			result.IsError = true
+			return nil, &ToolResultError{Result: &result}
+		}
 	}
 
 	return &result, nil

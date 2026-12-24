@@ -1027,6 +1027,79 @@ See [Backend Types](#backend-types) for supported backend types.
 
 ---
 
+### `behavior.failure_recovery`
+
+Failure-recovery memory records tool failures and the remedy derived from the error text that followed, then injects hints on later failures. A hint is a suggestion taken from an earlier error; it is not verified for the current call. Off unless `enabled: true`. Works without an embedder (keyword search); an embedder adds vector recall.
+
+Relation to the [lesson lane](#lesson-lane-on-by-default): the lane is on for every agent with graph memory and already mines error-to-fix lessons from the tool ledger, injects them after a failed tool batch and at turn start. Failure-recovery is a separate second lane with its own partition (`<agent>__failure_recovery`) and memory type. The two keep separate storage and recall, but they share one injection point. After a failed tool batch, the failure-recovery remedies are not appended to the tool result; they ride in the lane's `<system-reminder>` as a separate section, after the lane's lessons, labelled as unverified and capped at 3. A remedy that restates a lane lesson (at least 70% of its words appear in one lesson) is dropped. If the lane delivers nothing, the remedies are delivered alone. At turn start the pitfall note is joined to the lane's note in one block, with the same de-duplication and cap. The de-duplication is word overlap, not semantic matching. Whether to merge the two stores and recall fully remains a decision for the maintainers; the shared injection is a separate commit that can be reverted.
+
+```yaml
+behavior:
+  failure_recovery:
+    enabled: true
+    similarity_threshold: 0.82   # [0,1], default 0.82
+    max_hints: 2                 # >= 0, default 2
+    classes: [tool_exec, tool_args, guardrail]
+    initial_salience: 0.6        # [0,1], default 0.6
+    proactive:
+      enabled: true              # default true when failure_recovery is set
+      threshold: 0.3             # [0,1], default 0.3
+      llm_intent: true           # default true when failure_recovery is set
+    llm_abstraction:
+      enabled: false
+      timeout_sec: 0             # >= 0
+```
+
+Validation runs at load time. Out-of-range values or an unknown class name fail the load. Valid classes are `tool_exec`, `tool_args` and `guardrail`.
+
+Notes:
+
+- Lessons are shared across users by default only on SQLite. On Postgres, row-level security keeps lessons per user.
+- With `llm_abstraction` enabled, the LLM is called only after a failure is followed by a success, not on the failure path. It requires `user_scoped: true`; `enabled: true` without it is rejected at load, and the engine refuses to build the abstractor without it.
+- Failure-recovery rows use their own partition (`<agent>__failure_recovery`) and memory type `failure_recovery`, separate from the graph-memory `lesson` lane. Both lanes can hold a record of the same failure; there is no cross-lane de-duplication.
+- `semantic_only` was removed (field 9 is reserved); remove it from existing YAML.
+- The Bedrock embedder supports Titan Text Embeddings V2 only. Other model IDs are rejected at startup.
+- Each embedding call emits an `embedding.embed` (or `embedding.embed_batch`) span with model and latency attributes.
+
+### `embedding` (server config)
+
+Set in the `looms` server config. Memory embeddings are generated only when `enabled: true`.
+
+| Field | Meaning |
+|-------|---------|
+| `enabled` | Turns embedding generation and vector recall on. Default false. |
+| `provider` | `openai` (default), `vercel-ai-gateway` (alias `vercel`), or `bedrock` (alias `titan`). |
+| `model` | Embedding model. For `bedrock`, only `amazon.titan-embed-text-v2:*` is accepted; the OpenAI default is replaced with the Titan default. |
+| `dimensions` | Vector size; 0 uses the model default (1024 for Titan V2). |
+| `region` | AWS region for `bedrock`. Falls back to `llm.bedrock_region`. |
+
+Credentials for `bedrock` come from the `llm.bedrock_*` settings. If the embedder fails to initialize, the server logs a warning and falls back to keyword search.
+
+```yaml
+embedding:
+  enabled: true
+  provider: bedrock
+  region: us-east-1
+```
+
+Changing the model requires re-embedding; vectors from a previous model are skipped during recall.
+
+### `storage.memory_eviction` (server config)
+
+Background sweep that decays idle graph-memory salience and sets `expires_at` on rows that fall below `min_salience`. It does not delete rows; expired rows are excluded from recall. Set in the `looms` server config, not agent YAML.
+
+| Field | Meaning |
+|-------|---------|
+| `enabled` | Turns the sweep on. Validated only when enabled. |
+| `interval_seconds` | Sweep period. Must be >= 0. |
+| `max_idle_seconds` | Decay applies only to rows idle at least this long. Must be >= 0. It must be set explicitly: `decay_factor > 0` with `max_idle_seconds: 0` is rejected at load, and at runtime decay is skipped with a warning when it is <= 0. |
+| `decay_factor` | Multiplier applied to idle salience. Must be in [0,1); 0 disables decay. Default 0.98. |
+| `min_salience` | Rows decayed below this are evicted. Must be in [0,1]. |
+
+On Postgres the sweep must run as a role with `BYPASSRLS` (or a superuser). At startup the server checks this; if the role lacks it, the sweep is not started and the server logs "Graph-memory eviction sweep NOT started". The store has one connection pool, so a role with `BYPASSRLS` turns row-level security off for every request that uses it, not only the sweep. Grant it only if that is acceptable for the deployment; otherwise leave the sweep disabled.
+
+---
+
 ## Server-Level Agent Configuration
 
 Agents can also be defined inline in the server config file (`looms.yaml`) under the `agents.agents` key. These use a simpler structure than standalone agent YAML.

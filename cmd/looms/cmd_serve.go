@@ -1837,6 +1837,40 @@ func runServe(cmd *cobra.Command, args []string) {
 			} else {
 				logger.Warn("Embedding enabled but no OpenAI API key found (set embedding.api_key, llm.openai_api_key, or OPENAI_API_KEY)")
 			}
+		case "bedrock", "titan":
+			region := config.Embedding.Region
+			if region == "" {
+				region = config.LLM.BedrockRegion
+			}
+			dims := config.Embedding.Dimensions
+			if dims == 0 {
+				dims = embedding.DefaultTitanDimensions
+			}
+			// The viper default for embedding.model is the OpenAI model; never
+			// send that to Bedrock. Use the Titan default unless the operator
+			// chose a non-OpenAI model.
+			bedrockModel := bedrockEmbeddingModel(config.Embedding.Model)
+			bedrockEmbedder, err := embedding.NewBedrockEmbedder(context.Background(), embedding.BedrockConfig{
+				Region:          region,
+				ModelID:         bedrockModel,
+				Dimensions:      dims,
+				Normalize:       true,
+				AccessKeyID:     config.LLM.BedrockAccessKeyID,
+				SecretAccessKey: config.LLM.BedrockSecretAccessKey,
+				SessionToken:    config.LLM.BedrockSessionToken,
+				Profile:         config.LLM.BedrockProfile,
+				BearerToken:     config.LLM.BedrockBearerToken,
+			})
+			if err != nil {
+				logger.Warn("Failed to initialize Bedrock embedder; falling back to keyword search",
+					zap.Error(err))
+			} else {
+				memoryEmbedder = bedrockEmbedder
+				logger.Info("Memory embedder initialized",
+					zap.String("provider", "bedrock"),
+					zap.String("model", bedrockEmbedder.Model()),
+					zap.Int("dimensions", bedrockEmbedder.Dimensions()))
+			}
 		case vercelgateway.ProviderName, vercelgateway.ProviderAlias:
 			emb, err := newVercelGatewayEmbedder(config)
 			if err != nil {
@@ -1850,6 +1884,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		default:
 			logger.Warn("Unknown embedding provider", zap.String("provider", config.Embedding.Provider))
 		}
+		memoryEmbedder = embedding.NewTracedEmbedder(memoryEmbedder, tracer)
 	}
 
 	// Initialize artifacts directory
@@ -2545,6 +2580,21 @@ func runServe(cmd *cobra.Command, args []string) {
 				}
 				agentLLMProvider, staticClassifierLLM, roleOpts := agentLLMs.instrumented(tracer)
 				agentOpts = append(agentOpts, roleOpts...)
+
+				// Wire failure-recovery memory via the shared helper also used by
+				// pkg/agent/registry.go buildAgent. Wired after agentLLMProvider is
+				// finalized so the optional LLM abstractor reuses the agent's own
+				// instrumented provider.
+				agentOpts = append(agentOpts, agent.BuildFailureRecoveryOptions(agent.FailureRecoveryWiringDeps{
+					Behavior:   cfg.GetBehavior(),
+					Store:      graphMemoryStore,
+					Embedder:   memoryEmbedder,
+					PrimaryLLM: agentLLMProvider,
+					Prompts:    promptRegistry,
+					AgentName:  cfg.Name,
+					Logger:     logger,
+					Tracer:     tracer,
+				})...)
 
 				// Wire skills (orchestrator + Discovery + hierarchical router)
 				// via the shared agent.BuildSkillsOptions helper. This is the
@@ -4117,6 +4167,45 @@ func runServe(cmd *cobra.Command, args []string) {
 		}
 	}
 
+	// Start graph-memory eviction sweep if enabled and the store supports it
+	// (SQLite and PostgreSQL graph-memory stores do). Bounds memory growth by
+	// decaying salience and soft-evicting stale, rarely reused memories.
+	var memoryEvictionSweeper *storage.MemoryEvictionSweeper
+	if meCfg := config.Storage.MemoryEviction; meCfg.Enabled && graphMemoryStore != nil {
+		if evictor, ok := graphMemoryStore.(storage.MemoryEvictor); ok {
+			sweepOK := true
+			// A role subject to row-level security would make the sweep a silent
+			// no-op; refuse to start it, once, with a clear message.
+			if pc, ok := graphMemoryStore.(interface {
+				CheckSweepPrivilege(context.Context) error
+			}); ok {
+				pctx, pcancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if err := pc.CheckSweepPrivilege(pctx); err != nil {
+					logger.Error("Graph-memory eviction sweep NOT started", zap.Error(err))
+					sweepOK = false
+				}
+				pcancel()
+			}
+			if sweepOK {
+				memoryEvictionSweeper = storage.StartMemoryEvictionSweep(
+					evictor,
+					storage.MemoryEvictionConfig{
+						Interval:       time.Duration(meCfg.IntervalSeconds) * time.Second,
+						DecayFactor:    meCfg.DecayFactor,
+						MinSalience:    meCfg.MinSalience,
+						MaxIdle:        time.Duration(meCfg.MaxIdleSeconds) * time.Second,
+						MinAge:         time.Duration(meCfg.MinAgeSeconds) * time.Second,
+						MaxAccessCount: meCfg.MaxAccessCount,
+						MaxRows:        meCfg.MaxRowsPerAgent,
+					},
+					logger,
+				)
+			}
+		} else {
+			logger.Warn("memory eviction enabled but graph-memory store does not support it; skipping")
+		}
+	}
+
 	logger.Info("Ready to weave!")
 
 	// Start message queue monitor for event-driven workflow agent notifications
@@ -4175,6 +4264,9 @@ func runServe(cmd *cobra.Command, args []string) {
 
 		// Close agent registry (stops config watcher)
 		if registry != nil {
+			// Let in-flight failure-recovery lesson writes finish first.
+			registry.WaitFailureRecovery()
+			logger.Info("Failure-recovery background writes drained")
 			if err := registry.Close(); err != nil {
 				logger.Warn("Error closing registry", zap.Error(err))
 			}
@@ -4184,6 +4276,12 @@ func runServe(cmd *cobra.Command, args []string) {
 		if softDeleteCleaner != nil {
 			softDeleteCleaner.Stop()
 			logger.Info("Soft-delete cleanup stopped")
+		}
+
+		// Stop graph-memory eviction sweep
+		if memoryEvictionSweeper != nil {
+			memoryEvictionSweeper.Stop()
+			logger.Info("Graph-memory eviction sweep stopped")
 		}
 
 		// Stop artifact watcher
@@ -4402,17 +4500,18 @@ func initializeMCPManager(config *Config, logger *zap.Logger) (*mcpManager, erro
 		// servers without explicit "enabled: false" in YAML default to true.
 
 		mcpConfig.Servers[serverName] = manager.ServerConfig{
-			Command:          serverConfig.Command,
-			Args:             serverConfig.Args,
-			Env:              serverConfig.Env,
-			Transport:        transport,
-			URL:              loomconfig.ExpandEnvPlaceholders(serverConfig.URL),
-			Headers:          expandMCPHeaders(serverConfig.Headers),
-			EnableSessions:   serverConfig.EnableSessions,
-			EnableResumption: serverConfig.EnableResumption,
-			MaxResponseBytes: serverConfig.MaxResponseBytes,
-			TrustAnnotations: serverConfig.TrustAnnotations,
-			Enabled:          enabled,
+			Command:              serverConfig.Command,
+			Args:                 serverConfig.Args,
+			Env:                  serverConfig.Env,
+			Transport:            transport,
+			URL:                  loomconfig.ExpandEnvPlaceholders(serverConfig.URL),
+			Headers:              expandMCPHeaders(serverConfig.Headers),
+			EnableSessions:       serverConfig.EnableSessions,
+			EnableResumption:     serverConfig.EnableResumption,
+			DetectEmbeddedErrors: serverConfig.DetectEmbeddedErrors,
+			MaxResponseBytes:     serverConfig.MaxResponseBytes,
+			TrustAnnotations:     serverConfig.TrustAnnotations,
+			Enabled:              enabled,
 			ToolFilter: manager.ToolFilter{
 				All: true, // Register all tools from this server
 			},

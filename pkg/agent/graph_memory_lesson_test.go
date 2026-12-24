@@ -568,6 +568,8 @@ func TestGraphMemoryToolCannotMintLessons(t *testing.T) {
 func TestLessonTypeIsMinerOnly(t *testing.T) {
 	assert.True(t, isMinerOnlyMemoryType("lesson"))
 	assert.True(t, isMinerOnlyMemoryType(" LESSON "))
+	assert.True(t, isMinerOnlyMemoryType("failure_recovery"))
+	assert.True(t, isMinerOnlyMemoryType(" Failure_Recovery "))
 	assert.False(t, isMinerOnlyMemoryType("fact"))
 	assert.False(t, isMinerOnlyMemoryType(""))
 	assert.False(t, isPerTurnMemoryType("lesson"))
