@@ -288,7 +288,7 @@ func extractCapabilities(name, description string) []string {
 		"validate":      {"validate", "check", "verify", "lint", "test"},
 		"generate":      {"generate", "create", "build", "make", "produce"},
 		"analyze":       {"analyze", "inspect", "examine", "review", "audit"},
-		"web_search":    {"web", "search", "google", "tavily", "browse"},
+		"web_search":    {"web", "search", "google", "keenable", "tavily", "browse"},
 		"code":          {"code", "function", "class", "method", "syntax"},
 		"git":           {"git", "commit", "branch", "merge", "pull", "push"},
 		"kubernetes":    {"kubernetes", "k8s", "pod", "deployment", "container"},

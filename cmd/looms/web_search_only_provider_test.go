@@ -51,11 +51,75 @@ func TestValidate_WebSearchOnlyProvider(t *testing.T) {
 		c.Tools.WebSearch.OnlyProvider = only
 		return c
 	}
-	for _, ok := range []string{"", "brave", " Tavily ", "serpapi", "DUCKDUCKGO"} {
+	for _, ok := range []string{"", "keenable", "brave", " Tavily ", "serpapi", "DUCKDUCKGO"} {
 		assert.NoError(t, cfg(ok).Validate(), ok)
 	}
 	err := cfg("bravee").Validate()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tools.web_search.only_provider")
 	assert.Contains(t, err.Error(), `"bravee"`)
+}
+
+func TestGetSecretMappings_WebSearchAPIKeys(t *testing.T) {
+	tests := []struct {
+		keyringKey string
+		get        func(*Config) string
+	}{
+		{"keenable_api_key", func(c *Config) string { return c.Tools.WebSearch.KeenableAPIKey }},
+		{"brave_search_api_key", func(c *Config) string { return c.Tools.WebSearch.BraveAPIKey }},
+		{"tavily_api_key", func(c *Config) string { return c.Tools.WebSearch.TavilyAPIKey }},
+	}
+	mappings := GetSecretMappings()
+	for _, tt := range tests {
+		t.Run(tt.keyringKey, func(t *testing.T) {
+			idx := -1
+			for i, m := range mappings {
+				if m.KeyringKey == tt.keyringKey {
+					idx = i
+					break
+				}
+			}
+			require.NotEqual(t, -1, idx, "%s must be a keyring secret", tt.keyringKey)
+			cfg := &Config{}
+			assert.False(t, mappings[idx].IsSet(cfg))
+			const fake = "fake-test-credential-not-a-secret"
+			mappings[idx].Setter(cfg, fake)
+			assert.Equal(t, fake, tt.get(cfg))
+			assert.True(t, mappings[idx].IsSet(cfg))
+		})
+	}
+}
+
+func TestExportConfigToEnv_WebSearchAPIKeys(t *testing.T) {
+	tests := []struct {
+		name   string
+		set    func(*Config)
+		env    string
+		expect string
+	}{
+		{
+			name: "keenable",
+			set:  func(c *Config) { c.Tools.WebSearch.KeenableAPIKey = "kn-from-config" },
+			env:  "KEENABLE_API_KEY", expect: "kn-from-config",
+		},
+		{
+			name: "brave",
+			set:  func(c *Config) { c.Tools.WebSearch.BraveAPIKey = "brave-from-config" },
+			env:  "BRAVE_API_KEY", expect: "brave-from-config",
+		},
+		{
+			name: "tavily",
+			set:  func(c *Config) { c.Tools.WebSearch.TavilyAPIKey = "tvly-from-config" },
+			env:  "TAVILY_API_KEY", expect: "tvly-from-config",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(tt.env, "")
+			cfg := &Config{}
+			tt.set(cfg)
+			exportConfigToEnv(cfg)
+			assert.Equal(t, tt.expect, os.Getenv(tt.env))
+		})
+	}
 }

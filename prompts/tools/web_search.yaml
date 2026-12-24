@@ -7,11 +7,11 @@ prompts:
     content: |
       Search the web for current information, news, articles, and documentation.
       Returns search results with titles, URLs, snippets, and optional content.
-      Uses Keenable when its key is set, otherwise Tavily by default.
+      Defaults to Tavily unless another provider is chosen or pinned in config.
 
       Supports multiple providers:
-      - Keenable (default when KEENABLE_API_KEY is set, FREE API key, 100,000/month)
-      - Tavily (default otherwise, AI-optimized results, FREE API key, 1000/month)
+      - Keenable (FREE API key, 100,000/month)
+      - Tavily (default, AI-optimized results, FREE API key, 1000/month)
       - Brave Search (excellent results, FREE API key, 2000/month)
       - SerpAPI (Google results, requires API key, 100/month free)
       - DuckDuckGo (no API key required, instant answers only, limited results)
@@ -37,8 +37,8 @@ prompts:
       - Include year in query when looking for recent info (e.g., "Go concurrency 2025")
       - Check multiple results before drawing conclusions
       - Cite sources with URLs in your response
-      - Keenable or Tavily is chosen automatically when its API key is set
-      - For alternative providers, configure Brave or use DuckDuckGo (no key needed)
+      - Configure API keys for Keenable, Tavily, Brave, or SerpAPI; DuckDuckGo needs no key
+      - Pin one provider with tools.web_search.only_provider when the host must control routing
 
       Getting better results:
       To use Keenable, Tavily or other premium providers, configure API keys via:

@@ -2367,8 +2367,8 @@ observability:
 tools:
   # Web search tool configuration
   web_search:
-    default_provider: tavily  # tavily, brave, serpapi, duckduckgo
-    # keenable_api_key: set via keyring (looms config set-key keenable_api_key); used before the others when set
+    default_provider: tavily  # keenable, tavily, brave, serpapi, duckduckgo
+    # keenable_api_key: set via keyring (looms config set-key keenable_api_key)
     # tavily_api_key: set via keyring (looms config set-key tavily_api_key)
     # brave_api_key: set via keyring (looms config set-key brave_search_api_key)
     # serpapi_key: set via keyring (looms config set-key serpapi_key)

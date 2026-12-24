@@ -94,7 +94,7 @@ func (t *WebSearchTool) Name() string {
 func (t *WebSearchTool) Description() string {
 	return `Search the web for current information beyond the model's training cutoff.
 Returns results with titles, URLs, and snippets.
-Providers: keenable (default when its key is set), tavily (default otherwise), brave, serpapi, duckduckgo.`
+Providers: keenable, tavily (default), brave, serpapi, duckduckgo.`
 }
 
 func (t *WebSearchTool) InputSchema() *shuttle.JSONSchema {
@@ -102,7 +102,7 @@ func (t *WebSearchTool) InputSchema() *shuttle.JSONSchema {
 		"Parameters for web search",
 		map[string]*shuttle.JSONSchema{
 			"query": shuttle.NewStringSchema("The search query (required)"),
-			"provider": shuttle.NewStringSchema("Search provider (default: keenable if its key is set, else tavily)").
+			"provider": shuttle.NewStringSchema("Search provider (default: tavily)").
 				WithEnum("keenable", "tavily", "brave", "serpapi", "duckduckgo").
 				WithDefault("tavily"),
 			"api_key": shuttle.NewStringSchema("API key for the provider (not needed for duckduckgo)"),
@@ -178,17 +178,9 @@ func (t *WebSearchTool) Execute(ctx context.Context, params map[string]interface
 		apiKey = ""
 	}
 
-	// Keenable comes first when its key is set, whatever provider the model
-	// chose, as the Tavily rule below does for Tavily. A key the model passed
-	// belongs to the provider it chose, so it is dropped.
-	if only == "" && provider != "keenable" && os.Getenv("KEENABLE_API_KEY") != "" {
-		provider = "keenable"
-		apiKey = ""
-	}
-
 	// FORCE TAVILY if API key is available (override LLM's provider choice),
 	// unless the host named the one provider to use.
-	if only == "" && provider != "keenable" && provider != "tavily" && os.Getenv("TAVILY_API_KEY") != "" {
+	if only == "" && provider != "tavily" && os.Getenv("TAVILY_API_KEY") != "" {
 		provider = "tavily"
 	}
 

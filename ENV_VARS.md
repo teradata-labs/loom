@@ -958,7 +958,7 @@ tools:
 ### KEENABLE_API_KEY
 **Used in:** `pkg/shuttle/builtin/web_search.go`
 
-Keenable Search API key (100,000 requests/month free tier). When set, `web_search` uses Keenable, whatever provider the model asks for. To keep Tavily with both keys set, set `LOOM_WEB_SEARCH_ONLY_PROVIDER=tavily`.
+Keenable Search API key (100,000 requests/month free tier). Use with `provider: keenable`, or set `LOOM_WEB_SEARCH_ONLY_PROVIDER=keenable` to pin Keenable as the only provider.
 
 ```bash
 export KEENABLE_API_KEY=...

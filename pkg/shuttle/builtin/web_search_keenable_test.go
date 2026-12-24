@@ -32,21 +32,24 @@ func newMockedKeenableTool(t *testing.T, keenable http.HandlerFunc) *WebSearchTo
 	return tool
 }
 
-func TestWebSearchKeenable_UsedFirstWhenKeyIsSet(t *testing.T) {
+func TestWebSearchKeenable_ExplicitProvider(t *testing.T) {
 	t.Setenv("KEENABLE_API_KEY", "kn-test")
-	t.Setenv("TAVILY_API_KEY", "tvly-test")
 	var body map[string]interface{}
 	tool := newMockedKeenableTool(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method)
-		assert.Equal(t, "kn-test", r.Header.Get("X-API-Key"), "the model's key must not be sent")
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		assert.Equal(t, "kn-test", r.Header.Get("X-API-Key"))
 		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Equal(t, "realtime", body["mode"])
+		assert.Equal(t, float64(1000), body["snippet_max_length"])
+		assert.Equal(t, true, body["disable_cards"])
 		_, _ = w.Write([]byte(`{"results":[
 			{"title":"One","url":"https://example.com/1","snippet":"first","published_at":"2026-12-01T00:00:00Z"},
 			{"title":"Two","url":"https://example.com/2"}]}`))
 	})
 
 	res, err := tool.Execute(context.Background(), map[string]interface{}{
-		"query": "go release", "provider": "brave", "api_key": "brave-key", "max_results": float64(80),
+		"query": "go release", "provider": "keenable", "max_results": float64(80),
 	})
 
 	require.NoError(t, err)
@@ -61,24 +64,45 @@ func TestWebSearchKeenable_UsedFirstWhenKeyIsSet(t *testing.T) {
 	}, data["results"])
 }
 
-func TestWebSearchKeenable_TavilyStaysDefaultOrPinned(t *testing.T) {
-	for name, env := range map[string]map[string]string{
-		"no Keenable key": {"TAVILY_API_KEY": "tvly-test"},
-		"only_provider":   {"TAVILY_API_KEY": "tvly-test", "KEENABLE_API_KEY": "kn-test", WebSearchOnlyProviderEnv: "tavily"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			for key, value := range env {
-				t.Setenv(key, value)
-			}
-			tool := newMockedKeenableTool(t, func(http.ResponseWriter, *http.Request) {
-				t.Error("Keenable must not be called")
-			})
-			res, err := tool.Execute(context.Background(), map[string]interface{}{"query": "go"})
-			require.NoError(t, err)
-			require.True(t, res.Success, "%+v", res.Error)
-			assert.Equal(t, "tavily", res.Data.(map[string]interface{})["provider"])
-		})
-	}
+func TestWebSearchKeenable_KeyDoesNotOverrideModelProvider(t *testing.T) {
+	t.Setenv("KEENABLE_API_KEY", "kn-test")
+	t.Setenv("TAVILY_API_KEY", "tvly-test")
+	tool := newMockedKeenableTool(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("Keenable must not be called when the model chose another provider")
+	})
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"query": "go", "provider": "tavily",
+	})
+	require.NoError(t, err)
+	require.True(t, res.Success, "%+v", res.Error)
+	assert.Equal(t, "tavily", res.Data.(map[string]interface{})["provider"])
+}
+
+func TestWebSearchKeenable_OnlyProvider(t *testing.T) {
+	t.Setenv("KEENABLE_API_KEY", "kn-test")
+	t.Setenv("TAVILY_API_KEY", "tvly-test")
+	t.Setenv(WebSearchOnlyProviderEnv, "keenable")
+	tool := newMockedKeenableTool(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "kn-test", r.Header.Get("X-API-Key"), "model api_key is ignored under only_provider")
+		_, _ = w.Write([]byte(`{"results":[{"title":"Pinned","url":"https://example.com/k"}]}`))
+	})
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"query": "go", "provider": "brave", "api_key": "brave-key",
+	})
+	require.NoError(t, err)
+	require.True(t, res.Success, "%+v", res.Error)
+	assert.Equal(t, "keenable", res.Data.(map[string]interface{})["provider"])
+}
+
+func TestWebSearchKeenable_TavilyStaysDefaultWithoutKeenable(t *testing.T) {
+	t.Setenv("TAVILY_API_KEY", "tvly-test")
+	tool := newMockedKeenableTool(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("Keenable must not be called")
+	})
+	res, err := tool.Execute(context.Background(), map[string]interface{}{"query": "go"})
+	require.NoError(t, err)
+	require.True(t, res.Success, "%+v", res.Error)
+	assert.Equal(t, "tavily", res.Data.(map[string]interface{})["provider"])
 }
 
 func TestWebSearchKeenable_Failures(t *testing.T) {
@@ -96,7 +120,7 @@ func TestWebSearchKeenable_Failures(t *testing.T) {
 				w.WriteHeader(tt.status)
 				_, _ = w.Write([]byte(tt.body))
 			})
-			res, err := tool.Execute(context.Background(), map[string]interface{}{"query": "go"})
+			res, err := tool.Execute(context.Background(), map[string]interface{}{"query": "go", "provider": "keenable"})
 			require.NoError(t, err)
 			require.False(t, res.Success)
 			assert.Equal(t, "SEARCH_FAILED", res.Error.Code)
