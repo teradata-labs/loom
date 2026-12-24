@@ -19,21 +19,27 @@ import (
 
 // Store manages persistent storage of eval results
 type Store struct {
-	db *sql.DB
+	db   *sql.DB
+	path string // the dbPath given to NewStore, for sqlitedriver.ExecSchema
 }
 
-// defaultBusyTimeoutMS is how long a connection of the store waits for a lock
-// another connection holds before it fails with "database is locked".
-const defaultBusyTimeoutMS = 5000
+// storeBusyTimeoutMS is how long each pooled connection of a Store waits for
+// a lock that another connection or process holds before it fails with
+// SQLITE_BUSY ("database is locked").
+const storeBusyTimeoutMS = 5000
 
 // NewStore creates a new eval store
 // Use ":memory:" for in-memory database (useful for testing)
+//
+// Several callers (goroutines or processes) may call NewStore on the same
+// file at the same time; see initSchema for how that stays safe.
 func NewStore(dbPath string) (*Store, error) {
-	return openStore(dbPath, defaultBusyTimeoutMS)
+	return openStore(dbPath, storeBusyTimeoutMS)
 }
 
-// openStore is NewStore with the lock wait as an argument, so that a test can
-// reach the end of the wait in milliseconds.
+// openStore is NewStore with an explicit busy timeout. NewStore calls it with
+// storeBusyTimeoutMS. Tests call it with a short timeout to make lock
+// contention fail fast instead of after five seconds.
 func openStore(dbPath string, busyTimeoutMS int) (*Store, error) {
 	// busy_timeout rides in the DSN so every pooled connection waits on lock
 	// contention instead of failing instantly with SQLITE_BUSY.
@@ -42,10 +48,15 @@ func openStore(dbPath string, busyTimeoutMS int) (*Store, error) {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
 
-	store := &Store{db: db}
+	store := &Store{db: db, path: dbPath}
 
 	// Initialize schema
-	if err := store.initSchema(); err != nil {
+	// NewStore takes no context, so schema init runs under Background. When
+	// another connection holds the write lock the whole time, schema init
+	// fails after about twice the busy timeout, plus the time spent queued
+	// behind other openers of the same file in this process (see
+	// sqlitedriver.ExecSchema).
+	if err := store.initSchema(context.Background()); err != nil {
 		// #nosec G104 -- best-effort cleanup on initialization failure
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to initialize schema: %w", err)
@@ -153,59 +164,33 @@ var schemaObjects = []string{
 	"idx_ab_resp_test_id",
 }
 
-// initSchema creates the tables and indexes the store needs.
+// initSchema creates the database tables. openStore calls it once for each
+// new Store.
 //
-// A database that already has all of them is only read: no write lock is
-// taken, so the store opens on a read-only file and while another connection
-// is writing. Otherwise the whole schema is created in one transaction that
-// takes the write lock first (BEGIN IMMEDIATE). Several stores that open one
-// new file at the same time then wait for the lock once each, and one whose
-// wait runs out still opens when the schema is there by then. Statement by
-// statement, the first open made one write transaction per statement and each
-// store waited once per statement; on a slow disk a store could wait longer
-// than the busy timeout and fail with "database is locked".
-func (s *Store) initSchema() error {
-	ctx := context.Background()
-
-	// One connection for the check and the transaction: BEGIN and COMMIT
-	// must reach the same connection of the pool.
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-
-	present, err := schemaPresent(ctx, conn)
-	if err != nil {
-		return err
-	}
-	if present {
+// Many callers can open the same file at once (issue #604).
+// sqlitedriver.ExecSchema runs schemaDDL for one file one opener at a time in
+// this process, in one transaction, and retries under BEGIN IMMEDIATE when
+// the first attempt is busy. An existing schema takes no write lock, so a
+// read-only results file still opens.
+//
+// When ExecSchema fails because the wait for the write lock ran out, another
+// connection (or process) may have created the schema in the meantime. Then
+// there is nothing left to write, so the store opens.
+func (s *Store) initSchema(ctx context.Context) error {
+	err := sqlitedriver.ExecSchema(ctx, s.db, s.path, schemaDDL)
+	if err == nil {
 		return nil
 	}
-
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		// The wait for the write lock ran out. If another store created
-		// the schema in the meantime there is nothing left to write.
-		if present, checkErr := schemaPresent(ctx, conn); checkErr == nil && present {
-			return nil
-		}
-		return err
+	if present, checkErr := s.schemaPresent(ctx); checkErr == nil && present {
+		return nil
 	}
-	if _, err := conn.ExecContext(ctx, schemaDDL); err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
-		return err
-	}
-	return nil
+	return err
 }
 
 // schemaPresent reports whether the database has every object in
 // schemaObjects. It only reads.
-func schemaPresent(ctx context.Context, conn *sql.Conn) (bool, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")
+func (s *Store) schemaPresent(ctx context.Context) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")
 	if err != nil {
 		return false, err
 	}

@@ -251,6 +251,9 @@ These entries change the behavior that the "Agent turn" and "Compaction on reque
 - **An agent's `seed` was ignored under `looms serve`**: the serve builder now passes it to ollama, as the registry did.
 - **`x-api-key` followed cross-host redirects**: Go strips `Authorization` on a redirect to another host but copies other headers. The anthropic client (direct Anthropic, Bedrock Mantle, the gateway's Messages surface) now drops `x-api-key` when a redirect leaves the original host.
 
+#### Storage: concurrent opens of one SQLite file
+- **`evals.NewStore` no longer fails with "database is locked" when several callers open the same file at once** (#604). Its schema script ran in autocommit mode, so each statement took the write lock again and an opener could use up its 5 s busy timeout. The new `sqlitedriver.ExecSchema` runs a schema script for one file one opener at a time in the process, in one transaction. An existing schema takes no write lock, so a read-only results file still opens; a script that must write and finds the lock held is retried under `BEGIN IMMEDIATE`, which waits under the busy timeout. Twelve other stores still run their schema the old way; see the "Schema init under concurrent opens" section of `docs/reference/sqlite-guidance.md`.
+
 #### `tools.minimal` / `tools.none`: an agent keeps the builtins it declares
 - `tools.none` promises an agent sees exactly the tools its YAML declares, but `task_board`, `query_tool_result`, `recall` and `graph_memory` were hidden even when the agent listed them in `tools.builtin`. A builtin the agent declares by name is now kept (`agent.SuppressedFor`, used by `looms serve` at start, on hot reload, and by `Registry.buildAgent`). Undeclared ones stay hidden as before.
 - When `task_board` is hidden, the task board's prompt section and the in-context task summary are left out, so the model is no longer told to use a tool it isn't offered.

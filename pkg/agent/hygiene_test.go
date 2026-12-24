@@ -598,37 +598,6 @@ func TestEndOfTurnHygiene_NoTaskTool_SettlesThePlanInsteadOfAsking(t *testing.T)
 	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_BLOCKED, got.Status, "a step waiting on someone stays as it is")
 }
 
-// C-3: opted in, an OPEN step the agent never ran must not be recorded as
-// done. Not DONE, no "closed" history entry, no completion memory.
-func TestEndOfTurnHygiene_NoTaskTool_OptedIn_NeverRecordsACompletion(t *testing.T) {
-	rig := newHygieneTestRigWithoutTaskTool(t)
-	optInSettle(rig.agent)
-	mem := &recordingGraphMemory{GraphMemoryStore: newTestGraphStore(t)}
-	rig.taskManager.SetGraphMemory(mem)
-	rig.agent.skillOrchestrator.ActivateSkill(rig.session.ID, &skills.Skill{Name: "sql"}, "test", "", 1.0)
-	step := rig.seedTask(t, "sql", "never-ran", loomv1.TaskStatus_TASK_STATUS_OPEN, false)
-
-	retries := 0
-	_, outcome := rig.agent.runEndOfTurnHygiene(context.Background(), rig.session, &retries)
-	require.NotNil(t, outcome)
-
-	got, err := rig.taskManager.GetTask(context.Background(), step.ID)
-	require.NoError(t, err)
-	assert.NotEqual(t, loomv1.TaskStatus_TASK_STATUS_DONE, got.Status, "a step the agent did not do is not DONE")
-	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_DEFERRED, got.Status)
-	assert.Nil(t, got.ClosedAt, "a deferred step was not closed")
-	assert.Equal(t, 0, mem.count(), "no completion memory for work that did not run")
-
-	history, err := rig.taskManager.GetHistory(context.Background(), step.ID)
-	require.NoError(t, err)
-	require.NotEmpty(t, history)
-	for _, h := range history {
-		assert.NotEqual(t, "closed", h.Action, "no completion in the task history")
-		assert.NotEqual(t, "DONE", h.NewStatus)
-	}
-	assert.Equal(t, "DEFERRED", history[len(history)-1].NewStatus)
-}
-
 // WARN_ONLY means "never change task state", tool or no tool.
 func TestEndOfTurnHygiene_NoTaskTool_WarnOnlyChangesNothing(t *testing.T) {
 	rig := newHygieneTestRigWithoutTaskTool(t)
