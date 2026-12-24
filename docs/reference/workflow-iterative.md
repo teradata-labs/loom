@@ -310,6 +310,8 @@ for currentIteration <= maxIterations {
 - **Target Stage**: The stage to be restarted (must be earlier in pipeline)
 - **Executor**: Validates and coordinates restart
 
+**When the listener is not there**: the executor receives restart requests on a listener goroutine. If the executor has no MessageBus or the subscription fails, it logs a warning and the run goes on without restart coordination. If the listener panics during the run, the panic is recovered and logged at error level (`Recovered a panic on a workflow goroutine`), the listener ends, and the run goes on; restart requests published after that are not received. See [Error Handling](../architecture/multi-agent.md#error-handling).
+
 
 ### RestartRequest Message
 

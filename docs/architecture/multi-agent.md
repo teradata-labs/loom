@@ -2465,6 +2465,29 @@ Validation Failed     → Log warning, continue (if optional)
                       → Abort workflow (if required)
 ```
 
+### Panics
+
+The parallel, fork-join and swarm (independent vote) executors run each agent on its own goroutine. A panic on a goroutine the executor started is not on the caller's goroutine, so no `recover` of the host can catch it. The executors recover it themselves (`pkg/orchestration/panic_guard.go`), and it becomes that agent's error:
+
+| Where the panic happens | What the run does |
+|---|---|
+| One task of a parallel run, one branch of a fork-join run | The run goes on. The agent's result holds `Error: agent <id> panicked`, and `metadata["error"]` holds the same text. The run fails only when every agent failed, as for any agent error. |
+| One voter of a swarm with independent votes (`share_votes: false`) | The other voters finish, then the vote fails with `agent <id> panicked`, as for any voter error. |
+| The restart listener of an iterative pipeline | The listener ends and the run goes on. Restart requests published after that are not received, as when the subscription fails. |
+
+The error names the agent and never holds the panic value, because a failed agent's error is copied into results, merged output and progress messages. The value is recorded in two places:
+
+- **Log**: one error-level entry, `Recovered a panic on a workflow goroutine`, with `agent_id`, `span`, `panic_type` (the value's Go type), `panic` (the value) and `stack` (at most 16 KiB). The listener's entry has `workflow_id` and `topic` instead of `agent_id` and `span`.
+- **Trace**: the agent's span (`parallel.task.N`, `fork_join.branch.N`, `swarm.vote.N`) ends with error status, `error.type` `panic`, `error.stack`, `panic.type` and `panic.value`. The listener has no span of its own; its panic is recorded on a span named `iterative.restart_listener.panic`.
+
+In both places the value first passes `observability.RedactPreview`: recognized credentials and PII are removed and the first 200 characters are kept. Pattern matching does not find every secret, and a prompt fragment in a panic value is not removed.
+
+Not recovered:
+
+- A panic on the caller's goroutine. Pipeline, conditional and iterative stages, a swarm with `share_votes: true`, the collaboration patterns (debate, pair programming, teacher-student) and every merge step run there. The panic reaches the caller, which can recover it.
+- A panic on a goroutine that another package starts during an agent's turn. It still ends the process. Examples: the provider call when the LLM rate limiter is on (`pkg/llm/rate_limiter.go`), graph memory extraction and memory observer callbacks (`pkg/agent`).
+- `runtime.Goexit` on an agent's goroutine. The goroutine ends without a result or an error.
+
 
 ## Security Considerations
 

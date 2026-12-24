@@ -16,6 +16,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/decision"
 	"github.com/teradata-labs/loom/pkg/decision/sites"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 )
@@ -185,16 +186,22 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 		go func(voteIdx int, id string) {
 			defer wg.Done()
 
-			// Create vote span
-			voteCtx, voteSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("swarm.vote.%d", voteIdx+1))
-			if voteSpan != nil {
-				voteSpan.SetAttribute("vote.number", fmt.Sprintf("%d", voteIdx+1))
-				voteSpan.SetAttribute("vote.agent_id", id)
-			}
-
-			vote, model, cost, err := e.collectVote(voteCtx, workflowID, id, voteIdx+1)
-
-			e.orchestrator.tracer.EndSpan(voteSpan)
+			// Collect the vote under its span. A panic of the agent comes
+			// back as this voter's error (runAgentBranch), so it fails the
+			// vote below like any other failed voter.
+			var vote *loomv1.SwarmVote
+			var model string
+			var cost *loomv1.AgentExecutionCost
+			err := e.orchestrator.runAgentBranch(ctx, fmt.Sprintf("swarm.vote.%d", voteIdx+1), id,
+				func(voteCtx context.Context, voteSpan *observability.Span) error {
+					if voteSpan != nil {
+						voteSpan.SetAttribute("vote.number", fmt.Sprintf("%d", voteIdx+1))
+						voteSpan.SetAttribute("vote.agent_id", id)
+					}
+					var voteErr error
+					vote, model, cost, voteErr = e.collectVote(voteCtx, workflowID, id, voteIdx+1)
+					return voteErr
+				})
 
 			if err != nil {
 				e.orchestrator.logger.Error("Vote collection failed",

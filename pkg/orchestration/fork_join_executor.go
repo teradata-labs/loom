@@ -15,6 +15,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 )
@@ -162,16 +163,21 @@ func (e *ForkJoinExecutor) executeFork(ctx context.Context, workflowID string) (
 					zap.Int("branch", branchIdx+1))
 			}
 
-			// Create branch span
-			branchCtx, branchSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("fork_join.branch.%d", branchIdx+1))
-			if branchSpan != nil {
-				branchSpan.SetAttribute("branch.number", fmt.Sprintf("%d", branchIdx+1))
-				branchSpan.SetAttribute("branch.agent_id", id)
-			}
-
-			result, model, err := e.executeAgentWithSpan(branchCtx, workflowID, id, e.pattern.Prompt, branchIdx+1)
-
-			e.orchestrator.tracer.EndSpan(branchSpan)
+			// Run the branch under its span. A panic of the agent comes back
+			// as this branch's error (runAgentBranch), so it is handled
+			// below like any other failed branch.
+			var result *loomv1.AgentResult
+			var model string
+			err := e.orchestrator.runAgentBranch(ctx, fmt.Sprintf("fork_join.branch.%d", branchIdx+1), id,
+				func(branchCtx context.Context, branchSpan *observability.Span) error {
+					if branchSpan != nil {
+						branchSpan.SetAttribute("branch.number", fmt.Sprintf("%d", branchIdx+1))
+						branchSpan.SetAttribute("branch.agent_id", id)
+					}
+					var branchErr error
+					result, model, branchErr = e.executeAgentWithSpan(branchCtx, workflowID, id, e.pattern.Prompt, branchIdx+1)
+					return branchErr
+				})
 
 			if err != nil {
 				e.orchestrator.logger.Error("Agent execution failed in fork-join",
