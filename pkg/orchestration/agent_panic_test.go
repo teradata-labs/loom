@@ -61,7 +61,7 @@ func inPanicChild(t *testing.T) bool {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v") // #nosec G204 -- re-runs this test binary
 	cmd.Env = append(os.Environ(), panicChildEnv+"=1")
 	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "the process must survive a panic on a goroutine the executor started:\n%s", headAndTail(string(out), 3000))
+	require.NoError(t, err, "the test must pass in its child process (exit status 2: the process did not survive a panic):\n%s", headAndTail(string(out), 3000))
 	assert.Contains(t, string(out), "--- PASS: "+t.Name(), "the child must run the test body and pass")
 	return false
 }

@@ -262,6 +262,23 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 	return votes, modelsUsed, voteCosts, nil
 }
 
+// chatUnderAgentSpan runs a voter's chat under its swarm.agent.<id> span,
+// with attrs on the span beside agent.id. collectVote and
+// collectVoteWithContext call it. The span's end is deferred, so the span
+// ends on every exit: a voter that panics or ends its goroutine would
+// otherwise leave it open, and an open span is never exported.
+func (e *SwarmExecutor) chatUnderAgentSpan(ctx context.Context, agt *agent.Agent, agentID, sessionID, prompt string, attrs map[string]string) (*agent.Response, error) {
+	ctx, agentSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("swarm.agent.%s", agentID))
+	defer e.orchestrator.tracer.EndSpan(agentSpan)
+	if agentSpan != nil {
+		agentSpan.SetAttribute("agent.id", agentID)
+		for k, v := range attrs {
+			agentSpan.SetAttribute(k, v)
+		}
+	}
+	return agt.Chat(ctx, sessionID, prompt)
+}
+
 // collectVoteWithContext executes an agent with previous votes visible (collaborative voting).
 func (e *SwarmExecutor) collectVoteWithContext(ctx context.Context, workflowID, agentID string, voteNumber int, previousVotes []*loomv1.SwarmVote) (*loomv1.SwarmVote, string, *loomv1.AgentExecutionCost, error) {
 	// Get agent
@@ -276,20 +293,12 @@ func (e *SwarmExecutor) collectVoteWithContext(ctx context.Context, workflowID, 
 	// Create unique session ID
 	sessionID := fmt.Sprintf("%s-vote-%d", workflowID, voteNumber)
 
-	// Capture parent context for retry (span context will be ended before retry)
-	parentCtx := ctx
-
-	// Execute agent
-	ctx, agentSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("swarm.agent.%s", agentID))
-	if agentSpan != nil {
-		agentSpan.SetAttribute("agent.id", agentID)
-		agentSpan.SetAttribute("vote.number", fmt.Sprintf("%d", voteNumber))
-		agentSpan.SetAttribute("previous_votes", fmt.Sprintf("%d", len(previousVotes)))
-	}
-
-	response, err := agt.Chat(ctx, sessionID, prompt)
-	e.orchestrator.tracer.EndSpan(agentSpan)
-
+	// Execute agent. The agent span ends before the retry below, which runs
+	// under ctx, the span's parent.
+	response, err := e.chatUnderAgentSpan(ctx, agt, agentID, sessionID, prompt, map[string]string{
+		"vote.number":    fmt.Sprintf("%d", voteNumber),
+		"previous_votes": fmt.Sprintf("%d", len(previousVotes)),
+	})
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("agent chat failed: %w", err)
 	}
@@ -299,7 +308,7 @@ func (e *SwarmExecutor) collectVoteWithContext(ctx context.Context, workflowID, 
 
 	// Retry if vote parsing failed and retry policy is configured
 	if !isValidVote(vote, response.Content) && e.pattern.RetryPolicy != nil && e.pattern.RetryPolicy.MaxRetries > 0 {
-		retryVote := e.retryVoteCollection(parentCtx, workflowID, agentID, voteNumber, response.Content)
+		retryVote := e.retryVoteCollection(ctx, workflowID, agentID, voteNumber, response.Content)
 		if retryVote != nil {
 			vote = retryVote
 		}
@@ -334,19 +343,11 @@ func (e *SwarmExecutor) collectVote(ctx context.Context, workflowID, agentID str
 	// Create unique session ID
 	sessionID := fmt.Sprintf("%s-vote-%d", workflowID, voteNumber)
 
-	// Capture parent context for retry (span context will be ended before retry)
-	parentCtx := ctx
-
-	// Execute agent
-	ctx, agentSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("swarm.agent.%s", agentID))
-	if agentSpan != nil {
-		agentSpan.SetAttribute("agent.id", agentID)
-		agentSpan.SetAttribute("vote.number", fmt.Sprintf("%d", voteNumber))
-	}
-
-	response, err := agt.Chat(ctx, sessionID, prompt)
-	e.orchestrator.tracer.EndSpan(agentSpan)
-
+	// Execute agent. The agent span ends before the retry below, which runs
+	// under ctx, the span's parent.
+	response, err := e.chatUnderAgentSpan(ctx, agt, agentID, sessionID, prompt, map[string]string{
+		"vote.number": fmt.Sprintf("%d", voteNumber),
+	})
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("agent chat failed: %w", err)
 	}
@@ -356,7 +357,7 @@ func (e *SwarmExecutor) collectVote(ctx context.Context, workflowID, agentID str
 
 	// Retry if vote parsing failed and retry policy is configured
 	if !isValidVote(vote, response.Content) && e.pattern.RetryPolicy != nil && e.pattern.RetryPolicy.MaxRetries > 0 {
-		retryVote := e.retryVoteCollection(parentCtx, workflowID, agentID, voteNumber, response.Content)
+		retryVote := e.retryVoteCollection(ctx, workflowID, agentID, voteNumber, response.Content)
 		if retryVote != nil {
 			vote = retryVote
 		}

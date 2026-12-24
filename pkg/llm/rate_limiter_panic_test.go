@@ -57,7 +57,7 @@ func inRateLimiterPanicChild(t *testing.T) bool {
 	if len(text) > 6000 {
 		text = text[:3000] + "\n[...]\n" + text[len(text)-3000:]
 	}
-	require.NoError(t, err, "the process must survive a panic of a call the limiter runs:\n%s", text)
+	require.NoError(t, err, "the test must pass in its child process (exit status 2: the process did not survive a panic):\n%s", text)
 	assert.Contains(t, string(out), "--- PASS: "+t.Name(), "the child must run the test body and pass")
 	return false
 }
