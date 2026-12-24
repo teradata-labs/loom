@@ -403,11 +403,14 @@ Enqueue(msg) ───▶ Persist to SQLite ───▶ Add to in-memory queue
                                               ▼
                                     Message marked InFlight
                                               │
-                                     ┌────────┴────────┐
-                                     ▼                  ▼
-                              Acknowledge()        Requeue()
-                              (mark Acked)     (back to Pending)
+                            ┌────────────────┼────────────────┐
+                            ▼                ▼                ▼
+                     Acknowledge()       Requeue()         Release()
+                     (mark Acked)    (back to Pending,  (back to Pending,
+                                      attempt counted)   attempt not counted)
 ```
+
+`Release` is for a message that was not at fault: it returns the message to Pending and takes one off its `DequeueCount`, so it never marks the message failed. The workflow sub-agent releases its batch when a parked turn owns the session or the worker stopped during the wait or the turn.
 
 **Retry Logic** (dequeue count tracking):
 ```
@@ -417,7 +420,9 @@ Dequeue 3: Immediate delivery attempt → Ack or mark as Failed
 (Default MaxRetries = 3, configurable per message)
 ```
 
-Messages are requeued to Pending state on failure. No explicit backoff delay is applied between retries in the MessageQueue. The queue relies on the consumer (agent) to Acknowledge or Requeue messages after processing.
+Messages are requeued to Pending state on failure. No explicit backoff delay is applied between retries in the MessageQueue. The queue relies on the consumer (agent) to Acknowledge, Requeue or Release messages after processing.
+
+The backoff is on the consumer side. After a requeued failure, the workflow sub-agent waits before it drains the queue again: 5s, doubling to a 1m cap, and at least 30s while a parked turn owns the session. A success resets the wait. Without it, requeued messages would be offered again at once and a short outage would use up their MaxRetries.
 
 **Request-Response Correlation**:
 
