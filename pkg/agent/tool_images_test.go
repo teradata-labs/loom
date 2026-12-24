@@ -85,3 +85,35 @@ func TestAToolsPicturesReachTheModelAfterItsResult(t *testing.T) {
 	require.GreaterOrEqual(t, resultAt, 0, "the tool's result is not in the next call")
 	require.Greater(t, picturesAt, resultAt, "the picture does not follow the tool's result")
 }
+
+// A call that first runs in a crash resume delivers its pictures too.
+func TestResumeSession_AToolsPicturesReachTheModel(t *testing.T) {
+	recorder := &recordingEventLog{}
+	llm := &seeingLLM{}
+	ag := newEventLogAgent(t, llm, nil, recorder, &pictureTool{schemaTool: schemaTool{name: "look"}})
+
+	ctx := context.Background()
+	sess := ag.memory.GetOrCreateSessionWithAgent(ctx, "s-pic-resume", ag.config.Name, "")
+	ag.appendMessage(ctx, sess, Message{Role: "user", Content: "look at it"}, true)
+	ag.appendMessage(ctx, sess, Message{Role: "assistant",
+		ToolCalls: []llmtypes.ToolCall{{ID: "c1", Name: "look", Input: map[string]interface{}{}}}}, false)
+	recordTailBatch(t, recorder, sess, 0)
+
+	_, err := ag.ResumeSession(ctx, "s-pic-resume")
+	require.NoError(t, err)
+	require.NotEmpty(t, llm.sent)
+
+	resultAt, picturesAt := -1, -1
+	for i, m := range llm.sent[0] {
+		if m.Role == "tool" && m.ToolUseID == "c1" {
+			resultAt = i
+		}
+		for _, b := range m.ContentBlocks {
+			if b.Type == "image" && b.Image != nil && b.Image.Source.Data == "aGVsbG8=" {
+				picturesAt = i
+			}
+		}
+	}
+	require.GreaterOrEqual(t, resultAt, 0, "the tool's result is not in the next call")
+	require.Greater(t, picturesAt, resultAt, "the picture does not follow the tool's result")
+}

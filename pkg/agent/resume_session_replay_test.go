@@ -111,6 +111,8 @@ func TestResumeSession_ReplayedRowCarriesTheRecordedBilling(t *testing.T) {
 		Content:    "running it",
 		StopReason: "tool_use",
 		ToolCalls:  []llmtypes.ToolCall{{ID: "c1", Name: "crashy", Input: map[string]interface{}{"n": 1}}},
+		Thinking:   "it needs a run",
+		ThinkingMs: 1200,
 		Usage: Usage{
 			TotalTokens:                100,
 			CostUSD:                    0.5,
@@ -129,6 +131,12 @@ func TestResumeSession_ReplayedRowCarriesTheRecordedBilling(t *testing.T) {
 
 	_, err = ag.ResumeSession(ctx, "s-replay-billing")
 	require.NoError(t, err)
+
+	for _, m := range rawSessionMessages(sess) {
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			assert.Equal(t, int64(1200), m.ThinkingMs, "the replayed message keeps the recorded thinking time")
+		}
+	}
 
 	rows, err := sessions.ListMessagesBySeqRange(ctx, "s-replay-billing", 1, math.MaxInt64)
 	require.NoError(t, err)
