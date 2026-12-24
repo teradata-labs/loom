@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -212,6 +213,44 @@ func TestRunAgentBranchTurnsAPanicIntoTheAgentsFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// runtime.Goexit ends the goroutine and recover does not see it. The guard
+// cannot return anything to the executor, but it reports the end.
+func TestRunAgentBranchReportsAGoroutineEndedByGoexit(t *testing.T) {
+	t.Parallel()
+	o, logs, tracer, _ := observedOrchestrator(0)
+
+	returned := false
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = o.runAgentBranch(context.Background(), "parallel.task.4", "a1",
+			func(context.Context, *observability.Span) error {
+				runtime.Goexit()
+				return nil
+			})
+		returned = true
+	}()
+	<-done
+
+	assert.False(t, returned, "runtime.Goexit cannot be stopped: the guard must not make the call return")
+	require.Equal(t, 1, logs.Len(), "the ended goroutine is logged exactly once")
+	entry := logs.All()[0]
+	fields := entry.ContextMap()
+	assert.Equal(t, zapcore.ErrorLevel, entry.Level, "an agent that ended without a result is logged at error level")
+	assert.Equal(t, goexitLogMessage, entry.Message, "log message")
+	assert.Equal(t, "a1", fields["agent_id"], "the log names the agent")
+	assert.Equal(t, "agent a1 ended without a result", fields["error"], "the log's error is the failure")
+	assert.Contains(t, fields["stack"], "runtime.Goexit", "the stack shows how the goroutine ended")
+	assert.NotContains(t, fields, "panic", "there is no panic value to log")
+
+	spans := tracer.GetSpansByName("parallel.task.4")
+	require.Len(t, spans, 1, "the branch span must end exactly once")
+	assert.Equal(t, observability.StatusError, spans[0].Status.Code, "the span has error status")
+	assert.Equal(t, "agent a1 ended without a result", spans[0].Status.Message, "the span's message is the failure")
+	assert.Equal(t, goexitErrorType, spans[0].Attributes[observability.AttrErrorType], "the span's error type marks the Goexit")
+	assert.NotContains(t, spans[0].Attributes, attrPanicValue, "there is no panic value to record")
 }
 
 // A host tracer can panic too. The guard must hold when the branch span

@@ -45,6 +45,13 @@ import (
 // passes observability.RedactPreview, the bounded preview spans already use:
 // recognized credentials and PII are removed and at most
 // observability.DefaultMaxContentLength runes are kept.
+//
+// runtime.Goexit also ends a goroutine without a result, and recover does not
+// see it. The goroutine cannot be kept, so nothing can be returned to the
+// executor. The guard reports it (one error-level log entry, error status on
+// the span), and each executor presets the agent's slot to an
+// *agentNoResultError before it runs the agent, as pkg/agent's dispatchBatch
+// does for a tool.
 
 const (
 	// panicLogMessage is the message of the one log entry a recovered panic
@@ -54,6 +61,12 @@ const (
 	// panicErrorType is the error.type attribute of a span that ended in a
 	// panic. Spans that ended in an ordinary error have "error".
 	panicErrorType = "panic"
+
+	// goexitLogMessage is the message of the one log entry for an agent's
+	// goroutine that ended through runtime.Goexit, and goexitErrorType is the
+	// error.type attribute of its span.
+	goexitLogMessage = "A workflow goroutine ended without returning (runtime.Goexit)"
+	goexitErrorType  = "goexit"
 
 	// attrPanicValue is the span attribute that holds the redacted, bounded
 	// panic value; attrPanicType holds the value's Go type.
@@ -86,6 +99,18 @@ func (e *agentPanicError) Error() string {
 	return fmt.Sprintf("agent %s panicked", e.agentID)
 }
 
+// agentNoResultError is the failure of an agent whose goroutine ended without
+// returning a result or an error, which is what runtime.Goexit does. The
+// executors preset it for each agent and wrap it with %w.
+type agentNoResultError struct {
+	agentID string
+}
+
+// Error implements error.
+func (e *agentNoResultError) Error() string {
+	return fmt.Sprintf("agent %s ended without a result", e.agentID)
+}
+
 // panicGuard describes one guarded goroutine to recoverPanic.
 type panicGuard struct {
 	// failure is the error a recovered panic turns into: stored in *out,
@@ -106,18 +131,30 @@ type panicGuard struct {
 	// be set when spanName is.
 	spanName string
 	ctx      context.Context
+
+	// returned and noResult make the guard report a goroutine that ends
+	// through runtime.Goexit. returned points at a flag that the guarded
+	// function sets once its work has returned. When the guard runs with no
+	// panic and the flag still false, the goroutine is ending that way, and
+	// noResult is logged and recorded on the span. Nil returned: not checked.
+	returned *bool
+	noResult error
 }
 
 // recoverPanic turns a panic of the goroutine it is deferred on into g.failure
 // and reports it. It must be deferred directly (defer o.recoverPanic(g)):
-// recover works only in the deferred function itself. Without a panic it does
-// nothing.
+// recover works only in the deferred function itself. For a goroutine that
+// ends through runtime.Goexit it reports g.noResult (see panicGuard.returned).
+// Otherwise it does nothing.
 //
 // The parallel, fork-join and swarm executors reach it through
 // runAgentBranch; the iterative pipeline's restart listener defers it itself.
 func (o *Orchestrator) recoverPanic(g panicGuard) {
 	r := recover()
 	if r == nil {
+		if g.returned != nil && !*g.returned {
+			o.reportGoroutineEnd(g, g.noResult, goexitLogMessage, goexitErrorType, nil, nil)
+		}
 		return
 	}
 	// Set the caller's error first: if the report below panics too, the
@@ -126,21 +163,27 @@ func (o *Orchestrator) recoverPanic(g panicGuard) {
 		*g.out = g.failure
 	}
 
-	// The deferred call runs before the stack unwinds, so the panicking
-	// frames are still on it.
-	buf := make([]byte, maxPanicStackBytes)
-	stack := string(buf[:runtime.Stack(buf, false)])
 	valueType := fmt.Sprintf("%T", r)
 	value := observability.RedactPreview(fmt.Sprintf("%v", r))
+	o.reportGoroutineEnd(g, g.failure, panicLogMessage, panicErrorType,
+		[]zap.Field{zap.String("panic_type", valueType), zap.String("panic", value)},
+		map[string]string{attrPanicValue: value, attrPanicType: valueType})
+}
 
-	fields := make([]zap.Field, 0, len(g.fields)+4)
+// reportGoroutineEnd writes the one error-level log entry and the span record
+// for a guarded goroutine that ended in a panic or through runtime.Goexit.
+// recoverPanic calls it from the deferred call, before the stack unwinds, so
+// the frames that ended the goroutine are still on the stack it captures.
+func (o *Orchestrator) reportGoroutineEnd(g panicGuard, failure error, message, errorType string, logFields []zap.Field, spanAttrs map[string]string) {
+	buf := make([]byte, maxPanicStackBytes)
+	stack := string(buf[:runtime.Stack(buf, false)])
+
+	fields := make([]zap.Field, 0, len(g.fields)+len(logFields)+2)
 	fields = append(fields, g.fields...)
-	fields = append(fields,
-		zap.Error(g.failure),
-		zap.String("panic_type", valueType),
-		zap.String("panic", value),
-		zap.String("stack", stack))
-	o.logger.Error(panicLogMessage, fields...)
+	fields = append(fields, zap.Error(failure))
+	fields = append(fields, logFields...)
+	fields = append(fields, zap.String("stack", stack))
+	o.logger.Error(message, fields...)
 
 	span := g.span
 	if span == nil && g.spanName != "" {
@@ -148,11 +191,12 @@ func (o *Orchestrator) recoverPanic(g panicGuard) {
 		defer o.tracer.EndSpan(span)
 	}
 	if span != nil {
-		span.RecordError(g.failure)
-		span.SetAttribute(observability.AttrErrorType, panicErrorType)
+		span.RecordError(failure)
+		span.SetAttribute(observability.AttrErrorType, errorType)
 		span.SetAttribute(observability.AttrErrorStack, stack)
-		span.SetAttribute(attrPanicValue, value)
-		span.SetAttribute(attrPanicType, valueType)
+		for k, v := range spanAttrs {
+			span.SetAttribute(k, v)
+		}
 	}
 }
 
@@ -166,8 +210,10 @@ func (o *Orchestrator) recoverPanic(g panicGuard) {
 // returns an error. The span still ends, with the panic recorded on it. See
 // recoverPanic for what is logged.
 //
-// It recovers panics only. A goroutine that ends through runtime.Goexit does
-// not return from here, and its executor sees neither a result nor an error.
+// A goroutine that ends through runtime.Goexit does not return from here, so
+// the executor gets nothing back: the guard logs it and records it on the
+// span, and the executor must preset the agent's slot to an
+// *agentNoResultError before the call.
 func (o *Orchestrator) runAgentBranch(
 	ctx context.Context,
 	spanName string,
@@ -188,9 +234,15 @@ func (o *Orchestrator) runAgentBranch(
 	defer o.tracer.EndSpan(span)
 
 	// Inner guard: it runs before the span ends, so the panic is on the span
-	// when the tracer exports it.
+	// when the tracer exports it. It also reports runtime.Goexit, which
+	// leaves returned false.
+	returned := false
 	guard.span = span
+	guard.returned = &returned
+	guard.noResult = &agentNoResultError{agentID: agentID}
 	defer o.recoverPanic(guard)
 
-	return fn(ctx, span)
+	err = fn(ctx, span)
+	returned = true
+	return err
 }

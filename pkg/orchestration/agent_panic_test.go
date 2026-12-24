@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -112,6 +114,57 @@ func (p *panickingLLM) Chat(ctx context.Context, _ []llmtypes.Message, _ []shutt
 		return nil, err
 	}
 	panic(scriptedPanicValue)
+}
+
+// goexitLLM ends the goroutine that calls Chat with runtime.Goexit, which no
+// recover sees. With a limiter it does so in a call made through it.
+type goexitLLM struct {
+	limiter *llm.RateLimiter
+}
+
+func (g *goexitLLM) Chat(ctx context.Context, _ []llmtypes.Message, _ []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	if g.limiter != nil {
+		_, err := g.limiter.Do(ctx, func(context.Context) (interface{}, error) {
+			runtime.Goexit()
+			return nil, nil
+		})
+		return nil, err
+	}
+	runtime.Goexit()
+	return nil, nil
+}
+
+func (g *goexitLLM) Name() string  { return "goexit" }
+func (g *goexitLLM) Model() string { return "goexit-model" }
+
+// goexitEntries returns the log entries that report a goroutine that ended
+// through runtime.Goexit.
+func goexitEntries(logs *observer.ObservedLogs) []observer.LoggedEntry {
+	return logs.Filter(func(e observer.LoggedEntry) bool {
+		return strings.Contains(e.Message, "runtime.Goexit")
+	}).All()
+}
+
+// requireOneGoexitReport checks that the ended goroutine was logged once at
+// error level, naming the agent.
+func requireOneGoexitReport(t *testing.T, logs *observer.ObservedLogs, agentID string) {
+	t.Helper()
+	reports := goexitEntries(logs)
+	require.Len(t, reports, 1, "the ended goroutine must be logged exactly once")
+	assert.Equal(t, zapcore.ErrorLevel, reports[0].Level, "an agent that ended without a result is logged at error level")
+	fields := reports[0].ContextMap()
+	assert.Equal(t, agentID, fields["agent_id"], "the log names the agent")
+	assert.Contains(t, fields["stack"], "goexitLLM", "the stack shows where the goroutine was ended")
+}
+
+// requireGoexitSpan checks that the agent's branch span ended once, with
+// error status that says how.
+func requireGoexitSpan(t *testing.T, tracer *observability.MockTracer, name string) {
+	t.Helper()
+	spans := tracer.GetSpansByName(name)
+	require.Len(t, spans, 1, "span %s must end exactly once", name)
+	assert.Equal(t, observability.StatusError, spans[0].Status.Code, "span %s must have error status", name)
+	assert.Equal(t, "goexit", spans[0].Attributes[observability.AttrErrorType], "span %s error type", name)
 }
 
 // testRateLimiter returns an enabled limiter that admits calls at once.
@@ -339,6 +392,125 @@ func fanOutPanicCases(t *testing.T, run fanOutRun, branchSpan func(branch int) s
 		requireOnePanicReport(t, logs, map[string]string{"agent_id": "boom"})
 		assert.Empty(t, sem, "every LLM semaphore slot must be released")
 	})
+}
+
+// fanOutGoexitCases are the cases shared by the parallel and the fork-join
+// executor for an agent whose goroutine ends through runtime.Goexit. The
+// goroutine returns nothing and recover does not see it; the agent must
+// still have a failed result, as for any failed agent.
+func fanOutGoexitCases(t *testing.T, run fanOutRun, branchSpan func(branch int) string, allFailed string) {
+	t.Helper()
+
+	for _, limiterOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("one agent ends its goroutine and the others finish/limiter on=%t", limiterOn), func(t *testing.T) {
+			var limiter *llm.RateLimiter
+			if limiterOn {
+				limiter = testRateLimiter(t)
+			}
+			o, logs, tracer, sem := observedOrchestrator(1)
+			o.RegisterAgent("first", createMockAgent(t, "first", newMockLLMProvider("output of first")))
+			o.RegisterAgent("gone", createMockAgent(t, "gone", &goexitLLM{limiter: limiter}))
+			o.RegisterAgent("last", createMockAgent(t, "last", newMockLLMProvider("output of last")))
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			result, err := run(ctx, o, []string{"first", "gone", "last"})
+
+			require.NoError(t, err, "one failed agent out of three must not fail the run")
+			require.Len(t, result.AgentResults, 3, "every agent keeps its slot")
+			assert.Equal(t, "output of first", result.AgentResults[0].Output, "agent before the ended one")
+			assert.Equal(t, "output of last", result.AgentResults[2].Output, "agent after the ended one")
+
+			failed := result.AgentResults[1]
+			require.NotNil(t, failed, "the agent whose goroutine ended must have a result")
+			assert.Equal(t, "gone", failed.AgentId, "the failed result names its agent")
+			assert.Contains(t, failed.Metadata["error"], "agent gone ended without a result", "the failure says the agent ended without a result")
+			assert.Contains(t, failed.Output, "agent gone ended without a result", "the failed result's output is the error text")
+			assert.Contains(t, result.MergedOutput, "output of last", "the merge still has the other agents")
+
+			requireOneGoexitReport(t, logs, "gone")
+			requireGoexitSpan(t, tracer, branchSpan(2))
+			assert.Empty(t, sem, "every LLM semaphore slot must be released")
+		})
+	}
+
+	t.Run("every agent ends its goroutine", func(t *testing.T) {
+		o, logs, _, sem := observedOrchestrator(2)
+		o.RegisterAgent("gone-a", createMockAgent(t, "gone-a", &goexitLLM{}))
+		o.RegisterAgent("gone-b", createMockAgent(t, "gone-b", &goexitLLM{}))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		result, err := run(ctx, o, []string{"gone-a", "gone-b"})
+
+		require.Error(t, err, "a run whose agents all failed must fail")
+		assert.Nil(t, result, "a failed run has no result")
+		assert.Contains(t, err.Error(), allFailed, "the run ends as it does when every agent returns an error")
+		assert.Contains(t, err.Error(), "agent gone-a ended without a result", "the error names the first agent")
+		assert.Contains(t, err.Error(), "agent gone-b ended without a result", "the error names the second agent")
+		assert.Len(t, goexitEntries(logs), 2, "each ended goroutine is logged once")
+		assert.Empty(t, sem, "every LLM semaphore slot must be released")
+	})
+}
+
+// A task of a parallel run whose goroutine ends through runtime.Goexit is a
+// failed task. Before, its result slot stayed nil and the merge panicked.
+func TestParallelAgentGoexitIsThatTasksFailure(t *testing.T) {
+	t.Parallel()
+	if !inPanicChild(t) {
+		return
+	}
+	run := func(ctx context.Context, o *Orchestrator, ids []string) (*loomv1.WorkflowResult, error) {
+		b := o.Parallel()
+		for _, id := range ids {
+			b = b.WithTaskByID(id, "task for "+id)
+		}
+		return b.WithMergeStrategy(loomv1.MergeStrategy_CONCATENATE).Execute(ctx)
+	}
+	fanOutGoexitCases(t, run, func(n int) string { return fmt.Sprintf("parallel.task.%d", n) }, "all tasks failed")
+}
+
+// A branch of a fork-join run whose goroutine ends through runtime.Goexit is
+// a failed branch.
+func TestForkJoinAgentGoexitIsThatBranchsFailure(t *testing.T) {
+	t.Parallel()
+	if !inPanicChild(t) {
+		return
+	}
+	run := func(ctx context.Context, o *Orchestrator, ids []string) (*loomv1.WorkflowResult, error) {
+		return o.Fork("analyze").WithAgentIDs(ids...).Join(loomv1.MergeStrategy_CONCATENATE).Execute(ctx)
+	}
+	fanOutGoexitCases(t, run, func(n int) string { return fmt.Sprintf("fork_join.branch.%d", n) }, "all agents failed")
+}
+
+// A voter whose goroutine ends through runtime.Goexit fails the vote, as any
+// failed voter does. Before, the swarm decided with one vote fewer.
+func TestSwarmAgentGoexitFailsTheVote(t *testing.T) {
+	t.Parallel()
+	if !inPanicChild(t) {
+		return
+	}
+	const vote = "VOTE: yes\nCONFIDENCE: 0.9\nREASONING: scripted"
+	o, logs, tracer, _ := observedOrchestrator(0)
+	o.RegisterAgent("first", createMockAgent(t, "first", newMockLLMProvider(vote)))
+	o.RegisterAgent("gone", createMockAgent(t, "gone", &goexitLLM{}))
+	o.RegisterAgent("last", createMockAgent(t, "last", newMockLLMProvider(vote)))
+	pattern := &loomv1.SwarmPattern{
+		Question: "Ship it?",
+		AgentIds: []string{"first", "gone", "last"},
+		Strategy: loomv1.VotingStrategy_MAJORITY,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, err := NewSwarmExecutor(o, pattern, "swarm-goexit").Execute(ctx)
+
+	require.Error(t, err, "a voter that ended without a vote fails the vote; got a decision from %d results", len(result.GetAgentResults()))
+	assert.Nil(t, result, "a failed vote has no result")
+	assert.Contains(t, err.Error(), "voting execution failed", "the run ends as it does when a voter returns an error")
+	assert.Contains(t, err.Error(), "agent gone ended without a result", "the error says the agent ended without a result")
+	requireOneGoexitReport(t, logs, "gone")
+	requireGoexitSpan(t, tracer, "swarm.vote.2")
 }
 
 // A panic in one task of a parallel run is that task's failure.

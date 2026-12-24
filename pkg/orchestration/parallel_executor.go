@@ -131,7 +131,8 @@ func (e *ParallelExecutor) executeParallel(ctx context.Context) ([]*loomv1.Agent
 	// whatever order the branches finish in. Callers map results back to
 	// their agents by index.
 	results := make([]*loomv1.AgentResult, len(e.pattern.Tasks))
-	errorsChan := make(chan error, len(e.pattern.Tasks))
+	// taskErrs has one slot for each task too: the task's error, or nil.
+	taskErrs := make([]error, len(e.pattern.Tasks))
 	modelsUsed := make(map[string]string)
 
 	// Launch goroutine for each task
@@ -139,6 +140,26 @@ func (e *ParallelExecutor) executeParallel(ctx context.Context) ([]*loomv1.Agent
 		wg.Add(1)
 		go func(taskIndex int, t *loomv1.AgentTask) {
 			defer wg.Done()
+
+			// fail fills the task's two slots for a task that failed with err.
+			fail := func(err error) {
+				taskErrs[taskIndex] = fmt.Errorf("task %d (agent %s) failed: %w", taskIndex, t.AgentId, err)
+				results[taskIndex] = &loomv1.AgentResult{
+					AgentId: t.AgentId,
+					Output:  fmt.Sprintf("Error: %s", err.Error()),
+					Metadata: map[string]string{
+						"task_index": fmt.Sprintf("%d", taskIndex),
+						"error":      err.Error(),
+					},
+					ConfidenceScore: 0.0,
+				}
+			}
+			// The task starts as failed, as a tool does in pkg/agent's
+			// dispatchBatch. A goroutine that ends through runtime.Goexit
+			// returns nothing and recover does not see it; without this its
+			// result slot stays nil and the merge dereferences it. A task
+			// that returns overwrites both slots below.
+			fail(&agentNoResultError{agentID: t.AgentId})
 
 			// Acquire LLM semaphore to limit concurrent LLM calls
 			if e.orchestrator.llmSemaphore != nil {
@@ -178,35 +199,30 @@ func (e *ParallelExecutor) executeParallel(ctx context.Context) ([]*loomv1.Agent
 					zap.Int("task_index", taskIndex),
 					zap.String("agent_id", t.AgentId),
 					zap.Error(err))
-				errorsChan <- fmt.Errorf("task %d (agent %s) failed: %w", taskIndex, t.AgentId, err)
-				// Still send a result with error information
-				result = &loomv1.AgentResult{
-					AgentId: t.AgentId,
-					Output:  fmt.Sprintf("Error: %s", err.Error()),
-					Metadata: map[string]string{
-						"task_index": fmt.Sprintf("%d", taskIndex),
-						"error":      err.Error(),
-					},
-					ConfidenceScore: 0.0,
-				}
-			} else if model != "" {
+				// Still keep a result with error information
+				fail(err)
+				return
+			}
+			if model != "" {
 				// Track model used (thread-safe)
 				modelsMu.Lock()
 				modelsUsed[t.AgentId] = model
 				modelsMu.Unlock()
 			}
+			taskErrs[taskIndex] = nil
 			results[taskIndex] = result
 		}(i, task)
 	}
 
 	// Wait for all goroutines to complete
 	wg.Wait()
-	close(errorsChan)
 
 	// Check for errors
 	errs := make([]error, 0)
-	for err := range errorsChan {
-		errs = append(errs, err)
+	for _, err := range taskErrs {
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	// If all tasks failed, return error

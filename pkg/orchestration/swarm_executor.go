@@ -173,7 +173,8 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 	var wg sync.WaitGroup
 	var modelsMu sync.Mutex
 	votesChan := make(chan *loomv1.SwarmVote, len(e.pattern.AgentIds))
-	errorsChan := make(chan error, len(e.pattern.AgentIds))
+	// voteErrs has one slot for each voter: the voter's error, or nil.
+	voteErrs := make([]error, len(e.pattern.AgentIds))
 	costsChan := make(chan struct {
 		agentID string
 		cost    *loomv1.AgentExecutionCost
@@ -185,6 +186,13 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 		wg.Add(1)
 		go func(voteIdx int, id string) {
 			defer wg.Done()
+
+			// The voter starts as failed, as a tool does in pkg/agent's
+			// dispatchBatch. A goroutine that ends through runtime.Goexit
+			// returns nothing and recover does not see it; without this the
+			// swarm decides with one vote fewer. A voter that returns
+			// overwrites the slot below.
+			voteErrs[voteIdx] = fmt.Errorf("agent %s: %w", id, &agentNoResultError{agentID: id})
 
 			// Collect the vote under its span. A panic of the agent comes
 			// back as this voter's error (runAgentBranch), so it fails the
@@ -207,9 +215,10 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 				e.orchestrator.logger.Error("Vote collection failed",
 					zap.String("agent_id", id),
 					zap.Error(err))
-				errorsChan <- fmt.Errorf("agent %s: %w", id, err)
+				voteErrs[voteIdx] = fmt.Errorf("agent %s: %w", id, err)
 				return
 			}
+			voteErrs[voteIdx] = nil
 
 			votesChan <- vote
 			costsChan <- struct {
@@ -229,12 +238,13 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 	// Wait for all votes
 	wg.Wait()
 	close(votesChan)
-	close(errorsChan)
 	close(costsChan)
 
-	// Check for errors
-	if len(errorsChan) > 0 {
-		return nil, nil, nil, <-errorsChan
+	// Check for errors: the first failed voter, in configured order
+	for _, err := range voteErrs {
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 
 	// Collect all votes

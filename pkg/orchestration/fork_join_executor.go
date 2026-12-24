@@ -137,7 +137,8 @@ func (e *ForkJoinExecutor) executeFork(ctx context.Context, workflowID string) (
 	// whatever order the branches finish in. Callers map results back to
 	// their agents by index.
 	results := make([]*loomv1.AgentResult, len(e.pattern.AgentIds))
-	errorsChan := make(chan error, len(e.pattern.AgentIds))
+	// branchErrs has one slot for each branch too: the branch's error, or nil.
+	branchErrs := make([]error, len(e.pattern.AgentIds))
 	modelsUsed := make(map[string]string)
 
 	// Launch goroutine for each agent
@@ -145,6 +146,26 @@ func (e *ForkJoinExecutor) executeFork(ctx context.Context, workflowID string) (
 		wg.Add(1)
 		go func(branchIdx int, id string) {
 			defer wg.Done()
+
+			// fail fills the branch's two slots for a branch that failed
+			// with err.
+			fail := func(err error) {
+				branchErrs[branchIdx] = fmt.Errorf("agent %s failed: %w", id, err)
+				results[branchIdx] = &loomv1.AgentResult{
+					AgentId: id,
+					Output:  fmt.Sprintf("Error: %s", err.Error()),
+					Metadata: map[string]string{
+						"error": err.Error(),
+					},
+					ConfidenceScore: 0.0,
+				}
+			}
+			// The branch starts as failed, as a tool does in pkg/agent's
+			// dispatchBatch. A goroutine that ends through runtime.Goexit
+			// returns nothing and recover does not see it; without this its
+			// result slot stays nil and the merge dereferences it. A branch
+			// that returns overwrites both slots below.
+			fail(&agentNoResultError{agentID: id})
 
 			// Acquire LLM semaphore to limit concurrent LLM calls
 			if e.orchestrator.llmSemaphore != nil {
@@ -183,34 +204,30 @@ func (e *ForkJoinExecutor) executeFork(ctx context.Context, workflowID string) (
 				e.orchestrator.logger.Error("Agent execution failed in fork-join",
 					zap.String("agent_id", id),
 					zap.Error(err))
-				errorsChan <- fmt.Errorf("agent %s failed: %w", id, err)
-				// Still send a result with error information
-				result = &loomv1.AgentResult{
-					AgentId: id,
-					Output:  fmt.Sprintf("Error: %s", err.Error()),
-					Metadata: map[string]string{
-						"error": err.Error(),
-					},
-					ConfidenceScore: 0.0,
-				}
-			} else if model != "" {
+				// Still keep a result with error information
+				fail(err)
+				return
+			}
+			if model != "" {
 				// Track model used (thread-safe)
 				modelsMu.Lock()
 				modelsUsed[id] = model
 				modelsMu.Unlock()
 			}
+			branchErrs[branchIdx] = nil
 			results[branchIdx] = result
 		}(idx, agentID)
 	}
 
 	// Wait for all goroutines to complete
 	wg.Wait()
-	close(errorsChan)
 
 	// Check for errors
 	errs := make([]error, 0)
-	for err := range errorsChan {
-		errs = append(errs, err)
+	for _, err := range branchErrs {
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	// If all agents failed, return error
