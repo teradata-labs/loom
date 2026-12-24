@@ -302,9 +302,11 @@ build-bin name:
     @mkdir -p bin
     GOWORK=off go build -tags fts5 -o bin/{{name}} ./cmd/{{name}}
 
-# Run go vet
+# Run go vet. The fts5 tag is the one every build and test of this repository
+# uses: without it the test files that carry the tag are left out, and the
+# untagged tests that use their helpers do not compile.
 vet:
-    go vet $(go list ./... | grep -v /third_party/)
+    go vet -tags fts5 $(go list -tags fts5 ./... | grep -v /third_party/)
 
 # Run linter
 lint:
