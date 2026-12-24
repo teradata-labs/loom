@@ -2465,6 +2465,34 @@ Validation Failed     → Log warning, continue (if optional)
                       → Abort workflow (if required)
 ```
 
+### Panics
+
+The parallel, fork-join and swarm (independent vote) executors run each agent on its own goroutine. A panic on a goroutine the executor started is not on the caller's goroutine, so no `recover` of the host can catch it. The executors recover it themselves (`pkg/orchestration/panic_guard.go`), and it becomes that agent's error:
+
+| Where the panic happens | What the run does |
+|---|---|
+| One task of a parallel run, one branch of a fork-join run | The run goes on. The agent's result holds `Error: agent <id> panicked`, and `metadata["error"]` holds the same text. The run fails only when every agent failed, as for any agent error. |
+| One voter of a swarm with independent votes (`share_votes: false`) | The other voters finish, then the vote fails with `agent <id> panicked`, as for any voter error. |
+| The restart listener of an iterative pipeline | The listener ends and the run goes on. Restart requests published after that are not received, as when the subscription fails. |
+
+The error names the agent and never holds the panic value, because a failed agent's error is copied into results, merged output and progress messages. The value is recorded in two places:
+
+- **Log**: one error-level entry, `Recovered a panic on a workflow goroutine`, with `agent_id`, `span`, `panic_type` (the value's Go type), `panic` (the value) and `stack` (at most 16 KiB). The listener's entry has `workflow_id` and `topic` instead of `agent_id` and `span`.
+- **Trace**: the agent's span (`parallel.task.N`, `fork_join.branch.N`, `swarm.vote.N`) ends with error status, `error.type` `panic`, `error.stack`, `panic.type` and `panic.value`. The listener has no span of its own; its panic is recorded on a span named `iterative.restart_listener.panic`.
+
+Every span opened for an agent of these three patterns ends, also when the agent panicked: the branch span and the span around the agent's chat (`parallel.agent.<id>`, `fork_join.agent.<id>`, `swarm.agent.<id>`). A span that never ends is never exported.
+
+In both places the value first passes `observability.RedactPreview`: recognized credentials and PII are removed and the first 200 characters are kept. Pattern matching does not find every secret, and a prompt fragment in a panic value is not removed.
+
+Not recovered:
+
+- A panic on the caller's goroutine. Pipeline, conditional and iterative stages, a swarm with `share_votes: true`, the collaboration patterns (debate, pair programming, teacher-student) and every merge step run there. The panic reaches the caller, which can recover it. Some spans of these patterns are then left open, because their end is not deferred, for example `pipeline.stage.N`, `conditional.branch.<key>`, `conditional.evaluate`, `swarm.vote.N` with `share_votes: true`, `leveling.judge`, and the merge spans `parallel.merge` and `fork_join.join`.
+- A panic on a goroutine that another package starts during an agent's turn. It still ends the process. Examples: graph memory extraction and memory observer callbacks (`pkg/agent`).
+
+**`runtime.Goexit`.** Code that ends the agent's goroutine with `runtime.Goexit` cannot be recovered, and the goroutine returns nothing. Each of the three executors therefore starts every agent as failed with `agent <id> ended without a result`, and an agent that returns replaces that. So such an agent is a failed agent like any other: a failed result in a parallel or fork-join run, a failed vote in a swarm. The guard logs one error-level entry, `A workflow goroutine ended without returning (runtime.Goexit)`, with `agent_id`, `span` and `stack`, and the agent's span ends with error status and `error.type` `goexit`.
+
+**The LLM rate limiter.** With the rate limiter on, a provider client makes its call on a goroutine of the limiter (`pkg/llm/rate_limiter.go`). The limiter recovers a panic of that call and `RateLimiter.Do` panics with the same value on the goroutine that called the provider. So a provider that panics is handled as with the limiter off: a parallel, fork-join or swarm agent fails with `agent <id> panicked`, and in a sequential pattern the panic reaches the caller. The call is not retried, by the limiter or by the agent. A call that ends its goroutine with `runtime.Goexit` ends the calling goroutine in the same way. The limiter logs one error-level entry of its own, `LLM call panicked on the rate limiter's goroutine; the panic is raised on the caller's goroutine`, with `panic_type`, `panic` (through `observability.RedactPreview`) and `stack`: that stack holds the frames that panicked, which the caller's stack does not. A parallel run therefore logs a provider panic twice, once by the limiter and once by the executor. One difference from the limiter being off remains: a caller whose context ended has left `Do` before the call panics, so it fails with the context's error and the limiter's log entry is the only record of the panic.
+
 
 ## Security Considerations
 

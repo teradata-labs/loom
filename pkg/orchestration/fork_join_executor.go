@@ -15,6 +15,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 )
@@ -136,7 +137,8 @@ func (e *ForkJoinExecutor) executeFork(ctx context.Context, workflowID string) (
 	// whatever order the branches finish in. Callers map results back to
 	// their agents by index.
 	results := make([]*loomv1.AgentResult, len(e.pattern.AgentIds))
-	errorsChan := make(chan error, len(e.pattern.AgentIds))
+	// branchErrs has one slot for each branch too: the branch's error, or nil.
+	branchErrs := make([]error, len(e.pattern.AgentIds))
 	modelsUsed := make(map[string]string)
 
 	// Launch goroutine for each agent
@@ -144,6 +146,26 @@ func (e *ForkJoinExecutor) executeFork(ctx context.Context, workflowID string) (
 		wg.Add(1)
 		go func(branchIdx int, id string) {
 			defer wg.Done()
+
+			// fail fills the branch's two slots for a branch that failed
+			// with err.
+			fail := func(err error) {
+				branchErrs[branchIdx] = fmt.Errorf("agent %s failed: %w", id, err)
+				results[branchIdx] = &loomv1.AgentResult{
+					AgentId: id,
+					Output:  fmt.Sprintf("Error: %s", err.Error()),
+					Metadata: map[string]string{
+						"error": err.Error(),
+					},
+					ConfidenceScore: 0.0,
+				}
+			}
+			// The branch starts as failed, as a tool does in pkg/agent's
+			// dispatchBatch. A goroutine that ends through runtime.Goexit
+			// returns nothing and recover does not see it; without this its
+			// result slot stays nil and the merge dereferences it. A branch
+			// that returns overwrites both slots below.
+			fail(&agentNoResultError{agentID: id})
 
 			// Acquire LLM semaphore to limit concurrent LLM calls
 			if e.orchestrator.llmSemaphore != nil {
@@ -162,49 +184,50 @@ func (e *ForkJoinExecutor) executeFork(ctx context.Context, workflowID string) (
 					zap.Int("branch", branchIdx+1))
 			}
 
-			// Create branch span
-			branchCtx, branchSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("fork_join.branch.%d", branchIdx+1))
-			if branchSpan != nil {
-				branchSpan.SetAttribute("branch.number", fmt.Sprintf("%d", branchIdx+1))
-				branchSpan.SetAttribute("branch.agent_id", id)
-			}
-
-			result, model, err := e.executeAgentWithSpan(branchCtx, workflowID, id, e.pattern.Prompt, branchIdx+1)
-
-			e.orchestrator.tracer.EndSpan(branchSpan)
+			// Run the branch under its span. A panic of the agent comes back
+			// as this branch's error (runAgentBranch), so it is handled
+			// below like any other failed branch.
+			var result *loomv1.AgentResult
+			var model string
+			err := e.orchestrator.runAgentBranch(ctx, fmt.Sprintf("fork_join.branch.%d", branchIdx+1), id,
+				func(branchCtx context.Context, branchSpan *observability.Span) error {
+					if branchSpan != nil {
+						branchSpan.SetAttribute("branch.number", fmt.Sprintf("%d", branchIdx+1))
+						branchSpan.SetAttribute("branch.agent_id", id)
+					}
+					var branchErr error
+					result, model, branchErr = e.executeAgentWithSpan(branchCtx, workflowID, id, e.pattern.Prompt, branchIdx+1)
+					return branchErr
+				})
 
 			if err != nil {
 				e.orchestrator.logger.Error("Agent execution failed in fork-join",
 					zap.String("agent_id", id),
 					zap.Error(err))
-				errorsChan <- fmt.Errorf("agent %s failed: %w", id, err)
-				// Still send a result with error information
-				result = &loomv1.AgentResult{
-					AgentId: id,
-					Output:  fmt.Sprintf("Error: %s", err.Error()),
-					Metadata: map[string]string{
-						"error": err.Error(),
-					},
-					ConfidenceScore: 0.0,
-				}
-			} else if model != "" {
+				// Still keep a result with error information
+				fail(err)
+				return
+			}
+			if model != "" {
 				// Track model used (thread-safe)
 				modelsMu.Lock()
 				modelsUsed[id] = model
 				modelsMu.Unlock()
 			}
+			branchErrs[branchIdx] = nil
 			results[branchIdx] = result
 		}(idx, agentID)
 	}
 
 	// Wait for all goroutines to complete
 	wg.Wait()
-	close(errorsChan)
 
 	// Check for errors
 	errs := make([]error, 0)
-	for err := range errorsChan {
-		errs = append(errs, err)
+	for _, err := range branchErrs {
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	// If all agents failed, return error

@@ -1020,6 +1020,16 @@ func (e *IterativePipelineExecutor) subscribeToRestarts(ctx context.Context, top
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
+		// A panic here ends the listener, not the process: the run goes on
+		// without restart coordination, as it does when the subscription
+		// fails. Deferred before the unsubscribe below, so it runs after it
+		// and also covers a panic of that cleanup.
+		defer e.orchestrator.recoverPanic(panicGuard{
+			failure:  errRestartListenerPanicked,
+			fields:   []zap.Field{zap.String("workflow_id", e.workflowID), zap.String("topic", topic)},
+			spanName: restartListenerPanicSpan,
+			ctx:      ctx,
+		})
 		var unsubscribed bool
 		defer func() {
 			// Only unsubscribe if we haven't already

@@ -16,6 +16,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/decision"
 	"github.com/teradata-labs/loom/pkg/decision/sites"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 )
@@ -172,7 +173,8 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 	var wg sync.WaitGroup
 	var modelsMu sync.Mutex
 	votesChan := make(chan *loomv1.SwarmVote, len(e.pattern.AgentIds))
-	errorsChan := make(chan error, len(e.pattern.AgentIds))
+	// voteErrs has one slot for each voter: the voter's error, or nil.
+	voteErrs := make([]error, len(e.pattern.AgentIds))
 	costsChan := make(chan struct {
 		agentID string
 		cost    *loomv1.AgentExecutionCost
@@ -185,24 +187,38 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 		go func(voteIdx int, id string) {
 			defer wg.Done()
 
-			// Create vote span
-			voteCtx, voteSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("swarm.vote.%d", voteIdx+1))
-			if voteSpan != nil {
-				voteSpan.SetAttribute("vote.number", fmt.Sprintf("%d", voteIdx+1))
-				voteSpan.SetAttribute("vote.agent_id", id)
-			}
+			// The voter starts as failed, as a tool does in pkg/agent's
+			// dispatchBatch. A goroutine that ends through runtime.Goexit
+			// returns nothing and recover does not see it; without this the
+			// swarm decides with one vote fewer. A voter that returns
+			// overwrites the slot below.
+			voteErrs[voteIdx] = fmt.Errorf("agent %s: %w", id, &agentNoResultError{agentID: id})
 
-			vote, model, cost, err := e.collectVote(voteCtx, workflowID, id, voteIdx+1)
-
-			e.orchestrator.tracer.EndSpan(voteSpan)
+			// Collect the vote under its span. A panic of the agent comes
+			// back as this voter's error (runAgentBranch), so it fails the
+			// vote below like any other failed voter.
+			var vote *loomv1.SwarmVote
+			var model string
+			var cost *loomv1.AgentExecutionCost
+			err := e.orchestrator.runAgentBranch(ctx, fmt.Sprintf("swarm.vote.%d", voteIdx+1), id,
+				func(voteCtx context.Context, voteSpan *observability.Span) error {
+					if voteSpan != nil {
+						voteSpan.SetAttribute("vote.number", fmt.Sprintf("%d", voteIdx+1))
+						voteSpan.SetAttribute("vote.agent_id", id)
+					}
+					var voteErr error
+					vote, model, cost, voteErr = e.collectVote(voteCtx, workflowID, id, voteIdx+1)
+					return voteErr
+				})
 
 			if err != nil {
 				e.orchestrator.logger.Error("Vote collection failed",
 					zap.String("agent_id", id),
 					zap.Error(err))
-				errorsChan <- fmt.Errorf("agent %s: %w", id, err)
+				voteErrs[voteIdx] = fmt.Errorf("agent %s: %w", id, err)
 				return
 			}
+			voteErrs[voteIdx] = nil
 
 			votesChan <- vote
 			costsChan <- struct {
@@ -222,12 +238,13 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 	// Wait for all votes
 	wg.Wait()
 	close(votesChan)
-	close(errorsChan)
 	close(costsChan)
 
-	// Check for errors
-	if len(errorsChan) > 0 {
-		return nil, nil, nil, <-errorsChan
+	// Check for errors: the first failed voter, in configured order
+	for _, err := range voteErrs {
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 
 	// Collect all votes
@@ -245,6 +262,23 @@ func (e *SwarmExecutor) executeVoting(ctx context.Context, workflowID string) ([
 	return votes, modelsUsed, voteCosts, nil
 }
 
+// chatUnderAgentSpan runs a voter's chat under its swarm.agent.<id> span,
+// with attrs on the span beside agent.id. collectVote and
+// collectVoteWithContext call it. The span's end is deferred, so the span
+// ends on every exit: a voter that panics or ends its goroutine would
+// otherwise leave it open, and an open span is never exported.
+func (e *SwarmExecutor) chatUnderAgentSpan(ctx context.Context, agt *agent.Agent, agentID, sessionID, prompt string, attrs map[string]string) (*agent.Response, error) {
+	ctx, agentSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("swarm.agent.%s", agentID))
+	defer e.orchestrator.tracer.EndSpan(agentSpan)
+	if agentSpan != nil {
+		agentSpan.SetAttribute("agent.id", agentID)
+		for k, v := range attrs {
+			agentSpan.SetAttribute(k, v)
+		}
+	}
+	return agt.Chat(ctx, sessionID, prompt)
+}
+
 // collectVoteWithContext executes an agent with previous votes visible (collaborative voting).
 func (e *SwarmExecutor) collectVoteWithContext(ctx context.Context, workflowID, agentID string, voteNumber int, previousVotes []*loomv1.SwarmVote) (*loomv1.SwarmVote, string, *loomv1.AgentExecutionCost, error) {
 	// Get agent
@@ -259,20 +293,12 @@ func (e *SwarmExecutor) collectVoteWithContext(ctx context.Context, workflowID, 
 	// Create unique session ID
 	sessionID := fmt.Sprintf("%s-vote-%d", workflowID, voteNumber)
 
-	// Capture parent context for retry (span context will be ended before retry)
-	parentCtx := ctx
-
-	// Execute agent
-	ctx, agentSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("swarm.agent.%s", agentID))
-	if agentSpan != nil {
-		agentSpan.SetAttribute("agent.id", agentID)
-		agentSpan.SetAttribute("vote.number", fmt.Sprintf("%d", voteNumber))
-		agentSpan.SetAttribute("previous_votes", fmt.Sprintf("%d", len(previousVotes)))
-	}
-
-	response, err := agt.Chat(ctx, sessionID, prompt)
-	e.orchestrator.tracer.EndSpan(agentSpan)
-
+	// Execute agent. The agent span ends before the retry below, which runs
+	// under ctx, the span's parent.
+	response, err := e.chatUnderAgentSpan(ctx, agt, agentID, sessionID, prompt, map[string]string{
+		"vote.number":    fmt.Sprintf("%d", voteNumber),
+		"previous_votes": fmt.Sprintf("%d", len(previousVotes)),
+	})
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("agent chat failed: %w", err)
 	}
@@ -282,7 +308,7 @@ func (e *SwarmExecutor) collectVoteWithContext(ctx context.Context, workflowID, 
 
 	// Retry if vote parsing failed and retry policy is configured
 	if !isValidVote(vote, response.Content) && e.pattern.RetryPolicy != nil && e.pattern.RetryPolicy.MaxRetries > 0 {
-		retryVote := e.retryVoteCollection(parentCtx, workflowID, agentID, voteNumber, response.Content)
+		retryVote := e.retryVoteCollection(ctx, workflowID, agentID, voteNumber, response.Content)
 		if retryVote != nil {
 			vote = retryVote
 		}
@@ -317,19 +343,11 @@ func (e *SwarmExecutor) collectVote(ctx context.Context, workflowID, agentID str
 	// Create unique session ID
 	sessionID := fmt.Sprintf("%s-vote-%d", workflowID, voteNumber)
 
-	// Capture parent context for retry (span context will be ended before retry)
-	parentCtx := ctx
-
-	// Execute agent
-	ctx, agentSpan := e.orchestrator.tracer.StartSpan(ctx, fmt.Sprintf("swarm.agent.%s", agentID))
-	if agentSpan != nil {
-		agentSpan.SetAttribute("agent.id", agentID)
-		agentSpan.SetAttribute("vote.number", fmt.Sprintf("%d", voteNumber))
-	}
-
-	response, err := agt.Chat(ctx, sessionID, prompt)
-	e.orchestrator.tracer.EndSpan(agentSpan)
-
+	// Execute agent. The agent span ends before the retry below, which runs
+	// under ctx, the span's parent.
+	response, err := e.chatUnderAgentSpan(ctx, agt, agentID, sessionID, prompt, map[string]string{
+		"vote.number": fmt.Sprintf("%d", voteNumber),
+	})
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("agent chat failed: %w", err)
 	}
@@ -339,7 +357,7 @@ func (e *SwarmExecutor) collectVote(ctx context.Context, workflowID, agentID str
 
 	// Retry if vote parsing failed and retry policy is configured
 	if !isValidVote(vote, response.Content) && e.pattern.RetryPolicy != nil && e.pattern.RetryPolicy.MaxRetries > 0 {
-		retryVote := e.retryVoteCollection(parentCtx, workflowID, agentID, voteNumber, response.Content)
+		retryVote := e.retryVoteCollection(ctx, workflowID, agentID, voteNumber, response.Content)
 		if retryVote != nil {
 			vote = retryVote
 		}

@@ -18,10 +18,12 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/teradata-labs/loom/pkg/observability"
 	"go.uber.org/zap"
 )
 
@@ -134,7 +136,31 @@ type rateLimitedRequest struct {
 type rateLimitedResult struct {
 	result interface{}
 	err    error
+
+	// A call that did not return. Do repeats on its caller's goroutine what
+	// the call did on the limiter's: see runCall.
+	//
+	// panicked is set when the call panicked; panicValue is what it panicked
+	// with. goexit is set when the call ended its goroutine with
+	// runtime.Goexit.
+	panicked   bool
+	panicValue interface{}
+	goexit     bool
 }
+
+const (
+	// callPanicLogMessage is the message of the log entry for a call that
+	// panicked on the limiter's goroutine.
+	callPanicLogMessage = "LLM call panicked on the rate limiter's goroutine; the panic is raised on the caller's goroutine"
+
+	// callGoexitLogMessage is the message of the log entry for a call that
+	// ended the limiter's goroutine with runtime.Goexit.
+	callGoexitLogMessage = "LLM call ended the rate limiter's goroutine with runtime.Goexit; the caller's goroutine is ended"
+
+	// maxCallPanicStackBytes bounds the stack logged for a call that
+	// panicked. The panicking frames are at the top.
+	maxCallPanicStackBytes = 16 << 10
+)
 
 // RateLimiterMetrics tracks rate limiter performance.
 type RateLimiterMetrics struct {
@@ -236,6 +262,15 @@ func NewRateLimiter(config RateLimiterConfig) *RateLimiter {
 // minutes. A 429 Retry-After is not capped. A 5xx Retry-After is capped at 5
 // minutes. An exhausted budget returns a RetriesExhaustedError. Any other
 // error is returned as-is.
+//
+// A call that panics is not retried, and its panic reaches Do's caller with
+// the value the call panicked with, whether the limiter is enabled or not.
+// With the limiter enabled the call runs on a goroutine of the limiter, where
+// the caller cannot recover it; the limiter recovers it there, logs it, and
+// Do panics with the same value on the caller's goroutine. A call that ends
+// its goroutine with runtime.Goexit ends the caller's goroutine in the same
+// way. A caller that has already left Do (its context ended) gets neither:
+// the limiter's log entry is then the only record.
 func (rl *RateLimiter) Do(ctx context.Context, call func(context.Context) (interface{}, error)) (interface{}, error) {
 	if !rl.config.Enabled {
 		// Rate limiting disabled - call directly
@@ -285,6 +320,14 @@ func (rl *RateLimiter) Do(ctx context.Context, call func(context.Context) (inter
 	case result := <-req.resultCh:
 		queueTime := time.Since(queueStart)
 		rl.updateAverageQueueTime(queueTime)
+		if result.panicked {
+			// The value is passed on unchanged, so a caller that recovers
+			// sees what it sees with the limiter disabled.
+			panic(result.panicValue)
+		}
+		if result.goexit {
+			runtime.Goexit()
+		}
 		return result.result, result.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -367,7 +410,13 @@ func (rl *RateLimiter) waitForAdmission(req *rateLimitedRequest) bool {
 // rate holds exactly even when the upstream is throttling; without this,
 // aggregate outbound rate was admitted RPS plus all concurrent retry waves.
 func (rl *RateLimiter) execute(req *rateLimitedRequest) {
-	result, err := req.call(req.ctx)
+	called, returned := rl.runCall(req)
+	if !returned {
+		// The call panicked or ended this goroutine. runCall has delivered
+		// that to the caller; such a call is never retried.
+		return
+	}
+	result, err := called.result, called.err
 	rl.recordMetric("request", 0)
 
 	// Success or non-retryable error: deliver as-is. Two error classes are
@@ -431,6 +480,56 @@ func (rl *RateLimiter) execute(req *rateLimitedRequest) {
 	case <-rl.stopCh:
 		rl.deliver(req, &rateLimitedResult{err: fmt.Errorf("rate limiter stopped during retry")})
 	}
+}
+
+// runCall runs one attempt of the caller's function on this goroutine, which
+// is the limiter's, not the caller's. It returns what the function returned,
+// and true.
+//
+// A function that does not return gives (nil, false), and runCall delivers
+// that outcome itself:
+//   - a panic is recovered here, because a panic on this goroutine would end
+//     the process whatever the caller defers. It is logged once at error
+//     level with its Go type, its value and this goroutine's stack, which
+//     holds the panicking frames and is lost once the panic moves to the
+//     caller's goroutine. The value first passes observability.RedactPreview
+//     (recognized credentials and PII removed, the first
+//     observability.DefaultMaxContentLength runes kept). Do then panics with
+//     the unchanged value on the caller's goroutine;
+//   - runtime.Goexit cannot be recovered, and the goroutine still ends. Do
+//     ends the caller's goroutine too.
+//
+// Either way the caller sees what it sees with the limiter disabled, where
+// the function runs on its own goroutine.
+func (rl *RateLimiter) runCall(req *rateLimitedRequest) (called *rateLimitedResult, returned bool) {
+	defer func() {
+		if returned {
+			return
+		}
+		rl.recordMetric("request", 0)
+		outcome := &rateLimitedResult{goexit: true}
+		// recover is nil only for runtime.Goexit: panic(nil) carries a
+		// *runtime.PanicNilError.
+		if r := recover(); r != nil {
+			outcome = &rateLimitedResult{panicked: true, panicValue: r}
+			// Taken before the stack unwinds, so the panicking frames are on it.
+			buf := make([]byte, maxCallPanicStackBytes)
+			stack := string(buf[:runtime.Stack(buf, false)])
+			rl.config.Logger.Error(callPanicLogMessage,
+				zap.Int("attempt", req.attempt+1),
+				zap.String("panic_type", fmt.Sprintf("%T", r)),
+				zap.String("panic", observability.RedactPreview(fmt.Sprintf("%v", r))),
+				zap.String("stack", stack))
+		} else {
+			rl.config.Logger.Warn(callGoexitLogMessage, zap.Int("attempt", req.attempt+1))
+		}
+		// Not through deliver: its context case could drop the outcome
+		// while the caller still waits. This send cannot block: resultCh
+		// has room for one result and each request gets exactly one.
+		req.resultCh <- outcome
+	}()
+	result, err := req.call(req.ctx)
+	return &rateLimitedResult{result: result, err: err}, true
 }
 
 // deliver hands the final result to the caller waiting in Do. Each request is
