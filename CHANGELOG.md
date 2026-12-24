@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Images from tools, and live reasoning text
+- **Tool images**: a tool can return pictures by putting `[]types.ImageContent` in its result metadata under `agent.ToolImagesKey`. The agent takes them out of the tool row and sends them to the model as image blocks in a user message after the batch's tool results. loom does not check that the model accepts images; the application does.
+- **Live reasoning**: a streaming call emits `ProgressEvent`s with `IsThinkingStream` set and the new reasoning text in `ThinkingDelta`. The Anthropic, OpenAI-compatible and Bedrock Claude clients report it, as do the LiteLLM, Vercel AI Gateway, Bedrock Mantle and Mistral clients that stream through them. Reasoning still never reaches the token callback. Provider clients report it with `types.NotifyThinkingDelta`.
+- **`ThinkingMs`** on `Message`, `LLMResponse` and the agent's `Response` is the time from the request to the last reasoning text (the whole call when it does not stream, 0 without reasoning).
+- `ResumeSession` now sends the follow-up messages of calls it runs (tool images, and skill bodies loaded by `manage_skills`), which it dropped before.
+
 #### Web search: one provider only
 - **`tools.web_search.only_provider`** (`LOOM_WEB_SEARCH_ONLY_PROVIDER` for a library embedding) names the one provider `web_search` may use: `brave`, `tavily`, `serpapi` or `duckduckgo`. The `provider` and `api_key` the model passes are ignored, a set `TAVILY_API_KEY` no longer switches the search to Tavily, and a missing key says so without suggesting another provider, so a host that promises its users where their searches go can keep that promise. An unknown name stops `looms serve` at startup (config validation); in a library embedding, where only the variable is set, the tool refuses it with `INVALID_PROVIDER`, naming the setting and not other providers. Unset, nothing changes.
 
