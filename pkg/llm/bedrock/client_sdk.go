@@ -852,12 +852,13 @@ func (c *SDKClient) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				}
 			}
 
-			// Handle thinking deltas — accumulated only, never forwarded to
-			// the token callback.
+			// Thinking deltas never reach the token callback; the thinking hook
+			// shows them live.
 			if event.Delta.Type == "thinking_delta" {
 				if blk, ok := thinkBlocks[event.Index]; ok {
 					blk.Thinking += event.Delta.Thinking
 				}
+				llmtypes.NotifyThinkingDelta(ctx, event.Delta.Thinking)
 			}
 			if event.Delta.Type == "signature_delta" {
 				if blk, ok := thinkBlocks[event.Index]; ok {
