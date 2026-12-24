@@ -2485,7 +2485,9 @@ In both places the value first passes `observability.RedactPreview`: recognized 
 Not recovered:
 
 - A panic on the caller's goroutine. Pipeline, conditional and iterative stages, a swarm with `share_votes: true`, the collaboration patterns (debate, pair programming, teacher-student) and every merge step run there. The panic reaches the caller, which can recover it.
-- A panic on a goroutine that another package starts during an agent's turn. It still ends the process. Examples: the provider call when the LLM rate limiter is on (`pkg/llm/rate_limiter.go`), graph memory extraction and memory observer callbacks (`pkg/agent`).
+- A panic on a goroutine that another package starts during an agent's turn. It still ends the process. Examples: graph memory extraction and memory observer callbacks (`pkg/agent`).
+
+**The LLM rate limiter.** With the rate limiter on, a provider client makes its call on a goroutine of the limiter (`pkg/llm/rate_limiter.go`). The limiter recovers a panic of that call and `RateLimiter.Do` panics with the same value on the goroutine that called the provider. So a provider that panics is handled as with the limiter off: a parallel, fork-join or swarm agent fails with `agent <id> panicked`, and in a sequential pattern the panic reaches the caller. The call is not retried, by the limiter or by the agent. The limiter logs one error-level entry of its own, `LLM call panicked on the rate limiter's goroutine; the panic is raised on the caller's goroutine`, with `panic_type`, `panic` (through `observability.RedactPreview`) and `stack`: that stack holds the frames that panicked, which the caller's stack does not. A parallel run therefore logs a provider panic twice, once by the limiter and once by the executor. One difference from the limiter being off remains: a caller whose context ended has left `Do` before the call panics, so it fails with the context's error and the limiter's log entry is the only record of the panic.
 - `runtime.Goexit` on an agent's goroutine. The goroutine ends without a result or an error.
 
 

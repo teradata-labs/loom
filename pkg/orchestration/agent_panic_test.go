@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/communication"
+	"github.com/teradata-labs/loom/pkg/llm"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -84,21 +86,46 @@ const (
 var scriptedPanicValue = fmt.Sprintf("scripted provider panic: %s; Authorization: Bearer %s", panicValueMarker, panicValueToken)
 
 // panickingLLM panics in Chat. With afterCancel it first waits for the
-// context to be cancelled, so the panic happens on the cancel path.
+// context to be cancelled, so the panic happens on the cancel path. With a
+// limiter it makes its call through it, as the provider clients do, so the
+// panic happens on the limiter's goroutine.
 type panickingLLM struct {
 	afterCancel bool
 	entered     chan struct{} // closed when Chat is first entered; nil: no signal
 	once        sync.Once
+	limiter     *llm.RateLimiter
+	calls       atomic.Int32 // Chat calls made
 }
 
 func (p *panickingLLM) Chat(ctx context.Context, _ []llmtypes.Message, _ []shuttle.Tool) (*llmtypes.LLMResponse, error) {
+	p.calls.Add(1)
 	if p.entered != nil {
 		p.once.Do(func() { close(p.entered) })
 	}
 	if p.afterCancel {
 		<-ctx.Done()
 	}
+	if p.limiter != nil {
+		_, err := p.limiter.Do(ctx, func(context.Context) (interface{}, error) {
+			panic(scriptedPanicValue)
+		})
+		return nil, err
+	}
 	panic(scriptedPanicValue)
+}
+
+// testRateLimiter returns an enabled limiter that admits calls at once.
+func testRateLimiter(t *testing.T) *llm.RateLimiter {
+	t.Helper()
+	rl := llm.NewRateLimiter(llm.RateLimiterConfig{
+		Enabled:           true,
+		RequestsPerSecond: 1000,
+		BurstCapacity:     100,
+		MinDelay:          time.Millisecond,
+		Logger:            zap.NewNop(),
+	})
+	t.Cleanup(func() { _ = rl.Close() })
+	return rl
 }
 
 func (p *panickingLLM) Name() string  { return "panicking" }
@@ -204,8 +231,9 @@ type fanOutRun func(ctx context.Context, o *Orchestrator, ids []string) (*loomv1
 
 // fanOutPanicCases are the cases shared by the parallel and the fork-join
 // executor, which treat a failed agent the same way: the run goes on, and it
-// fails only when every agent failed.
-func fanOutPanicCases(t *testing.T, run fanOutRun, branchSpan func(branch int) string, allFailed string) {
+// fails only when every agent failed. With a limiter the panicking providers
+// make their call through it, and the run must end the same way.
+func fanOutPanicCases(t *testing.T, run fanOutRun, branchSpan func(branch int) string, allFailed string, limiter *llm.RateLimiter) {
 	t.Helper()
 
 	register := func(o *Orchestrator, id string, llm agent.LLMProvider) {
@@ -217,7 +245,7 @@ func fanOutPanicCases(t *testing.T, run fanOutRun, branchSpan func(branch int) s
 		// if its slot came back.
 		o, logs, tracer, sem := observedOrchestrator(1)
 		register(o, "first", newMockLLMProvider("output of first"))
-		register(o, "boom", &panickingLLM{})
+		register(o, "boom", &panickingLLM{limiter: limiter})
 		register(o, "last", newMockLLMProvider("output of last"))
 
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -246,8 +274,8 @@ func fanOutPanicCases(t *testing.T, run fanOutRun, branchSpan func(branch int) s
 
 	t.Run("every agent panics", func(t *testing.T) {
 		o, logs, _, sem := observedOrchestrator(2)
-		register(o, "boom-a", &panickingLLM{})
-		register(o, "boom-b", &panickingLLM{})
+		register(o, "boom-a", &panickingLLM{limiter: limiter})
+		register(o, "boom-b", &panickingLLM{limiter: limiter})
 
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -264,6 +292,13 @@ func fanOutPanicCases(t *testing.T, run fanOutRun, branchSpan func(branch int) s
 		assert.Len(t, panicEntries(logs), 2, "each panic is logged once")
 		assert.Empty(t, sem, "every LLM semaphore slot must be released")
 	})
+
+	if limiter != nil {
+		// Behind the limiter a cancelled caller leaves Do with its context's
+		// error before the call panics, so the agent fails with that error.
+		// pkg/llm's TestRateLimiterCallPanicAfterTheCallerLeft covers it.
+		return
+	}
 
 	t.Run("an agent panics while the context is being cancelled", func(t *testing.T) {
 		o, logs, _, sem := observedOrchestrator(3)
@@ -319,7 +354,64 @@ func TestParallelAgentPanicIsThatTasksFailure(t *testing.T) {
 		}
 		return b.WithMergeStrategy(loomv1.MergeStrategy_CONCATENATE).Execute(ctx)
 	}
-	fanOutPanicCases(t, run, func(n int) string { return fmt.Sprintf("parallel.task.%d", n) }, "all tasks failed")
+	fanOutPanicCases(t, run, func(n int) string { return fmt.Sprintf("parallel.task.%d", n) }, "all tasks failed", nil)
+}
+
+// With the LLM rate limiter on, the provider call runs on the limiter's
+// goroutine. A parallel run must end the same way as with the limiter off.
+func TestParallelAgentPanicBehindTheRateLimiterIsThatTasksFailure(t *testing.T) {
+	t.Parallel()
+	if !inPanicChild(t) {
+		return
+	}
+	run := func(ctx context.Context, o *Orchestrator, ids []string) (*loomv1.WorkflowResult, error) {
+		b := o.Parallel()
+		for _, id := range ids {
+			b = b.WithTaskByID(id, "task for "+id)
+		}
+		return b.WithMergeStrategy(loomv1.MergeStrategy_CONCATENATE).Execute(ctx)
+	}
+	fanOutPanicCases(t, run, func(n int) string { return fmt.Sprintf("parallel.task.%d", n) }, "all tasks failed", testRateLimiter(t))
+}
+
+// A pipeline runs its agents on the caller's goroutine and does not recover
+// their panics: the caller does. That must hold with the LLM rate limiter on
+// as it does with it off, with the same panic value.
+func TestPipelineAgentPanicReachesTheCallerWithTheRateLimiterOnOrOff(t *testing.T) {
+	t.Parallel()
+	if !inPanicChild(t) {
+		return
+	}
+	for _, limiterOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("limiter on=%t", limiterOn), func(t *testing.T) {
+			var limiter *llm.RateLimiter
+			if limiterOn {
+				limiter = testRateLimiter(t)
+			}
+			o, logs, _, _ := observedOrchestrator(0)
+			boom := &panickingLLM{limiter: limiter}
+			o.RegisterAgent("boom", createMockAgent(t, "boom", boom))
+			pattern := &loomv1.PipelinePattern{
+				InitialPrompt: "start",
+				Stages:        []*loomv1.PipelineStage{{AgentId: "boom", PromptTemplate: "do the work"}},
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			var result *loomv1.WorkflowResult
+			var err error
+			var recovered interface{}
+			func() {
+				defer func() { recovered = recover() }()
+				result, err = NewPipelineExecutor(o, pattern, "pipeline-panic").Execute(ctx)
+			}()
+
+			require.NotNil(t, recovered, "the panic must reach the caller's goroutine, not come back as (%v, %v)", result, err)
+			assert.Equal(t, scriptedPanicValue, recovered, "the caller recovers the value the provider panicked with")
+			assert.Equal(t, int32(1), boom.calls.Load(), "the agent does not call a provider that panicked again")
+			assert.Empty(t, panicEntries(logs), "a sequential pattern leaves the panic to its caller")
+		})
+	}
 }
 
 // A panic in one branch of a fork-join run is that branch's failure.
@@ -331,7 +423,7 @@ func TestForkJoinAgentPanicIsThatBranchsFailure(t *testing.T) {
 	run := func(ctx context.Context, o *Orchestrator, ids []string) (*loomv1.WorkflowResult, error) {
 		return o.Fork("analyze").WithAgentIDs(ids...).Join(loomv1.MergeStrategy_CONCATENATE).Execute(ctx)
 	}
-	fanOutPanicCases(t, run, func(n int) string { return fmt.Sprintf("fork_join.branch.%d", n) }, "all agents failed")
+	fanOutPanicCases(t, run, func(n int) string { return fmt.Sprintf("fork_join.branch.%d", n) }, "all agents failed", nil)
 }
 
 // A swarm's independent vote fails when one voter fails. A voter that panics
