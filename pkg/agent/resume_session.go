@@ -340,6 +340,10 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	for j, call := range neverAttempted {
 		a.dispatchOneCall(agentCtx, sess, call, neverAttemptedEventPositions[j], st)
 	}
+	// Drained after every tool_result is in place, as in the loop.
+	for _, sidecar := range st.pendingSidecars {
+		a.appendMessage(agentCtx, sess, sidecar, false)
+	}
 	if leaseErr := sessionLeaseLost(ctx); leaseErr != nil {
 		return nil, leaseErr
 	}
@@ -648,6 +652,7 @@ func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessio
 		ToolCalls:           resp.ToolCalls,
 		StopReason:          resp.StopReason,
 		Thinking:            resp.Thinking,
+		ThinkingMs:          resp.ThinkingMs,
 		ThinkingBlocks:      resp.ThinkingBlocks,
 		AgentID:             a.GetID(),
 		TokenCount:          resp.Usage.TotalTokens,

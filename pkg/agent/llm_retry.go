@@ -142,7 +142,12 @@ func (a *Agent) chatWithRetry(ctx Context, messages []Message, tools []shuttle.T
 	// shared quota (see observeSchedulerOutcome).
 	defer func() { a.observeSchedulerOutcome(err) }()
 
-	return a.dispatchChat(ctx, messages, tools)
+	start := time.Now()
+	resp, err = a.dispatchChat(ctx, messages, tools)
+	if resp != nil && resp.Thinking != "" && resp.ThinkingMs == 0 {
+		resp.ThinkingMs = time.Since(start).Milliseconds()
+	}
+	return resp, err
 }
 
 // observeSchedulerOutcome feeds the slot scheduler's provider-agnostic AIMD
@@ -727,6 +732,49 @@ func (a *Agent) chatWithStreaming(ctx Context, client LLMProvider, messages []Me
 		})
 	})
 
+	// Reasoning text never reaches tokenCallback either (it is not answer
+	// text). Batch it on the answer tokens' cadence and emit only the text new
+	// since the last batch, so a consumer can show the model thinking instead
+	// of a silent wait that lasts until the answer starts.
+	var thinkingPending strings.Builder
+	var thinkingPendingDeltas int
+	var lastThinkingAt time.Time
+	lastThinkingFlush := startTime
+	flushThinking := func(now time.Time) {
+		if thinkingPending.Len() == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		progressCallback(ProgressEvent{
+			Stage:            StageLLMGeneration,
+			Progress:         50,
+			Message:          "Thinking...",
+			Timestamp:        now,
+			IsThinkingStream: true,
+			ThinkingDelta:    thinkingPending.String(),
+			TokenCount:       tokenCount,
+			TTFT:             ttft,
+		})
+		thinkingPending.Reset()
+		thinkingPendingDeltas = 0
+		lastThinkingFlush = now
+	}
+	if progressCallback != nil {
+		streamCtx = llmtypes.WithThinkingDelta(streamCtx, func(delta string) {
+			thinkingPending.WriteString(delta)
+			thinkingPendingDeltas++
+			now := time.Now()
+			lastThinkingAt = now
+			if thinkingPendingDeltas >= flushTokenCount || now.Sub(lastThinkingFlush) >= flushInterval {
+				flushThinking(now)
+			}
+		})
+	}
+
 	// Call streaming provider. Throttling pauses and re-invokes — the
 	// previous behavior ("streaming already handles errors") returned the
 	// first 429 straight up the stack and killed the conversation. Buffered
@@ -740,6 +788,8 @@ func (a *Agent) chatWithStreaming(ctx Context, client LLMProvider, messages []Me
 		ttft = 0
 		ttftRecorded = false
 		clear(toolInputCalls)
+		thinkingPending.Reset()
+		thinkingPendingDeltas = 0
 
 		var err error
 		resp, err = streamingProvider.ChatStream(streamCtx, messages, tools, tokenCallback)
@@ -755,8 +805,13 @@ func (a *Agent) chatWithStreaming(ctx Context, client LLMProvider, messages []Me
 		return nil, err
 	}
 
+	if resp.Thinking != "" && !lastThinkingAt.IsZero() {
+		resp.ThinkingMs = lastThinkingAt.Sub(startTime).Milliseconds()
+	}
+
 	// Emit final progress event with complete content
 	if progressCallback != nil {
+		flushThinking(time.Now())
 		progressCallback(ProgressEvent{
 			Stage:          StageLLMGeneration,
 			Progress:       100,

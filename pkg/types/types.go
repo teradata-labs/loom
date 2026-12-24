@@ -114,6 +114,10 @@ type Message struct {
 	// the provider; the wire form is ThinkingBlocks.
 	Thinking string
 
+	// ThinkingMs is how long the model call took from its request to its last
+	// reasoning text (0 without Thinking). Display and persistence only.
+	ThinkingMs int64
+
 	// StopReason is why the provider ended the reply this message was made
 	// from (end_turn, tool_use, max_tokens, ...). Stored for reading a session
 	// back; never sent to a provider.
@@ -305,6 +309,10 @@ type LLMResponse struct {
 	// Thinking contains the agent's internal reasoning process
 	// (for models that support extended thinking like Claude with thinking blocks)
 	Thinking string
+
+	// ThinkingMs is how long the call took from its request to its last
+	// reasoning text (0 without Thinking).
+	ThinkingMs int64
 
 	// ThinkingBlocks carries the structured thinking blocks (with provider
 	// signatures) for verbatim in-turn replay; Thinking above remains the
@@ -721,6 +729,16 @@ type ProgressEvent struct {
 
 	// IsTokenStream indicates if this event is a token streaming update
 	IsTokenStream bool
+
+	// IsThinkingStream marks a batch of reasoning text the model streamed
+	// before or between its answer tokens; ThinkingDelta holds only the text
+	// new since the previous thinking event of the same LLM call, so a
+	// consumer appends it. Never Droppable: a lost batch is a gap in the text.
+	IsThinkingStream bool
+
+	// ThinkingDelta is the reasoning text added since the last thinking event;
+	// set only on IsThinkingStream events.
+	ThinkingDelta string
 
 	// IsToolInputStream indicates the provider is streaming tool-input
 	// (function-call argument) bytes. It carries no argument content — tool

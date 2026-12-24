@@ -47,3 +47,20 @@ func TestWithToolInputProgress_NilHookLeavesContextUnchanged(t *testing.T) {
 	parent := context.Background()
 	assert.Equal(t, parent, WithToolInputProgress(parent, nil))
 }
+
+func TestNotifyThinkingDelta_NoHookIsNoOp(t *testing.T) {
+	assert.False(t, NotifyThinkingDelta(context.Background(), "x"))
+}
+
+func TestNotifyThinkingDelta_PassesDeltaAndSkipsEmpty(t *testing.T) {
+	var got []string
+	ctx := WithThinkingDelta(context.Background(), func(d string) { got = append(got, d) })
+	assert.True(t, NotifyThinkingDelta(ctx, "a"))
+	assert.False(t, NotifyThinkingDelta(ctx, ""))
+	assert.Equal(t, []string{"a"}, got)
+}
+
+func TestWithThinkingDelta_NilHookLeavesContextUnchanged(t *testing.T) {
+	parent := context.Background()
+	assert.Equal(t, parent, WithThinkingDelta(parent, nil))
+}

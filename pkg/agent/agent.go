@@ -2405,6 +2405,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 		// unchanged: thinkingPrefix in context_compilation.go.)
 		Content:           response.Content,
 		Thinking:          response.Thinking,
+		ThinkingMs:        response.ThinkingMs,
 		StopReason:        stopReason,
 		AgentID:           a.GetID(), // Track which agent generated this response
 		Timestamp:         time.Now(),
@@ -2927,6 +2928,9 @@ type Response struct {
 	// Thinking contains the agent's internal reasoning process
 	// (for models that support extended thinking)
 	Thinking string
+
+	// ThinkingMs is how long the final call took to finish reasoning.
+	ThinkingMs int64
 }
 
 // ToolExecution records a tool execution.
@@ -3978,6 +3982,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 				TurnLLMCalls:   turnCalls,
 				ToolExecutions: allToolExecutions,
 				Thinking:       llmResp.Thinking,
+				ThinkingMs:     llmResp.ThinkingMs,
 				Metadata:       meta,
 			}, nil
 		}
@@ -3992,6 +3997,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			Content:           llmResp.Content,
 			ToolCalls:         llmResp.ToolCalls,
 			Thinking:          llmResp.Thinking,
+			ThinkingMs:        llmResp.ThinkingMs,
 			StopReason:        llmResp.StopReason,
 			ThinkingBlocks:    llmResp.ThinkingBlocks,
 			AgentID:           a.GetID(), // Track which agent generated this response
@@ -4176,6 +4182,11 @@ type batchState struct {
 	// dispatch attributes.
 	barrierReason string
 }
+
+// ToolImagesKey is where a tool's result metadata carries pictures for the
+// model, as []types.ImageContent: a tool result is text, so they follow the
+// batch's results as image blocks.
+const ToolImagesKey = "tool_images"
 
 // dispatchOneCall runs one call of a tool batch through the full per-call
 // ceremony — caps, dedup, progress emits, spans, execution with
@@ -4584,6 +4595,18 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 		span.AddEvent("recovery.repeat_hint", map[string]interface{}{"tool_name": toolCall.Name, "count": n})
 	}
 
+	// Pictures the tool returned go to the model as image blocks after the
+	// batch's results; the row keeps none of their bytes.
+	var pictures []ContentBlock
+	if result != nil && result.Metadata != nil {
+		if imgs, ok := result.Metadata[ToolImagesKey].([]types.ImageContent); ok {
+			delete(result.Metadata, ToolImagesKey)
+			for i := range imgs {
+				pictures = append(pictures, ContentBlock{Type: "image", Image: &imgs[i]})
+			}
+		}
+	}
+
 	// Add tool result to conversation
 	if _, persisted := a.appendMessage(ctx, session, Message{
 		Role:       "tool",
@@ -4620,6 +4643,16 @@ func (a *Agent) commitToolRow(ctx Context, session *Session, toolCall ToolCall, 
 				Timestamp: time.Now(),
 			})
 		}
+	}
+	if len(pictures) > 0 {
+		label := fmt.Sprintf("The picture(s) %s returned for call %s:", toolCall.Name, toolCall.ID)
+		st.pendingSidecars = append(st.pendingSidecars, Message{
+			Role:          roleSkillBody,
+			Content:       label,
+			ContentBlocks: append([]ContentBlock{{Type: "text", Text: label}}, pictures...),
+			AgentID:       a.GetID(),
+			Timestamp:     time.Now(),
+		})
 	}
 
 	// === AUTOMATIC GRAPH MEMORY EXTRACTION ===
@@ -4751,6 +4784,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 		TurnLLMCalls:   turnCalls,
 		ToolExecutions: allToolExecutions,
 		Thinking:       finalResp.Thinking,
+		ThinkingMs:     finalResp.ThinkingMs,
 		Metadata: map[string]interface{}{
 			"turns":           turnCount + 1, // Include synthesis turn
 			"tool_executions": toolExecutionCount,

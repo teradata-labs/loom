@@ -42,10 +42,12 @@ type StreamingLLMProvider = types.StreamingLLMProvider
 type ToolInputProgress = types.ToolInputProgress
 
 // Stream-activity hook for deltas that never reach TokenCallback (tool-input
-// JSON). See types.WithStreamActivity.
+// JSON, reasoning text). See types.WithStreamActivity.
 var (
 	WithStreamActivity      = types.WithStreamActivity
 	NotifyStreamActivity    = types.NotifyStreamActivity
 	WithToolInputProgress   = types.WithToolInputProgress
 	NotifyToolInputProgress = types.NotifyToolInputProgress
+	WithThinkingDelta       = types.WithThinkingDelta
+	NotifyThinkingDelta     = types.NotifyThinkingDelta
 )

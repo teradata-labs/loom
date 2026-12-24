@@ -74,3 +74,32 @@ func NotifyToolInputProgress(ctx context.Context, p ToolInputProgress) bool {
 	fn(p)
 	return true
 }
+
+type thinkingDeltaKey struct{}
+
+// WithThinkingDelta returns a context carrying fn, which streaming providers
+// invoke (via NotifyThinkingDelta) with each fragment of reasoning text the
+// model emits. Thinking never reaches the TokenCallback, so without this hook
+// a reasoning model's thinking phase shows nothing until the turn ends. Like
+// the other stream hooks, fn runs inline on the goroutine reading the stream
+// and must be cheap and non-blocking.
+func WithThinkingDelta(ctx context.Context, fn func(string)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, thinkingDeltaKey{}, fn)
+}
+
+// NotifyThinkingDelta invokes the hook registered with WithThinkingDelta, if
+// any, and reports whether one was present. An empty delta is ignored.
+func NotifyThinkingDelta(ctx context.Context, delta string) bool {
+	if delta == "" {
+		return false
+	}
+	fn, ok := ctx.Value(thinkingDeltaKey{}).(func(string))
+	if !ok || fn == nil {
+		return false
+	}
+	fn(delta)
+	return true
+}
