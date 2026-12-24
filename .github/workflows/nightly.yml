@@ -115,7 +115,10 @@ jobs:
 
       - name: Run go vet
         # third_party is vendored source kept close to upstream (see its README).
-        run: go vet $(go list ./... | grep -v /third_party/)
+        # The fts5 tag is the one every build and test here uses; without it the
+        # tagged test files are left out and untagged tests that use their
+        # helpers do not compile (the same command as `just vet`).
+        run: go vet -tags fts5 $(go list -tags fts5 ./... | grep -v /third_party/)
 
   # ============================================================================
   # Job 3: Unit Tests with Race Detection
@@ -150,8 +153,11 @@ jobs:
       - name: Run tests with race detection
         run: |
           # pipefail so a non-zero `go test` exit is not masked by `tee`.
+          # -timeout is per test binary: pkg/agent alone takes about 9 minutes
+          # under -race with coverage, so 10m failed it on timing alone. 20m is
+          # what the pull request job (ci.yml) uses for the same reason.
           set -euo pipefail
-          go test -tags fts5 -race -v -timeout=10m \
+          go test -tags fts5 -race -v -timeout=20m \
             -coverprofile=coverage.out \
             -covermode=atomic \
             ./pkg/... ./internal/... \
