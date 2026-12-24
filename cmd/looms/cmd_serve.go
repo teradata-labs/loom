@@ -177,8 +177,11 @@ func builtinToolsToSuppress() []string {
 //  2. otherMechanismTools — wired through their own subsystems (memory/swap,
 //     communication, presentation, UI app, visualization, HITL). They cannot
 //     be constructed from builtin.ByName alone because they need subsystem
-//     references. The YAML mention is metadata only; logged at debug so the
-//     skip is traceable rather than silent.
+//     references, so nothing is registered here; logged at debug so the
+//     skip is traceable rather than silent. The declaration still counts
+//     under tools.minimal/none: a builtin the server's policy hides is
+//     surfaced for an agent that declares it (agent.SuppressedFor), for every
+//     name on the policy list.
 //
 // agent_management gets the post-write hook so create_skill / update_skill
 // rebuild the skill router on the next chat turn.
@@ -222,13 +225,23 @@ func registerYAMLBuiltinTools(
 		"contact_human":                   "HITL store (registerContactHumanFromYAML)",
 		"run_lua":                         "Lua subsystem (tools.lua.enabled, registerLuaTools)",
 		"manage_lua_scripts":              "Lua subsystem (saved scripts; not available yet)",
+		// Registered by the agent itself; declaring one keeps it surfaced
+		// under tools.minimal/none (agent.SuppressedFor).
+		"task_board":        "agent (task board, with memory.task_board.enabled)",
+		"query_tool_result": "agent (this turn's large results)",
+		"recall":            "agent (summary-cited conversation spans)",
+		"graph_memory":      "agent (graph memory)",
+		"manage_skills":     "agent (skill orchestrator)",
+		"load_pattern":      "agent (pattern orchestrator)",
 	}
 
 	logger.Info(indent+"Registering builtin tools", zap.Int("count", len(cfg.Tools.Builtin)))
 	for _, toolName := range cfg.Tools.Builtin {
 		if subsystem, ok := otherMechanismTools[toolName]; ok {
-			// Subsystem-wired tool. The YAML mention is metadata only; the
-			// actual registration (if any) happens via the named subsystem.
+			// Subsystem-wired tool. Nothing is registered here; the actual
+			// registration (if any) happens via the named subsystem. Under
+			// tools.minimal/none the declaration also keeps a policy-hidden
+			// builtin visible to this agent (agent.SuppressedFor).
 			// Logged at debug so the skip is traceable instead of silent —
 			// without this, a user wondering why their YAML's send_message
 			// "doesn't work" gets no signal from the boot log.
@@ -1748,6 +1761,10 @@ func runServe(cmd *cobra.Command, args []string) {
 	// below records it, so `loom sessions resume` can finish a turn a crash
 	// interrupted. Enabled on a backend without support is a startup error,
 	// not a silent no-op: resume would then refuse every turn.
+	unknownOutcome := agent.UnknownOutcomePolicy(config.ExecutionLog.UnknownOutcome)
+	if !unknownOutcome.Valid() {
+		logger.Fatal("execution_log.unknown_outcome must be \"stop\" or \"fail\"", zap.String("value", config.ExecutionLog.UnknownOutcome))
+	}
 	var executionLog eventlog.EventLogStore
 	if config.ExecutionLog.Enabled {
 		elp, ok := storageBackend.(backend.EventLogProvider)
@@ -2332,12 +2349,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		// Governance travels to EVERY agent build path: the registry builds
 		// agents at runtime-create and hot-reload, and an agent rebuilt without
 		// the chain would silently become ungoverned (C-007).
-		PermissionChecker: permissionChecker,
-		AdmissionChain:    admissionChain,
-		RunLuaTool:        luaRT.registryOptions(),
-		LuaScripts:        luaRT.scriptsRegistryOptions(),
-		IdentityResolver:  postgres.UserIDFromContext,
-		EventLogStore:     executionLog,
+		PermissionChecker:    permissionChecker,
+		AdmissionChain:       admissionChain,
+		RunLuaTool:           luaRT.registryOptions(),
+		LuaScripts:           luaRT.scriptsRegistryOptions(),
+		IdentityResolver:     postgres.UserIDFromContext,
+		EventLogStore:        executionLog,
+		UnknownOutcomePolicy: unknownOutcome,
 	})
 	if err != nil {
 		logger.Warn("Failed to create agent registry", zap.Error(err))
@@ -2492,7 +2510,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// over-coupled to subsystem wiring). tools.none additionally hides
 				// the other progressive-disclosure tools so the LLM only sees what
 				// the YAML explicitly declared.
-				for _, name := range builtinToolsToSuppress() {
+				for _, name := range agent.SuppressedFor(builtinToolsToSuppress(), cfg) {
 					agentOpts = append(agentOpts, agent.WithoutBuiltinTool(name))
 				}
 
@@ -2506,7 +2524,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// deployment. A nil chain leaves tool execution a pass-through.
 				agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 				agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-				agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+				agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithUnknownOutcomePolicy(unknownOutcome))
 
 				// Determine LLM provider for this agent
 				// If agent has specific LLM config, use it; otherwise use server default
@@ -3740,7 +3758,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			}
 
 			// Tool-surface gating — see builtinToolsToSuppress() for policy.
-			for _, name := range builtinToolsToSuppress() {
+			for _, name := range agent.SuppressedFor(builtinToolsToSuppress(), agentConfig) {
 				agentOpts = append(agentOpts, agent.WithoutBuiltinTool(name))
 			}
 
@@ -3754,7 +3772,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			// deployment. A nil chain leaves tool execution a pass-through.
 			agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 			agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-			agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+			agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithUnknownOutcomePolicy(unknownOutcome))
 
 			// The agent's own llm and role LLMs, resolved exactly as on the
 			// cold-start path. This used to rebuild every reloaded agent on the

@@ -729,6 +729,28 @@ func WithoutBuiltinTool(name string) Option {
 	}
 }
 
+// SuppressedFor is the server's tool-surface policy for one agent: the
+// suppressed builtins minus those the agent's YAML declares in
+// tools.builtin. tools.none promises "exactly what its YAML declared", so a
+// builtin an agent asks for by name (task_board, query_tool_result, recall,
+// ...) is surfaced even when the policy hides it from everyone else.
+func SuppressedFor(policy []string, cfg *loomv1.AgentConfig) []string {
+	if len(policy) == 0 {
+		return nil
+	}
+	declared := make(map[string]bool, len(cfg.GetTools().GetBuiltin()))
+	for _, name := range cfg.GetTools().GetBuiltin() {
+		declared[name] = true
+	}
+	out := make([]string, 0, len(policy))
+	for _, name := range policy {
+		if !declared[name] {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // isBuiltinToolSuppressed reports whether the named tool has been suppressed
 // via WithoutBuiltinTool. Read-only; safe under the agent's normal mutex
 // discipline because the suppression map is set at construction and not
@@ -871,6 +893,16 @@ func WithSkillTaskEmitter(e *skilltasks.Emitter) Option {
 func WithEventLog(store eventlog.EventLogStore) Option {
 	return func(a *Agent) {
 		a.eventLog = store
+	}
+}
+
+// WithUnknownOutcomePolicy sets what ResumeSession does with a call whose
+// outcome is unknown (intent recorded, no result). The default stops with an
+// ExecutionGap for an operator to resolve; UnknownOutcomeFail lets the turn go
+// on with a failed result that says the outcome is unknown.
+func WithUnknownOutcomePolicy(p UnknownOutcomePolicy) Option {
+	return func(a *Agent) {
+		a.unknownOutcome = p
 	}
 }
 
@@ -1515,7 +1547,8 @@ func (a *Agent) skillMenuPromptSupplement() string {
 // taskBoardPromptSupplement returns instructions for agents with task board enabled.
 // Returns empty string when task board is not available.
 func (a *Agent) taskBoardPromptSupplement() string {
-	if a.taskManager == nil || a.taskBoardConfig == nil || !a.taskBoardConfig.Enabled {
+	// Never describe a tool the model isn't offered (tools.minimal/none).
+	if a.taskManager == nil || a.taskBoardConfig == nil || !a.taskBoardConfig.Enabled || a.isBuiltinToolSuppressed("task_board") {
 		return ""
 	}
 	return `
@@ -1632,7 +1665,7 @@ func (a *Agent) checkAndRegisterLoadPatternTool() {
 // survives context compaction — the agent never forgets what it's working on.
 // Returns empty string if task board is not enabled, budget is 0, or no tasks exist.
 func (a *Agent) buildTaskContext(ctx context.Context) string {
-	if a.taskManager == nil || a.taskBoardConfig == nil || !a.taskBoardConfig.Enabled {
+	if a.taskManager == nil || a.taskBoardConfig == nil || !a.taskBoardConfig.Enabled || a.isBuiltinToolSuppressed("task_board") {
 		return ""
 	}
 
@@ -3226,6 +3259,22 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			"max_tool_executions": a.config.MaxToolExecutions,
 		})
 
+		// The model answered but its record did not land: the tool calls must
+		// not run. All three record-result sites end the turn through this one
+		// closure so the failure is NAMED the same way everywhere — the span
+		// event + warn a failed call gets, then the error that stops the turn.
+		stopOnRecordErr := func(recErr error) error {
+			span.AddEvent("turn.llm_result_record_failed", map[string]interface{}{
+				"turn":  turnCount,
+				"error": recErr.Error(),
+			})
+			zap.L().Warn("failed to record llm_call_result; ending the turn before its tool calls",
+				zap.String("session_id", session.ID),
+				zap.Int("step", thisStep),
+				zap.Error(recErr))
+			return recErr
+		}
+
 		// Build messages for LLM (will use segmented memory if configured).
 		messages := session.GetMessages()
 
@@ -3456,12 +3505,26 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			llmResp = &LLMResponse{Content: scripted, StopReason: "end_turn"}
 			providerCalled = false
 		} else {
-			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.currentLLM().Model()); intentErr != nil {
+			// The intent is stamped with the turn it answers — the Turn of the
+			// opening user message captured at the Chat-entry persist site and
+			// carried on the concrete agentContext. The replay gate compares
+			// it against the session's tail, so a response recorded for one
+			// turn is never replayed as the answer to a later one. Asserting
+			// rather than widening the public Context contract.
+			turnAnswered := int64(0)
+			if tc, ok := ctx.(taskTurnContext); ok {
+				turnAnswered = tc.TurnIndex()
+			}
+			if intentErr := a.recordLLMIntent(ctx, session.ID, thisStep, len(messages), a.currentLLM().Model(), turnAnswered, foldPending); intentErr != nil {
 				return nil, fmt.Errorf("recording LLM call intent: %w", intentErr)
 			}
 			llmResp, err = sendChat(tools)
 			if err == nil {
-				a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+				if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
+					// The model answered but its record did not land: the tool
+					// calls must not run.
+					return nil, stopOnRecordErr(recErr)
+				}
 			}
 		}
 		if err != nil && errors.Is(err, llm.ErrContextTooLong) {
@@ -3511,7 +3574,11 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 					// the result.
 					llmResp, err = sendChat(tools)
 					if err == nil {
-						a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+						if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
+							// The model answered but its record did not land: the tool
+							// calls must not run.
+							return nil, stopOnRecordErr(recErr)
+						}
 					}
 				}
 				// Still refused, and the step in flight has results: they are
@@ -3532,7 +3599,9 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 							messages = session.GetMessages()
 							llmResp, err = sendChat(tools)
 							if err == nil {
-								a.recordLLMResult(ctx, session.ID, thisStep, llmResp)
+								if recErr := a.recordLLMResult(ctx, session.ID, thisStep, llmResp); recErr != nil {
+									return nil, stopOnRecordErr(recErr)
+								}
 							}
 						}
 					}
@@ -3667,6 +3736,16 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 						})
 						span.RecordError(err)
 
+						// The response was recorded, but its truncated calls are
+						// refused here and the assistant message is never
+						// appended: drop the recorded step, so a resume cannot
+						// replay a batch the breaker refused to run. Every other
+						// exit between recordLLMResult and the append leaves
+						// nothing replayable — they run only when the send
+						// itself failed, so the log holds an intent without a
+						// result, which is never a replay candidate.
+						a.pruneStepIfResolved(ctx, session.ID, thisStep, true)
+
 						// The output-token CB error propagates on the existing
 						// recoverable channel WITHOUT touching context — a CB
 						// trip is not a context decision (blueprint A5).
@@ -3793,6 +3872,14 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 						span.AddEvent("fold.disarmed", map[string]interface{}{"turn": turnCount, "failed_rounds": foldRoundsFailed})
 					}
 				}
+				// The discarded reply is dead: it was never appended and its tool
+				// calls never ran, so the step must not stay replayable — a resume
+				// would run calls the turn never ran. Nothing needs a durability
+				// check here (the reply was consumed by design, no tool rows
+				// exist), so the rowsDurable argument is the same `true` the
+				// text-only step below passes; pruneStepIfResolved still verifies
+				// the step's intents are paired before deleting anything.
+				a.pruneStepIfResolved(ctx, session.ID, thisStep, true)
 				continue
 			}
 		} else {
