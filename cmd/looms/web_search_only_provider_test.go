@@ -26,6 +26,36 @@ import (
 
 // tools.web_search.only_provider reaches the tool, trimmed and lower-cased;
 // unset, the variable is left as it was.
+func TestExportConfigToEnv_WebSearchDefaultProvider(t *testing.T) {
+	t.Setenv(builtin.WebSearchDefaultProviderEnv, "")
+
+	cfg := &Config{}
+	exportConfigToEnv(cfg)
+	assert.Empty(t, os.Getenv(builtin.WebSearchDefaultProviderEnv), "unset config exports nothing")
+
+	cfg.Tools.WebSearch.DefaultProvider = "  Keenable "
+	exportConfigToEnv(cfg)
+	assert.Equal(t, "keenable", os.Getenv(builtin.WebSearchDefaultProviderEnv))
+}
+
+func TestValidate_WebSearchDefaultProvider(t *testing.T) {
+	cfg := func(def string) *Config {
+		c := &Config{
+			Server:  ServerConfig{Port: 60051},
+			LLM:     LLMConfig{Provider: "ollama", OllamaEndpoint: "http://localhost:11434", OllamaModel: "test"},
+			Storage: StorageBackendConfig{Backend: "sqlite", SQLite: SQLiteConfig{Path: "/tmp/test.db"}},
+		}
+		c.Tools.WebSearch.DefaultProvider = def
+		return c
+	}
+	for _, ok := range []string{"", "keenable", "tavily", " brave "} {
+		assert.NoError(t, cfg(ok).Validate(), ok)
+	}
+	err := cfg("notaprovider").Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "tools.web_search.default_provider")
+}
+
 func TestExportConfigToEnv_WebSearchOnlyProvider(t *testing.T) {
 	t.Setenv(builtin.WebSearchOnlyProviderEnv, "")
 

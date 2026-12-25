@@ -33,6 +33,7 @@ func TestMain(m *testing.M) {
 		"SERPAPI_KEY",
 		"SERPAPI_API_KEY",
 		WebSearchOnlyProviderEnv,
+		WebSearchDefaultProviderEnv,
 	} {
 		_ = os.Unsetenv(key)
 	}

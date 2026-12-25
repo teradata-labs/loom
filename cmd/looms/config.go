@@ -1984,6 +1984,10 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("tools.web_search.only_provider %q is not a web search provider (use one of: %s)",
 			p, strings.Join(builtin.WebSearchProviders, ", "))
 	}
+	if p := c.Tools.WebSearch.DefaultProvider; strings.TrimSpace(p) != "" && !builtin.IsWebSearchProvider(p) {
+		return fmt.Errorf("tools.web_search.default_provider %q is not a web search provider (use one of: %s)",
+			p, strings.Join(builtin.WebSearchProviders, ", "))
+	}
 
 	if err := c.Decision.endpoint().Validate(); err != nil {
 		return fmt.Errorf("%s: %w", decisionEndpointSources, err)

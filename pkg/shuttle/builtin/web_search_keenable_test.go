@@ -64,6 +64,30 @@ func TestWebSearchKeenable_ExplicitProvider(t *testing.T) {
 	}, data["results"])
 }
 
+// With both keys set, an explicit Keenable choice must not be rewritten to Tavily.
+func TestWebSearchKeenable_BothKeysExplicitProvider(t *testing.T) {
+	t.Setenv("KEENABLE_API_KEY", "kn-test")
+	t.Setenv("TAVILY_API_KEY", "tvly-test")
+	tavilyCalled := false
+	tavilyServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		tavilyCalled = true
+	}))
+	t.Cleanup(tavilyServer.Close)
+	tool := newMockedKeenableTool(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "kn-test", r.Header.Get("X-API-Key"))
+		_, _ = w.Write([]byte(`{"results":[{"title":"Keenable","url":"https://example.com/k"}]}`))
+	})
+	tool.tavilyEndpoint = tavilyServer.URL
+
+	res, err := tool.Execute(context.Background(), map[string]interface{}{
+		"query": "go", "provider": "keenable",
+	})
+	require.NoError(t, err)
+	require.True(t, res.Success, "%+v", res.Error)
+	assert.False(t, tavilyCalled, "Tavily must not run when the model chose Keenable")
+	assert.Equal(t, "keenable", res.Data.(map[string]interface{})["provider"])
+}
+
 func TestWebSearchKeenable_KeyDoesNotOverrideModelProvider(t *testing.T) {
 	t.Setenv("KEENABLE_API_KEY", "kn-test")
 	t.Setenv("TAVILY_API_KEY", "tvly-test")
@@ -103,6 +127,18 @@ func TestWebSearchKeenable_TavilyStaysDefaultWithoutKeenable(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, res.Success, "%+v", res.Error)
 	assert.Equal(t, "tavily", res.Data.(map[string]interface{})["provider"])
+}
+
+func TestWebSearchDefaultProvider_FromEnv(t *testing.T) {
+	t.Setenv(WebSearchDefaultProviderEnv, "keenable")
+	t.Setenv("KEENABLE_API_KEY", "kn-test")
+	tool := newMockedKeenableTool(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[{"title":"Default","url":"https://example.com/d"}]}`))
+	})
+	res, err := tool.Execute(context.Background(), map[string]interface{}{"query": "go"})
+	require.NoError(t, err)
+	require.True(t, res.Success, "%+v", res.Error)
+	assert.Equal(t, "keenable", res.Data.(map[string]interface{})["provider"])
 }
 
 func TestWebSearchKeenable_Failures(t *testing.T) {

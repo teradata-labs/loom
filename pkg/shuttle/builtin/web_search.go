@@ -122,6 +122,10 @@ func (t *WebSearchTool) InputSchema() *shuttle.JSONSchema {
 // set (looms exports tools.web_search.only_provider into it).
 const WebSearchOnlyProviderEnv = "LOOM_WEB_SEARCH_ONLY_PROVIDER"
 
+// WebSearchDefaultProviderEnv is the default provider when the model omits
+// provider (looms exports tools.web_search.default_provider into it).
+const WebSearchDefaultProviderEnv = "LOOM_WEB_SEARCH_DEFAULT_PROVIDER"
+
 // WebSearchProviders are the providers web_search can search with.
 var WebSearchProviders = []string{"keenable", "brave", "tavily", "serpapi", "duckduckgo"}
 
@@ -164,8 +168,11 @@ func (t *WebSearchTool) Execute(ctx context.Context, params map[string]interface
 	}
 
 	provider := "tavily"
-	if p, ok := params["provider"].(string); ok {
-		provider = strings.ToLower(p)
+	if dp := strings.ToLower(strings.TrimSpace(os.Getenv(WebSearchDefaultProviderEnv))); dp != "" && IsWebSearchProvider(dp) {
+		provider = dp
+	}
+	if p, ok := params["provider"].(string); ok && strings.TrimSpace(p) != "" {
+		provider = strings.ToLower(strings.TrimSpace(p))
 	}
 
 	apiKey, _ := params["api_key"].(string)
@@ -179,8 +186,8 @@ func (t *WebSearchTool) Execute(ctx context.Context, params map[string]interface
 	}
 
 	// FORCE TAVILY if API key is available (override LLM's provider choice),
-	// unless the host named the one provider to use.
-	if only == "" && provider != "tavily" && os.Getenv("TAVILY_API_KEY") != "" {
+	// unless the host named the one provider to use or the model chose Keenable.
+	if only == "" && provider != "tavily" && provider != "keenable" && os.Getenv("TAVILY_API_KEY") != "" {
 		provider = "tavily"
 	}
 

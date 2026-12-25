@@ -947,12 +947,23 @@ export OTEL_SERVICE_NAME=my-agent
 ### LOOM_WEB_SEARCH_ONLY_PROVIDER
 **Used in:** `pkg/shuttle/builtin/web_search.go`
 
-The one provider `web_search` may use: `keenable`, `brave`, `tavily`, `serpapi` or `duckduckgo`. When set, the `provider` and `api_key` the model passes are ignored, a Keenable or Tavily key does not switch the search to that provider, and a missing key suggests no other provider, so search words go only to the company named. An unknown name is refused (`INVALID_PROVIDER`). `looms serve` sets it from the config key `tools.web_search.only_provider`; a library embedding sets the variable itself. Unset (the default): the provider choice works as before.
+The one provider `web_search` may use: `keenable`, `brave`, `tavily`, `serpapi` or `duckduckgo`. When set, the `provider` and `api_key` the model passes are ignored, API keys for other providers do not switch away from the pinned provider, and a missing key suggests no other provider, so search words go only to the company named. An unknown name is refused (`INVALID_PROVIDER`). `looms serve` sets it from the config key `tools.web_search.only_provider`; a library embedding sets the variable itself. Unset (the default): the model may pass `provider`, or omit it to use `tools.web_search.default_provider` (see `LOOM_WEB_SEARCH_DEFAULT_PROVIDER`; otherwise `tavily`). Setting `KEENABLE_API_KEY` alone does not select Keenable. With `TAVILY_API_KEY` set and no `only_provider`, non-Tavily provider choices are switched to Tavily except an explicit `provider: keenable`.
 
 ```yaml
 tools:
   web_search:
     only_provider: brave
+```
+
+### LOOM_WEB_SEARCH_DEFAULT_PROVIDER
+**Used in:** `pkg/shuttle/builtin/web_search.go`
+
+Default provider when the model omits `provider`. `looms serve` sets it from `tools.web_search.default_provider` (default in config: `tavily`). A library embedding sets the variable itself.
+
+```yaml
+tools:
+  web_search:
+    default_provider: keenable  # keenable, tavily, brave, serpapi, duckduckgo
 ```
 
 ### KEENABLE_API_KEY
@@ -972,7 +983,7 @@ looms config set-key keenable_api_key
 ### TAVILY_API_KEY
 **Used in:** `pkg/shuttle/builtin/web_search.go`
 
-Tavily AI Search API key (1000 searches/month free tier).
+Tavily AI Search API key (1000 searches/month free tier). When set and `LOOM_WEB_SEARCH_ONLY_PROVIDER` is unset, the tool switches non-Tavily provider choices to Tavily, except an explicit `provider: keenable`.
 
 ```bash
 export TAVILY_API_KEY=tvly-...
