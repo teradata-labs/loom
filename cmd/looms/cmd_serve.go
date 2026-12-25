@@ -1518,6 +1518,10 @@ func skipAgentForUnbuildableLLM(logger *zap.Logger, agentName, role string, llmC
 // so that builtin tools can access them without requiring explicit parameters.
 func exportConfigToEnv(cfg *Config) {
 	// Export web search API keys if configured
+	if cfg.Tools.WebSearch.KeenableAPIKey != "" {
+		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
+		_ = os.Setenv("KEENABLE_API_KEY", cfg.Tools.WebSearch.KeenableAPIKey)
+	}
 	if cfg.Tools.WebSearch.BraveAPIKey != "" {
 		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
 		_ = os.Setenv("BRAVE_API_KEY", cfg.Tools.WebSearch.BraveAPIKey)
@@ -1533,6 +1537,10 @@ func exportConfigToEnv(cfg *Config) {
 	if p := strings.ToLower(strings.TrimSpace(cfg.Tools.WebSearch.OnlyProvider)); p != "" {
 		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
 		_ = os.Setenv(builtin.WebSearchOnlyProviderEnv, p)
+	}
+	if p := strings.ToLower(strings.TrimSpace(cfg.Tools.WebSearch.DefaultProvider)); p != "" && builtin.IsWebSearchProvider(p) {
+		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
+		_ = os.Setenv(builtin.WebSearchDefaultProviderEnv, p)
 	}
 	// Safe mode for the file tools. Only set when asked: the env var is also
 	// the direct switch for a library embedding, and writing "false" here

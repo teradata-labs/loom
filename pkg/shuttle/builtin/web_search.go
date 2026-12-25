@@ -21,6 +21,7 @@ import (
 
 // Default web search API endpoints (can be overridden via environment variables)
 const (
+	DefaultKeenableEndpoint   = "https://api.keenable.ai/v1/search"
 	DefaultBraveEndpoint      = "https://api.search.brave.com/res/v1/web/search"
 	DefaultTavilyEndpoint     = "https://api.tavily.com/search"
 	DefaultSerpAPIEndpoint    = "https://serpapi.com/search"
@@ -29,10 +30,11 @@ const (
 )
 
 // WebSearchTool provides web search capabilities via multiple providers.
-// Supports: Brave Search, Tavily, SerpAPI, and DuckDuckGo.
+// Supports: Keenable, Brave Search, Tavily, SerpAPI, and DuckDuckGo.
 // Apple-style: It just works with sensible defaults.
 //
 // Endpoints can be configured via environment variables:
+//   - LOOM_WEB_SEARCH_KEENABLE_ENDPOINT
 //   - LOOM_WEB_SEARCH_BRAVE_ENDPOINT
 //   - LOOM_WEB_SEARCH_TAVILY_ENDPOINT
 //   - LOOM_WEB_SEARCH_SERPAPI_ENDPOINT
@@ -40,6 +42,7 @@ const (
 //   - LOOM_WEB_SEARCH_TIMEOUT_SECONDS
 type WebSearchTool struct {
 	client             *http.Client
+	keenableEndpoint   string
 	braveEndpoint      string
 	tavilyEndpoint     string
 	serpAPIEndpoint    string
@@ -65,6 +68,7 @@ func NewWebSearchTool() *WebSearchTool {
 				IdleConnTimeout:     90 * time.Second,
 			},
 		},
+		keenableEndpoint:   getEnvOrDefault("LOOM_WEB_SEARCH_KEENABLE_ENDPOINT", DefaultKeenableEndpoint),
 		braveEndpoint:      getEnvOrDefault("LOOM_WEB_SEARCH_BRAVE_ENDPOINT", DefaultBraveEndpoint),
 		tavilyEndpoint:     getEnvOrDefault("LOOM_WEB_SEARCH_TAVILY_ENDPOINT", DefaultTavilyEndpoint),
 		serpAPIEndpoint:    getEnvOrDefault("LOOM_WEB_SEARCH_SERPAPI_ENDPOINT", DefaultSerpAPIEndpoint),
@@ -90,7 +94,7 @@ func (t *WebSearchTool) Name() string {
 func (t *WebSearchTool) Description() string {
 	return `Search the web for current information beyond the model's training cutoff.
 Returns results with titles, URLs, and snippets.
-Providers: tavily (default), brave, serpapi, duckduckgo.`
+Providers: keenable, tavily (default), brave, serpapi, duckduckgo.`
 }
 
 func (t *WebSearchTool) InputSchema() *shuttle.JSONSchema {
@@ -98,8 +102,8 @@ func (t *WebSearchTool) InputSchema() *shuttle.JSONSchema {
 		"Parameters for web search",
 		map[string]*shuttle.JSONSchema{
 			"query": shuttle.NewStringSchema("The search query (required)"),
-			"provider": shuttle.NewStringSchema("Search provider to use (default: tavily)").
-				WithEnum("tavily", "brave", "serpapi", "duckduckgo").
+			"provider": shuttle.NewStringSchema("Search provider (default: tavily)").
+				WithEnum("keenable", "tavily", "brave", "serpapi", "duckduckgo").
 				WithDefault("tavily"),
 			"api_key": shuttle.NewStringSchema("API key for the provider (not needed for duckduckgo)"),
 			"max_results": shuttle.NewNumberSchema("Maximum number of results to return (default: 10)").
@@ -118,8 +122,12 @@ func (t *WebSearchTool) InputSchema() *shuttle.JSONSchema {
 // set (looms exports tools.web_search.only_provider into it).
 const WebSearchOnlyProviderEnv = "LOOM_WEB_SEARCH_ONLY_PROVIDER"
 
+// WebSearchDefaultProviderEnv is the default provider when the model omits
+// provider (looms exports tools.web_search.default_provider into it).
+const WebSearchDefaultProviderEnv = "LOOM_WEB_SEARCH_DEFAULT_PROVIDER"
+
 // WebSearchProviders are the providers web_search can search with.
-var WebSearchProviders = []string{"brave", "tavily", "serpapi", "duckduckgo"}
+var WebSearchProviders = []string{"keenable", "brave", "tavily", "serpapi", "duckduckgo"}
 
 // IsWebSearchProvider reports whether name (trimmed, any case) is one of
 // WebSearchProviders.
@@ -160,8 +168,11 @@ func (t *WebSearchTool) Execute(ctx context.Context, params map[string]interface
 	}
 
 	provider := "tavily"
-	if p, ok := params["provider"].(string); ok {
-		provider = strings.ToLower(p)
+	if dp := strings.ToLower(strings.TrimSpace(os.Getenv(WebSearchDefaultProviderEnv))); dp != "" && IsWebSearchProvider(dp) {
+		provider = dp
+	}
+	if p, ok := params["provider"].(string); ok && strings.TrimSpace(p) != "" {
+		provider = strings.ToLower(strings.TrimSpace(p))
 	}
 
 	apiKey, _ := params["api_key"].(string)
@@ -175,14 +186,16 @@ func (t *WebSearchTool) Execute(ctx context.Context, params map[string]interface
 	}
 
 	// FORCE TAVILY if API key is available (override LLM's provider choice),
-	// unless the host named the one provider to use.
-	if only == "" && provider != "tavily" && os.Getenv("TAVILY_API_KEY") != "" {
+	// unless the host named the one provider to use or the model chose Keenable.
+	if only == "" && provider != "tavily" && provider != "keenable" && os.Getenv("TAVILY_API_KEY") != "" {
 		provider = "tavily"
 	}
 
 	// If no API key provided in params, check environment variables
 	if apiKey == "" {
 		switch provider {
+		case "keenable":
+			apiKey = os.Getenv("KEENABLE_API_KEY")
 		case "brave":
 			// Try both BRAVE_API_KEY and BRAVE_SEARCH_API_KEY
 			if key := os.Getenv("BRAVE_API_KEY"); key != "" {
@@ -218,9 +231,11 @@ func (t *WebSearchTool) Execute(ctx context.Context, params map[string]interface
 	}
 
 	// Validate API key for providers that require it
-	if (provider == "brave" || provider == "tavily" || provider == "serpapi") && apiKey == "" {
+	if (provider == "keenable" || provider == "brave" || provider == "tavily" || provider == "serpapi") && apiKey == "" {
 		var envVarName string
 		switch provider {
+		case "keenable":
+			envVarName = "KEENABLE_API_KEY"
 		case "brave":
 			envVarName = "BRAVE_API_KEY or BRAVE_SEARCH_API_KEY"
 		case "tavily":
@@ -244,6 +259,8 @@ func (t *WebSearchTool) Execute(ctx context.Context, params map[string]interface
 	var err error
 
 	switch provider {
+	case "keenable":
+		results, err = t.searchKeenable(ctx, query, apiKey, maxResults)
 	case "brave":
 		results, err = t.searchBrave(ctx, query, apiKey, maxResults, searchLang, safeSearch)
 	case "tavily":
@@ -316,6 +333,66 @@ type SearchResult struct {
 	Content     string  `json:"content,omitempty"`      // Full content if available
 	PublishedAt string  `json:"published_at,omitempty"` // Publication date if available
 	Score       float64 `json:"score,omitempty"`        // Relevance score if available
+}
+
+// searchKeenable searches using the Keenable Search API. It has no language or
+// safe search setting, so those parameters don't apply.
+// Docs: https://docs.keenable.ai/api-reference/search
+func (t *WebSearchTool) searchKeenable(ctx context.Context, query, apiKey string, maxResults int) ([]SearchResult, error) {
+	bodyBytes, err := json.Marshal(map[string]interface{}{
+		"query":              query,
+		"mode":               "realtime",
+		"max_results":        min(max(maxResults, 1), 50), // the API's range
+		"snippet_max_length": 1000,
+		"disable_cards":      true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", t.keenableEndpoint, strings.NewReader(string(bodyBytes)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", apiKey)
+
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
+	}
+
+	var keenableResp struct {
+		Results []struct {
+			Title       string `json:"title"`
+			URL         string `json:"url"`
+			Snippet     string `json:"snippet"`
+			PublishedAt string `json:"published_at"`
+		} `json:"results"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&keenableResp); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+	if keenableResp.Results == nil {
+		return nil, fmt.Errorf("failed to parse response: no results array")
+	}
+
+	results := make([]SearchResult, 0, len(keenableResp.Results))
+	for _, r := range keenableResp.Results {
+		results = append(results, SearchResult{
+			Title:       r.Title,
+			URL:         r.URL,
+			Snippet:     r.Snippet,
+			PublishedAt: r.PublishedAt,
+		})
+	}
+	return results, nil
 }
 
 // searchBrave searches using Brave Search API.

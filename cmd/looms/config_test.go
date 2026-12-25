@@ -775,6 +775,7 @@ func TestEnvVar_LLMSecrets_NoYAMLKey(t *testing.T) {
 		{"LOOM_LLM_BEDROCK_PROFILE", func(c *Config) string { return c.LLM.BedrockProfile }},
 		{"LOOM_LLM_LITELLM_ENDPOINT", func(c *Config) string { return c.LLM.LiteLLMEndpoint }},
 		{"LOOM_LLM_LITELLM_MODEL", func(c *Config) string { return c.LLM.LiteLLMModel }},
+		{"LOOM_TOOLS_WEB_SEARCH_KEENABLE_API_KEY", func(c *Config) string { return c.Tools.WebSearch.KeenableAPIKey }},
 		{"LOOM_TOOLS_WEB_SEARCH_BRAVE_API_KEY", func(c *Config) string { return c.Tools.WebSearch.BraveAPIKey }},
 		{"LOOM_TOOLS_WEB_SEARCH_TAVILY_API_KEY", func(c *Config) string { return c.Tools.WebSearch.TavilyAPIKey }},
 		{"LOOM_TOOLS_WEB_SEARCH_SERPAPI_KEY", func(c *Config) string { return c.Tools.WebSearch.SerpAPIKey }},
@@ -812,7 +813,7 @@ func TestEnvOnlyKeys_UnsetStayEmpty(t *testing.T) {
 		"LOOM_LLM_BEDROCK_BEARER_TOKEN", "LOOM_LLM_BEDROCK_PROFILE",
 		"LOOM_LLM_LITELLM_ENDPOINT", "LOOM_LLM_LITELLM_MODEL", "LOOM_LLM_LITELLM_EXTRA_HEADERS",
 		"LOOM_TOOLS_WEB_SEARCH_BRAVE_API_KEY", "LOOM_TOOLS_WEB_SEARCH_TAVILY_API_KEY",
-		"LOOM_TOOLS_WEB_SEARCH_SERPAPI_KEY",
+		"LOOM_TOOLS_WEB_SEARCH_SERPAPI_KEY", "LOOM_TOOLS_WEB_SEARCH_KEENABLE_API_KEY",
 	} {
 		t.Setenv(env, "")
 		require.NoError(t, os.Unsetenv(env))

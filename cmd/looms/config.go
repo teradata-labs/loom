@@ -956,6 +956,9 @@ type ToolPermissionsConfig struct {
 
 // WebSearchConfig holds web search API keys.
 type WebSearchConfig struct {
+	// KeenableAPIKey for Keenable Search API (from CLI/env/keyring only)
+	KeenableAPIKey string `mapstructure:"keenable_api_key"`
+
 	// BraveAPIKey for Brave Search API (from CLI/env/keyring only)
 	BraveAPIKey string `mapstructure:"brave_api_key"`
 
@@ -1585,6 +1588,7 @@ func setDefaults() {
 	// Web search credentials (env/keyring only), registered so AutomaticEnv
 	// binds LOOM_TOOLS_WEB_SEARCH_*_KEY on Unmarshal. The keyring fallback
 	// tests != "", so an empty default leaves it unchanged.
+	viper.SetDefault("tools.web_search.keenable_api_key", "")
 	viper.SetDefault("tools.web_search.brave_api_key", "")
 	viper.SetDefault("tools.web_search.tavily_api_key", "")
 	viper.SetDefault("tools.web_search.serpapi_key", "")
@@ -1754,6 +1758,11 @@ func GetSecretMappings() []SecretMapping {
 			IsSet:      func(c *Config) bool { return c.LLM.HuggingFaceToken != "" },
 		},
 		// Web search tool API keys
+		{
+			KeyringKey: "keenable_api_key",
+			Setter:     func(c *Config, val string) { c.Tools.WebSearch.KeenableAPIKey = val },
+			IsSet:      func(c *Config) bool { return c.Tools.WebSearch.KeenableAPIKey != "" },
+		},
 		{
 			KeyringKey: "brave_search_api_key",
 			Setter:     func(c *Config, val string) { c.Tools.WebSearch.BraveAPIKey = val },
@@ -1980,6 +1989,10 @@ func (c *Config) Validate() error {
 
 	if p := c.Tools.WebSearch.OnlyProvider; strings.TrimSpace(p) != "" && !builtin.IsWebSearchProvider(p) {
 		return fmt.Errorf("tools.web_search.only_provider %q is not a web search provider (use one of: %s)",
+			p, strings.Join(builtin.WebSearchProviders, ", "))
+	}
+	if p := c.Tools.WebSearch.DefaultProvider; strings.TrimSpace(p) != "" && !builtin.IsWebSearchProvider(p) {
+		return fmt.Errorf("tools.web_search.default_provider %q is not a web search provider (use one of: %s)",
 			p, strings.Join(builtin.WebSearchProviders, ", "))
 	}
 
@@ -2365,7 +2378,8 @@ observability:
 tools:
   # Web search tool configuration
   web_search:
-    default_provider: tavily  # tavily, brave, serpapi, duckduckgo
+    default_provider: tavily  # keenable, tavily, brave, serpapi, duckduckgo
+    # keenable_api_key: set via keyring (looms config set-key keenable_api_key)
     # tavily_api_key: set via keyring (looms config set-key tavily_api_key)
     # brave_api_key: set via keyring (looms config set-key brave_search_api_key)
     # serpapi_key: set via keyring (looms config set-key serpapi_key)
@@ -2458,6 +2472,7 @@ mcp:
 #   looms config set-key vercel_gateway_api_key
 #   looms config set-key hawk_api_key
 #   looms config set-key brave_search_api_key
+#   looms config set-key keenable_api_key
 #   looms config set-key tavily_api_key
 #   looms config set-key serpapi_key
 `

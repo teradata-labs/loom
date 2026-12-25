@@ -15,7 +15,7 @@ import (
 // TestMain isolates the builtin tool tests from the ambient environment.
 //
 // The web search tool reads provider API keys from environment variables and
-// force-selects Tavily whenever TAVILY_API_KEY is present (see web_search.go).
+// force-selects Tavily whenever its key is present (see web_search.go).
 // If a developer runs the suite with any of these keys exported, tests that
 // assert "no API key" behavior or pin a specific provider would silently change
 // outcome — for example TestWebSearchTool_DefaultProvider_NoAPIKey would attempt
@@ -26,12 +26,14 @@ func TestMain(m *testing.M) {
 	shelljail.Main()
 
 	for _, key := range []string{
+		"KEENABLE_API_KEY",
 		"TAVILY_API_KEY",
 		"BRAVE_API_KEY",
 		"BRAVE_SEARCH_API_KEY",
 		"SERPAPI_KEY",
 		"SERPAPI_API_KEY",
 		WebSearchOnlyProviderEnv,
+		WebSearchDefaultProviderEnv,
 	} {
 		_ = os.Unsetenv(key)
 	}

@@ -942,12 +942,12 @@ export OTEL_SERVICE_NAME=my-agent
 
 ## Web Search Tools
 
-`looms serve` also reads the web-search keys from `LOOM_TOOLS_WEB_SEARCH_BRAVE_API_KEY`, `LOOM_TOOLS_WEB_SEARCH_TAVILY_API_KEY` and `LOOM_TOOLS_WEB_SEARCH_SERPAPI_KEY` (config keys `tools.web_search.brave_api_key`, `tools.web_search.tavily_api_key`, `tools.web_search.serpapi_key`; keyring keys `brave_search_api_key`, `tavily_api_key`, `serpapi_key`). The same precedence applies: an exported variable wins over the keyring. When one of them is set, `looms serve` exports it to the tool as `BRAVE_API_KEY`, `TAVILY_API_KEY` or `SERPAPI_KEY`, replacing any value already in that variable.
+`looms serve` also reads the web-search keys from `LOOM_TOOLS_WEB_SEARCH_KEENABLE_API_KEY`, `LOOM_TOOLS_WEB_SEARCH_BRAVE_API_KEY`, `LOOM_TOOLS_WEB_SEARCH_TAVILY_API_KEY` and `LOOM_TOOLS_WEB_SEARCH_SERPAPI_KEY` (config keys `tools.web_search.keenable_api_key`, `tools.web_search.brave_api_key`, `tools.web_search.tavily_api_key`, `tools.web_search.serpapi_key`; keyring keys `keenable_api_key`, `brave_search_api_key`, `tavily_api_key`, `serpapi_key`). The same precedence applies: an exported variable wins over the keyring. When one of them is set, `looms serve` exports it to the tool as `KEENABLE_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY` or `SERPAPI_KEY`, replacing any value already in that variable.
 
 ### LOOM_WEB_SEARCH_ONLY_PROVIDER
 **Used in:** `pkg/shuttle/builtin/web_search.go`
 
-The one provider `web_search` may use: `brave`, `tavily`, `serpapi` or `duckduckgo`. When set, the `provider` and `api_key` the model passes are ignored, a Tavily key does not switch the search to Tavily, and a missing key suggests no other provider, so search words go only to the company named. An unknown name is refused (`INVALID_PROVIDER`). `looms serve` sets it from the config key `tools.web_search.only_provider`; a library embedding sets the variable itself. Unset (the default): the provider choice works as before.
+The one provider `web_search` may use: `keenable`, `brave`, `tavily`, `serpapi` or `duckduckgo`. When set, the `provider` and `api_key` the model passes are ignored, API keys for other providers do not switch away from the pinned provider, and a missing key suggests no other provider, so search words go only to the company named. An unknown name is refused (`INVALID_PROVIDER`). `looms serve` sets it from the config key `tools.web_search.only_provider`; a library embedding sets the variable itself. Unset (the default): the model may pass `provider`, or omit it to use `tools.web_search.default_provider` (see `LOOM_WEB_SEARCH_DEFAULT_PROVIDER`; otherwise `tavily`). Setting `KEENABLE_API_KEY` alone does not select Keenable. With `TAVILY_API_KEY` set and no `only_provider`, non-Tavily provider choices are switched to Tavily except an explicit `provider: keenable`.
 
 ```yaml
 tools:
@@ -955,10 +955,35 @@ tools:
     only_provider: brave
 ```
 
+### LOOM_WEB_SEARCH_DEFAULT_PROVIDER
+**Used in:** `pkg/shuttle/builtin/web_search.go`
+
+Default provider when the model omits `provider`. `looms serve` sets it from `tools.web_search.default_provider` (default in config: `tavily`). A library embedding sets the variable itself.
+
+```yaml
+tools:
+  web_search:
+    default_provider: keenable  # keenable, tavily, brave, serpapi, duckduckgo
+```
+
+### KEENABLE_API_KEY
+**Used in:** `pkg/shuttle/builtin/web_search.go`
+
+Keenable Search API key (100,000 requests/month free tier). Use with `provider: keenable`, or set `LOOM_WEB_SEARCH_ONLY_PROVIDER=keenable` to pin Keenable as the only provider.
+
+```bash
+export KEENABLE_API_KEY=...
+```
+
+**Alternative:** Store in keyring:
+```bash
+looms config set-key keenable_api_key
+```
+
 ### TAVILY_API_KEY
 **Used in:** `pkg/shuttle/builtin/web_search.go`
 
-Tavily AI Search API key (1000 searches/month free tier).
+Tavily AI Search API key (1000 searches/month free tier). When set and `LOOM_WEB_SEARCH_ONLY_PROVIDER` is unset, the tool switches non-Tavily provider choices to Tavily, except an explicit `provider: keenable`.
 
 ```bash
 export TAVILY_API_KEY=tvly-...
@@ -1016,6 +1041,12 @@ HTTP timeout for web search requests (in seconds).
 ```bash
 export LOOM_WEB_SEARCH_TIMEOUT_SECONDS=60
 ```
+
+### LOOM_WEB_SEARCH_KEENABLE_ENDPOINT
+**Default:** `https://api.keenable.ai/v1/search`
+**Used in:** `pkg/shuttle/builtin/web_search.go`
+
+Custom Keenable Search API endpoint.
 
 ### LOOM_WEB_SEARCH_BRAVE_ENDPOINT
 **Default:** `https://api.search.brave.com/res/v1/web/search`
