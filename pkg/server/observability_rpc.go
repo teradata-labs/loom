@@ -55,6 +55,7 @@ type traceStore struct {
 	mu     sync.RWMutex
 	traces map[string]*storedTrace // trace ID -> stored trace
 	maxAge time.Duration           // Maximum age before traces are evicted
+	now    func() time.Time        // Clock, replaced in tests
 }
 
 // storedTrace holds all spans associated with a single trace ID.
@@ -70,6 +71,7 @@ func newTraceStore(maxAge time.Duration) *traceStore {
 	return &traceStore{
 		traces: make(map[string]*storedTrace),
 		maxAge: maxAge,
+		now:    time.Now,
 	}
 }
 
@@ -88,7 +90,7 @@ func (ts *traceStore) AddSpan(span *observability.Span) {
 		trace = &storedTrace{
 			ID:        span.TraceID,
 			SessionID: sessionID,
-			CreatedAt: time.Now(),
+			CreatedAt: ts.now(),
 		}
 		ts.traces[span.TraceID] = trace
 	}
@@ -108,7 +110,7 @@ func (ts *traceStore) EvictExpired() int {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
-	cutoff := time.Now().Add(-ts.maxAge)
+	cutoff := ts.now().Add(-ts.maxAge)
 	evicted := 0
 	for id, trace := range ts.traces {
 		if trace.CreatedAt.Before(cutoff) {
@@ -117,6 +119,34 @@ func (ts *traceStore) EvictExpired() int {
 		}
 	}
 	return evicted
+}
+
+// StartTraceEviction starts a background goroutine that evicts expired traces
+// from the local trace store every interval until ctx is cancelled. Without it
+// the store keeps every trace until the process exits.
+func (s *MultiAgentServer) StartTraceEviction(ctx context.Context, interval time.Duration) {
+	s.goWorker("trace-eviction", func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				// SetTraceStore may have replaced the store since the last tick.
+				s.mu.RLock()
+				store := s.traceStoreLocal
+				s.mu.RUnlock()
+				if store == nil {
+					continue
+				}
+				if evicted := store.EvictExpired(); evicted > 0 && s.logger != nil {
+					s.logger.Debug("Evicted expired traces", zap.Int("count", evicted))
+				}
+			}
+		}
+	})
 }
 
 // SetPendingPermissions initializes the pending permissions map if needed.
