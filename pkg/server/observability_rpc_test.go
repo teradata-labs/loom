@@ -17,6 +17,7 @@ import (
 	"context"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -561,6 +562,39 @@ func TestTraceStore_EvictExpired(t *testing.T) {
 
 	stored := store.GetTrace("old-trace")
 	assert.Nil(t, stored, "expired trace should be evicted")
+}
+
+func TestStartTraceEviction(t *testing.T) {
+	server := NewMultiAgentServer(nil, nil)
+	store := server.traceStoreLocal
+	created := time.Now()
+	var elapsed atomic.Int64
+	store.now = func() time.Time { return created.Add(time.Duration(elapsed.Load())) }
+
+	add := func(traceID string) {
+		server.RecordTraceSpan(&observability.Span{TraceID: traceID, SpanID: "span"})
+	}
+	add("old-trace")
+	elapsed.Store(int64(40 * time.Minute))
+	add("recent-trace")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.StartTraceEviction(ctx, time.Millisecond)
+
+	// The store keeps traces for an hour.
+	time.Sleep(20 * time.Millisecond)
+	assert.NotNil(t, store.GetTrace("old-trace"))
+
+	elapsed.Store(int64(61 * time.Minute))
+	require.Eventually(t, func() bool { return store.GetTrace("old-trace") == nil }, 5*time.Second, time.Millisecond)
+	assert.NotNil(t, store.GetTrace("recent-trace"))
+
+	// The worker ends with its context.
+	cancel()
+	stopCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	require.NoError(t, server.ShutdownBackgroundWorkers(stopCtx))
 }
 
 func TestTraceStore_EvictExpired_KeepRecent(t *testing.T) {

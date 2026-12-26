@@ -2599,8 +2599,9 @@ func (s *MultiAgentServer) goWorker(name string, fn func()) bool {
 // Cancellation covers the workflow worker contexts (message + broadcast) and
 // the spawned-agent contexts (monitor + loop); MCP re-indexers self-expire
 // within 10s. Contexts owned by the caller — the queue monitor's, from
-// StartMessageQueueMonitor — must be cancelled before calling, or the join
-// blocks on them until ctx expires. Admission stays closed afterwards: the
+// StartMessageQueueMonitor, and the trace eviction's, from StartTraceEviction —
+// must be cancelled before calling, or the join blocks on them until ctx
+// expires. Admission stays closed afterwards: the
 // server cannot start background workers again.
 func (s *MultiAgentServer) ShutdownBackgroundWorkers(ctx context.Context) error {
 	s.backgroundWorkerMu.Lock()

@@ -4124,6 +4124,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	defer cancelMonitor()
 	loomService.StartMessageQueueMonitor(monitorCtx)
 
+	// Evict traces kept for the GetTrace RPC once they are past their maximum age
+	loomService.StartTraceEviction(monitorCtx, 5*time.Minute)
+
 	// Handle graceful shutdown
 	go func() {
 		sigch := make(chan os.Signal, 1)
