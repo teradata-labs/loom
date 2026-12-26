@@ -594,6 +594,14 @@ func (s *Session) GetMessages() []Message {
 	return messages
 }
 
+// History returns a copy of the flat message list: every message added to the
+// session, also when SegmentedMem compiles a different context for the LLM.
+func (s *Session) History() []Message {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]Message(nil), s.Messages...)
+}
+
 // FindMessage returns the newest message, in the flat history, for which match
 // holds. The history is read under the session's lock.
 func (s *Session) FindMessage(match func(Message) bool) (Message, bool) {
