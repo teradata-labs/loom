@@ -190,21 +190,9 @@ jobs:
         run: go run ./cmd/generate-weaver
 
       - name: Pre-warm MCP filesystem server (npm cache)
-        # Several MCP tests in pkg/agent, pkg/mcp and pkg/mcp/manager start
-        # `npx -y @modelcontextprotocol/server-filesystem` under a start
-        # timeout. A cold npm download can exceed it on a slow-registry day
-        # ("initialize failed: context deadline exceeded"), a network failure
-        # unrelated to the code under test. Install the package once here so
-        # that `npx -y <package>` runs the global copy. `npm install -g`
-        # downloads and exits (no stdio server to hang on, unlike
-        # `npx ... --help`). It is retried for a slow registry and never fails
-        # the job: with the registry down, the tests behave as they did before
-        # this step existed.
-        # The conformance tests prepare with `npx --package`, which does not use
-        # the global copy: the next step serves them.
-        # The step is bounded, because with the registry unreachable the three
-        # attempts can take minutes. A step that runs out of time fails, so
-        # continue-on-error keeps it from failing the job.
+        # Agent dynamic-tool tests start the filesystem server through npx -y.
+        # A global install keeps the first download outside their startup deadline.
+        # MCP client, manager and conformance tests use the npx install below.
         timeout-minutes: 3
         continue-on-error: true
         run: |
@@ -215,14 +203,9 @@ jobs:
           done || true
 
       - name: Pre-warm the npx install of the MCP test servers
-        # The MCP conformance tests prepare their server with
-        # `npx --yes --package=<server> -- node -e ""`. That form installs the
-        # package into npx's own directory (`_npx/<hash>` in the npm cache); it
-        # does not use the global install of the step above. Test packages run
-        # in parallel, so the install was made while the other tests ran. Make
-        # it once here, with the same command, so the tests only find it.
-        # Retried for a slow registry; never fails the job, and bounded like
-        # the step above.
+        # The client, manager and conformance tests use npx --package to resolve
+        # the server entry before starting their protocol deadline. Populate
+        # that same npm cache before the test packages run in parallel.
         timeout-minutes: 3
         continue-on-error: true
         run: |
@@ -699,15 +682,8 @@ jobs:
         run: go run ./cmd/generate-weaver
 
       - name: Pre-warm MCP filesystem server (npm cache)
-        # Same reason as the Linux job: several MCP tests start
-        # `npx -y @modelcontextprotocol/server-*` under an init timeout, and a
-        # cold download on the Windows runner can exceed it ("initialize failed:
-        # context deadline exceeded"). Install the packages once so that
-        # `npx -y <package>` runs the global copy; never hard-fails the job.
-        # The conformance tests prepare with `npx --package`, which does not use
-        # the global copy: the next step serves them.
-        # Bounded as on Linux; the install takes 80 to 90 s on this runner when
-        # the registry answers.
+        # Warm the global install for agent tests that start the server through
+        # npx -y. The MCP tests resolve their Node entry from the npx install below.
         timeout-minutes: 5
         continue-on-error: true
         shell: bash
@@ -719,12 +695,8 @@ jobs:
           done || true
 
       - name: Pre-warm the npx install of the MCP test servers
-        # Same reason as the Linux job. On this runner the global install above
-        # takes over a minute, and the conformance tests' own preparation
-        # (`npx --yes --package=<server> -- node -e ""`, which installs into
-        # npx's own directory) ran past its 2 minute limit while the other
-        # test packages ran. Make that install once here, before the tests.
-        # Bounded as on Linux; it takes 60 to 90 s on this runner.
+        # The same npx cache serves the Node entry resolver on Windows. A cold
+        # install has taken 60 to 90 seconds on this runner.
         timeout-minutes: 5
         continue-on-error: true
         shell: bash
