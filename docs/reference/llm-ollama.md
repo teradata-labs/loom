@@ -469,6 +469,8 @@ Loom supports Ollama's native tool calling API (requires Ollama v0.12.3 or later
 - **functionary** - Specialized for function calling
 - **gemma4**, **gpt-oss** - Native tool calling
 
+**Tool call IDs.** Ollama v0.12.10 and later returns an `id` on each tool call; Loom keeps it and sends it back on the call and on its result (`tool_call_id`). Older Ollama returns no `id`. Loom then makes one for the call: `loomcall_` and 24 lowercase hex characters from `crypto/rand` (`llm.NewToolCallID`), so that the agent can tell two calls apart (the turn's results, the fold and a parked approval are keyed by the call ID). A made ID is never sent to Ollama: the request carries an empty `id` and no `tool_call_id` for such a call, as it did before, and the result names its tool in `tool_name`. Sessions stored before this change hold such calls with an empty ID; their results are still paired with the calls by position. Not verified against a live Ollama server.
+
 ### Tool Mode Configuration
 
 Configure how Loom handles tools with Ollama. Tool mode is set via the Go API (`ollama.Config.ToolMode`), not YAML config:

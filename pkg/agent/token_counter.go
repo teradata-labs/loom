@@ -281,6 +281,16 @@ func (tb *TokenBudget) Use(tokens int) bool {
 	return true
 }
 
+// SetLimits replaces the window and the output reservation and keeps the
+// usage. SegmentedMemory.adoptModel calls it when the agent's model changes
+// at runtime.
+func (tb *TokenBudget) SetLimits(maxTokens, reservedForOutput int) {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	tb.MaxTokens = maxTokens
+	tb.ReservedTokens = reservedForOutput
+}
+
 // Set records absolute token usage, overwriting any prior value. Unlike Use it
 // accepts counts above the available budget so usage can report the true load of
 // an over-window context (UsagePercentage then exceeds 100), which is what drives

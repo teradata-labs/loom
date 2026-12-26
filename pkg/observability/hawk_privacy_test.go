@@ -16,11 +16,77 @@
 package observability
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHawkExportCredentialKeysAndTokenCounters(t *testing.T) {
+	requests := make(chan hawkExportPayload, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload hawkExportPayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode Hawk payload: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requests <- payload
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	tracer, err := NewHawkTracer(HawkConfig{
+		Endpoint: server.URL,
+		Privacy:  PrivacyConfig{RedactCredentials: true},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tracer.Close() })
+
+	credentials := []string{"accessToken", "refreshToken", "SessionToken", "authToken", "XApiKey",
+		"oauth_token_value", "access_token_value", "tokenValue", "token_value"}
+	counters := []string{"maxTokens", "inputTokenCount", "max_tokens"}
+	// Counter names whose value is not a count. The exemption for a counter
+	// name used to look at the name alone; this test set the counters above
+	// to "opaque" and expected them to be exported.
+	counterSecrets := []string{"read_tokens", "write_tokens", "input_tokens", "token_count", "llm.tokens.input"}
+	_, span := tracer.StartSpan(context.Background(), "hawk.privacy")
+	event := make(map[string]interface{})
+	for _, key := range credentials {
+		span.SetAttribute(key, "opaque")
+		event[key] = "opaque"
+	}
+	for _, key := range counters {
+		span.SetAttribute(key, 4096)
+		event[key] = 4096
+	}
+	for _, key := range counterSecrets {
+		span.SetAttribute(key, "opaque")
+		event[key] = "opaque"
+	}
+	span.AddEvent("check", event)
+	tracer.EndSpan(span)
+	require.NoError(t, tracer.Flush(context.Background()))
+
+	payload := <-requests
+	require.Len(t, payload.Spans, 1)
+	require.Len(t, payload.Spans[0].Events, 1)
+	for _, attrs := range []map[string]interface{}{payload.Spans[0].Attributes, payload.Spans[0].Events[0].Attributes} {
+		for _, key := range credentials {
+			assert.NotContains(t, attrs, key)
+		}
+		for _, key := range counters {
+			assert.EqualValues(t, 4096, attrs[key], key)
+		}
+		for _, key := range counterSecrets {
+			assert.NotContains(t, attrs, key)
+		}
+	}
+}
 
 func TestHawkTracer_EmailRedaction(t *testing.T) {
 	tests := []struct {
@@ -322,6 +388,8 @@ func TestHawkTracer_CredentialKeyPatterns(t *testing.T) {
 		{"password in key", "user_password_hash", true},
 		{"secret in key", "database_secret_key", true},
 		{"token in key", "oauth_token_value", true},
+		{"token suffix in key", "oauth_token", true},
+		{"token value", "token_value", true},
 		{"api key pattern", "stripe_api_key", true},
 
 		// Should keep
@@ -329,6 +397,10 @@ func TestHawkTracer_CredentialKeyPatterns(t *testing.T) {
 		{"database", "database_name", false},
 		{"service", "service_url", false},
 		{"metadata", "request_metadata", false},
+		// A token counter is kept for a count and removed for anything
+		// else (see isCredentialPair).
+		{"token counter", "max_tokens", false},
+		{"token counter, not a count", "max_tokens", true},
 	}
 
 	for _, tt := range tests {
@@ -341,9 +413,13 @@ func TestHawkTracer_CredentialKeyPatterns(t *testing.T) {
 				},
 			}
 
+			var value interface{} = "some_value"
+			if tt.name == "token counter" {
+				value = 4096
+			}
 			span := &Span{
 				Attributes: map[string]interface{}{
-					tt.key: "some_value",
+					tt.key: value,
 				},
 			}
 

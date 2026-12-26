@@ -148,7 +148,7 @@
     },
     "/v1/boards/{boardId}/blocked": {
       "get": {
-        "summary": "GetBlockedTasks returns tasks waiting on unfinished dependencies.",
+        "summary": "GetBlockedTasks returns tasks in BLOCKED status: explicit holds, and rows an earlier build\nblocked automatically. A task that only waits on an unfinished BLOCKS dependency is OPEN and\nis not listed; GetReadyFront and ClaimTask enforce that order.",
         "operationId": "TaskService_GetBlockedTasks",
         "responses": {
           "200": {

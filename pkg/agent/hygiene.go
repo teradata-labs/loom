@@ -16,12 +16,14 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"go.uber.org/zap"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/skills/hygiene"
+	"github.com/teradata-labs/loom/pkg/task"
 )
 
 // runEndOfTurnHygiene audits the active skill's tasks for hygiene
@@ -56,6 +58,17 @@ func (a *Agent) runEndOfTurnHygiene(ctx context.Context, session *Session, retry
 	}
 	if !report.HasViolations() {
 		return false, nil
+	}
+
+	// An agent without the task_board tool cannot act on a fix-up request:
+	// asking it to update tasks it has no tool to touch costs a full LLM round
+	// per retry. A host can opt such an agent out of being asked
+	// (HygieneConfig.settle_without_task_tool); its unfinished steps are then
+	// deferred, never closed, because the agent did not do them. Off by
+	// default, so every other agent gets the configured policy as before.
+	// WARN_ONLY still means "never change task state".
+	if cfg.GetSettleWithoutTaskTool() && !a.canUpdateTasks() && report.Policy != loomv1.HygienePolicy_HYGIENE_POLICY_WARN_ONLY {
+		return false, a.settleSkillPlan(ctx, report)
 	}
 
 	maxRetries := a.hygieneAuditor.ResolveMaxRetries(cfg)
@@ -93,4 +106,76 @@ func (a *Agent) resolveHygieneConfig() *loomv1.HygieneConfig {
 		return nil
 	}
 	return a.config.SkillsConfig.Hygiene
+}
+
+// taskBoardToolName is the tool an agent updates its own tasks with.
+const taskBoardToolName = "task_board"
+
+// canUpdateTasks reports whether the agent has the task_board tool this turn.
+// Read from the tool registry rather than the board config: hosts register the
+// tool by hand for some agents whose config leaves it disabled.
+func (a *Agent) canUpdateTasks() bool {
+	if a.tools == nil {
+		return false
+	}
+	_, ok := a.tools.Get(taskBoardToolName)
+	return ok
+}
+
+// skillPlanDeferredNote is the note on a skill step the runtime deferred.
+const skillPlanDeferredNote = "[hygiene] deferred at the end of the turn: the turn ended before this step ran. The %s skill planned it and this agent has no task tool to report steps one by one, so it was set aside, not done. Reopen it to carry on."
+
+// settleSkillPlan sets aside the unfinished steps of an active skill's plan at
+// the end of a turn, for an agent that has no task_board tool and whose host
+// opted in (HygieneConfig.settle_without_task_tool).
+//
+// It never records a step as done: the runtime cannot know the agent did it,
+// and CloseTask would write DONE, "Completed task" history and a completion
+// memory. An OPEN or IN_PROGRESS step moves to DEFERRED with a note saying the
+// turn ended before it ran. DEFERRED rather than CANCELLED because the plan is
+// not abandoned: the auditor treats DEFERRED as settled, so the next turn is
+// not nagged, and a person (or an agent with the tool) can reopen the step,
+// while the skill's idempotent emitter hands the same rows back when the skill
+// runs again in the session.
+//
+// A BLOCKED step is waiting on someone and is left as it is.
+func (a *Agent) settleSkillPlan(ctx context.Context, report *hygiene.Report) *hygiene.EnforcementOutcome {
+	outcome := &hygiene.EnforcementOutcome{
+		Policy:           report.Policy,
+		ViolationsFound:  len(report.Violations),
+		ViolationsByKind: report.CountByKind(),
+	}
+	if a.taskManager == nil {
+		return outcome
+	}
+	for _, v := range report.Violations {
+		if v.Task == nil || v.Kind == hygiene.ViolationBlockedNoHITL {
+			continue
+		}
+		if a.deferSkillStep(ctx, v.Task, v.SkillName) {
+			outcome.Resolved++
+		}
+	}
+	return outcome
+}
+
+// deferSkillStep notes why a skill step is being set aside and moves it to
+// DEFERRED. Reports whether it moved.
+func (a *Agent) deferSkillStep(ctx context.Context, t *task.Task, skillName string) bool {
+	note := fmt.Sprintf(skillPlanDeferredNote, skillName)
+	if t.Notes == "" {
+		t.Notes = note
+	} else {
+		t.Notes = t.Notes + "\n" + note
+	}
+	if _, err := a.taskManager.UpdateTask(ctx, t, []string{"notes"}); err != nil {
+		zap.L().Warn("could not note a deferred skill step at the end of the turn",
+			zap.String("task_id", t.ID), zap.String("skill", skillName), zap.Error(err))
+	}
+	if _, err := a.taskManager.TransitionTask(ctx, t.ID, loomv1.TaskStatus_TASK_STATUS_DEFERRED); err != nil {
+		zap.L().Warn("could not defer a skill step at the end of the turn",
+			zap.String("task_id", t.ID), zap.String("skill", skillName), zap.Error(err))
+		return false
+	}
+	return true
 }

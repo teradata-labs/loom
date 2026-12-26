@@ -23,6 +23,7 @@ import (
 
 	"go.uber.org/zap"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/memory"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -153,7 +154,7 @@ const maxLedgerEvents = 300
 // agents. Sharing is opt-in (GraphMemoryConfig.fleet_lesson_sharing): a
 // shared partition means one agent's mining shapes every agent's context,
 // which is a policy decision the operator has to make, not a default.
-const fleetLessonAgentID = "__fleet_lessons__"
+const fleetLessonAgentID = memory.FleetLessonPartition
 
 // lessonPartitionSuffix derives the PRIVATE lesson partition from the agent's
 // graph-memory key. Private mode used to store lessons under that key — the same
@@ -162,7 +163,7 @@ const fleetLessonAgentID = "__fleet_lessons__"
 // about who could write the row. A derived partition makes the claim
 // structural: a caller that does not go through the miner cannot reach it,
 // and a future caller cannot forget a filter that does not exist.
-const lessonPartitionSuffix = "__lessons"
+const lessonPartitionSuffix = memory.LessonPartitionSuffix
 
 // lessonPartition returns the graph-memory agent ID lessons are stored under
 // and recalled from: the shared fleet partition when sharing is opted in,
@@ -175,6 +176,35 @@ func (a *Agent) lessonPartition() string {
 		return fleetLessonAgentID
 	}
 	return a.graphMemoryKey() + lessonPartitionSuffix
+}
+
+// lessonOwnerID is the user lessons are stored under and recalled as when
+// GraphMemoryConfig.share_lessons_across_users is on. Graph memory is scoped
+// per user, and by default lessons are too: a lesson can quote the SQL, table
+// names or values of the user whose session produced it. An operator whose
+// users may see each other's work can opt in to sharing, since a lesson is
+// method knowledge rather than a fact about one person. types.DefaultUserID
+// is the owner lessons already have in a deployment that sends no user ID
+// (and SQLite lessons written before per-user scoping), so turning sharing on
+// keeps those visible without moving any rows.
+const lessonOwnerID = types.DefaultUserID
+
+// LessonStoreContext returns the context for a store call on an agent's
+// lesson partition (recall, mining writes, outcome credit) under cfg: ctx
+// unchanged, so the caller's user, unless share_lessons_across_users is on,
+// in which case the user is "default-user" and a lesson minted in one
+// person's conversation is recalled in another's while their personal
+// memories stay apart. Exported so code that reads or manages lessons
+// outside the agent applies the same rule.
+func LessonStoreContext(ctx context.Context, cfg *loomv1.GraphMemoryConfig) context.Context {
+	if cfg.GetShareLessonsAcrossUsers() {
+		return types.ContextWithUserID(ctx, lessonOwnerID)
+	}
+	return ctx
+}
+
+func (a *Agent) lessonContext(ctx context.Context) context.Context {
+	return LessonStoreContext(ctx, a.graphMemoryConfig)
 }
 
 // maxFleetLessons caps the dedicated lesson lane in the injected context.
@@ -791,6 +821,7 @@ func (a *Agent) fleetLessons(ctx context.Context, searchQuery string, budget int
 	if a.graphMemoryStore == nil {
 		return nil
 	}
+	ctx = a.lessonContext(ctx)
 	lessons, err := a.graphMemoryStore.Recall(ctx, memory.RecallOpts{
 		AgentID:     a.lessonPartition(),
 		Query:       searchQuery,
@@ -922,10 +953,7 @@ func (a *Agent) extractLessonsAtEnd(ctx context.Context, sessionID string) {
 	extractCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lessonExtractionTimeout)
 	defer cancel()
 
-	llmProvider := a.llm
-	if a.compressorLLM != nil {
-		llmProvider = a.compressorLLM
-	}
+	llmProvider := a.compressorOrAgentLLM()
 	response, err := llmProvider.Chat(extractCtx, []types.Message{
 		{Role: "user", Content: a.lessonMiningPrompt(ctx, pairs, task)},
 	}, nil)
@@ -970,7 +998,7 @@ func (a *Agent) extractLessonsAtEnd(ctx context.Context, sessionID string) {
 			Tags:          append(m.Tags, "lesson"),
 			Salience:      salience,
 		}
-		if _, err := a.graphMemoryStore.Remember(extractCtx, mem); err != nil {
+		if _, err := a.graphMemoryStore.Remember(a.lessonContext(extractCtx), mem); err != nil {
 			storeErrors++
 			continue
 		}
@@ -1154,6 +1182,7 @@ func (a *Agent) applyLessonCredit(ctx context.Context, events []minedEvent, inje
 		outcome = "store_unsupported"
 		return
 	}
+	lessonCtx := a.lessonContext(ctx)
 	for lessonID, idx := range injections {
 		if idx < 0 {
 			idx = 0
@@ -1200,9 +1229,9 @@ func (a *Agent) applyLessonCredit(ctx context.Context, events []minedEvent, inje
 		}
 		delta := lessonCreditLoss
 		if recovered {
-			delta = a.lessonWinDelta(ctx, lessonID)
+			delta = a.lessonWinDelta(lessonCtx, lessonID)
 		}
-		if err := adjuster.AdjustSalience(ctx, lessonID, delta); err != nil {
+		if err := adjuster.AdjustSalience(lessonCtx, lessonID, delta); err != nil {
 			adjustErrors++
 			continue
 		}
@@ -1231,7 +1260,7 @@ func (a *Agent) lessonWinDelta(ctx context.Context, lessonID string) float64 {
 	if a.graphMemoryStore == nil {
 		return lessonCreditWin
 	}
-	cur, err := a.graphMemoryStore.GetMemory(ctx, a.lessonPartition(), lessonID)
+	cur, err := a.graphMemoryStore.GetMemory(a.lessonContext(ctx), a.lessonPartition(), lessonID)
 	if err != nil || cur == nil || cur.Salience >= lessonMinSalience {
 		return lessonCreditWin
 	}

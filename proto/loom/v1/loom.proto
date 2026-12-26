@@ -38,6 +38,13 @@ option go_package = "github.com/teradata-labs/loom/gen/go/loom/v1;loomv1";
 service LoomService {
   // Weave executes a user query by selecting patterns, executing tools,
   // and weaving LLM intelligence with domain knowledge.
+  //
+  // With a session_id, the session is resolved for the caller before an
+  // agent is selected. An id the session store does not have starts a new
+  // session. A session of another user is NOT_FOUND. UNAVAILABLE when the
+  // session store cannot load the caller's own session, or cannot answer at
+  // all: no turn runs and nothing is stored, so retry once the store
+  // answers.
   rpc Weave(WeaveRequest) returns (WeaveResponse) {
     option (google.api.http) = {
       post: "/v1/weave"
@@ -46,6 +53,8 @@ service LoomService {
   }
 
   // StreamWeave executes a query and streams incremental progress updates.
+  // It resolves a session_id as Weave does, with the same NOT_FOUND and
+  // UNAVAILABLE statuses.
   rpc StreamWeave(WeaveRequest) returns (stream WeaveProgress) {
     option (google.api.http) = {
       post: "/v1/weave:stream"
@@ -124,7 +133,10 @@ service LoomService {
   // the turn ran). Calls recorded as complete are backfilled from the log,
   // calls never started are dispatched, and the turn's reply is produced. A
   // call whose outcome is unknown is reported as an execution gap, to be
-  // settled with ResolveExecutionGap before resuming again.
+  // settled with ResolveExecutionGap before resuming again. A session that is
+  // missing or another user's is NOT_FOUND, with no difference between the
+  // two. UNAVAILABLE when the session store cannot load the caller's own
+  // session, or cannot answer at all (retry once it answers).
   rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse) {
     option (google.api.http) = {
       post: "/v1/sessions/{session_id}:resume"
@@ -134,7 +146,9 @@ service LoomService {
 
   // ResolveExecutionGap records an operator's finding for the tool call that
   // ResumeSession reported as an execution gap, so ResumeSession can continue
-  // the turn.
+  // the turn. A session that is missing or another user's is NOT_FOUND, with
+  // no difference between the two. UNAVAILABLE when the session store cannot
+  // load the caller's own session, or cannot answer at all.
   //
   // The recorded result is the caller's assertion, not tool output, but the
   // agent treats it as real tool output. It is stored marked as manually
@@ -162,12 +176,15 @@ service LoomService {
   }
 
   // CompactSession compacts a session's context on request, between turns:
-  // older tool results become re-fetchable stubs and older turns fold into the
-  // running summary, while the system prompt, the summary and the newest
-  // keep_turns turns stay verbatim. Folding makes an LLM call. Refused while a
-  // turn runs on the session (ABORTED) or while it waits for a human decision
-  // (FAILED_PRECONDITION); UNAVAILABLE when no summary could be produced or the
-  // result could not be saved, in which case history is unchanged.
+  // older turns fold into the running summary, while the system prompt, the
+  // summary and the newest keep_turns turns stay verbatim. It folds only; no
+  // tool result is stubbed. Folding makes an LLM call, and it never drops a
+  // turn without a summary. Refused while a turn runs on the session (ABORTED)
+  // or while it waits for a human decision (FAILED_PRECONDITION); UNAVAILABLE
+  // when no summary could be produced, the result could not be saved, or the
+  // session store cannot load the caller's own session or cannot answer at
+  // all; in each case history is unchanged. A session that is missing or
+  // another user's is NOT_FOUND, with no difference between the two.
   rpc CompactSession(CompactSessionRequest) returns (CompactSessionResponse) {
     option (google.api.http) = {
       post: "/v1/sessions/{session_id}:compact"
@@ -860,7 +877,11 @@ message WeaveProgress {
   // Current stage
   ExecutionStage stage = 1;
 
-  // Progress percentage (0-100)
+  // Progress percentage (0-100). Each stage has its own figures inside that
+  // range, and a stage a turn repeats is held at the top of its band: LLM
+  // generation at 40 and tool execution at 80, however long the turn runs.
+  // The one value outside the range is -1, on the "Still executing" message a
+  // long tool call sends every 10 seconds: it means that no figure is known.
   int32 progress = 2;
 
   // Current operation description
@@ -966,10 +987,19 @@ message WeaveProgress {
   // progress event to its tool-started event
   // by tool_call_id. On providers that deliver calls in order (Anthropic,
   // Bedrock, Gemini, Ollama) the index matches position when nothing is
-  // dropped. Gemini repeats the function name in tool_call_id, so two
-  // parallel calls to the same tool share an ID and only this index tells
-  // them apart. The agent's throttling keys on the same index, so events for
-  // one call never interleave with another's. A bare activity pulse (no
+  // dropped. The Gemini client makes the tool_call_id of every call, and
+  // the Ollama client makes one for a call that Ollama returns without an
+  // id ("loomcall_" and 24 hex characters); a made id is not repeated. Every
+  // other tool_call_id is the provider's id, passed through unchecked, so
+  // it is as unique as the provider makes it. Two parallel calls to the
+  // same tool differ in this index on every provider, and in tool_call_id
+  // where the ids are unique. The index is still what orders the
+  // calls of a response, and what identifies a call whose id has not
+  // arrived yet (an OpenAI-compatible proxy can send arguments before the
+  // id). The agent's throttling keys on the same index, so events for
+  // one call never interleave with another's. A session stored before
+  // Gemini calls had their own ids holds the function name as the id of
+  // each of its Gemini calls. A bare activity pulse (no
   // tool_call_id, no tool_name, 0 bytes) carries index 0 without being call
   // 0; skip pulses.
   int32 tool_call_index = 24;
@@ -1037,6 +1067,14 @@ enum ExecutionStage {
   EXECUTION_STAGE_SELF_CORRECTION = 6;
   EXECUTION_STAGE_COMPLETED = 7;
   EXECUTION_STAGE_FAILED = 8;
+  // The agent folded its context during the turn: the settled past is now a
+  // summary. One message is sent for each fold the turn commits, when it
+  // commits: a fold the agent made at the start mark, or a relief pass after
+  // the provider refused a prompt as too long. message gives the fold's
+  // number in the turn and the estimated context size after it. The turn goes
+  // on with the next stage. A compaction the caller asks for (CompactSession)
+  // is not part of a turn and sends no message.
+  EXECUTION_STAGE_CONTEXT_FOLD = 10;
 }
 
 // ExecutionResult contains domain-specific execution results.
@@ -1773,7 +1811,10 @@ message CompactSessionResponse {
   // Older turns were folded into the running summary.
   bool turns_folded = 3;
 
-  // Newest turns left verbatim.
+  // Newest turns left verbatim. A long region is folded in chunks; when a
+  // later chunk cannot be summarized or saved, the earlier chunks stay folded
+  // and this counts every turn still verbatim, which can be more than
+  // keep_turns. The call still succeeds.
   int32 turns_kept = 4;
 
   // Estimated context size before the compaction.

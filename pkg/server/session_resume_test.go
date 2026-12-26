@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -24,8 +25,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -364,4 +369,292 @@ func TestResumeStatus_LeaseErrorOutranksNoGap(t *testing.T) {
 		status.Code(resumeStatus(fmt.Errorf("%w: %w", agent.ErrSessionLeaseLost, agent.ErrNoExecutionGap))))
 	require.Equal(t, codes.FailedPrecondition,
 		status.Code(resumeStatus(fmt.Errorf("session s: %w", agent.ErrNoExecutionGap))))
+}
+
+// A session the store cannot load yet is a retryable condition, not an
+// internal error, for ResumeSession and ResolveExecutionGap.
+func TestResumeStatus_SessionNotLoadedIsUnavailable(t *testing.T) {
+	require.Equal(t, codes.Unavailable,
+		status.Code(resumeStatus(fmt.Errorf("resume session s: %w", agent.ErrSessionNotLoaded))))
+}
+
+// outageSessions is a session store whose LoadSession and SessionExists fail
+// while down, as an unreachable store does. Saves and creates pass through.
+type outageSessions struct {
+	agent.SessionStorage
+	down atomic.Bool
+}
+
+func (s *outageSessions) LoadSession(ctx context.Context, id string) (*agent.Session, error) {
+	if s.down.Load() {
+		return nil, fmt.Errorf("dial tcp: connection refused")
+	}
+	return s.SessionStorage.LoadSession(ctx, id)
+}
+
+func (s *outageSessions) SessionExists(ctx context.Context, id string) (bool, error) {
+	if s.down.Load() {
+		return false, fmt.Errorf("dial tcp: connection refused")
+	}
+	return s.SessionStorage.SessionExists(ctx, id)
+}
+
+// outageCreatorSessions is outageSessions that also offers the store's
+// CreateSessionIfAbsent (agent.SessionRowCreator), as loom's stores do.
+type outageCreatorSessions struct{ *outageSessions }
+
+func (s outageCreatorSessions) CreateSessionIfAbsent(ctx context.Context, session *agent.Session) (bool, error) {
+	if s.down.Load() {
+		return false, fmt.Errorf("dial tcp: connection refused")
+	}
+	return s.SessionStorage.(agent.SessionRowCreator).CreateSessionIfAbsent(ctx, session)
+}
+
+// With the execution log on, a turn takes the session lease, and the lease
+// row needs the session row. A new session first seen during a store outage
+// was a stand-in with no row, and only the lease holder retries the load, so
+// after the store recovered every turn failed on the lease (E7). Once the
+// store answers, the next turn now runs: the missing row is created before
+// the lease is taken. A session that has a row keeps it: the turn runs on
+// the stored history, and the stored row is not overwritten.
+func TestChat_ExecutionLogSessionFirstSeenInAnOutageRecovers(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		stored  bool
+		creator bool
+	}{
+		{"new session, store creates if absent", false, true},
+		{"new session, store without the operation", false, false},
+		{"stored session", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := newResumeStores(t)
+			if tc.stored {
+				require.NoError(t, stores.sessions.SaveSession(ctx, &agent.Session{
+					ID: "s-outage", AgentID: "resume-agent", Name: "stored name",
+					Context: map[string]interface{}{"kept": "yes"}, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+				}), "seed the stored row")
+				require.NoError(t, stores.sessions.SaveMessage(ctx, "s-outage",
+					&agent.Message{Role: "user", Content: "earlier question"}, true), "seed the stored history")
+			}
+			outage := &outageSessions{SessionStorage: stores.sessions}
+			outage.down.Store(true)
+			llm := &resumeLLM{script: []*llmtypes.LLMResponse{{Content: "answer one"}, {Content: "answer two"}}}
+			var sessions agent.SessionStorage = outage
+			if tc.creator {
+				sessions = outageCreatorSessions{outage}
+			}
+			ag := resumeStores{sessions: sessions, log: stores.log}.agent(llm, nil)
+
+			_, err := ag.Chat(ctx, "s-outage", "first")
+			require.Error(t, err, "a turn during the outage fails")
+
+			outage.down.Store(false)
+			resp, err := ag.Chat(ctx, "s-outage", "after recovery")
+			require.NoError(t, err, "the first turn after the store recovers runs")
+			assert.Equal(t, "answer one", resp.Content, "the turn reached the model")
+
+			got, err := stores.sessions.LoadSession(ctx, "s-outage")
+			require.NoError(t, err, "the session row exists")
+			require.NotNil(t, got, "the session row exists")
+			var contents []string
+			for _, m := range got.Messages {
+				contents = append(contents, m.Content)
+			}
+			assert.Contains(t, contents, "after recovery", "the turn's message is stored")
+
+			// Two more turns at once: the lease lets one drive the session;
+			// the other runs after it or is refused as busy.
+			var wg sync.WaitGroup
+			errs := make([]error, 2)
+			for i := range errs {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					_, errs[i] = ag.Chat(ctx, "s-outage", fmt.Sprintf("concurrent %d", i))
+				}(i)
+			}
+			wg.Wait()
+			ran := 0
+			for _, err := range errs {
+				if err == nil {
+					ran++
+					continue
+				}
+				assert.ErrorIs(t, err, agent.ErrSessionBusy, "a concurrent turn is refused only as busy")
+			}
+			assert.GreaterOrEqual(t, ran, 1, "one concurrent turn ran")
+			if tc.stored {
+				assert.Equal(t, "earlier question", contents[0], "the stored history is kept and comes first")
+				assert.Equal(t, "yes", got.Context["kept"], "the stored row was not overwritten by the stand-in")
+			}
+		})
+	}
+}
+
+// saveBlipSessions is a session store whose writes fail for a while, as a
+// locked or briefly unreachable database does: the next failSaves calls of
+// SaveSession fail, and CreateSessionIfAbsent fails while createDown is set.
+// Reads pass through, so the load of a new session answers "not found".
+type saveBlipSessions struct {
+	agent.SessionStorage
+	failSaves  atomic.Int32
+	createDown atomic.Bool
+}
+
+var errSaveBlip = errors.New("database is locked")
+
+func (s *saveBlipSessions) SaveSession(ctx context.Context, session *agent.Session) error {
+	if s.failSaves.Add(-1) >= 0 {
+		return errSaveBlip
+	}
+	return s.SessionStorage.SaveSession(ctx, session)
+}
+
+// saveBlipCreatorSessions is saveBlipSessions that also offers the store's
+// CreateSessionIfAbsent (agent.SessionRowCreator), as loom's stores do.
+type saveBlipCreatorSessions struct{ *saveBlipSessions }
+
+func (s saveBlipCreatorSessions) CreateSessionIfAbsent(ctx context.Context, session *agent.Session) (bool, error) {
+	if s.createDown.Load() {
+		return false, errSaveBlip
+	}
+	return s.SessionStorage.(agent.SessionRowCreator).CreateSessionIfAbsent(ctx, session)
+}
+
+// With the execution log on, the first save of a new session creates the row
+// that the session lease references. When that save failed, the session was
+// cached with no row and nothing recorded it: every later turn failed with
+// "FOREIGN KEY constraint failed" on the lease until a restart, and nothing
+// was logged (pre-PR review R2). The session is now marked, and the turn
+// creates its row before it takes the lease.
+func TestChat_ExecutionLogNewSessionRecoversFromAFailedFirstSave(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// creator: the store offers CreateSessionIfAbsent.
+		creator bool
+		// failSaves is how many SaveSession calls fail from the start.
+		failSaves int32
+		// createDown: CreateSessionIfAbsent also fails during turn 1.
+		createDown bool
+		// turn1Fails: turn 1 cannot get its row and is refused.
+		turn1Fails bool
+	}{
+		{name: "one failed save, store creates if absent", creator: true, failSaves: 1},
+		{name: "every write fails during turn 1, store creates if absent", creator: true, failSaves: 1, createDown: true, turn1Fails: true},
+		{name: "one failed save, store without the operation", failSaves: 1},
+		{name: "two failed saves, store without the operation", failSaves: 2, turn1Fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := newResumeStores(t)
+			blip := &saveBlipSessions{SessionStorage: stores.sessions}
+			blip.failSaves.Store(tc.failSaves)
+			blip.createDown.Store(tc.createDown)
+			var sessions agent.SessionStorage = blip
+			if tc.creator {
+				sessions = saveBlipCreatorSessions{blip}
+			}
+			llm := &resumeLLM{script: []*llmtypes.LLMResponse{{Content: "answer one"}, {Content: "answer two"}, {Content: "answer three"}}}
+			ag := resumeStores{sessions: sessions, log: stores.log}.agent(llm, nil)
+
+			_, err := ag.Chat(ctx, "s-blip", "first")
+			if tc.turn1Fails {
+				require.Error(t, err, "turn 1 has no session row and is refused")
+				assert.NotErrorIs(t, err, agent.ErrSessionBusy, "turn 1 is not refused as busy")
+			} else {
+				require.NoError(t, err, "turn 1 runs: the row is created before the lease")
+			}
+
+			// The store is healthy again.
+			blip.createDown.Store(false)
+			blip.failSaves.Store(0)
+			resp, err := ag.Chat(ctx, "s-blip", "second")
+			require.NoError(t, err, "the turn after the failed save runs")
+			require.NotEmpty(t, resp.Content, "the turn reached the model")
+			_, err = ag.Chat(ctx, "s-blip", "third")
+			require.NoError(t, err, "a later turn runs too")
+
+			got, err := stores.sessions.LoadSession(ctx, "s-blip")
+			require.NoError(t, err, "the session row exists")
+			require.NotNil(t, got, "the session row exists")
+			var contents []string
+			for _, m := range got.Messages {
+				contents = append(contents, m.Content)
+			}
+			assert.Contains(t, contents, "second", "the message of the turn after the failed save is stored")
+			assert.Contains(t, contents, "third", "the message of the later turn is stored")
+			if !tc.turn1Fails {
+				assert.Contains(t, contents, "first", "turn 1's message is stored")
+			}
+			assert.Equal(t, "resume-agent", got.AgentID, "the row belongs to the agent")
+		})
+	}
+}
+
+// Without the execution log no lease needs the session row, but the message
+// rows reference it. A new session whose first save failed had no row for the
+// whole turn: each message save of that turn failed the foreign key with only
+// a warning, the save at the end of the turn created the row, and the turn's
+// messages were never stored (pre-PR review round 2, R12). The turn now
+// creates the row before its first message save, in the step that the
+// execution-log path runs before the lease.
+func TestChat_NoExecutionLogKeepsTheMessagesOfATurnWhoseFirstSaveFailed(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// creator: the store offers CreateSessionIfAbsent.
+		creator bool
+		// createDown: CreateSessionIfAbsent also fails during turn 1, so the
+		// row cannot be created before the turn's messages.
+		createDown bool
+	}{
+		{name: "store creates if absent", creator: true},
+		{name: "store without the operation"},
+		{name: "the row cannot be created during turn 1: the turn runs and says so", creator: true, createDown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := newResumeStores(t)
+			blip := &saveBlipSessions{SessionStorage: stores.sessions}
+			blip.failSaves.Store(1)
+			blip.createDown.Store(tc.createDown)
+			var sessions agent.SessionStorage = blip
+			if tc.creator {
+				sessions = saveBlipCreatorSessions{blip}
+			}
+			core, logs := observer.New(zapcore.ErrorLevel)
+			mem := agent.NewMemoryWithStore(sessions)
+			mem.SetLogger(zap.New(core))
+			cfg := agent.DefaultConfig()
+			cfg.PatternConfig = agent.DefaultPatternConfig()
+			cfg.PatternConfig.UseLLMClassifier = false
+			llm := &resumeLLM{script: []*llmtypes.LLMResponse{{Content: "answer one"}, {Content: "answer two"}}}
+			ag := agent.NewAgent(nil, llm, agent.WithConfig(cfg), agent.WithName("resume-agent"), agent.WithMemory(mem))
+
+			_, err := ag.Chat(ctx, "s-noexec", "first")
+			require.NoError(t, err, "turn 1 runs: without the execution log a missing row does not refuse the turn")
+			blip.createDown.Store(false)
+			_, err = ag.Chat(ctx, "s-noexec", "second")
+			require.NoError(t, err, "turn 2 runs")
+
+			got, err := stores.sessions.LoadSession(ctx, "s-noexec")
+			require.NoError(t, err, "the session row exists")
+			require.NotNil(t, got, "the session row exists")
+			var stored []string
+			for _, m := range got.Messages {
+				stored = append(stored, m.Role+":"+m.Content)
+			}
+			notStored := logs.FilterMessageSnippet("the messages of this turn will not be stored")
+			if tc.createDown {
+				assert.Equal(t, []string{"user:second", "assistant:answer two"}, stored, "turn 1 had no row, so only turn 2 is stored")
+				require.Equal(t, 1, notStored.Len(), "one error line must say that turn 1's messages are not stored")
+				assert.Equal(t, "s-noexec", notStored.All()[0].ContextMap()["session_id"], "the line must name the session")
+				return
+			}
+			assert.Equal(t, []string{"user:first", "assistant:answer one", "user:second", "assistant:answer two"}, stored,
+				"the stored messages must be those of both turns")
+			assert.Zero(t, notStored.Len(), "no line may say the messages are not stored")
+		})
+	}
 }

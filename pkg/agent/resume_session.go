@@ -72,6 +72,25 @@ func (e *ExecutionGap) Error() string {
 		e.SessionID, e.StepIndex, e.BatchPosition, e.ToolName, e.ToolUseID)
 }
 
+// UnknownOutcomePolicy says what ResumeSession does with a call whose intent
+// was recorded but whose result was not.
+type UnknownOutcomePolicy string
+
+const (
+	// UnknownOutcomeStop (the default) returns an ExecutionGap for an operator
+	// to resolve with ResolveExecutionGap.
+	UnknownOutcomeStop UnknownOutcomePolicy = "stop"
+	// UnknownOutcomeFail records the call as failed with "outcome unknown", and
+	// the turn goes on so the model can decide. The call is not re-run, and the
+	// result does not claim that it did or did not take effect.
+	UnknownOutcomeFail UnknownOutcomePolicy = "fail"
+)
+
+// Valid reports whether p is empty (the default) or a known policy.
+func (p UnknownOutcomePolicy) Valid() bool {
+	return p == "" || p == UnknownOutcomeStop || p == UnknownOutcomeFail
+}
+
 // ResumeSession completes a turn interrupted by a crash.
 //
 // When the session ends in an unanswered user message (the crash came before
@@ -113,7 +132,15 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// of a still-warm session injects a second context block into the prompt.
 	ctx = contextWithResumedTurn(ctx)
 
-	sess := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	sess := a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
+	if a.memory.isLoadPlaceholder(sess) {
+		// The store could not load the session: resuming the empty stand-in
+		// would find no batch and could record a second turn over the real one.
+		err := fmt.Errorf("resume session %s: %w", sessionID, ErrSessionNotLoaded)
+		span.RecordError(err)
+		span.AddEvent("resume.refused", map[string]interface{}{"reason": "session_not_loaded"})
+		return nil, err
+	}
 
 	// A session that is HITL-parked (waiting on a human, not crashed) must not
 	// be crash-resumed: parking happens before dispatch, so every call in its
@@ -137,7 +164,29 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 		}
 		a.leases.apply(sessionID, handleCollector.ReleaseAll(zap.L()), nil)
 	}()
-	agentCtx := &agentContext{Context: ctx, session: sess, tracer: a.tracer, progressCallback: nil}
+	// The resumed loop's recordLLMIntent stamps the turn each intent answers,
+	// the identity the replay gate compares against the session's tail. A
+	// resume answers the session's tail turn — the unanswered user message, or
+	// the tool rows awaiting the next response — not a new Chat's message.
+	var resumedTurn int64
+	if tailMsgs := rawSessionMessages(sess); len(tailMsgs) > 0 {
+		resumedTurn = tailMsgs[len(tailMsgs)-1].Turn
+	}
+	agentCtx := &agentContext{Context: ctx, session: sess, tracer: a.tracer, progressCallback: nil, turnIndex: resumedTurn}
+
+	// A recorded model response whose assistant message never saved, and none of
+	// whose tool calls were started, is replayed from the log rather than asked
+	// for again: a second call costs again and can choose different tool calls.
+	// The replay is decided on the log here but appended only after the
+	// refusals below pass, so a refused resume leaves the session exactly as it
+	// was. replayPersisted is the appended message's durability — the park gate
+	// and the step prune below apply the same durability facts the loop does for
+	// its own batch: a park must never stand on an assistant row that did not
+	// save, and a step whose assistant row is missing must stay in the log.
+	replayMsg, replayFound, replayDeclined := a.replayRecordedMessage(ctx, sess, sessionID, events)
+	if replayDeclined != "" {
+		span.AddEvent("resume_session.replay_declined", map[string]interface{}{"reason": replayDeclined})
+	}
 
 	// A batch whose tools ran but whose assistant message never saved leaves
 	// the session looking like an earlier batch just finished. Whatever the
@@ -154,6 +203,14 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 		span.AddEvent(event, map[string]interface{}{"step_index": step})
 		return nil, fmt.Errorf("session %s step %d: %w", sessionID, step, err)
 	}
+
+	replayed, replayPersisted := false, false
+	if replayFound {
+		_, replayPersisted = a.appendMessage(ctx, sess, replayMsg, false)
+		replayed = true
+		span.AddEvent("resume_session.replayed_llm_response", map[string]interface{}{"persisted": replayPersisted})
+	}
+	msgs = rawSessionMessages(sess)
 	if unansweredTurnTail(msgs) {
 		span.AddEvent("resume_session.unanswered_turn", nil)
 		return a.finishResumedTurn(ctx, agentCtx, sess, handleCollector, &parkedAgain)
@@ -212,7 +269,8 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// Each call has two positions: its index in the session's batch message
 	// (what HITL park binding uses) and its index in the recorded LLM response
 	// (the batch_position its events were written under). They differ when the
-	// saved message dropped calls the response held (query_tool_result).
+	// saved message lacks calls the response held: an earlier loom did not
+	// store query_tool_result calls. This loom stores them.
 	var neverAttempted []ToolCall
 	var neverAttemptedPositions, neverAttemptedEventPositions []int
 	for j, call := range rowless {
@@ -239,6 +297,16 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 			}
 
 		default:
+			if a.unknownOutcome == UnknownOutcomeFail {
+				persisted, err := a.failUnknownOutcome(ctx, agentCtx, sess, span, step, eventPos, call)
+				if err != nil {
+					return nil, err
+				}
+				if !persisted {
+					st.rowNotPersisted = true
+				}
+				continue
+			}
 			// Intent with no result: outcome unknown. The gap is named by
 			// FindExecutionGap, the same function ResolveExecutionGap
 			// uses, so the gap resume reports is the gap resolve-gap resolves.
@@ -252,10 +320,12 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	// Re-park check: a never-attempted call may be Ask-classified or a
 	// contact_human whose intent was never recorded. Classifying against each
 	// call's true batch position keeps verifyItemBinding's "seq is the call's
-	// position in the original batch" invariant for a later resume.
-	if a.hitlPark != nil && a.memory.HasStore() && len(neverAttempted) > 0 {
+	// position in the original batch" invariant for a later resume. Like the
+	// loop's park gate, parking needs the batch's assistant row durable: a
+	// replayed message that failed to persist dispatches inline instead.
+	if a.hitlPark != nil && a.memory.HasStore() && len(neverAttempted) > 0 && (!replayed || replayPersisted) {
 		items := a.classifyParkItems(agentCtx, neverAttempted, neverAttemptedPositions)
-		if parkErr := a.parkItems(agentCtx, sess, items, Usage{}, Usage{}, nil, false); parkErr != nil {
+		if parkErr := a.parkItems(agentCtx, sess, items, Usage{}, Usage{}, 0, nil, false); parkErr != nil {
 			var parked *TurnParkedError
 			if errors.As(parkErr, &parked) {
 				parkedAgain = true
@@ -284,8 +354,9 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 
 	// Every call in the tail batch is now resolved (backfilled, or
 	// dispatched), so the step carries no further replay value once its rows
-	// are durable.
-	a.pruneStepIfResolved(ctx, sessionID, step, !st.rowNotPersisted)
+	// are durable — the assistant message among them, exactly as the loop's
+	// prune call requires.
+	a.pruneStepIfResolved(ctx, sessionID, step, (!replayed || replayPersisted) && !st.rowNotPersisted)
 
 	return a.finishResumedTurn(ctx, agentCtx, sess, handleCollector, &parkedAgain)
 }
@@ -305,20 +376,34 @@ func (a *Agent) finishResumedTurn(ctx context.Context, agentCtx *agentContext, s
 			}
 			return nil, err
 		}
+		a.persistAfterFailure(ctx, sess, observability.SpanFromContext(ctx))
 		return nil, fmt.Errorf("conversation loop after resume: %w", err)
 	}
 
 	// runConversationLoop never appends its own final assistant message, so
 	// every caller must (as Chat and ResumeChat do). Without it the batch
 	// never reaches a terminal state and a second resume would re-run the loop.
+	row := response.rowUsage() // the final call's usage, with what the turn left unbilled
 	_, replyPersisted := a.appendMessage(ctx, sess, Message{
-		Role:       "assistant",
-		Content:    response.Content,
-		AgentID:    a.id,
-		Timestamp:  time.Now(),
-		TokenCount: response.Usage.TotalTokens,
-		CostUSD:    response.Usage.CostUSD,
+		Role:              "assistant",
+		Content:           response.Content,
+		AgentID:           a.id,
+		Timestamp:         time.Now(),
+		TokenCount:        row.TotalTokens,
+		CostUSD:           row.CostUSD,
+		InputTokens:       row.InputTokens,
+		OutputTokens:      row.OutputTokens,
+		CacheReadTokens:   row.CacheReadInputTokens,
+		CacheCreateTokens: row.CacheCreationInputTokens,
+
+		CacheCreate1hTokens: row.CacheCreation1hInputTokens,
+		CacheCreate5mTokens: row.CacheCreation5mInputTokens,
+		ThinkingTokens:      row.ThinkingTokens,
+		Effort:              row.Effort,
 	}, false)
+	if !replyPersisted {
+		a.moveRefusedRowCost(ctx, sess, row, observability.SpanFromContext(ctx))
+	}
 	a.pruneFinishedTurn(ctx, sess.ID, replyPersisted)
 
 	if perr := a.memory.PersistSession(ctx, sess); perr != nil {
@@ -387,8 +472,9 @@ func recordedStepForBatch(events []eventlog.ExecutionEvent, batch Message) (step
 // matchRecordedCalls maps each call in saved (the batch as the session holds
 // it) to its index in recorded (the LLM response as the event log holds it).
 // Calls match on name and input, in order. The saved batch may lack
-// query_tool_result calls, which PersistMessage drops; any other difference
-// means the two are different batches.
+// query_tool_result calls: an earlier loom did not store them, and this loom
+// does, so the skip keeps sessions stored by an earlier loom resumable. Any
+// other difference means the two are different batches.
 func matchRecordedCalls(recorded, saved []ToolCall) ([]int, bool) {
 	positions := make([]int, 0, len(saved))
 	r := 0
@@ -423,6 +509,164 @@ const queryToolResultName = "query_tool_result"
 // responses apart.
 func sameToolCall(a, b ToolCall) bool {
 	return a.ID == b.ID && a.Name == b.Name && canonicalJSON(a.Input) == canonicalJSON(b.Input)
+}
+
+// replayRecordedMessage rebuilds the assistant message of the newest recorded
+// LLM response from its llm_call_result event, so the resume carries on with
+// that response's tool calls instead of calling the model again. It returns
+// the message to append and whether one was found; the caller appends it only
+// after the unsaved-batch refusals have passed, so a refused resume leaves the
+// session unchanged, and reports whether that append persisted (the park gate
+// and the step prune below need the same durability fact the loop's
+// appendMessage flag carries). It replays only when all of
+// these hold, and otherwise leaves everything to the existing paths (a fresh
+// call, or the refusals):
+//   - the response has tool calls, its payload decodes, and it did not stop
+//     at max_tokens (truncated calls; the breaker's refusal holds even when
+//     its prune fails);
+//   - the recorded step's intent names the turn the session still ends in
+//     (answered_turn equals the tail message's Turn; an intent without the
+//     field is refused);
+//   - the recorded step is the highest step holding an llm_call_intent — the
+//     response must answer the LLM call the crash interrupted. A result below
+//     that step belongs to a turn that already failed after recording it (the
+//     output-token circuit breaker's exit, say) and its batch must not run as
+//     the answer to a later turn's message;
+//   - no saved assistant message, in the session or folded, already holds that
+//     batch;
+//   - none of the batch's calls has an intent, so nothing ran (a batch with
+//     intents is the unsaved-batch case, which stays a refusal);
+//   - the session ends in the turn's user message, or in a finished tool batch
+//     that awaits the next response, so the message goes where it belongs.
+//
+// declined names why a recorded response was not replayed, for the resume's
+// trace; it is empty when the response is replayed or none was recorded.
+func (a *Agent) replayRecordedMessage(ctx context.Context, sess *Session, sessionID string, events []eventlog.ExecutionEvent) (_ Message, found bool, declined string) {
+	var recorded *eventlog.ExecutionEvent
+	for i := range events {
+		e := &events[i]
+		if e.EventType == eventlog.EventLLMCallResult && (recorded == nil || e.StepIndex >= recorded.StepIndex) {
+			recorded = e
+		}
+	}
+	if recorded == nil {
+		return Message{}, false, ""
+	}
+	highestIntent := -1
+	var intentAtHighest *eventlog.ExecutionEvent
+	for i := range events {
+		if e := &events[i]; e.EventType == eventlog.EventLLMCallIntent && e.StepIndex > highestIntent {
+			highestIntent = e.StepIndex
+			intentAtHighest = e
+		}
+	}
+	if recorded.StepIndex != highestIntent {
+		return Message{}, false, "not_highest_step"
+	}
+	var resp LLMResponse
+	if err := json.Unmarshal(recorded.Payload, &resp); err != nil {
+		return Message{}, false, "undecodable"
+	}
+	if len(resp.ToolCalls) == 0 {
+		return Message{}, false, "no_tool_calls"
+	}
+	// A response cut off at max_tokens is never replayed: its tool calls may
+	// be truncated, and it is the response the output-token breaker refuses.
+	// Deciding from the durable payload keeps the refusal standing when the
+	// breaker exit's best-effort prune fails.
+	if resp.StopReason == "max_tokens" {
+		return Message{}, false, "max_tokens"
+	}
+	for _, e := range events {
+		if e.EventType == eventlog.EventToolCallIntent && e.StepIndex == recorded.StepIndex && !isQueryToolResultIntent(e) {
+			return Message{}, false, "started_calls"
+		}
+	}
+	msgs := rawSessionMessages(sess)
+	if len(msgs) == 0 || !(unansweredTurnTail(msgs) || msgs[len(msgs)-1].Role == "tool") {
+		return Message{}, false, "not_awaiting_response"
+	}
+	// The response must be the answer to the turn the session still ends in.
+	// The intent payload carries that turn (the opening user message's Turn);
+	// a later turn's message has a strictly greater Turn, so a batch chosen
+	// for an earlier, already-failed turn is refused. Intents written before
+	// this field existed carry no turn: refuse (fail closed) — the replay is
+	// an optimization, and a fresh model call is always correct.
+	// A fold call's reply is never a batch to run (it is discarded when it
+	// holds tool calls), so a fold intent is refused from the durable record,
+	// not from the discard site's best-effort prune.
+	var intentMeta struct {
+		AnsweredTurn *int64 `json:"answered_turn"`
+		Model        string `json:"model"`
+		Fold         bool   `json:"fold"`
+	}
+	if intentAtHighest == nil || json.Unmarshal(intentAtHighest.Payload, &intentMeta) != nil {
+		return Message{}, false, "no_answered_turn"
+	}
+	if intentMeta.Fold {
+		return Message{}, false, "fold"
+	}
+	if intentMeta.AnsweredTurn == nil {
+		return Message{}, false, "no_answered_turn"
+	}
+	if *intentMeta.AnsweredTurn != msgs[len(msgs)-1].Turn {
+		return Message{}, false, "turn_mismatch"
+	}
+	saved := func(list []Message) bool {
+		for _, m := range list {
+			if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+				if _, match := matchRecordedCalls(resp.ToolCalls, m.ToolCalls); match {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if saved(msgs) {
+		return Message{}, false, "already_saved"
+	}
+	if a.memory != nil && a.memory.store != nil {
+		rows, err := a.memory.store.ListMessagesBySeqRange(ctx, sessionID, 1, math.MaxInt64)
+		if err != nil {
+			zap.L().Warn("failed to read folded messages; not replaying the recorded response",
+				zap.String("session_id", sessionID), zap.Error(err))
+			return Message{}, false, "store_read_failed"
+		}
+		var folded []Message
+		for _, m := range rows {
+			if m.Folded {
+				folded = append(folded, m)
+			}
+		}
+		if saved(folded) {
+			return Message{}, false, "already_saved"
+		}
+	}
+	return Message{
+		Role:                "assistant",
+		Content:             resp.Content,
+		ToolCalls:           resp.ToolCalls,
+		StopReason:          resp.StopReason,
+		Thinking:            resp.Thinking,
+		ThinkingBlocks:      resp.ThinkingBlocks,
+		AgentID:             a.GetID(),
+		TokenCount:          resp.Usage.TotalTokens,
+		CostUSD:             resp.Usage.CostUSD,
+		InputTokens:         resp.Usage.InputTokens,
+		OutputTokens:        resp.Usage.OutputTokens,
+		CacheReadTokens:     resp.Usage.CacheReadInputTokens,
+		CacheCreateTokens:   resp.Usage.CacheCreationInputTokens,
+		CacheCreate1hTokens: resp.Usage.CacheCreation1hInputTokens,
+		CacheCreate5mTokens: resp.Usage.CacheCreation5mInputTokens,
+		ThinkingTokens:      resp.Usage.ThinkingTokens,
+		Effort:              resp.Usage.Effort,
+		// The row is billed to the model that answered, recorded in the
+		// intent — not the resuming agent's model, which may have changed
+		// between crash and resume. Setting it here also keeps appendMessage
+		// from filling in the resuming agent's model.
+		Model:     intentMeta.Model,
+		Timestamp: time.Now(),
+	}, true, ""
 }
 
 // unansweredTurnTail reports whether msgs ends in a user message that opened
@@ -465,9 +709,9 @@ func unsavedBatchStep(events []eventlog.ExecutionEvent, msgs []Message) (int, er
 	for _, e := range events {
 		switch e.EventType {
 		case eventlog.EventToolCallIntent:
-			// query_tool_result only reads this turn's in-memory results and is
-			// never saved with its batch, so a step holding only those has
-			// nothing a re-run could do twice.
+			// query_tool_result only reads this turn's in-memory results, so a
+			// step holding only those has nothing a re-run could do twice. (An
+			// earlier loom also did not store those calls with their batch.)
 			if !isQueryToolResultIntent(e) {
 				dispatched[e.StepIndex] = true
 			}
@@ -508,12 +752,17 @@ func unsavedBatchStep(events []eventlog.ExecutionEvent, msgs []Message) (int, er
 	return 0, nil
 }
 
-// unsavedBatchStepWithFolded is unsavedBatchStep that also counts messages
-// compression has folded. Folded rows leave L1, which is all msgs holds, but
-// they are saved: a step the log kept because its tool row did not persist can
-// have its assistant message folded by a later turn, and it must not read as
-// lost. Only a step still unmatched is looked up, so a session without folds
-// pays no extra read; a failed read keeps the refusal.
+// unsavedBatchStepWithFolded is unsavedBatchStep checked again against the
+// store when the rows in memory do not match. msgs is L1, and L1 can show a
+// saved batch in a form that does not match its recorded response: a fold
+// removes folded rows from L1, and the in-loop fold keeps an assistant row
+// with its calls removed in memory (foldSplitLocked; on reload,
+// dropFoldedCalls). A step the log kept because one of its tool rows did not
+// persist can be in either state, and it must not read as lost. The store
+// holds every saved assistant row with its full tool_calls_json, folded or
+// not, so the second check matches the steps against those rows, in seq
+// order. Only a session with an unmatched step pays the extra read; a failed
+// read keeps the refusal.
 func (a *Agent) unsavedBatchStepWithFolded(ctx context.Context, sessionID string, events []eventlog.ExecutionEvent, msgs []Message) (int, error) {
 	step, err := unsavedBatchStep(events, msgs)
 	if !errors.Is(err, ErrBatchNotSaved) || a.memory == nil || a.memory.store == nil {
@@ -521,21 +770,20 @@ func (a *Agent) unsavedBatchStepWithFolded(ctx context.Context, sessionID string
 	}
 	rows, lerr := a.memory.store.ListMessagesBySeqRange(ctx, sessionID, 1, math.MaxInt64)
 	if lerr != nil {
-		zap.L().Warn("failed to read folded messages; keeping the unsaved-batch refusal",
+		zap.L().Warn("failed to read the stored messages; keeping the unsaved-batch refusal",
 			zap.String("session_id", sessionID), zap.Error(lerr))
 		return step, err
 	}
-	var all []Message
+	var stored []Message
 	for _, m := range rows {
-		if m.Folded && m.Role == "assistant" && len(m.ToolCalls) > 0 {
-			all = append(all, m)
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			stored = append(stored, m)
 		}
 	}
-	if len(all) == 0 {
+	if len(stored) == 0 {
 		return step, err
 	}
-	// Folded rows are older than everything in L1, and steps are matched in order.
-	return unsavedBatchStep(events, append(all, msgs...))
+	return unsavedBatchStep(events, stored)
 }
 
 // isQueryToolResultIntent reports whether a tool_call_intent event is for the
@@ -600,6 +848,40 @@ func (a *Agent) backfillFromResultEvent(ctx Context, sess *Session, call ToolCal
 		Timestamp:  time.Now(),
 	}, false)
 	return persisted, nil
+}
+
+// failUnknownOutcome closes a call whose outcome is unknown, under
+// UnknownOutcomeFail: it records a failed result (so a second resume sees a
+// known result and does not decide again) and backfills the tool row from it.
+// The call is never re-run. The decision is made visible on the resume span and
+// in the log — the synthetic result row alone reads like the tool's own
+// failure, and nothing else says an agent decided the outcome was unknown.
+func (a *Agent) failUnknownOutcome(ctx context.Context, agentCtx Context, sess *Session, span *observability.Span, step, position int, call ToolCall) (persisted bool, err error) {
+	const msg = "outcome unknown: this call was started before a crash and no result was recorded; do not assume it ran, and do not assume it did not"
+	payload, err := json.Marshal(map[string]interface{}{
+		"result": shuttle.Result{
+			Success:  false,
+			Error:    &shuttle.Error{Code: "outcome_unknown", Message: msg},
+			Metadata: map[string]interface{}{"outcome_unknown": true},
+		},
+		"error": msg,
+	})
+	if err != nil {
+		return false, fmt.Errorf("building the unknown-outcome result for call %s: %w", call.ID, err)
+	}
+	if err := a.eventLog.RecordResult(ctx, sess.ID, step, position, eventlog.EventToolCallResult, call.ID, payload); err != nil {
+		return false, fmt.Errorf("recording the unknown-outcome result for call %s: %w", call.ID, err)
+	}
+	span.AddEvent("resume_session.unknown_outcome_failed", map[string]interface{}{
+		"tool":           call.Name,
+		"call_id":        call.ID,
+		"step_index":     step,
+		"batch_position": position,
+	})
+	zap.L().Warn("unknown-outcome call closed as failed",
+		zap.String("session_id", sess.ID), zap.String("tool", call.Name),
+		zap.String("call_id", call.ID), zap.Int("step_index", step), zap.Int("batch_position", position))
+	return a.backfillFromResultEvent(agentCtx, sess, call, eventlog.ExecutionEvent{Payload: payload})
 }
 
 // ErrNoExecutionGap is returned by ResolveExecutionGap when the session has
@@ -672,7 +954,13 @@ func (a *Agent) ResolveExecutionGap(ctx context.Context, sessionID string, outco
 	defer a.tracer.EndSpan(span)
 	span.SetAttribute(observability.AttrSessionID, sessionID)
 
-	sess := a.memory.GetOrCreateSessionWithAgent(ctx, sessionID, a.config.Name, "")
+	sess := a.memory.ReloadPendingSession(ctx, sessionID, a.config.Name)
+	if a.memory.isLoadPlaceholder(sess) {
+		err := fmt.Errorf("resolve execution gap in session %s: %w", sessionID, ErrSessionNotLoaded)
+		span.RecordError(err)
+		span.AddEvent("resume.refused", map[string]interface{}{"reason": "session_not_loaded"})
+		return nil, err
+	}
 	events, err := a.eventLog.LoadEvents(ctx, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("loading execution events: %w", err)

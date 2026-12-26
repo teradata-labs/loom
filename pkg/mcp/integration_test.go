@@ -22,6 +22,7 @@ package mcp_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -36,13 +37,14 @@ import (
 	"go.uber.org/zap"
 )
 
+// Keep the Windows test budget for the protocol after npm preparation.
+const filesystemTestTimeout = 150 * time.Second
+
 // skipIfNoNPX skips the test if npx is not available
 func skipIfNoNPX(t *testing.T) {
-	if _, err := os.Stat("/usr/local/bin/npx"); os.IsNotExist(err) {
-		// Try common locations
-		if _, err := os.Stat("/usr/bin/npx"); os.IsNotExist(err) {
-			t.Skip("npx not found - skipping integration test (install Node.js and npm)")
-		}
+	t.Helper()
+	if _, err := exec.LookPath("npx"); err != nil {
+		t.Skip("npx not found - skipping integration test (install Node.js and npm)")
 	}
 }
 
@@ -241,7 +243,7 @@ func TestMCPClient_ErrorHandling_Integration(t *testing.T) {
 func setupFilesystemClient(t *testing.T) (context.Context, *client.Client) {
 	t.Helper()
 	skipIfNoNPX(t)
-	ctx, server := mcptest.PrepareServer(t, mcptest.Filesystem, 30*time.Second)
+	ctx, server := mcptest.PrepareServer(t, mcptest.Filesystem, filesystemTestTimeout)
 	logger := zap.NewNop()
 	trans, err := transport.NewStdioTransport(transport.StdioConfig{
 		Command: server.Command,

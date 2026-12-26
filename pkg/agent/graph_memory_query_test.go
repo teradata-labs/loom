@@ -260,3 +260,36 @@ func TestGraphMemoryNoteTruncatesQueryAttribute(t *testing.T) {
 	assert.LessOrEqual(t, len([]rune(recorded)), maxPreviewLen+1, "recall.query must be truncated")
 	assert.Less(t, len(recorded), len(longQuery))
 }
+
+func TestTruncatePreviewRedactsAcrossBoundary(t *testing.T) {
+	pad := strings.Repeat("a", maxPreviewLen-10)
+	cases := []struct {
+		name      string
+		input     string
+		forbidden string
+	}{
+		{
+			name:      "credit card across 200-rune edge",
+			input:     pad + " 4111 1111 1111 1111 trailing",
+			forbidden: "4111",
+		},
+		{
+			name:      "email across 200-rune edge",
+			input:     pad + " jane.doe@example.com trailing",
+			forbidden: "jane.doe",
+		},
+		{
+			name:      "api key across 200-rune edge",
+			input:     pad + " sk-ant-api03-abcdefghijklmnop1234567890 trailing",
+			forbidden: "sk-ant-",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncatePreview(tc.input)
+			assert.LessOrEqual(t, len([]rune(got)), maxPreviewLen+1)
+			assert.NotContains(t, got, tc.forbidden)
+		})
+	}
+}

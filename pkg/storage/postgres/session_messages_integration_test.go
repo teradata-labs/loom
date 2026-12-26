@@ -48,7 +48,8 @@ func TestMessages_RoundTrip_ContextCompilationColumns(t *testing.T) {
 	save(agent.Message{Role: "user", Content: "q1"}, true)
 	save(agent.Message{Role: "assistant", ToolCalls: []agent.ToolCall{{ID: "c1", Name: "query"}},
 		CostUSD: 0.5, InputTokens: 10, OutputTokens: 20, CacheReadTokens: 30, CacheCreateTokens: 7,
-		CacheCreate1hTokens: 4, CacheCreate5mTokens: 3, ThinkingTokens: 12, Model: "claude-opus-5-5", Effort: "high"}, false)
+		CacheCreate1hTokens: 4, CacheCreate5mTokens: 3, ThinkingTokens: 12, Model: "claude-opus-5-5", Effort: "high",
+		Thinking: "the table is small, one query is enough", StopReason: "tool_use"}, false)
 	save(agent.Message{Role: "tool", ToolUseID: "c1", Content: "42 rows"}, false)
 	save(agent.Message{Role: "user", Content: "q2"}, true)
 
@@ -72,6 +73,13 @@ func TestMessages_RoundTrip_ContextCompilationColumns(t *testing.T) {
 	require.Equal(t, 3, billed.CacheCreate5mTokens)
 	require.Equal(t, 12, billed.ThinkingTokens)
 	require.Equal(t, 7, billed.CacheCreateTokens)
+
+	// The thinking text and the stop reason come back with the message, as
+	// in the SQLite store.
+	require.Equal(t, "the table is small, one query is enough", billed.Thinking)
+	require.Equal(t, "tool_use", billed.StopReason)
+	require.Empty(t, msgs[0].Thinking, "a row with no thinking reads back empty")
+	require.Empty(t, msgs[0].StopReason, "a row no reply was made from reads back with no stop reason")
 
 	// Relief roundtrip: fold the first user row.
 	firstSeq, err := strconv.ParseInt(msgs[0].ID, 10, 64)
@@ -137,5 +145,71 @@ func TestMessages_CrossAgentReadsFilterFolded(t *testing.T) {
 	require.NotEmpty(t, fromParent, "the unfolded coordinator row is visible to the child")
 	for _, m := range fromParent {
 		require.NotEqual(t, "folded-away", m.Content, "LoadMessagesFromParentSession must not return folded rows")
+	}
+}
+
+// Every read of a message returns its thinking text and its stop reason: the
+// session with its messages, the session's messages, a span of them, an
+// agent's, a parent session's, and both searches. Each read has its own
+// SELECT in front of the one scan, so each is read here.
+func TestMessages_EveryReadReturnsThinkingAndStopReason(t *testing.T) {
+	pool := testPool(t)
+	store := testSessionStore(t, pool)
+
+	userID := uniqueID("user-think")
+	agentID := uniqueID("agent-think")
+	parentID := createTestSession(t, store, userID, uniqueID("sess-think-parent"), agentID)
+	ctx := ContextWithUserID(context.Background(), userID)
+
+	const wantThinking = "the quagga question has one answer"
+	const wantStop = "max_tokens"
+	require.NoError(t, store.SaveMessage(ctx, parentID, &agent.Message{
+		Role: "assistant", Content: "quagga", Thinking: wantThinking, StopReason: wantStop,
+		SessionContext: "coordinator"}, true))
+
+	childID := createTestSession(t, store, userID, uniqueID("sess-think-child"), uniqueID("agent-think-child"))
+	_, err := pool.Exec(ctx, "UPDATE sessions SET parent_session_id = $1 WHERE id = $2", parentID, childID)
+	require.NoError(t, err)
+
+	reads := map[string]func() ([]agent.Message, error){
+		"LoadSession": func() ([]agent.Message, error) {
+			sess, err := store.LoadSession(ctx, parentID)
+			if err != nil || sess == nil {
+				return nil, err
+			}
+			return sess.Messages, nil
+		},
+		"LoadMessages": func() ([]agent.Message, error) { return store.LoadMessages(ctx, parentID) },
+		"ListMessagesBySeqRange": func() ([]agent.Message, error) {
+			msgs, err := store.LoadMessages(ctx, parentID)
+			if err != nil || len(msgs) != 1 {
+				return nil, err
+			}
+			seq, err := strconv.ParseInt(msgs[0].ID, 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			return store.ListMessagesBySeqRange(ctx, parentID, seq, seq)
+		},
+		"LoadMessagesForAgent": func() ([]agent.Message, error) { return store.LoadMessagesForAgent(ctx, agentID) },
+		"LoadMessagesFromParentSession": func() ([]agent.Message, error) {
+			return store.LoadMessagesFromParentSession(ctx, childID)
+		},
+		"SearchMessages in a session": func() ([]agent.Message, error) {
+			return store.SearchMessages(ctx, parentID, "quagga", 5)
+		},
+		"SearchMessages in every session": func() ([]agent.Message, error) {
+			return store.SearchMessages(ctx, "", "quagga", 5)
+		},
+		"SearchMessagesByAgent": func() ([]agent.Message, error) {
+			return store.SearchMessagesByAgent(ctx, agentID, "quagga", 5)
+		},
+	}
+	for name, read := range reads {
+		got, err := read()
+		require.NoError(t, err, name)
+		require.Len(t, got, 1, name)
+		require.Equal(t, wantThinking, got[0].Thinking, "%s: thinking", name)
+		require.Equal(t, wantStop, got[0].StopReason, "%s: stop reason", name)
 	}
 }

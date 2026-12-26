@@ -294,6 +294,7 @@ The `ExecutionStage` enum defines the following stages:
 - `EXECUTION_STAGE_GUARDRAIL_CHECK` - Running guardrail checks
 - `EXECUTION_STAGE_SELF_CORRECTION` - Agent self-correcting
 - `EXECUTION_STAGE_HUMAN_IN_THE_LOOP` - Waiting for human input
+- `EXECUTION_STAGE_CONTEXT_FOLD` - The agent folded its context; one message per applied fold, then the turn goes on
 - `EXECUTION_STAGE_COMPLETED` - Execution finished
 - `EXECUTION_STAGE_FAILED` - Execution failed
 

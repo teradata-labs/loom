@@ -843,7 +843,7 @@
         "maxModelContextTokens": {
           "type": "integer",
           "format": "int32",
-          "description": "The context window the model is served with, when it is below the\nmodel's listed window: a vLLM --max-model-len, a TGI --max-total-tokens,\nan Ollama num_ctx. A step whose results together would exceed it, less\nthe reply reservation, has them replaced before the send. Taken as given,\nabove or below the listing. If not set, the model's listed window is the\nlimit, on every provider."
+          "description": "The context window the model is served with, when it is below the\nmodel's listed window: a vLLM --max-model-len, a TGI --max-total-tokens,\nan Ollama num_ctx. A step whose results together would exceed it, less\nthe reply reservation, has them replaced before the send. Taken as given,\nabove or below the listing. If not set, the model's listed window is the\nlimit, on every provider. On compressor_llm it is the compressor model's\nserved window: a fold sends the compressor no more than it, less the\ncompressor's max_tokens, and chunks a larger region. It applies to the\nconfigured model only, not to a model set by a runtime switch."
         },
         "gatewayRouting": {
           "$ref": "#/definitions/v1LLMGatewayRouting",

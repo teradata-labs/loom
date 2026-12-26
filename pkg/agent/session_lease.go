@@ -86,9 +86,33 @@ func leaseLostError(ctx context.Context, err error) error {
 //
 // It returns a context that is cancelled with cause ErrSessionLeaseLost if the
 // lease is lost, and a release function the caller must defer. The lease is
-// renewed every TTL/3 while held. Without an event log it returns ctx
-// unchanged and a no-op release.
+// renewed every TTL/3 while held. Without an event log it takes no lease and
+// returns ctx unchanged and a no-op release.
+//
+// On both paths it first creates the stored row of a session that has none
+// (Memory.ensurePendingSessionRow): every entry into the loop comes through
+// here, after the session is in memory and before the entry's first write.
 func (a *Agent) holdSessionLease(ctx context.Context, sessionID string) (context.Context, func(), error) {
+	// A session first seen during an outage has no stored row, and neither
+	// has a new session whose first save failed. With an event log the lease
+	// row references the session row: without the row no turn could ever
+	// take the lease. Without one the message rows reference it: every
+	// message save of the turn would fail on the foreign key with a warning,
+	// and the turn's messages would never be stored.
+	if a.memory != nil {
+		if err := a.memory.ensurePendingSessionRow(ctx, sessionID); err != nil {
+			if a.eventLog != nil {
+				a.memory.log().Error("could not create the missing row of a session; the session lease will fail",
+					zap.String("session_id", sessionID), zap.Error(err))
+				return nil, nil, fmt.Errorf("taking the session lease: %w", err)
+			}
+			// Without an event log the store is not needed to run a turn:
+			// a turn runs through a store outage on the cached session, and
+			// each save that fails is logged. The same holds here.
+			a.memory.log().Error("could not create the missing row of a session; the messages of this turn will not be stored",
+				zap.String("session_id", sessionID), zap.Error(err))
+		}
+	}
 	if a.eventLog == nil {
 		return ctx, func() {}, nil
 	}

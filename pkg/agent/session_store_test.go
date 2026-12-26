@@ -17,9 +17,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -641,4 +645,32 @@ func TestSessionStore_ConcurrentLoadSession(t *testing.T) {
 	if len(messages) != 15 {
 		t.Errorf("Expected 15 messages, got %d", len(messages))
 	}
+}
+
+// CreateSessionIfAbsent inserts a missing row and leaves an existing row as
+// it is: a stand-in is never saved over a stored session (E7).
+func TestSessionStore_CreateSessionIfAbsent(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "s.db"), observability.NewNoOpTracer())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	created, err := store.CreateSessionIfAbsent(ctx, &Session{ID: "s-new", AgentID: "a", CreatedAt: time.Now(), UpdatedAt: time.Now()})
+	require.NoError(t, err, "a missing row is created")
+	assert.True(t, created, "the row was inserted")
+	exists, err := store.SessionExists(ctx, "s-new")
+	require.NoError(t, err)
+	assert.True(t, exists, "the row exists")
+
+	require.NoError(t, store.SaveSession(ctx, &Session{ID: "s-kept", AgentID: "a", Name: "kept",
+		Context: map[string]interface{}{"k": "v"}, TotalCostUSD: 1.5, CreatedAt: time.Now(), UpdatedAt: time.Now()}))
+	created, err = store.CreateSessionIfAbsent(ctx, &Session{ID: "s-kept", AgentID: "other", Context: map[string]interface{}{}, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+	require.NoError(t, err, "an existing row is not an error")
+	assert.False(t, created, "nothing was inserted")
+	got, err := store.LoadSession(ctx, "s-kept")
+	require.NoError(t, err)
+	assert.Equal(t, "kept", got.Name, "the name is unchanged")
+	assert.Equal(t, "a", got.AgentID, "the agent is unchanged")
+	assert.Equal(t, "v", got.Context["k"], "the context is unchanged")
+	assert.InDelta(t, 1.5, got.TotalCostUSD, 1e-9, "the cost is unchanged")
 }

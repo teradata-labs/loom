@@ -32,6 +32,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/vercelgateway"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/shuttle/builtin"
 	"github.com/zalando/go-keyring"
 	"gopkg.in/yaml.v3"
 )
@@ -967,6 +968,11 @@ type WebSearchConfig struct {
 	// DefaultProvider is the default web search provider to use
 	DefaultProvider string `mapstructure:"default_provider"`
 
+	// OnlyProvider, when set, is the one provider web_search may use: the
+	// model's provider and api_key are ignored and no other provider is
+	// suggested, so search words never go to another company.
+	OnlyProvider string `mapstructure:"only_provider"`
+
 	// Endpoints holds API endpoint URLs (configurable for proxies or self-hosted)
 	Endpoints WebSearchEndpointsConfig `mapstructure:"endpoints"`
 
@@ -1003,6 +1009,12 @@ type WebSearchEndpointsConfig struct {
 // it off cannot be resumed (resume refuses them).
 type ExecutionLogConfig struct {
 	Enabled bool `mapstructure:"enabled"`
+
+	// UnknownOutcome is what a resume does with a call that has a recorded
+	// intent and no result: "stop" (default) returns an execution gap for an
+	// operator to resolve; "fail" records the call as failed with "outcome
+	// unknown" and lets the turn go on, for agents nobody is watching.
+	UnknownOutcome string `mapstructure:"unknown_outcome"`
 }
 
 type LearningConfig struct {
@@ -1516,6 +1528,7 @@ func setDefaults() {
 	viper.SetDefault("communication.store.path", defaultDBPath) // Reuse same database as sessions
 	viper.SetDefault("communication.gc.enabled", true)
 	viper.SetDefault("execution_log.enabled", false)
+	viper.SetDefault("execution_log.unknown_outcome", "stop")
 	viper.SetDefault("communication.gc.strategy", "ref_counting")
 	viper.SetDefault("communication.gc.interval", 300) // 5 minutes
 	viper.SetDefault("communication.auto_promote.enabled", true)
@@ -1963,6 +1976,11 @@ func (c *Config) Validate() error {
 
 	if err := c.validateShellExecute(); err != nil {
 		return err
+	}
+
+	if p := c.Tools.WebSearch.OnlyProvider; strings.TrimSpace(p) != "" && !builtin.IsWebSearchProvider(p) {
+		return fmt.Errorf("tools.web_search.only_provider %q is not a web search provider (use one of: %s)",
+			p, strings.Join(builtin.WebSearchProviders, ", "))
 	}
 
 	if err := c.Decision.endpoint().Validate(); err != nil {

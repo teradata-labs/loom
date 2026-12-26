@@ -156,8 +156,8 @@ func (a *Agent) groupIneligibility(name string) string {
 //
 // A member whose intent failed settles last, after the members before it, so
 // its error row still lands in call order. Resume credits rows to calls in
-// order within a ToolUseID (locateParkedBatch), and Gemini (whose IDs are
-// function names) and Ollama (no IDs) pair results with calls by order.
+// order within a ToolUseID (locateParkedBatch), and Gemini (which names a
+// result by its function) and Ollama (no IDs) pair results with calls by order.
 func (a *Agent) dispatchGroup(ctx Context, session *Session, calls []ToolCall, first int, st *batchState) int {
 	consumed := len(calls)
 	pcs := make([]*preparedCall, 0, len(calls))

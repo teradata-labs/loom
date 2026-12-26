@@ -72,9 +72,6 @@ func NewSDKClient(cfg Config) (*SDKClient, error) {
 	if cfg.MaxTokens == 0 {
 		cfg.MaxTokens = DefaultBedrockMaxTokens
 	}
-	if cfg.Temperature == 0 {
-		cfg.Temperature = DefaultBedrockTemperature
-	}
 
 	// Build AWS config for Bedrock.
 	// Bearer token is highest priority — skip SigV4 credential loading entirely.
@@ -198,6 +195,43 @@ func (c *SDKClient) Model() string {
 	return c.modelID
 }
 
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *SDKClient) MaxTokens() int { return int(c.maxTokens) }
+
+// ThinkingOffWhenSuppressed reports whether a request marked by
+// llm.ContextSuppressThinking goes out with thinking off
+// (types.ThinkingSuppressionReporter). The agent asks it before it records a
+// marked send. The answer comes from thinkingConfig, the builder of the
+// request's thinking field (llm.SuppressionTurnsThinkingOff): true only when
+// the unmarked request carries enabled+budget thinking and the mark removes
+// it.
+func (c *SDKClient) ThinkingOffWhenSuppressed() bool {
+	return llm.SuppressionTurnsThinkingOff(c.thinkingForm)
+}
+
+// ThinkingForm returns the thinking form an unmarked request carries
+// (types.ThinkingSuppressionReporter), read from thinkingConfig. The agent
+// records it on the llm.thinking_suppressed event.
+func (c *SDKClient) ThinkingForm() string {
+	return c.thinkingForm(context.Background())
+}
+
+// thinkingForm names the thinking field that thinkingConfig builds for ctx
+// (types.ThinkingForm*). ThinkingOffWhenSuppressed and ThinkingForm call it.
+func (c *SDKClient) thinkingForm(ctx context.Context) string {
+	t := c.thinkingConfig(ctx)
+	switch {
+	case t.OfAdaptive != nil:
+		return llmtypes.ThinkingFormAdaptive
+	case t.OfEnabled != nil:
+		return llmtypes.ThinkingFormBudget
+	default:
+		return llmtypes.ThinkingFormNone
+	}
+}
+
 // requiresStreaming reports whether the Anthropic SDK would reject a
 // non-streaming Messages.New call for this client's model + max_tokens.
 // The SDK pre-flights non-streaming requests via CalculateNonStreamingTimeout
@@ -317,12 +351,12 @@ func (c *SDKClient) thinkingEnabled(ctx context.Context) bool {
 }
 
 // temperatureParam returns the request temperature, or the zero value when
-// thinking is on. Anthropic rejects any temperature other than 1 alongside
-// thinking, so a configured 0.2 would fail every request at any level above
-// off. Omitting the field takes the API default, which is the only value
-// thinking accepts.
+// none was configured or thinking is on. An unset temperature is left to the
+// model. Anthropic rejects any temperature other than 1 alongside thinking, so
+// a configured 0.2 would fail every request at any level above off. Omitting
+// the field takes the API default, which is the only value thinking accepts.
 func (c *SDKClient) temperatureParam(ctx context.Context) param.Opt[float64] {
-	if c.thinkingEnabled(ctx) {
+	if c.temperature == 0 || c.thinkingEnabled(ctx) {
 		return param.Opt[float64]{}
 	}
 	return anthropic.Float(c.temperature)

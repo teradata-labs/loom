@@ -206,6 +206,11 @@ func (c *Client) Model() string {
 	return c.model
 }
 
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *Client) MaxTokens() int { return c.maxTokens }
+
 // Sources of a tool-mode decision, reported in the response metadata
 // ("tool_mode_source"), the debug log and the llm.ollama.tool_mode_source
 // span attribute.
@@ -503,6 +508,17 @@ func sanitizeSchemaTypes(schema *shuttle.JSONSchema) *shuttle.JSONSchema {
 	return &cp
 }
 
+// issuedToolCallID returns id when Ollama issued it, and "" for an id the
+// client made (llm.NewToolCallID). convertMessages calls it for every id it
+// sends: Ollama did not issue a minted id, so the request leaves it out, as
+// it did when such a call had no id at all.
+func issuedToolCallID(id string) string {
+	if llm.IsMintedToolCallID(id) {
+		return ""
+	}
+	return id
+}
+
 // convertMessages converts agent messages to Ollama format. native is the
 // request's tool mode (resolveToolMode): it decides whether assistant tool
 // calls are echoed and whether tool results use the "tool" role.
@@ -510,10 +526,13 @@ func (c *Client) convertMessages(messages []llmtypes.Message, native bool) []oll
 	var apiMessages []ollamaMessage
 	// Tool call ID → name sent to the model, so each result can name its tool.
 	toolNames := make(map[string]string)
-	// Names of the latest assistant message's calls not yet answered by a
-	// result without an ID. Ollama before v0.12.10 returns tool calls with no
-	// ID; such results are paired with the calls by position.
-	var pending []string
+	// The latest assistant message's calls with no ID that no result has
+	// answered yet. Ollama before v0.12.10 returns tool calls with no ID.
+	// ChatStream now gives such a call a minted ID; a session stored before
+	// that holds calls and results with no ID, and such results are paired
+	// with those calls by position (llm.EmptyIDCalls). A call that has an ID
+	// is not paired this way: its result names it.
+	var pending llm.EmptyIDCalls
 
 	for _, msg := range messages {
 		switch msg.Role {
@@ -560,19 +579,20 @@ func (c *Client) convertMessages(messages []llmtypes.Message, native bool) []oll
 			// Echo the model's own tool calls. Without them the history shows
 			// tool results nobody asked for, and the model repeats the call.
 			if native {
-				pending = pending[:0]
+				pending.Reset()
 				for _, tc := range msg.ToolCalls {
 					name := llm.SanitizeToolName(tc.Name)
 					if tc.ID != "" {
 						toolNames[tc.ID] = name
+					} else {
+						pending.Add(name)
 					}
-					pending = append(pending, name)
 					args := tc.Input
 					if args == nil {
 						args = map[string]interface{}{}
 					}
 					apiMsg.ToolCalls = append(apiMsg.ToolCalls, ollamaToolCall{
-						ID:       tc.ID,
+						ID:       issuedToolCallID(tc.ID),
 						Type:     "function",
 						Function: ollamaFunctionCall{Name: name, Arguments: args},
 					})
@@ -586,14 +606,14 @@ func (c *Client) convertMessages(messages []llmtypes.Message, native bool) []oll
 				// alongside a following user-role sidecar (no consecutive
 				// same-role messages).
 				name := toolNames[msg.ToolUseID]
-				if msg.ToolUseID == "" && len(pending) > 0 {
-					name, pending = pending[0], pending[1:]
+				if msg.ToolUseID == "" {
+					name, _ = pending.Next()
 				}
 				apiMessages = append(apiMessages, ollamaMessage{
 					Role:       "tool",
 					Content:    msg.Content,
 					ToolName:   name,
-					ToolCallID: msg.ToolUseID,
+					ToolCallID: issuedToolCallID(msg.ToolUseID),
 				})
 			} else {
 				// Fallback path: tool_result inlined as a user message. Route
@@ -827,8 +847,15 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 					params = make(map[string]interface{})
 				}
 
+				// Ollama before v0.12.10 returns a tool call with no ID. The
+				// agent keys results, the fold and a parked approval by the
+				// ID, so a call with none gets a minted one.
+				callID := tc.ID
+				if callID == "" {
+					callID = llm.NewToolCallID()
+				}
 				toolCalls = append(toolCalls, llmtypes.ToolCall{
-					ID:    tc.ID,
+					ID:    callID,
 					Name:  llm.ReverseToolName(nameMap, tc.Function.Name),
 					Input: params,
 				})
@@ -836,7 +863,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 				// progress event reports the full argument size at once.
 				llmtypes.NotifyToolInputProgress(ctx, llmtypes.ToolInputProgress{
 					Index:      len(toolCalls) - 1,
-					ToolCallID: tc.ID,
+					ToolCallID: callID,
 					ToolName:   llm.ReverseToolName(nameMap, tc.Function.Name),
 					Bytes:      argsLen,
 				})

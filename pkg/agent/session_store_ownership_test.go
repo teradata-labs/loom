@@ -17,7 +17,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -313,4 +315,53 @@ func TestSQLiteHostileParentLinkageDoesNotLeak(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Contains(t, got[0].Content, "victim coordinator state")
+}
+
+// A session row the store cannot read fails the load of its owner only. The
+// owner filter is in the load's query (WHERE id = ? AND user_id = ?), so the
+// row of another user is never returned and its context_json is never parsed:
+// for that caller it is the same ErrSessionNotFound that a missing id gives.
+// CallerOwnsSession says "yours" to the owner alone and reads no session
+// data. The server relies on both (MultiAgentServer.findSessionOwner): it
+// answers UNAVAILABLE for the owner's unreadable session, and must never
+// answer it for another user's.
+func TestSQLiteUnreadableRowFailsForItsOwnerOnly(t *testing.T) {
+	store := newOwnershipTestStore(t)
+	owner, other := userCtx("user-a"), userCtx("user-b")
+	require.NoError(t, store.SaveSession(owner, ownedSession("sess-a")), "the owner's session must save")
+
+	res, err := store.db.Exec("UPDATE sessions SET context_json = '{not json' WHERE id = ?", "sess-a")
+	require.NoError(t, err, "the row must be made unreadable")
+	n, err := res.RowsAffected()
+	require.NoError(t, err, "the update must report its rows")
+	require.EqualValues(t, 1, n, "exactly the owner's row is damaged")
+
+	// The owner: the load fails, and not as "no such session".
+	loaded, err := store.LoadSession(owner, "sess-a")
+	require.Error(t, err, "the owner's load of an unreadable row must fail")
+	assert.Nil(t, loaded, "a failed load returns no session")
+	assert.False(t, errors.Is(err, ErrSessionNotFound), "an unreadable row is not a missing session: %v", err)
+	owned, err := store.CallerOwnsSession(owner, "sess-a")
+	require.NoError(t, err, "the ownership probe reads no session data, so the unreadable row does not fail it")
+	assert.True(t, owned, "the owner owns the unreadable row")
+
+	// Another user: the unreadable row reads exactly as a missing id.
+	_, foreignErr := store.LoadSession(other, "sess-a")
+	_, missingErr := store.LoadSession(other, "no-such-session")
+	require.ErrorIs(t, foreignErr, ErrSessionNotFound, "another user's unreadable row must read as not found")
+	require.ErrorIs(t, missingErr, ErrSessionNotFound, "a missing id must read as not found")
+	assert.Equal(t, strings.ReplaceAll(missingErr.Error(), "no-such-session", "sess-a"), foreignErr.Error(),
+		"another user's unreadable row and a missing id must give the same error")
+	for name, id := range map[string]string{"the unreadable row of another user": "sess-a", "a missing id": "no-such-session"} {
+		owned, err = store.CallerOwnsSession(other, id)
+		require.NoError(t, err, "%s: the ownership probe must answer", name)
+		assert.False(t, owned, "%s: another user does not own it", name)
+	}
+
+	// Repaired: the owner loads the session again.
+	_, err = store.db.Exec("UPDATE sessions SET context_json = '{}' WHERE id = ?", "sess-a")
+	require.NoError(t, err, "the row must be repaired")
+	loaded, err = store.LoadSession(owner, "sess-a")
+	require.NoError(t, err, "the owner loads the repaired session")
+	assert.Equal(t, "user-a", loaded.UserID, "the repaired session is the owner's")
 }

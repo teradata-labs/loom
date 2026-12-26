@@ -8,8 +8,6 @@ package builtin
 import (
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/teradata-labs/loom/pkg/config"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -40,12 +38,7 @@ func validateAgentReferences(workflowSpec map[string]interface{}) *shuttle.Error
 				if stage, ok := stageRaw.(map[string]interface{}); ok {
 					if agentID, ok := stage["agent_id"].(string); ok {
 						if err := checkAgentExists(agentsDir, agentID); err != nil {
-							return &shuttle.Error{
-								Code: "INVALID_AGENT_REFERENCE",
-								Message: fmt.Sprintf("stage %d references non-existent agent '%s': %s",
-									i, agentID, err.Message),
-								Suggestion: fmt.Sprintf("Create agent '%s' first using create_agent action, or check the agent name", agentID),
-							}
+							return agentReferenceError(fmt.Sprintf("stage %d", i), agentID, err)
 						}
 					}
 				}
@@ -60,12 +53,7 @@ func validateAgentReferences(workflowSpec map[string]interface{}) *shuttle.Error
 				if task, ok := taskRaw.(map[string]interface{}); ok {
 					if agentID, ok := task["agent_id"].(string); ok {
 						if err := checkAgentExists(agentsDir, agentID); err != nil {
-							return &shuttle.Error{
-								Code: "INVALID_AGENT_REFERENCE",
-								Message: fmt.Sprintf("task %d references non-existent agent '%s': %s",
-									i, agentID, err.Message),
-								Suggestion: fmt.Sprintf("Create agent '%s' first using create_agent action, or check the agent name", agentID),
-							}
+							return agentReferenceError(fmt.Sprintf("task %d", i), agentID, err)
 						}
 					}
 				}
@@ -76,37 +64,51 @@ func validateAgentReferences(workflowSpec map[string]interface{}) *shuttle.Error
 	// Extract moderator_agent_id field (used by debate pattern)
 	if moderatorID, ok := workflowSpec["moderator_agent_id"].(string); ok && moderatorID != "" {
 		if err := checkAgentExists(agentsDir, moderatorID); err != nil {
-			return &shuttle.Error{
-				Code:       "INVALID_AGENT_REFERENCE",
-				Message:    fmt.Sprintf("moderator references non-existent agent '%s': %s", moderatorID, err.Message),
-				Suggestion: fmt.Sprintf("Create agent '%s' first using create_agent action, or check the agent name", moderatorID),
-			}
+			return agentReferenceError("moderator", moderatorID, err)
 		}
 	}
 
 	// Extract condition_agent_id field (used by conditional pattern)
 	if conditionAgentID, ok := workflowSpec["condition_agent_id"].(string); ok && conditionAgentID != "" {
 		if err := checkAgentExists(agentsDir, conditionAgentID); err != nil {
-			return &shuttle.Error{
-				Code:       "INVALID_AGENT_REFERENCE",
-				Message:    fmt.Sprintf("condition agent references non-existent agent '%s': %s", conditionAgentID, err.Message),
-				Suggestion: fmt.Sprintf("Create agent '%s' first using create_agent action, or check the agent name", conditionAgentID),
-			}
+			return agentReferenceError("condition agent", conditionAgentID, err)
 		}
 	}
 
 	return nil
 }
 
-// checkAgentExists verifies that an agent configuration file exists.
-func checkAgentExists(agentsDir, agentID string) *shuttle.Error {
-	// Agent ID should match the filename (without .yaml extension)
-	filename := agentID
-	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
-		filename += ".yaml"
+// agentReferenceError is the error of the workflow field where (a stage, a
+// task, the moderator or the condition agent) that names an agent
+// checkAgentExists did not accept. A name the name check refused comes back
+// as INVALID_PARAMS with the name-check message: create_agent refuses the
+// same name, so the advice to create the agent first does not apply. Any
+// other error means that the agent has no file.
+func agentReferenceError(where, agentID string, err *shuttle.Error) *shuttle.Error {
+	if err.Code == "INVALID_PARAMS" {
+		return &shuttle.Error{
+			Code:    "INVALID_PARAMS",
+			Message: fmt.Sprintf("%s: %s", where, err.Message),
+		}
 	}
+	return &shuttle.Error{
+		Code:       "INVALID_AGENT_REFERENCE",
+		Message:    fmt.Sprintf("%s references non-existent agent '%s': %s", where, agentID, err.Message),
+		Suggestion: fmt.Sprintf("Create agent '%s' first using create_agent action, or check the agent name", agentID),
+	}
+}
 
-	filePath := filepath.Join(agentsDir, filename)
+// checkAgentExists verifies that an agent configuration file exists. A name
+// that is not one plain file name is INVALID_PARAMS; a plain name with no
+// file is AGENT_NOT_FOUND.
+func checkAgentExists(agentsDir, agentID string) *shuttle.Error {
+	// Agent ID should match the filename (without .yaml extension), and be
+	// one plain file name in agentsDir (configPath). A file that is a link
+	// counts, as it does for the registry.
+	filePath, err := configPath(agentsDir, agentID)
+	if err != nil {
+		return &shuttle.Error{Code: "INVALID_PARAMS", Message: err.Error()}
+	}
 
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
 		return &shuttle.Error{

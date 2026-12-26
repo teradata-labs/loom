@@ -413,6 +413,8 @@ func convertAgentStageToProto(stage agent.ExecutionStage) loomv1.ExecutionStage 
 		return loomv1.ExecutionStage_EXECUTION_STAGE_COMPLETED
 	case agent.StageFailed:
 		return loomv1.ExecutionStage_EXECUTION_STAGE_FAILED
+	case agent.StageContextFold:
+		return loomv1.ExecutionStage_EXECUTION_STAGE_CONTEXT_FOLD
 	default:
 		return loomv1.ExecutionStage_EXECUTION_STAGE_UNSPECIFIED
 	}

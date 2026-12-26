@@ -42,7 +42,7 @@ func TestNewClient_Defaults(t *testing.T) {
 	assert.Equal(t, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", client.modelID)
 	assert.Equal(t, "us-east-1", client.region)
 	assert.Equal(t, 4096, client.maxTokens)
-	assert.Equal(t, 1.0, client.temperature)
+	assert.Zero(t, client.temperature)
 }
 
 func TestClient_NameAndModel(t *testing.T) {
@@ -494,6 +494,32 @@ func TestClient_ConvertResponse(t *testing.T) {
 			tt.validate(t, resp)
 		})
 	}
+}
+
+// The InvokeModel body is the Anthropic Messages body, which splits the cache
+// write by entry lifetime. convertResponse records the cache figures and the
+// split on the usage; a body with no split records zero for both parts.
+func TestClient_ConvertResponseRecordsTheCacheWriteSplit(t *testing.T) {
+	t.Parallel()
+	client := &Client{}
+	split := &bedrockResponse{StopReason: "end_turn", Usage: bedrockUsage{
+		InputTokens: 50, OutputTokens: 10, CacheReadInputTokens: 700, CacheCreationInputTokens: 900,
+	}}
+	split.Usage.CacheCreation = &struct {
+		Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens"`
+		Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens"`
+	}{Ephemeral1hInputTokens: 600, Ephemeral5mInputTokens: 300}
+	noSplit := &bedrockResponse{StopReason: "end_turn", Usage: bedrockUsage{InputTokens: 50, OutputTokens: 10, CacheCreationInputTokens: 900}}
+
+	got := client.convertResponse(split, nil).Usage
+	assert.Equal(t, 700, got.CacheReadInputTokens, "the cache read figure is not recorded")
+	assert.Equal(t, 900, got.CacheCreationInputTokens, "the cache write figure is not recorded")
+	assert.Equal(t, 600, got.CacheCreation1hInputTokens, "the 1h part of the cache write is not recorded")
+	assert.Equal(t, 300, got.CacheCreation5mInputTokens, "the 5m part of the cache write is not recorded")
+
+	got = client.convertResponse(noSplit, nil).Usage
+	assert.Equal(t, 900, got.CacheCreationInputTokens, "the cache write figure is not recorded")
+	assert.Zero(t, got.CacheCreation1hInputTokens+got.CacheCreation5mInputTokens, "a body with no split recorded one")
 }
 
 func TestClient_CalculateCost(t *testing.T) {
@@ -1215,7 +1241,7 @@ func TestConfig_Defaults(t *testing.T) {
 		assert.Equal(t, "us-west-2", client.region, "Should default to us-west-2")
 		assert.Equal(t, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", client.modelID, "Should use default model")
 		assert.Equal(t, 4096, client.maxTokens, "Should default to 4096 tokens")
-		assert.Equal(t, 1.0, client.temperature, "Should default to 1.0 temperature")
+		assert.Zero(t, client.temperature, "No temperature is filled in when none is given")
 	}
 }
 

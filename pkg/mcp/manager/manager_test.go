@@ -16,6 +16,7 @@ package manager
 import (
 	"context"
 	"os"
+	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -301,18 +302,24 @@ func TestManager_Start_AlreadyStarted(t *testing.T) {
 	assert.Contains(t, err.Error(), "already started")
 }
 
+// The manager start budget leaves time for a legacy initialize handshake
+// after the server/discover probe times out. npm preparation has its own limit.
+const (
+	serverStartTimeout = "120s"
+	serverTestTimeout  = 150 * time.Second
+)
+
 // Integration test - requires npx
 func skipIfNoNPX(t *testing.T) {
-	if _, err := os.Stat("/usr/local/bin/npx"); os.IsNotExist(err) {
-		if _, err := os.Stat("/usr/bin/npx"); os.IsNotExist(err) {
-			t.Skip("npx not found - skipping integration test")
-		}
+	t.Helper()
+	if _, err := exec.LookPath("npx"); err != nil {
+		t.Skip("npx not found - skipping integration test")
 	}
 }
 
 func TestManager_Integration_Lifecycle(t *testing.T) {
 	skipIfNoNPX(t)
-	ctx, server := mcptest.PrepareServer(t, mcptest.Filesystem, 45*time.Second)
+	ctx, server := mcptest.PrepareServer(t, mcptest.Filesystem, serverTestTimeout)
 
 	config := Config{
 		Servers: map[string]ServerConfig{
@@ -321,7 +328,7 @@ func TestManager_Integration_Lifecycle(t *testing.T) {
 				Transport: "stdio",
 				Command:   server.Command,
 				Args:      server.Args(os.TempDir()),
-				Timeout:   "30s",
+				Timeout:   serverStartTimeout,
 			},
 		},
 		ClientInfo: ClientInfo{
@@ -369,7 +376,7 @@ func TestManager_Integration_Lifecycle(t *testing.T) {
 
 func TestManager_Integration_PartialFailure(t *testing.T) {
 	skipIfNoNPX(t)
-	ctx, server := mcptest.PrepareServer(t, mcptest.Filesystem, 45*time.Second)
+	ctx, server := mcptest.PrepareServer(t, mcptest.Filesystem, serverTestTimeout)
 
 	config := Config{
 		Servers: map[string]ServerConfig{
@@ -378,7 +385,7 @@ func TestManager_Integration_PartialFailure(t *testing.T) {
 				Transport: "stdio",
 				Command:   server.Command,
 				Args:      server.Args(os.TempDir()),
-				Timeout:   "30s",
+				Timeout:   serverStartTimeout,
 			},
 			"invalid": {
 				Enabled:   true,
@@ -460,7 +467,7 @@ func TestManager_Integration_DisabledServers(t *testing.T) {
 
 func TestManager_Integration_MultipleServers(t *testing.T) {
 	skipIfNoNPX(t)
-	ctx, server := mcptest.PrepareServer(t, mcptest.Filesystem, 60*time.Second)
+	ctx, server := mcptest.PrepareServer(t, mcptest.Filesystem, serverTestTimeout)
 
 	tmpDir1 := t.TempDir()
 	tmpDir2 := t.TempDir()
@@ -472,14 +479,14 @@ func TestManager_Integration_MultipleServers(t *testing.T) {
 				Transport: "stdio",
 				Command:   server.Command,
 				Args:      server.Args(tmpDir1),
-				Timeout:   "30s",
+				Timeout:   serverStartTimeout,
 			},
 			"fs2": {
 				Enabled:   true,
 				Transport: "stdio",
 				Command:   server.Command,
 				Args:      server.Args(tmpDir2),
-				Timeout:   "30s",
+				Timeout:   serverStartTimeout,
 			},
 		},
 		ClientInfo: ClientInfo{

@@ -276,3 +276,53 @@ func TestRegisterCatalog_TwoEndpointsCoexist(t *testing.T) {
 	assert.NotNil(t, catalog.Lookup(CatalogProvider, "acme/only-a"))
 	assert.NotNil(t, catalog.Lookup(CatalogProvider, "acme/only-b"))
 }
+
+// Two endpoints list one model with different windows. Each client reads its
+// own endpoint's entry, in either registration order; the package-level
+// catalog.Lookup would answer from whichever registered first.
+func TestClient_CatalogModel_UsesOwnEndpoint(t *testing.T) {
+	const model = "acme/shared-model"
+	for _, order := range []string{"128K first", "64K first"} {
+		t.Run(order, func(t *testing.T) {
+			t.Cleanup(func() { catalog.Register(nil) })
+			catalog.Register(nil)
+			big, small := &modelsServer{}, &modelsServer{}
+			big.set(http.StatusOK, `{"data":[{"id":"`+model+`","type":"language","context_window":128000}]}`)
+			small.set(http.StatusOK, `{"data":[{"id":"`+model+`","type":"language","context_window":64000}]}`)
+			bigURL, smallURL := big.start(t).URL, small.start(t).URL
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			first, second := bigURL, smallURL
+			if order == "64K first" {
+				first, second = smallURL, bigURL
+			}
+			for _, u := range []string{first, second} {
+				_, err := RegisterCatalog(ctx, u, time.Hour, nil)
+				require.NoError(t, err)
+			}
+			bigClient := newTestClient(t, bigURL, model)
+			smallClient := newTestClient(t, smallURL, model)
+			require.NotNil(t, bigClient.CatalogModel())
+			require.NotNil(t, smallClient.CatalogModel())
+			assert.EqualValues(t, 128000, bigClient.CatalogModel().ContextWindow)
+			assert.EqualValues(t, 64000, smallClient.CatalogModel().ContextWindow)
+		})
+	}
+}
+
+// A client whose endpoint has no registered catalog gets nil, even when
+// another endpoint's catalog lists the model.
+func TestClient_CatalogModel_NilWithoutOwnCatalog(t *testing.T) {
+	t.Cleanup(func() { catalog.Register(nil) })
+	catalog.Register(nil)
+	listed, unlisted := &modelsServer{}, &modelsServer{}
+	listed.set(http.StatusOK, `{"data":[{"id":"acme/only-listed","type":"language","context_window":64000}]}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	listedURL := listed.start(t).URL
+	_, err := RegisterCatalog(ctx, listedURL, time.Hour, nil)
+	require.NoError(t, err)
+	c := newTestClient(t, unlisted.start(t).URL, "acme/only-listed")
+	assert.Nil(t, c.CatalogModel())
+	assert.NotNil(t, catalog.Lookup(CatalogProvider, "acme/only-listed"), "the package-level lookup would have answered")
+}

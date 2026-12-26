@@ -335,7 +335,8 @@ func TestTaskBoardTool_UpdateDoneUnblocksDependents(t *testing.T) {
 	dependent, err := mgr.CreateTask(ctx, &task.Task{Title: "B dependent", Status: loomv1.TaskStatus_TASK_STATUS_OPEN})
 	require.NoError(t, err)
 
-	// B depends on A: adding the edge auto-transitions B to BLOCKED.
+	// B depends on A: B stays OPEN (a dependency is order, not a wait on a
+	// person) but is not ready, so it is off the ready front until A closes.
 	depRes, err := tool.Execute(ctx, map[string]interface{}{
 		"action": "add_dep", "task_id": dependent.ID, "depends_on": blocker.ID,
 	})
@@ -343,7 +344,13 @@ func TestTaskBoardTool_UpdateDoneUnblocksDependents(t *testing.T) {
 	require.True(t, depRes.Success, "add_dep failed: %+v", depRes.Error)
 	gotDependent, err := mgr.GetTask(ctx, dependent.ID)
 	require.NoError(t, err)
-	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_BLOCKED, gotDependent.Status)
+	require.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, gotDependent.Status)
+	require.False(t, mgr.IsReady(ctx, dependent.ID))
+	before, err := mgr.GetReadyFront(ctx, "", task.ReadyFrontOpts{MaxResults: 10})
+	require.NoError(t, err)
+	for _, tk := range before {
+		require.NotEqual(t, dependent.ID, tk.ID, "a dependent whose blocker is open must not be on the ready front")
+	}
 
 	// Close A through the batch update form.
 	res, err := tool.Execute(ctx, map[string]interface{}{
@@ -364,7 +371,7 @@ func TestTaskBoardTool_UpdateDoneUnblocksDependents(t *testing.T) {
 	gotDependent, err = mgr.GetTask(ctx, dependent.ID)
 	require.NoError(t, err)
 	assert.Equal(t, loomv1.TaskStatus_TASK_STATUS_OPEN, gotDependent.Status,
-		"closing the blocker via update must unblock the dependent")
+		"closing the blocker via update leaves the dependent open and ready")
 
 	ready, err := mgr.GetReadyFront(ctx, "", task.ReadyFrontOpts{MaxResults: 10})
 	require.NoError(t, err)

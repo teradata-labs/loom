@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -176,8 +177,11 @@ func builtinToolsToSuppress() []string {
 //  2. otherMechanismTools — wired through their own subsystems (memory/swap,
 //     communication, presentation, UI app, visualization, HITL). They cannot
 //     be constructed from builtin.ByName alone because they need subsystem
-//     references. The YAML mention is metadata only; logged at debug so the
-//     skip is traceable rather than silent.
+//     references, so nothing is registered here; logged at debug so the
+//     skip is traceable rather than silent. The declaration still counts
+//     under tools.minimal/none: a builtin the server's policy hides is
+//     surfaced for an agent that declares it (agent.SuppressedFor), for every
+//     name on the policy list.
 //
 // agent_management gets the post-write hook so create_skill / update_skill
 // rebuild the skill router on the next chat turn.
@@ -221,13 +225,23 @@ func registerYAMLBuiltinTools(
 		"contact_human":                   "HITL store (registerContactHumanFromYAML)",
 		"run_lua":                         "Lua subsystem (tools.lua.enabled, registerLuaTools)",
 		"manage_lua_scripts":              "Lua subsystem (saved scripts; not available yet)",
+		// Registered by the agent itself; declaring one keeps it surfaced
+		// under tools.minimal/none (agent.SuppressedFor).
+		"task_board":        "agent (task board, with memory.task_board.enabled)",
+		"query_tool_result": "agent (this turn's large results)",
+		"recall":            "agent (summary-cited conversation spans)",
+		"graph_memory":      "agent (graph memory)",
+		"manage_skills":     "agent (skill orchestrator)",
+		"load_pattern":      "agent (pattern orchestrator)",
 	}
 
 	logger.Info(indent+"Registering builtin tools", zap.Int("count", len(cfg.Tools.Builtin)))
 	for _, toolName := range cfg.Tools.Builtin {
 		if subsystem, ok := otherMechanismTools[toolName]; ok {
-			// Subsystem-wired tool. The YAML mention is metadata only; the
-			// actual registration (if any) happens via the named subsystem.
+			// Subsystem-wired tool. Nothing is registered here; the actual
+			// registration (if any) happens via the named subsystem. Under
+			// tools.minimal/none the declaration also keeps a policy-hidden
+			// builtin visible to this agent (agent.SuppressedFor).
 			// Logged at debug so the skip is traceable instead of silent —
 			// without this, a user wondering why their YAML's send_message
 			// "doesn't work" gets no signal from the boot log.
@@ -1430,6 +1444,54 @@ func (s agentLLMSet) instrumented(tracer observability.Tracer) (primary, classif
 	return primary, classifier, opts
 }
 
+// compressionThenBackend resolves an agent's memory_compression block and
+// then opens its execution backend: the file that metadata backend_path
+// names (relative to configDir), or the mock backend when none is named or
+// the file fails to load. The `looms serve` start-up agent loop and the
+// hot-reload callback call it; open is fabricfactory.LoadFromYAML there.
+//
+// The order is the contract. A block that does not resolve returns an error
+// before anything is opened, so the caller that skips the agent or refuses
+// the reload has no backend to close. Before, both callers opened the
+// backend first and left it open. The profile is nil when the config has no
+// block.
+func compressionThenBackend(
+	cfg *loomv1.AgentConfig,
+	configDir string,
+	open func(path string) (fabric.ExecutionBackend, error),
+	logger *zap.Logger,
+) (*agent.CompressionProfile, fabric.ExecutionBackend, error) {
+	var profile *agent.CompressionProfile
+	if mc := cfg.GetMemory().GetMemoryCompression(); mc != nil {
+		resolved, err := agent.ResolveCompressionProfile(mc)
+		if err != nil {
+			return nil, nil, fmt.Errorf("memory_compression: %w", err)
+		}
+		profile = &resolved
+	}
+
+	backendPath := cfg.GetMetadata()["backend_path"]
+	if backendPath == "" {
+		return profile, &mockBackend{}, nil
+	}
+	// Resolve relative paths against $LOOM_DATA_DIR
+	if !filepath.IsAbs(backendPath) {
+		backendPath = filepath.Join(configDir, backendPath)
+	}
+	logger.Info("Loading agent backend",
+		zap.String("agent", cfg.GetName()),
+		zap.String("path", backendPath))
+	backend, err := open(backendPath)
+	if err != nil {
+		logger.Warn("Failed to load agent backend; using the mock backend",
+			zap.String("agent", cfg.GetName()),
+			zap.String("path", backendPath),
+			zap.Error(err))
+		return profile, &mockBackend{}, nil
+	}
+	return profile, backend, nil
+}
+
 // skipAgentForUnbuildableLLM is called by the `looms serve` startup agent loop
 // when customLLMFallbackAllowed refuses a fallback. It logs the refusal at error
 // level, so the operator sees that the agent did not start, and closes the
@@ -1467,6 +1529,10 @@ func exportConfigToEnv(cfg *Config) {
 	if cfg.Tools.WebSearch.SerpAPIKey != "" {
 		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
 		_ = os.Setenv("SERPAPI_KEY", cfg.Tools.WebSearch.SerpAPIKey)
+	}
+	if p := strings.ToLower(strings.TrimSpace(cfg.Tools.WebSearch.OnlyProvider)); p != "" {
+		// #nosec G104 -- os.Setenv rarely fails, and we can continue without it
+		_ = os.Setenv(builtin.WebSearchOnlyProviderEnv, p)
 	}
 	// Safe mode for the file tools. Only set when asked: the env var is also
 	// the direct switch for a library embedding, and writing "false" here
@@ -1695,6 +1761,10 @@ func runServe(cmd *cobra.Command, args []string) {
 	// below records it, so `loom sessions resume` can finish a turn a crash
 	// interrupted. Enabled on a backend without support is a startup error,
 	// not a silent no-op: resume would then refuse every turn.
+	unknownOutcome := agent.UnknownOutcomePolicy(config.ExecutionLog.UnknownOutcome)
+	if !unknownOutcome.Valid() {
+		logger.Fatal("execution_log.unknown_outcome must be \"stop\" or \"fail\"", zap.String("value", config.ExecutionLog.UnknownOutcome))
+	}
 	var executionLog eventlog.EventLogStore
 	if config.ExecutionLog.Enabled {
 		elp, ok := storageBackend.(backend.EventLogProvider)
@@ -2279,12 +2349,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		// Governance travels to EVERY agent build path: the registry builds
 		// agents at runtime-create and hot-reload, and an agent rebuilt without
 		// the chain would silently become ungoverned (C-007).
-		PermissionChecker: permissionChecker,
-		AdmissionChain:    admissionChain,
-		RunLuaTool:        luaRT.registryOptions(),
-		LuaScripts:        luaRT.scriptsRegistryOptions(),
-		IdentityResolver:  postgres.UserIDFromContext,
-		EventLogStore:     executionLog,
+		PermissionChecker:    permissionChecker,
+		AdmissionChain:       admissionChain,
+		RunLuaTool:           luaRT.registryOptions(),
+		LuaScripts:           luaRT.scriptsRegistryOptions(),
+		IdentityResolver:     postgres.UserIDFromContext,
+		EventLogStore:        executionLog,
+		UnknownOutcomePolicy: unknownOutcome,
 	})
 	if err != nil {
 		logger.Warn("Failed to create agent registry", zap.Error(err))
@@ -2309,21 +2380,17 @@ func runServe(cmd *cobra.Command, args []string) {
 					zap.String("name", cfg.Name),
 					zap.Int("system_prompt_len", len(cfg.SystemPrompt)))
 
-				// Load backend from backend_path if specified
-				var backend fabric.ExecutionBackend
-				if backendPath, ok := cfg.Metadata["backend_path"]; ok && backendPath != "" {
-					// Resolve relative paths against $LOOM_DATA_DIR
-					if !filepath.IsAbs(backendPath) {
-						backendPath = filepath.Join(configDir, backendPath)
-					}
-					logger.Info("    Backend path", zap.String("path", backendPath))
-					backend, err = fabricfactory.LoadFromYAML(backendPath)
-					if err != nil {
-						logger.Warn("    Failed to load backend", zap.Error(err))
-						backend = &mockBackend{} // Fallback to mock
-					}
-				} else {
-					backend = &mockBackend{}
+				// Resolve the memory_compression block, then load the backend
+				// from backend_path if specified. A block that does not
+				// resolve skips the agent; it must not run on defaults the
+				// operator did not set. It is checked before the backend is
+				// opened, so a skipped agent leaves no backend open.
+				profile, backend, compressionErr := compressionThenBackend(cfg, configDir, fabricfactory.LoadFromYAML, logger)
+				if compressionErr != nil {
+					logger.Error("    Invalid memory_compression block; skipping agent",
+						zap.String("agent", cfg.Name),
+						zap.Error(compressionErr))
+					continue
 				}
 
 				// Create memory instance for this agent
@@ -2331,18 +2398,12 @@ func runServe(cmd *cobra.Command, args []string) {
 				memory := agent.NewMemoryWithStore(store)
 
 				// Configure memory compression if specified
-				if cfg.Memory != nil && cfg.Memory.MemoryCompression != nil {
-					profile, err := agent.ResolveCompressionProfile(cfg.Memory.MemoryCompression)
-					if err != nil {
-						logger.Warn("    Failed to resolve compression profile, using defaults",
-							zap.Error(err))
-					} else {
-						memory.SetCompressionProfile(&profile)
-						logger.Info("    Compression profile configured",
-							zap.String("profile", profile.Name),
-							zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-							zap.Int("warning_threshold", profile.WarningThresholdPercent))
-					}
+				if profile != nil {
+					memory.SetCompressionProfile(profile)
+					logger.Info("    Compression profile configured",
+						zap.String("profile", profile.Name),
+						zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+						zap.Int("warning_threshold", profile.WarningThresholdPercent))
 				}
 
 				// Set context limits on memory if specified. The reservation
@@ -2449,7 +2510,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// over-coupled to subsystem wiring). tools.none additionally hides
 				// the other progressive-disclosure tools so the LLM only sees what
 				// the YAML explicitly declared.
-				for _, name := range builtinToolsToSuppress() {
+				for _, name := range agent.SuppressedFor(builtinToolsToSuppress(), cfg) {
 					agentOpts = append(agentOpts, agent.WithoutBuiltinTool(name))
 				}
 
@@ -2463,7 +2524,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// deployment. A nil chain leaves tool execution a pass-through.
 				agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 				agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-				agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+				agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithUnknownOutcomePolicy(unknownOutcome))
 
 				// Determine LLM provider for this agent
 				// If agent has specific LLM config, use it; otherwise use server default
@@ -2748,17 +2809,17 @@ func runServe(cmd *cobra.Command, args []string) {
 		userIDCfg.RequireUserID = pgCfg.GetRequireUserId()
 		userIDCfg.DefaultUserID = pgCfg.GetDefaultUserId()
 	} else {
-		// SQLite mode: single-tenant only.
+		// SQLite mode. SQLite has no Row Level Security (RLS), so a user ID
+		// can't be required:
+		//   - RequireUserID is forced to false; a request with no user ID
+		//     runs as "default-user"
+		//   - A user ID a request does carry (auth, x-user-id) is honoured:
+		//     sessions and graph memory are scoped to it in the queries
+		//   - That scoping is the store's own WHERE clauses, not RLS, so it
+		//     is not a database-enforced boundary
 		//
-		// SQLite does not support Row Level Security (RLS), so multi-tenant
-		// user isolation is not available. All sessions share a single
-		// "default-user" identity. This means:
-		//   - RequireUserID is forced to false (user ID headers are ignored)
-		//   - All data is accessible to all callers
-		//   - There is no per-user data isolation
-		//
-		// For multi-tenant deployments with per-user data isolation,
-		// use the PostgreSQL storage backend which supports RLS.
+		// For multi-tenant deployments that need the database to enforce
+		// isolation, use the PostgreSQL storage backend, which supports RLS.
 		// See: docs/reference/sqlite-guidance.md (Multi-Tenancy Limitations)
 		userIDCfg.RequireUserID = false
 		userIDCfg.DefaultUserID = "default-user"
@@ -3591,23 +3652,18 @@ func runServe(cmd *cobra.Command, args []string) {
 				zap.String("agent", name),
 				zap.String("guid", guid))
 
-			// Load backend from backend_path if specified
-			var backend fabric.ExecutionBackend
-			if backendPath, ok := agentConfig.Metadata["backend_path"]; ok && backendPath != "" {
-				// Resolve relative paths against $LOOM_DATA_DIR
-				if !filepath.IsAbs(backendPath) {
-					backendPath = filepath.Join(configDir, backendPath)
-				}
-				logger.Info("  Loading backend", zap.String("path", backendPath))
-				loadedBackend, err := fabricfactory.LoadFromYAML(backendPath)
-				if err != nil {
-					logger.Warn("  Failed to load backend, using mock", zap.Error(err))
-					backend = &mockBackend{}
-				} else {
-					backend = loadedBackend
-				}
-			} else {
-				backend = &mockBackend{}
+			// Resolve the memory_compression block, then load the backend
+			// from backend_path if specified. A block that does not resolve
+			// fails the reload: the running agent keeps its old config
+			// rather than switching to the defaults. It is checked before
+			// the backend is opened, so a refused reload leaves no backend
+			// open.
+			profile, backend, err := compressionThenBackend(agentConfig, configDir, fabricfactory.LoadFromYAML, logger)
+			if err != nil {
+				logger.Error("  Invalid memory_compression block; reload refused",
+					zap.String("agent", name),
+					zap.Error(err))
+				return fmt.Errorf("agent %s: %w", name, err)
 			}
 
 			cfg := serveAgentConfig(agentConfig, config.Observability.Enabled)
@@ -3625,18 +3681,12 @@ func runServe(cmd *cobra.Command, args []string) {
 			memory := agent.NewMemoryWithStore(store)
 
 			// Configure memory compression if specified
-			if agentConfig.Memory != nil && agentConfig.Memory.MemoryCompression != nil {
-				profile, err := agent.ResolveCompressionProfile(agentConfig.Memory.MemoryCompression)
-				if err != nil {
-					logger.Warn("  Failed to resolve compression profile, using defaults",
-						zap.Error(err))
-				} else {
-					memory.SetCompressionProfile(&profile)
-					logger.Info("  Compression profile configured",
-						zap.String("profile", profile.Name),
-						zap.Int("max_l1_tokens", profile.MaxL1Tokens),
-						zap.Int("warning_threshold", profile.WarningThresholdPercent))
-				}
+			if profile != nil {
+				memory.SetCompressionProfile(profile)
+				logger.Info("  Compression profile configured",
+					zap.String("profile", profile.Name),
+					zap.Int("max_l1_tokens", profile.MaxL1Tokens),
+					zap.Int("warning_threshold", profile.WarningThresholdPercent))
 			}
 
 			// Set context limits on memory if specified. The reservation
@@ -3708,7 +3758,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			}
 
 			// Tool-surface gating — see builtinToolsToSuppress() for policy.
-			for _, name := range builtinToolsToSuppress() {
+			for _, name := range agent.SuppressedFor(builtinToolsToSuppress(), agentConfig) {
 				agentOpts = append(agentOpts, agent.WithoutBuiltinTool(name))
 			}
 
@@ -3722,7 +3772,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			// deployment. A nil chain leaves tool execution a pass-through.
 			agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 			agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-			agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+			agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithUnknownOutcomePolicy(unknownOutcome))
 
 			// The agent's own llm and role LLMs, resolved exactly as on the
 			// cold-start path. This used to rebuild every reloaded agent on the

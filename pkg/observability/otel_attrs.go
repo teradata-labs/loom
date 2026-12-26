@@ -14,6 +14,9 @@
 package observability
 
 import (
+	"encoding"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -115,30 +118,97 @@ func translateAttrs(otelSpan oteltrace.Span, attrs map[string]interface{}) {
 		} else if !strings.HasPrefix(k, loomAttrPrefix) {
 			otelKey = loomAttrPrefix + k
 		}
-		otelSpan.SetAttributes(toOTelAttr(otelKey, v))
+		attr, err := toOTelAttr(otelKey, v)
+		if err != nil {
+			reportInvalidAttribute("span", v)
+			continue
+		}
+		otelSpan.SetAttributes(attr)
 	}
 }
 
 // toOTelAttr converts a value to a typed OTel attribute.KeyValue.
-func toOTelAttr(key string, v interface{}) attribute.KeyValue {
+func toOTelAttr(key string, v interface{}) (attribute.KeyValue, error) {
 	switch val := v.(type) {
 	case string:
-		return attribute.String(key, val)
+		return attribute.String(key, val), nil
 	case int:
-		return attribute.Int64(key, int64(val))
+		return attribute.Int64(key, int64(val)), nil
 	case int32:
-		return attribute.Int64(key, int64(val))
+		return attribute.Int64(key, int64(val)), nil
 	case int64:
-		return attribute.Int64(key, val)
+		return attribute.Int64(key, val), nil
 	case float32:
-		return attribute.Float64(key, float64(val))
+		if _, err := marshalAttributeJSON(val); err != nil {
+			return attribute.KeyValue{}, err
+		}
+		return attribute.Float64(key, float64(val)), nil
 	case float64:
-		return attribute.Float64(key, val)
+		if _, err := marshalAttributeJSON(val); err != nil {
+			return attribute.KeyValue{}, err
+		}
+		return attribute.Float64(key, val), nil
 	case bool:
-		return attribute.Bool(key, val)
+		return attribute.Bool(key, val), nil
+	case []string:
+		return attribute.StringSlice(key, val), nil
 	default:
-		return attribute.String(key, fmt.Sprintf("%v", val))
+		if s, ok, err := attributeStringForm(val); ok {
+			if err != nil {
+				return attribute.KeyValue{}, err
+			}
+			return attribute.String(key, s), nil
+		}
+		encoded, err := marshalAttributeJSON(val)
+		if err != nil {
+			return attribute.KeyValue{}, err
+		}
+		// A value whose JSON form is a string, such as time.Time, exports as
+		// that string without the JSON quotes. The redaction path decodes the
+		// JSON first, so this keeps both paths' output the same.
+		var scalar string
+		if len(encoded) > 0 && encoded[0] == '"' && json.Unmarshal(encoded, &scalar) == nil {
+			return attribute.String(key, scalar), nil
+		}
+		return attribute.String(key, string(encoded)), nil
 	}
+}
+
+// attributeStringForm returns the text of an error or fmt.Stringer value, the
+// same text %v prints for it. These values are exported as that text and not
+// as their JSON encoding: an error marshals as "{}" and a time.Duration as a
+// nanosecond count. A type that defines its own JSON or text encoding, such as
+// time.Time, keeps that encoding. ok is false for any value that does not use
+// its string form. A method that panics, for example on a nil pointer
+// receiver, returns an error so the caller omits the attribute.
+func attributeStringForm(v interface{}) (s string, ok bool, err error) {
+	switch v.(type) {
+	case json.Marshaler, encoding.TextMarshaler:
+		return "", false, nil
+	}
+	defer func() {
+		if recover() != nil {
+			s, ok, err = "", true, errors.New("attribute string method panicked")
+		}
+	}()
+	switch val := v.(type) {
+	case error:
+		return val.Error(), true, nil
+	case fmt.Stringer:
+		return val.String(), true, nil
+	default:
+		return "", false, nil
+	}
+}
+
+func marshalAttributeJSON(v interface{}) (encoded []byte, err error) {
+	defer func() {
+		if recover() != nil {
+			encoded = nil
+			err = errors.New("attribute JSON encoding panicked")
+		}
+	}()
+	return json.Marshal(v)
 }
 
 // spanKindFor returns the OTel SpanKind for a given Loom span name.

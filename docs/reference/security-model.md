@@ -175,6 +175,9 @@ The lesson channel is the durable one, so it is called out explicitly:
 - With `fleet_lesson_sharing` enabled, such a lesson lands in the shared
   `__fleet_lessons__` partition and is visible to every agent on the server
   indefinitely.
+- With `share_lessons_across_users` enabled, lessons are shared by every user
+  of the agent, so a lesson planted through one user's session is shown in
+  every other user's sessions of that agent.
 
 A trusted tool server is not enough. **Untrusted content can pass through a
 trusted tool.** A database error can quote a value a user stored, a web or
@@ -411,19 +414,26 @@ not suitable for multi-tenant deployments.
 SQLite does **not** support Row-Level Security. When Loom runs with a SQLite backend:
 
 - `require_user_id` is forced to `false` regardless of configuration.
-- All requests use the fixed identity `"default-user"`.
-- The `x-user-id` header is ignored.
+- The `x-user-id` header is read when sent but not required; without it a request is `"default-user"`.
 - All data is accessible to all callers.
 - There is no per-user data isolation.
 
 SQLite mode is single-tenant only. For multi-tenant deployments, use the PostgreSQL backend.
 
-This includes graph memory and its lessons. The SQLite graph-memory store does
-not scope rows by user (every row has `user_id = 'default-user'`, and no query
-filters on it), so a lesson mined in one user's session is recalled and
-injected in every other user's session of the same agent. A lesson can quote
-one user's SQL, table names or values, and it is shown to the other users'
-model as verified guidance.
+Graph memory is the exception: the SQLite graph-memory store scopes every row
+and query to the request's user ID (see `docs/architecture/graph-memory.md`,
+"Per-user scope"). `require_user_id` is still forced off, but an `x-user-id`
+header that is sent is read, so callers that send one keep their entities and
+memories apart. Requests without it share `default-user`. The header is not
+authenticated in this mode: whoever can reach the server can send any user ID.
+
+Mined lessons are per user too, on both backends, unless the agent sets
+`share_lessons_across_users: true`. Then everyone using the agent shares its
+lessons: a lesson mined in one user's session is recalled and injected in
+every other user's session of the agent. A lesson can quote one user's SQL,
+table names or values, and it is shown to the other users' model as verified
+guidance, so leave the setting off where users must not see each other's
+data.
 
 See `docs/reference/sqlite-guidance.md` for details on SQLite limitations.
 

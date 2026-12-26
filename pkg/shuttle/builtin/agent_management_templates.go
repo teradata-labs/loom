@@ -8,7 +8,6 @@ package builtin
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -153,7 +152,9 @@ func (t *AgentManagementTool) executeApplyPreset(params map[string]interface{}, 
 // executeApplyTemplate scaffolds N agents + 1 workflow from a template.
 // Reuses any agent that already exists by name (skip-not-fail) so a
 // re-run after partial success picks up where it left off. Writes N+1
-// YAML files when nothing pre-exists.
+// YAML files when nothing pre-exists. The workflow name and each agent
+// name are checked before the first write, so a call with a refused name
+// writes nothing.
 func (t *AgentManagementTool) executeApplyTemplate(params map[string]interface{}, start time.Time) (*shuttle.Result, error) {
 	templateName, _ := params["name"].(string)
 	if templateName == "" {
@@ -188,16 +189,45 @@ func (t *AgentManagementTool) executeApplyTemplate(params map[string]interface{}
 	reused := []string{}
 	agentsDir := config.GetLoomSubDir("agents")
 
+	// The name of each agent slot: the override, or the template default.
+	resolvedNames := make([]string, len(tmpl.Agents))
+	for i, spec := range tmpl.Agents {
+		name := spec.DefaultName
+		if override, ok := nameOverrides[int32(i)]; ok && override != "" {
+			name = override
+		}
+		resolvedNames[i] = name
+	}
+
+	// Check the workflow name and each agent name before the first write,
+	// so a call with a refused name writes no file. An agent that is
+	// there is reused, not written, so it takes the name check only.
+	workflowPath, perr := configWritePath(config.GetLoomSubDir("workflows"), workflowName)
+	if perr != nil {
+		return invalidConfigName(perr, start), nil
+	}
+	// A workflow file that is already there refuses the call before any
+	// agent is written, not after.
+	if _, serr := os.Stat(workflowPath); serr == nil {
+		return workflowExists(workflowPath, start), nil
+	}
+	for _, agentName := range resolvedNames {
+		check := configWritePath
+		if existsAgentFile(agentsDir, agentName) {
+			check = configPath
+		}
+		if _, perr := check(agentsDir, agentName); perr != nil {
+			return invalidConfigName(perr, start), nil
+		}
+	}
+
 	for i, spec := range tmpl.Agents {
 		preset := templates.GetPreset(spec.Preset)
 		if preset == nil {
 			return errInternal(fmt.Sprintf("template references unknown preset %v for slot %d", spec.Preset, i), start), nil
 		}
 
-		agentName := spec.DefaultName
-		if override, ok := nameOverrides[int32(i)]; ok && override != "" {
-			agentName = override
-		}
+		agentName := resolvedNames[i]
 
 		// Reuse-by-name: if a YAML already exists, skip creation.
 		if existsAgentFile(agentsDir, agentName) {
@@ -223,14 +253,6 @@ func (t *AgentManagementTool) executeApplyTemplate(params map[string]interface{}
 	}
 
 	// Assemble + write the workflow YAML.
-	resolvedNames := make([]string, len(tmpl.Agents))
-	for i, spec := range tmpl.Agents {
-		name := spec.DefaultName
-		if override, ok := nameOverrides[int32(i)]; ok && override != "" {
-			name = override
-		}
-		resolvedNames[i] = name
-	}
 	wfYAML, err := buildWorkflowYAMLFromTemplate(workflowName, tmpl, resolvedNames)
 	if err != nil {
 		return errInternal(fmt.Sprintf("build workflow YAML: %v", err), start), nil
@@ -499,7 +521,14 @@ func parseInt32(s string) (int32, error) {
 
 func existsAgentFile(dir, agentName string) bool {
 	for _, suffix := range []string{".yaml", ".yml"} {
-		if _, err := os.Stat(filepath.Join(dir, agentName+suffix)); err == nil {
+		// A name that is not one plain file name in dir is not looked up:
+		// writeAgentFile refuses it. A file that is a link counts, as it
+		// does for the registry.
+		path, err := configPath(dir, agentName+suffix)
+		if err != nil {
+			return false
+		}
+		if _, err := os.Stat(path); err == nil {
 			return true
 		}
 	}

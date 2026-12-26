@@ -197,6 +197,17 @@ const (
 	MemoryTypeLesson = "lesson"
 )
 
+// Where the agent's lesson miner stores lessons (the graph-memory agent ID
+// of the lesson partition). Only the miner writes there.
+const (
+	// LessonPartitionSuffix follows an agent's graph-memory key to name its
+	// private lesson partition ("<key>__lessons").
+	LessonPartitionSuffix = "__lessons"
+	// FleetLessonPartition is the partition every agent on a server shares
+	// when fleet_lesson_sharing is on.
+	FleetLessonPartition = "__fleet_lessons__"
+)
+
 // Valid lineage relation types.
 const (
 	LineageSupersedes   = "SUPERSEDES"
