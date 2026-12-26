@@ -3671,6 +3671,9 @@ func (s *MultiAgentServer) GetConversationHistory(ctx context.Context, req *loom
 				continue
 			}
 			s.mu.RUnlock()
+			if s.sessionStore == nil {
+				return loadedHistory(session), nil
+			}
 			return s.storedHistory(ctx, req.SessionId)
 		}
 	}
@@ -3698,6 +3701,12 @@ func (s *MultiAgentServer) storedHistory(ctx context.Context, sessionID string) 
 	}
 
 	return historyFromMessages(sessionID, messages), nil
+}
+
+// loadedHistory is the history of a session held only in memory, on a server
+// without a session store.
+func loadedHistory(session *agent.Session) *loomv1.ConversationHistory {
+	return historyFromMessages(session.ID, session.History())
 }
 
 // historyFromMessages is a session's stored messages as the history RPC

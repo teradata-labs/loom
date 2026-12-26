@@ -16,6 +16,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -270,6 +271,29 @@ func TestServer_DeleteSession_EmptyID(t *testing.T) {
 
 	if st.Code() != codes.InvalidArgument {
 		t.Errorf("Expected InvalidArgument code, got: %v", st.Code())
+	}
+}
+
+func TestMultiAgentServer_GetConversationHistory_WithoutStore(t *testing.T) {
+	ag := createTestAgent()
+	srv := NewMultiAgentServer(map[string]*agent.Agent{"test-agent": ag}, nil)
+
+	ctx := context.Background()
+	session := ag.CreateSession(ctx, "sess_memory", "")
+	session.AddMessage(ctx, agent.Message{Role: "user", Content: "hello"})
+	session.AddMessage(ctx, agent.Message{Role: "assistant", Content: "hi"})
+
+	history, err := srv.GetConversationHistory(ctx, &loomv1.GetConversationHistoryRequest{SessionId: session.ID})
+	if err != nil {
+		t.Fatalf("GetConversationHistory failed: %v", err)
+	}
+
+	var got []string
+	for _, msg := range history.Messages {
+		got = append(got, msg.Role+": "+msg.Content)
+	}
+	if want := []string{"user: hello", "assistant: hi"}; !slices.Equal(got, want) {
+		t.Errorf("Expected messages %q, got %q", want, got)
 	}
 }
 
