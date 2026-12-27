@@ -173,6 +173,58 @@ func TestNewClient_EntraTokenBearerStripping(t *testing.T) {
 	}
 }
 
+func TestClient_ConvertResponseDropsIncompleteToolCalls(t *testing.T) {
+	client, err := NewClient(Config{
+		Endpoint:     "https://test.openai.azure.com",
+		DeploymentID: "test-deployment",
+		APIKey:       "test-key",
+	})
+	require.NoError(t, err)
+	tests := []struct {
+		name      string
+		calls     []openai.ToolCall
+		wantCalls int
+		wantStop  string
+	}{
+		{
+			name:     "one empty call",
+			calls:    []openai.ToolCall{{Function: openai.FunctionCall{Name: "search", Arguments: `{}`}}},
+			wantStop: "end_turn",
+		},
+		{
+			name: "all calls empty",
+			calls: []openai.ToolCall{
+				{ID: "call_1", Function: openai.FunctionCall{Arguments: `{}`}},
+				{Function: openai.FunctionCall{Name: "search", Arguments: `{}`}},
+			},
+			wantStop: "end_turn",
+		},
+		{
+			name: "mixed calls",
+			calls: []openai.ToolCall{
+				{Function: openai.FunctionCall{Name: "search", Arguments: `{}`}},
+				{ID: "call_2", Function: openai.FunctionCall{Name: "search", Arguments: `{"q":"keep"}`}},
+			},
+			wantCalls: 1,
+			wantStop:  "tool_use",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			response := client.convertResponse(&openai.ChatCompletionResponse{
+				Choices: []openai.ChatCompletionChoice{{
+					Message:      openai.ChatMessage{ToolCalls: tt.calls},
+					FinishReason: "tool_calls",
+				}},
+			}, nil)
+
+			assert.Len(t, response.ToolCalls, tt.wantCalls)
+			assert.Equal(t, tt.wantStop, response.StopReason)
+		})
+	}
+}
+
 func TestClient_Name(t *testing.T) {
 	client, err := NewClient(Config{
 		Endpoint:     "https://test.openai.azure.com",

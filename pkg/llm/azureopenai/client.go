@@ -34,6 +34,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/openai"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"go.uber.org/zap"
 )
 
 // Client implements the LLMProvider interface for Azure OpenAI.
@@ -440,6 +441,13 @@ func (c *Client) convertResponse(resp *openai.ChatCompletionResponse, nameMap ma
 
 		// Extract tool calls with reverse name mapping
 		for _, tc := range choice.Message.ToolCalls {
+			// Skip tool calls with empty id or name, as the openai client does.
+			if tc.ID == "" || tc.Function.Name == "" {
+				zap.L().Warn("dropping incomplete tool call",
+					zap.String("tool_call_id", tc.ID),
+					zap.String("tool_name", tc.Function.Name))
+				continue
+			}
 			// Parse arguments JSON string back to map
 			var input map[string]interface{}
 			if err := json.Unmarshal([]byte(tc.Function.Arguments), &input); err != nil {
@@ -457,6 +465,9 @@ func (c *Client) convertResponse(resp *openai.ChatCompletionResponse, nameMap ma
 				Name:  toolName,
 				Input: input,
 			})
+		}
+		if llmResp.StopReason == "tool_use" && len(choice.Message.ToolCalls) > 0 && len(llmResp.ToolCalls) == 0 {
+			llmResp.StopReason = "end_turn"
 		}
 	}
 
