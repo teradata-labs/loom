@@ -1772,6 +1772,40 @@ func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinat
 		zap.String("workflow", workflowName),
 		zap.String("session", sessionID))
 
+	// Use composite key: sessionID:agentID to allow multiple concurrent workflow sessions
+	coordinatorKey := fmt.Sprintf("%s:%s", sessionID, coordinatorID)
+
+	// Coordinator setup is idempotent per session. Weave and StreamWeave call
+	// this on every turn; a second call must not subscribe the coordinator to
+	// the workflow topic again, nor overwrite the map entry without cancelling
+	// the handlers it owns (which duplicated every injected broadcast and
+	// leaked the old goroutines).
+	s.workflowSubAgentsMu.Lock()
+	if _, exists := s.workflowSubAgents[coordinatorKey]; exists {
+		s.workflowSubAgentsMu.Unlock()
+		s.logger.Debug("spawnWorkflowSubAgents: coordinator already initialized for session",
+			zap.String("coordinator_id", coordinatorID),
+			zap.String("session_id", sessionID))
+		return nil
+	}
+	// Reserve the key so a concurrent call for the same session returns early.
+	// The reservation is removed if setup does not finish.
+	s.workflowSubAgents[coordinatorKey] = &workflowSubAgentContext{
+		agent:       coordinatorAgent,
+		sessionID:   sessionID,
+		workflowID:  workflowName,
+		lastChecked: time.Now(),
+	}
+	s.workflowSubAgentsMu.Unlock()
+	setupComplete := false
+	defer func() {
+		if !setupComplete {
+			s.workflowSubAgentsMu.Lock()
+			delete(s.workflowSubAgents, coordinatorKey)
+			s.workflowSubAgentsMu.Unlock()
+		}
+	}()
+
 	// AUTO-WORKFLOW INITIALIZATION: Load workflow YAML to get communication topics
 	// This enables auto-subscribe for coordinator and sub-agents
 	homeDir, err := os.UserHomeDir()
@@ -1954,9 +1988,6 @@ func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinat
 
 	// Create context for coordinator notification handler lifecycle
 	coordinatorCtx, coordinatorCancel := context.WithCancel(turnIdentityCtx) // #nosec -- intentional: background worker goroutine that must outlive request context
-
-	// Use composite key: sessionID:agentID to allow multiple concurrent workflow sessions
-	coordinatorKey := fmt.Sprintf("%s:%s", sessionID, coordinatorID)
 
 	s.workflowSubAgentsMu.Lock()
 	s.workflowSubAgents[coordinatorKey] = &workflowSubAgentContext{
@@ -2233,6 +2264,7 @@ func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinat
 		}
 	}
 
+	setupComplete = true
 	return nil
 }
 
