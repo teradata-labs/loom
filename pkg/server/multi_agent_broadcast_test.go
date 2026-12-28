@@ -8,6 +8,8 @@ package server
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -529,6 +531,116 @@ func TestCoordinatorBroadcastAutoInjection_CleanupOnSessionEnd(t *testing.T) {
 
 	// No panic = cleanup worked correctly
 	time.Sleep(100 * time.Millisecond)
+}
+
+// TestSpawnWorkflowSubAgents_IdempotentPerSession verifies that a second call
+// for the same coordinator session does not subscribe the coordinator to the
+// workflow topic a second time, replace its handler, or inject one broadcast
+// more than once.
+func TestSpawnWorkflowSubAgents_IdempotentPerSession(t *testing.T) {
+	mockBackend := &mockBackend{}
+	mockLLM := &mockLLMForBroadcastTest{}
+
+	coordinatorAgent := agent.NewAgent(mockBackend, mockLLM)
+	subAgent := agent.NewAgent(mockBackend, mockLLM)
+
+	agents := map[string]*agent.Agent{
+		"test-workflow":        coordinatorAgent,
+		"test-workflow:worker": subAgent,
+	}
+
+	logger := zaptest.NewLogger(t)
+	registry, err := agent.NewRegistry(agent.RegistryConfig{
+		ConfigDir:   t.TempDir(),
+		DBPath:      ":memory:",
+		Logger:      logger,
+		LLMProvider: nil,
+		MCPManager:  nil,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = registry.Close() })
+
+	registry.RegisterConfig(&loomv1.AgentConfig{
+		Name: "test-workflow",
+		Metadata: map[string]string{
+			"role":     "coordinator",
+			"workflow": "test-workflow",
+		},
+	})
+	registry.RegisterConfig(&loomv1.AgentConfig{
+		Name: "test-workflow:worker",
+		Metadata: map[string]string{
+			"role":     "executor",
+			"workflow": "test-workflow",
+		},
+	})
+
+	// The workflow definition makes the coordinator auto-subscribe to the
+	// workflow topic on setup.
+	homeDir := t.TempDir()
+	workflowsDir := filepath.Join(homeDir, ".loom", "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(workflowsDir, "test-workflow.yaml"),
+		[]byte("spec:\n  communication:\n    topic: test-topic\n"),
+		0o600,
+	))
+	t.Setenv("HOME", homeDir)
+
+	srv := setupBroadcastTestServer(t, agents, registry)
+
+	ctx := context.Background()
+	sessionID := GenerateSessionID()
+
+	require.NoError(t, srv.spawnWorkflowSubAgents(ctx, coordinatorAgent, "test-workflow", sessionID))
+
+	coordinatorKey := fmt.Sprintf("%s:test-workflow", sessionID)
+	srv.workflowSubAgentsMu.RLock()
+	first := srv.workflowSubAgents[coordinatorKey]
+	srv.workflowSubAgentsMu.RUnlock()
+	require.NotNil(t, first, "coordinator context should exist")
+	require.NotNil(t, first.cancelFunc)
+	require.NotNil(t, first.broadcastCancelFunc)
+
+	// If the second call replaces the entry without cancelling it, stop the
+	// first handlers here so teardown can still join every worker.
+	t.Cleanup(func() {
+		first.cancelFunc()
+		first.broadcastCancelFunc()
+	})
+
+	// Second turn of the same coordinator session.
+	require.NoError(t, srv.spawnWorkflowSubAgents(ctx, coordinatorAgent, "test-workflow", sessionID))
+
+	srv.workflowSubAgentsMu.RLock()
+	second := srv.workflowSubAgents[coordinatorKey]
+	srv.workflowSubAgentsMu.RUnlock()
+	require.NotNil(t, second)
+	assert.Equal(t, first.notifyChan, second.notifyChan, "coordinator entry must not be replaced on the second call")
+
+	subs := srv.messageBus.GetSubscriptionsByAgent("test-workflow")
+	require.Len(t, subs, 1, "coordinator must stay subscribed to the workflow topic once")
+
+	// Publish one broadcast: it must reach the coordinator exactly once.
+	_, err = srv.Publish(ctx, &loomv1.PublishRequest{
+		Topic: "test-topic",
+		Message: &loomv1.BusMessage{
+			Id:        "idempotent-msg",
+			Topic:     "test-topic",
+			FromAgent: "test-workflow:worker",
+			Payload: &loomv1.MessagePayload{
+				Data: &loomv1.MessagePayload_Value{
+					Value: []byte("Hello from worker"),
+				},
+			},
+			Timestamp: time.Now().UnixMilli(),
+		},
+	})
+	require.NoError(t, err)
+
+	time.Sleep(500 * time.Millisecond)
+
+	assert.Len(t, mockLLM.GetInjectedMessages(), 1, "one broadcast must produce exactly one coordinator turn")
 }
 
 // Helper function to check if string contains substring
