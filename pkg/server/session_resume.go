@@ -79,7 +79,7 @@ func (s *MultiAgentServer) ResumeSession(ctx context.Context, req *loomv1.Resume
 			span.SetAttribute("resume.outcome", resp.GetOutcome().String())
 		}
 		tracer.EndSpan(span)
-		s.RecordTraceSpan(span)
+		s.RecordTraceSpanContext(ctx, span)
 	}
 	return resp, err
 }

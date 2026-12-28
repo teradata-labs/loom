@@ -22,6 +22,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/storage/postgres"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -61,8 +62,12 @@ type traceStore struct {
 type storedTrace struct {
 	ID        string
 	SessionID string
-	Spans     []*observability.Span
-	CreatedAt time.Time
+	// OwnerUserID is the caller identity of the request whose first span
+	// created the trace ("" when it was recorded without one). GetTrace
+	// returns the trace only to callers that ownerAccessibleBy admits.
+	OwnerUserID string
+	Spans       []*observability.Span
+	CreatedAt   time.Time
 }
 
 // newTraceStore creates a new trace store with the given maximum trace age.
@@ -73,8 +78,11 @@ func newTraceStore(maxAge time.Duration) *traceStore {
 	}
 }
 
-// AddSpan stores a completed span, grouping it by trace ID.
-func (ts *traceStore) AddSpan(span *observability.Span) {
+// AddSpan stores a completed span owned by ownerUserID, grouping it by trace
+// ID. The first span of a trace fixes the trace's owner; a later span recorded
+// under a different identity is dropped, so one caller's content never joins
+// another caller's trace.
+func (ts *traceStore) AddSpan(ownerUserID string, span *observability.Span) {
 	if span == nil {
 		return
 	}
@@ -86,11 +94,14 @@ func (ts *traceStore) AddSpan(span *observability.Span) {
 	if !exists {
 		sessionID, _ := span.Attributes[observability.AttrSessionID].(string)
 		trace = &storedTrace{
-			ID:        span.TraceID,
-			SessionID: sessionID,
-			CreatedAt: time.Now(),
+			ID:          span.TraceID,
+			SessionID:   sessionID,
+			OwnerUserID: ownerUserID,
+			CreatedAt:   time.Now(),
 		}
 		ts.traces[span.TraceID] = trace
+	} else if trace.OwnerUserID != ownerUserID {
+		return
 	}
 	trace.Spans = append(trace.Spans, span)
 }
@@ -207,7 +218,13 @@ func (s *MultiAgentServer) RegisterTool(ctx context.Context, req *loomv1.Registe
 // GetTrace retrieves a trace by ID from the server's local trace store.
 // The observability.Tracer interface does not support trace retrieval, so the server
 // maintains its own trace store. If no trace store is initialized, it returns
-// FailedPrecondition. If the trace is not found, it returns NotFound.
+// FailedPrecondition. If the trace is not found, or the caller may not read it,
+// it returns NotFound.
+//
+// A trace is readable by the callers that ownerAccessibleBy admits for its
+// owner, the same per-user rule the session RPCs apply. A foreign trace gets the
+// same NotFound as an unknown ID, so a caller cannot probe for other callers'
+// trace IDs.
 func (s *MultiAgentServer) GetTrace(ctx context.Context, req *loomv1.GetTraceRequest) (*loomv1.Trace, error) {
 	if s.logger != nil {
 		s.logger.Info("GetTrace RPC invoked",
@@ -233,9 +250,9 @@ func (s *MultiAgentServer) GetTrace(ctx context.Context, req *loomv1.GetTraceReq
 		return nil, status.Error(codes.FailedPrecondition, "trace store not initialized")
 	}
 
-	// Look up the trace
+	// Look up the trace; a foreign trace reads as not found.
 	stored := traceStoreLcl.GetTrace(req.GetTraceId())
-	if stored == nil {
+	if stored == nil || !s.ownerAccessibleBy(postgres.UserIDFromContext(ctx), stored.OwnerUserID) {
 		return nil, status.Errorf(codes.NotFound, "trace %q not found", req.GetTraceId())
 	}
 
@@ -315,9 +332,20 @@ func convertSpanToProto(span *observability.Span) *loomv1.Span {
 	return protoSpan
 }
 
-// RecordTraceSpan records a completed span in the server's local trace store.
-// Call this after ending a span to make it available via the GetTrace RPC.
+// RecordTraceSpan records a completed span in the server's local trace store
+// with no owner. Such a trace follows the rule for an unowned session: every
+// caller can read it in single-tenant mode, and no caller can read it when
+// ownership is enforced. Use RecordTraceSpanContext to record the caller as
+// the trace's owner.
 func (s *MultiAgentServer) RecordTraceSpan(span *observability.Span) {
+	s.RecordTraceSpanContext(context.Background(), span)
+}
+
+// RecordTraceSpanContext records a completed span in the server's local trace
+// store, owned by the caller identity in ctx (postgres.UserIDFromContext). Call
+// it after ending a span, with the request's context, to make the span
+// available via the GetTrace RPC to that caller.
+func (s *MultiAgentServer) RecordTraceSpanContext(ctx context.Context, span *observability.Span) {
 	s.mu.RLock()
 	traceStoreLcl := s.traceStoreLocal
 	s.mu.RUnlock()
@@ -326,7 +354,7 @@ func (s *MultiAgentServer) RecordTraceSpan(span *observability.Span) {
 		return
 	}
 
-	traceStoreLcl.AddSpan(span)
+	traceStoreLcl.AddSpan(postgres.UserIDFromContext(ctx), span)
 }
 
 // SetTraceStore initializes the server's local trace store for GetTrace RPC support.
