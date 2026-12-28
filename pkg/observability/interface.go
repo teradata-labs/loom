@@ -55,6 +55,21 @@ type Tracer interface {
 	Flush(ctx context.Context) error
 }
 
+type tracerContextKey struct{}
+
+// ContextWithTracer lets tools start child spans even after admission wraps ctx.
+func ContextWithTracer(ctx context.Context, tracer Tracer) context.Context {
+	return context.WithValue(ctx, tracerContextKey{}, tracer)
+}
+
+// TracerFromContext falls back to a no-op for standalone tool calls.
+func TracerFromContext(ctx context.Context) Tracer {
+	if tracer, ok := ctx.Value(tracerContextKey{}).(Tracer); ok && tracer != nil {
+		return tracer
+	}
+	return NewNoOpTracer()
+}
+
 // SpanFromContext retrieves the current span from context, if any.
 // Returns nil if no span exists in context.
 func SpanFromContext(ctx context.Context) *Span {

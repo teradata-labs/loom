@@ -959,6 +959,9 @@ func (e *Executor) registerBuiltinTool(ctx context.Context, toolInfo *loomv1.Ind
 	if tool == nil {
 		return nil, fmt.Errorf("builtin tool not found: %s", toolInfo.Name)
 	}
+	if IsExplicitOnly(tool) {
+		return nil, fmt.Errorf("builtin tool %s runs only for agents that list it in their tools", toolInfo.Name)
+	}
 
 	// Register the tool so subsequent calls don't require dynamic lookup
 	e.registry.Register(tool)

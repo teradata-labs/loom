@@ -34,7 +34,6 @@ import (
 	"github.com/teradata-labs/loom/pkg/eventlog"
 	mcpadapter "github.com/teradata-labs/loom/pkg/mcp/adapter"
 	"github.com/teradata-labs/loom/pkg/observability"
-	"github.com/teradata-labs/loom/pkg/session"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/types"
 )
@@ -105,7 +104,7 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (_ *Respons
 	if a.eventLog == nil {
 		return nil, ErrEventLogDisabled
 	}
-	ctx = session.WithSessionID(ctx, sessionID)
+	ctx = a.toolSessionContext(ctx, sessionID)
 
 	// Same order as ResumeChat and ResolveExecutionGap: the in-process lock
 	// first, then the lease. A caller waiting on the lock then holds no lease,
@@ -940,7 +939,7 @@ func (a *Agent) ResolveExecutionGap(ctx context.Context, sessionID string, outco
 		return nil, fmt.Errorf("building the resolved result: %w", err)
 	}
 
-	ctx = session.WithSessionID(ctx, sessionID)
+	ctx = a.toolSessionContext(ctx, sessionID)
 	unlock := a.lockSession(sessionID)
 	defer unlock()
 	ctx, releaseLease, err := a.holdSessionLease(ctx, sessionID)

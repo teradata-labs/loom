@@ -32,6 +32,9 @@ func TestMain(m *testing.M) {
 		"SERPAPI_KEY",
 		"SERPAPI_API_KEY",
 		WebSearchOnlyProviderEnv,
+		AnchorAPIKeyEnv,
+		WebBrowseProviderEnv,
+		"LOOM_WEB_BROWSE_ANCHOR_ENDPOINT",
 	} {
 		_ = os.Unsetenv(key)
 	}

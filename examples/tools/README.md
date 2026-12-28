@@ -32,9 +32,10 @@ spec:
 
 1. **calculator.yaml** - Simple math calculator tool
 2. **web-search.yaml** - Web search via Tavily API
-3. **code-executor.yaml** - Safe code execution sandbox
-4. **database-query.yaml** - SQL query execution
-5. **file-operations.yaml** - File system operations
+3. **web-browse.yaml** - Cloud browser sessions via Anchor Browser
+4. **code-executor.yaml** - Safe code execution sandbox
+5. **database-query.yaml** - SQL query execution
+6. **file-operations.yaml** - File system operations
 
 ## Usage
 

@@ -94,3 +94,13 @@ func (p *PromptAwareTool) Backend() string {
 func (p *PromptAwareTool) ConcurrencySafe() bool {
 	return IsConcurrencySafe(p.tool)
 }
+
+// ExplicitOnly forwards the wrapped tool's declaration.
+func (p *PromptAwareTool) ExplicitOnly() bool {
+	return IsExplicitOnly(p.tool)
+}
+
+// RequiresApproval forwards the wrapped tool's declaration.
+func (p *PromptAwareTool) RequiresApproval() bool {
+	return IsApprovalRequired(p.tool)
+}

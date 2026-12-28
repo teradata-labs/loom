@@ -1,0 +1,122 @@
+# Reference shape of the web_browse builtin (pkg/shuttle/builtin/web_browse.go).
+# Agents use the builtin by listing `web_browse` in their tools; this file
+# documents its inputs and, per provider, the endpoints each action calls.
+apiVersion: loom/v1
+kind: Tool
+metadata:
+  name: web_browse
+  description: Control a cloud browser session one step per call, through a browser provider
+  version: "1.0"
+  labels:
+    category: web-automation
+    providers: anchor
+    maturity: beta
+
+spec:
+  input_schema:
+    type: object
+    properties:
+      action:
+        type: string
+        description: Step to perform
+        enum: ["start", "navigate", "content", "screenshot", "click", "type", "key", "scroll", "task", "end"]
+
+      url:
+        type: string
+        description: URL for navigate; start page for start or task
+
+      x:
+        type: number
+        description: X pixel coordinate (click, scroll)
+
+      y:
+        type: number
+        description: Y pixel coordinate (click, scroll)
+
+      selector:
+        type: string
+        description: "click, type: CSS selector of the target, e.g. input[name='email']"
+
+      text:
+        type: string
+        description: "type: text to enter; with selector, fills that field (replacing its value)"
+
+      max_chars:
+        type: number
+        description: "content: most characters of page text to return (default 8000)"
+
+      keys:
+        type: array
+        description: Keys pressed together, e.g. ["Ctrl", "L"]
+        items:
+          type: string
+
+      delta_y:
+        type: number
+        description: Scroll amount; positive is down
+
+      prompt:
+        type: string
+        description: Goal and stopping point for task
+
+      output_schema:
+        type: object
+        description: JSON Schema for the task result (optional)
+
+      proxy_country:
+        type: string
+        description: "start: route through the provider's proxy in this ISO-2 country"
+
+      captcha_solver:
+        type: boolean
+        description: "start: solve captchas (needs proxy_country)"
+
+      extra_stealth:
+        type: boolean
+        description: "start: extra stealth (needs proxy_country)"
+
+    required:
+      - action
+
+  implementation:
+    type: builtin
+    config:
+      provider: anchor  # tools.web_browse.provider; empty = the one provider with credentials set
+      timeout_seconds: 300
+
+      # The provider session is created by `start`, stored per Loom session,
+      # and ended by `end` or when the Loom session is deleted.
+      providers:
+        anchor:
+          endpoint: "https://api.anchorbrowser.io"
+          headers:
+            anchor-api-key: "${ANCHORBROWSER_API_KEY}"  # From environment
+          actions:
+            start: "POST /v1/sessions"
+            navigate: "POST /v1/sessions/{session}/goto"
+            content: "POST /v1/tools/execute-code?sessionId={session}"
+            screenshot: "GET /v1/sessions/{session}/screenshot"
+            # click, type, key and scroll run Playwright code (page.click, page.fill,
+            # keyboard.press, mouse.wheel) on the session, like content
+            click: "POST /v1/tools/execute-code?sessionId={session}"
+            type: "POST /v1/tools/execute-code?sessionId={session}"
+            key: "POST /v1/tools/execute-code?sessionId={session}"
+            scroll: "POST /v1/tools/execute-code?sessionId={session}"
+            task: "POST /v1/tools/perform-web-task?sessionId={session}"
+            end: "DELETE /v1/sessions/{session}"
+
+  examples:
+    - description: Open a page and capture it
+      steps:
+        - input: { action: "start" }
+          output: { started: true, live_view_url: "https://live.anchorbrowser.io/..." }
+        - input: { action: "navigate", url: "https://example.com" }
+        - input: { action: "content" }
+          output: { url: "https://example.com/", title: "Example Domain", text: "Example Domain ...", session_open: true }
+        - input: { action: "end" }
+          output: { ended: true }
+
+  metadata:
+    requires_api_key: true
+    api_key_env: ANCHORBROWSER_API_KEY
+    documentation: "https://docs.anchorbrowser.io"

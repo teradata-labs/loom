@@ -36,7 +36,6 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	mcpadapter "github.com/teradata-labs/loom/pkg/mcp/adapter"
 	"github.com/teradata-labs/loom/pkg/observability"
-	"github.com/teradata-labs/loom/pkg/session"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/taskctx"
 	"github.com/teradata-labs/loom/pkg/types"
@@ -1037,7 +1036,7 @@ func (a *Agent) ResumeChat(ctx context.Context, sessionID string, decision ParkD
 	if a.hitlPark == nil {
 		return nil, ErrParkDisabled
 	}
-	ctx = session.WithSessionID(ctx, sessionID)
+	ctx = a.toolSessionContext(ctx, sessionID)
 
 	// One resume at a time per session, PER AGENT INSTANCE. The tail walk
 	// cannot be the double-application guard on its own: it reads the batch's

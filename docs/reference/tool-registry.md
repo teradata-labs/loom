@@ -299,6 +299,7 @@ Returns tools with a specific capability tag.
 - `generate` - Content generation
 - `analyze` - Analysis/review
 - `web_search` - Web search
+- `web_browse` - Cloud browser control
 - `code` - Code operations
 - `git` - Git operations
 - `kubernetes` - Kubernetes operations

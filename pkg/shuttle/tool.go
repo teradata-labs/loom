@@ -61,6 +61,32 @@ func IsConcurrencySafe(t Tool) bool {
 	return ok && cs.ConcurrencySafe()
 }
 
+// ExplicitOnly is an optional trait. A tool that returns true runs only for an
+// agent that lists it (or a skill that requires it): dynamic registration never
+// adds it on a model's request. For tools with costs or effects outside Loom.
+type ExplicitOnly interface {
+	ExplicitOnly() bool
+}
+
+// IsExplicitOnly reports whether t declares itself explicit-only.
+func IsExplicitOnly(t Tool) bool {
+	eo, ok := t.(ExplicitOnly)
+	return ok && eo.ExplicitOnly()
+}
+
+// ApprovalRequired is an optional trait. A tool that returns true is indexed
+// with requires_approval, so tool search tells the model and operators that its
+// calls have effects outside Loom.
+type ApprovalRequired interface {
+	RequiresApproval() bool
+}
+
+// IsApprovalRequired reports whether t declares that its calls need approval.
+func IsApprovalRequired(t Tool) bool {
+	ar, ok := t.(ApprovalRequired)
+	return ok && ar.RequiresApproval()
+}
+
 // Result represents the outcome of tool execution.
 type Result struct {
 	// Success indicates if the tool executed successfully
