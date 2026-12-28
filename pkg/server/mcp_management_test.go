@@ -849,12 +849,18 @@ func TestTestMCPServerConnectionStreamableHTTP(t *testing.T) {
 	})
 
 	t.Run("missing_url_rejected_locally", func(t *testing.T) {
-		srv, _, _ := newManagementTestServer(t)
+		for _, transportName := range []string{"http", "sse", "streamable-http"} {
+			t.Run(transportName, func(t *testing.T) {
+				srv, mgr, _ := newManagementTestServer(t)
 
-		resp, err := srv.TestMCPServerConnection(ctx, &loomv1.TestMCPServerConnectionRequest{Transport: "streamable-http"})
-		require.NoError(t, err)
-		assert.False(t, resp.Success)
-		assert.NotContains(t, resp.Error, "command is required")
+				resp, err := srv.TestMCPServerConnection(ctx, &loomv1.TestMCPServerConnectionRequest{Transport: transportName})
+				require.NoError(t, err)
+				assert.False(t, resp.Success)
+				assert.NotContains(t, resp.Error, "command is required")
+				assert.Contains(t, resp.Error, "url required")
+				assert.Empty(t, mgr.ServerNames(), "a config rejected locally must not leave a __test__ entry")
+			})
+		}
 	})
 
 	t.Run("url_placeholder_rejected_before_probe", func(t *testing.T) {
