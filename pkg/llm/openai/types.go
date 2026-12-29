@@ -195,6 +195,21 @@ func (u ChatCompletionUsage) MeteredTokens() int {
 	return u.PromptTokens + u.CompletionTokens
 }
 
+// NeedsStreamEstimate reports whether a stream without a total also omitted
+// its output count. A reported completion_tokens of zero is authoritative.
+func (u ChatCompletionUsage) NeedsStreamEstimate(chunk string) bool {
+	if u.TotalTokens != 0 || u.CompletionTokens != 0 {
+		return false
+	}
+	// Only the ambiguous zero case needs a presence check on the wire.
+	var wire struct {
+		Usage struct {
+			CompletionTokens *int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	return json.Unmarshal([]byte(chunk), &wire) == nil && wire.Usage.CompletionTokens == nil
+}
+
 // OpenAIError represents an error from the OpenAI API.
 type OpenAIError struct {
 	Message string      `json:"message"`

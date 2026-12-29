@@ -1409,6 +1409,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	var promptTokens, rawTotalTokens int
 	var finishReason string
 	tokenCount := 0
+	estimateOutput := true
 	var toolCalls []llmtypes.ToolCall
 	toolCallMap := make(map[int]*llmtypes.ToolCall) // Track tool calls by index
 
@@ -1563,6 +1564,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 
 		// Extract usage (only in final chunk, if provided)
 		if chunk.Usage != nil {
+			estimateOutput = chunk.Usage.NeedsStreamEstimate(jsonData)
 			promptTokens = chunk.Usage.PromptTokens
 			rawTotalTokens = chunk.Usage.TotalTokens
 			usage.InputTokens = chunk.Usage.UncachedPromptTokens()
@@ -1619,8 +1621,13 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 
 	// 5. Build final response
 	if rawTotalTokens == 0 {
-		usage.OutputTokens = tokenCount
-		usage.TotalTokens = tokenCount // Input tokens not available in stream
+		if estimateOutput {
+			usage.OutputTokens = tokenCount
+		}
+		usage.TotalTokens = usage.InputTokens + usage.OutputTokens
+		if promptTokens > 0 {
+			usage.RateLimitTokens = promptTokens + usage.OutputTokens
+		}
 	}
 	// calculateCost and the rate limiter take the raw, cache-inclusive
 	// prompt_tokens: cost splits the cache tiers itself, and OpenAI-style TPM
