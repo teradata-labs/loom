@@ -76,7 +76,7 @@ func (e *Engine) Execute(ctx context.Context, pattern *loomv1.WorkflowPattern) (
 
 	switch p := pattern.Pattern.(type) {
 	case *loomv1.WorkflowPattern_Debate:
-		result, err = e.debater.Execute(ctx, p.Debate)
+		result, err = e.debater.execute(ctx, p.Debate, pattern.WorkflowId)
 	case *loomv1.WorkflowPattern_Swarm:
 		result, err = e.swarm.Execute(ctx, p.Swarm)
 	case *loomv1.WorkflowPattern_PairProgramming:

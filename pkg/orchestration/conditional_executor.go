@@ -73,10 +73,11 @@ func (e *ConditionalExecutor) Execute(ctx context.Context) (*loomv1.WorkflowResu
 	var (
 		conditionResult, model, branchKey string
 		selectedBranch                    *loomv1.WorkflowPattern
+		usedDefault                       bool
 		decidedBy                         = "agent"
 	)
 	if acted {
-		selectedBranch, branchKey = e.branchForDecision(decidedKey)
+		selectedBranch, branchKey, usedDefault = e.branchForDecision(decidedKey)
 		conditionResult = decidedKey
 		decidedBy = "decision"
 		if d := conditionAgent.DecisionRouter().Decider(); d != nil {
@@ -89,7 +90,7 @@ func (e *ConditionalExecutor) Execute(ctx context.Context) (*loomv1.WorkflowResu
 		// Acted: nothing to compare against, but the row records what ran.
 		conditionAgent.RecordDecisionAsync(ctx, sessionID, dreq, dout, nil)
 	} else {
-		conditionResult, model, selectedBranch, branchKey, err = e.evaluateAndSelect(ctx, conditionAgent)
+		conditionResult, model, selectedBranch, branchKey, usedDefault, err = e.evaluateAndSelect(ctx, conditionAgent)
 		if err != nil {
 			if dreq != nil {
 				// The live answer was paid for; record it, with no
@@ -132,6 +133,17 @@ func (e *ConditionalExecutor) Execute(ctx context.Context) (*loomv1.WorkflowResu
 		branchSpan.SetAttribute("branch.key", branchKey)
 	}
 
+	// Keep the run prefix without sharing a session across branches that use
+	// the same agent. Encode the key so a nested path cannot alias a single
+	// key, and keep the fallback distinct from a branch named "default".
+	if selectedBranch.WorkflowId == "" && e.workflowID != "" {
+		branchID := fmt.Sprintf("%s-branch-%x", e.workflowID, branchKey)
+		if usedDefault {
+			branchID = e.workflowID + "-default"
+		}
+		selectedBranch = proto.CloneOf(selectedBranch)
+		selectedBranch.WorkflowId = branchID
+	}
 	branchResult, err := e.orchestrator.ExecutePattern(ctx, selectedBranch)
 	e.orchestrator.tracer.EndSpan(branchSpan)
 
@@ -171,7 +183,9 @@ func (e *ConditionalExecutor) Execute(ctx context.Context) (*loomv1.WorkflowResu
 // evaluateAndSelect is the generative path: the condition agent answers the
 // condition prompt and the answer is matched to a branch through exact
 // match, coercion, the retry policy, and finally the default branch.
-func (e *ConditionalExecutor) evaluateAndSelect(ctx context.Context, conditionAgent *agent.Agent) (conditionResult, model string, selectedBranch *loomv1.WorkflowPattern, branchKey string, err error) {
+func (e *ConditionalExecutor) evaluateAndSelect(
+	ctx context.Context, conditionAgent *agent.Agent,
+) (conditionResult, model string, selectedBranch *loomv1.WorkflowPattern, branchKey string, usedDefault bool, err error) {
 	// Execute condition evaluation with span
 	ctx, evalSpan := e.orchestrator.tracer.StartSpan(ctx, "conditional.evaluate")
 	if evalSpan != nil {
@@ -192,7 +206,7 @@ func (e *ConditionalExecutor) evaluateAndSelect(ctx context.Context, conditionAg
 	e.orchestrator.tracer.EndSpan(evalSpan)
 
 	if err != nil {
-		return "", "", nil, "", fmt.Errorf("condition evaluation failed: %w", err)
+		return "", "", nil, "", false, fmt.Errorf("condition evaluation failed: %w", err)
 	}
 
 	// Select branch based on condition result
@@ -224,14 +238,15 @@ func (e *ConditionalExecutor) evaluateAndSelect(ctx context.Context, conditionAg
 	if selectedBranch == nil && e.pattern.DefaultBranch != nil {
 		selectedBranch = e.pattern.DefaultBranch
 		branchKey = "default"
+		usedDefault = true
 		e.orchestrator.logger.Info("Using default branch after all matching attempts",
 			zap.String("condition_result", conditionResult))
 	}
 
 	if selectedBranch == nil {
-		return "", "", nil, "", fmt.Errorf("no matching branch found for condition: %s", conditionResult)
+		return "", "", nil, "", false, fmt.Errorf("no matching branch found for condition: %s", conditionResult)
 	}
-	return conditionResult, model, selectedBranch, branchKey, nil
+	return conditionResult, model, selectedBranch, branchKey, usedDefault, nil
 }
 
 // conditionSessionID is the deterministic session the condition agent runs
@@ -285,11 +300,11 @@ func (e *ConditionalExecutor) liveBranch(ctx context.Context, conditionAgent *ag
 }
 
 // branchForDecision maps an actionable decided key to its branch.
-func (e *ConditionalExecutor) branchForDecision(key string) (*loomv1.WorkflowPattern, string) {
+func (e *ConditionalExecutor) branchForDecision(key string) (*loomv1.WorkflowPattern, string, bool) {
 	if key == sites.BranchNoneOfThese {
-		return e.pattern.DefaultBranch, "default"
+		return e.pattern.DefaultBranch, "default", true
 	}
-	return e.pattern.Branches[key], key
+	return e.pattern.Branches[key], key, false
 }
 
 // referenceKey is what the agent path's selection looks like as a decider

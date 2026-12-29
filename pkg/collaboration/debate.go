@@ -43,10 +43,14 @@ func NewDebateOrchestratorWithObservability(provider AgentProvider, tracer obser
 
 // Execute runs a multi-agent debate with specified rounds and topic.
 func (d *DebateOrchestrator) Execute(ctx context.Context, config *loomv1.DebatePattern) (*loomv1.WorkflowResult, error) {
-	startTime := time.Now()
+	return d.execute(ctx, config, "")
+}
 
-	// Generate unique workflow ID for session tracking
-	workflowID := fmt.Sprintf("debate-%s", uuid.New().String()[:8])
+func (d *DebateOrchestrator) execute(ctx context.Context, config *loomv1.DebatePattern, workflowID string) (*loomv1.WorkflowResult, error) {
+	startTime := time.Now()
+	if workflowID == "" {
+		workflowID = fmt.Sprintf("debate-%s", uuid.New().String()[:8])
+	}
 
 	// Start workflow-level span for complete observability hierarchy
 	ctx, span := d.tracer.StartSpan(ctx, "workflow.debate")

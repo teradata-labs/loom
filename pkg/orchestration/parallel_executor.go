@@ -441,7 +441,7 @@ func (e *ParallelExecutor) llmMerge(ctx context.Context, results []*loomv1.Agent
 
 	// Create a wrapper context that satisfies agent.Context interface
 	mergeSession := &agent.Session{
-		ID:        "merge_parallel_" + fmt.Sprintf("%d", time.Now().UnixNano()),
+		ID:        fmt.Sprintf("%s-merge-%s", e.workflowID, e.pattern.MergeStrategy.String()),
 		Messages:  []agent.Message{},
 		CreatedAt: time.Now(),
 		UpdatedAt: time.Now(),
