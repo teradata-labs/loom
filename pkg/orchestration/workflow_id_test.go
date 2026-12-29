@@ -21,6 +21,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/session"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 )
@@ -147,6 +148,10 @@ func newSessionCapturingLLMProvider(response string) *sessionCapturingLLMProvide
 func (m *sessionCapturingLLMProvider) Chat(ctx context.Context, messages []llmtypes.Message, tools []shuttle.Tool) (*llmtypes.LLMResponse, error) {
 	// Extract session ID injected by agent.Chat via session.WithSessionID
 	sid := session.SessionIDFromContext(ctx)
+	// A merge calls the provider directly, without going through agent.Chat.
+	if merge, ok := ctx.(*mergeContext); ok {
+		sid = merge.Session().ID
+	}
 
 	m.mu.Lock()
 	m.sessionIDs = append(m.sessionIDs, sid)
@@ -264,4 +269,163 @@ func TestPipelineExecutor_RandomSessionIDs(t *testing.T) {
 	captured2 := llm2.capturedSessionIDs()
 	require.Len(t, captured2, 1)
 	assert.Equal(t, fmt.Sprintf("%s-stage2-reviewer", workflowID), captured2[0])
+}
+
+func TestWorkflowID_FanOutSessions(t *testing.T) {
+	parallel := &loomv1.ParallelPattern{
+		Tasks:         []*loomv1.AgentTask{{AgentId: "worker", Prompt: "Study {{topic}}"}},
+		MergeStrategy: loomv1.MergeStrategy_SUMMARY,
+	}
+	fork := &loomv1.ForkJoinPattern{
+		AgentIds:      []string{"worker"},
+		Prompt:        "Study {{topic}}",
+		MergeStrategy: loomv1.MergeStrategy_SUMMARY,
+	}
+	for _, tc := range []struct {
+		pattern *loomv1.WorkflowPattern
+		session string
+	}{
+		{&loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Parallel{Parallel: parallel}}, "run-task1-worker"},
+		{&loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_ForkJoin{ForkJoin: fork}}, "run-branch1-worker"},
+	} {
+		t.Run(GetPatternType(tc.pattern), func(t *testing.T) {
+			worker := newSessionCapturingLLMProvider("notes")
+			merge := newSessionCapturingLLMProvider("summary")
+			orch := NewOrchestrator(Config{LLMProvider: merge})
+			orch.RegisterAgent("worker", createMockAgent(t, "worker", worker))
+			tc.pattern.WorkflowId = "run"
+			pattern := InterpolateVariables(tc.pattern, map[string]string{"topic": "plants"})
+
+			_, err := orch.ExecutePattern(context.Background(), pattern)
+			require.NoError(t, err)
+			assert.Equal(t, []string{tc.session}, worker.capturedSessionIDs())
+			assert.Equal(t, []string{"run-merge-SUMMARY"}, merge.capturedSessionIDs())
+		})
+	}
+}
+
+func TestWorkflowID_DebateSessions(t *testing.T) {
+	for _, id := range []string{"run", ""} {
+		orch := NewOrchestrator(Config{})
+		llm := newSessionCapturingLLMProvider("position")
+		for _, name := range []string{"left", "right", "host"} {
+			orch.RegisterAgent(name, createMockAgent(t, name, llm))
+		}
+		debate := &loomv1.DebatePattern{
+			Topic:            "What should we plant?",
+			AgentIds:         []string{"left", "right"},
+			Rounds:           1,
+			ModeratorAgentId: "host",
+		}
+		pattern := &loomv1.WorkflowPattern{
+			WorkflowId: id,
+			Pattern:    &loomv1.WorkflowPattern_Debate{Debate: debate},
+		}
+		_, err := orch.ExecutePattern(context.Background(), pattern)
+		require.NoError(t, err)
+		ids := llm.capturedSessionIDs()
+		require.Len(t, ids, 3)
+		if id == "" {
+			id = strings.TrimSuffix(ids[0], "-round1-left-position")
+			require.Regexp(t, "^debate-[a-f0-9]{8}$", id)
+		}
+		assert.ElementsMatch(t, []string{
+			id + "-round1-left-position",
+			id + "-round1-right-position",
+			id + "-moderator-synthesis",
+		}, ids)
+	}
+}
+
+func TestWorkflowID_ConditionalBranches(t *testing.T) {
+	// A branch named "default" and the fallback use the same worker.
+	// Only repeat visits to the same branch should share a conversation.
+	shared := forkJoin("Study {{topic}}")
+	custom := forkJoin("Study {{topic}}")
+	custom.WorkflowId = "child"
+	routes := &loomv1.ConditionalPattern{
+		ConditionAgentId: "router",
+		ConditionPrompt:  "Choose a route",
+		Branches:         map[string]*loomv1.WorkflowPattern{"default": shared, "custom": custom},
+		DefaultBranch:    shared,
+	}
+	pattern := &loomv1.WorkflowPattern{
+		WorkflowId: "run",
+		Pattern:    &loomv1.WorkflowPattern_Conditional{Conditional: routes},
+	}
+	original := proto.CloneOf(pattern)
+	interpolated := InterpolateVariables(pattern, map[string]string{"topic": "plants"})
+	before := proto.CloneOf(interpolated)
+	orch := NewOrchestrator(Config{})
+	router := newMockLLMProvider("default", "other", "custom", "default")
+	worker := newSessionCapturingLLMProvider("notes")
+	orch.RegisterAgent("router", createMockAgent(t, "router", router))
+	orch.RegisterAgent("worker", createMockAgent(t, "worker", worker))
+
+	// Direct calls can share the same child pointer. Interpolation clones it.
+	for _, input := range []*loomv1.WorkflowPattern{pattern, pattern, interpolated, interpolated} {
+		_, err := orch.ExecutePattern(context.Background(), input)
+		require.NoError(t, err)
+	}
+	ids := worker.capturedSessionIDs()
+	require.Len(t, ids, 4)
+	assert.True(t, strings.HasPrefix(ids[0], "run-"), ids[0])
+	assert.True(t, strings.HasPrefix(ids[1], "run-"), ids[1])
+	assert.NotEqual(t, ids[0], ids[1])
+	assert.Equal(t, "child-branch1-worker", ids[2])
+	assert.Equal(t, ids[0], ids[3])
+	assert.True(t, proto.Equal(original, pattern))
+	assert.True(t, proto.Equal(before, interpolated))
+}
+
+func TestWorkflowID_NestedConditional(t *testing.T) {
+	orch := NewOrchestrator(Config{})
+	router := newSessionCapturingLLMProvider("go")
+	orch.RegisterAgent("router", createMockAgent(t, "router", router))
+	orch.RegisterAgent("worker", createMockAgent(t, "worker", newMockLLMProvider("done")))
+
+	// Both levels use the same router. Each needs its own session under "run".
+	pattern := &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Parallel{Parallel: &loomv1.ParallelPattern{
+		Tasks:         []*loomv1.AgentTask{{AgentId: "worker", Prompt: "Proceed"}},
+		MergeStrategy: loomv1.MergeStrategy_FIRST,
+	}}}
+	for range 2 {
+		route := &loomv1.ConditionalPattern{
+			ConditionAgentId: "router",
+			ConditionPrompt:  "Choose a route",
+			Branches:         map[string]*loomv1.WorkflowPattern{"go": pattern},
+		}
+		pattern = &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Conditional{Conditional: route}}
+	}
+	pattern.WorkflowId = "run"
+	_, err := orch.ExecutePattern(context.Background(), pattern)
+	require.NoError(t, err)
+	ids := router.capturedSessionIDs()
+	require.Len(t, ids, 2)
+	assert.Equal(t, "run-condition-router", ids[0])
+	assert.True(t, strings.HasPrefix(ids[1], "run-"), ids[1])
+	assert.NotEqual(t, ids[0], ids[1])
+}
+
+func TestWorkflowID_CheckpointAfterInterpolation(t *testing.T) {
+	orch := NewOrchestrator(Config{})
+	llm := newSessionCapturingLLMProvider("output")
+	for _, name := range []string{"analyst", "designer", "executor"} {
+		orch.RegisterAgent(name, createMockAgent(t, name, llm))
+	}
+	pattern := gatedPipelinePattern(&loomv1.HITLGate{})
+	pattern.WorkflowId = "run-{{topic}}"
+	pattern.GetPipeline().InitialPrompt = "Study {{topic}}"
+	pattern = InterpolateVariables(pattern, map[string]string{"topic": "plants"})
+	require.Equal(t, "Study plants", pattern.GetPipeline().InitialPrompt)
+	ckpt := suspendGated(t, orch, pattern).Checkpoint
+	require.Equal(t, "run-{{topic}}", ckpt.WorkflowId)
+	pattern.WorkflowId = ""
+	_, err := orch.ResumeWorkflow(context.Background(), pattern, ckpt, &loomv1.GateDecision{Action: loomv1.GateAction_GATE_ACTION_APPROVE})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"run-{{topic}}-stage1-analyst",
+		"run-{{topic}}-stage2-designer",
+		"run-{{topic}}-stage3-executor",
+	}, llm.capturedSessionIDs())
 }

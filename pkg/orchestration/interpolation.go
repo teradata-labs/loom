@@ -21,74 +21,53 @@ func InterpolateVariables(pattern *loomv1.WorkflowPattern, vars map[string]strin
 		return pattern // No variables to interpolate
 	}
 
+	// Clone the whole pattern so the workflow ID and other fields outside
+	// the oneof survive substitution, including on conditional branches.
+	out := proto.CloneOf(pattern)
+	interpolatePrompts(out, vars)
+	return out
+}
+
+func interpolatePrompts(pattern *loomv1.WorkflowPattern, vars map[string]string) {
 	switch p := pattern.Pattern.(type) {
 	case *loomv1.WorkflowPattern_Pipeline:
-		pipeline := proto.Clone(p.Pipeline).(*loomv1.PipelinePattern)
-		pipeline.InitialPrompt = interpolateString(pipeline.InitialPrompt, vars)
-		for _, stage := range pipeline.Stages {
-			stage.PromptTemplate = interpolateString(stage.PromptTemplate, vars)
-			stage.ValidationPrompt = interpolateString(stage.ValidationPrompt, vars)
-		}
-		return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Pipeline{Pipeline: pipeline}}
-
+		interpolatePipeline(p.Pipeline, vars)
 	case *loomv1.WorkflowPattern_ForkJoin:
-		forkJoin := proto.Clone(p.ForkJoin).(*loomv1.ForkJoinPattern)
-		forkJoin.Prompt = interpolateString(forkJoin.Prompt, vars)
-		return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_ForkJoin{ForkJoin: forkJoin}}
-
+		p.ForkJoin.Prompt = interpolateString(p.ForkJoin.Prompt, vars)
 	case *loomv1.WorkflowPattern_Parallel:
-		parallel := proto.Clone(p.Parallel).(*loomv1.ParallelPattern)
-		for _, task := range parallel.Tasks {
+		for _, task := range p.Parallel.Tasks {
 			task.Prompt = interpolateString(task.Prompt, vars)
 		}
-		return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Parallel{Parallel: parallel}}
-
 	case *loomv1.WorkflowPattern_Debate:
-		debate := proto.Clone(p.Debate).(*loomv1.DebatePattern)
-		debate.Topic = interpolateString(debate.Topic, vars)
-		return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Debate{Debate: debate}}
-
+		p.Debate.Topic = interpolateString(p.Debate.Topic, vars)
 	case *loomv1.WorkflowPattern_Conditional:
-		conditional := proto.Clone(p.Conditional).(*loomv1.ConditionalPattern)
+		conditional := p.Conditional
 		conditional.ConditionPrompt = interpolateString(conditional.ConditionPrompt, vars)
-		// Recursively interpolate branches
-		for key, branch := range conditional.Branches {
-			conditional.Branches[key] = InterpolateVariables(branch, vars)
+		for _, branch := range conditional.Branches {
+			interpolatePrompts(branch, vars)
 		}
 		if conditional.DefaultBranch != nil {
-			conditional.DefaultBranch = InterpolateVariables(conditional.DefaultBranch, vars)
+			interpolatePrompts(conditional.DefaultBranch, vars)
 		}
-		return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Conditional{Conditional: conditional}}
-
 	case *loomv1.WorkflowPattern_Swarm:
-		swarm := proto.Clone(p.Swarm).(*loomv1.SwarmPattern)
-		swarm.Question = interpolateString(swarm.Question, vars)
-		return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Swarm{Swarm: swarm}}
-
+		p.Swarm.Question = interpolateString(p.Swarm.Question, vars)
 	case *loomv1.WorkflowPattern_Iterative:
-		iterative := proto.Clone(p.Iterative).(*loomv1.IterativeWorkflowPattern)
-		if iterative.Pipeline != nil {
-			iterative.Pipeline.InitialPrompt = interpolateString(iterative.Pipeline.InitialPrompt, vars)
-			for _, stage := range iterative.Pipeline.Stages {
-				stage.PromptTemplate = interpolateString(stage.PromptTemplate, vars)
-				stage.ValidationPrompt = interpolateString(stage.ValidationPrompt, vars)
-			}
+		if p.Iterative.Pipeline != nil {
+			interpolatePipeline(p.Iterative.Pipeline, vars)
 		}
-		return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_Iterative{Iterative: iterative}}
-
 	case *loomv1.WorkflowPattern_PairProgramming:
-		pairProg := proto.Clone(p.PairProgramming).(*loomv1.PairProgrammingPattern)
-		pairProg.Task = interpolateString(pairProg.Task, vars)
-		return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_PairProgramming{PairProgramming: pairProg}}
-
+		p.PairProgramming.Task = interpolateString(p.PairProgramming.Task, vars)
 	case *loomv1.WorkflowPattern_TeacherStudent:
-		teacherStudent := proto.Clone(p.TeacherStudent).(*loomv1.TeacherStudentPattern)
-		teacherStudent.Objective = interpolateString(teacherStudent.Objective, vars)
-		return &loomv1.WorkflowPattern{Pattern: &loomv1.WorkflowPattern_TeacherStudent{TeacherStudent: teacherStudent}}
+		p.TeacherStudent.Objective = interpolateString(p.TeacherStudent.Objective, vars)
 	}
+}
 
-	// Unknown pattern type, return as-is
-	return pattern
+func interpolatePipeline(pipeline *loomv1.PipelinePattern, vars map[string]string) {
+	pipeline.InitialPrompt = interpolateString(pipeline.InitialPrompt, vars)
+	for _, stage := range pipeline.Stages {
+		stage.PromptTemplate = interpolateString(stage.PromptTemplate, vars)
+		stage.ValidationPrompt = interpolateString(stage.ValidationPrompt, vars)
+	}
 }
 
 // interpolateString replaces all {{key}} placeholders with corresponding values from vars.
