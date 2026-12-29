@@ -808,6 +808,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 	usage := llmtypes.Usage{}
 	var finishReason string
 	tokenCount := 0
+	estimateOutput := true
 	var toolCalls []llmtypes.ToolCall
 	toolCallMap := make(map[int]*llmtypes.ToolCall)
 
@@ -897,6 +898,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 		}
 
 		if chunk.Usage != nil {
+			estimateOutput = chunk.Usage.NeedsStreamEstimate(jsonData)
 			usage.InputTokens = chunk.Usage.PromptTokens
 			usage.OutputTokens = chunk.Usage.CompletionTokens
 			usage.TotalTokens = chunk.Usage.TotalTokens
@@ -934,8 +936,10 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 
 	// Build final response
 	if usage.TotalTokens == 0 {
-		usage.OutputTokens = tokenCount
-		usage.TotalTokens = tokenCount
+		if estimateOutput {
+			usage.OutputTokens = tokenCount
+		}
+		usage.TotalTokens = usage.InputTokens + usage.OutputTokens
 	}
 	usage.CostUSD = c.calculateCost(usage.InputTokens, usage.OutputTokens)
 
