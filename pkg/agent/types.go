@@ -94,6 +94,11 @@ type Agent struct {
 	// event log's store, or one attached on its own (WithSessionLeases).
 	sessionLeases eventlog.SessionLeaseStore
 
+	// unknownOutcome decides what ResumeSession does with a call whose intent
+	// is recorded but whose result is not. The zero value stops with an
+	// ExecutionGap, as before.
+	unknownOutcome UnknownOutcomePolicy
+
 	// leaseTTL overrides eventlog.DefaultSessionLeaseTTL for the session lease
 	// (session_lease.go). Zero uses the default; tests set it short.
 	leaseTTL time.Duration
