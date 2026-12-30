@@ -6962,6 +6962,12 @@ var ErrRewindWithoutLease = errors.New("rewind needs a session lease store: with
 // Without the lease a turn running in the session would write its rows on
 // top of the rewound history, under the turn number the rewind freed.
 //
+// The execution-log steps recorded for the undone turns are removed with
+// them. The turn that comes next takes the first undone turn's number, and
+// ResumeSession reads a recorded response as a turn's answer by that number,
+// so a step left behind would be replayed into a turn it was not made for.
+// The steps of the turns that remain are kept.
+//
 // A parked request of an undone turn is closed after the turns are removed.
 // If the request store fails then, the rewind has still happened and is
 // reported as done; the failure is logged, and the request stops holding the
@@ -7020,6 +7026,7 @@ func (a *Agent) RewindSession(ctx context.Context, sessionID string, turns int) 
 	// pending, it would refuse every later turn of the session, and nothing
 	// could answer it, because the batch it asked about is gone.
 	a.retireUndoneParks(ctx, sessionID)
+	a.pruneUndoneTurnSteps(ctx, sessionID, int64(from))
 	// The loaded copy is now stale. Dropping it makes the next access reload
 	// the truncated history from the store.
 	//
