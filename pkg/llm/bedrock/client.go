@@ -829,8 +829,11 @@ func bedrockClaudeCost(modelID string, inputTokens, outputTokens, cacheReadToken
 // markBedrockCost sets the cost provenance flags for a CostUSD computed by
 // bedrockClaudeCost (see llm.MarkCostProvenance); it never changes CostUSD.
 // An uncatalogued model has no rate (its cost is 0 and means "unknown"); a
-// cost computed from an unreported input, output or cache counter is not a
-// known cost either.
+// cost computed from an unreported input or output counter is not a known
+// cost either. An absent cache counter does not make the price unknown: the
+// cost is then computed from the reported prompt and completion, which is a
+// known published-rate price (the "no cache" price). The per-counter span flag
+// still records the cache counter as unreported.
 //
 // promptTokens is the whole prompt (input plus cache buckets) the cost was
 // priced at, which selects the rate tier.
@@ -843,7 +846,7 @@ func markBedrockCost(modelID string, promptTokens int, prov llm.UsageProvenance,
 		rate = llm.CostRateNone
 	}
 	return llm.MarkCostProvenance(md, rate,
-		prov.Missing(llm.UsageInput, llm.UsageOutput, llm.UsageCacheRead, llm.UsageCacheWrite))
+		prov.Missing(llm.UsageInput, llm.UsageOutput))
 }
 
 // anthropicShapedProvenance is the usage provenance of an Anthropic Messages

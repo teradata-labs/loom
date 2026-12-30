@@ -363,7 +363,7 @@ func (c *Client) markCost(usage *llmtypes.Usage, providerCostUSD float64, prov l
 		}
 	}
 	return llm.MarkCostProvenance(md, rate,
-		prov.Missing(llm.UsageInput, llm.UsageOutput, llm.UsageCacheRead, llm.UsageCacheWrite))
+		prov.Missing(llm.UsageInput, llm.UsageOutput))
 }
 
 // isPriced reports whether calculateCost has a real rate for this model at

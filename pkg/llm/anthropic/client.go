@@ -788,7 +788,7 @@ func (c *Client) markCost(u llmtypes.Usage, reportedCostUSD float64, prov llm.Us
 		rate = llm.CostRateSubstitute
 	}
 	return llm.MarkCostProvenance(md, rate,
-		prov.Missing(llm.UsageInput, llm.UsageOutput, llm.UsageCacheRead, llm.UsageCacheWrite))
+		prov.Missing(llm.UsageInput, llm.UsageOutput))
 }
 
 // calculateCost estimates the cost in USD based on token usage.

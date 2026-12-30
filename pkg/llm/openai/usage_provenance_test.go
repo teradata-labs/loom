@@ -90,9 +90,9 @@ func TestChatUsageProvenancePerCounter(t *testing.T) {
 		{"total missing", `{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: unrep, CacheRead: rep}, false},
 		{"cache read missing", `{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}`,
-			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep}, true},
+			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep}, false},
 		{"cache read null", `{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":null}}`,
-			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep}, true},
+			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep}, false},
 		{"input zero", `{"prompt_tokens":0,"completion_tokens":20,"total_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep}, false},
 		{"output zero", `{"prompt_tokens":100,"completion_tokens":0,"total_tokens":100,"prompt_tokens_details":{"cached_tokens":0}}`,
@@ -199,7 +199,7 @@ func TestChatStreamUsageProvenance(t *testing.T) {
 			llmtypes.Usage{InputTokens: 100, TotalTokens: 120, RateLimitTokens: 120}, true},
 		{"cache read missing in the usage chunk", `{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep},
-			llmtypes.Usage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120, RateLimitTokens: 120}, true},
+			llmtypes.Usage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120, RateLimitTokens: 120}, false},
 		// The fallback writes the chunk count over the reported output in
 		// types.Usage; the output stays reported (with 20, checked below). The
 		// total is the sum of the reported input and output, so it is reported.

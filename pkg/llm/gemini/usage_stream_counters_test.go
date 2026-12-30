@@ -135,3 +135,26 @@ func TestChatStreamUsageProvenancePerCounter(t *testing.T) {
 }
 
 func intp(v int) *int { return &v }
+
+// A stream whose later usageMetadata chunk omits a counter must merge, not
+// replace: the counter the earlier chunk reported stays reported (mirrors the
+// Anthropic stream). The old code replaced the whole report with the last
+// chunk, which un-reported the prompt and cache counts.
+func TestChatStreamMergesUsageAcrossChunks(t *testing.T) {
+	chunk := func(text, usage string) string {
+		b := `{"candidates":[{"content":{"role":"model","parts":[{"text":"` + text + `"}]},"index":0}]`
+		if usage != "" {
+			b += `,"usageMetadata":` + usage
+		}
+		return "data: " + b + "}\n\n"
+	}
+	body := chunk("a", `{"promptTokenCount":9,"totalTokenCount":13,"cachedContentTokenCount":2}`) +
+		chunk("b", `{"candidatesTokenCount":4}`)
+	c := geminiClient(t, "text/event-stream", body, "gemini-2.5-flash")
+	tracer := observability.NewMockTracer()
+	resp, err := llm.NewInstrumentedProvider(c, tracer).ChatStream(context.Background(),
+		[]llmtypes.Message{{Role: "user", Content: "hi"}}, nil, func(string) {})
+	require.NoError(t, err)
+	assert.Equal(t, llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep},
+		llm.UsageProvenanceFrom(resp.Metadata))
+}

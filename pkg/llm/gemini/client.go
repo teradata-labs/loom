@@ -987,7 +987,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 			usage.CacheReadInputTokens = chunk.UsageMetadata.CachedContentTokenCount
 		}
 		if chunk.UsageMetadata.hasFields() {
-			streamReport = chunk.UsageMetadata.report()
+			streamReport.Merge(chunk.UsageMetadata.report())
 		}
 
 		// Check context cancellation

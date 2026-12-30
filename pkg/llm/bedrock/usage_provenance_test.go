@@ -57,8 +57,11 @@ func stubServer(t *testing.T, contentType, body string) *httptest.Server {
 }
 
 // runtimeClient returns a Bedrock runtime client that sends every request to
-// srv.
-func runtimeClient(srv *httptest.Server) *bedrockruntime.Client {
+// srv. The SDK honors the bearer-token environment variable and then requires
+// HTTPS, so it is cleared here to keep the test's HTTP stub on a plain port.
+func runtimeClient(t *testing.T, srv *httptest.Server) *bedrockruntime.Client {
+	t.Helper()
+	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "")
 	return bedrockruntime.New(bedrockruntime.Options{
 		Region:       "us-east-1",
 		BaseEndpoint: aws.String(srv.URL),
@@ -91,20 +94,20 @@ func TestInvokeModelUsageProvenance(t *testing.T) {
 		{"input missing", pricedModel, `{"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: unrep, Output: rep, Total: est, CacheRead: rep, CacheWrite: rep}, true},
 		{"cache read missing", pricedModel, `{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":0}`,
-			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: rep}, true},
+			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: rep}, false},
 		{"all zero", pricedModel, `{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: rep}, false},
 		{"output missing", pricedModel, `{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: unrep, Total: est, CacheRead: rep, CacheWrite: rep}, true},
 		{"cache write missing", pricedModel, `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0}`,
-			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: unrep}, true},
+			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: unrep}, false},
 		{"uncatalogued model has no rate", unpricedModel, `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: rep}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := stubServer(t, "application/json", invokeBody(tt.usage))
-			c := &Client{client: runtimeClient(srv), modelID: tt.model, maxTokens: 64, temperature: 1.0}
+			c := &Client{client: runtimeClient(t, srv), modelID: tt.model, maxTokens: 64, temperature: 1.0}
 			resp, err := c.Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil)
 			require.NoError(t, err)
 			// types.Usage carries the cache counts on this path, so the span
@@ -162,13 +165,13 @@ func TestConverseUsageProvenance(t *testing.T) {
 			llmtypes.Usage{InputTokens: 10, OutputTokens: 20}, false},
 		{"cache read missing", `{"inputTokens":10,"outputTokens":20,"totalTokens":30,"cacheWriteInputTokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: rep},
-			llmtypes.Usage{InputTokens: 10, OutputTokens: 20, TotalTokens: 30}, true},
+			llmtypes.Usage{InputTokens: 10, OutputTokens: 20, TotalTokens: 30}, false},
 		{"all zero", `{"inputTokens":0,"outputTokens":0,"totalTokens":0,"cacheReadInputTokens":0,"cacheWriteInputTokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: rep},
 			llmtypes.Usage{}, false},
 		{"no cache members", `{"inputTokens":10,"outputTokens":20,"totalTokens":30}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: unrep},
-			llmtypes.Usage{InputTokens: 10, OutputTokens: 20, TotalTokens: 30}, true},
+			llmtypes.Usage{InputTokens: 10, OutputTokens: 20, TotalTokens: 30}, false},
 		{"no usage", "",
 			llm.UsageProvenance{Input: unrep, Output: unrep, Total: unrep, CacheRead: unrep, CacheWrite: unrep},
 			llmtypes.Usage{}, true},
@@ -176,7 +179,7 @@ func TestConverseUsageProvenance(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := stubServer(t, "application/json", converseBody(tt.usage))
-			c := &Client{client: runtimeClient(srv), modelID: pricedModel, maxTokens: 64, temperature: 1.0, useConverse: true}
+			c := &Client{client: runtimeClient(t, srv), modelID: pricedModel, maxTokens: 64, temperature: 1.0, useConverse: true}
 			resp, err := c.Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, llm.UsageProvenanceFrom(resp.Metadata))
@@ -196,7 +199,7 @@ func TestConverseUsageProvenance(t *testing.T) {
 func TestUncataloguedModelHasNoRate(t *testing.T) {
 	t.Run("converse", func(t *testing.T) {
 		srv := stubServer(t, "application/json", converseBody(`{"inputTokens":10,"outputTokens":20,"totalTokens":30,"cacheReadInputTokens":0,"cacheWriteInputTokens":0}`))
-		c := &Client{client: runtimeClient(srv), modelID: unpricedModel, maxTokens: 64, temperature: 1.0, useConverse: true}
+		c := &Client{client: runtimeClient(t, srv), modelID: unpricedModel, maxTokens: 64, temperature: 1.0, useConverse: true}
 		resp, err := c.Chat(context.Background(), []llmtypes.Message{{Role: "user", Content: "hi"}}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, true, resp.Metadata[llm.MetadataCostUnpriced])
@@ -230,7 +233,7 @@ func TestSDKChatUsageProvenance(t *testing.T) {
 		{"all reported", `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: rep}, false},
 		{"cache fields null", `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}`,
-			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: unrep}, true},
+			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: unrep}, false},
 		{"input missing", `{"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: unrep, Output: rep, Total: est, CacheRead: rep, CacheWrite: rep}, true},
 		{"output missing", `{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,

@@ -70,13 +70,15 @@ func (f ResponseFacts) Apply(md map[string]interface{}) map[string]interface{} {
 }
 
 // MetadataCostUnpriced is the LLMResponse metadata key (and span attribute) a
-// client sets to true when it could not price the call: the gateway reported
-// no cost and no rate is known for the model. CostUSD is then 0, which means
-// "unknown", not "free".
+// client sets to true when the call's CostUSD is not a known price: no rate is
+// known for the model, the cost was computed from a usage counter the provider
+// did not report, or the client priced it at a substitute or estimated rate.
+// Only the no-rate case leaves CostUSD at 0; the others flag a non-zero cost.
 const MetadataCostUnpriced = "llm.cost_unpriced"
 
 // MetadataCostEstimated is the LLMResponse metadata key (and span attribute)
-// set to true when the call's CostUSD is an estimate (Usage.CostEstimated):
-// no reported cost and no published rate, priced at the median rate of the
-// same creator's catalog models. It is set together with MetadataCostUnpriced.
+// set to true when the client priced the call at a rate it substituted or
+// estimated (a family default, the creator median, or a tier-average rate)
+// rather than a published rate for this model. It is set together with
+// MetadataCostUnpriced.
 const MetadataCostEstimated = "llm.cost_estimated"

@@ -68,9 +68,9 @@ func TestChatUsageProvenancePerCounter(t *testing.T) {
 		{"output missing: total is the client sum", `{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: unrep, Total: est, CacheRead: rep, CacheWrite: rep}, true},
 		{"cache read missing", `{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":0}`,
-			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: rep}, true},
+			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: unrep, CacheWrite: rep}, false},
 		{"cache write null", `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":null}`,
-			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: unrep}, true},
+			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: unrep}, false},
 		{"all zero", `{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}`,
 			llm.UsageProvenance{Input: rep, Output: rep, Total: rep, CacheRead: rep, CacheWrite: rep}, false},
 	}
