@@ -25,6 +25,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/teradata-labs/loom/pkg/memory"
+	"github.com/teradata-labs/loom/pkg/types"
 )
 
 // mockGraphMemoryStore is a minimal mock that tracks SearchEntities, Recall,
@@ -40,6 +41,8 @@ type mockGraphMemoryStore struct {
 	searchCalls   []searchCall
 	recallCalls   []recallCall
 	touchedIDs    [][]string
+	searchUsers   []string // the caller identity each SearchEntities call carried
+	touchUsers    []string // the caller identity each TouchMemories call carried
 	rememberCalls int
 }
 
@@ -53,10 +56,11 @@ type recallCall struct {
 	Opts memory.RecallOpts
 }
 
-func (m *mockGraphMemoryStore) SearchEntities(_ context.Context, agentID, query string, limit int) ([]*memory.Entity, error) {
+func (m *mockGraphMemoryStore) SearchEntities(ctx context.Context, agentID, query string, limit int) ([]*memory.Entity, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.searchCalls = append(m.searchCalls, searchCall{AgentID: agentID, Query: query, Limit: limit})
+	m.searchUsers = append(m.searchUsers, types.UserIDFromContext(ctx))
 	return m.entities, nil
 }
 
@@ -67,10 +71,11 @@ func (m *mockGraphMemoryStore) Recall(_ context.Context, opts memory.RecallOpts)
 	return m.memories, nil
 }
 
-func (m *mockGraphMemoryStore) TouchMemories(_ context.Context, ids []string) error {
+func (m *mockGraphMemoryStore) TouchMemories(ctx context.Context, ids []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.touchedIDs = append(m.touchedIDs, ids)
+	m.touchUsers = append(m.touchUsers, types.UserIDFromContext(ctx))
 	return nil
 }
 
@@ -156,7 +161,7 @@ func TestBoostRelatedEntitySalience_TouchesMemories(t *testing.T) {
 		CloseReason:  "done",
 	}
 
-	mgr.boostRelatedEntitySalience(task)
+	mgr.boostRelatedEntitySalience(context.Background(), task)
 
 	// Allow async goroutine from rememberTaskCompletion — but
 	// boostRelatedEntitySalience is called synchronously here.
@@ -203,7 +208,7 @@ func TestBoostRelatedEntitySalience_WithSkillMetadata(t *testing.T) {
 		Metadata:     map[string]string{"skill_name": "code-review"},
 	}
 
-	mgr.boostRelatedEntitySalience(task)
+	mgr.boostRelatedEntitySalience(context.Background(), task)
 
 	mock.mu.Lock()
 	defer mock.mu.Unlock()
@@ -222,7 +227,7 @@ func TestBoostRelatedEntitySalience_WithSkillMetadata(t *testing.T) {
 func TestBoostRelatedEntitySalience_NilGraphMemory(t *testing.T) {
 	mgr := NewManager(nil, nil, nil, zap.NewNop())
 	// graphMemory is nil — should be a no-op, no panic.
-	mgr.boostRelatedEntitySalience(&Task{
+	mgr.boostRelatedEntitySalience(context.Background(), &Task{
 		ID:    "task-x",
 		Title: "something",
 	})
@@ -243,7 +248,7 @@ func TestBoostRelatedEntitySalience_NoEntitiesFound(t *testing.T) {
 		OwnerAgentID: "test-agent",
 	}
 
-	mgr.boostRelatedEntitySalience(task)
+	mgr.boostRelatedEntitySalience(context.Background(), task)
 
 	mock.mu.Lock()
 	defer mock.mu.Unlock()
@@ -365,4 +370,30 @@ func TestMemoryRecordingAllowed(t *testing.T) {
 	mgr.SetGraphMemoryPolicy(func(id string) bool { return id == "a" })
 	assert.True(t, mgr.MemoryRecordingAllowed("a"))
 	assert.False(t, mgr.MemoryRecordingAllowed("b"))
+}
+
+// Graph memory is per user, so the boost after a task closes searches and
+// touches the memories of the user who closed it, even though it runs after
+// the request has returned (and its context is cancelled).
+func TestBoostRelatedEntitySalience_KeepsTheCallersIdentity(t *testing.T) {
+	mock := &mockGraphMemoryStore{
+		entities: []*memory.Entity{{ID: "ent-1", Name: "invoice", AgentID: "test-agent"}},
+		memories: []*memory.Memory{{ID: "mem-1"}},
+	}
+	mgr := NewManager(nil, nil, nil, zap.NewNop())
+	mgr.SetGraphMemory(mock)
+
+	ctx, cancel := context.WithCancel(types.ContextWithUserID(context.Background(), "alice"))
+	mgr.rememberTaskCompletion(ctx, &Task{ID: "task-a", Title: "Pay the invoice", OwnerAgentID: "test-agent", CloseReason: "done"})
+	cancel() // the request is over; the boost still runs as alice
+
+	require.Eventually(t, func() bool {
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		return len(mock.touchUsers) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	assert.Equal(t, []string{"alice"}, mock.searchUsers)
+	assert.Equal(t, []string{"alice"}, mock.touchUsers)
 }

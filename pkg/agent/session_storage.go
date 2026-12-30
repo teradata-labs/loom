@@ -21,6 +21,17 @@ import (
 	"go.uber.org/zap"
 )
 
+// SessionSummary is one stored session as a list shows it: its details and
+// the number of its messages (those LoadSession would load), without the
+// messages. Err is set, and Session is nil, when the row is there and the
+// caller's but cannot be read; LoadSession fails for the same row.
+type SessionSummary struct {
+	ID           string
+	Session      *Session
+	MessageCount int
+	Err          error
+}
+
 // SessionStorage defines the backend-agnostic interface for session persistence.
 // Implementations include SQLite (SessionStore) and PostgreSQL (postgres.SessionStore).
 // All operations must be safe for concurrent use.

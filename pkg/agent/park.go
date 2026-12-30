@@ -88,6 +88,9 @@ type TurnParkedError struct {
 	// parked — see Response.TurnUsage; a metering embedder reads this one.
 	Usage     Usage
 	TurnUsage Usage
+	// TurnLLMCalls is the number of LLM calls TurnUsage sums (see
+	// Response.TurnLLMCalls). 0 from a resume that parked again without a call.
+	TurnLLMCalls int
 }
 
 func (e *TurnParkedError) Error() string {
@@ -749,7 +752,7 @@ type parkItem struct {
 // advertised is the tool list sent to the model for the provider call that
 // produced llmResp. The request records its names, so the batch's calls see
 // the same projection when they run after approval.
-func (a *Agent) maybeParkBatch(ctx Context, sess *Session, llmResp *LLMResponse, turnUsage Usage, advertised []shuttle.Tool) error {
+func (a *Agent) maybeParkBatch(ctx Context, sess *Session, llmResp *LLMResponse, turnUsage Usage, turnCalls int, advertised []shuttle.Tool) error {
 	var items []parkItem
 	for i, call := range llmResp.ToolCalls {
 		d := a.executor.Preflight(ctx, call.Name, call.Input)
@@ -764,7 +767,7 @@ func (a *Agent) maybeParkBatch(ctx Context, sess *Session, llmResp *LLMResponse,
 			items = append(items, parkItem{call: call, seq: i, kind: "approval", reason: d.Reason})
 		}
 	}
-	return a.parkItems(ctx, sess, items, llmResp.Usage, turnUsage, advertised, true)
+	return a.parkItems(ctx, sess, items, llmResp.Usage, turnUsage, turnCalls, advertised, true)
 }
 
 // classifyParkItems runs maybeParkBatch's per-call classification (Deny
@@ -808,7 +811,7 @@ func (a *Agent) classifyParkItems(ctx Context, calls []ToolCall, positions []int
 // (ResumeSession knows none for a crashed batch), so the later ResumeChat
 // takes the legacy path and a script engine fails closed instead of being
 // handed the resume-time set.
-func (a *Agent) parkItems(ctx Context, sess *Session, items []parkItem, usage, turnUsage Usage, advertised []shuttle.Tool, hasProjection bool) error {
+func (a *Agent) parkItems(ctx Context, sess *Session, items []parkItem, usage, turnUsage Usage, turnCalls int, advertised []shuttle.Tool, hasProjection bool) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -877,11 +880,12 @@ func (a *Agent) parkItems(ctx Context, sess *Session, items []parkItem, usage, t
 		_ = a.hitlPark.notifier.Notify(ctx, hr)
 	}
 	return &TurnParkedError{
-		RequestID: hr.ID,
-		SessionID: sess.ID,
-		ExpiresAt: hr.ExpiresAt,
-		Usage:     usage,
-		TurnUsage: turnUsage,
+		RequestID:    hr.ID,
+		SessionID:    sess.ID,
+		ExpiresAt:    hr.ExpiresAt,
+		Usage:        usage,
+		TurnUsage:    turnUsage,
+		TurnLLMCalls: turnCalls,
 	}
 }
 

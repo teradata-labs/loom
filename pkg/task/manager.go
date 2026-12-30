@@ -16,6 +16,7 @@ package task
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -305,6 +306,11 @@ func (m *Manager) ClaimTask(ctx context.Context, taskID, agentID, sessionID stri
 	ctx, span := m.tracer.StartSpan(ctx, "task_manager.claim")
 	defer m.tracer.EndSpan(span)
 
+	// Respect the order its dependencies set (see AddDependency).
+	if err := m.checkClaimOrder(ctx, taskID); err != nil {
+		return nil, err
+	}
+
 	// Check WIP limits before claiming.
 	if err := m.checkWIPLimit(ctx, taskID); err != nil {
 		return nil, err
@@ -513,12 +519,28 @@ func (m *Manager) TransitionTask(ctx context.Context, taskID string, newStatus l
 		return nil, err
 	}
 
-	m.recordHistory(ctx, taskID, "transitioned", oldStatus, StatusName(transitioned.Status), "", "")
+	details := ""
+	if transitioned.Status == loomv1.TaskStatus_TASK_STATUS_BLOCKED {
+		// Nothing in Loom moves a task to BLOCKED on its own any more, so a
+		// move here is a hold someone asked for. Marked so the dependency
+		// release (tryUnblock) leaves it alone; see explicitHoldDetails.
+		details = explicitHoldDetails
+	}
+	m.recordHistoryWithDetails(ctx, taskID, "transitioned", oldStatus, StatusName(transitioned.Status), "", "", details)
 
 	if newStatus == loomv1.TaskStatus_TASK_STATUS_BLOCKED {
 		m.publishEvent(ctx, TopicTaskBlocked, transitioned, "")
 	} else {
 		m.publishEvent(ctx, TopicTaskUpdated, transitioned, "")
+	}
+
+	// Moving into a finished state releases dependents the way CloseTask and
+	// CancelTask do. DEFERRED counts as finished for readiness (IsTerminal), but
+	// only close and cancel used to unblock, so a deferred first step left a
+	// chain created before AddDependency stopped auto-blocking stuck BLOCKED.
+	// Only those legacy auto-blocks are released: an explicit hold stays.
+	if IsTerminal(transitioned.Status) {
+		m.tryUnblockDependents(ctx, taskID)
 	}
 
 	return transitioned, nil
@@ -529,8 +551,16 @@ func (m *Manager) TransitionTask(ctx context.Context, taskID string, newStatus l
 // =============================================================================
 
 // AddDependency adds a dependency edge after checking for cycles.
-// If the dependency type is BLOCKS and the blocker is not finished,
-// the from_task is automatically transitioned to BLOCKED (from OPEN or IN_PROGRESS).
+//
+// A BLOCKS edge records ORDER: from_task runs after to_task. It does not change
+// either task's status. It used to move the dependent to BLOCKED until its
+// blocker finished, and boards read BLOCKED as "waiting on someone", so every
+// chain an agent or a skill planned (and every workflow's later stages) read as
+// stuck on the user from the moment it was created. Order is enforced where
+// it matters instead: the ready front skips a task whose blocker is unfinished,
+// ClaimTask refuses one (ErrTaskNotReady), and IsReady answers the question
+// directly. BLOCKED is left to its real meaning, a wait on a person or an
+// outside system, set explicitly with TransitionTask.
 func (m *Manager) AddDependency(ctx context.Context, dep *TaskDependency) error {
 	ctx, span := m.tracer.StartSpan(ctx, "task_manager.add_dependency")
 	defer m.tracer.EndSpan(span)
@@ -540,24 +570,102 @@ func (m *Manager) AddDependency(ctx context.Context, dep *TaskDependency) error 
 	if err := m.detectCycle(ctx, dep.FromTaskID, dep.ToTaskID); err != nil {
 		return err
 	}
+	return m.store.AddDependency(ctx, dep)
+}
 
-	if err := m.store.AddDependency(ctx, dep); err != nil {
-		return err
+// ErrTaskNotReady reports a claim on a task whose BLOCKS dependencies have not
+// finished. A task waiting on an earlier one is OPEN, not BLOCKED, so the
+// status alone no longer keeps it from being claimed out of order.
+var ErrTaskNotReady = errors.New("task is waiting on unfinished dependencies")
+
+// IsReady reports whether every BLOCKS dependency of the task has finished.
+// A task with no BLOCKS dependencies is ready.
+//
+// A deleted blocker does not hold its dependent, the same policy the stores'
+// ready-front queries apply (they join only live blocker rows): a task the
+// ready front offers must also be claimable, and deleting a finished
+// predecessor used to leave its dependent listed as ready but refused on every
+// claim. Any other failure to read a dependency counts as unfinished, so an
+// unknown state never starts work early.
+func (m *Manager) IsReady(ctx context.Context, taskID string) bool {
+	finished, err := m.blockersFinished(ctx, taskID)
+	return err == nil && finished
+}
+
+// blockersFinished reports whether every BLOCKS dependency of the task is
+// terminal or deleted. A storage error is returned, never read as finished.
+func (m *Manager) blockersFinished(ctx context.Context, taskID string) (bool, error) {
+	deps, err := m.store.GetDependencies(ctx, taskID)
+	if err != nil {
+		return false, err
 	}
-
-	// Auto-blocking: if this is a BLOCKS dependency and the blocker isn't done,
-	// transition the dependent task to BLOCKED (from OPEN or IN_PROGRESS).
-	if dep.Type == loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS {
+	for _, dep := range deps {
+		if dep.Type != loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS {
+			continue
+		}
 		blocker, err := m.store.GetTask(ctx, dep.ToTaskID)
-		if err == nil && !IsTerminal(blocker.Status) {
-			dependent, err := m.store.GetTask(ctx, dep.FromTaskID)
-			if err == nil && (dependent.Status == loomv1.TaskStatus_TASK_STATUS_OPEN ||
-				dependent.Status == loomv1.TaskStatus_TASK_STATUS_IN_PROGRESS) {
-				_, _ = m.TransitionTask(ctx, dep.FromTaskID, loomv1.TaskStatus_TASK_STATUS_BLOCKED)
+		if err != nil {
+			if isMissingTask(err) {
+				continue // deleted: it no longer orders anything
 			}
+			return false, err
+		}
+		if blocker == nil {
+			// Absent, reported the way some stores do: (nil, nil), the shape
+			// CloseTask and CancelTask already allow for. Same as deleted.
+			continue
+		}
+		if !IsTerminal(blocker.Status) {
+			return false, nil
 		}
 	}
+	return true, nil
+}
 
+// isMissingTask reports whether a GetTask error means the row does not exist
+// (or is soft-deleted, which both stores read as absent). Both stores wrap the
+// driver's no-rows error: database/sql's for SQLite, pgx's for PostgreSQL,
+// which matches sql.ErrNoRows.
+func isMissingTask(err error) bool {
+	return errors.Is(err, sql.ErrNoRows)
+}
+
+// AddSequenceDependency records the BLOCKS edge a workflow's own stages are
+// chained with (fromTask runs after toTask) and marks it (sequence in the
+// edge's metadata). It orders exactly as AddDependency does: no status changes,
+// and the claim waits for the predecessor. The mark tells a reader of the
+// graph that the order is a run's stage order, not a wait the agent planned.
+func (m *Manager) AddSequenceDependency(ctx context.Context, dep *TaskDependency) error {
+	ctx, span := m.tracer.StartSpan(ctx, "task_manager.add_sequence_dependency")
+	defer m.tracer.EndSpan(span)
+
+	if err := m.detectCycle(ctx, dep.FromTaskID, dep.ToTaskID); err != nil {
+		return err
+	}
+	if dep.Metadata == nil {
+		dep.Metadata = map[string]string{}
+	}
+	dep.Metadata[SequenceDependencyMetadataKey] = "true"
+	return m.store.AddDependency(ctx, dep)
+}
+
+// SequenceDependencyMetadataKey marks a dependency edge written by
+// AddSequenceDependency. It does not change how the edge orders claims.
+const SequenceDependencyMetadataKey = "sequence"
+
+// checkClaimOrder refuses, with ErrTaskNotReady, a claim on a task whose BLOCKS
+// dependencies have not finished (IsReady's rule). When a dependency or a
+// blocker cannot be read, the order cannot be checked, so the claim is refused
+// with the storage error, wrapped, never ErrTaskNotReady: a caller that retries
+// "not ready" would wait forever on what is really a failing store.
+func (m *Manager) checkClaimOrder(ctx context.Context, taskID string) error {
+	finished, err := m.blockersFinished(ctx, taskID)
+	if err != nil {
+		return fmt.Errorf("claim %s: check dependency order: %w", taskID, err)
+	}
+	if !finished {
+		return fmt.Errorf("claim %s: %w", taskID, ErrTaskNotReady)
+	}
 	return nil
 }
 
@@ -582,7 +690,9 @@ func (m *Manager) GetReadyFront(ctx context.Context, boardID string, opts ReadyF
 	return m.store.GetReadyFront(ctx, boardID, opts)
 }
 
-// GetBlockedTasks returns tasks waiting on unfinished dependencies.
+// GetBlockedTasks returns tasks in BLOCKED status: explicit holds, and rows an earlier build
+// blocked automatically. A task that only waits on an unfinished BLOCKS dependency is OPEN and
+// is not listed; GetReadyFront and ClaimTask enforce that order.
 func (m *Manager) GetBlockedTasks(ctx context.Context, boardID string) ([]*Task, error) {
 	return m.store.GetBlockedTasks(ctx, boardID)
 }
@@ -808,35 +918,56 @@ func (m *Manager) tryAutoCompleteParent(ctx context.Context, parentID string) {
 	}
 }
 
-// tryUnblock checks if a BLOCKED task should be unblocked after a dependency removal.
-// If all remaining BLOCKS dependencies are satisfied, transition to OPEN.
+// tryUnblock releases a task that AddDependency auto-blocked, once its BLOCKS
+// dependencies are all finished (or deleted, as IsReady reads them).
+//
+// AddDependency no longer blocks anything, so this exists for the rows it
+// blocked before: their BLOCKED meant "waiting on an earlier task" and ends
+// with that wait. A hold someone set explicitly (TransitionTask to BLOCKED,
+// marked in its history) means "waiting on a person or an outside system" and
+// stays, whatever its ordering dependencies do. When the status or the history
+// cannot be read the task stays blocked.
 func (m *Manager) tryUnblock(ctx context.Context, taskID string) {
 	t, err := m.store.GetTask(ctx, taskID)
 	if err != nil || t.Status != loomv1.TaskStatus_TASK_STATUS_BLOCKED {
 		return
 	}
-
-	deps, err := m.store.GetDependencies(ctx, taskID)
-	if err != nil {
+	if held, err := m.isExplicitHold(ctx, taskID); err != nil || held {
 		return
 	}
+	if finished, err := m.blockersFinished(ctx, taskID); err != nil || !finished {
+		return
+	}
+	_, _ = m.TransitionTask(ctx, taskID, loomv1.TaskStatus_TASK_STATUS_OPEN)
+}
 
-	// Check if any remaining BLOCKS dependency is unsatisfied.
-	for _, dep := range deps {
-		if dep.Type != loomv1.TaskDependencyType_TASK_DEPENDENCY_TYPE_BLOCKS {
+// explicitHoldDetails is the history detail TransitionTask records on a move to
+// BLOCKED. It is what tells an explicit hold from a legacy auto-block, which
+// AddDependency recorded with no detail.
+const explicitHoldDetails = `{"hold":"explicit"}`
+
+// isExplicitHold reports whether the task's latest move to BLOCKED was an
+// explicit hold (see explicitHoldDetails) rather than a legacy auto-block.
+func (m *Manager) isExplicitHold(ctx context.Context, taskID string) (bool, error) {
+	history, err := m.store.GetHistory(ctx, taskID)
+	if err != nil {
+		return false, err
+	}
+	blocked := StatusName(loomv1.TaskStatus_TASK_STATUS_BLOCKED)
+	for i := len(history) - 1; i >= 0; i-- {
+		e := history[i]
+		if e == nil || e.NewStatus != blocked {
 			continue
 		}
-		blocker, err := m.store.GetTask(ctx, dep.ToTaskID)
-		if err != nil {
-			return // can't determine, stay blocked
+		var d struct {
+			Hold string `json:"hold"`
 		}
-		if !IsTerminal(blocker.Status) {
-			return // still blocked
-		}
+		// PostgreSQL stores details as jsonb and returns it re-serialised, so
+		// the detail is parsed rather than compared as text.
+		_ = json.Unmarshal([]byte(e.DetailsJSON), &d)
+		return d.Hold == "explicit", nil
 	}
-
-	// All blockers are done — unblock.
-	_, _ = m.TransitionTask(ctx, taskID, loomv1.TaskStatus_TASK_STATUS_OPEN)
+	return false, nil
 }
 
 // tryUnblockDependents finds all tasks that depend on the given task (as a blocker)
@@ -903,19 +1034,19 @@ func (m *Manager) rememberTaskCompletion(ctx context.Context, t *Task) {
 	// Boost salience on related entities asynchronously. This leverages
 	// existing FTS search + TouchMemories (zero LLM calls) to strengthen
 	// the relevance signal for entities related to the completed task.
-	go m.boostRelatedEntitySalience(t) // #nosec G118 -- intentional: background worker must outlive the request context
+	// The boost runs after the request returns, so it keeps the caller's
+	// identity (graph memory is per user) but not the request's cancellation.
+	go m.boostRelatedEntitySalience(context.WithoutCancel(ctx), t) // #nosec G118 -- intentional: background worker must outlive the request context
 }
 
 // boostRelatedEntitySalience searches graph memory for entities related to
 // the task's subject matter and touches their memories to bump access count
 // and last-accessed timestamp (which the salience ranking function uses).
 // Best-effort, never blocks the caller, zero LLM calls.
-func (m *Manager) boostRelatedEntitySalience(t *Task) {
+func (m *Manager) boostRelatedEntitySalience(ctx context.Context, t *Task) {
 	if t == nil || !m.MemoryRecordingAllowed(t.OwnerAgentID) {
 		return
 	}
-
-	ctx := context.Background()
 
 	// Build a search query from the task's title + objective.
 	query := t.Title
@@ -1016,13 +1147,19 @@ func (m *Manager) populateChildIDs(ctx context.Context, t *Task) {
 
 // recordHistory creates an audit trail entry. Best-effort — errors are logged, not returned.
 func (m *Manager) recordHistory(ctx context.Context, taskID, action, oldStatus, newStatus, agentID, sessionID string) {
+	m.recordHistoryWithDetails(ctx, taskID, action, oldStatus, newStatus, agentID, sessionID, "")
+}
+
+// recordHistoryWithDetails is recordHistory with a JSON detail on the entry.
+func (m *Manager) recordHistoryWithDetails(ctx context.Context, taskID, action, oldStatus, newStatus, agentID, sessionID, details string) {
 	err := m.store.RecordHistory(ctx, &TaskHistoryEntry{
-		TaskID:    taskID,
-		Action:    action,
-		OldStatus: oldStatus,
-		NewStatus: newStatus,
-		AgentID:   agentID,
-		SessionID: sessionID,
+		TaskID:      taskID,
+		Action:      action,
+		OldStatus:   oldStatus,
+		NewStatus:   newStatus,
+		AgentID:     agentID,
+		SessionID:   sessionID,
+		DetailsJSON: details,
 	})
 	if err != nil {
 		m.logger.Warn("failed to record task history",

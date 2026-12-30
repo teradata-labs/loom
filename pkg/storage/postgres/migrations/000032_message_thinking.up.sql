@@ -3,7 +3,7 @@
 -- Licensed under the Apache License, Version 2.0 (the "License");
 -- you may not use this file except in compliance with the License.
 
--- 000031_message_thinking.up.sql
+-- 000032_message_thinking.up.sql
 -- A message keeps the thinking text of the reply it was made from and why the
 -- provider ended that reply, as the SQLite store does. '' is every existing
 -- row: its thinking was not kept, and no stop reason was recorded for it.

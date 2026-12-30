@@ -413,6 +413,22 @@ message GraphMemoryConfig {
   // tools that return text an untrusted party wrote.
   // See docs/reference/security-model.md.
   bool fleet_lesson_sharing = 15;
+
+  // Share verified lessons among everyone using the agent. Opt-in.
+  // Graph memory is scoped per user. When false (default), lessons follow the
+  // same rule: a lesson mined in one user's session is stored under that
+  // user and recalled only in that user's sessions. When true, the agent
+  // stores and recalls lessons as "default-user", so a lesson mined in one
+  // user's session is recalled, and credited, in every user's sessions of the
+  // agent (of every agent, with fleet_lesson_sharing). Personal entities and
+  // memories stay per user either way. A deployment that sends no user ID is
+  // already "default-user", so this changes nothing for it.
+  //
+  // SECURITY: a lesson can quote one user's SQL, table names or values, and
+  // it is shown to the other users' model as trusted guidance. Do not enable
+  // this where users must not see each other's data (several customers on
+  // one server). See docs/reference/security-model.md.
+  bool share_lessons_across_users = 16;
 }
 
 // TaskBoardConfig configures the dependency-aware task decomposition and kanban system.

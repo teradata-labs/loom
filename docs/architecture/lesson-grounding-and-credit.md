@@ -269,11 +269,13 @@ that names the changed fragments passes the grounding gate. The mining
 prompt does not fence quoted tool text yet; fencing it is a cheap follow-up.
 See `docs/reference/security-model.md`.
 
-**Per-user scope.** On SQLite, graph memory is not scoped by user, so a lesson
-mined in one user's session is injected into every other user's session of
-the same agent, and it can quote that user's SQL. On PostgreSQL with a
-non-superuser role, row-level security keeps lessons per user. See
-`docs/reference/sqlite-guidance.md`.
+**Per-user scope.** Graph memory is scoped per user, and lessons are too by
+default: a lesson mined in one user's session is recalled only in that user's
+sessions. With `share_lessons_across_users` the agent stores and recalls them
+as `default-user` (`agent.LessonStoreContext`), on SQLite and PostgreSQL
+alike, so a lesson mined in one user's session is injected into every other
+user's session of the agent, and it can quote that user's SQL. See
+`docs/architecture/graph-memory.md`, "Per-user scope".
 
 **Deployment rule: a deployment that runs untrusted MCP servers must not
 enable `fleet_lesson_sharing`.** Private mode limits the blast radius to the

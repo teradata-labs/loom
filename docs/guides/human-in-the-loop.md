@@ -20,6 +20,7 @@
   - [Example 1: Database Deletion Approval](#example-1-database-deletion-approval)
   - [Example 2: Multi-Choice Decision](#example-2-multi-choice-decision)
 - [Workflow HITL Gates (Durable Checkpoint/Resume)](#workflow-hitl-gates-durable-checkpointresume)
+  - [Suspending on an agent's question](#suspending-on-an-agents-question)
 - [Troubleshooting](#troubleshooting)
   - [The Turn Hangs After a Human Approves](#the-turn-hangs-after-a-human-approves)
 - [Next Steps](#next-steps)
@@ -375,6 +376,93 @@ spec:
    resuming with a modified definition is refused (`fingerprint … changed
    since suspension`) so edits can never bypass a pending review.
 
+### Suspending on an agent's question
+
+✅ **Available** - tests in `pkg/orchestration/agent_question_test.go` and
+`pkg/orchestration/agent_question_resume_test.go`
+
+A gate is not the only way a pipeline suspends. When a stage's agent asks a
+person a question mid-turn, the run suspends at that stage, with no
+`hitl_gate` on it. This happens when the agent's turn ends parked
+(`agent.TurnParkedError`), which is what `contact_human` does on an agent
+built with `agent.WithHITLPark`. Without park enabled, `contact_human` blocks
+inside the turn as described earlier and nothing is checkpointed.
+
+The executor returns a `*WorkflowSuspended` whose checkpoint has
+`pending_gate.request_type` set to `"agent_question"`
+(`orchestration.AgentQuestionRequestType`; test it with
+`orchestration.IsAgentQuestionCheckpoint`). The checkpoint points back at the
+asking stage: `next_stage_index` is that stage's index and `stage_snapshots`
+holds only the stages before it, because the asking turn never finished.
+
+Answer it with `Orchestrator.ResumeWorkflow`:
+
+- **APPROVE**, with the answer in `GateDecision.feedback`, re-runs the asking
+  stage in a fresh session with the answer in its prompt (at
+  `{{revision_feedback}}`, or in an appended `## ANSWER TO YOUR QUESTION`
+  section). No gate revision is used.
+- **REVISE** is refused, and so is APPROVE with a blank or whitespace-only
+  answer. Both are checked before anything runs or is written to the task
+  board, so the run stays waiting and can be answered again.
+- **REJECT** ends the run with `*GateRejected`, as at a gate.
+
+From the CLI, answer with `looms workflow resume <workflow> <checkpoint> --answer "<text>"`
+(or `--reject`); `--approve` and `--revise` are refused on a question checkpoint, and `--answer`
+on a review gate.
+No Loom binary enables `agent.WithHITLPark`, so `looms workflow run` never writes
+a question checkpoint: `--answer` is for checkpoints written by a host that enables park.
+
+A question checkpoint is answered once. If its resume asks again, the run writes
+a new checkpoint for the new question: answer that one. Resuming the earlier
+checkpoint a second time reuses its answer session, which is parked on the new
+question, and fails with `SessionParkedError`.
+
+The checkpoint names the human request it waits on: `pending_gate.parked_request_id`
+and `pending_gate.parked_session_id` (each ask, including a second one or a
+validation retry that asks, gets its own). Read them rather than parsing `question`.
+The run's usage before the suspension that no result carries, including the parked
+turn's calls, rides in `carried_usage` and is added to the totals on resume.
+
+The question itself is not in the checkpoint. It lives in the host's
+human-request store (the store passed to `agent.WithHITLPark`), under the id in
+`pending_gate.parked_request_id` (in the session `pending_gate.parked_session_id`);
+`pending_gate.question` carries only the park notice.
+
+A stage can ask again after it is answered, and each re-run starts a fresh
+session. So that the stage still sees its earlier answers, the new checkpoint
+lists them in `stage_answers` (`WorkflowCheckpoint` field 16), oldest first.
+The next resume appends its answer and puts every answer into the stage's
+prompt. If an answered attempt fails output validation, each retry's prompt
+includes the answers again. A host that persists checkpoints must keep
+`stage_answers`; dropping it loses the earlier answers.
+
+`stage_answers` names only the stage the checkpoint is waiting on. Once an
+answered stage completes, its result in `all_results` records its answers and
+the session it ran in (metadata `stage_answers`, a JSON array, and
+`answer_session_salt`), so every later checkpoint, a gate's included, still
+carries them per stage. When a later gate's REVISE rewinds to that stage (or to
+a stage before it), the stage re-runs in that session, never the one it parked
+in, with its answers in the prompt next to the reviewer's feedback; if it asks
+again, the new checkpoint's `stage_answers` starts from them.
+
+If a stage's output fails validation and the retry asks the question, the
+failed attempt is not a completed stage, but it stays in `all_results` (as a
+revised stage's superseded attempt does) so the run's cost counts it.
+
+Limits:
+
+- Only the pipeline executor suspends on a question. An `iterative` pattern
+  without a restart policy also does, because it runs as a plain pipeline.
+- With the iterative restart policy enabled, and in every other pattern
+  (parallel, fork-join, conditional, swarm, and the debate-style
+  collaboration patterns), a parked turn is not a suspension: it is handled
+  as an ordinary agent error, and the run does whatever that pattern does
+  with one. Parallel and fork-join fail only when every task fails; otherwise
+  the run completes, the parked task's output is the error text
+  (`Error: agent chat failed: turn parked awaiting human decision (request …)`),
+  and the question stays pending with no run waiting on it. Do not enable
+  park for agents in those patterns.
+
 ### CLI
 
 ```bash
@@ -514,9 +602,11 @@ durable suspension. Leave the handler nil to always suspend.
 ### What a checkpoint contains (and does not)
 
 The checkpoint holds completed stage outputs, cost history, iteration and
-revision counters, the pending gate request, and agent-written
-workflow-namespace SharedMemory entries. It never contains in-flight
-agent-loop state — gates only fire at stage boundaries. Checkpoints are host
+revision counters, the pending gate request, agent-written
+workflow-namespace SharedMemory entries, and, on an `agent_question`
+checkpoint, the stage's earlier answers (`stage_answers`). It never contains
+in-flight agent-loop state: gates only fire at stage boundaries, and a
+stage that asked a question is re-run from its start. Checkpoints are host
 state: persist them server-side, not on untrusted clients.
 
 See `examples/reference/workflows/orchestration-patterns/hitl-gated-pipeline.yaml`
