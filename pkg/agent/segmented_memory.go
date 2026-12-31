@@ -105,17 +105,23 @@ type SegmentedMemory struct {
 	// blocks themselves.
 	thinkingPrefix map[[sha256.Size]byte][sha256.Size]byte
 
-	// foldedTurn is the turn in which a committed fold last dropped the
-	// thinking blocks of the rows it kept (dropThinkingLocked). While that
-	// turn is the current one, its tool-calling rows have no blocks
-	// (FoldedThisTurn). In memory only, like the blocks themselves.
-	foldedTurn int64
+	// foldedTurn is the turn in which the thinking blocks of the turn in
+	// flight were last dropped, and thinkingDropReason is why: a committed
+	// fold (dropThinkingLocked), a tool list or model that changed between
+	// two calls of the turn (SetRequestIdentity), or a provider's refusal
+	// (DropThinking). While that turn is the current one, its tool-calling
+	// rows have no blocks (FoldedThisTurn). In memory only, like the blocks
+	// themselves.
+	foldedTurn         int64
+	thinkingDropReason string
 
 	// requestModel and requestToolsDigest identify the provider call beyond
 	// its messages (SetRequestIdentity); they seed the thinkingPrefix
-	// fingerprint.
+	// fingerprint. requestIdentitySet is whether a call has recorded them,
+	// so the first call of a session is not read as a change.
 	requestModel       string
 	requestToolsDigest [sha256.Size]byte
+	requestIdentitySet bool
 
 	// transientTail is the content of the reminder the agent is about to send
 	// and has not pinned yet (SetTransientTail), counted by the estimate.
@@ -788,6 +794,7 @@ func (sm *SegmentedMemory) ResetContext() {
 	sm.patternName = ""
 	sm.thinkingPrefix = nil
 	sm.foldedTurn = 0
+	sm.thinkingDropReason = ""
 	sm.transientTail = ""
 	sm.turnNotes = nil
 

@@ -109,6 +109,7 @@ type Registry struct {
 	admissionChain    *shuttle.Chain               // Admission hook chain for tool-call admission
 	identityResolver  func(context.Context) string // Resolves AdmissionRequest.UserID from the call context
 	eventLog          eventlog.EventLogStore       // Attached to every agent built from config; nil leaves recording off
+	sessionLeases     eventlog.SessionLeaseStore   // The session lock, held whether or not recording is on
 	unknownOutcome    UnknownOutcomePolicy         // Attached with eventLog; empty stops with an ExecutionGap
 	artifactStore     interface{}                  // artifacts.Store for workspace tool
 	runLuaTool        *RunLuaToolOptions           // run_lua wiring; nil when tools.lua is disabled
@@ -204,6 +205,10 @@ type RegistryConfig struct {
 	// (WithEventLog), so each records the durable execution log that
 	// ResumeSession needs. Nil leaves recording off.
 	EventLogStore eventlog.EventLogStore
+	// SessionLeaseStore is the session lock: held on every entry into the
+	// conversation loop, whether or not EventLogStore records. Nil, with a
+	// nil EventLogStore, runs turns with no session lock.
+	SessionLeaseStore eventlog.SessionLeaseStore
 
 	// UnknownOutcomePolicy is attached to every agent built from config
 	// (WithUnknownOutcomePolicy). Empty keeps the default, stop.
@@ -295,6 +300,7 @@ func NewRegistry(config RegistryConfig) (*Registry, error) {
 		admissionChain:    config.AdmissionChain,
 		identityResolver:  config.IdentityResolver,
 		eventLog:          config.EventLogStore,
+		sessionLeases:     config.SessionLeaseStore,
 		unknownOutcome:    config.UnknownOutcomePolicy,
 		artifactStore:     config.ArtifactStore,
 		runLuaTool:        config.RunLuaTool,
@@ -1431,6 +1437,9 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	// Create memory with session storage for trace persistence
 	var memory *Memory
 	var sessionStore SessionStorage
+	// Whether the agent's sessions are in the registry's store, which is
+	// where the session lease store's database is.
+	inRegistryStore := true
 
 	// A store this call opens for the agent (a per-agent SQLite file) is
 	// closed when the build fails after it: an agent that is not built must
@@ -1459,8 +1468,13 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 				zap.String("agent", config.Name),
 				zap.Error(err))
 			sessionStore = r.sessionStore
-		} else if sessionStore != nil && sessionStore != r.sessionStore {
-			ownedStore = sessionStore
+		} else {
+			// Only the postgres type is the registry's store; the others
+			// are the agent's own file, or no store at all.
+			inRegistryStore = config.Memory.Type == "postgres"
+			if sessionStore != nil && sessionStore != r.sessionStore {
+				ownedStore = sessionStore
+			}
 		}
 	} else {
 		// Use registry's default session store
@@ -1529,6 +1543,12 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 		opts = append(opts, WithEventLog(r.eventLog))
 	}
 	opts = append(opts, WithUnknownOutcomePolicy(r.unknownOutcome))
+	// The lease row references the session's row, so the lease is held only
+	// for an agent whose sessions are in the registry's store. An agent with
+	// its own memory store runs its turns unlocked.
+	if r.sessionLeases != nil && sessionStore != nil && inRegistryStore {
+		opts = append(opts, WithSessionLeases(r.sessionLeases))
+	}
 
 	// Create agent with configuration
 	agent := NewAgent(

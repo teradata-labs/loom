@@ -19,6 +19,7 @@ package backend
 
 import (
 	"context"
+	"fmt"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
@@ -106,6 +107,29 @@ type TaskStoreProvider interface {
 type CheckpointStoreProvider interface {
 	// CheckpointStore returns the checkpoint store, or nil if not available.
 	CheckpointStore() checkpoint.CheckpointStore
+}
+
+// SessionLeases is the execution log store of sb, which is also its session
+// lease store, when its database has the execution log's tables. The lease is
+// the lock that lets one turn at a time run in a session; it can be held
+// whether or not events are recorded. A backend without an execution log, or
+// a database the migrations have not reached, returns nil and the reason.
+//
+// The lease table is probed once, through eventlog.SessionLeaseInspector. A
+// store that does not implement the inspector cannot be probed and is
+// returned as it is.
+func SessionLeases(ctx context.Context, sb StorageBackend) (eventlog.EventLogStore, error) {
+	elp, ok := sb.(EventLogProvider)
+	if !ok || elp.EventLogStore() == nil {
+		return nil, fmt.Errorf("the storage backend has no execution log")
+	}
+	store := elp.EventLogStore()
+	if inspector, ok := store.(eventlog.SessionLeaseInspector); ok {
+		if _, _, err := inspector.SessionLeaseHolder(ctx, ""); err != nil {
+			return nil, fmt.Errorf("the execution log's lease table is not available: %w", err)
+		}
+	}
+	return store, nil
 }
 
 // EventLogProvider is an optional interface that StorageBackend implementations

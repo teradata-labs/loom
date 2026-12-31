@@ -310,3 +310,36 @@ func (a *Agent) pruneStepIfResolved(ctx context.Context, sessionID string, stepI
 		zap.L().Warn("failed to prune resolved execution-event step", zap.String("session_id", sessionID), zap.Int("step_index", stepIndex), zap.Error(err))
 	}
 }
+
+// pruneUndoneTurnSteps deletes the execution events of the steps recorded for
+// turns a rewind removed (answered_turn >= fromTurn). A rewind reuses those
+// turn numbers, so a step left behind would pass ResumeSession's replay gate
+// as the answer to the turn that takes the number next. Steps of the turns
+// that remain are kept: a call of theirs whose outcome is unknown must still
+// stop a resume.
+func (a *Agent) pruneUndoneTurnSteps(ctx context.Context, sessionID string, fromTurn int64) {
+	if a.eventLog == nil {
+		return
+	}
+	events, err := a.eventLog.LoadEvents(ctx, sessionID)
+	if err != nil {
+		zap.L().Warn("rewind: failed to read execution events; steps of undone turns are kept",
+			zap.String("session_id", sessionID), zap.Error(err))
+		return
+	}
+	for _, e := range events {
+		if e.EventType != eventlog.EventLLMCallIntent {
+			continue
+		}
+		var meta struct {
+			AnsweredTurn *int64 `json:"answered_turn"`
+		}
+		if json.Unmarshal(e.Payload, &meta) != nil || meta.AnsweredTurn == nil || *meta.AnsweredTurn < fromTurn {
+			continue
+		}
+		if err := a.eventLog.PruneResolvedStep(ctx, sessionID, e.StepIndex); err != nil {
+			zap.L().Warn("rewind: failed to prune an undone turn's step",
+				zap.String("session_id", sessionID), zap.Int("step", e.StepIndex), zap.Error(err))
+		}
+	}
+}

@@ -94,6 +94,9 @@ type Config struct {
 	// Execution log configuration (durable tool-call log for crash resume)
 	ExecutionLog ExecutionLogConfig `mapstructure:"execution_log"`
 
+	// Session lease configuration (one turn at a time per session)
+	SessionLease SessionLeaseConfig `mapstructure:"session_lease"`
+
 	// Docker configuration (for container-based tool execution)
 	Docker DockerConfig `mapstructure:"docker"`
 
@@ -1017,6 +1020,18 @@ type ExecutionLogConfig struct {
 	UnknownOutcome string `mapstructure:"unknown_outcome"`
 }
 
+// SessionLeaseConfig configures the session lease: the lock that lets one turn
+// at a time run in a session, whichever process or agent runs it. A second
+// turn on a session that has one running is refused with "session busy".
+//
+// Disabled by default: a server that does not set it runs turns with no
+// session lock, as before the lease existed. execution_log.enabled holds the
+// lease as well, whatever this says. Enabled on a database without the lease
+// table is a startup error.
+type SessionLeaseConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+}
+
 type LearningConfig struct {
 	// Enabled enables the learning agent (default: true)
 	Enabled bool `mapstructure:"enabled"`
@@ -1528,6 +1543,7 @@ func setDefaults() {
 	viper.SetDefault("communication.store.path", defaultDBPath) // Reuse same database as sessions
 	viper.SetDefault("communication.gc.enabled", true)
 	viper.SetDefault("execution_log.enabled", false)
+	viper.SetDefault("session_lease.enabled", false)
 	viper.SetDefault("execution_log.unknown_outcome", "stop")
 	viper.SetDefault("communication.gc.strategy", "ref_counting")
 	viper.SetDefault("communication.gc.interval", 300) // 5 minutes

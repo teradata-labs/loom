@@ -90,6 +90,9 @@ type Agent struct {
 	// disables it: every write-ahead call becomes a no-op, and ResumeSession
 	// is unavailable (returns ErrEventLogDisabled).
 	eventLog eventlog.EventLogStore
+	// sessionLeases is the session lock, held on every entry into the loop: the
+	// event log's store, or one attached on its own (WithSessionLeases).
+	sessionLeases eventlog.SessionLeaseStore
 
 	// unknownOutcome decides what ResumeSession does with a call whose intent
 	// is recorded but whose result is not. The zero value stops with an
